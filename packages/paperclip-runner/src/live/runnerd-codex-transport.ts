@@ -167,8 +167,10 @@ const OPEN_TURN_BOUNDS = {
   stopConnectedMs: 30_000,
   /** The same with every disconnection. */
   stopTotalMs: 600_000,
-  /** How long the end waits for an answer the server still works on. An image alone may take three minutes. */
+  /** How long the end waits for the answer to an ordinary call the server still works on. An image alone may take three minutes. */
   answerMs: 240_000,
+  /** How long answers wait for a replaced Runner to say whether it has a provider. */
+  questionMs: 10_000,
 };
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
 // Bounds the one in-place restart after a runner settles an earlier attempt's suspend.
@@ -5201,15 +5203,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return {};
     }
     if (method === "turn/interrupt") {
+      const turnId = String(params.turnId ?? this.#turnId);
       try {
         await this.#command("turn.interrupt", params);
         // Fork: after a stop it could not carry out, the Runner can answer that nothing is left to interrupt. Such a
         // turn gets no end, so that stop's refusal is the answer.
         const stop = this.#openTurnStop;
-        if (stop !== null && this.#core?.getCommand(stop.commandId)?.status === "failed") await this.#waitCommand("turn.stop", stop.commandId);
+        if (stop !== null && stop.turnId === turnId && this.#core?.getCommand(stop.commandId)?.status === "failed") await this.#waitCommand("turn.stop", stop.commandId);
       } catch (error) {
         // Fork: a Runner without a provider refuses to interrupt the turn it still names as active.
-        if (!await this.#interruptTurnWithoutProvider(String(params.turnId ?? this.#turnId))) throw error;
+        if (!await this.#interruptTurnWithoutProvider(turnId)) throw error;
       }
       return {};
     }
@@ -9349,6 +9352,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         throw error;
       }
       this.#expectedProviderTurnId = expectedProviderTurnId;
+      // Fork: a stop the Runner refused for the turn before says nothing about this one.
+      if (this.#openTurnStop !== null && this.#core?.getCommand(this.#openTurnStop.commandId)?.status === "failed") this.#openTurnStop = null;
       // The exact local provider process that accepted this turn. Adoption
       // below requires that same process to still be alive.
       const acceptingProviderPid = this.#evidence.providerPid;
@@ -9942,8 +9947,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#settleRestoredStoppedTurn(core, null);
         return "none";
       }
-      // Fork: a stopped open turn does not wait for a finish without a limit.
-      if (this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs) && !this.#openTurnAnswerOverdue(core)) return "held";
+      if (this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs)) return "held";
       const fromDeferredQueue = deferredEvent !== undefined;
       if (!fromDeferredQueue && event.sourceSeq > this.#eventSourceSeq + 1) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, Math.min(event.sourceSeq - 1, core.recoveredSourceSeq));
@@ -10419,11 +10423,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const turnId = this.#turnId;
       if (this.#core === null || runnerdTurnOutcome(this.#core.store.state, turnId) !== null) return;
       let gone: boolean | null = null;
+      // A provider may wait for the answers.
+      const questionMs = this.options.openTurnBounds?.questionMs ?? OPEN_TURN_BOUNDS.questionMs;
+      const unanswered = withoutProvider === "" ? setTimeout(() => { if (watching()) this.#releaseAnswers(); }, questionMs) : undefined;
       try {
         gone = await this.#openTurnHasNoProvider(turnId);
       } catch (error) {
-        if (watching() && withoutProvider === "") this.#releaseAnswers(); // A provider may wait for them.
+        if (watching() && withoutProvider === "") this.#releaseAnswers();
         if (watching()) this.#diagnostic(`replaced runner did not report its open turn; asking again: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        clearTimeout(unanswered);
       }
       // An interrupt can have stopped the turn meanwhile.
       if (!watching() || gone === false) return;
@@ -10519,25 +10528,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /**
    * Fork: a provider ends its turn after the answers to its calls. Without a
    * provider the end written here waits for them: an answer after the end is
-   * lost to the run, and the Runner starts no turn while a call is open. A Stop
-   * waits for a finish or block only, as with a provider.
+   * lost to the run, and the Runner starts no turn while a call is open. A
+   * finish or block decides how the turn ends, so the end waits for it without
+   * a limit, as for a provider's own end; a Stop waits for nothing else.
    */
   #openTurnEndWaitsForAnswer(core: DurablePrpControlPlane): boolean {
     const stop = this.#openTurnStop;
     if (stop === null || core.getCommand(stop.commandId)?.status !== "completed") return false;
-    const working = this.#heldAfterSourceSeqs.size > 0 || (stop.interrupted !== true && this.#semanticCallsInProgress > 0);
-    if (!working) return false;
-    if (!this.#openTurnAnswerOverdue(core)) return true;
+    stop.answersUntil ??= Date.now() + (this.options.openTurnBounds?.answerMs ?? OPEN_TURN_BOUNDS.answerMs);
+    if (this.#heldAfterSourceSeqs.size > 0) return true;
+    if (stop.interrupted === true || this.#semanticCallsInProgress === 0) return false;
+    if (Date.now() < stop.answersUntil) return true;
     this.#diagnostic(`the end of provider turn ${stop.turnId} waited too long for the answer to a Paperclip call`);
     return false;
-  }
-
-  /** Fork: whether a turn stopped above waited its whole time for an answer the server still works on. */
-  #openTurnAnswerOverdue(core: DurablePrpControlPlane): boolean {
-    const stop = this.#openTurnStop;
-    if (stop === null || core.getCommand(stop.commandId)?.status !== "completed") return false;
-    stop.answersUntil ??= Date.now() + (this.options.openTurnBounds?.answerMs ?? OPEN_TURN_BOUNDS.answerMs);
-    return Date.now() >= stop.answersUntil;
   }
 
   /** Fork: puts the end of a turn stopped above behind that turn's last Runner event. */

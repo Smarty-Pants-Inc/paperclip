@@ -3,10 +3,12 @@
 // quiet. No network, model, tool execution, or user files are used.
 // "working" instead keeps its first turn open until a second process resumes
 // it, stays quiet for a while and then finishes it.
-// Usage: node fake-late-accounting-codex-app-server.mjs <stateFile> <result|no-result|working|held|race|open-finish|open-step> [resultFile] [turn]
-// "held" keeps the turn open as long as its process lives. No mode knows turn/interrupt.
-// "open-finish" and "open-step" end their turn without waiting for the answer to its last call:
-// paperclip_finish, or a tool "record_step".
+// Usage: node fake-late-accounting-codex-app-server.mjs <stateFile> <result|no-result|working|held|race|open-finish|open-block|open-step|live-step|next-turn> [resultFile] [turn]
+// "held" keeps the turn open as long as its process lives. Only "next-turn" knows turn/interrupt.
+// "open-finish", "open-block" and "open-step" end their turn without waiting for the answer to its last call:
+// paperclip_finish, paperclip_block, or a tool "record_step".
+// "live-step" calls "record_step" too, and waits for the answer; a process that resumes the turn asks again.
+// "next-turn" is "no-result", and holds every other turn until it is interrupted.
 // "race" holds its turn too, and ends it normally at the moment it refuses the second interrupt.
 // [turn] is the number of the turn this happens to; every other turn is ordinary.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -16,8 +18,9 @@ const LATE_USAGE_FIRST = 300;
 const LATE_USAGE_INTERVAL_MS = 5;
 const LATE_USAGE_DURATION_MS = 300;
 const RESUMED_TURN_QUIET_MS = 1_500;
+const MODES = ["result", "no-result", "working", "held", "race", "open-finish", "open-block", "open-step", "live-step", "next-turn"];
 const [statePath, mode, resultPath, turnNumber = "1"] = process.argv.slice(2);
-if (!statePath || !["result", "no-result", "working", "held", "race", "open-finish", "open-step"].includes(mode)) {
+if (!statePath || !MODES.includes(mode)) {
   throw new Error("late_accounting_fixture_invalid_arguments");
 }
 const LATE_TURN = `late-turn-${turnNumber}`;
@@ -29,7 +32,7 @@ try {
   state = { threadId: "late-accounting-thread", processes: 0, resumed: [], turns: {} };
 }
 // A turn does not outlive the process that ran it, except where a test resumes it.
-if (mode !== "working") for (const turnId of Object.keys(state.turns)) if (state.turns[turnId] === "inProgress") state.turns[turnId] = "interrupted";
+if (!["working", "live-step", "next-turn"].includes(mode)) for (const turnId of Object.keys(state.turns)) if (state.turns[turnId] === "inProgress") state.turns[turnId] = "interrupted";
 state.processes += 1;
 const save = () => writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 });
 save();
@@ -61,7 +64,7 @@ function complete(turnId, said = false) {
   state.turns[turnId] = "completed";
   save();
   const completed = { method: "turn/completed", params: { threadId: state.threadId, turn: { id: turnId, status: "completed" } } };
-  if (turnId !== LATE_TURN || ["working", "race"].includes(mode)) {
+  if (turnId !== LATE_TURN || ["working", "race", "live-step"].includes(mode)) {
     send(completed);
     return;
   }
@@ -76,6 +79,25 @@ function complete(turnId, said = false) {
     send(usage(turnId, outputTokens += 1));
     if (Date.now() >= until) clearInterval(timer);
   }, LATE_USAGE_INTERVAL_MS);
+}
+
+function step(turnId) {
+  const requestId = `step-${turnId}`;
+  pending.set(requestId, turnId);
+  send({ id: requestId, method: "item/tool/call", params: {
+    threadId: state.threadId, turnId, callId: requestId, tool: "record_step", arguments: { step: "one" } } });
+}
+
+function block(turnId) {
+  send({ id: `block-${turnId}`, method: "item/tool/call", params: {
+    threadId: state.threadId, turnId, callId: `block-${turnId}`, tool: "paperclip_block", arguments: {
+      reportedWorkDisposition: "blocked", summary: `Result of ${turnId}.`,
+      completionClaim: { contractRevision: "1", objectiveSatisfied: false,
+        criteria: [{ criterionId: "checks", status: "not_satisfied", evidenceRefs: [] }],
+        remainingWork: [{ description: "Needs input.", blocksCompletion: true }] },
+      blocker: { reasonCode: "input_missing", owner: { kind: "external", name: "Owner" }, unblockAction: "Provide input.", scope: "task_wide" },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [],
+    } } });
 }
 
 function finish(turnId) {
@@ -101,6 +123,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     pending.delete(String(id));
     if (message.error || message.result?.success !== true) throw new Error("late_accounting_fixture_completion_rejected");
     if (turnId === LATE_TURN && mode === "race") resultGiven = true;
+    else if (String(id).startsWith("step-")) finish(turnId);
     else complete(turnId);
     return;
   }
@@ -113,6 +136,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       state.resumed.push(params.threadId);
       save();
       if (mode === "working" && state.turns[LATE_TURN] === "inProgress") setTimeout(() => finish(LATE_TURN), RESUMED_TURN_QUIET_MS);
+      if (mode === "live-step" && state.turns[LATE_TURN] === "inProgress") step(LATE_TURN);
     }
     send({ id, result: {
       model, modelProvider: "fixture-no-provider",
@@ -135,20 +159,24 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     save();
     send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
     send({ method: "turn/started", params: { threadId: state.threadId, turn: { id: turnId, status: "inProgress" } } });
-    if (turnId === LATE_TURN && mode === "no-result") {
+    if (turnId === LATE_TURN && ["no-result", "next-turn"].includes(mode)) {
       complete(turnId);
       return;
     }
-    if (turnId === LATE_TURN && ["open-finish", "open-step"].includes(mode)) {
+    if (turnId === LATE_TURN && ["open-finish", "open-block", "open-step"].includes(mode)) {
       say(turnId);
-      if (mode === "open-finish") finish(turnId);
-      else send({ id: `step-${turnId}`, method: "item/tool/call", params: {
-        threadId: state.threadId, turnId, callId: `step-${turnId}`, tool: "record_step", arguments: { step: "one" } } });
+      ({ "open-finish": finish, "open-block": block, "open-step": step })[mode](turnId);
       pending.clear();
       complete(turnId, true);
       return;
     }
-    if (turnId !== LATE_TURN || !["working", "held"].includes(mode)) finish(turnId);
+    if (turnId === LATE_TURN && mode === "live-step") step(turnId);
+    else if (mode !== "next-turn" && (turnId !== LATE_TURN || !["working", "held"].includes(mode))) finish(turnId);
+  } else if (method === "turn/interrupt" && mode === "next-turn") {
+    state.turns[params.turnId] = "interrupted";
+    save();
+    send({ id, result: {} });
+    send({ method: "turn/completed", params: { threadId: state.threadId, turn: { id: params.turnId, status: "interrupted" } } });
   } else {
     if (method === "turn/interrupt" && resultGiven && (interrupts += 1) === 2) complete(params.turnId);
     send({ id, error: { code: -32601, message: "late_accounting_fixture_unsupported_method" } });

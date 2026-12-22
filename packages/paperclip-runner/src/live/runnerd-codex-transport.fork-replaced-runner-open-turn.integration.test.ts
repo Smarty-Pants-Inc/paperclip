@@ -23,13 +23,15 @@ const RESTORED = "runner process restored its durable PRP session";
 const ACCOUNTING_FAILED = "failed to retain completed Codex accounting";
 const QUIET_MS = 400;
 
-type FirstTurn = "result" | "no-result" | "working" | "open-finish" | "open-step";
+type FirstTurn = "result" | "no-result" | "working" | "open-finish" | "open-block" | "open-step" | "live-step";
 interface RunOptions {
   tools?: Pick<NonNullable<Parameters<typeof createRunnerdNativeSessionBackend>[1]>, "completionFeedback" | "dynamicTools" | "dynamicToolHandler">;
   quietMs?: number;
   bounds?: NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>["openTurnBounds"];
   /** What happens to the Runner when the controller sends the stop of the open turn: its connection is cut, or it freezes. */
   atStop?: "cut" | "freeze";
+  /** The replacement freezes when the controller first asks whether it has a provider. */
+  freezeAtQuestion?: boolean;
 }
 
 async function withRun(firstTurn: FirstTurn, provider: "codex" | "pi_rpc", body: (run: {
@@ -45,6 +47,8 @@ async function withRun(firstTurn: FirstTurn, provider: "codex" | "pi_rpc", body:
   /** When `atStop` happened, and letting a cut Runner connect again. */
   stopSentAt(): number | null;
   reconnect(): void;
+  /** Lets a Runner that froze at the question go on. */
+  thaw(): void;
 }) => Promise<void>, options: RunOptions = {}): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "runnerd-replaced-runner-open-turn-"));
   const id = randomUUID();
@@ -74,7 +78,7 @@ async function withRun(firstTurn: FirstTurn, provider: "codex" | "pi_rpc", body:
   const completedAt = new Map<string, number>();
   let core: DurablePrpControlPlane | null = null;
   const sockets = new Set<Socket>();
-  let cutOff = false, stopSentAt: number | null = null;
+  let cutOff = false, stopSentAt: number | null = null, frozen = false;
   const server = createServer();
   server.on("upgrade", (request, socket: Socket, head) => {
     if (cutOff || core === null) { socket.destroy(); return; }
@@ -95,6 +99,10 @@ async function withRun(firstTurn: FirstTurn, provider: "codex" | "pi_rpc", body:
       core = registered;
       registered.onReadableStateChange(() => {
         for (const command of registered.store.state.commands) {
+          if (options.freezeAtQuestion && !frozen && command.type === "session.snapshot" && diagnostics.includes(RESTORED)) {
+            frozen = true;
+            process.kill(bundle.evidence().runnerPid!, "SIGSTOP");
+          }
           if (options.atStop && stopSentAt === null && command.commandId.startsWith("command_open_turn_stop_")) {
             stopSentAt = Date.now();
             if (options.atStop === "freeze") process.kill(bundle.evidence().runnerPid!, "SIGSTOP");
@@ -137,6 +145,7 @@ async function withRun(firstTurn: FirstTurn, provider: "codex" | "pi_rpc", body:
       killRunner: () => { process.kill(bundle.evidence().runnerPid!, "SIGKILL"); },
       stopSentAt: () => stopSentAt,
       reconnect: () => { cutOff = false; },
+      thaw: () => { process.kill(bundle.evidence().runnerPid!, "SIGCONT"); },
     });
   } finally {
     await bundle.transport.close().catch(() => undefined);
@@ -230,8 +239,8 @@ it("never stops a turn the replacement's provider still runs, however long it is
   });
 }, 60_000);
 
-/** An answer the server works on for two seconds, and until the open turn was stopped meanwhile. */
-function slowAnswer() {
+/** An answer the server works on for two seconds, and until `afterStopMs` after the open turn was stopped meanwhile. */
+function slowAnswer(afterStopMs = 0) {
   let stopped!: () => void;
   const stop = new Promise<void>(resolve => { stopped = resolve; });
   const calls: string[] = [];
@@ -239,7 +248,8 @@ function slowAnswer() {
     calls, stopped,
     async answer(name: string) {
       calls.push(name);
-      await Promise.all([stop, new Promise(resolve => setTimeout(resolve, 2_000))]);
+      const lasts = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+      await Promise.all([stop.then(() => lasts(afterStopMs)), lasts(2_000)]);
     },
   };
 }
@@ -249,9 +259,9 @@ const stopIsConfirmed = (journal: () => DurablePrpControlPlane["store"]["state"]
   expect(stopsOfOpenTurn(journal()).map(command => command.status)).toEqual(["completed"]);
 }, { timeout: 20_000, interval: 20 });
 
-it("accepts a finish the server was still checking when the open turn was stopped", async () => {
-  const slow = slowAnswer();
-  await withRun("open-finish", "codex", async run => {
+it.each([["finish", "done"], ["block", "blocked"]] as const)("accepts a %s the server was still checking when the open turn was stopped, also after the limit for other calls", async (operation, disposition) => {
+  const slow = slowAnswer(800);
+  await withRun(`open-${operation}`, "codex", async run => {
     await vi.waitFor(() => expect(slow.calls).toHaveLength(1), { timeout: 20_000 });
     await stopIsConfirmed(run.journal);
     slow.stopped();
@@ -259,11 +269,11 @@ it("accepts a finish the server was still checking when the open turn was stoppe
     expect(run.diagnostics.some(message => message.includes(ACCOUNTING_FAILED))).toBe(true);
     expect(run.events.map(event => event.eventType).filter(type => ["run.result.proposed", "turn.completed", "turn.failed"].includes(type)))
       .toEqual(["run.result.proposed", "turn.completed"]);
-    expect(completed).toMatchObject({ turnId: "late-turn-1", result: { summary: "Result of late-turn-1." }, terminal: { runTerminalState: "succeeded" } });
+    expect(completed).toMatchObject({ turnId: "late-turn-1", result: { reportedWorkDisposition: disposition, summary: "Result of late-turn-1." } });
     // Finished work is not started again.
-    expect(slow.calls).toEqual(["finish"]);
+    expect(slow.calls).toEqual([operation]);
     expect(await run.provider()).toMatchObject({ processes: 1, turns: { "late-turn-1": "completed" } });
-  }, { tools: { completionFeedback: async () => { await slow.answer("finish"); return "Accepted."; } } });
+  }, { bounds: { answerMs: 300 }, tools: { completionFeedback: async () => { await slow.answer(operation); return "Accepted."; } } });
 }, 60_000);
 
 it("ends the open turn after the answer of a tool the server was still working on", async () => {
@@ -340,4 +350,24 @@ it.each([
     await expect(run.completion).rejects.toThrow("a replaced runner left its turn open and it could not be ended: the runner did not answer in time");
     expect(stopsOfOpenTurn(run.journal()).map(command => command.status)).toEqual(["pending"]);
   }, options);
+}, 60_000);
+
+it("gives a provider that still runs its answer when the Runner is slow to say that it has one", async () => {
+  let answered!: () => void;
+  const answer = new Promise<void>(resolve => { answered = resolve; });
+  const calls: string[] = [];
+  await withRun("live-step", "codex", async run => {
+    await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 20_000 });
+    run.killRunner();
+    const question = () => run.journal().commands.find(command => command.type === "session.snapshot");
+    await vi.waitFor(() => expect(question()).toBeDefined(), { timeout: 20_000 });
+    answered();
+    await vi.waitFor(() => expect(run.journal().commands.filter(command => command.type === "semantic_tool.result")).toHaveLength(1), { timeout: 5_000 });
+    expect(question()).toMatchObject({ status: "pending" });
+    run.thaw();
+    expect(await run.completion).toMatchObject({ turnId: "late-turn-1", terminal: { runTerminalState: "succeeded" } });
+    expect(calls).toEqual(["record_step"]);
+    expect(stopsOfOpenTurn(run.journal())).toEqual([]);
+  }, { freezeAtQuestion: true, bounds: { questionMs: 500 },
+    tools: { ...recordStep, dynamicToolHandler: async call => { calls.push(call.tool); await answer; return { recorded: true }; } } });
 }, 60_000);
