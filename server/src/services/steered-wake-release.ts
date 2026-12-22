@@ -123,7 +123,7 @@ export async function releaseSteer(tx: Tx, input: { companyId: string; runId: st
   const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload,
     key: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
-  // One ended turn gets one next turn: a plain chat message joins `into`, the first wake that turn gave back.
+  // A failed turn gets one next turn: a plain chat message joins `into`, the first wake that turn gave back.
   if (input.into && wake?.key?.startsWith("conversation-comment:")) return releaseSteer(tx, { ...input, queueId: input.into, into: null });
   if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) return null;
   // The wake takes the message back, in order. A wake that still waits (a merged wake that kept an older message when this one was steered out of it) keeps its pending messages; a cancelled
@@ -362,8 +362,8 @@ export async function settleHeldOnAnswer(tx: Tx, input: { companyId: string; car
  * An exact reply receipt or a presented final must name the message. A progress note is never an answer.
  *
  * For each acknowledged message that is not covered, its cancelled wake is released ONCE: the wake goes back to `deferred_issue_execution` and the release drain that follows the run's end
- * promotes it as any deferred wake, in the kept conversation (the next run reads the session, including the cut turn's tool results). Plain chat messages of the turn,
- * its owed opening included, share the first wake given back. The run records the release (`steeredWakeReleases`), so a second end of the same run releases nothing.
+ * promotes it as any deferred wake, in the kept conversation (the next run reads the session, including the cut turn's tool results). Plain chat messages of a failed
+ * turn, its owed opening included, share the first wake given back. The run records the release (`steeredWakeReleases`), so a second end of the same run releases nothing.
  *
  * Input that the turn's own card took up is not released: an answered card covers it, and a card that still waits holds it
  * (`cardHolds`) until it is answered or closes unanswered (restoreHeldOnClosedCards). Returns the comment ids released or restored.
@@ -372,7 +372,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
   const now = input.now ?? new Date();
   return db.transaction(async tx => {
     const [run] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-      contextSnapshot: heartbeatRuns.contextSnapshot })
+      contextSnapshot: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status })
       // NO KEY UPDATE, the lock an update of this row takes: it orders this run's ends and closes, and lets a card's answer, which holds the card,
       // still insert rows that point at this run (their key check takes KEY SHARE). FOR UPDATE would wait on that answer while it waits on us.
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
@@ -437,7 +437,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       }
       const wakeId = await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId: ack.queueId, commentId: ack.commentId, now, into: turnWakeId });
       if (!wakeId) continue;
-      turnWakeId ??= wakeId;
+      if (["failed", "timed_out", "interrupted"].includes(run.status)) turnWakeId ??= wakeId;
       released[ack.commentId] = { wakeId, at: now.toISOString() };
       done.push(ack.commentId);
     }
