@@ -9,6 +9,12 @@ on:
       - server/src/sentry*.ts
       - server/src/peer-version-check.ts
       - server/src/__tests__/*sentry*.test.ts
+      - server/src/__tests__/private-work-switch-sentry.fork.integration.ts
+      - server/src/__tests__/helpers/private-work-switch.ts
+      - server/vitest.private-work-sentry.config.ts
+      - server/src/middleware/error-handler.ts
+      - server/src/middleware/http-log-policy.ts
+      - server/src/services/new-private-root.ts
   push:
     branches: [master]
     paths:
@@ -17,6 +23,12 @@ on:
       - server/src/sentry*.ts
       - server/src/peer-version-check.ts
       - server/src/__tests__/*sentry*.test.ts
+      - server/src/__tests__/private-work-switch-sentry.fork.integration.ts
+      - server/src/__tests__/helpers/private-work-switch.ts
+      - server/vitest.private-work-sentry.config.ts
+      - server/src/middleware/error-handler.ts
+      - server/src/middleware/http-log-policy.ts
+      - server/src/services/new-private-root.ts
 
 permissions:
   contents: read
@@ -75,3 +87,47 @@ jobs:
           NODE_PATH: ${{ runner.temp }}/sentry-contract-sdk/node_modules
           PAPERCLIP_REQUIRE_SENTRY_TEST_SDK: "1"
         run: pnpm --filter @paperclipai/server exec vitest run src/__tests__/run-failure-sentry-real-sdk.test.ts src/__tests__/sentry-dynamic-import-provenance.test.ts
+
+  private-work-sentry:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'ready_for_review' && !github.event.pull_request.draft) ||
+      startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+      startsWith(github.event.pull_request.head.ref, 'ci-tip/')
+    name: Private work in crash reports
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6
+        with:
+          version: 9.15.4
+
+      - uses: ./.github/actions/setup-ci-dependencies
+
+      - name: Build the runner and plugin SDK
+        run: |
+          pnpm --filter @paperclipai/plugin-sdk build
+          pnpm --filter @paperclipai/paperclip-runner run build:typescript
+
+      - name: Install the audited optional SDK outside the workspace
+        shell: bash
+        run: |
+          sentry_version=$(node -p 'require("./server/package.json").peerDependencies["@sentry/node"]')
+          npm install --prefix "$RUNNER_TEMP/sentry-contract-sdk" --ignore-scripts --no-audit --no-fund --package-lock=false "@sentry/node@$sentry_version"
+          mkdir -p server/node_modules/@sentry
+          ln -s "$RUNNER_TEMP/sentry-contract-sdk/node_modules/@sentry/node" server/node_modules/@sentry/node
+
+      - name: Check the server's crash report on loopback
+        run: pnpm --filter @paperclipai/server exec vitest run --config vitest.private-work-sentry.config.ts --maxWorkers=1

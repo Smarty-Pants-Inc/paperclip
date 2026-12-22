@@ -3,6 +3,8 @@ import { assertSupportSessionMayMintCredentials, isCloudSupportSession, SUPPORT_
 import { Router, type Request, type Response } from "express";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { JsonRpcCallError, readHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
+import { newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { agents, companies, toolApplications, toolCallEvents, toolConnections, toolInvocations, toolRuntimeSlots } from "@paperclipai/db";
 import {
   humanizeConnectionDisplayName,
@@ -23,7 +25,7 @@ import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
 import { readCallTextVisibility, withheldSummary, withheldText } from "../services/tool-access/activity/call-text-visibility.js";
 import { TOOL_CALL_REFUSAL_REASON_CODES } from "../services/tool-call-refusals.js";
-import { logger } from "../middleware/logger.js";
+import { logger, logPluginMessage } from "../middleware/logger.js";
 
 const TOOL_ACTIVITY_EVENT_TYPES = [
   "call_completed",
@@ -427,7 +429,12 @@ function sendGatewayError(res: import("express").Response, err: unknown) {
     res.status(err.status).json({ error: err.message, ...details });
     return;
   }
-  logger.error({ err }, "Tool gateway request failed");
+  if (readHostCallPolicyRefusal(err) === "settings_operator_managed" && newPrivateRootsDisabled()) {
+    res.status(403).json({ code: "settings_operator_managed", message: "This action is disabled by the hosting operator." });
+    return;
+  }
+  if (err instanceof JsonRpcCallError) logPluginMessage(logger, { err }, "Tool gateway request failed");
+  else logger.error({ err }, "Tool gateway request failed");
   res.status(500).json({ error: "Internal server error" });
 }
 
