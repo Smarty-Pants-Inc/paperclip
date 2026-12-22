@@ -10,7 +10,7 @@ import type {
 
 // Fork: a sandbox provider's edge can shut out every new connection from this server for about 65 s at a time (HTTP
 // 429, or a refused or held dial). A start waits past one whole shut-out instead of giving up inside it; the Runner's
-// one-use bootstrap ticket lives longer than this wait (RUNNER_LAUNCH_TICKET_TTL_MS).
+// one-use bootstrap ticket lives longer than this wait there (longestBootstrapTicketTtlMs).
 const DEFAULT_STARTUP_DEADLINE_MS = 120_000;
 const DEFAULT_RECOVERY_GRACE_MS = REMOTE_RUNNER_RECONNECT_GRACE_MS;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;

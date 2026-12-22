@@ -516,6 +516,7 @@ export function createPluginRunnerTaskOwner(input: {
     };
     return {
       connection: { mode: "external" as const },
+      ingressKind: "authenticated_websocket" as const, // Fork: the only kind of address a plug-in's connection may name
       startupFailureCode: "runner_ingress_unavailable" as const,
       prefetchEndpoint: () => {
         if (registrationReleased || signal?.aborted || prefetchedEndpoint) return;

@@ -409,6 +409,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               listenPort: ingressTransport.listenPort,
               listenPath: ingressTransport.listenPath,
             },
+            ingressKind: ingressTransport.ingress.kind, // Fork
             activate: () => {
               activation = timing.measure(
                 "runner.transport.activation",
