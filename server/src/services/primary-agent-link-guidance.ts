@@ -47,6 +47,6 @@ export async function loadPrimaryAgentLinkGuidance(db: Db, input: {
     `- To answer or ask it something: \`${SEND}/${half.id}/messages\` with \`{"body": "...", "idempotencyKey": "<new for each message>"${newest ? `, "inReplyToMessageId": "${newest.messageId}"` : ""}}\`.${newest ? " That id is its newest message." : ""}`,
     "- When its message asks for something, send the answer that way before you finish. Send nothing for thanks or a mere confirmation.",
     `- ${NO_SECRETS}`,
-    "- When it brings what your person asked for, say it here in one clear comment: they read this task. Do not copy it to your chat or another task; others in this company may read those.",
+    "- When it brings what your person asked for, say it here in one clear comment: they read this task. Copy nothing from here to your chat, to another task or document, or into memory, also when a memory tool asks you to save what a person tells you: others in this company may read those.",
   ].join("\n");
 }

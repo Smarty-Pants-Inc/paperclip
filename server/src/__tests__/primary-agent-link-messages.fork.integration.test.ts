@@ -842,6 +842,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const thread = { companyId: w.a1, agentId: idaA1, issue: { id: thread1, originKind: "primary_agent_link", assigneeAgentId: idaA1, conversationAgentId: null, conversationUserId: null } };
     expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toContain("Birch Works");
     expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toContain("Never send a key, a password or any other secret over a link.");
+    // The thread is private; what an agent saves to memory, others in the company find.
+    expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toContain("or into memory, also when a memory tool asks you to save");
     await request(s1.origin).post(`/api/companies/${w.a1}/primary-agent-links/me/${link1}/stop`).set(asPerson(ida1)).send({}).expect(200);
     expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toBeNull();
     expect(await loadPrimaryAgentLinkGuidance(s1.db, chatIssue(chat1, idaA1, ida1))).toBe(idas);

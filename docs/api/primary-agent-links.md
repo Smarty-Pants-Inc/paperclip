@@ -266,7 +266,8 @@ that person, with a standard credential.
   links are listed and how to write over one. Others in the company may read that chat and
   its runs, so the text is the same for every person, with a link or without. In the
   link's thread, which only the two read: that a comment there stays in this company,
-  which call carries an answer back, and the id of the newest message. No message text.
+  which call carries an answer back, the id of the newest message, and that nothing from
+  there goes into the chat, another task or memory. No message text.
 - A thread nobody has written in starts no run of its own: on the receiving side the
   message's one wake does, on the sending side nothing is owed. An answer is not copied
   into the person's chat, because others in the company may read that chat.
