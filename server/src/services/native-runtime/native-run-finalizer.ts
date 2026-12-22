@@ -81,6 +81,7 @@ import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@paperclipai/
 import {
   arbitrateNativeStatus,
   NATIVE_RESPONSE_WAKE_WAITING_REASON,
+  NATIVE_RUN_FAILED_CONTINUED_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   nativeFinishRefusedContinuationKey,
   supersedeHandedOffDecision,
@@ -2212,8 +2213,8 @@ export async function finalizeNativeRun(input: {
       hasPendingChildCompletion,
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
-      // The first flag from OpenAI continues once, like any failed turn. A second one, or any other refusal, stops the task.
-      providerPolicyRefused: policyRefusal && (failedTurnContinuationUsed || !isOpenAiFlagRefusal(providerExplanation)),
+      providerPolicyRefused: policyRefusal,
+      providerFlagged: policyRefusal && isOpenAiFlagRefusal(providerExplanation),
       providerFailureSuperseded: (providerFailure?.errorCode === "native_provider_overloaded" || policyRefusal) && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
       toolCallLimitStopped: capSequence !== null,
@@ -2474,6 +2475,8 @@ export async function finalizeNativeRun(input: {
           : undefined,
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
           || decision.reasonCode === PROVIDER_POLICY_REFUSAL
+          // A refused turn that continues is OpenAI's first flag. It takes the same locked owner check as the refusal.
+          || (policyRefusal && decision.reasonCode === NATIVE_RUN_FAILED_CONTINUED_REASON)
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
           || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED

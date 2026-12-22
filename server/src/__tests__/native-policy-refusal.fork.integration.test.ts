@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
-  issues, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
+  issues, issueTreeHolds, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
 import { attentionService } from "../services/attention.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
@@ -42,7 +42,11 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
   const fixture = nativeRestartFixture();
   const continues = ["after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage",
     "ordinary", "overload", "other turn", "flag"] as const;
-  it.each(["policy", "zero output", "earlier turn", ...continues, "model", "new owner", "board block", "Stop", "flag again"] as const)("commits one decision: %s", async scenario => {
+  // A first flag never starts work on a task that something else holds, or that another run has taken over.
+  const heldFlags = { "flag, blocked": "blocked", "flag, backlog": "backlog", "flag, in review": "in_review",
+    "flag, paused": "in_progress", "flag, taken over": "in_progress" } as const;
+  const heldNames = Object.keys(heldFlags) as (keyof typeof heldFlags)[];
+  it.each(["policy", "zero output", "earlier turn", ...continues, "model", "new owner", "board block", "Stop", "flag again", ...heldNames] as const)("commits one decision: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const { db, issueId, runId, native, preparedProfile } = await fixture.seedRun(randomUUID());
     const userId = randomUUID();
@@ -76,7 +80,7 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       completionContractSha256: contract!.canonicalSha256, sourceInstanceId, controlPlaneSourceInstanceId: randomUUID() });
     await port.openRun({ identity, backendKind: "runner", sourceInstanceId });
     const error = scenario === "ordinary" || scenario === "overload" || scenario === "model" || scenario === "flag" ? failures[scenario]
-      : scenario === "flag again" ? failures.flag : failures.policy;
+      : scenario.startsWith("flag") ? failures.flag : failures.policy;
     let sourceSeq = 0;
     const append = async (eventType: PrpEvent["eventType"], payload: Record<string, unknown>,
       eventTurn = scenario === "other turn" ? "other" : turnId) => {
@@ -125,6 +129,22 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       expect(await admitPersonStop(db, running!, { pressedAt: new Date().toISOString(), userId, requestId: null }))
         .toMatchObject({ kind: "finalization" });
     }
+    const heldStatus = heldNames.some(name => name === scenario) ? heldFlags[scenario as keyof typeof heldFlags] : null;
+    if (heldStatus && heldStatus !== "in_progress") {
+      await db.update(issues).set({ status: heldStatus, ...(heldStatus === "blocked" ? { unblockDescriptor: board } : {}) }).where(eq(issues.id, issueId));
+    }
+    if (scenario === "flag, paused") await db.insert(issueTreeHolds).values({ companyId, rootIssueId: issueId, mode: "pause", status: "active" });
+    if (scenario === "flag, taken over") {
+      // Another run claims the task after the finalizer read it and before the locked decision. Its claim changes no status version.
+      const successor = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: successor, companyId, agentId, status: "queued", contextSnapshot: { issueId, taskId: issueId } });
+      const trigger = `taken_over_${successor.replaceAll("-", "")}`;
+      await db.execute(sql.raw(`create function ${trigger}() returns trigger language plpgsql as $$begin
+        update issues set execution_run_id = '${successor}' where id = '${issueId}';
+        return NEW; end $$`));
+      await db.execute(sql.raw(`create trigger ${trigger} after update of phase on native_run_finalizations for each row
+        when (NEW.run_id = '${runId}' and NEW.phase = 'arbitrating') execute function ${trigger}()`));
+    }
     for (let pass = 0; pass < 2; pass++) await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     if (scenario !== "other turn") expect(run!.resultJson?.providerFailure).toMatchObject(error.providerFailure);
@@ -147,6 +167,12 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       return;
     }
     expect.soft(retries.map(row => row.reason)).toEqual([]);
+    if (heldStatus) {
+      expect.soft(decision.reasonCode).toBe(scenario === "flag, taken over" ? "provider_failure_authority_superseded" : "provider_policy_refusal");
+      // A paused task that is in progress gets the refusal's block, like any other typed refusal.
+      if (scenario !== "flag, paused") expect(task).toMatchObject({ status: heldStatus, unblockDescriptor: heldStatus === "blocked" ? board : null });
+      return;
+    }
     if (scenario === "new owner" || scenario === "Stop" || scenario === "board block") {
       expect(task).toMatchObject(scenario === "board block" ? { status: "blocked", unblockDescriptor: board }
         : { status: "in_progress", assigneeUserId: scenario === "new owner" ? userId : null, unblockDescriptor: null });
