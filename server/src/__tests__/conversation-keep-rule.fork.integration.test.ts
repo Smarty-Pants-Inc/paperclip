@@ -134,7 +134,7 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
     ["another person with the note of a connection of their own", noted("ann"), noted("ben"), { kept: false, reason: PERSON }],
     ["another person, where nothing differs", { person: "ann" }, { person: "ben" }, { kept: true }],
     ["another person, and a setting of the agent changed", { person: "ann" }, { person: "ben", env: { A: "1" } }, { kept: false, reason: PERSON }],
-    ["the same person, whose last turn followed somebody else's", { person: "ann", openedAs: ["ben", "ann"] }, { person: "ann", env: { A: "1" } }, { kept: true, reason: null }],
+    ["the same person, whose last turn followed somebody else's", { person: "ann", openedAs: ["ben", "ann"] }, { person: "ann", config: { maxTurns: 3 } }, { kept: true, reason: null }],
     ["somebody else, whose own turn stood before the last one", { person: "ann", openedAs: ["ben", "ann"] }, { person: "ben", env: { A: "1" } }, { kept: false, reason: PERSON }],
     ["the same person, whose last turn followed somebody else's and was steered by them", { person: "ann", openedAs: ["ben", "ann"], steeredBy: ["ben"] }, { person: "ann", env: { A: "1" } }, { kept: false, reason: PERSON }],
     ["the same person after somebody else had steered the last turn", { person: "ann", steeredBy: ["ben", "ann"] }, { person: "ann", env: { A: "1" } }, { kept: false, reason: PERSON }],
