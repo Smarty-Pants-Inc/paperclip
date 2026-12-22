@@ -337,6 +337,8 @@ export interface WorkerHostCallContext {
   providerSpanBudget?: { remaining: number };
   invocationScope?: PluginInvocationScope | null;
   invalidInvocationScope?: boolean;
+  /** The run and company of the `environmentAcquireLease` call this message comes from. Read from the host's own record. */
+  acquiringRun?: { companyId: string; runId: string };
   /**
    * The W3C `traceparent` the host minted for the echoed invocation. The host
    * recovers it from its own invocation record, not from the worker, so a worker

@@ -57,6 +57,8 @@ const entriesByRunId = new Map<string, RunStartupEntry>();
 /** Plugin task operations in flight, by plugin and task: the only time a plugin may report. */
 const pluginWindows = new Map<string, { runId: string; open: number }>();
 const windowKey = (pluginId: string, taskId: string) => `${pluginId}\u0000${taskId}`;
+/** The same for acquire calls in flight, by either id of the call. A report must also come from inside a call for that run. */
+const acquireWindows: typeof pluginWindows = new Map();
 
 function shownStage(entry: RunStartupEntry): RunStartupStage | null {
   return entry.stage === null ? null : entry.pluginStage ?? entry.stage;
@@ -161,19 +163,23 @@ export function finishRunStartupStages(runId: string) {
  * function when the operation returns; the run's own stage then shows again.
  */
 export function openPluginStartupWindow(pluginId: string, taskId: string, runId: string): () => void {
+  return openWindow(pluginWindows, pluginId, taskId, runId);
+}
+
+function openWindow(windows: typeof pluginWindows, pluginId: string, taskId: string, runId: string): () => void {
   const key = windowKey(pluginId, taskId);
-  const slot = pluginWindows.get(key);
+  const slot = windows.get(key);
   if (slot && slot.runId === runId) slot.open += 1;
-  else pluginWindows.set(key, { runId, open: 1 });
+  else windows.set(key, { runId, open: 1 });
   let closed = false;
   return () => {
     if (closed) return;
     closed = true;
-    const current = pluginWindows.get(key);
+    const current = windows.get(key);
     if (!current || current.runId !== runId) return;
     current.open -= 1;
     if (current.open > 0) return;
-    pluginWindows.delete(key);
+    windows.delete(key);
     const entry = entriesByRunId.get(runId);
     if (!entry || entry.pluginStage === null) return;
     const shown = shownStage(entry);
@@ -188,16 +194,18 @@ export function openPluginStartupWindow(pluginId: string, taskId: string, runId:
  * environmentAcquireLease call for a run. An acquire call has no task id, so a
  * plugin may name either the call's runId or its creationOperationId; both
  * windows point at the same run and close together. Login allocations and
- * ad-hoc calls without a run never get a window.
+ * ad-hoc calls without a run never get a window. One plugin process serves
+ * many acquisitions at once, so the ids alone don't admit a report: see
+ * `reportPluginStartupStage`.
  */
 export function openPluginAcquireStartupWindow(
   pluginId: string,
   call: { runId: string | null; creationOperationId: string | null; purpose?: "run" | "login" },
 ): () => void {
   if (!call.runId || call.purpose === "login") return () => {};
-  const closers = [openPluginStartupWindow(pluginId, call.runId, call.runId)];
+  const closers = [openWindow(acquireWindows, pluginId, call.runId, call.runId)];
   if (call.creationOperationId && call.creationOperationId !== call.runId) {
-    closers.push(openPluginStartupWindow(pluginId, call.creationOperationId, call.runId));
+    closers.push(openWindow(acquireWindows, pluginId, call.creationOperationId, call.runId));
   }
   let closed = false;
   return () => {
@@ -210,13 +218,19 @@ export function openPluginAcquireStartupWindow(
 /**
  * A plugin reports the stage of its task. Accepted only inside an open window
  * for that plugin and task, and only before the run's agent turn starts.
+ *
+ * For an acquire call the report must also come from inside a call for the
+ * same run and company. `acquiringRun` is the host's own record of the call
+ * the report arrived from; the plugin can't set it.
  */
-export function reportPluginStartupStage(pluginId: string, taskId: string, stage: RunStartupStage): boolean {
+export function reportPluginStartupStage(pluginId: string, taskId: string, stage: RunStartupStage,
+  acquiringRun?: { companyId: string; runId: string }): boolean {
   if (!STAGE_ORDER.has(stage)) return false;
-  const slot = pluginWindows.get(windowKey(pluginId, taskId));
+  const key = windowKey(pluginId, taskId), acquire = acquireWindows.get(key);
+  const slot = pluginWindows.get(key) ?? (acquire && acquire.runId === acquiringRun?.runId ? acquire : undefined);
   if (!slot) return false;
   const entry = entriesByRunId.get(slot.runId);
-  if (!entry || entry.stage === null) return false;
+  if (!entry || entry.stage === null || (slot === acquire && entry.companyId !== acquiringRun?.companyId)) return false;
   const shown = shownStage(entry);
   entry.pluginStage = stage;
   entry.updatedAt = new Date();
@@ -250,4 +264,5 @@ export function clearRunStartupStage(runId: string) {
 export function clearAllRunStartupStages() {
   entriesByRunId.clear();
   pluginWindows.clear();
+  acquireWindows.clear();
 }

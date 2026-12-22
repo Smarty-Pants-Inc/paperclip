@@ -808,6 +808,12 @@ export interface PluginEnvironmentTasksClient {
    * When it returns, the host's own stage for the run shows again. The host
    * ignores a report outside such an operation, for another plugin's task, or
    * after the run's agent turn has started. It never fails the operation.
+   *
+   * It also works while `onEnvironmentAcquireLease` is open for a run. That
+   * call has no task yet, so `taskId` is its `runId` or its
+   * `creationOperationId`. The host accepts such a report only from inside that
+   * same call: one made in another run's acquisition, or after the call
+   * returned, is ignored.
    */
   reportStartupStage(input: { taskId: string; stage: RunStartupStage }): Promise<void>;
 }

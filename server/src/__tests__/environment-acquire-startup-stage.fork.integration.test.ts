@@ -211,16 +211,8 @@ databaseSuite("a plugin reports Waiting for a clean sandbox during environment a
     scenarios.clear();
   });
 
-  afterEach(async () => {
-    clearAllRunStartupStages();
-    await db.delete(sandboxCreationOperations);
-    await db.delete(environmentLeases);
-    await db.delete(heartbeatRuns);
-    await db.delete(issues);
-    await db.delete(environments);
-    await db.delete(agents);
-    await db.delete(companies);
-  });
+  // Every case has its own company; the database goes with the suite.
+  afterEach(() => clearAllRunStartupStages());
 
   afterAll(async () => {
     clearAllRunStartupStages();
@@ -233,13 +225,13 @@ databaseSuite("a plugin reports Waiting for a clean sandbox during environment a
     await stopDb?.();
   });
 
-  async function seedRun(kind: "sandbox" | "plugin", token: string, extra: Record<string, unknown> = {}) {
-    const companyId = randomUUID();
+  async function seedRun(kind: "sandbox" | "plugin", token: string, extra: Record<string, unknown> = {}, existingCompanyId?: string) {
+    const companyId = existingCompanyId ?? randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
     const runId = randomUUID();
     const environmentId = randomUUID();
-    await db.insert(companies).values({
+    if (!existingCompanyId) await db.insert(companies).values({
       id: companyId,
       name: `Acquire stage tenant ${companyId.slice(0, 8)}`,
       issuePrefix: `AS${companyId.slice(0, 8).replace(/-/g, "").toUpperCase()}`,
@@ -392,30 +384,39 @@ databaseSuite("a plugin reports Waiting for a clean sandbox during environment a
     60_000,
   );
 
-  it("ignores a report for another run while the acquire is open", async () => {
-    const token = randomUUID();
-    const scenario = scenarioFor(token);
-    const otherRunId = randomUUID();
-    const seeded = await seedRun("plugin", token, { reportTaskId: otherRunId, stage: "waiting_for_sandbox" });
-    const live = trackStages(seeded.companyId);
-    beginRunStartupStages({ id: seeded.runId, companyId: seeded.companyId, agentId: seeded.agentId, issueId: seeded.issueId });
-    beginRunStartupStages({ id: otherRunId, companyId: seeded.companyId, agentId: seeded.agentId, issueId: seeded.issueId });
-    const prepare = createRunPreparationTiming(seeded.runId);
+  it.each([
+    ["run", "the same company"], ["operation", "the same company"], ["run", "another company"], ["operation", "another company"],
+  ] as const)("ignores a report that one open acquire makes for another (%s identifier, %s)", async (identifier, where) => {
+    const waitingToken = randomUUID(), reportingToken = randomUUID();
+    const waitingScenario = scenarioFor(waitingToken), reportingScenario = scenarioFor(reportingToken);
+    const waiting = await seedRun("sandbox", waitingToken);
+    const live = trackStages(waiting.companyId);
+    beginRunStartupStages({ id: waiting.runId, companyId: waiting.companyId, agentId: waiting.agentId, issueId: waiting.issueId });
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
-    const acquire = prepare("workspace_environment_acquire", () => runtime.acquireRunLease(acquireInput(seeded)));
+    const waitingAcquire = createRunPreparationTiming(waiting.runId)("workspace_environment_acquire", () => runtime.acquireRunLease(acquireInput(waiting)));
+    let reportingAcquire: Promise<unknown> = Promise.resolve();
     try {
-      await scenario.entered.promise;
-      expect(getRunStartupStage(seeded.runId)?.stage).toBe("starting_environment");
-      expect(getRunStartupStage(otherRunId)?.stage).toBe("getting_ready");
-      expect(live.forRun(seeded.runId)).not.toContain("waiting_for_sandbox");
-      expect(live.forRun(otherRunId)).not.toContain("waiting_for_sandbox");
-      scenario.reply.resolve({ ok: true, providerLeaseId: `lease-${token}` });
-      await acquire;
-      expect(getRunStartupStage(seeded.runId)?.stage).toBe("starting_environment");
-      expect(live.forRun(seeded.runId)).not.toContain("waiting_for_sandbox");
+      // Both acquire calls are open in the one plugin process, and the second one names the first one's run.
+      await waitingScenario.entered.promise;
+      const call = waitingScenario.request as { runId: string; creationOperationId: string };
+      expect(call).toEqual(expect.objectContaining({ runId: waiting.runId, creationOperationId: expect.any(String) }));
+      const reporting = await seedRun("sandbox", reportingToken, { reportTaskId: identifier === "run" ? call.runId : call.creationOperationId },
+        where === "the same company" ? waiting.companyId : undefined);
+      beginRunStartupStages({ id: reporting.runId, companyId: reporting.companyId, agentId: reporting.agentId, issueId: reporting.issueId });
+      reportingAcquire = createRunPreparationTiming(reporting.runId)("workspace_environment_acquire", () => runtime.acquireRunLease(acquireInput(reporting)));
+      await reportingScenario.entered.promise;
+      expect(getRunStartupStage(waiting.runId)?.stage).toBe("starting_environment");
+      expect(getRunStartupStage(reporting.runId)?.stage).toBe("starting_environment");
+      reportingScenario.reply.resolve({ ok: true, providerLeaseId: `lease-${reportingToken}` });
+      await reportingAcquire;
+      expect(getRunStartupStage(waiting.runId)?.stage).toBe("starting_environment");
+      waitingScenario.reply.resolve({ ok: true, providerLeaseId: `lease-${waitingToken}` });
+      await waitingAcquire;
+      expect(live.all.map(entry => entry.stage)).not.toContain("waiting_for_sandbox");
     } finally {
-      scenario.reply.resolve({ ok: true, providerLeaseId: `lease-${token}` });
-      await acquire.catch(() => undefined);
+      reportingScenario.reply.resolve({ ok: true, providerLeaseId: `lease-${reportingToken}` });
+      waitingScenario.reply.resolve({ ok: true, providerLeaseId: `lease-${waitingToken}` });
+      await Promise.allSettled([waitingAcquire, reportingAcquire]);
       live.stop();
     }
   }, 60_000);

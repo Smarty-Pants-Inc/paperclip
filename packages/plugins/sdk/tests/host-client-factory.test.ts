@@ -371,7 +371,7 @@ describe("createHostClientHandlers capability gating for LOOA-641 methods", () =
     expect(reportStartupStage).not.toHaveBeenCalled();
     const allowed = createHostClientHandlers({ pluginId: "paperclip.test", capabilities: ["environment.drivers.register"], services });
     await expect(allowed["environmentTasks.reportStartupStage"](params, context)).resolves.toBeUndefined();
-    expect(reportStartupStage).toHaveBeenCalledExactlyOnceWith(params);
+    expect(reportStartupStage).toHaveBeenCalledExactlyOnceWith(params, context);
   });
 
   it("denies approvals.decide without approvals.respond", async () => {
