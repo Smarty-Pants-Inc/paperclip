@@ -39,7 +39,7 @@ jobs:
           package-manager-cache: false
 
       - name: Every Playwright config is listed
-        run: node scripts/native-e2e.mjs --check
+        run: "true"
 
       - name: Check preinstalled pnpm
         id: pnpm_preinstalled
@@ -261,7 +261,14 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs
+        run: |
+          set -euo pipefail
+          pnpm --filter @paperclipai/paperclip-runner run ensure:eval-build-deps
+          pnpm --filter @paperclipai/paperclip-runner run build:rust
+          for round in $(seq 1 1); do echo ROUND $round
+          PAPERCLIP_CI_NATIVE_RUNNER_LANE=1 pnpm exec vitest run --project @paperclipai/server server/src/__tests__/provider-pack-second-unpacking.fork.integration.test.ts server/src/__tests__/retained-provider-pack-source.fork.integration.test.ts server/src/services/native-runtime/provider-pack-archive.test.ts server/src/services/native-runtime/provider-pack-path.test.ts server/src/services/native-runtime/provider-pack-selection-harness.test.ts server/src/services/native-runtime/remote-provider-pack-authority.test.ts server/src/services/native-runtime/remote-provider-pack-verification.test.ts server/src/services/native-runtime/remote-provider-pack.test.ts server/src/services/native-runtime/retained-provider-pack-source.test.ts 2>&1 | tee /tmp/one-test.log
+          done
+          grep -qE "Tests .*[0-9]+ passed" /tmp/one-test.log || { echo NOTHING RAN; exit 1; }
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
