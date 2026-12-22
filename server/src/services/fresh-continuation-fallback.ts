@@ -274,6 +274,45 @@ export async function nativeSessionKeepForSourceRun(db: Pick<Db, "select">, inpu
   return Boolean(run && await restartCanKeepSession(db, run));
 }
 
+// Fork: a Send may itself deliver a recorded restart, or join it before
+// claim. Check every message in the claimed opening, not the wake actor or
+// the recovery's inherited identity. A resolved card has its own wake.
+export async function restartInputChangesPerson(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; actionId: string; context: Record<string, unknown>;
+}): Promise<boolean> {
+  const { companyId, issueId, agentId, actionId, context } = input;
+  const comments = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId]
+    .filter((id): id is string => typeof id === "string" && id.length > 0))];
+  const card = context.interactionId;
+  if ((!comments.length && !card) || !isUuidLike(actionId)) return false;
+
+  const fresh = sql`${issueRecoveryActions.evidence}->'freshContinuation'`;
+  const [decision] = await db.select({ person: heartbeatRuns.responsibleUserId }).from(issueRecoveryActions)
+    .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueId}`,
+      sql`${heartbeatRuns.id} = (${fresh}->>'sourceRunId')::uuid`))
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.id, actionId),
+      sql`${fresh}->>'delivery' = 'recorded'`, sql`${fresh}->>'session' = 'kept'`,
+      or(sql`${fresh}->>'restartWithoutSavedInput' = 'true'`, sql`${fresh}->'keptCheckpoint' is not null`))).limit(1);
+  if (!decision) return false;
+  if (!decision.person || !comments.every(isUuidLike)) return true;
+  if (card) {
+    if (typeof card !== "string" || !isUuidLike(card)) return true;
+    const [answer] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+      eq(issueThreadInteractions.id, card), eq(issueThreadInteractions.resolvedByUserId, decision.person),
+      isNull(issueThreadInteractions.resolvedByAgentId), isNull(issueThreadInteractions.resolvedByRunId)));
+    if (!answer) return true;
+  }
+  if (!comments.length) return false;
+  const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, comments),
+    eq(issueComments.authorUserId, decision.person), eq(issueComments.authorType, "user"),
+    isNull(issueComments.authorAgentId), isNull(issueComments.derivedAuthorAgentId), isNull(issueComments.deletedAt)));
+  return own.length !== comments.length;
+}
+
 // Fork: the no-waiting-input decision and its delivery must see the same receipts.
 export function waitingPersonReceipt(companyId: string, issueId: string) {
   return and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),

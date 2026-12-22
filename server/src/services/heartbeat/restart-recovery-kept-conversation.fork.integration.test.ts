@@ -20,6 +20,7 @@ import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, rea
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { findNativeSessionResumeRun } from "../native-runtime/native-session-resume.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import { boardAuthService } from "../board-auth.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { createDecisionWakeOriginAgent } from "../decision-wakeup.js";
@@ -144,7 +145,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     stream: "system", level: "warn", message: "Runner is gone", seq,
     payload: { remoteRunnerRecovery: { stage: "process_verification", reason: "process_not_running", providerTurnIssued: false } } });
 
-  async function openBoard(userId: string) {
+  async function openBoard(userId: string, namedKey = false) {
     vi.stubEnv("BETTER_AUTH_SECRET", randomUUID());
     const root = join(fixture.current.runtimeRoot, agentId);
     const origin = "http://127.0.0.1:3100";
@@ -155,6 +156,10 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       authReady: true, authPublicBaseUrl: origin, companyDeletionEnabled: false, instanceId: randomUUID(),
       localPluginDir: join(root, "plugins"), managedPluginAutoInstall: [], decisionServiceOptions: { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat.wakeup) },
       betterAuthHandler: createBetterAuthHandler(auth), resolveSession: req => resolveBetterAuthSession(auth, req) });
+    if (namedKey) {
+      const { token } = await boardAuthService(db).createNamedBoardApiKey({ companyId, userId, name: "Recovery" });
+      return request.agent(api).set("Origin", origin).set("Authorization", `Bearer ${token}`);
+    }
     const password = randomUUID();
     await db.insert(authAccounts).values({ id: randomUUID(), issuer: "local:credential", accountId: userId, providerId: "credential",
       userId, password: await hashPassword(password), createdAt: new Date(), updatedAt: new Date() });
@@ -526,6 +531,71 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     await drain();
     expect(await runs(f.issueId)).toHaveLength(3);
     expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`, `thread/resume:thread-${f.prior.nativeSessionId}`]);
+  }, 60_000);
+
+  realProcessIt.each(["same person", "second person", "second person, personal accounts", "same person joins queued", "second person joins queued", "mixed authors"])(
+    "only the interrupted person's Send keeps a recorded restart: %s", async order => {
+    const mixed = order === "mixed authors";
+    const author = order.startsWith("second person") || mixed ? commenter : owner;
+    const keep = author === owner;
+    if (order === "second person, personal accounts") {
+      const accounts = aiConnectionService(db);
+      for (const person of [owner, commenter]) {
+        const key = `personal-fixture-${randomUUID()}`;
+        const saved = await accounts.save(companyId, person, { provider: "openai", method: "api_key", ownership: "personal",
+          name: "Personal", apiKey: key, agentIds: [], allAgents: true }, key);
+        await accounts.setDefault(companyId, person, saved.grantId);
+        if (person === owner) grantId = saved.grantId;
+        else expect(saved.grantId).not.toBe(grantId);
+      }
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 },
+        aiConnection: { provider: "openai", method: "api_key", mode: "responsible_user" } } })
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    }
+    const f = await interrupted({ actor: owner, writer: owner, hold: true });
+    expect(f.prior.contextSnapshot?.aiConnection).toMatchObject({ grantId });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const browser = await openBoard(author, true);
+    const release = await occupySlot();
+    const queued = order.endsWith("joins queued");
+    if (queued) await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const waiting = (await runs(f.issueId)).at(-1)!;
+    if (queued) expect(waiting.status).toBe("queued");
+    const text = "Check the bronze ledger once.";
+    const sent = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: text }).expect(201);
+    expect(sent.body.authorUserId).toBe(author);
+    await waitForCondition("the signed-in message reaches the queue", async () => (await taskWakes(f.issueId))
+      .some(w => w.payload?.commentId === sent.body.id && w.runId != null));
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier).toMatchObject({ status: "queued", retryOfRunId: f.runId });
+    if (queued) expect(carrier.id).toBe(waiting.id);
+    if (mixed) {
+      // The last author matches. Checking just that one would miss the earlier Send.
+      const same = await openBoard(owner, true);
+      const later = await same.post(`/api/issues/${f.issueId}/comments`).send({ body: "Also check the dates." }).expect(201);
+      await waitForCondition("both messages are in the opening", async () => {
+        const ids = (await runs(f.issueId)).find(row => row.id === carrier.id)?.contextSnapshot?.wakeCommentIds;
+        return Array.isArray(ids) && ids.includes(sent.body.id) && ids.includes(later.body.id);
+      });
+    }
+    await release();
+    await drain();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drain();
+    const delivered = await db.select({ id: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+      sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`));
+    expect(delivered).toEqual([{ id: carrier.id }]);
+    const all = await runs(f.issueId);
+    expect(all).toHaveLength(3);
+    const next = all.at(-1)!;
+    // Recovery still acts for the interrupted person, not the author of the new message.
+    expect(next).toMatchObject({ status: "succeeded", responsibleUserId: owner,
+      contextSnapshot: { aiConnection: { sessionIdentity: expect.stringContaining(`${grantId}:${owner}:`) } } });
+    expect(next.nativeSessionId === f.prior.nativeSessionId).toBe(keep);
+    expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`,
+      `${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
   }, 60_000);
 
   realProcessIt.each(["same account", "different account"])(
