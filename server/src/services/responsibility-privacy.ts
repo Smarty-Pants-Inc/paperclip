@@ -1,15 +1,9 @@
-import { sql, type SQL } from "drizzle-orm";
-import { activityLog, issueComments, issueDocuments, issues } from "@paperclipai/db";
+import { and, eq, sql, type SQL } from "drizzle-orm";
+import { activityLog, heartbeatRuns, issueComments, issueDocuments, issues, type Db } from "@paperclipai/db";
+import { isUuidLike, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { textAsUuid } from "../database-id-filter.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { isCloudSupportSession, isSkillTestTaskHiddenFrom } from "./cloud-support-session.js";
-
-/**
- * Fork: a later build stores the messages between one person's primary agents in a private task of this kind, and their
- * link's acts in the activity log. This build makes neither. After a return from that build they stay as private as they
- * were: the thread between the person and the primary agent assigned to it, the acts out of every feed.
- */
-const PRIMARY_AGENT_LINK_ORIGIN_KIND = "primary_agent_link";
 
 const conversationKinds = [
   "responsibility_dashboard",
@@ -17,6 +11,7 @@ const conversationKinds = [
   "responsibility_status_update",
   "automation_conversation",
   "onboarding_chat",
+  // The private thread of a person's primary agent link: only the person and the primary agent assigned to it read it.
   PRIMARY_AGENT_LINK_ORIGIN_KIND,
 ] as const;
 export function isPersonalDashboardConversation(kind: string | null) {
@@ -32,20 +27,51 @@ export function ownerRuleCoversTask(issue: { originKind?: string | null } | null
 }
 export const ownerRuleCoversTaskCondition = sql<boolean>`${issues.originKind} is distinct from ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)}`;
 
+const contextTaskId = (key: "issueId" | "taskId") => sql`case when ${heartbeatRuns.contextSnapshot}->>${sql.raw(`'${key}'`)}
+  ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${heartbeatRuns.contextSnapshot}->>${sql.raw(`'${key}'`)})::uuid end`;
+/**
+ * Fork: the link thread a stored run works on, or null when its task is no such thread. Only a run on a link thread reads it
+ * (`linkThreadId` in responsibility-privacy.ts). A run's task stands in one of four places, asked in the order a send asks them.
+ */
+export const runLinkThreadId = sql<string | null>`(select t.id from ${issues} t where t.company_id = ${heartbeatRuns.companyId}
+  and t.id = coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}, ${contextTaskId("issueId")}, ${contextTaskId("taskId")})
+  and t.origin_kind = ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)})`;
+
+/**
+ * Fork: an agent with the link thread its stored run works on, the only one it reads; null when it names no run of its own. One
+ * read by the run's id, before the tasks are read. Asked about one task that is no such thread, it costs nothing.
+ */
+export async function withRunLinkThread(db: Pick<Db, "select">, actor: AuthorizationActor, issue?: { originKind?: string | null }): Promise<AuthorizationActor> {
+  if (actor.type !== "agent" || actor.linkThreadId !== undefined || (issue && ownerRuleCoversTask(issue))) return actor;
+  const { companyId, agentId, runId } = actor;
+  const [run] = companyId && agentId && runId && [companyId, agentId, runId].every(isUuidLike)
+    ? await db.select({ linkThreadId: runLinkThreadId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.agentId, agentId))) : [];
+  return { ...actor, linkThreadId: run?.linkThreadId ?? null };
+}
+
 export type DashboardConversationFields = {
+  id?: string | null;
   originKind?: string | null;
   originId?: string | null;
   responsibleUserId?: string | null;
   assigneeAgentId?: string | null;
 };
 
+/** Fork: a key, or an assistant connection, that acts as a person. A person's link thread opens to the person signed in, not to these. */
+export function actsForThePerson(actor: { type: string; source?: unknown }) {
+  return actor.type === "board" && ["mcp_oauth", "board_key", "cloud_control"].includes(String(actor.source ?? ""));
+}
+
 export function dashboardConversationReadable(actor: AuthorizationActor, issue: DashboardConversationFields) {
   if (isSkillTestTaskHiddenFrom(actor, issue)) return false;
   if (!isPersonalDashboardConversation(issue.originKind ?? null)) return true;
+  if (actor.inboxDelegate && !ownerRuleCoversTask(issue) && !dashboardConversationReadable(actor.inboxDelegate, issue)) return false;
   const ownerId = issue.originKind === "responsibility_dashboard" ? issue.originId : issue.responsibleUserId;
   if (!ownerId) return false;
-  if (actor.type === "board") return actor.userId === ownerId;
+  if (actor.type === "board") return actor.userId === ownerId && (ownerRuleCoversTask(issue) || !actsForThePerson(actor));
   return actor.type === "agent" && !!issue.assigneeAgentId && actor.agentId === issue.assigneeAgentId
+    && (ownerRuleCoversTask(issue) || (!!issue.id && actor.linkThreadId === issue.id))
     && (!actor.onBehalfOfUserId || actor.onBehalfOfUserId === ownerId)
     && (!actor.authorizingUserId || actor.authorizingUserId === ownerId);
 }
@@ -55,10 +81,15 @@ const personalConversationKinds = sql.join(
   sql`, `,
 );
 
-export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }) {
+export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }): SQL<boolean> {
+  if ("inboxDelegate" in actor && actor.inboxDelegate) {
+    const { inboxDelegate, ...person } = actor;
+    return sql<boolean>`(${dashboardConversationCondition(person)} and (${ownerRuleCoversTaskCondition} or ${dashboardConversationCondition(inboxDelegate)}))`;
+  }
   const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
-  const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null}`
+  const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null} and ${actsForThePerson(actor) ? ownerRuleCoversTaskCondition : sql`true`}`
     : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}
+      and ${actor.linkThreadId ? sql`(${ownerRuleCoversTaskCondition} or ${issues.id} = ${actor.linkThreadId}::uuid)` : ownerRuleCoversTaskCondition}
       and ${actor.onBehalfOfUserId ? sql`${owner} = ${actor.onBehalfOfUserId}` : sql`true`}
       and ${actor.authorizingUserId ? sql`${owner} = ${actor.authorizingUserId}` : sql`true`}` : sql`false`;
   // Strictly true or false: callers like approvalReadSqlCondition and
@@ -89,12 +120,13 @@ export function dashboardActivityCondition(userId?: string | null) {
 /** Audit entries can refer to a conversation directly, through a comment or through a document. */
 export function dashboardAuditConversationCondition(
   userId?: string | null,
-  options?: { joinedIssues?: boolean },
+  /** `actsForPerson` (fork): the reader is a key or an assistant connection of theirs, which reads no link thread. */
+  options?: { joinedIssues?: boolean; actsForPerson?: boolean },
 ) {
   const entityUuid = textAsUuid(activityLog.entityId);
   const unownedByViewer = (alias: "i") =>
     userId
-      ? sql`(case when ${sql.raw(alias)}.origin_kind = 'responsibility_dashboard' then ${sql.raw(alias)}.origin_id else ${sql.raw(alias)}.responsible_user_id end) is distinct from ${userId}`
+      ? sql`(${options?.actsForPerson ? sql`${sql.raw(alias)}.origin_kind = ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)} or ` : sql``}(case when ${sql.raw(alias)}.origin_kind = 'responsibility_dashboard' then ${sql.raw(alias)}.origin_id else ${sql.raw(alias)}.responsible_user_id end) is distinct from ${userId})`
       : sql`true`;
   const joinedUnownedByViewer = userId
     ? sql`(case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end) is distinct from ${userId}`
