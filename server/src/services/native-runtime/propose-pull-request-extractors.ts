@@ -216,7 +216,7 @@ export async function extractLocalWorkspaceGitPatch(input: {
     // Only the workspace's index tells a deleted file from one that was renamed to an ignored path or is hidden on purpose.
     if (!indexCopied && await runReadOnlyGit(
       repoDir,
-      ["diff", "--cached", "--no-ext-diff", "--find-renames", "--diff-filter=D", "--name-only", "-z", "HEAD"],
+      ["diff", "--cached", "--no-ext-diff", "--no-renames", "--diff-filter=D", "--name-only", "-z", "HEAD"],
       indexEnv,
     )) {
       throw unprocessable(
