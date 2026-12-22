@@ -26,7 +26,7 @@ async function run(command, args, env, options = {}) {
 }
 
 async function startProxy(port) {
-  const state = { drop: null, script: null, requests: [] };
+  const state = { drop: null, dropResponse: null, script: null, requests: [] };
   const server = createServer((req, res) => {
     state.requests.push(`${req.method} ${req.url}`);
     if (state.drop?.(req)) { req.socket.destroy(); return; }
@@ -36,6 +36,7 @@ async function startProxy(port) {
     const page = state.script && req.headers["sec-fetch-dest"] === "document";
     if (page) delete headers["accept-encoding"];
     const upstream = httpRequest({ host, port, method: req.method, path: req.url, headers }, async reply => {
+      if (state.dropResponse?.(req, reply)) { reply.resume(); res.destroy(); return; }
       if (!page) { res.writeHead(reply.statusCode, reply.headers); reply.pipe(res); return; }
       let html = "";
       for await (const chunk of reply) html += chunk;
@@ -127,15 +128,18 @@ test("chat seed and browser spec", { timeout: 1_200_000 }, async t => {
   await listen(decoy, "127.0.0.2", db.port);
   cleanup.push(() => decoy.close());
 
-  await t.test("the browser spec refuses ?host= before any write", async () => {
-    const value = `${db.url("open_test")}?host=127.0.0.2`;
-    const before = await count(openDb, "companies");
+  const redirected = `${db.url("open_test")}?host=127.0.0.2`;
+  async function expectNoSpecWrite(value) {
+    const before = await count(openDb, "companies"), start = open.state.requests.length, connections = decoyConnections;
     const { code, output } = await spec("cold long chat", { PAPERCLIP_CHAT_PERF_DATABASE_URL: value });
     assert.ok(code > 0);
-    assert.deepEqual({ decoyConnections, companies: await count(openDb, "companies") - before, namesSetting: output.includes("PAPERCLIP_CHAT_PERF_DATABASE_URL"),
-      printsValue: output.includes(value), printsPassword: output.includes(db.password) },
-    { decoyConnections: 0, companies: 0, namesSetting: true, printsValue: false, printsPassword: false });
-  });
+    const writes = open.state.requests.slice(start).filter(call => !/^(GET|HEAD|OPTIONS) /.test(call));
+    assert.deepEqual({ writes: writes.length, connections: decoyConnections - connections, companies: await count(openDb, "companies") - before,
+      namesSetting: output.includes("PAPERCLIP_CHAT_PERF_DATABASE_URL"), printsValue: !!value && output.includes(value), printsPassword: output.includes(db.password) },
+    { writes: 0, connections: 0, companies: 0, namesSetting: true, printsValue: false, printsPassword: false });
+  }
+  await t.test("the browser spec refuses ?host= before any write", () => expectNoSpecWrite(redirected));
+  await t.test("without a saved chat the browser spec needs a database before any write", () => expectNoSpecWrite(undefined));
 
   await t.test("a dropped seed call prints no session cookie", async () => {
     let cookie;
@@ -155,7 +159,7 @@ test("chat seed and browser spec", { timeout: 1_200_000 }, async t => {
     await forgetUser();
     const { code, output } = await seed();
     assert.equal(code, 0);
-    assert.match(output, /^chat path: \/\w+\/chats\/[\w-]+$/m);
+    assert.ok(/^chat path: \/\w+\/chats\/[\w-]+$/m.test(output), "Missing chat path");
     assert.deepEqual({ printsNotice: output.includes(notice), printsPassword: output.includes(db.password) }, { printsNotice: false, printsPassword: false });
     assert.equal(statSync(jar).mode & 0o777, 0o600);
     const cookies = readFileSync(jar, "utf8").trim().split("\n").map(line => line.split("\t"));
@@ -195,6 +199,8 @@ test("chat seed and browser spec", { timeout: 1_200_000 }, async t => {
     assert.deepEqual({ code, passed: /1 passed/.test(output), printsNotice: output.includes(notice) }, { code: 0, passed: true, printsNotice: false });
   });
 
+  await t.test("even with a saved chat the browser spec refuses ?host= before any write", () => expectNoSpecWrite(redirected));
+
   for (const title of ["cold long chat", "older comment link"]) await t.test(`a full-history read with an empty query fails "${title}"`, async () => {
     const path = `/api/issues/${JSON.parse(readFileSync(seedFile, "utf8")).issue.id}/comments?`;
     open.state.script = `fetch("${path}");`;
@@ -219,5 +225,21 @@ test("chat seed and browser spec", { timeout: 1_200_000 }, async t => {
     assert.ok(authorization?.startsWith("Bearer "), "The dropped call carried no key");
     const [{ n }] = await openDb`select count(*)::int as n from agent_api_keys where revoked_at is null`;
     assert.deepEqual({ printsKey: output.includes(authorization.slice(7)), liveKeys: n }, { printsKey: false, liveKeys: 0 });
+  });
+
+  await t.test("a lost 201 response from key creation still leaves the new key revoked", async () => {
+    const before = await count(openDb, "agent_api_keys");
+    let dropped = false;
+    open.state.dropResponse = (req, reply) => {
+      if (req.method !== "POST" || !/^\/api\/agents\/[^/]+\/keys$/.test(req.url) || reply.statusCode !== 201) return false;
+      dropped = true;
+      return true;
+    };
+    const { code, output } = await spec("live updates keep");
+    open.state.dropResponse = null;
+    const [{ live }] = await openDb`select count(*)::int as live from agent_api_keys where revoked_at is null`;
+    assert.deepEqual({ dropped, failed: code > 0, namesStep: output.includes("Create key: no response"),
+      created: await count(openDb, "agent_api_keys") - before, live },
+    { dropped: true, failed: true, namesStep: true, created: 1, live: 0 });
   });
 });

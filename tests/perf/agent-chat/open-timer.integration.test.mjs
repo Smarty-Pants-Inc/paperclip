@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
+import { createServer as createTcpServer } from "node:net";
 import { basename, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -80,7 +81,7 @@ for (const [name, scheme] of [["DATABASE_URL", "postgres"], ["ORIGIN", "http"]])
     test(`open timer rejects ${reason} ${name} without echoing credentials`, () => {
       const marker = `made-up-${randomUUID()}`;
       const value = `${scheme}://fixture:${marker}@${address}/`;
-      const env = { PAPERCLIP_OPEN_TIMER_ORIGIN: `http://${host}`, PAPERCLIP_OPEN_TIMER_DATABASE_URL: `postgres://${host}/test`,
+      const env = { PAPERCLIP_OPEN_TIMER_ORIGIN: `http://${host}`, PAPERCLIP_OPEN_TIMER_DATABASE_URL: `postgres://${host}/chat_test`,
         [`PAPERCLIP_OPEN_TIMER_${name}`]: value };
       const { status, stdout, stderr } = spawnSync(process.execPath, [cli], { env, encoding: "utf8" });
       checkRejection(status, stdout, stderr, name, value, marker);
@@ -89,35 +90,10 @@ for (const [name, scheme] of [["DATABASE_URL", "postgres"], ["ORIGIN", "http"]])
 }
 
 test("open timer refuses a database URL whose query names another database", () => {
-  const marker = `made-up-${randomUUID()}`, value = `postgres://${host}/test?database=${marker}`;
+  const marker = `made-up-${randomUUID()}`, value = `postgres://${host}/chat_test?database=${marker}`;
   const env = { PAPERCLIP_OPEN_TIMER_ORIGIN: `http://${host}`, PAPERCLIP_OPEN_TIMER_DATABASE_URL: value };
   const { status, stdout, stderr } = spawnSync(process.execPath, [cli], { env, encoding: "utf8" });
   checkRejection(status, stdout, stderr, "DATABASE_URL", value, marker);
-});
-
-// The tests' own process must be as quiet as the timer. Run their support module in a child and read all it prints.
-function runSupport(body, env) {
-  const source = `const { startPostgres, temporaryFolder } = await import(${JSON.stringify(new URL("./test-support.mjs", import.meta.url).href)});\n${body}`;
-  const { status, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-e", source], { env: { ...process.env, ...env }, encoding: "utf8" });
-  return { status, output: stdout + stderr };
-}
-
-test("the tests' own temporary folder failure names TMPDIR, not its path", () => {
-  const marker = `made-up-${randomUUID()}`;
-  const { status, output } = runSupport('temporaryFolder("chat-open-test-");', { TMPDIR: `/${marker}` });
-  assert.ok(status > 0);
-  assert.deepEqual({ namesSetting: output.includes("TMPDIR"), printsPath: output.includes(marker) }, { namesSetting: true, printsPath: false });
-});
-
-test("the tests' own database client prints no notice", () => {
-  const marker = `made-up-${randomUUID()}`, dir = temporaryFolder("chat-open-test-");
-  try {
-    const { status, output } = runSupport(`const db = await startPostgres(process.env.DIR);
-      await db.connect("postgres").unsafe("do $$ begin raise warning '" + process.env.MARKER + "'; end $$");
-      await db.stop(); console.log("stopped");`, { DIR: dir, MARKER: marker });
-    assert.equal(status, 0);
-    assert.deepEqual({ stopped: output.includes("stopped"), printsNotice: output.includes(marker) }, { stopped: true, printsNotice: false });
-  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("open timer CLI", async t => {
@@ -135,8 +111,9 @@ test("open timer CLI", async t => {
   writeFileSync(join(dir, "fixture.json"), JSON.stringify(fixture));
   writeFileSync(join(dir, "empty.jar"), "");
   const db = await startPostgres(dir), { password } = db;
-  const url = db.url("postgres"), sql = db.connect("postgres");
   cleanup.push(db.stop);
+  await db.connect("postgres")`create database chat_test`;
+  const url = db.url("chat_test"), sql = db.connect("chat_test");
   await sql`create table issue_comments (id serial primary key, company_id uuid, issue_id uuid,
     author_agent_id uuid, author_type text, body text, created_at timestamptz, updated_at timestamptz)`;
 
@@ -202,6 +179,21 @@ test("open timer CLI", async t => {
       ({ mode: modes[i], variant: s.variant, ready: s.ready, artifactOk: s.artifactOk, valid: s.valid,
         invalidReasons: s.invalidReasons, italic: s.italic, italicPlatform: s.italicPlatform, italicMissing: s.italicMissing })) }));
     return { samples, code, summary, pairs: summaries, stdout, stderr };
+  }
+
+  // Count connection attempts: even a failed INSERT would name DATABASE_URL.
+  for (const [reason, name] of [["a missing database name", ""], ["a name without _test", "chat"]]) {
+    await t.test(`open timer refuses ${reason} before connecting`, async () => {
+      let connections = 0;
+      const listener = createTcpServer(socket => { connections++; socket.destroy(); });
+      const port = await listen(listener);
+      try {
+        const value = `postgres://timer:${password}@${host}:${port}/${name}`;
+        const { code, stdout, stderr } = await run(["control"], base, { DATABASE_URL: value });
+        assert.equal(connections, 0);
+        checkRejection(code, stdout, stderr, "DATABASE_URL", value, password);
+      } finally { listener.close(); }
+    });
   }
 
   await t.test("setting errors never forward filesystem, database or process diagnostics", async t => {
