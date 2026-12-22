@@ -12,7 +12,7 @@ import {
 } from "@paperclipai/db";
 import { isUuidLike, type GitHubReviewEventContext } from "@paperclipai/shared";
 import { HttpError } from "../../../errors.js";
-import { githubBotRepositoryClient } from "../../chat-github-client.js";
+import { githubBotRepositoryClient, type GitHubBotRepositoryRequest } from "../../chat-github-client.js";
 import { githubAutomaticAdmission, githubAutomaticReviewEvent, githubPreviousAssessment } from "../../chat-github-events.js";
 import { effectiveGitHubReviewPolicy } from "../../chat-github-review-policy.js";
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
@@ -49,6 +49,14 @@ const GRACE_INTERVAL = `${GITHUB_REVIEW_SWEEP_GRACE_MS} milliseconds`;
 export const GITHUB_REVIEW_SWEEP_MAX_STARTS = 10;
 const GITHUB_REVIEW_SWEEP_CAP_WINDOW = "5 minutes";
 /**
+ * The endpoint's one row that keeps, by database time, when a sweep first
+ * passed over it. Written once: no restart, other server or off switch moves it.
+ */
+export const GITHUB_REVIEW_SWEEP_FIRST_ON_KIND = "github_review_sweep_first_on";
+const GITHUB_REVIEW_SWEEP_FIRST_ON_ID = "github-review-sweep-first-on";
+/** A head pushed longer ago than this is left alone, however long the sweep has been on. */
+const GITHUB_REVIEW_SWEEP_HEAD_AGE = "48 hours";
+/**
  * One line per review request on the automatic path, from a delivery or from
  * the sweep. A request is skipped while the other path has a live request for
  * the same head, so the two never ask for two reviews of one head.
@@ -65,6 +73,7 @@ type OpenPull = {
   title: string;
   body: string | null;
   draft?: boolean;
+  updated_at?: string;
   base: { sha: string; ref: string };
   head: { sha: string; repo: { full_name: string } | null };
   user: { id: number | string; login: string; type?: string };
@@ -76,6 +85,8 @@ type Start = (endpoint: EndpointRow, event: GitHubReviewEventContext) => Promise
 class GitHubReviewSweepWindowFull extends Error {}
 
 export const githubReviewSweepDisabled = () => process.env[GITHUB_REVIEW_SWEEP_DISABLED_ENV] === "true";
+
+const repositoryPath = (repository: string) => `/repos/${repository.split("/").map(encodeURIComponent).join("/")}`;
 
 /** A run of the task that is live or queued, or a wake or retry the task still waits on. */
 async function taskBusy(db: DbOrTransaction, companyId: string, issueId: string) {
@@ -215,11 +226,14 @@ export async function claimGitHubReviewRequest(db: Db, endpoint: EndpointRow, ev
  * delivery is lost, or when an admitted review's run ends with no assessment,
  * nothing looks at that head again. This sweep reads each enabled repository's
  * open pull requests and sends an admitted head with no review down the path
- * a `synchronize` delivery takes, at most three times per head.
+ * a `synchronize` delivery takes, at most three times per head. It leaves alone
+ * every head pushed before its first pass over the endpoint or over 48 hours ago.
  */
 export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; start: Start }) {
   /** When this process first saw each admitted head. After a restart a head's grace begins again. */
   const firstSeen = new Map<string, number>();
+  /** When each head this process would have started was committed. A commit's date never changes. */
+  const committed = new Map<string, number>();
   /**
    * Each repository's pass over its open pull requests: the next page to read,
    * and the heads seen so far in this pass. A tick reads at most MAX_PAGES
@@ -228,8 +242,8 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
    */
   const passes = new Map<string, { page: number; heads: Set<string> }>();
 
-  async function listOpenPulls(request: Awaited<ReturnType<typeof githubBotRepositoryClient>>, repository: string, scope: string) {
-    const path = `/repos/${repository.split("/").map(encodeURIComponent).join("/")}/pulls`;
+  async function listOpenPulls(request: GitHubBotRepositoryRequest, repository: string, scope: string) {
+    const path = `${repositoryPath(repository)}/pulls`;
     let pass = passes.get(scope) ?? { page: 1, heads: new Set<string>() };
     passes.set(scope, pass);
     const start = pass.page;
@@ -244,16 +258,50 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
         pass.heads.add(`${scope}${pull.number}:${pull.head.sha.toLowerCase()}:`);
       }
       if (batch.length === 100) { pass.page++; continue; }
-      // The pass has read every page: forget heads it did not see, so the map
-      // stays as small as the open pull requests, and start the next pass.
+      // The pass has read every page: forget heads it did not see, so the maps
+      // stay as small as the open pull requests, and start the next pass.
       const seen = pass.heads;
-      for (const key of firstSeen.keys()) if (key.startsWith(scope) && !seen.has(key)) firstSeen.delete(key);
+      for (const heads of [firstSeen, committed])
+        for (const key of heads.keys()) if (key.startsWith(scope) && !seen.has(key)) heads.delete(key);
       pass = { page: 1, heads: new Set<string>() };
       passes.set(scope, pass);
       if (start === 1) break;
       wrapped = true;
     }
     return [...pulls.values()];
+  }
+
+  /**
+   * Only a head pushed after this moment is swept: the later of the sweep's
+   * first pass over the endpoint and 48 hours ago, both by database time. The
+   * first pass is recorded here, once.
+   */
+  async function headCutoff(endpoint: EndpointRow) {
+    const read = async () => (await db.select({
+      at: sql<Date>`greatest(${chatActions.createdAt}, clock_timestamp() - ${GITHUB_REVIEW_SWEEP_HEAD_AGE}::interval)`.mapWith(chatActions.createdAt),
+    }).from(chatActions).where(and(eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
+      eq(chatActions.providerActionId, GITHUB_REVIEW_SWEEP_FIRST_ON_ID))))[0]?.at.getTime();
+    const known = await read();
+    if (known !== undefined) return known;
+    await db.insert(chatActions).values({ companyId: endpoint.companyId, endpointId: endpoint.id,
+      kind: GITHUB_REVIEW_SWEEP_FIRST_ON_KIND, providerActionId: GITHUB_REVIEW_SWEEP_FIRST_ON_ID, status: "processed",
+      createdAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()` }).onConflictDoNothing();
+    return (await read())!;
+  }
+
+  /**
+   * When the head was committed, read from GitHub once per head. GitHub does not
+   * say when a head was pushed; it was not before this, so a commit made before
+   * the cutoff and pushed after it is left alone too.
+   */
+  async function committedAt(request: GitHubBotRepositoryRequest, repository: string, key: string, headSha: string) {
+    const known = committed.get(key);
+    if (known !== undefined) return known;
+    const commit = await request<{ committer?: { date?: string } | null }>(`${repositoryPath(repository)}/git/commits/${headSha}`);
+    const at = Date.parse(commit.committer?.date ?? "");
+    if (!Number.isFinite(at)) throw new Error(`GitHub gave no committer date for ${repository}@${headSha}`);
+    committed.set(key, at);
+    return at;
   }
 
   /** The endpoint's first delivery for this head, from its review rows and its review checks. */
@@ -347,8 +395,8 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
   }
 
   async function sweepRepository(endpoint: EndpointRow, resource: typeof chatEndpointResources.$inferSelect,
-    repositoryId: string, now: number, canRun: () => boolean, failures: unknown[]) {
-    let request: Awaited<ReturnType<typeof githubBotRepositoryClient>>;
+    repositoryId: string, now: number, cutoff: number, canRun: () => boolean, failures: unknown[]) {
+    let request: GitHubBotRepositoryRequest;
     try {
       request = await githubBotRepositoryClient(db, endpoint.companyId, endpoint.id, repositoryId, options.fetchImpl);
     } catch (error) {
@@ -360,6 +408,8 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     let started = 0;
     for (const pull of pulls) {
       if (!canRun()) break;
+      // Nothing was pushed to a pull request since its last update, so an old one needs no further read.
+      if (!(Date.parse(pull.updated_at ?? "") > cutoff)) continue;
       // The event a `synchronize` delivery would carry for the pull request as it is now.
       const event = githubAutomaticReviewEvent({ action: "synchronize", repository: { id: repositoryId,
         full_name: resource.providerResourceId }, sender: pull.user, pull_request: { ...pull, draft: pull.draft ?? false } }, "");
@@ -369,6 +419,14 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       if (!admission?.allowed) continue;
       const decision = await decide(endpoint, event, now);
       if (!decision) continue;
+      try {
+        // An old head is left alone, with no claim and no line, whatever the reason to start it.
+        if (await committedAt(request, event.repository, `${endpoint.id}:${decision.prefix}`, event.headSha) <= cutoff) continue;
+      } catch (error) {
+        // Its date could not be read: this visit leaves the head alone, and the next one reads it again.
+        failures.push(error);
+        continue;
+      }
       event.deliveryId = `${decision.prefix}${decision.id}`;
       // The attempt's id is its claim: two ticks or two servers cannot both take it.
       let claim: Awaited<ReturnType<typeof claimAttempt>>;
@@ -424,6 +482,8 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     const failures: unknown[] = [];
     for (const { endpoint, configuration } of endpoints) {
       if (!configuration.toolsEnabled) continue;
+      if (!canRun()) break;
+      const cutoff = await headCutoff(endpoint);
       const resources = await db.select().from(chatEndpointResources).where(and(
         eq(chatEndpointResources.companyId, endpoint.companyId), eq(chatEndpointResources.endpointId, endpoint.id),
         eq(chatEndpointResources.enabled, true), eq(chatEndpointResources.availability, "available"),
@@ -434,7 +494,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
         if (!/^[1-9][0-9]*$/.test(repositoryId)) continue;
         if (effectiveGitHubReviewPolicy(configuration, repositoryId).invocation === "mentions_only") continue;
         try {
-          const swept = await sweepRepository(endpoint, resource, repositoryId, now, canRun, failures);
+          const swept = await sweepRepository(endpoint, resource, repositoryId, now, cutoff, canRun, failures);
           started += swept.started;
           // This endpoint started its most in the last five minutes: its other repositories wait too.
           if (swept.windowFull) break;
@@ -443,7 +503,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
         }
       }
     }
-    if (failures.length) throw new AggregateError(failures, `GitHub review sweep could not read ${failures.length} repositories`);
+    if (failures.length) throw new AggregateError(failures, `GitHub review sweep had ${failures.length} failures`);
     return { started, endpoints: endpoints.length };
   }
 
