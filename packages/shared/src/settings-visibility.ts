@@ -106,8 +106,17 @@ export function experimentalSettingKey(key: InstanceFeatureKey): HideableExperim
 export const HIDEABLE_WORKSPACE_SECTIONS = ["workspaces.isolation"] as const;
 export type HideableWorkspaceSection = (typeof HIDEABLE_WORKSPACE_SECTIONS)[number];
 
+/**
+ * New private work: the private controls, and every request that would start a
+ * private task, project or channel by its own mark (403). Privacy inherited from
+ * a parent, chat, run, project or channel, standing private work and "Make
+ * public" are unchanged.
+ */
+export const HIDEABLE_PRIVACY_SECTIONS = ["tasks.privacy"] as const;
+
 export type HideableSettingKey =
   | HideableWorkspaceSection
+  | (typeof HIDEABLE_PRIVACY_SECTIONS)[number]
   | HideableInstancePage
   | HideableCompanyPage
   | HideableCompanySection
@@ -117,6 +126,7 @@ export type HideableSettingKey =
 /** Concrete setting keys; the parser also accepts the experimental wildcard and exceptions. */
 export const HIDEABLE_SETTING_KEYS: readonly HideableSettingKey[] = [
   ...HIDEABLE_WORKSPACE_SECTIONS,
+  ...HIDEABLE_PRIVACY_SECTIONS,
   ...HIDEABLE_INSTANCE_PAGES,
   ...HIDEABLE_COMPANY_PAGES,
   ...HIDEABLE_COMPANY_SECTIONS,

@@ -2,6 +2,7 @@ import type { Request } from "express";
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { assertNamedPrivacy } from "./new-private-root.js";
 import { channels, issueComments } from "@paperclipai/db";
 import {
   canonicalizeJsonSchema,
@@ -76,6 +77,7 @@ export function validateIssueKvLabelsOrThrow(
 }
 
 export interface PreparedCanonicalChannelWrite {
+  hasPrivateAncestor: boolean;
   existingChannel: typeof channels.$inferSelect | null;
   materialize: (opts?: {
     publications?: ActivityPublication[];
@@ -112,11 +114,12 @@ export async function prepareCanonicalChannelForWrite(
     await assertChannelAccess(dbOrTx, existing, headlessActor);
     return {
       existingChannel: existing,
+      hasPrivateAncestor: false,
       materialize: async () => existing,
     };
   }
 
-  const { normalizedPath, existingChannel } =
+  const { normalizedPath, existingChannel, hasPrivateAncestor } =
     await assertChannelPathWritePreconditions(
       dbOrTx,
       companyId,
@@ -126,12 +129,14 @@ export async function prepareCanonicalChannelForWrite(
   if (existingChannel) {
     return {
       existingChannel,
+      hasPrivateAncestor,
       materialize: async () => existingChannel,
     };
   }
 
   return {
     existingChannel: null,
+    hasPrivateAncestor,
     materialize: (opts = {}) =>
       ensureChannel(
         dbOrTx,
@@ -307,6 +312,9 @@ export async function resolveStructuredIssueCreateFields(
   companyId: string,
   input: {
     rawChannel: string | null | undefined;
+    visibility?: string;
+    parentId?: string | null;
+    projectId?: string | null;
     kvLabels: Record<string, unknown> | undefined;
     resultSchemaRef: string | null | undefined;
     schemaBlocks: readonly SchemaBlock[] | undefined;
@@ -340,12 +348,12 @@ export async function resolveStructuredIssueCreateFields(
         )
       : undefined;
   const channelPublications: ActivityPublication[] = [];
-  const resolvedChannel =
-    input.rawChannel != null
-      ? await resolveCanonicalChannelForWrite(db, req, companyId, input.rawChannel, {
-          publications: channelPublications,
-        })
-      : null;
+  const prepared = input.rawChannel != null
+    ? await prepareCanonicalChannelForWrite(db, req, companyId, input.rawChannel) : null;
+  if (prepared && !prepared.existingChannel && !prepared.hasPrivateAncestor && input.visibility === "private") {
+    await assertNamedPrivacy(db, companyId, input);
+  }
+  const resolvedChannel = await prepared?.materialize({ publications: channelPublications });
 
   return {
     channelPublications,

@@ -13,6 +13,7 @@ import {
   isPrivateToolCallHttpRequest,
   shouldSilenceHttpSuccessLog,
   isPrivatePersonTextHttpRequest,
+  isPrivateWorkHttpRequest,
 } from "./http-log-policy.js";
 import {
   redactSensitive,
@@ -309,6 +310,7 @@ export function createHttpLogger(baseLogger: Logger) {
           };
         }
         const toolCall = isPrivateToolCallHttpRequest(requestClassificationUrl(req));
+        const hideBody = toolCall || isPrivateWorkHttpRequest(req.method, requestClassificationUrl(req));
         if (ctx) {
           const secretSensitiveRoute = isSecretSensitiveHttpRequest(
             req.method,
@@ -321,14 +323,14 @@ export function createHttpLogger(baseLogger: Logger) {
             errorContext: secretSensitiveRoute
               ? { name: "Error" }
               : redactSensitive(ctx.error),
-            reqBody: toolCall ? "[REDACTED]" : redactSensitive(ctx.reqBody),
+            reqBody: hideBody ? "[REDACTED]" : redactSensitive(ctx.reqBody),
             reqParams: redactSensitive(ctx.reqParams),
             ...(toolCall && (req as any).route?.path ? { routePath: (req as any).route.path } : {}),
           };
         }
         const props: Record<string, unknown> = {};
         const { body, params } = req as any;
-        if (toolCall) {
+        if (hideBody) {
           props.reqBody = "[REDACTED]";
         } else if (body && typeof body === "object" && Object.keys(body).length > 0) {
           props.reqBody = redactSensitive(body);

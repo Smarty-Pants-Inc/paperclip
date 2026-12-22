@@ -487,6 +487,7 @@ import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -2262,6 +2263,8 @@ const UNCOUNTED_OWN_WORK_COMMENT_FIELDS: ReadonlySet<string> = new Set([
   "body", "clientRequestId", "attachmentIds", "kvLabels", "schemaBlocks", "authorType", "presentation", "metadata",
   "literalBody", "bodyFormat",
 ]);
+
+const PRIVATE_MARK_MAY_JOIN = new Set(["visibility", "title", "description", "projectId", "parentId"]);
 
 function sendsOnlyFields(body: Record<string, unknown>, allowed: ReadonlySet<string>) {
   return Object.keys(body).every((key) => body[key] === undefined || allowed.has(key));
@@ -15109,6 +15112,7 @@ export function issueRoutes(
         null;
       assertActorMayWriteIssueScope(req, createBody.scope);
       const resolveStructuredCreateFields = () => resolveStructuredIssueCreateFields(db, req, companyId, {
+        visibility: createBody.visibility, parentId: createBody.parentId, projectId: createAssignmentScope.projectId,
         rawChannel,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
@@ -15583,6 +15587,7 @@ export function issueRoutes(
         patch: structuredChildPatch,
       } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
         rawChannel: rawChildChannel,
+        visibility: createBody.visibility, parentId: parent.id, projectId: childAssignmentScope.projectId,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
@@ -15790,6 +15795,13 @@ export function issueRoutes(
             ? { assigneeAgentId: normalizedAssigneeAgentId }
             : {}),
         };
+        if (newPrivateRootsDisabled() && childBody.channel) {
+          // Do not silently drop a private channel when a plan is resubmitted without its marks.
+          const { existingChannel, hasPrivateAncestor } =
+            await prepareCanonicalChannelForWrite(db, req, sourceIssue.companyId, childBody.channel);
+          if (existingChannel?.visibility === "private") childBody.channelId = existingChannel.id;
+          else if (hasPrivateAncestor) throw unprocessable("A plan cannot make a private channel. Make the channel, then send the plan again.");
+        }
         assertActorMayWriteIssueScope(req, childBody.scope);
         requestedChildren.push(childBody);
         assertNoAgentHostWorkspaceCommandMutation(
@@ -16629,6 +16641,13 @@ export function issueRoutes(
           if (!res.headersSent) res.status(404).json({ error: "Parent issue not found" });
           return;
         }
+      }
+      // With tasks.privacy set, a private mark may come only with what the one locked write below saves, and that write
+      // decides again. Anything else stops a run, saves a comment or makes a channel before it. An open task also needs a move.
+      if (req.body.visibility === "private" && newPrivateRootsDisabled() && (
+        !sendsOnlyFields(req.body, PRIVATE_MARK_MAY_JOIN) ||
+        (existing.visibility !== "private" && !req.body.projectId && !req.body.parentId))) {
+        assertNewPrivateRootAllowed("task");
       }
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
@@ -17655,7 +17674,7 @@ export function issueRoutes(
           ? existing.assigneeUserId
           : (updateFields.assigneeUserId as string | null);
       let expectedPersonalProjectResponsibleUserId: string | undefined;
-      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
+      if (req.body.visibility === "private" && !newPrivateRootsDisabled() && !existing.projectId && updateFields.projectId === undefined) {
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: existing.assigneeAgentId,
           previousAssigneeUserId: existing.assigneeUserId,

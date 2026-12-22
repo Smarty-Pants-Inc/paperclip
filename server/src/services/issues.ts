@@ -370,6 +370,7 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
@@ -2262,6 +2263,7 @@ type IssueChildCreateInput = IssueCreateInput & {
   actorUserId?: string | null;
 };
 type AcceptedPlanDecompositionInput = {
+  inOneTransaction?: true;
   acceptedPlanRevisionId: string;
   children: IssueChildCreateInput[];
   actorAgentId?: string | null;
@@ -2506,6 +2508,7 @@ const ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS = new Set([
   "updatedByUserId",
   "actorAgentId",
   "actorUserId",
+  "channelId", // resolved from the requested channel, not a separate choice
   "executionWorkspaceInheritanceMode",
   "skipExecutionWorkspaceInheritance",
 ]);
@@ -2541,6 +2544,40 @@ function normalizeIssuePlanDecompositionChildIds(value: unknown): string[] {
   return value.filter(
     (item): item is string => typeof item === "string" && item.length > 0,
   );
+}
+
+/**
+ * With tasks.privacy set, a half-made plan is finished by the same plan, with or without the private marks on children
+ * not made yet, from any session or run whose caller may do so. Returns the claim's drafts as this request leaves them,
+ * or null when the request differs in anything else or adds a mark. A child already made keeps its draft.
+ */
+function resumedPlanDrafts(claim: IssuePlanDecompositionRow, children: IssueChildCreateInput[]): IssueChildCreateInput[] | null {
+  if (claim.status !== "in_flight") return null;
+  const drafts = claim.requestedChildren as unknown as IssueChildCreateInput[];
+  const sent = JSON.parse(JSON.stringify(children)) as IssueChildCreateInput[]; // the shape the claim was saved in
+  const madeIds = normalizeIssuePlanDecompositionChildIds(claim.childIssueIds);
+  const planIds = new Set([...madeIds, ...drafts.map(child => child.id), ...sent.map(child => child.id)]);
+  // What was asked, without what the server adds for who asks, when, and in which order it chains the children.
+  const asked = (child: IssueChildCreateInput, index: number) => ({
+    ...child, visibility: null, workspaceSelectionActor: null, actorRunId: null, actorResponsibleUserId: null,
+    trustExplicitResponsibleUserId: null, sourceTrust: null,
+    executionPolicy: JSON.stringify(normalizeAcceptedPlanDecompositionFingerprintValue(child.executionPolicy ?? null),
+      (key, value) => key === "id" ? undefined : value), // stage and participant ids are generated
+    ...(index < madeIds.length ? { status: null, blockedByIssueIds: null }
+      : { blockedByIssueIds: (child.blockedByIssueIds ?? []).filter((id) => !planIds.has(id)) }),
+  }) as unknown as IssueChildCreateInput;
+  const print = (list: IssueChildCreateInput[]) => createAcceptedPlanDecompositionRequestFingerprint(
+    { acceptedPlanRevisionId: claim.acceptedPlanRevisionId, children: list.map(asked) });
+  if (sent.length !== drafts.length || print(drafts) !== print(sent) ||
+    sent.some((child, i) => child.visibility === "private" && drafts[i]!.visibility !== "private")) return null;
+  // A chained child waits for the child that was really made, not for this request's id of it.
+  const realId = new Map(children.map((child, i) => [child.id, madeIds[i]]));
+  return drafts.map((draft, i) => {
+    if (i < madeIds.length) return draft;
+    const child = children[i]!;
+    if (!child.blockedByIssueIds) return child;
+    return { ...child, blockedByIssueIds: child.blockedByIssueIds.map(id => realId.get(id) ?? id) };
+  });
 }
 
 export function readAcceptedPlanConfirmationTarget(
@@ -11823,7 +11860,12 @@ export function issueService(db: Db) {
     decomposeAcceptedPlan: async (
       sourceIssueId: string,
       data: AcceptedPlanDecompositionInput,
-    ) => {
+    ): Promise<{
+      decomposition: ReturnType<typeof serializeAcceptedPlanDecomposition>;
+      childIssueIds: string[];
+      childIssues: Array<typeof issues.$inferSelect>;
+      newlyCreatedIssues: Array<typeof issues.$inferSelect>;
+    }> => {
       const sourceIssue = await db
         .select({
           id: issues.id,
@@ -11836,6 +11878,25 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!sourceIssue) throw notFound("Source issue not found");
 
+      // With tasks.privacy set, a plan that asks for a private child, or asked for one when it was claimed, is written whole:
+      // a refusal or any other failure leaves the plan as it was. Its locks come first, in the order one create takes them.
+      if (!data.inOneTransaction && newPrivateRootsDisabled()) {
+        const [claim] = await db.select({ drafts: issuePlanDecompositions.requestedChildren, made: issuePlanDecompositions.childIssueIds })
+          .from(issuePlanDecompositions).where(and(eq(issuePlanDecompositions.companyId, sourceIssue.companyId),
+            eq(issuePlanDecompositions.sourceIssueId, sourceIssue.id),
+            eq(issuePlanDecompositions.acceptedPlanRevisionId, data.acceptedPlanRevisionId)));
+        if ([...data.children, ...(claim?.drafts ?? [])].some((child) => child.visibility === "private")) {
+          const waiting = data.children.slice(normalizeIssuePlanDecompositionChildIds(claim?.made).length);
+          const agentIds = [...new Set(waiting.map((child) => child.assigneeAgentId).filter((id): id is string => Boolean(id)))].sort();
+          return db.transaction(async (tx) => {
+            await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, sourceIssue.companyId)).for("no key update");
+            for (const agentId of agentIds) await lockAgentWork(tx as unknown as Db, sourceIssue.companyId, agentId);
+            await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${sourceIssue.companyId}`}, 0))`);
+            return issueService(tx as unknown as Db).decomposeAcceptedPlan(sourceIssueId, { ...data, inOneTransaction: true });
+          });
+        }
+      }
+
       const requestFingerprint =
         createAcceptedPlanDecompositionRequestFingerprint({
           acceptedPlanRevisionId: data.acceptedPlanRevisionId,
@@ -11843,8 +11904,9 @@ export function issueService(db: Db) {
         });
 
       const initialClaim = await db.transaction(async (tx) => {
+        const lock = data.inOneTransaction ? sql`for no key update` : sql`for update`;
         await tx.execute(
-          sql`select ${issues.id} from ${issues} where ${issues.id} = ${sourceIssue.id} for update`,
+          sql`select ${issues.id} from ${issues} where ${issues.id} = ${sourceIssue.id} ${lock}`,
         );
 
         const belongsToPlanDocument = await tx
@@ -11930,7 +11992,8 @@ export function issueService(db: Db) {
           return created;
         }
 
-        if (existing.requestFingerprint !== requestFingerprint) {
+        if (existing.requestFingerprint !== requestFingerprint &&
+          !(data.inOneTransaction && resumedPlanDrafts(existing, data.children))) {
           throw conflict(
             "Accepted-plan decomposition already exists for this revision with a different child set",
           );
@@ -11958,7 +12021,9 @@ export function issueService(db: Db) {
             .then((rows) => rows[0] ?? null);
           if (!claim)
             throw notFound("Accepted-plan decomposition claim not found");
-          if (claim.requestFingerprint !== requestFingerprint) {
+          const resumed = data.inOneTransaction && claim.requestFingerprint !== requestFingerprint
+            ? resumedPlanDrafts(claim, data.children) : null;
+          if (claim.requestFingerprint !== requestFingerprint && !resumed) {
             throw conflict(
               "Accepted-plan decomposition already exists for this revision with a different child set",
             );
@@ -12014,7 +12079,10 @@ export function issueService(db: Db) {
             };
           }
 
-          const nextChildInput = data.children[existingChildIssueIds.length];
+          // After the first corrected step the claim holds the ids of the real chained children.
+          const drafts = resumed ?? (data.inOneTransaction && initialClaim.requestFingerprint !== requestFingerprint
+            ? claim.requestedChildren as unknown as IssueChildCreateInput[] : data.children);
+          const nextChildInput = drafts[existingChildIssueIds.length];
           if (!nextChildInput) {
             throw new Error(
               "Accepted-plan decomposition child cursor moved past the requested children",
@@ -12046,6 +12114,7 @@ export function issueService(db: Db) {
             .update(issuePlanDecompositions)
             .set({
               status: nextStatus,
+              ...(resumed ? { requestFingerprint, requestedChildren: resumed as unknown as Record<string, unknown>[] } : {}),
               childIssueIds: nextIds,
               completedAt: nextStatus === "completed" ? now : null,
               ...ownerPatch,
@@ -12792,6 +12861,7 @@ export function issueService(db: Db) {
           privacyRootIssueId = issueData.id;
         }
 
+        let inPrivateProject = false;
         if (issueData.projectId) {
           const selectedProject = await tx
             .select({ visibility: projects.visibility })
@@ -12800,6 +12870,7 @@ export function issueService(db: Db) {
             .then((rows) => rows[0] ?? null);
           if (!selectedProject) throw notFound("Project not found");
           if (selectedProject.visibility === "private") {
+            inPrivateProject = true;
             visibility = "private";
             if (!privacyRootIssueId) {
               issueData.id ??= randomUUID();
@@ -12824,6 +12895,12 @@ export function issueService(db: Db) {
               privacyRootIssueId = issueData.id;
             }
           }
+        }
+
+        // A private root is private by its own mark. Inherited privacy and the welcome chat pass.
+        if (issueData.visibility === "private" && !inheritedPrivateSubtree && !inPrivateProject && !inPrivateChannel &&
+          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          assertNewPrivateRootAllowed("task");
         }
 
         if (visibility === "private" && !issueData.projectId && !inheritedPrivateSubtree && !inPrivateChannel) {
@@ -13912,6 +13989,9 @@ export function issueService(db: Db) {
           // Privacy inherited through task ancestry can authorize saved notices
           // on descendants as well as this task.
           await notifyChatInboundWakeNotices(tx, { companyId: receiptExisting.companyId });
+          // With tasks.privacy set, an open task turns private only through a place that is private now, read under these locks.
+          const onlyByPlace = newPrivateRootsDisabled() && receiptExisting.visibility !== "private" && issueData.visibility !== "open";
+          if (onlyByPlace) { delete patch.visibility; delete patch.privacyRootIssueId; }
           const nextProjectId = issueData.projectId !== undefined ? issueData.projectId : receiptExisting.projectId;
           const [privacyProject] = nextProjectId ? await tx.select().from(projects)
             .where(and(eq(projects.id, nextProjectId), eq(projects.companyId, existing.companyId))) : [];
@@ -13970,6 +14050,7 @@ export function issueService(db: Db) {
           } else if (issueData.visibility === "private" && !patch.privacyRootIssueId) {
             patch.privacyRootIssueId = receiptExisting.id;
           }
+          if (onlyByPlace && issueData.visibility === "private" && patch.visibility !== "private") assertNewPrivateRootAllowed("task");
         }
         const effectiveNextProjectId = patch.projectId !== undefined ? patch.projectId : receiptExisting.projectId;
         if (effectiveNextProjectId !== receiptExisting.projectId && !explicitWorkspaceFieldsChanged) {
