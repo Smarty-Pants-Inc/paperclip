@@ -284,7 +284,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       .where(and(taskWhere(issueId), eq(issues.executionRunId, runId)));
   }
 
-  async function lostUpload(actor: string, losses: number, taskOwned = false, withHistory = false) {
+  async function lostUpload(actor: string, losses: number, taskOwned = false, withHistory = false, beforeFailure?: string, secondWriter = false) {
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Continue after staging", status: "in_progress",
       priority: "medium", assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
@@ -298,19 +298,25 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     };
     await open();
     await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "in_progress" });
+    if (secondWriter) {
+      await open();
+      await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "in_progress" });
+    }
+    if (beforeFailure) await issueService(db).addComment(issueId, beforeFailure, { userId: commenter }, { authorType: "user" });
     prelaunchFailure = "upload";
     await open();
     prelaunchFailure = null;
     const history = await runs(issueId);
-    expect(history).toHaveLength(2);
-    const prior = history[0]!, lost = history[1]!;
+    expect(history).toHaveLength(secondWriter ? 3 : 2);
+    const prior = history.at(-2)!, lost = history.at(-1)!;
     expect(prior.status).toBe("succeeded");
     expect(lost).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", error: stageError,
       nativeSessionId: prior.nativeSessionId, sessionIdAfter: null, runnerProfileJson: { sessionCheckpoint: {
         identity: { runId: lost.id, sessionId: prior.nativeSessionId }, cursor: null, terminal: null, activeTurnId: null } } });
     const pointer = await createHeartbeatRunState(db).getTaskSession(companyId, agentId, "paperclip_runner", issueId);
     expect(pointer).toMatchObject({ lastRunId: prior.id, sessionParamsJson: { sessionId: prior.nativeSessionId } });
-    expect(await opens()).toEqual([`thread/start:thread-${prior.nativeSessionId}`]);
+    expect(await opens()).toEqual([`thread/start:thread-${prior.nativeSessionId}`,
+      ...(secondWriter ? [`thread/resume:thread-${prior.nativeSessionId}`] : [])]);
     await settlePrelaunchFailure(issueId, lost.id);
     let runId = lost.id;
     // Each additional failure is the previous loss's own recorded recovery.
@@ -385,12 +391,24 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
 
   // Fork: drive the two actual Retry routes and the held-work check. A
   // queued keep is not evidence of a resume. All cases check the wire.
+  function checkRetryWriter(carrier: typeof heartbeatRuns.$inferSelect, writer: typeof heartbeatRuns.$inferSelect) {
+    const preTurn = carrier.contextSnapshot?.preTurnRetrySession;
+    const pinned = carrier.runnerProfileJson?.personRetryCheckpoint;
+    if (preTurn != null) {
+      expect(preTurn).toMatchObject({ receivingRunId: carrier.id, lastRunId: writer.id, sessionId: writer.nativeSessionId });
+      expect(pinned).toBeUndefined();
+      expect(carrier.contextSnapshot?.forceFreshSession).toBeUndefined();
+    } else {
+      expect(carrier.contextSnapshot?.forceFreshSession).toBe(true);
+      expect(pinned).toMatchObject({ writerId: writer.id });
+    }
+  }
   const restoreSteps = ["snapshot_lookup", "snapshot_download", "sandbox_restore"];
   const downloads = ["download", "download refused", "download deadline", "download other"];
   const between = ["A between uploads", "B between uploads"];
-  const common = ["upload", "lease", "settled", "messages", "accepted", "late work", "board", "identity stopped", ...downloads, ...between];
+  const common = ["upload", "lease", "settled", "messages", "accepted", "late work", "work after claim", "board", "identity stopped", ...downloads, ...between];
   const taskControls = ["late writer event", "identity unbound", "identity missing", "new conversation", "stop", "reset", "new writer", "changed account",
-    "without copy", "handover", "two uploads", "double press", "earlier work", "restore unknown", "forced reset", "superseded",
+    "without copy", "handover", "two uploads", "double press", "earlier work", "earlier late work", "restore unknown", "forced reset", "superseded",
     "identity remote", "lost Retry", "lease fresh", "legacy claim", "checkpoint refused", "reconciliation", "provider crash",
     "bad receipt", "changed source", "late copy", ...restoreSteps];
   const automatic = ["late writer event", "settled", ...downloads, "identity stopped", "two uploads", "earlier work", "late download work", "lease fresh",
@@ -403,10 +421,17 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       stageError = `Boat signed download failed${suffix ?? ""}`;
     }
     if (cause.startsWith("identity")) stageError = "runner_remote_process_identity_unavailable";
-    const f = await lostUpload(author, 1, true, cause === "messages");
+    const f = await lostUpload(author, 1, true, cause === "messages", undefined, cause === "new writer");
     const { issueId, prior } = f;
+    const atPress = cause === "new writer" ? (await runs(issueId))[0]! : prior;
+    // The second real writer's pointer publication lands after the press.
+    const publish = (lastRunId: string) => db.update(agentTaskSessions).set({ lastRunId })
+      .where(and(eq(agentTaskSessions.id, f.pointerId), eq(agentTaskSessions.companyId, companyId)));
+    if (cause === "new writer") await publish(atPress.id);
     let runId = f.runId;
-    const repeated = cause === "two uploads" || cause === "earlier work" || cause === "lost Retry" || between.includes(cause);
+    const repeated = ["two uploads", "earlier work", "earlier late work", "lost Retry", ...between].includes(cause);
+    const earlierTurn = () => appendHeartbeatRunEvent(db, { companyId, agentId, runId: f.runId, eventType: "turn.started",
+      stream: "provider", level: "info", message: "An earlier turn started" });
     // Commit visible history before its wake. An independent second loss
     // must not hide a different author's note from the eventual Retry.
     const historyNote = between.includes(cause) || cause.endsWith("before held restore") ? "Follow the first note." : null;
@@ -419,7 +444,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
         const release = await occupySlot();
         await browser!.post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: runId }).expect(202);
         const queued = (await runs(issueId)).at(-1)!;
-        expect(queued.contextSnapshot).toMatchObject({ forceFreshSession: true, wakeReason: "task_retry", previousRunId: runId });
+        checkRetryWriter(queued, prior);
+        expect(queued.contextSnapshot).toMatchObject({ wakeReason: "task_retry", previousRunId: runId });
         await release();
         await drain();
       } else await f.open();
@@ -427,20 +453,29 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       const second = (await runs(issueId)).at(-1)!;
       expect(second.id).not.toBe(f.runId);
       if (cause === "lost Retry") {
-        expect(second.contextSnapshot?.forceFreshSession).toBe(false);
-        expect(second.runnerProfileJson?.personRetryCheckpoint).toMatchObject({ writerId: prior.id });
+        if (second.contextSnapshot?.preTurnRetrySession) checkRetryWriter(second, prior);
+        else {
+          expect(second.contextSnapshot?.forceFreshSession).toBe(false);
+          expect(second.runnerProfileJson?.personRetryCheckpoint).toMatchObject({ writerId: prior.id });
+        }
       }
       expect(second).toMatchObject({ status: "failed", error: "Boat signed upload failed", nativeSessionId: prior.nativeSessionId,
         runnerProfileJson: { sessionCheckpoint: { identity: { runId: second.id } } } });
       await settlePrelaunchFailure(issueId, second.id);
       runId = second.id;
-      if (cause === "earlier work") await appendHeartbeatRunEvent(db, { companyId, agentId, runId: f.runId, eventType: "turn.started",
-        stream: "provider", level: "info", message: "An earlier turn started" });
+      if (cause === "earlier work") await earlierTurn();
     }
     const source = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId));
     const turn = () => appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "turn.accepted",
       stream: "provider", level: "info", message: "The provider accepted a turn" });
     if (cause === "accepted") await turn();
+    const oldReceipt = ["legacy claim", "bad receipt", "changed source", "late copy"].includes(cause);
+    if (oldReceipt) {
+      await db.update(heartbeatRuns).set({ error: "Boat signed download failed",
+        runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'failedBeforeProviderTurn'` }).where(source);
+      await db.update(nativeRunFinalizations).set({ failureDetail: sql`${nativeRunFinalizations.failureDetail} - 'beforeFirstTurn'` })
+        .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
+    }
     if (cause === "forced reset" || cause === "lease fresh") await db.update(heartbeatRuns).set({
       contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"forceFreshSession":true}'::jsonb`,
     }).where(source);
@@ -553,13 +588,23 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       return;
     }
     const carrier = (await runs(issueId)).at(-1)!;
-    // A previous-version worker must retain its stock fresh policy.
-    if (route !== "held") expect(carrier.contextSnapshot?.forceFreshSession).toBe(true);
     expect(carrier.status).toBe("queued");
+    if (route !== "held") {
+      if (oldReceipt) expect(carrier.runnerProfileJson?.personRetryCheckpoint).toMatchObject({ writerId: prior.id });
+      if (carrier.contextSnapshot?.preTurnRetrySession || carrier.runnerProfileJson?.personRetryCheckpoint) checkRetryWriter(carrier, atPress);
+      else expect(carrier.contextSnapshot?.forceFreshSession).toBe(true);
+    }
     const keep = ["upload", "lease", "handover", "settled", "messages", "without copy", "board", "two uploads", "double press",
-      "download", "download refused", "download deadline", "lost Retry", ...restoreSteps].includes(cause)
+      ...downloads, "late writer event", "lost Retry", "restore unknown", "reconciliation", ...restoreSteps].includes(cause)
       || (cause === "identity stopped" && route !== "task") || (historyNote !== null && cause.startsWith("A "));
+    if (cause === "earlier work" && route !== "held") {
+      expect(carrier.contextSnapshot?.forceFreshSession).toBe(true);
+      expect(carrier.contextSnapshot?.preTurnRetrySession).toBeUndefined();
+      expect(carrier.runnerProfileJson?.personRetryCheckpoint).toBeUndefined();
+    }
+    if (cause === "earlier late work") await earlierTurn();
     if (cause === "late work" || cause === "late download work") await turn();
+    if (cause === "work after claim") afterClaim = async id => { if (id === carrier.id) await turn(); };
     if (cause === "late writer event") await appendHeartbeatRunEvent(db, { companyId, agentId, runId: prior.id,
       eventType: "turn.started", stream: "provider", level: "info", message: "The previous writer began a later turn." });
     if (cause === "legacy claim") await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'personRetryCheckpoint'` })
@@ -571,11 +616,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,cursor}', '42'::jsonb)`,
     }).where(source);
     if (cause === "reset") await createHeartbeatRunState(db).clearTaskSessions(companyId, agentId, { taskKey: issueId });
-    if (cause === "new writer") {
-      const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", invocationSource: "automation" }).returning();
-      await db.update(agentTaskSessions).set({ lastRunId: other!.id })
-        .where(and(eq(agentTaskSessions.id, f.pointerId), eq(agentTaskSessions.companyId, companyId)));
-    }
+    if (cause === "new writer") await publish(prior.id);
     if (cause === "changed account") await db.update(agentTaskSessions).set({
       sessionParamsJson: sql`${agentTaskSessions.sessionParamsJson} || jsonb_build_object('paperclipAiCredentialIdentity', gen_random_uuid())`,
     }).where(and(eq(agentTaskSessions.id, f.pointerId), eq(agentTaskSessions.companyId, companyId)));
@@ -584,13 +625,13 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     // With a non-local stopped lease but only a local directory, the task
     // Retry still needs workspace isolation. No session rule can bypass it.
     if (cause === "identity stopped" && route === "task") {
-      expect(carrier.runnerProfileJson?.personRetryCheckpoint).toMatchObject({ writerId: prior.id });
+      checkRetryWriter(carrier, prior);
     }
     if (cause === "identity remote") {
       // The local test Runner cannot execute a remote-only directory. Prove
       // this separate admission shape without bypassing environment selection.
       expect(selected?.id).toBe(prior.id);
-      expect(carrier.runnerProfileJson?.personRetryCheckpoint).toMatchObject({ writerId: prior.id });
+      checkRetryWriter(carrier, prior);
       await release();
       return;
     }
@@ -598,7 +639,25 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     await release();
     await drain();
     const all = await runs(issueId);
-    expect(all).toHaveLength(repeated ? 4 : 3);
+    expect(all).toHaveLength(repeated || cause === "new writer" ? 4 : 3);
+    if (["reset", "new writer", "changed account", "late download work", "late work", "work after claim", "earlier late work"].includes(cause)) {
+      expect(all.at(-1)).toMatchObject({ id: carrier.id, status: "failed", errorCode: "native_checkpoint_resume_refused" });
+      expect(await opens()).toHaveLength(cause === "new writer" ? 2 : 1);
+      const holds = await db.select({ owner: issueRecoveryActions.ownerType, cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
+        .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "active")));
+      expect(holds).toMatchObject([{ owner: "board", cause: "native_checkpoint_resume_refused" }]);
+      const client = browser ?? await openBoard(author, true);
+      const unlock = await occupySlot();
+      await client.post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: carrier.id }).expect(202);
+      await unlock();
+      await drain();
+      const retried = (await runs(issueId)).at(-1)!;
+      expect(retried).toMatchObject({ status: "succeeded", responsibleUserId: author });
+      if (cause === "new writer") checkRetryWriter(retried, prior);
+      expect(retried.nativeSessionId === prior.nativeSessionId).toBe(cause === "new writer");
+      expect((await opens()).at(-1)).toBe(`${cause === "new writer" ? "thread/resume" : "thread/start"}:thread-${retried.nativeSessionId}`);
+      return;
+    }
     if (ids.length) {
       expect.soft(all.at(-1)?.contextSnapshot?.wakeCommentIds).toEqual(ids);
       const counts = (await readFile(calls + ".counts", "utf8")).trim().split("\n").map(line => JSON.parse(line));
@@ -622,6 +681,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(next).toMatchObject({ id: carrier.id, status: "succeeded", responsibleUserId: author,
       contextSnapshot: { aiConnection: { sessionIdentity: expect.stringContaining(`${grantId}:${author}:`) } } });
     if (!keep) {
+      if (cause === "earlier work" && route !== "held") {
+        const markers = await db.select({ body: issueComments.body }).from(issueComments).where(and(
+          eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system"),
+          sql`${issueComments.metadata}->>'sourceRunId' = ${carrier.id}`));
+        expect(markers).toEqual([{ body: expect.stringContaining("New session") }]);
+      }
       expect(next.nativeSessionId).not.toBe(prior.nativeSessionId);
       expect((await opens()).slice(1)).toEqual([`thread/start:thread-${next.nativeSessionId}`]);
       return;
@@ -640,6 +705,6 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     set afterClaim(value: typeof afterClaim) { afterClaim = value; },
     drain, opens, runs, wakeWhere, taskWhere, taskWakes, exitEvent, openBoard, occupySlot, taskDirectory,
     interrupted, record, retry, park, settlePrelaunchFailure, lostUpload, peerSend, sendAfterClaim,
-    common, taskControls, automatic, checkContinuation,
+    common, taskControls, automatic, checkContinuation, checkRetryWriter,
   };
 }

@@ -8,7 +8,9 @@ import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, nativeRunFinali
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boardAuthService } from "../board-auth.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
-import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
+import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { preTurnFailure } from "../native-runtime/pre-turn-session.js";
 import { issueService } from "../issues.js";
 import { useRestartRecovery } from "../../__tests__/helpers/restart-recovery.js";
 
@@ -22,13 +24,23 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
   realProcessIt.each([...box.common, ...box.taskControls].map(cause => ({ route: "task", cause })))(
     "the $route continuation after $cause respects the current conversation", box.checkContinuation, 60_000);
 
-  realProcessIt.each(["task", "detail"].flatMap(route => ["pinned", "pin missing", "receipt changed", "A note", "B note"].map(mode => ({ route, mode }))))(
+  realProcessIt.each(["task", "detail"].flatMap(route => ["pre-turn", "pre-turn B note", "pinned", "pin missing", "receipt changed", "A note", "B note", "turn accepted"].map(mode => ({ route, mode }))))(
     "a $route Retry interrupted at handover before selection: $mode", async ({ route, mode }) => {
     const { db, companyId, agentId, owner, commenter, heartbeat } = box.current();
     const { issueId, runId, prior } = await lostUpload(owner, 1, true);
     const body = "Read the elm ledger.";
     if (mode.endsWith("note")) await issueService(db).addComment(issueId, body,
       { userId: mode === "A note" ? owner : commenter }, { authorType: "user" });
+    if (!mode.startsWith("pre-turn")) {
+      // An older failed download has no before-turn receipt. This must
+      // exercise the forced-reset path, not the broader pre-turn path.
+      await db.update(heartbeatRuns).set({ error: "Boat signed download failed",
+        runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'failedBeforeProviderTurn'` })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      await db.update(nativeRunFinalizations).set({ failureDetail: sql`${nativeRunFinalizations.failureDetail} - 'beforeFirstTurn'` })
+        .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
+      expect(await preTurnFailure(db, { companyId, runId })).toBeNull();
+    }
     const browser = await openBoard(owner, true);
     const release = await occupySlot();
     if (route === "task") await browser.post(`/api/issues/${issueId}/retry`)
@@ -36,8 +48,10 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     else await browser.post(`/api/agents/${agentId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual",
       reason: "retry_failed_run", failedRunId: runId, payload: { issueId }, idempotencyKey: randomUUID() }).expect(202);
     const retry = (await runs(issueId)).at(-1)!;
-    expect(retry).toMatchObject({ status: "queued", nativeSessionId: null, contextSnapshot: { forceFreshSession: true } });
-    // Lose the claim before any session selection. No working provider was started.
+    expect(retry).toMatchObject({ status: "queued", nativeSessionId: null });
+    box.checkRetryWriter(retry, prior);
+    expect(retry.contextSnapshot?.forceFreshSession === true).toBe(!mode.startsWith("pre-turn"));
+    // Lose the claim before any session selection.
     const stamp = new Date();
     await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "native", nativeIssueId: issueId,
       nativePhase: "terminal_failure", startedAt: stamp, finishedAt: stamp,
@@ -50,6 +64,14 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     await db.insert(nativeRunFinalizations).values({ runId: retry.id, companyId, issueId, phase: "terminal_failure",
       failureCode: "native_warm_owner_handover_timeout", recoveryState: "blocked" });
     await settlePrelaunchFailure(issueId, retry.id);
+    if (mode === "turn accepted") {
+      const source = { companyId, runId: retry.id };
+      expect(await nativeSessionUntouchedBySourceRun(db, source)).toBe(true);
+      await appendHeartbeatRunEvent(db, { ...source, agentId, eventType: "turn.accepted", stream: "provider",
+        level: "info", message: "An accepted turn arrived before the handover settled." });
+      expect(await preTurnFailure(db, source)).toBeNull();
+      expect(await nativeSessionUntouchedBySourceRun(db, source)).toBe(false);
+    }
     expect(await ensureFreshContinuation(db, { companyId, runId: retry.id, trigger: "recovery_refused" }))
       .toMatchObject({ kind: "continued", delivery: "recorded" });
     await deliverReconciledExecutions(db, heartbeat.wakeup);
@@ -65,15 +87,16 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
         sql`position(${body} in ${heartbeatRunEvents.payload}::text) > 0`));
       expect(sent).toEqual([{ run: next.id }]);
     }
-    const kept = mode === "pinned" || mode === "A note";
+    const kept = mode === "pinned" || mode === "pre-turn" || mode === "A note";
     expect.soft(next.nativeSessionId === prior.nativeSessionId).toBe(kept);
     expect((await opens()).slice(1)).toEqual([`${kept ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
   }, 60_000);
 
-  realProcessIt.each(["task", "detail"].flatMap(route => ["B then A", "A only", "B after claim", "B answer"].map(order => ({ route, order }))))(
+  realProcessIt.each(["task", "detail"].flatMap(route => ["B then A", "A only", "B after claim", "B answer", "B before failure"].map(order => ({ route, order }))))(
     "a queued manual $route Retry checks the authors on its shared account: $order", async ({ route, order }) => {
     const { db, companyId, agentId, owner, commenter, grantId, heartbeat } = box.current();
-    const { issueId, runId, prior } = await lostUpload(owner, 1, true);
+    const text = "Check the cedar ledger.";
+    const { issueId, runId, prior } = await lostUpload(owner, 1, true, false, order === "B before failure" ? text : undefined);
     const browser = await openBoard(owner, true);
     const release = await occupySlot();
     if (route === "task") await browser.post(`/api/issues/${issueId}/retry`)
@@ -82,8 +105,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
       reason: "retry_failed_run", failedRunId: runId, payload: { issueId }, idempotencyKey: randomUUID() }).expect(202);
     const queued = (await runs(issueId)).at(-1)!;
     expect(queued.status).toBe("queued");
-    expect(queued.runnerProfileJson?.personRetryCheckpoint).toMatchObject({ writerId: prior.id });
-    const text = "Check the cedar ledger.";
+    box.checkRetryWriter(queued, prior);
     if (order === "B after claim") {
       box.afterClaim = async id => {
         if (id === queued.id) await issueService(db).addComment(issueId, text, { userId: commenter }, { authorType: "user" });
@@ -95,7 +117,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
         payload: { version: 1, questions: [{ id: "report", prompt: "Which month?", selectionMode: "single", required: true,
           options: [{ id: "may", label: "May" }, { id: "june", label: "June" }] }] } }, { agentId });
       await cards.answerQuestions(issue, card.id, { answers: [{ questionId: "report", optionIds: ["may"] }] }, { userId: commenter });
-    } else {
+    } else if (order !== "B before failure") {
       const send = async (client: typeof browser, body: string) => {
         const message = await client.post(`/api/issues/${issueId}/comments`).send({ body }).expect(201);
         await waitForCondition("comment joined the manual Retry", async () => (await taskWakes(issueId))
@@ -119,7 +141,8 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
         sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`));
       expect(submissions).toEqual([{ run: queued.id }]);
     }
-    const keep = order === "A only";
+    // An unqueued note predating the first loss is ordinary task history.
+    const keep = order === "A only" || order === "B before failure";
     expect(next.nativeSessionId === prior.nativeSessionId).toBe(keep);
     expect((await opens()).slice(1)).toEqual([`${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
   }, 60_000);

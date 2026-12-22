@@ -199,7 +199,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { nativeRunOnlyWaitedForPredecessor } from "../native-local-process-stop.js";
-import { preTurnRetrySession, samePreTurnWriter } from "../native-runtime/pre-turn-session.js";
+import { checkPreTurnOpening, preTurnRetrySession, samePreTurnWriter } from "../native-runtime/pre-turn-session.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -2399,7 +2399,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Release and the bounded scheduler can insert a retry directly, without wakeup().
       // Bind that retry at its first claim, before preparation can replace a saved session.
       const inherited = claimedRun.contextSnapshot?.preTurnRetrySession;
-      if (!run.startedAt && parseObject(inherited).receivingRunId !== claimedRun.id) {
+      if (!run.startedAt && claimedRun.contextSnapshot && await checkPreTurnOpening(tx,
+        { companyId: run.companyId, agentId: run.agentId, issueId, runId: claimedRun.id },
+        claimedRun.responsibleUserId, claimedRun.contextSnapshot)) {
+        await tx.update(heartbeatRuns).set({ contextSnapshot: claimedRun.contextSnapshot })
+          .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, claimedRun.id)));
+      } else if (!run.startedAt && parseObject(inherited).receivingRunId !== claimedRun.id) {
         const saved = claimedRun.retryOfRunId && agent.adapterType === "paperclip_runner"
           && claimedRun.contextSnapshot?.forceFreshSession !== true && claimedRun.contextSnapshot?.requireSameSession !== true
           ? await preTurnRetrySession(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: claimedRun.retryOfRunId }, true,
@@ -7336,10 +7341,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (afterSessionHandback) enrichedContextSnapshot.forceFreshSession = true;
           else if (failedSource && !taskRetryKeepsSession && !keptCrash && !failedChatRetry && !durableRequest && agent.adapterType === "paperclip_runner"
             && opts.contextSnapshot?.forceFreshSession !== true && enrichedContextSnapshot.previousRunId === failedSource) {
-            const saved = await preTurnRetrySession(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: failedSource }, true);
+            const retry = personRetryQuestionSource && !personRetryQuestionSource.automatic && !failedChatRetry
+              ? opts.taskRetryRequestId ? "task" : opts.failedRunId ? "detail" : undefined : undefined;
+            const saved = await preTurnRetrySession(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: failedSource, retry }, true);
             if (saved) {
               delete enrichedContextSnapshot.forceFreshSession;
-              enrichedContextSnapshot.preTurnRetrySession = saved;
+              enrichedContextSnapshot.preTurnRetrySession = retry || deliveryId
+                ? { ...saved, failedStartId: failedSource, personRetry: !!retry } : saved;
             }
           }
 
@@ -7486,7 +7494,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 }
                 if (typeof session === "object" && runContext.forceFreshSession !== true &&
                     (!runContext.preTurnRetrySession || samePreTurnWriter(runContext.preTurnRetrySession, session))) {
-                  runContext.preTurnRetrySession = session;
+                  runContext.preTurnRetrySession ??= session;
                   continue;
                 }
                 if (opts.taskRetryRequestId) {

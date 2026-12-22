@@ -161,8 +161,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: the person check wins over any Retry comparison. Only the
   // verified receipt may disregard its own default, never a person reset.
   let resetContext = context;
+  const preTurn = parseObjectValue(context.preTurnRetrySession);
+  if (issueRef && preTurn.failedStartId && preTurn.receivingRunId === run.id) {
+    const { checkPreTurnOpening } = await import("../native-runtime/pre-turn-session.js");
+    await checkPreTurnOpening(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id },
+      input.config.responsibleUserId ?? null, context);
+  }
   const retry = parseObjectValue(run.runnerProfileJson?.personRetryCheckpoint);
-  if (taskSession && issueRef && (context.forceFreshSession !== true || retry.digest) &&
+  if (taskSession && issueRef && !preTurn.failedStartId && (context.forceFreshSession !== true || retry.digest) &&
       (retry.digest || run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string")) {
     const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
     let verifiedRetrySourceId: string | undefined;
