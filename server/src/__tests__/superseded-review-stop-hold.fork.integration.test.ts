@@ -184,12 +184,22 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId))).toHaveLength(1);
   });
 
-  it("control: leaves no timer due for a hold that only the proof of the stop can clear", async () => {
+  it("is due for the board 30 minutes after it was recorded, once, and only while its task still waits for it", async () => {
     const f = await stoppedReview();
     await f.release();
+    const [hold] = await f.holds();
+    const due = hold!.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS;
+    expect(await nextNativeTerminalHoldHandOffAt(db)).toBe(due);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
     expect(await nextNativeTerminalHoldHandOffAt(db)).toBeNull();
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    await handOffAgedNativeTerminalHolds(db, new Date(due));
+    expect(await f.holds()).toEqual([expect.objectContaining({ id: hold!.id, status: "active", ownerType: "board" })]);
+    expect(await nextNativeTerminalHoldHandOffAt(db)).toBeNull();
+    expect(await f.blocker()).not.toBeNull();
     await f.runnerStops();
     await f.resume();
+    expect(await f.blocker()).toBeNull();
   });
 
   it("control: a person's Stop leaves no hold and no status change, and promotes nothing", async () => {

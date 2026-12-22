@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
+import request from "supertest";
 import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, chatActions, companies, heartbeatRuns, issueRecoveryActions, issues }
@@ -17,13 +18,14 @@ import { setupRunnerPrpWebSocketServer, runnerPrpWebSocketInternals } from "../.
 import { heartbeatService } from "../heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { hasNativeLocalProcessStop } from "../native-local-process-stop.js";
+import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "../chat-github-reviews.js";
 import { createToolGatewayService } from "../tool-gateway.js";
 import { registerAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import type { StorageService } from "../../storage/types.js";
-import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime } from "../../__tests__/chat-channels/providers.js";
+import { type TestDb, boardActor, describeEmbeddedPostgres, FakeChatSdkRuntime } from "../../__tests__/chat-channels/providers.js";
 import { createChatChannelHarness } from "../../__tests__/chat-channels/harness.js";
 import { createGitHubHarness } from "../../__tests__/chat-channels/github-harness.js";
 import { createGitHubReviewHarness } from "../../__tests__/chat-channels/github-review-harness.js";
@@ -161,7 +163,7 @@ for await (const line of createInterface({input:process.stdin})) {
   }
 
   /** An automatic review whose native run is running, and a newer head's wake deferred behind it. */
-  async function runningReviewWithNewerHead() {
+  async function runningReviewWithNewerHead(comment?: "only" | "before the pushes" | "after the pushes") {
     const f = await rev.reviewBotFixture();
     const workspace = join(root, `workspace-${randomUUID()}`), home = join(root, `codex-home-${randomUUID()}`);
     await Promise.all([workspace, home].map(path => mkdir(path, { recursive: true })));
@@ -192,11 +194,27 @@ for await (const line of createInterface({input:process.stdin})) {
       eq(agentWakeupRequests.status, "deferred_issue_execution")));
     const admitted = async (id: string) => (await db.select({ status: chatActions.status, result: chatActions.result })
       .from(chatActions).where(eq(chatActions.id, id)))[0];
+    /** A person writes on the task's page while the review runs. Returns the comment, saved behind the running review. */
+    const writeComment = async () => {
+      const board = express(); board.use(express.json());
+      board.use((req, _res, next) => { req.actor = boardActor(f.companyId); next(); });
+      board.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: f.service })); board.use(errorHandler);
+      const posted = await request(board).post(`/api/issues/${issueId}/comments`).send({ body: "Please also check the migration." });
+      expect(posted.status).toBe(201);
+      const id = posted.body.id as string;
+      await waitFor(deferred, rows => rows.some(row => queuedCommentIdsFromWakePayload(row.payload).includes(id)), "the comment was not saved");
+      return id;
+    };
+    const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId, runId: run!.id };
+    const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+    let commentId = comment && comment !== "after the pushes" ? await writeComment() : null;
+    if (comment === "only") return { ...f, run: run!, issueId, first: null, wake: null, session, runs, task, startedTurns, before, commentId };
     // A first push is steered into the running review, but the provider never
     // acknowledges it, so that steering stays pending (uncertain outcome).
     pull.head = { sha: "1".repeat(40) };
     expect((await webhook("synchronize")).status).toBe(202);
-    const [first] = await waitFor(deferred, rows => rows.length === 1, "first push's wake was not deferred");
+    const chats = async () => (await deferred()).filter(row => row.idempotencyKey?.startsWith("chat-inbound:"));
+    const [first] = await waitFor(chats, rows => rows.length === 1, "first push's wake was not deferred");
     await waitFor(() => admitted(first!.id), row => row?.status === "processed", "first push's wake was not admitted", 40_000);
     // A second push then cannot be steered while that steering is pending.
     // Steering throws, and admission settles the second wake as already durable
@@ -205,17 +223,14 @@ for await (const line of createInterface({input:process.stdin})) {
     // in production is not yet named.
     pull.head = { sha: "f".repeat(40) };
     expect((await webhook("synchronize")).status).toBe(202);
-    const [wake] = await waitFor(async () => (await deferred()).filter(row => row.id !== first!.id), rows => rows.length === 1,
+    const [wake] = await waitFor(async () => (await chats()).filter(row => row.id !== first!.id), rows => rows.length === 1,
       "second push's wake was not deferred");
     await waitFor(() => admitted(wake!.id), row => row?.status === "processed", "second push's wake was not admitted");
     expect(await admitted(wake!.id)).toMatchObject({ result: { code: "inbound_wakeup_already_durable",
       receiptStatus: "deferred_issue_execution", runId: null } });
     expect((await deferred()).find(row => row.id === wake!.id)?.payload).not.toHaveProperty("githubSteering");
-    const session = { companyId: f.companyId, agentId: f.assignedAgentId, issueId, runId: run!.id };
-    const incidents = () => db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
-      .where(eq(issueRecoveryActions.sourceIssueId, issueId));
-    const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
-    return { ...f, run: run!, issueId, first: first!, wake: wake!, session, runs, incidents, task, startedTurns, before };
+    commentId ??= comment ? await writeComment() : null;
+    return { ...f, run: run!, issueId, first: first!, wake: wake!, session, runs, task, startedTurns, before, commentId };
   }
 
   const holds = (issueId: string) => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
@@ -244,7 +259,7 @@ for await (const line of createInterface({input:process.stdin})) {
     closeProcessRunAdmission();
     const [successor] = await waitFor(async () => (await f.runs()).filter(run => run.id !== f.run.id), rows => rows.length > 0,
       "the newer review did not start when the old Runner stopped", 60_000);
-    expect(successor!.wakeupRequestId).toBe(f.wake.id);
+    expect(successor!.wakeupRequestId).toBe(f.wake!.id);
     expect(await hasNativeLocalProcessStop(db, f.companyId, f.run.id)).toBe(true);
     expect(await open(f.issueId)).toEqual([]);
     expect((await holds(f.issueId)).filter(row => row.ownerType !== "system")).toEqual([]);
@@ -263,15 +278,41 @@ for await (const line of createInterface({input:process.stdin})) {
     expect(await open(f.issueId)).toEqual([]);
     expect(await blockedChanges(f.issueId)).toEqual([]);
     // The saved newer review is untouched, and starts once its owner is back.
-    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id)))[0])
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake!.id)))[0])
       .toMatchObject({ status: "deferred_issue_execution", runId: null });
     closeProcessRunAdmission();
     h.createService(new FakeChatSdkRuntime(), f.providerFetch, { wakeup: heartbeat.wakeup });
     await resumeDeferredChatWake(db, { companyId: f.companyId, agentId: f.assignedAgentId, issueId: f.issueId,
-      requestId: f.wake.id, recoverySweep: true });
+      requestId: f.wake!.id, recoverySweep: true });
     const [successor] = await waitFor(async () => (await f.runs()).filter(run => run.id !== f.run.id), rows => rows.length > 0,
       "the newer review did not start after its owner returned");
-    expect(successor!.wakeupRequestId).toBe(f.wake.id);
+    expect(successor!.wakeupRequestId).toBe(f.wake!.id);
     expect((await f.task()).status).not.toBe("blocked");
+  }, 200_000);
+
+  it.each(["only", "before the pushes", "after the pushes"] as const)(
+    "delivers a person's comment from before the stop exactly once, in a run that starts by itself (saved: %s)", async when => {
+    const f = await runningReviewWithNewerHead(when);
+    // Without a newer request the review's own check does not stop it, so the case stops it as that check does.
+    if (when === "only") await stopSuperseded(f.run.id); else await stopForNewerHead(f);
+    closeProcessRunAdmission();
+    await heartbeat.drainActiveRunExecutions();
+    expect(await hasNativeLocalProcessStop(db, f.companyId, f.run.id)).toBe(true);
+    const carrying = async () => (await f.runs()).filter(run => run.id !== f.run.id
+      && (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(f.commentId!));
+    // Each admitted run ends before it starts, until nothing is left. Nobody writes or presses anything.
+    const order: Array<string | null> = [];
+    for (let turn = 0; turn < 5; turn++) {
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      const live = (await f.runs()).filter(run => run.status === "queued");
+      if (!live.length) break;
+      expect(live).toHaveLength(1);
+      order.push(live[0]!.wakeupRequestId);
+      await heartbeat.cancelRun(live[0]!.id);
+    }
+    expect(await carrying()).toHaveLength(1);
+    if (f.wake) expect(order[0]).toBe(f.wake.id);
+    expect((await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, f.assignedAgentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution"))))).toEqual([]);
   }, 200_000);
 });

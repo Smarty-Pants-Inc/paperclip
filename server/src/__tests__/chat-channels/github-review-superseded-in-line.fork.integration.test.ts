@@ -1,18 +1,24 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, companies, completionContracts, environmentLeases, environments, executionWorkspaces,
   executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
   workspaceOperations } from "@paperclipai/db";
+import { errorHandler } from "../../middleware/error-handler.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { queuedCommentIdsFromWakePayload } from "../../services/issue-queued-comment-queue.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { continueHeldExecutions, resetBacklogContinuationPacingForTests } from "../../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../../services/legacy-execution-recovery.js";
+import { taskInterruptionPresentation } from "../../services/task-interruption-presentation.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../../services/native-runtime/completion-contracts.js";
 import { remoteTerminationReceipt } from "../../services/remote-execution-termination.js";
 import { createSystemRecovery } from "../../services/system-recovery-state.js";
-import { describeEmbeddedPostgres } from "./providers.js";
+import { boardActor, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -28,7 +34,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
 
   type Form = "the hold stays active" | "the hold is closed at once";
 
-  async function supersededInLine(options: { form: Form; pushes: number; files: boolean }) {
+  async function supersededInLine(options: { form: Form; pushes: number; files: boolean; comment?: boolean }) {
     const db = h.db;
     resetBacklogContinuationPacingForTests(db);
     const f = await reviews.reviewBotFixture();
@@ -64,7 +70,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect((await h.readHeartbeatRunsById(runId))[0]).toMatchObject({ status: "queued" });
     const pushes: string[] = [];
     for (let i = 0; i < options.pushes; i += 1) pushes.push(await deliver("synchronize", String(i + 1).repeat(40)));
-    const newestId = pushes.at(-1)!;
+    const newestId = pushes.at(-1) ?? null;
     const issueId = (await h.readChatConversationsByEndpointId(f.endpoint.id))[0]!.issueId!;
 
     // The older request comes to its turn: its run starts in a remote environment.
@@ -90,6 +96,22 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     await db.update(agentWakeupRequests).set({ status: "claimed" }).where(eq(agentWakeupRequests.id, olderId));
     await db.update(issues).set({ executionWorkspaceId: workspaceId, status: "in_progress", executionRunId: runId, checkoutRunId: runId,
       executionAgentNameKey: "maya", executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+    // A person writes on the task while the older review runs, so before its stop.
+    let commentId: string | null = null;
+    const board = express();
+    board.use(express.json());
+    board.use((req, _res, next) => { req.actor = boardActor(companyId); next(); });
+    board.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: f.service }));
+    board.use(errorHandler);
+    const retry = () => request(board).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: runId });
+    if (options.comment) {
+      const posted = await request(board).post(`/api/issues/${issueId}/comments`).send({ body: "Please also check the migration." });
+      expect(posted.status).toBe(201);
+      commentId = posted.body.id as string;
+      const carries = (wake: typeof agentWakeupRequests.$inferSelect) => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId!);
+      await expect.poll(async () => (await wakes()).filter(wake => wake.status === "deferred_issue_execution" && carries(wake)),
+        { timeout: 10_000 }).toHaveLength(1);
+    }
     /** The finalizer accepts and commits the cancellation. It gives the task no new direction. */
     const cancellationResult = async () => (await db.insert(nativeRunResults).values({ companyId, issueId, runId,
       completionContractId: contract!.id, serverFingerprint: runId, schemaStatus: "accepted", canonicalSha256: randomUUID(),
@@ -98,11 +120,12 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: accepted ? "workspace_finalizing" : "observed", resultId: accepted });
 
     // Its first read is refused, and the system stops it.
-    const review = githubChatReviewService(db, f.providerFetch, id => heartbeat.cancelRun(id,
-      "A replacement GitHub review is queued for the current head",
-      { expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true }));
-    await expect(review.execute({ companyId, issueId, agentId, runId }, "read_pull_request", { section: "metadata" }))
+    const stop = (id: string) => heartbeat.cancelRun(id, "A replacement GitHub review is queued for the current head",
+      { expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true });
+    const review = githubChatReviewService(db, f.providerFetch, stop);
+    if (newestId) await expect(review.execute({ companyId, issueId, agentId, runId }, "read_pull_request", { section: "metadata" }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
+    else await stop(runId);
     const [stopped] = await h.readHeartbeatRunsById(runId);
     expect(stopped).toMatchObject({ status: "cancelled", errorCode: "github_review_superseded" });
     if (options.files) await recordRequiredWorkspaceRestoreFailure(db, stopped!, { workspaceRestoreFailure: "restore_failed" }, leased!);
@@ -113,9 +136,9 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect((await continuation())?.status).toBe(accepted ? "active" : "resolved");
     await db.update(nativeRunFinalizations).set({ phase: "committed", resultId: accepted ?? await cancellationResult(), leaseOwner: null })
       .where(eq(nativeRunFinalizations.runId, runId));
-    const pass = async () => {
-      await settleUnrecoverableExecutions(db);
-      await continueHeldExecutions(db);
+    const pass = async (now = new Date()) => {
+      await settleUnrecoverableExecutions(db, now);
+      await continueHeldExecutions(db, now);
       await heartbeat.resumeDeferredExecutionReceipts({ companyId });
     };
     await pass();
@@ -151,7 +174,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
         attemptLimit: 6, retryable: true, requestIds: [] } } }).where(eq(issueRecoveryActions.id, files.id));
       await resume();
     };
-    return { db, issueId, newestId, pushes, started, wakes, holds, pass, environmentStops, filesSaved,
+    return { db, heartbeat, board, retry, commentId, issueId, newestId, pushes, started, wakes, holds, pass, environmentStops, filesSaved,
       task: async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!,
       blockedChanges: async () => (await db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
         eq(activityLog.action, "issue.updated")))).filter(row => row.details?.status === "blocked") };
@@ -173,6 +196,110 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect((await f.started()).map(run => [run.wakeupRequestId, run.status])).toEqual([[f.newestId, "queued"]]);
     expect((await f.task()).status).not.toBe("blocked");
     expect(await f.blockedChanges()).toEqual([]);
+    expect((await f.holds()).filter(row => ["active", "escalated"].includes(row.status))).toEqual([]);
+  }, 60_000);
+
+  /** The runs that carry this comment as input. */
+  const carrying = async (f: Awaited<ReturnType<typeof supersededInLine>>) => (await f.started())
+    .filter(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(f.commentId!));
+
+  it.each((["the hold is closed at once", "the hold stays active"] as const).flatMap(form => [
+    { form, pushes: 0, files: false }, { form, pushes: 1, files: false }, { form, pushes: 1, files: true }]))(
+    "delivers a person's comment from before the stop exactly once, in a run that starts by itself ($form, newer pushes: $pushes, files to save: $files)", async options => {
+    const f = await supersededInLine({ ...options, comment: true });
+    await f.environmentStops();
+    if (options.files) await f.filesSaved();
+    await f.pass();
+    if (options.pushes) {
+      // The newest review starts first, with its own message only. The comment waits for its turn, and then starts.
+      const [review, ...others] = await f.started();
+      expect(others).toEqual([]);
+      expect(review).toMatchObject({ wakeupRequestId: f.newestId, status: "queued" });
+      expect(await carrying(f)).toEqual([]);
+      await f.heartbeat.cancelRun(review!.id);
+      await f.pass();
+    }
+    const [delivery, ...again] = await carrying(f);
+    expect(again).toEqual([]);
+    expect(delivery).toMatchObject({ status: "queued", contextSnapshot: { source: "issue.comment", wakeCommentIds: [f.commentId] } });
+    await f.heartbeat.cancelRun(delivery!.id);
+    await f.pass();
+    expect((await carrying(f)).map(run => run.id)).toEqual([delivery!.id]);
+    expect((await f.wakes()).filter(wake => wake.status === "deferred_issue_execution")).toEqual([]);
+  }, 60_000);
+
+  const minute = (minutes: number) => new Date(Date.now() + minutes * 60_000);
+  const TEXT = "The older review's end could not be confirmed. Retry starts the newest one as soon as it is.";
+
+  it.each(["the hold is closed at once", "the hold stays active"] as const)(
+    "hands the hold to the board after 30 minutes without proof, and clears it when the proof comes later (%s)", async form => {
+    const f = await supersededInLine({ form, pushes: 1, files: false });
+    await f.pass(minute(29));
+    expect((await f.holds()).map(row => row.ownerType)).toEqual(["system"]);
+    await f.pass(minute(31));
+    await f.pass(minute(32));
+    expect(await f.holds()).toEqual([expect.objectContaining({ status: "active", ownerType: "board", nextAction: TEXT })]);
+    const page = await request(f.board).get(`/api/issues/${f.issueId}/recovery-actions`);
+    expect(page.body.active).toMatchObject({ ownerType: "board", nextAction: TEXT });
+    // The task's page reads the clock itself.
+    vi.useFakeTimers({ toFake: ["Date"], now: minute(32) });
+    const shown = await taskInterruptionPresentation(f.db, await f.task()).finally(() => vi.useRealTimers());
+    expect(shown).toMatchObject({ state: "failed", canRetry: true });
+    expect((await f.db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueId),
+      eq(activityLog.action, "issue.execution_recovery_handed_off")))).map(row => row.details?.reason)).toEqual(["recovery_time_bound"]);
+    // The hold is handed on, not cleared: nothing starts beside a Runner that may still be alive.
+    expect(await f.started()).toEqual([]);
+    await f.environmentStops();
+    await f.pass(minute(40));
+    expect(await f.holds()).toEqual([expect.objectContaining({ status: "resolved", outcome: "cancelled", ownerType: "system" })]);
+    expect((await f.started()).map(run => [run.wakeupRequestId, run.status])).toEqual([[f.newestId, "queued"]]);
+    expect(await f.blockedChanges()).toEqual([]);
+  }, 60_000);
+
+  it.each(["the hold is closed at once", "the hold stays active"] as const)(
+    "control: a stopped review with files to save never reaches the board, its workspace is given up and the newest review starts (%s)", async form => {
+    const f = await supersededInLine({ form, pushes: 1, files: true });
+    for (const at of [5, 12, 31, 32]) await f.pass(minute(at));
+    expect((await f.started()).map(run => [run.wakeupRequestId, run.status])).toEqual([[f.newestId, "queued"]]);
+    expect((await f.holds()).filter(row => row.status !== "resolved")).toEqual([]);
+  }, 60_000);
+
+  it("control: a new comment on a hold that the board has starts nothing before the proof, and is delivered once after it", async () => {
+    const f = await supersededInLine({ form: "the hold stays active", pushes: 1, files: false });
+    await f.pass(minute(31));
+    const posted = await request(f.board).post(`/api/issues/${f.issueId}/comments`).send({ body: "Is this still running?" });
+    await f.pass(minute(36));
+    expect(await f.started()).toEqual([]);
+    await f.environmentStops();
+    await f.pass(minute(40));
+    const [review, ...others] = await f.started();
+    expect(others).toEqual([]);
+    expect(review).toMatchObject({ wakeupRequestId: f.newestId, status: "queued" });
+    await f.heartbeat.cancelRun(review!.id);
+    await f.pass(minute(41));
+    expect((await f.started()).filter(run => run.id !== review!.id).map(run => run.contextSnapshot?.wakeCommentIds)).toEqual([[posted.body.id]]);
+  }, 60_000);
+
+  it.each((["the hold is closed at once", "the hold stays active"] as const).flatMap(form => [5, 35].map(at => ({ form, at }))))(
+    "saves a Retry at minute $at without proof, starts nothing beside the old Runner, and starts the newest review once on the proof ($form)", async ({ form, at }) => {
+    const f = await supersededInLine({ form, pushes: 1, files: false });
+    if (at > 30) await f.pass(minute(31));
+    const clicked = await f.retry();
+    expect([clicked.status, clicked.body.accepted]).toEqual([202, true]);
+    const retry = async () => (await f.wakes()).find(wake => wake.id === clicked.body.requestId)!;
+    await f.pass(minute(at + 1));
+    await f.pass(minute(39));
+    expect(await f.started()).toEqual([]);
+    expect(await retry()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await f.holds()).toEqual([expect.objectContaining({ status: "active", ownerType: "board", nextAction: TEXT })]);
+    // A second click joins the first.
+    expect((await f.retry()).body).toMatchObject({ accepted: true, requestId: clicked.body.requestId });
+    await f.environmentStops();
+    await f.pass(minute(40));
+    const [review, ...others] = await f.started();
+    expect(others).toEqual([]);
+    expect(review).toMatchObject({ wakeupRequestId: f.newestId, status: "queued" });
+    expect(await retry()).toMatchObject({ status: "coalesced", runId: review!.id });
     expect((await f.holds()).filter(row => ["active", "escalated"].includes(row.status))).toEqual([]);
   }, 60_000);
 });
