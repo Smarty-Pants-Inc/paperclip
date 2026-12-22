@@ -430,7 +430,7 @@ import {
 import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
-  piInstructionsOnlyChanged, piSkillVersionsAndInstructionsChanged,
+  piInstructionsOnlyChanged, piSettingsOnlyChanged, piSkillVersionsAndInstructionsChanged,
   nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piLiveAppComparison, piRuntimePromptRefreshMatches,
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
@@ -1748,6 +1748,8 @@ async function retireWarmPredecessor(
   reason: string,
   options?: Parameters<typeof closeWarmNativeSession>[3] & {
     otherSandboxTarget?: AdapterExecutionTarget | null;
+    /** Fork: the waiting run tells its person that the last turn is still being saved, and when that is over. */
+    onSaveOwed?: (owed: boolean) => void;
   },
 ): Promise<WarmRetirementOutcome> {
   // A retirement the controller times is named by its caller. The others, such as the one taken while the next run
@@ -1761,6 +1763,8 @@ async function retireWarmPredecessorSteps(
   reason: string,
   options?: Parameters<typeof closeWarmNativeSession>[3] & {
     otherSandboxTarget?: AdapterExecutionTarget | null;
+    /** Fork: the waiting run tells its person that the last turn is still being saved, and when that is over. */
+    onSaveOwed?: (owed: boolean) => void;
   },
 ): Promise<WarmRetirementOutcome> {
   // Chaos cell SR1U: a sandbox owner whose stop stays unconfirmed even when
@@ -1777,13 +1781,16 @@ async function retireWarmPredecessorSteps(
     throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId,
       new Error("warm Runner stop unconfirmed (injected test fault)"));
   }
-  const { otherSandboxTarget, ...closeOptions } = options ?? {};
+  const { otherSandboxTarget, onSaveOwed, ...closeOptions } = options ?? {};
   const closeArg = Object.keys(closeOptions).length > 0 ? closeOptions : undefined;
   const directoryWaitDeadline = Date.now() + warmRetirementDirectoryWait.timeoutMs;
+  let saveRepeats = 0, saveOwedSince: number | undefined;
+  let lastRejection: unknown;
   for (;;) {
     try {
       await closeWarmNativeSession(entry, reason, "predecessor_retirement", closeArg);
       await recordProvenWarmOwnerClose(entry);
+      if (saveRepeats > 0) onSaveOwed?.(false);
       return "retired";
     } catch (error) {
       if (error instanceof AgentDirectoryOperationBusyError) {
@@ -1795,6 +1802,22 @@ async function retireWarmPredecessorSteps(
           logger.warn({ err: receiptError, runId: entry.runId }, "could not keep the predecessor's agent files for later collection");
         });
         throw new NativePredecessorRetirementDirectoryBusyError(entry.runId, error);
+      }
+      // Fork: the Runner is stopped and only the save of its conversation did not get through (a stalled or refused transfer).
+      // Closing again repeats just that save, and a later success makes the conversation resumable again. Giving up here
+      // would begin a new conversation because of a short outage, so the next turn waits for the save first, for a bounded time.
+      // A close that cannot be attempted again returns the very same rejection; waiting would change nothing.
+      const rejection = error instanceof AggregateError ? error.errors[0] : error;
+      const owed = rejection === lastRejection ? null
+        : predecessorSaveStillOwed(rejection, { repeats: saveRepeats, since: saveOwedSince ??= Date.now() });
+      lastRejection = rejection;
+      if (owed) {
+        saveRepeats++;
+        logger.warn({ ...boundedErrorFields(error), runId: entry.runId, providerLeaseId: entry.providerLeaseId ?? null, repeat: saveRepeats, waitMs: owed.waitMs },
+          "the previous turn's conversation is not saved yet; repeating the save before the next turn starts");
+        if (saveRepeats === 1) onSaveOwed?.(true);
+        await new Promise(resolve => setTimeout(resolve, owed.waitMs));
+        continue;
       }
       entry.retirementUnproven = true;
       if (otherSandboxTarget && isDifferentSandboxTarget(entry, otherSandboxTarget)) {
@@ -1810,6 +1833,48 @@ async function retireWarmPredecessorSteps(
 }
 
 export const warmRetirementDirectoryWait = { timeoutMs: 300_000, pollMs: 1_000 };
+
+/** Fork: how long a start waits for the save of its predecessor: three repeats, or what the refusal itself asks for, and never
+ * more than a minute in all. A longer wait belongs between two runs, not inside a start. */
+export const warmRetirementSaveWait = { delaysMs: [5_000, 15_000, 30_000] as readonly number[], askedLimitMs: 30_000, limitMs: 60_000 };
+
+/**
+ * Fork: the one place that says the predecessor's save is still owed, and how long to wait before it is repeated, instead of
+ * giving the saved conversation up. Null gives it up here: another kind of failure, no repeat left, or a wait over the limit.
+ */
+export function predecessorSaveStillOwed(error: unknown, input: { repeats: number; since: number; now?: number; random?: () => number }): { waitMs: number } | null {
+  const step = warmRetirementSaveWait.delaysMs[input.repeats];
+  if (step === undefined || !providerStateSaveMayPassLater(error)) return null;
+  const asked = (error as { retryAfterMs?: unknown }).retryAfterMs;
+  // Up to a fifth more, so that starts refused together do not come back together.
+  const spread = 1 + (input.random ?? Math.random)() / 5;
+  const waitMs = typeof asked === "number" && asked > 0
+    ? asked <= warmRetirementSaveWait.askedLimitMs ? Math.ceil(asked * spread) : Infinity
+    : Math.round(step * spread);
+  return (input.now ?? Date.now()) + waitMs - input.since <= warmRetirementSaveWait.limitMs ? { waitMs } : null;
+}
+
+const failedProviderStateSaves = new WeakSet<Error>();
+const PROVIDER_STATE_TRANSFER_FAILURE = /^(?:runner_remote_checkpoint_(?:failed|snapshot_failed)|native_harness_storage_(?:download_stalled|upload_stalled|persist_deadline_exceeded))\b/;
+
+/** Fork: the final save of a settled conversation failed before anything was stored. Only a failed transfer can pass later:
+ * every other named refusal (an incomplete, changed, unsafe or too large state, a lost owner) stays what it is. */
+export function noteFailedProviderStateSave(error: unknown): void {
+  if (error instanceof Error && (isTransientRemoteCheckpointReadFailure(error) || PROVIDER_STATE_TRANSFER_FAILURE.test(error.message)
+    || !/^(?:runner|native)_/.test(error.message))) failedProviderStateSaves.add(error);
+}
+
+export function providerStateSaveMayPassLater(error: unknown): boolean {
+  const pending: unknown[] = [error];
+  for (let seen = 0; pending.length > 0 && seen < 16; seen++) {
+    const current = pending.shift();
+    if (!(current instanceof Error)) continue;
+    if (failedProviderStateSaves.has(current)) return true;
+    if (current instanceof AggregateError) pending.push(...current.errors);
+    pending.push(current.cause);
+  }
+  return false;
+}
 
 export const postTurnInstructionDirectoryWait = {
   timeoutMs: 30_000,
@@ -10190,6 +10255,8 @@ type NativeSessionContinuationMatchOptions = {
   /** The checkpoint selection's own authorizations for replay at the next launch. */
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  /** Fork: the keep rule kept this saved session: any change of settings, by a cold resume. */
+  allowPiSettingsChange?: boolean;
 };
 
 function matchesNativeSessionContinuation(
@@ -10240,6 +10307,13 @@ function matchesNativeSessionContinuation(
     (piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
       piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
+  // Fork: the keep rule's authority, for a new process only: the settings a launch reads afresh, and its Runner's idle policy.
+  if (options.allowPiSettingsChange === true && "runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
+    current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
+    previous.binding.issueId === current.binding.issueId &&
+    piSettingsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) &&
+    nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext,
+      session: { ...saved.session, lifecyclePolicy: current.session.lifecyclePolicy } } as NativeExecutionInput, previousOptions) === currentDigest) return true;
   // Fork: check the original provider, then compare the admitted selection's
   // digest. The live-process reuse gate still compares exact, unmodified digests.
   if (previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
@@ -10304,7 +10378,7 @@ export function piPackPredecessorMatches(
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
   codeModeEnabled = false,
   allowPiInstructionChange?: boolean,
-  release: Pick<NativeSessionContinuationMatchOptions, "piLegacyMcpDigest" | "allowPiSkillVersionChange"> = {},
+  release: Pick<NativeSessionContinuationMatchOptions, "piLegacyMcpDigest" | "allowPiSkillVersionChange" | "allowPiSettingsChange"> = {},
 ): boolean {
   // Fork: only a release crossing can use the selector's prompt-composition
   // authority. Same-release pack matching keeps its existing rules.
@@ -10316,7 +10390,8 @@ export function piPackPredecessorMatches(
     matchesNativeSessionContinuation(previous, execution,
       { executionTargetKind: "remote", toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange,
         piLegacyMcpDigest: crossing ? release.piLegacyMcpDigest : undefined,
-        allowPiSkillVersionChange: crossing && release.allowPiSkillVersionChange });
+        allowPiSkillVersionChange: crossing && release.allowPiSkillVersionChange,
+        allowPiSettingsChange: release.allowPiSettingsChange });
 }
 
 async function recordedPiPredecessorProviderDigest(input: {
@@ -10328,6 +10403,7 @@ async function recordedPiPredecessorProviderDigest(input: {
   // Fork: carry only the checkpoint selection's verified assignment and replay authority.
   piLegacyMcpDigest?: string;
   allowPiSkillVersionChange?: boolean;
+  allowPiSettingsChange?: boolean;
   toolRefreshOnResume?: boolean;
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
@@ -10367,6 +10443,7 @@ async function recordedPiPredecessorProviderDigest(input: {
     if (!piPackPredecessorMatches(previous, execution, identity.runId, input.toolRefreshOnResume, input.allowPiConnectionNotice,
       input.codeModeEnabled === true, input.allowPiInstructionChange, {
         piLegacyMcpDigest: input.piLegacyMcpDigest, allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+        allowPiSettingsChange: input.allowPiSettingsChange,
       })) return undefined;
     // The exact source's persisted PRP header independently binds the Runner
     // and protocol lease. This bounded read does not restore or adopt state.
@@ -11989,6 +12066,8 @@ function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSe
     networkAccess: environment?.PAPERCLIP_RUNNER_NETWORK_ACCESS === "enabled",
     coreGitHubAccess: needsCoreGitHubAccess(input),
     instructionRoot: input.instructionWorkingCopy?.root ?? null,
+    // Fork: present only for a configured name the two comparisons above leave out (NODE_OPTIONS, for example).
+    ...(input.otherConfiguredEnvironmentDigest ? { otherConfiguredEnvironment: input.otherConfiguredEnvironmentDigest } : {}),
   });
 }
 
@@ -14313,10 +14392,14 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   getFreshSessionHandoff?: () => Promise<string | null>;
   /** Retire a retained transport so recovery can replace provider tool declarations. */
   refreshTools?: boolean;
+  /** Fork: a digest of the configured variables that neither the configured projection nor the credentials hold. */
+  otherConfiguredEnvironmentDigest?: string;
   toolRefreshOnResume?: boolean;
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  /** Fork: the keep rule kept this saved session: any change of settings, by a cold resume. */
+  allowPiSettingsChange?: boolean;
   piLegacyMcpDigest?: string;
   db: Db;
   execution: NativeExecutionInput;
@@ -15103,6 +15186,16 @@ async function executePaperclipNativeSessionAttempt(
         payload: { road, closeTimingsMs: timings },
       }).catch(() => undefined);
     },
+    // Fork: the chat shows this event's state as its status line. A page that does not know the state draws nothing.
+    onSaveOwed: (owed: boolean) => {
+      void appendHeartbeatRunEvent(input.db, {
+        companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, agentId: input.execution.binding.agentId,
+        eventType: "native.runner_connection", stream: "system", level: owed ? "warn" : "info",
+        message: owed ? "Saving the last turn of this conversation did not get through yet. This turn starts once it is saved."
+          : "The last turn of this conversation is saved.",
+        payload: { state: owed ? "saving_last_turn" : "restored" },
+      }).catch(() => undefined);
+    },
   });
   const target = input.runnerExecutionTarget;
   const portableTarget = target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask ? target : undefined;
@@ -15492,6 +15585,7 @@ async function executePaperclipNativeSessionAttempt(
             allowPiConnectionNotice: input.allowPiConnectionNotice,
             allowPiInstructionChange: input.allowPiInstructionChange,
             allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+            allowPiSettingsChange: input.allowPiSettingsChange,
             piLegacyMcpDigest: input.piLegacyMcpDigest,
           },
         ),
@@ -23403,6 +23497,8 @@ export async function createRunnerdBackend(input: {
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  /** Fork: the keep rule kept this saved session: any change of settings, by a cold resume. */
+  allowPiSettingsChange?: boolean;
   piLegacyMcpDigest?: string;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
@@ -24162,6 +24258,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
                   allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+                  allowPiSettingsChange: input.allowPiSettingsChange,
                   piLegacyMcpDigest: input.piLegacyMcpDigest,
                 })
               : matchesNativeSessionContinuation(previous, input.execution, {
@@ -24171,6 +24268,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
                   allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+                  allowPiSettingsChange: input.allowPiSettingsChange,
                   ...(input.piLegacyMcpDigest ? { piLegacyMcpDigest: input.piLegacyMcpDigest, toolRefreshOnResume: input.toolRefreshOnResume } : {}),
                 });
         },
@@ -24810,6 +24908,7 @@ async function createRunnerdBackendWithinSessionClaim(
         identity: piPackPredecessor, warmPreviousExecution: input.remoteWarmRecovery?.previousExecution,
         toolRefreshOnResume: input.toolRefreshOnResume, allowPiConnectionNotice: input.allowPiConnectionNotice,
         allowPiInstructionChange: input.allowPiInstructionChange, allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+ allowPiSettingsChange: input.allowPiSettingsChange,
         piLegacyMcpDigest: input.piLegacyMcpDigest, codeModeEnabled: input.codeModeEnabled === true }) : undefined;
   const providerPackAuthorityBinding = () => ({
     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
@@ -26446,6 +26545,7 @@ async function createRunnerdBackendWithinSessionClaim(
         const reusableLeaseConfigured = runCtx.reusableLeaseConfigured ?? (
           remoteTarget?.transport === "sandbox" ? remoteTarget.reusableLeaseConfigured : undefined
         );
+        if (!checkpointBackupStored && settlement === "settled") noteFailedProviderStateSave(error); // Fork
         if (!checkpointBackupStored && remoteTarget?.transport === "sandbox" && reusableLeaseConfigured !== true) {
           providerStateUnsavedMarked = await markAcceptedRunProviderStateUnsaved(input.db, runCtx.execution.binding)
             .catch(() => false) || providerStateUnsavedMarked;
