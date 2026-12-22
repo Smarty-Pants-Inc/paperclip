@@ -352,7 +352,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
-      return { providerLeaseId: id, metadata: { remoteCwd: HOME } };
+      // As the provider does: a reopened box names the folder it was asked for, or the one its lease recorded.
+      return { providerLeaseId: id, metadata: { remoteCwd: params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME } };
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
