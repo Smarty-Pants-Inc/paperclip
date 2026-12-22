@@ -66,7 +66,7 @@ async function readTurns(notifications: Notifications, last: number): Promise<Ar
 describe("the next run attaches before the driver has read the last one's backlog", () => {
   it.each([
     { unread: 1_500, read: 0 }, { unread: 1_500, read: 100 },
-    { unread: 2_500, read: 0 }, { unread: 6_000, read: 0 }, { unread: 20_000, read: 0 },
+    { unread: 2_500, read: 0 }, { unread: 6_000, read: 0 }, { unread: 6_000, read: 749 }, { unread: 20_000, read: 0 },
   ])("delivers $unread events, $read of them read before it, then the new run's", async ({ unread, read }) => {
     const { runner, second, acked, last, notifications } = await absence(items(unread), true);
     await second.transport.request("thread/read", {});
@@ -111,9 +111,13 @@ describe("the next run attaches before the driver has read the last one's backlo
 });
 
 describe("the next turn starts before the driver has read the last one's backlog", () => {
-  it.each([1_000, 1_500, 3_000])("answers turn/start at once and leaves %i events under the turn they belong to", async (count) => {
+  it.each([
+    { count: 1_000, told: "completed" }, { count: 1_500, told: "completed" },
+    // More than the queue would hold of a live stream: the driver is to read the end before it asks for more.
+    { count: 3_000, told: "inProgress" },
+  ])("answers turn/start at once and leaves $count events under the turn they belong to", async ({ count, told }) => {
     const { runner, second, turnId, acked, last, notifications } = await absence(items(count), true, { turnStartTimeoutMs: 5_000 });
-    await second.transport.request("thread/read", {});
+    expect(await second.transport.request("thread/read", {})).toMatchObject({ thread: { turns: [{ id: turnId, status: told }] } });
     runner.onTurnStart = () => items(3);
     const started = await second.transport.request("turn/start", { input: [{ type: "text", text: "Go on." }] }) as { turn: { id: string } };
     expect(started.turn.id).not.toBe(turnId);
@@ -167,6 +171,51 @@ describe("a turn that ended while no controller was attached", () => {
     expect(written.map(event => event.itemId)).toEqual(Array.from({ length: count }, (_, index) => `message-${index}`));
     expect(new Set(written.map(event => event.turnId))).toEqual(new Set([turnId]));
   }, 60_000);
+});
+
+describe("a further turn that the provider began itself while no controller was attached", () => {
+  it.each([
+    { count: 1_500, provider: "acpx", acpxAgent: "claude", providerStartedTurns: true },
+    { count: 3_000, provider: "acpx", acpxAgent: "claude", providerStartedTurns: true },
+    { count: 9_000, provider: "acpx", acpxAgent: "claude", providerStartedTurns: true },
+    { count: 3_000, provider: "codex" }, { count: 9_000, provider: "codex" },
+  ] as const)("comes after the end of the one before it: %o", async ({ count, ...profile }) => {
+    const { runner, first, attach, applied, restore } = await session();
+    const turnId = runner.activeTurnId!;
+    await first.detachControllerForRestart();
+    await restore();
+    const acked = runner.ackedSourceSeq;
+    runner.emit(...items(count));
+    runner.completeTurn({ awaitingProviderTurn: true });
+    const ended = runner.lastSourceSeq;
+    runner.startOwnTurn("own-turn");
+    runner.emit(...items(40));
+    const second = attach({ ...applied(acked), ...profile, resumeActiveTurnId: turnId });
+    const read = async () => (await second.transport.request("thread/read", {}) as { thread: { turns: Array<{ id: string; status: string }> } }).thread.turns
+      .map(turn => `${turn.id === turnId ? "first" : turn.id} ${turn.status}`);
+    // Behind a long backlog the driver learns of the end, and of the turn after it, when it reads them.
+    expect(await read()).toEqual(count > 2_048 ? ["first inProgress"] : ["first completed", "own-turn inProgress"]);
+    const notifications = second.transport.notifications()[Symbol.asyncIterator]();
+    const seen = await readTurns(notifications, runner.lastSourceSeq);
+    expect(await read()).toEqual(["first completed", "own-turn inProgress"]);
+    expect([...new Set(seen.map(event => event.sourceSeq))]).toEqual(range(acked, runner.lastSourceSeq));
+    expect([...new Set(seen.filter(event => event.sourceSeq <= ended).map(event => event.turnId))]).toEqual([turnId]);
+    expect([...new Set(seen.filter(event => event.sourceSeq > ended).map(event => event.turnId))]).toEqual(["own-turn"]);
+  }, 40_000);
+});
+
+describe("a question that was answered while no controller was attached", () => {
+  it.each([1_000, 9_000])("is not asked again when its answer is %i events behind it, unlike one that is still open", async (count) => {
+    const asked = (requestId: string): SyntheticEvent => ({ eventType: "runtime_request.created", priority: 0, payload: { request: { requestId, type: "input",
+      requestKind: "user_input", itemId: `${requestId}-item`, origin: { method: "item/tool/requestUserInput" }, input: { schema: "paperclip.question_set.v1",
+        questions: [{ id: "color", header: "Color", question: "Which color?", prompt: "Which color?", type: "text",
+          options: [{ id: "red", label: "Red", description: "r" }, { id: "blue", label: "Blue", description: "b" }], required: true }] } } } });
+    const { second, runner, acked } = await absence([asked("answered"), asked("open"), ...items(count),
+      { eventType: "runtime_request.resolved", priority: 0, payload: { requestId: "answered", requestKind: "user_input", requestType: "input" } }, ...items(5)], false);
+    await second.transport.request("thread/read", {});
+    if (count > 4_096) expect(runner.ackedSourceSeq).toBeLessThan(acked + count);
+    expect(second.transport.takeRestoredRuntimeRequests!().map(request => request.id)).toEqual(["open"]);
+  }, 40_000);
 });
 
 describe("a second controller is lost during the replay", () => {

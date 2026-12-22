@@ -1089,6 +1089,23 @@ const TURN_START_AFTER_END_EVENTS = 64;
 const TURN_END_EVENT_TYPES: ReadonlySet<string> = new Set([
   "turn.started", "turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled", "session.reconciled", "run.terminal",
 ]);
+const REQUEST_END_EVENT_TYPES: ReadonlySet<string> = new Set(["runtime_request.resolved", "runtime_request.cancelled", "runtime_request.expired"]);
+
+/** Fork: the first turn that ends in these events, by the same reading as runnerdRecoveredTurnTerminal. */
+function firstTurnEnding(events: readonly Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">[]): string | null {
+  let reconciledTurnId: string | null = null;
+  for (const event of events) {
+    const payload = record(record(event.envelope.payload).payload);
+    let ended: unknown = null;
+    if (event.eventType === "turn.started") reconciledTurnId = null;
+    else if (event.eventType === "session.reconciled") {
+      reconciledTurnId = typeof payload.previousProviderTurnId === "string" && payload.activeProviderTurnId == null ? payload.previousProviderTurnId : null;
+    } else if (event.eventType === "run.terminal") ended = reconciledTurnId;
+    else if (TURN_END_EVENT_TYPES.has(event.eventType)) ended = payload.providerTurnId ?? payload.turnId ?? record(payload.turn).id;
+    if (typeof ended === "string" && ended.length > 0) return ended;
+  }
+  return null;
+}
 
 export function createRunnerdTurnStartCursor(runId: string | undefined, activeTurnId: string, boundTurnId: string) {
   let scannedSourceSeq = 0;
@@ -5378,12 +5395,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (activeProviderTurnId !== null && this.#recoveryTurnBindingPending) await this.#awaitSnapshotTurnStart(activeProviderTurnId);
       this.#snapshotActiveProviderTurnId = activeProviderTurnId;
       if (activeProviderTurnId !== null) this.#turnId = activeProviderTurnId;
-      const recoveredTurns: Array<Record<string, unknown>> =
+      let recoveredTurns: Array<Record<string, unknown>> =
         activeProviderTurnId === null
           ? []
           : [{ id: activeProviderTurnId, status: "inProgress" }];
       let endedProviderTurnId: string | null = null;
-      let endsUnread = false;
       if (activeProviderTurnId === null && this.#turnId.length > 0) {
         const recoveryDeadline = Date.now() + 5_000;
         let terminal: RunnerdRecoveredTurnTerminal | null = null;
@@ -5393,19 +5409,20 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#pumpEvents();
           terminal = this.#core ? runnerdTurnOutcome(this.#core.store.state, this.#turnId)?.terminal ?? null : null;
           if (terminal !== null) break;
-          if (this.#endsInHeldBacklog(this.#turnId)) {
-            endsUnread = true;
-            break;
-          }
+          if (this.#core?.holdsEvents && this.#turnEndingUnread() !== null) break;
           await new Promise((resolveWait) => setTimeout(resolveWait, 10));
         }
         if (terminal !== null) {
           if (this.#recoveryTurnBindingPending) this.#settledStoppedTurns.add(this.#turnId);
           recoveredTurns.push({ id: this.#turnId, ...terminal });
           endedProviderTurnId = this.#turnId;
-        } else if (endsUnread) endedProviderTurnId = this.#turnId;
+        }
       }
-      if (restoreRuntimeRequests && activeProviderTurnId !== null) {
+      // Fork: with a long backlog the driver is told of the thread only as far as it will read: the first turn whose end is still
+      // unread is the running one, and its end comes in its place. Told of the end here, the driver would settle the turn at once
+      // and take the rest of it for history.
+      const endingUnread = this.#turnEndingUnread();
+      if (restoreRuntimeRequests && activeProviderTurnId !== null && endingUnread === null) {
         this.#restoredRuntimeRequests = liveAcpxRuntimeRequests(snapshot, this.#threadId, activeProviderTurnId, this.#durableTurnId);
         for (const request of this.#restoredRuntimeRequests) {
           this.#bridgedRuntimeInputs.set(String(request.id), {
@@ -5425,19 +5442,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       recoveredTurns.unshift(...priorTerminals.values());
       // Only the turn this controller's checkpoint names, live or just ended.
       // A different live turn has not been accepted by the driver yet.
-      const reattachedTurnId = activeProviderTurnId ?? endedProviderTurnId;
+      const reattachedTurnId = endingUnread ?? activeProviderTurnId ?? endedProviderTurnId;
+      if (endingUnread !== null) {
+        const from = recoveredTurns.findIndex(turn => turn.id === endingUnread);
+        recoveredTurns = [...(from < 0 ? recoveredTurns.filter(turn => turn.status !== "inProgress") : recoveredTurns.slice(0, from)),
+          { id: endingUnread, status: "inProgress" }];
+        if (this.#recoveryTurnBindingPending) this.#turnId = endingUnread;
+      }
       await this.#redeliverUnrecordedTurnItems(
         reattachedTurnId !== null && reattachedTurnId === this.options.resumeActiveTurnId ? reattachedTurnId : null);
       this.#recoveryTurnBindingPending = false;
       this.#pumpEvents();
-      // Fork: the end of a turn that lies behind more than the queue would hold of a live stream comes to the driver in its place
-      // there. Told of it here, the driver would settle the turn at once and take what it still has to read of it for history.
-      if (endedProviderTurnId !== null && (endsUnread || this.#endsInLongBacklog(endedProviderTurnId))) {
-        const reported = { id: endedProviderTurnId, status: "inProgress" };
-        const ended = recoveredTurns.findIndex(turn => turn.id === endedProviderTurnId);
-        if (ended < 0) recoveredTurns.push(reported);
-        else recoveredTurns[ended] = reported;
-      }
       const prepared = this.#preparedThreadWorkingDirectory();
       if (prepared.cwd !== undefined && typeof snapshot.cwd === "string"
         && snapshot.cwd.length > 0 && snapshot.cwd !== prepared.cwd) {
@@ -5534,8 +5549,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const clock = this.#admissionClock ?? new RunnerStallLedger();
     const lastDeadline = clock.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
     let progressAt = core.committedEventProgressAt(), stalledSince = clock.now();
+    // Fork: more events than that are waited for as long as they are the Runner's backlog and none is held.
     while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
-      && this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2) {
+      && (this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2 || this.#backlogIsArriving()) && !core.holdsEvents) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
       const now = clock.now(), latestProgressAt = core.committedEventProgressAt();
@@ -5581,6 +5597,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         open.delete(payload.requestId);
       }
     }
+    // Fork: one that was settled in the part of a backlog that is still held is not open.
+    for (const event of core.heldEvents(REQUEST_END_EVENT_TYPES)) open.delete(String(record(record(event.envelope.payload).payload).requestId));
     for (const [requestId, event] of open) {
       const request = record(record(record(event.envelope.payload).payload).request);
       const method = typeof record(request.origin).method === "string" ? String(record(request.origin).method) : "";
@@ -9681,7 +9699,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#pumpEvents();
       // Fork: a relaunched Runner reports its resumed session behind the backlog it restored, which may be held.
       if (expectedEventType !== undefined && this.#providerIdentityEventType !== expectedEventType) {
-        const reported = this.#core?.arrivedEvents(new Set([expectedEventType])).at(-1);
+        const reported = this.#core?.heldEvents(new Set([expectedEventType])).at(-1);
         if (reported !== undefined) this.#applyProviderIdentityEvent(reported);
       }
       if (
@@ -10025,7 +10043,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         if (this.#deferredTurnStartEvents.length > 0) return "held";
-        this.#settleRestoredStoppedTurn(core, null);
+        // Fork: not before the turn's own backlog is here.
+        if (!this.#backlogIsArriving()) this.#settleRestoredStoppedTurn(core, null);
         return "none";
       }
       if (!leavingRun && this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs)) return "held";
@@ -10471,7 +10490,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const leavingRun = () => core.store.state.commands.some(command =>
       command.type === "run.attach" && command.status === "pending" && command.payload.paperclipNextAuthority !== undefined);
     // Events can arrive faster than the pump's task comes round; an event is mapped before it leaves the journal.
-    if (sourceSeq > this.#eventSourceSeq && this.#pumpActive) leavingRun() ? this.#deliverLeftRun() : this.#pumpEventsSafely();
+    if (sourceSeq > this.#eventSourceSeq && this.#pumpActive) {
+      if (leavingRun()) this.#deliverLeftRun();
+      else this.#pumpEventsSafely();
+    }
     if (sourceSeq <= this.#eventSourceSeq && (sourceSeq + KEPT_EVENT_MARGIN <= this.#keptThroughSourceSeq() || leavingRun())) return null;
     this.#heldForSourceSeq = sourceSeq;
     return this.#heldEventWaiters.wait(HELD_EVENT_RECHECK_MS);
@@ -10498,30 +10520,30 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
-  /** Fork: whether `turnId` ends in a part of the backlog that has arrived and is held. */
-  #endsInHeldBacklog(turnId: string): boolean {
+  /** Fork: whether events of the backlog that the connected Runner brought are still to be committed. */
+  #backlogIsArriving(): boolean {
     const core = this.#core;
-    if (core === null) return false;
-    const held = core.arrivedEvents(TURN_END_EVENT_TYPES);
-    return held.length > 0 && runnerdRecoveredTurnTerminal([...core.store.state.committedEvents, ...held], turnId) !== null;
+    return core !== null && core.activeRunnerConnectionCount() > 0 && core.store.state.ackedSourceSeq < core.replayedThroughSourceSeq;
   }
 
-  /** Fork: whether the end of `turnId` is still queued for the driver, behind more than the queue would hold of a live stream. */
-  #endsInLongBacklog(turnId: string): boolean {
-    const unreadFrom = this.#queue.oldestSourceSeq();
-    if (this.#core === null || unreadFrom === undefined || !this.#queue.holdsLongBacklog) return false;
-    const events = this.#core.store.state.committedEvents;
-    return runnerdRecoveredTurnTerminal(events, turnId) !== null
-      && runnerdRecoveredTurnTerminal(events.filter(event => event.sourceSeq < unreadFrom), turnId) === null;
+  /**
+   * Fork: the first turn that ends in what the driver has not read, when that is more than its queue would hold of a live stream,
+   * or null. A shorter backlog is all there when the driver looks, so its turns are told as they are.
+   */
+  #turnEndingUnread(): string | null {
+    const core = this.#core;
+    if (core === null) return null;
+    let bytes = 0;
+    if (!core.holdsEvents && !this.#queue.holdsLongBacklog && this.#deferredTurnStartEvents.length <= MAX_NOTIFICATION_COUNT
+      && !this.#deferredTurnStartEvents.some(event => (bytes += Buffer.byteLength(JSON.stringify(record(event.envelope.payload).payload ?? null))) > MAX_NOTIFICATION_BYTES)) return null;
+    const unreadFrom = this.#queue.oldestSourceSeq() ?? this.#deferredTurnStartEvents[0]?.sourceSeq ?? this.#eventSourceSeq + 1;
+    return firstTurnEnding([...core.store.state.committedEvents.filter(event => event.sourceSeq >= unreadFrom), ...core.heldEvents(TURN_END_EVENT_TYPES)]);
   }
 
   /** Fork: wait until the Runner's backlog is here and mapped; whether there was anything to wait for. */
   async #awaitBacklog(deadline: number): Promise<boolean> {
-    const core = this.#core;
-    const missing = () => core !== null && this.#core === core && core.activeRunnerConnectionCount() > 0
-      && core.store.state.ackedSourceSeq < core.replayedThroughSourceSeq;
-    const waited = missing();
-    while (missing()) {
+    const waited = this.#backlogIsArriving();
+    while (this.#backlogIsArriving()) {
       this.#assertStartupOpen();
       this.#throwIfFailed();
       if (this.#waitNow() >= deadline)

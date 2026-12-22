@@ -116,10 +116,15 @@ export class SyntheticRunnerPeer {
   reconnect(): Promise<void> { return this.#session(); }
   disconnect(): void { this.#channel?.socket.close(); this.#channel = null; }
   /** The provider ends its turn on its own. */
-  completeTurn(): void {
+  completeTurn(payload: Frame = {}): void {
     const turnId = this.activeTurnId;
     this.activeTurnId = null;
-    this.emit({ eventType: "turn.completed", priority: 0, payload: { providerTurnId: turnId } });
+    this.emit({ eventType: "turn.completed", priority: 0, payload: { providerTurnId: turnId, ...payload } });
+  }
+  /** The provider begins a turn that nobody asked for. */
+  startOwnTurn(turnId: string): void {
+    this.activeTurnId = turnId;
+    this.emit({ eventType: "turn.started", priority: 0, payload: { providerTurnId: turnId, origin: "provider" } });
   }
   exit(): void {
     if (!this.alive) return;
