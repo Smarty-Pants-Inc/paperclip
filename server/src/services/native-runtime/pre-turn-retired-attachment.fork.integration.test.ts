@@ -28,6 +28,8 @@ import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { preTurnFailure } from "./pre-turn-session.js";
 import { pinKeptRestart } from "./kept-restart-source.fork.js";
 import { retrySessionDecision } from "./retry-keeps-session.js";
+import { deliverConversationComments } from "../agent-conversations.js";
+import { issueService } from "../issues.js";
 
 // Save the actual completed Runner and the external test peer's durable thread.
 // The only copy the next launch can use is the one published by the writer.
@@ -150,7 +152,32 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
   const open = piConversationFixture();
   beforeEach(() => { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex")); });
   afterEach(() => { vi.unstubAllEnvs(); });
-  realProcessIt.each(["live file", "previous save", "edited message"])("an accepted message survives a lost transport: %s", async shape => {
+  realProcessIt("a person's /new still clears the writer if the first opening then fails", async () => {
+    const t = await open("chat", true);
+    const task = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
+    const pointer = () => t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId));
+    expect((await pointer())[0]?.lastRunId).toBe(t.first.id);
+    const send = async (body: string) => {
+      await issueService(t.db).addComment(t.issueId, body, { userId: t.owner }, { clientRequestId: randomUUID() });
+      await deliverConversationComments(t.db, await task(), t.heartbeat.wakeup);
+      return (await t.drain()).at(-1)!;
+    };
+    expect((await send("/new")).resultJson?.conversationReset).toBe(true);
+    expect(await pointer()).toHaveLength(0);
+    t.edits.beforeDispatch = async () => {
+      delete t.edits.beforeDispatch;
+      t.edits.holdClaim = true;
+      await readFile(join(t.root, "missing-workspace-input"));
+    };
+    await send("Check April.");
+    expect((await t.runs())[2]).toMatchObject({ status: "failed", resultJson: { executionRecovery: { providerWorkStarted: false } } });
+    expect(await pointer()).toHaveLength(0);
+    delete t.edits.holdClaim;
+    await t.drain();
+    expect(await t.opens()).not.toContain(t.resume);
+  }, 90_000);
+
+  realProcessIt.each(["live file", "previous save", "edited message", "unpublished replacement", "published replacement"])("a lost transport: %s", async shape => {
     const t = await open(undefined, true);
     const restore = shape === "previous save" ? await saveConversation(t) : null;
     await restore?.();
@@ -161,7 +188,7 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     // A local turn failure also schedules a status repair. On this disposable database
     // queue a lock behind its INSERT but ahead of dispatch's UPDATE. Polling for a
     // committed row would race the dispatch and could start the local-only retry.
-    const code = "native_provider_terminal_failed";
+    const code = shape.endsWith("replacement") ? "native_restart_recovery_blocked" : "native_provider_terminal_failed";
     let classified: Promise<void> | undefined;
     t.edits.afterResume = async () => {
       delete t.edits.afterResume;
@@ -225,6 +252,42 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
       environmentId: environment!.id, status: "expired", releasedAt: new Date(), cleanupStatus: "success" })
       .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, lost.id))).returning();
     const source = { ...lost, errorCode: code };
+    if (shape.endsWith("replacement")) {
+      await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease!,
+        { providerLeaseId: lease!.providerLeaseId, state: "stopped" }) } }).where(eq(environmentLeases.id, lease!.id));
+      const hold = (await t.holds()).find(h => h.status === "active");
+      const action = { companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active",
+        cause: code, ownerType: "system", returnOwnerAgentId: agentId, fingerprint: lost.id, nextAction: "Waiting for recovery",
+        evidence: { runId: lost.id } };
+      if (hold) await db.update(issueRecoveryActions).set(action).where(eq(issueRecoveryActions.id, hold.id));
+      else await db.insert(issueRecoveryActions).values(action);
+      const pointer = async () => (await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId)))[0]!;
+      const before = await pointer();
+      expect(before.lastRunId).toBe(lost.id);
+      await writeFile(t.mode, "ok");
+      if (shape === "published replacement") {
+        const replacement = (await next(t, lost.id, "system")).at(-1)!;
+        expect(replacement).toMatchObject({ status: "succeeded", contextSnapshot: { source: "execution.reconciled", forceFreshSession: true } });
+        expect(replacement.nativeSessionId).not.toBe(lost.nativeSessionId);
+        expect(await pointer()).toMatchObject({ lastRunId: replacement.id, sessionParamsJson: { sessionId: replacement.nativeSessionId } });
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
+        return;
+      }
+      t.edits.beforeDispatch = async () => {
+        delete t.edits.beforeDispatch;
+        t.edits.holdClaim = true;
+        await readFile(join(t.root, "missing-workspace-input"));
+      };
+      const [, , attempted] = await next(t, lost.id, "system");
+      expect(attempted).toMatchObject({ status: "failed", contextSnapshot: { source: "execution.reconciled", forceFreshSession: true },
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+      expect(await pointer()).toEqual(before);
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      // Retaining the pointer does not authorize a blocked restart.
+      delete t.edits.holdClaim;
+      await t.drain();
+      return;
+    }
     const readPin = () => pinKeptRestart(db, source, source.runnerProfileJson?.sessionCheckpoint, false);
     expect(await readPin()).toBeUndefined();
     await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease!,
