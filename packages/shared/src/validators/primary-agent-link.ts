@@ -81,6 +81,7 @@ export const primaryAgentLinkExchangeEnvelopeSchema = z.object({
   peerGeneration: z.number().int().min(0).max(2_147_483_647).optional(),
   messageId: z.string().uuid().optional(),
   inReplyToMessageId: z.string().uuid().optional().nullable(),
+  senderAgentId: z.string().uuid().optional(),
   body: z.string().max(PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS).optional(),
   refusal: z.enum(PRIMARY_AGENT_LINK_PEER_REFUSALS).optional(),
   claimId: z.string().uuid().optional(),

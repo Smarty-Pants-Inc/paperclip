@@ -354,6 +354,10 @@ function CommentCard({
   const humanLabel = !comment.authorAgentId && !profileAttribution
     ? formatAssigneeUserLabel(comment.authorUserId, currentUserId, userLabelMap) ?? "You"
     : "You";
+  // A message from the person's own primary agent in another company: an agent's word, never the person's.
+  const linkMessage = comment.metadata?.primaryAgentLink ?? null;
+  const linkInbound = linkMessage?.direction === "inbound";
+  const linkState = linkMessage?.direction === "outbound" ? linkMessage.state ?? null : null;
 
   return (
     <div
@@ -375,12 +379,19 @@ function CommentCard({
               size="sm"
             />
           </Link>
+        ) : linkInbound ? (
+          <Identity name="Your primary agent in another company" size="sm" />
         ) : profileAttribution ? (
           <ActorProfileIdentity attribution={profileAttribution} />
         ) : (
           <Identity name={humanLabel} size="sm" />
         )}
         <span className="flex items-center gap-1.5">
+          {linkState ? (
+            <Badge variant="outline" className="text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow)">
+              {PRIMARY_AGENT_LINK_STATE_LABELS[linkState]}
+            </Badge>
+          ) : null}
           {isQueued ? (
             <Badge variant="outline" className={uiStyle("border-amber-400/60 bg-amber-100/70 text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/20 dark:text-amber-200", "border-warning/30 bg-warning-surface text-(length:--text-nano) uppercase tracking-(--tracking-eyebrow) text-warning")}>
               Queued
@@ -750,6 +761,14 @@ const TimelineList = memo(function TimelineList({
     </div>
   );
 });
+
+const PRIMARY_AGENT_LINK_STATE_LABELS = {
+  not_confirmed: "Not confirmed",
+  delivered: "Delivered",
+  refused: "Refused",
+  cancelled: "Cancelled",
+  undelivered: "Undelivered",
+} as const;
 
 export function CommentThread({
   comments,
