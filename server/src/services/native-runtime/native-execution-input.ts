@@ -292,7 +292,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   ]
     .filter((section) => section.length > 0)
     .join("\n\n");
-  const taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, promptOptions));
+  let taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, promptOptions));
   let resumedTaskPrompt: string | undefined;
   let resumedContinuation: ExecutionContinuationEnvelope | null = null;
   const githubReaderResume = input.resumedSession && input.previousTurn && !input.conversationMode &&
@@ -309,11 +309,26 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       boundContinuationForRunnerTurn: {
         ...promptOptions.boundContinuationForRunnerTurn,
         onBound: (value) => { resumedContinuation = value; },
+        keptConversation: true,
       },
     }));
     if (runnerCommandBytes(compactPrompt) < runnerCommandBytes(taskPrompt)) {
       resumedTaskPrompt = compactPrompt;
     }
+  }
+  // A planning task's input pins the Plan again after task-context built the brief its digest covers (an edit between
+  // the two reaches the planning snapshot only), so a planning turn keeps the full framing.
+  const continuationPrompt = input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan"
+    ? buildNativeContinuationPrompt({
+        wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
+        previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
+        allowExternalChat: true, issue: input.issue,
+      }) : undefined;
+  // Fork: without a form of its own, the kept conversation gets the bootstrap: it says what the conversation saw before.
+  const seenBefore = normalizePaperclipWakePayload(wakePayload)?.executionContinuation?.resumeDelta;
+  if (input.resumedSession === true && !continuationPrompt && !resumedTaskPrompt && (seenBefore?.shownCut || seenBefore?.cutTurnMessageIds)) {
+    taskPrompt = renderTaskPrompt(selectPaperclipPromptSections(promptContext, { ...promptOptions,
+      boundContinuationForRunnerTurn: { ...promptOptions.boundContinuationForRunnerTurn, keptConversation: true } }));
   }
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
@@ -333,15 +348,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     ...((input.initialCommunicationGuidance || input.freshSessionHandoff) ? {
       initialCommunicationGuidance: [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n"),
     } : {}),
-    // A planning task's input pins the Plan again after task-context built the brief its digest covers (an edit between
-    // the two reaches the planning snapshot only), so a planning turn keeps the full framing.
-    ...(input.resumedSession === true && input.conversationMode !== true && input.previousTurn && executionMode !== "plan" ? {
-      continuationPrompt: buildNativeContinuationPrompt({
-        wakePayload: input.wakePayload, previousRunId: input.previousTurn.runId,
-        previousIssue: input.previousTurn.deliveredNoBrief ? null : input.previousTurn.task, previousGitHubReviewConfigurationKeys: input.previousTurn.githubReviewConfigurationKeys,
-        allowExternalChat: true, issue: input.issue,
-      }),
-    } : {}),
+    ...(continuationPrompt !== undefined ? { continuationPrompt } : {}),
     ...(resumedTaskPrompt ? { resumedTaskPrompt } : {}),
     executionMode,
     planningContext: input.planningContext ?? null,

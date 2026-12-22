@@ -23,7 +23,7 @@ export type OpeningHistory = {
   of: "snapshot" | "delta";
   /** How many messages of that list it left out, as its omission note says. */
   leftOut: number;
-  /** Carried cut. A person's message is sent again while it is that person's newest. */
+  /** Carried cut, also when it is owed. A person's message is sent again while it is that person's newest. */
   cut: Revisions;
   /** Not told, though left out or cut: a message the run was woken for, and a person's message that no earlier turn
    * told the conversation of. The next turn carries it. */
@@ -73,7 +73,8 @@ export function openingHistory(input: {
       // A person's cut message follows whole, and so does one the run was woken for. Only a message that no short turn
       // can hold stays cut once such a turn showed it.
       const follows = owedWhole(message) && (input.of === "snapshot" || input.fitsShortTurn(message));
-      (follows ? owed : cut)[message.id] = message.updatedAt;
+      cut[message.id] = message.updatedAt;
+      if (follows) owed[message.id] = message.updatedAt;
     }
   }
   return leftOut === input.noted ? { of: input.of, leftOut, cut, owed } : null;

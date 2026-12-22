@@ -273,6 +273,18 @@ export function continuationPromptOmissionNote(omitted: ContinuationPromptOmissi
     + "An omitted action or result is still completed: do not repeat it.";
 }
 
+/** Fork: beside a message that a turn carries whole after an earlier turn of the same conversation showed it cut. It comes
+ * after messages that were written later, which can hold its correction. */
+export function shownCutNote(delta: ExecutionContinuationEnvelope["resumeDelta"], message: Pick<Message, "id" | "bodyTruncated" | "deleted">): string | null {
+  const laterTold = message.bodyTruncated || message.deleted ? undefined : delta?.shownCut?.[message.id];
+  if (laterTold === undefined) return null;
+  return laterTold ? "You saw this one shortened; it was written before later messages you already have; what was said later still holds."
+    : "You saw this one shortened.";
+}
+
+/** Fork: for messages sent again because the turn that carried them was cut. */
+export const CUT_TURN_MESSAGES_NOTE = "These messages may already stand in the turn that was cut. Check what was done before you do it again.";
+
 /**
  * Revisions of the continuation messages a runner turn delivered whole: a
  * clipped (bodyTruncated) or deleted message does not count.

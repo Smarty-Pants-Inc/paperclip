@@ -1,6 +1,6 @@
 import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
-import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS } from "@paperclipai/adapter-utils/execution-continuation-bounds";
+import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, CUT_TURN_MESSAGES_NOTE, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { messagesOwedWhole } from "./opening-history-receipt.js";
 
@@ -10,7 +10,10 @@ import { messagesOwedWhole } from "./opening-history-receipt.js";
 /** Above this size a resumed turn falls back to the bounded bootstrap prompt. */
 export const NATIVE_CONTINUATION_PROMPT_MAX_BYTES = 256_000;
 
-type DeltaMessage = NonNullable<ExecutionContinuationEnvelope["resumeDelta"]>["messages"][number];
+type DeltaMessage = NonNullable<ExecutionContinuationEnvelope["resumeDelta"]>["messages"][number] & {
+  /** Fork: what the turn says beside a message it carries whole (shownCutNote). */
+  note?: string;
+};
 
 // Fork: the size of a turn's events as the runner command carries them. It adds up over the parts of the events.
 const commandBytes = (events: string) => Buffer.byteLength(JSON.stringify(JSON.stringify(events)), "utf8");
@@ -24,7 +27,8 @@ export const fitsShortTurn = (message: DeltaMessage) =>
 function cutMessage(message: DeltaMessage, maxChars: number, issueId: string): DeltaMessage {
   if (message.body.length <= maxChars) return message;
   const head = Math.floor(maxChars * 0.7);
-  return { ...message, bodyTruncated: true, body: `${message.body.slice(0, head)}\n[content omitted: this message has ${
+  const { note: _whole, ...cut } = message;
+  return { ...cut, bodyTruncated: true, body: `${message.body.slice(0, head)}\n[content omitted: this message has ${
     message.body.length} characters. Read all of it with call_api, operationId "GET /api/issues/{id}/comments/{commentId}" and pathParams ${
     JSON.stringify({ id: issueId, commentId: message.id })}, before you act on it.]\n${message.body.slice(head - maxChars)}` };
 }
@@ -160,9 +164,13 @@ export function buildNativeContinuationPrompt(input: {
     // Only the current authenticated chat delivery belongs to this turn.
     // The generic delta can also include edited historical comments or an old
     // agent response; neither becomes a new provider instruction.
-    messages: externalChat
+    messages: (externalChat
       ? wake.commentIds.map((id) => delta.messages.find((message) => message.id === id)!)
-      : delta.messages,
+      : delta.messages).map((message): DeltaMessage => {
+      // Fork: a message that an earlier turn showed cut comes after messages that were written later.
+      const note = shownCutNote(delta, message);
+      return note ? { ...message, note } : message;
+    }),
     ...(humanResponses.length ? { humanResponses } : {}),
     ...(Object.keys(taskChanges).length ? { taskChanges } : {}),
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
@@ -177,6 +185,9 @@ export function buildNativeContinuationPrompt(input: {
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);
   if (earlierRead.length > 0) Object.assign(events, { readByEarlierTurn: { messageIds: earlierRead, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
+  // Fork: messages that a cut turn of this conversation already carried.
+  const inCutTurn = events.messages.filter((message) => !message.deleted && delta.cutTurnMessageIds?.includes(message.id)).map((message) => message.id);
+  if (inCutTurn.length > 0) Object.assign(events, { sentInCutTurn: { messageIds: inCutTurn, note: CUT_TURN_MESSAGES_NOTE } });
   // Wake comments this turn does not carry (cut from the wake's batch, or no longer found): the session reads them.
   const carried = new Set(events.messages.map((message) => message.id));
   const notCarried = [...new Set([...wake.cutCommentIds, ...wake.commentIds])].filter((id) => !carried.has(id));

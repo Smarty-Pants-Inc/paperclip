@@ -22,11 +22,16 @@ import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { requestTaskRetry } from "../task-retry.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
-type Shown = { id: string; authorType: string; body: string; bodyTruncated?: boolean };
+type Shown = { id: string; authorType: string; body: string; bodyTruncated?: boolean; note?: string };
 /** One turn as the provider received it. */
 type Turn = { thread: string; compact: boolean; text: string; messages: Shown[] };
 
 const json = (value: unknown) => (value ?? {}) as Record<string, any>;
+/** What a turn says beside a message it carries whole after an earlier one showed it cut. */
+const SHORTENED = "You saw this one shortened.";
+const SHORTENED_BEFORE_LATER = "You saw this one shortened; it was written before later messages you already have; what was said later still holds.";
+/** What a turn says of messages that a cut turn carried. */
+const IN_CUT_TURN = "These messages may already stand in the turn that was cut. Check what was done before you do it again.";
 
 // Fork suite. A task with a long history keeps one provider conversation over many wakes. Real heartbeat, queue admission,
 // runnerd, PRP and run completion on a real database; the provider command is a proxy around the fake app server that
@@ -226,6 +231,15 @@ child.on('exit', code => process.exit(code ?? 0));
   /** A turn's messages without the page's own "New session" line, which a new conversation's start posts. */
   const said = (turn: Turn) => turn.messages.filter(message => message.authorType !== "system");
 
+  /** The messages of a long opening, from the block of its prompt that holds them. */
+  const inLongOpening = (turn: Turn) => {
+    const prompt = String(json(json(JSON.parse(turn.text.split("\n")[0]!)).task).prompt);
+    const block = prompt.split("\n").find(line => line.startsWith('{"version":1,'));
+    return json(JSON.parse(block!)).messages as Shown[];
+  };
+  /** The messages of a turn that have a sentence beside them. */
+  const notes = (messages: Shown[]) => messages.flatMap(({ id, note }) => note ? [[id, note]] : []);
+
   /** What one run's row holds, in bytes of text: its receipt, its read marks, its saved continuation. */
   async function rowBytes(db: ReturnType<typeof createDb>, runId: string) {
     const size = (value: ReturnType<typeof sql>) => sql<number>`coalesce(octet_length((${value})::text), 0)`;
@@ -329,11 +343,14 @@ child.on('exit', code => process.exit(code ?? 0));
     // The turn says how many it shortened, and only then.
     expect(second.turn.text).toContain("2 earlier messages are shortened here; they follow whole.");
     expect(third.turn.text).not.toContain("shortened here");
+    // Each of the two that comes whole now is older than messages the conversation has.
+    expect([second, third, fourth].map(({ turn }) => notes(turn.messages)))
+      .toEqual([[], [[big[0]!.id, SHORTENED_BEFORE_LATER], [big[1]!.id, SHORTENED_BEFORE_LATER]], []]);
   }, 300_000);
 
   // The third message, which wakes the agent, corrects the second. The three are over the limit together.
-  realProcessIt("shows a correction after the message it corrects, also when that one is cut", async () => {
-    const t = await task();
+  realProcessIt.each(["codex", "pi_rpc"] as const)("shows a correction after the message it corrects, also when that one is cut (%s)", async provider => {
+    const t = await task({ provider });
     await t.send("Please check April.");
     const rates = await t.say(`Rates: ${"r".repeat(20_000)} END OF RATES`);
     const total = await t.say(`START OF TOTALS The total is 41. ${"t".repeat(200_000)} END OF TOTALS`);
@@ -350,6 +367,46 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(second.turn.text).toContain("1 earlier message is shortened here; it follows whole.");
     const third = await t.send("And May.");
     expect(third.turn.messages).toEqual([total, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    // It comes after its correction now, and says so. No other message does, in any turn.
+    const fourth = await t.send("And June.");
+    expect([second, third, fourth].map(({ turn }) => notes(turn.messages))).toEqual([[], [[total.id, SHORTENED_BEFORE_LATER]], []]);
+  }, 300_000);
+
+  realProcessIt("says nothing of an earlier cut beside a message that was edited since: it is new", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const total = await t.say(`START OF TOTALS The total is 41. ${"t".repeat(200_000)} END OF TOTALS`);
+    const second = await t.send(`Correction to my totals: the total is 42, not 41. ${"c".repeat(60_000)} END OF CORRECTION`);
+    expect(second.turn.messages.map(({ id, bodyTruncated }) => [id, bodyTruncated ?? false])).toEqual([[total.id, true], [second.comment.id, false]]);
+    const body = "The totals, corrected: 43.";
+    await t.db.update(issueComments).set({ body, updatedAt: new Date() }).where(eq(issueComments.id, total.id));
+    const third = await t.send("And May.");
+    expect(third.turn.messages).toEqual([{ id: total.id, body }, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    expect(notes(third.turn.messages)).toEqual([]);
+  }, 300_000);
+
+  // The first turn cuts a joined message at 16,000 characters. The brief changes, so the kept conversation takes the long
+  // form, which has room for all of this short task's messages.
+  realProcessIt.each(["codex", "pi_rpc"] as const)("says in a long opening too that a message was shown cut before (%s)", async provider => {
+    const t = await task({ provider, history: 6 });
+    await t.send("Please check April.");
+    let rates: typeof issueComments.$inferSelect | undefined;
+    t.gates.beforeClaim = async () => {
+      rates = await t.say(`The new rates: ${"9 ".repeat(10_000)} END OF RATES`);
+      for (const comment of [rates, await t.say("The rates hold from May on.")]) await t.wake(comment.id);
+    };
+    const second = await t.send("And May.");
+    expect(second.turn.text).toContain("The new rates");
+    expect(second.turn.text).toContain("The rates hold from May on.");
+    expect(second.turn.text).not.toContain("END OF RATES");
+    await t.db.update(issues).set({ description: "April to June." }).where(eq(issues.id, t.issueId));
+    const third = await t.send("And June.");
+    expect(third.turn).toMatchObject({ compact: false, thread: second.turn.thread });
+    expect(third.turn.text).toContain("END OF RATES");
+    expect(notes(inLongOpening(third.turn))).toEqual([[rates!.id, SHORTENED_BEFORE_LATER]]);
+    const fourth = await t.send("And July.");
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+    expect(notes(fourth.turn.messages)).toEqual([]);
   }, 300_000);
 
   realProcessIt("does not repeat a message that joined a starting run's first turn whole, and carries whole one it cut", async () => {
@@ -425,6 +482,8 @@ child.on('exit', code => process.exit(code ?? 0));
     const third = await t.send("And June.");
     expect(third.turn.thread).toBe(second.turn.thread);
     expect(said(third.turn)).toEqual([second.comment, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    // Nobody said anything after it that the conversation knows.
+    expect(notes(third.turn.messages)).toEqual([[second.comment.id, SHORTENED]]);
     const fourth = await t.send("And July.");
     expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
   }, 300_000);
@@ -486,6 +545,36 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(wholeIn(after, notes)).toEqual(notes.map(note => note.id));
     const last = await t.send("And June.");
     expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  // The cut turn may have done what its message asks. The same message comes again in the same conversation.
+  realProcessIt("says of a message that a cut turn carried that the turn may have acted on it", async () => {
+    const t = await task({ history: 6 });
+    await t.keepDirectory();
+    const first = await t.send("Please check April.");
+    expect(first.turn.text).not.toContain(IN_CUT_TURN);
+    const before = (await t.turns()).length;
+    await t.failTurns(true);
+    const mail = await t.say("Send the mail to the printer.");
+    await t.wake(mail.id);
+    await t.drain();
+    await t.failTurns(false);
+    expect((await t.runs()).at(-1)!.status).toBe("failed");
+    const may = await t.say("And May.");
+    await t.wake(may.id);
+    await t.drain();
+    const [cut, ...again] = (await t.turns()).slice(before);
+    expect(cut!.text).toContain(mail.body);
+    expect(cut!.text).not.toContain(IN_CUT_TURN);
+    // The task's own next wake takes the long form (its turn is cut too), the person's next message the short one.
+    expect(again.map(({ compact, thread }) => [compact, thread])).toEqual([[false, first.turn.thread], [true, first.turn.thread]]);
+    expect(again[0]!.text).toContain(`Messages ${mail.id}: ${IN_CUT_TURN}`);
+    const { sentInCutTurn } = json(JSON.parse(String(json(JSON.parse(again[1]!.text.split("\n")[0]!)).events)));
+    expect(sentInCutTurn, "not the new message").toEqual({ messageIds: [mail.id], note: IN_CUT_TURN });
+    // A turn that ended well settles it.
+    const last = await t.send("And June.");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+    expect(last.turn.text).not.toContain(IN_CUT_TURN);
   }, 300_000);
 
   // The provider died when the Runner resumed it, before any turn. The recovery keeps the conversation.
