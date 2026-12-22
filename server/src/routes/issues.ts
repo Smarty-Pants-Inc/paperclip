@@ -44,6 +44,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
+import { approvedPlanNeedsNewConversation } from "../services/native-runtime/approved-plan-conversation.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { isSystemHeldProviderCrash } from "../services/native-runtime/native-terminal-hold.js";
 import { hasNewerIssueRun } from "../services/native-runtime/native-run-ownership.js";
@@ -21585,7 +21586,9 @@ export function issueRoutes(
         interaction: continuationInteraction,
         actor,
         source: "issue.interaction.accept",
-        forceFreshSession: acceptedPlanConfirmation,
+        // Fork: a native Pi task goes on in the conversation that made the plan.
+        forceFreshSession: acceptedPlanConfirmation
+          && await approvedPlanNeedsNewConversation(db, issue.companyId, continuationWakeIssue.assigneeAgentId),
         workspaceRefreshReason: acceptedPlanConfirmation
           ? "accepted_plan_confirmation"
           : null,
