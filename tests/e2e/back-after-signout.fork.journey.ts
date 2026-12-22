@@ -1,0 +1,119 @@
+import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+
+// Ours. The browser keeps a page a person left in its memory, and Back shows it again as it was drawn. After a sign-out on
+// another page nobody may see it; the person who is still signed in sees it at once, also while the server is away.
+// Playwright turns that memory off; people have it on.
+test.use({ launchOptions: { ignoreDefaultArgs: ["--disable-back-forward-cache"] }, screenshot: "off", video: "off", trace: "off" });
+test.setTimeout(300_000);
+
+/** The shared test server has no sign-in. Same built pages and launcher, own database, real browser sessions. */
+async function authenticatedServer() {
+  const socket = createServer().listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const address = socket.address();
+  socket.close();
+  await once(socket, "close");
+  if (!address || typeof address === "string") throw new Error("Expected a loopback port");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const home = await mkdtemp(path.join(tmpdir(), "back-signout-"));
+  const config = path.join(home, "config.json");
+  const server = spawn(process.execPath, ["--import", path.resolve("cli/node_modules/tsx/dist/loader.mjs"), "tests/e2e/start-e2e-server.ts"], {
+    stdio: "ignore",
+    env: {
+      ...process.env, NODE_ENV: "test", PORT: String(address.port), PAPERCLIP_HOME: home, PAPERCLIP_CONFIG: config,
+      PAPERCLIP_API_URL: origin, PAPERCLIP_BIND: "loopback", PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: "private", PAPERCLIP_E2E_BUILD_UI: "0", PAPERCLIP_OPEN_ON_LISTEN: "false",
+      PAPERCLIP_UI_DEV_MIDDLEWARE: "false", BETTER_AUTH_SECRET: randomUUID(),
+    },
+  });
+  const exited = once(server, "exit");
+  return { origin, config, server, async stop() {
+    server.kill("SIGTERM");
+    await exited;
+    await rm(home, { recursive: true, force: true });
+  } };
+}
+
+test("Back shows a kept page at once to the person who is signed in, and to nobody after a sign-out", async ({ page, context }) => {
+  const { origin, config, server, stop } = await authenticatedServer();
+  const post = async (request: APIRequestContext, route: string, data: object) => {
+    const response = await request.post(`${origin}/api/${route}`, { headers: { Origin: origin }, data });
+    expect(response.ok(), `POST ${route.split("/")[0]}: ${response.status()}`).toBe(true);
+    return response.json();
+  };
+  try {
+    await expect.poll(async () => {
+      if (server.exitCode !== null) throw new Error(`Authenticated server exited: ${server.exitCode}`);
+      const response = await fetch(`${origin}/api/health`).catch(() => null);
+      return response?.ok && (await response.json()).deploymentMode;
+    }, { timeout: 90_000 }).toBe("authenticated");
+    await post(page.request, "auth/sign-up/email", { name: "Example person", email: `${randomUUID()}@example.invalid`, password: randomUUID() });
+    const invite = execFileSync(process.platform === "win32" ? "pnpm.cmd" : "pnpm", [
+      "--filter", "@paperclipai/db", "exec", "tsx", path.resolve("packages/db/scripts/create-auth-bootstrap-invite.ts"),
+      "--config", config, "--base-url", origin,
+    ], { encoding: "utf8" }).trim();
+    await post(page.request, `invites/${new URL(invite, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
+    const first = await post(page.request, "companies", { name: "First company" });
+    const second = await post(page.request, "companies", { name: "Second company" });
+    const text = `Private text ${randomUUID()}`;
+    const task = await post(page.request, `companies/${first.id}/issues`, { title: "Example task", status: "backlog" });
+    await post(page.request, `issues/${task.id}/comments`, { body: text });
+
+    // What the page shows when the browser brings it back, in the order it happens, told by the page itself.
+    const seen: string[] = [];
+    context.on("console", message => { if (message.text().startsWith("kept-page ")) seen.push(message.text().slice(10)); });
+    await context.addInitScript(body => {
+      const visible = () => [...document.querySelectorAll("p, span, div")].some(node =>
+        node.textContent === body && (node as HTMLElement).checkVisibility({ visibilityProperty: true }));
+      window.addEventListener("pageshow", event => {
+        if (!event.persisted) return;
+        const start = performance.now();
+        // The very first moment: what the browser may draw before any other code of the page has run.
+        console.log(`kept-page returned ${visible() ? "shown" : "hidden"}`);
+        const sample = () => {
+          if (visible()) console.log(`kept-page text after ${Math.round(performance.now() - start)} ms`);
+          else if (performance.now() - start < 5_000) requestAnimationFrame(sample);
+        };
+        requestAnimationFrame(sample);
+      }, { capture: true });
+    }, text);
+    const taskPage = `${origin}/${first.issuePrefix}/issues/${task.identifier}`, otherPage = `${origin}/${second.issuePrefix}/issues`;
+    const leave = async (tab: Page) => {
+      await tab.goto(taskPage);
+      await expect(tab.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 45_000 });
+      await tab.goto(otherPage); // A page of another company: the first one stays in the browser's memory.
+      await expect(tab.getByRole("button", { name: "Open account menu" })).toBeVisible({ timeout: 45_000 });
+      seen.length = 0;
+    };
+    const result = (scenario: string) => console.log("back-after-signout", JSON.stringify({ utc: new Date().toISOString(), scenario, seen }));
+
+    // Signed in, and the server gives no answer at all: the page is there at once.
+    await leave(page);
+    await context.route(`${origin}/api/**`, () => {});
+    await page.goBack({ waitUntil: "commit" });
+    await expect.poll(() => seen.some(line => line.startsWith("text after")), { timeout: 10_000 }).toBe(true);
+    result("signed in, no answer from the server");
+    expect(seen[0], "the browser kept the page").toMatch(/^returned/);
+    expect(Number(/text after (\d+) ms/.exec(seen.find(line => line.startsWith("text after"))!)![1])).toBeLessThan(1_000);
+    await context.unroute(`${origin}/api/**`);
+
+    // Signed out on the other page: Back shows nothing of the task, only the sign-in.
+    await leave(page);
+    await page.getByRole("button", { name: "Open account menu" }).click();
+    await page.getByRole("button", { name: "Sign out" }).or(page.getByRole("menuitem", { name: "Sign out" })).first().click();
+    await expect(page).toHaveURL(/\/auth/, { timeout: 30_000 });
+    await page.goBack({ waitUntil: "commit" });
+    await expect.poll(() => seen.length, { timeout: 15_000 }).toBeGreaterThan(0);
+    await expect(page).toHaveURL(/\/auth/, { timeout: 30_000 });
+    await expect(page.getByLabel("Password")).toBeVisible({ timeout: 30_000 });
+    result("after a sign-out on another page");
+    expect(seen, "nothing of the kept page is shown after a sign-out").toEqual(["returned hidden"]);
+  } finally { await stop(); }
+});
