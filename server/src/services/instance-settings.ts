@@ -58,7 +58,7 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq, is } from "drizzle-orm";
+import { eq, is, getTableColumns } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
@@ -67,6 +67,10 @@ import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./i
 import { primaryAgentLinkSettingsAfterCommitHook, primaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
+type LinkSwitches = Pick<typeof instanceSettings.$inferSelect, "primaryAgentLinksStopped" | "primaryAgentLinksEnabled">;
+type EverydayRow = Omit<typeof instanceSettings.$inferSelect, keyof LinkSwitches>;
+/** What every log line and every run reads. The switches of links are not in it: only links and the settings page need them. */
+const { primaryAgentLinksStopped: _linksStopped, primaryAgentLinksEnabled: _linksEnabled, ...EVERYDAY_COLUMNS } = getTableColumns(instanceSettings);
 const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.strip();
 const instanceExperimentalSettingsStorageSchema = instanceExperimentalSettingsSchema.strip();
 const TRUTHY_RUNTIME_ENV_VALUES = new Set(["1", "true", "yes", "on"]);
@@ -485,8 +489,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   // back to the schema default (see stripOperatorGeneralEchoes).
   const operatorDefaults = getOperatorSettingDefaults(options.runtimeEnv ?? process.env);
 
-  type StoredSettings = Pick<typeof instanceSettings.$inferSelect, "general" | "primaryAgentLinksStopped">;
-  type StoredExperimental = Pick<typeof instanceSettings.$inferSelect, "experimental" | "primaryAgentLinksEnabled">;
+  type StoredSettings = Pick<EverydayRow, "general"> & Partial<LinkSwitches>;
+  type StoredExperimental = Pick<EverydayRow, "experimental"> & Partial<LinkSwitches>;
 
   function toGeneralView(row: StoredSettings): InstanceGeneralSettings {
     return {
@@ -503,7 +507,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     const { experimental, managedKeys } = applyManagedExperimentalOverlay(
       {
         ...applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
-        // The links guard is its own column, on unless an instance admin turned it off.
+        // The links guard is its own column, off until an instance admin turns it on. Left out by a read that does not ask for it.
         enablePrimaryAgentLinks: row.primaryAgentLinksEnabled,
       },
       enforcedManagedConfig,
@@ -520,7 +524,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     return experimental;
   }
 
-  function toInstanceSettings(row: typeof instanceSettings.$inferSelect, experimental = toExperimentalView(row)): InstanceSettings {
+  function toInstanceSettings(row: EverydayRow & Partial<LinkSwitches>, experimental = toExperimentalView(row)): InstanceSettings {
     return {
       id: row.id,
       defaultEnvironmentId: row.defaultEnvironmentId ?? null,
@@ -530,9 +534,9 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       updatedAt: new Date(row.updatedAt.getTime()),
     } as InstanceSettings;
   }
-  async function getOrCreateRow(runner: InstanceSettingsWriteDb = db) {
+  async function getOrCreateRow(runner: InstanceSettingsWriteDb = db): Promise<EverydayRow> {
     const existing = await runner
-      .select()
+      .select(EVERYDAY_COLUMNS)
       .from(instanceSettings)
       .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY))
       .then((rows) => rows[0] ?? null);
@@ -554,12 +558,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           updatedAt: now,
         },
       })
-      .returning();
+      .returning(EVERYDAY_COLUMNS);
 
     if (created) return created;
 
     const raced = await runner
-      .select()
+      .select(EVERYDAY_COLUMNS)
       .from(instanceSettings)
       .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY))
       .then((rows) => rows[0] ?? null);
@@ -568,16 +572,31 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     throw new Error("Failed to initialize instance settings row");
   }
 
+  /** The two switches of links, asked for where they are needed: the settings page and the links themselves. Never cached. */
+  async function readLinkSwitches(runner: Pick<Db, "select"> = db): Promise<LinkSwitches> {
+    const [row] = await runner.select({
+      primaryAgentLinksStopped: instanceSettings.primaryAgentLinksStopped, primaryAgentLinksEnabled: instanceSettings.primaryAgentLinksEnabled,
+    }).from(instanceSettings).where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+    return row ?? { primaryAgentLinksStopped: false, primaryAgentLinksEnabled: false };
+  }
+
   function getCachedRow(runner: InstanceSettingsWriteDb = db) {
     return readThroughInstanceSettings(runner, () => getOrCreateRow(runner), { clone: false });
   }
 
   return {
-    get: async (): Promise<InstanceSettings> => toInstanceSettings(await getCachedRow()),
+    get: async (readOptions?: { withLinkSwitches?: boolean }): Promise<InstanceSettings> =>
+      toInstanceSettings({ ...await getCachedRow(), ...(readOptions?.withLinkSwitches ? await readLinkSwitches() : {}) }),
+
+    /** The guard and the kill switch of links between a person's primary agents, as they are now. */
+    getLinkSwitches: async (runner: Pick<Db, "select"> = db): Promise<{ enabled: boolean; stopped: boolean }> => {
+      const switches = await readLinkSwitches(runner);
+      return { enabled: projectExperimental({ experimental: {}, ...switches }).enablePrimaryAgentLinks === true, stopped: switches.primaryAgentLinksStopped };
+    },
 
     /** Uncached, non-creating read for fresh selection and its content fence. */
     getReadOnly: async (): Promise<InstanceSettings | null> => {
-      const [row] = await db.select().from(instanceSettings)
+      const [row] = await db.select(EVERYDAY_COLUMNS).from(instanceSettings)
         .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
       return row ? toInstanceSettings(row) : null;
     },
@@ -618,29 +637,28 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     },
 
     getGeneral: async (
-      readOptions?: { db?: InstanceSettingsWriteDb },
+      readOptions?: { db?: InstanceSettingsWriteDb; withLinkSwitches?: boolean },
     ): Promise<InstanceGeneralSettings> => {
       const row = await getCachedRow(readOptions?.db);
-      return toGeneralView(row);
+      return toGeneralView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
     },
 
     getExperimentalReadOnly: async (runner: Pick<Db, "select"> = db): Promise<InstanceExperimentalSettingsWithManaged> => {
-      const [row] = await runner.select({
-        experimental: instanceSettings.experimental, primaryAgentLinksEnabled: instanceSettings.primaryAgentLinksEnabled,
-      }).from(instanceSettings).where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
-      return toExperimentalView(row ?? { experimental: {}, primaryAgentLinksEnabled: false });
+      const [row] = await runner.select({ experimental: instanceSettings.experimental }).from(instanceSettings)
+        .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+      return toExperimentalView(row ?? { experimental: {} });
     },
 
     getExperimental: async (
-      readOptions?: { db?: InstanceSettingsWriteDb },
+      readOptions?: { db?: InstanceSettingsWriteDb; withLinkSwitches?: boolean },
     ): Promise<InstanceExperimentalSettingsWithManaged> => {
       const row = await getCachedRow(readOptions?.db);
-      return toExperimentalView(row);
+      return toExperimentalView(readOptions?.withLinkSwitches ? { ...row, ...await readLinkSwitches(readOptions.db) } : row);
     },
 
     updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
       const save = async (runner: InstanceSettingsWriteDb) => {
-      const current = await getOrCreateRow(runner);
+      const current = { ...await getOrCreateRow(runner), ...await readLinkSwitches(runner) };
       const consumers = Object.hasOwn(patch, "executionMode")
         ? await lockHeldNativeSettingsConsumers(runner as Db) : undefined;
       const storedGeneral = normalizeGeneralSettings(current.general);
@@ -708,7 +726,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           });
         }
       }
-      const current = await getOrCreateRow();
+      const current = { ...await getOrCreateRow(), ...await readLinkSwitches() };
       // Guarded Cloud flags stay absent from the row unless chosen, so the
       // read-time catalog default keeps applying (see stripCloudCatalogDefaultEchoes).
       const currentView = projectExperimental(current);

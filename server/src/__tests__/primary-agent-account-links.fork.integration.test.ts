@@ -1212,6 +1212,41 @@ type Answer = { status: number; body: any };
     }
   }, 60_000);
 
+  it("a claim whose statement runs out while it waits for the half itself is refused and stays unused", async () => {
+    const peer = await fakePeer();
+    const local = await localAccount(two, ids.bluebird, "Holding");
+    const fromUser = `made-up-${randomUUID()}`;
+    const code = () => makeClaim(two, local.userId, ids.bluebird, { peer: { server: peer.base, companyId: peer.companyId, userId: fromUser } });
+    const use = (claimToken: string) => peer.send(two, ids.bluebird, local.userId, fromUser, { kind: "account_link", generation: 0, claimToken });
+    const claims = () => two.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.userId, local.userId));
+    try {
+      expect((await use((await code()).body.claimToken)).status).toBe(200);
+      const [half] = await two.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, local.userId));
+      const again = (await code()).body.claimToken;
+      // A hello or a stop holds the half without the company's lock.
+      const { sent } = await two.db.$client.begin(async (tx) => {
+        await tx.unsafe("select id from primary_agent_links where id = $1 for update", [half!.id]);
+        const [{ pid }] = await tx.unsafe("select pg_backend_pid() as pid") as unknown as Array<{ pid: number }>;
+        const sent = use(again);
+        await vi.waitFor(async () => {
+          const [waiting] = await two.db.$client.unsafe(
+            "select count(*)::int as n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))", [pid],
+          ) as unknown as Array<{ n: number }>;
+          expect(waiting?.n).toBeGreaterThan(0);
+        }, { timeout: 5_000, interval: 50 });
+        vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 100_000 });
+        return { sent };
+      });
+      const late = await sent;
+      expect([late.status, late.body?.code]).toEqual([401, "assertion_invalid"]);
+      expect((await claims()).map((row) => row.acceptedAt)).toEqual([null]);
+      expect((await use(again)).status, "a fresh statement still uses the claim").toBe(200);
+    } finally {
+      vi.useRealTimers();
+      await peer.close();
+    }
+  }, 60_000);
+
   it("a key set past its five minutes is not trusted while it cannot be read, and the sender is told to try again", async () => {
     const peer = await fakePeer();
     const local = await localAccount(two, ids.bluebird, "Keys");

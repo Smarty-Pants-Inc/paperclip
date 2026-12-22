@@ -33,7 +33,7 @@ import { conflict, forbidden, HttpError, notFound, unprocessable } from "../erro
 import { logger } from "../middleware/logger.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { admitLinkAudit, boundedLinkField, linkCutoffActorId, linkCutoffActors, requireClaimSlot, requireLinkSlot } from "./primary-agent-link-storage.js";
+import { admitLinkAudit, boundedLinkField, linkCompanyIds, linkCutoffActorId, linkCutoffActors, requireClaimSlot, requireLinkSlot } from "./primary-agent-link-storage.js";
 import { setPrimaryAgentLinkSettingsAfterCommitHook, setPrimaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 import {
   PrimaryAgentLinkTrustError,
@@ -173,20 +173,10 @@ function halfIn(companyId: string, linkId: string) {
 
 type LinkSettings = { enabled: boolean; killSwitchOn: boolean };
 
-/**
- * The instance guard (off by default) and the kill switch: two columns of the settings row, read through instance
- * settings. Inside a transaction they are read uncached; outside, through the settings cache.
- */
+/** The instance guard (off by default) and the kill switch: two columns of the settings row, read as they are now. */
 async function readLinkSettings(db: Db): Promise<LinkSettings> {
-  const settings = instanceSettingsService(db);
-  const [general, experimental] = await Promise.all([
-    settings.getGeneral({ db }),
-    settings.getExperimental({ db }),
-  ]);
-  return {
-    enabled: experimental.enablePrimaryAgentLinks === true,
-    killSwitchOn: general.primaryAgentLinksStopped === true,
-  };
+  const { enabled, stopped } = await instanceSettingsService(db).getLinkSwitches();
+  return { enabled, killSwitchOn: stopped };
 }
 
 /** The company's own setting (on by default): read live, never written onto a link. */
@@ -528,10 +518,11 @@ export async function onPrimaryAgentLinkSwitchChanged(
   companyId: string | null,
   change: PrimaryAgentLinkSwitchChange = { kind: companyId ? "company_setting" : "kill_switch", on: true },
 ): Promise<string[]> {
-  const rows = await tx.select({ id: primaryAgentLinks.id, companyId: primaryAgentLinks.companyId, stopGeneration: primaryAgentLinks.stopGeneration })
-    .from(primaryAgentLinks)
-    .where(companyId ? eq(primaryAgentLinks.companyId, companyId) : undefined)
-    .for("update");
+  const rows: Array<{ id: string; companyId: string }> = [];
+  for (const id of companyId ? [companyId] : await linkCompanyIds(tx)) {
+    rows.push(...await tx.select({ id: primaryAgentLinks.id, companyId: primaryAgentLinks.companyId }).from(primaryAgentLinks)
+      .where(eq(primaryAgentLinks.companyId, id)).orderBy(primaryAgentLinks.id).for("update"));
+  }
   if (change.kind === "kill_switch" && change.on) evictPrimaryAgentLinkKeySetCache();
   if (rows.length === 0) return [];
   const event: PrimaryAgentLinkAuditEventType = change.kind === "company_setting" ? "company_setting_changed"
@@ -689,24 +680,31 @@ export const PRIMARY_AGENT_LINK_HELLO_BATCH = 10;
 /** The pause before each later pass's batch. */
 const HELLO_BATCH_PAUSE_MS = 1_000;
 
+/** The half a pass continues after: passes go company by company, and by id within one. */
+type HelloCursor = { companyId: string; id: string };
+
 /**
- * One batch: the next halves (by id, after `afterId`) of the company, or of the server, that hold no stored stop,
+ * One batch: the next halves (after `after`) of the company, or of every company in turn, that hold no stored stop,
  * end or "needs re-issue" and whose generations are not confirmed now. Each one that is usable is said `hello`.
- * A half already confirmed at its generation is never contacted. Returns the id to continue after, or null.
+ * A half already confirmed at its generation is never contacted. Returns the half to continue after, or null.
  */
-async function announceBatch(db: Db, companyId: string | null, afterId: string | null): Promise<string | null> {
-  const rows = await db.select({ id: primaryAgentLinks.id, companyId: primaryAgentLinks.companyId }).from(primaryAgentLinks)
-    .where(and(
-      companyId ? eq(primaryAgentLinks.companyId, companyId) : undefined,
-      afterId ? gt(primaryAgentLinks.id, afterId) : undefined,
-      isNull(primaryAgentLinks.endedReason), isNull(primaryAgentLinks.personStoppedAt),
-      isNull(primaryAgentLinks.adminStoppedAt), isNull(primaryAgentLinks.reissueNeededAt),
-      or(isNull(primaryAgentLinks.confirmedGeneration), ne(primaryAgentLinks.confirmedGeneration, primaryAgentLinks.stopGeneration)),
-    ))
-    .orderBy(primaryAgentLinks.id)
-    .limit(PRIMARY_AGENT_LINK_HELLO_BATCH);
+async function announceBatch(db: Db, companyId: string | null, after: HelloCursor | null): Promise<HelloCursor | null> {
+  const rows: HelloCursor[] = [];
+  for (const id of companyId ? [companyId] : await linkCompanyIds(db, after?.companyId)) {
+    rows.push(...await db.select({ id: primaryAgentLinks.id, companyId: primaryAgentLinks.companyId }).from(primaryAgentLinks)
+      .where(and(
+        eq(primaryAgentLinks.companyId, id),
+        after?.companyId === id ? gt(primaryAgentLinks.id, after.id) : undefined,
+        isNull(primaryAgentLinks.endedReason), isNull(primaryAgentLinks.personStoppedAt),
+        isNull(primaryAgentLinks.adminStoppedAt), isNull(primaryAgentLinks.reissueNeededAt),
+        or(isNull(primaryAgentLinks.confirmedGeneration), ne(primaryAgentLinks.confirmedGeneration, primaryAgentLinks.stopGeneration)),
+      ))
+      .orderBy(primaryAgentLinks.id)
+      .limit(PRIMARY_AGENT_LINK_HELLO_BATCH - rows.length));
+    if (rows.length === PRIMARY_AGENT_LINK_HELLO_BATCH) break;
+  }
   await Promise.allSettled(rows.map((row) => announcePrimaryAgentLinkState(db, row.companyId, row.id)));
-  return rows.length === PRIMARY_AGENT_LINK_HELLO_BATCH ? rows[rows.length - 1]!.id : null;
+  return rows.length === PRIMARY_AGENT_LINK_HELLO_BATCH ? rows[rows.length - 1]! : null;
 }
 
 const laterPasses = new WeakMap<Db, Map<string, { again: boolean }>>();
@@ -719,7 +717,7 @@ function pause(ms: number) {
  * Carries on after the first batch, outside the request: one batch per pause, one pass at a time for each company
  * (or the server). A pass visits each half at most once; a switch change during a pass asks for one more pass.
  */
-function continueAnnouncing(db: Db, companyId: string | null, afterId: string) {
+function continueAnnouncing(db: Db, companyId: string | null, after: HelloCursor) {
   const scope = companyId ?? "*";
   let passes = laterPasses.get(db);
   if (!passes) laterPasses.set(db, passes = new Map());
@@ -731,7 +729,7 @@ function continueAnnouncing(db: Db, companyId: string | null, afterId: string) {
   const state = { again: false };
   passes.set(scope, state);
   void (async () => {
-    let cursor: string | null = afterId;
+    let cursor: HelloCursor | null = after;
     for (;;) {
       await pause(HELLO_BATCH_PAUSE_MS);
       cursor = await announceBatch(db, companyId, cursor);
@@ -856,7 +854,14 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, claims, envel
     if (!current) {
       return { answer: { status: 404, json: { error: "The claim token is not valid.", code: CODES.claimInvalid } } };
     }
-    // The statement was verified before the wait for these locks: it must still be current now.
+    // The half too, when there is one: a hello or a stop may hold it without the company's lock.
+    const [existing] = await tx.select().from(primaryAgentLinks).where(and(
+      eq(primaryAgentLinks.companyId, current.companyId),
+      eq(primaryAgentLinks.userId, current.userId),
+      eq(primaryAgentLinks.peerServer, current.peerServer),
+      eq(primaryAgentLinks.peerCompanyId, current.peerCompanyId),
+    )).for("update");
+    // Every lock is held now. The statement was verified before the wait for them: it, and the claim below, must still be current.
     if (Math.floor(Date.now() / 1000) > claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS) {
       return { answer: { status: 401, json: { error: "The signed statement was refused.", code: CODES.assertionInvalid } } };
     }
@@ -883,12 +888,6 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, claims, envel
     } catch (error) {
       return refused(error);
     }
-    const [existing] = await tx.select().from(primaryAgentLinks).where(and(
-      eq(primaryAgentLinks.companyId, current.companyId),
-      eq(primaryAgentLinks.userId, current.userId),
-      eq(primaryAgentLinks.peerServer, current.peerServer),
-      eq(primaryAgentLinks.peerCompanyId, current.peerCompanyId),
-    )).for("update");
     const accepted = () => tx.update(primaryAgentAccountLinks).set({ acceptedAt: now, updatedAt: now })
       .where(thisClaim);
     const answerFor = (half: PrimaryAgentLinkRow, blocks: PrimaryAgentLinkBlock[]) => ({
@@ -1137,7 +1136,7 @@ export function primaryAgentLinkService(db: Db) {
               eq(primaryAgentLinks.companyId, peerCompanyId), eq(primaryAgentLinks.userId, actorUserId),
               eq(primaryAgentLinks.peerServer, peerServer), eq(primaryAgentLinks.peerCompanyId, companyId),
             ),
-          )).orderBy(primaryAgentLinks.id).for("update");
+          )).orderBy(primaryAgentLinks.companyId, primaryAgentLinks.id).for("update");
           const localExisting = existing.find((row) => row.companyId === companyId) ?? null;
           const peerExisting = existing.find((row) => row.companyId === peerCompanyId) ?? null;
           for (const row of [localExisting, peerExisting]) {

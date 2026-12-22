@@ -21,6 +21,7 @@ import {
 import { runtimeCanonicalOrigin } from "./cloud-runtime-identity.js";
 import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
 import { WORKLOAD_IDENTITY_ALGORITHM, workloadIdentityPublicOrigin, workloadIdentityService } from "./workload-identity.js";
+import { linkCompanyIds } from "./primary-agent-link-storage.js";
 
 /**
  * Trust between two servers for primary agent links. Nothing secret crosses: each call carries a statement
@@ -382,13 +383,13 @@ async function verifyStatement(db: Db, statement: UnverifiedStatement, link: Pri
   await verifyStatementWithAnchor(db, statement, link, rawBody, now);
 }
 
-/**
- * Include idle halves at startup. expiresAt already covers the last whole second of allowed skew. For every company of this
- * server on purpose: it takes expired replay keys by their time alone and reads nothing.
- */
+/** Include idle halves at startup, company by company. expiresAt already covers the last whole second of allowed skew. */
 export async function purgeExpiredLinkStatements(db: Db) {
   const seen = primaryAgentLinkSeenStatements;
-  await db.delete(seen).where(lt(seen.expiresAt, new Date()));
+  const now = new Date();
+  for (const companyId of await linkCompanyIds(db)) {
+    await db.delete(seen).where(and(eq(seen.companyId, companyId), lt(seen.expiresAt, now)));
+  }
 }
 
 /**
