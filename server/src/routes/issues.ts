@@ -10277,8 +10277,16 @@ export function issueRoutes(
       continuationSummary && redactLowTrust
         ? redactQuarantinedBodyForHigherTrust(continuationSummary)
         : continuationSummary;
+    // Ours: masked before each cut, and with both registries, as the wake masks its text (provider-input-redaction.ts).
+    // The mask on the whole response below comes after the cuts and reads one registry.
+    const maskForProvider = await providerInputRedactor(db, {
+      companyId: issue.companyId,
+      issueId: issue.id,
+      runId: req.actor.type === "agent" ? req.actor.runId ?? null : null,
+    });
     const planReviewContext = await buildPlanReviewContext({
       db,
+      maskForProvider,
       companyId: issue.companyId,
       issueId: issue.id,
       issueWorkMode: issue.workMode,
@@ -10286,6 +10294,7 @@ export function issueRoutes(
     });
     const documentReviewContext = await buildDocumentReviewContext({
       db,
+      maskForProvider,
       companyId: issue.companyId,
       issueId: issue.id,
       includeForIssueComment: wakeCommentId !== null,
