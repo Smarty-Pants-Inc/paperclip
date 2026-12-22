@@ -551,6 +551,64 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     return sent.body.id as string;
   }
 
+  realProcessIt.each(["queued then B answer", "A answer then B answer", "A answer then B message", "A message then B answer",
+    "B after claim", "A message then system notice", "A answer only", "agent note only"])(
+    "a recorded restart checks the task beyond the claimed ids: %s", async order => {
+    const f = await interrupted({ actor: owner, writer: owner, hold: true });
+    const release = await occupySlot();
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const { issueThreadInteractionService } = await import("../issue-thread-interactions.js");
+    const cards = issueThreadInteractionService(db);
+    const issue = { companyId, id: f.issueId };
+    const makeCard = (label: string) => cards.create(issue, {
+      kind: "ask_user_questions", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "report", prompt: label,
+        selectionMode: "single", required: true, options: [{ id: "april", label: "April" }, { id: "may", label: "May" }] }] },
+    }, { agentId });
+    const response = { answers: [{ questionId: "report", optionIds: ["april"] }] };
+    const browser = await openBoard(owner, true);
+    if (order.startsWith("A answer")) {
+      const first = await makeCard("First report?");
+      await browser.post(`/api/issues/${f.issueId}/interactions/${first.id}/respond`).send(response).expect(200);
+      await waitForCondition("A's answer delivers recovery", async () => (await runs(f.issueId)).at(-1)?.contextSnapshot?.interactionId === first.id);
+    } else if (order.startsWith("A message")) {
+      const first = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: "Check the report." }).expect(201);
+      await waitForCondition("A's comment delivers recovery", async () => (await runs(f.issueId)).at(-1)?.contextSnapshot?.wakeCommentId === first.body.id);
+    } else {
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+    }
+    const queued = (await runs(f.issueId)).at(-1)!;
+    expect(queued).toMatchObject({ status: "queued", retryOfRunId: f.runId });
+    // Commit the later input through its service, before its own wake is
+    // delivered. It is already visible to the task history in the first turn.
+    const notes = issueService(db);
+    const secondMessage = () => notes.addComment(f.issueId, "Use the revised report.", { userId: commenter }, { authorType: "user" });
+    if (order.endsWith("B answer")) {
+      const second = await makeCard("Second report?");
+      await cards.answerQuestions(issue, second.id, response, { userId: commenter });
+      expect(queued.contextSnapshot?.interactionId).not.toBe(second.id);
+    } else if (order.endsWith("B message")) {
+      expect((await secondMessage()).authorUserId).toBe(commenter);
+    } else if (order === "B after claim") {
+      afterClaim = async id => {
+        if (id !== queued.id) return;
+        expect((await runs(f.issueId)).at(-1)?.status).toBe("running");
+        expect((await secondMessage()).authorUserId).toBe(commenter);
+      };
+    } else if (order.endsWith("system notice")) {
+      await notes.addComment(f.issueId, "Recovery was recorded.", {}, { authorType: "system" });
+    } else if (order === "agent note only") {
+      await notes.addComment(f.issueId, "Report ready.", { agentId }, { authorType: "agent" });
+    }
+    await release();
+    await drain();
+    const next = (await runs(f.issueId)).find(row => row.id === queued.id)!;
+    expect(next.status).toBe("succeeded");
+    const keep = !order.includes("B ");
+    expect(next.nativeSessionId === f.prior.nativeSessionId).toBe(keep);
+    expect((await opens())[1]).toBe(`${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`);
+  }, 60_000);
+
   realProcessIt.each(["delivers", "joins queued", "email"])(
     "an outside message without a linked person starts fresh: %s", async order => {
     const f = await interrupted({ actor: owner, writer: owner, hold: true });

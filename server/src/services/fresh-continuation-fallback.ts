@@ -284,10 +284,28 @@ export async function restartInputChangesPerson(db: Db, input: {
   const comments = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId]
     .filter((id): id is string => typeof id === "string" && id.length > 0))];
   const card = context.interactionId;
-  if ((!comments.length && !card) || !isUuidLike(actionId)) return false;
+  if (!isUuidLike(actionId)) return false;
 
+  // The opening also reads task history. A later message or answer can be
+  // visible there before its wake has joined (or even been delivered). Use
+  // the interrupted run's exact database timestamp, not the prior writer's.
   const fresh = sql`${issueRecoveryActions.evidence}->'freshContinuation'`;
-  const [decision] = await db.select({ person: heartbeatRuns.responsibleUserId }).from(issueRecoveryActions)
+  const [decision] = await db.select({
+    person: heartbeatRuns.responsibleUserId,
+    otherInput: sql<boolean>`exists (
+      select 1 from ${issueComments}
+      where ${issueComments.companyId} = ${companyId} and ${issueComments.issueId} = ${issueId}
+        and ${issueComments.createdAt} >= ${heartbeatRuns.createdAt} and ${issueComments.deletedAt} is null
+        and ${issueComments.authorType} = 'user' and (${issueComments.authorUserId} is null
+          or ${issueComments.authorUserId} is distinct from ${heartbeatRuns.responsibleUserId})
+    ) or exists (
+      select 1 from ${issueThreadInteractions}
+      where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${issueId}
+        and ${issueThreadInteractions.resolvedAt} >= ${heartbeatRuns.createdAt}
+        and ${issueThreadInteractions.resolvedByUserId} is not null
+        and ${issueThreadInteractions.resolvedByUserId} is distinct from ${heartbeatRuns.responsibleUserId}
+    )`,
+  }).from(issueRecoveryActions)
     .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueId}`,
       sql`${heartbeatRuns.id} = (${fresh}->>'sourceRunId')::uuid`))
@@ -296,7 +314,7 @@ export async function restartInputChangesPerson(db: Db, input: {
       sql`${fresh}->>'delivery' = 'recorded'`, sql`${fresh}->>'session' = 'kept'`,
       or(sql`${fresh}->>'restartWithoutSavedInput' = 'true'`, sql`${fresh}->'keptCheckpoint' is not null`))).limit(1);
   if (!decision) return false;
-  if (!comments.every(isUuidLike)) return true;
+  if (decision.otherInput || !comments.every(isUuidLike)) return true;
   if (card) {
     if (typeof card !== "string" || !isUuidLike(card)) return true;
     const [answer] = await db.select({ person: issueThreadInteractions.resolvedByUserId, agent: issueThreadInteractions.resolvedByAgentId })

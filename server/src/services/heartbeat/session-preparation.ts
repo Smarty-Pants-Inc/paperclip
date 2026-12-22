@@ -158,8 +158,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
     return !canRefresh;
   })();
-  // Fork: inspect the claimed opening on both delivery paths, before
-  // selecting a thread. Later steering is not part of this opening.
+  // Fork: inspect the claimed opening and visible task history on both
+  // delivery paths before selecting a thread.
   if (taskSession && issueRef && typeof context.recoveryActionId === "string" && context.forceFreshSession !== true) {
     const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
     if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
