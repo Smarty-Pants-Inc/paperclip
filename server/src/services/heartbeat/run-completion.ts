@@ -2354,15 +2354,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         let taskSessionSaved = false;
         let taskSessionSaveFailure: { error: unknown } | null = null;
         try {
-          // A native run that failed only on a controller's lease or hand-over, before any provider turn, ran nothing in
-          // the task's session. The session the task names stays as it is, whatever this attempt prepared, unless the
-          // run's own wake asked for a fresh session.
-          // A refused crash resume never opened a turn. Re-publishing the pointer
+          // A failed startup leaves the saved session alone unless this wake asked to reset it.
+          // A refused exact resume never opened a turn. Re-publishing the pointer
           // from preparation would undo a concurrent Reset Sessions or a new writer.
-          const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+          // Fork: a system replacement that failed before native selection
+          // cannot publish either an empty pointer or the prior writer's id.
+          const recovery = parseObject(livenessRun.resultJson?.executionRecovery);
+          const unpublishedReplacement = agent.adapterType === "paperclip_runner" && taskSession && !goalCheckpointSession.current
+            && livenessRun.contextSnapshot?.source === "execution.reconciled" && livenessRun.contextSnapshot.forceFreshSession === true
+            && livenessRun.runtimeMode === "legacy" && !livenessRun.nativeSessionId && !livenessRun.sessionIdAfter
+            && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
+          const sessionUntouched = unpublishedReplacement || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
-            && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
+            && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false));
           // A native run that opened a session keeps that session for the task even when it fails, as completeRun
           // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
           // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was
@@ -2726,6 +2731,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(nonRetryablePreflightCode === PI_MODEL_PROVIDER_REQUIRED && outerErr instanceof HttpError
         ? { modelSelection: { model: parseObject(outerErr.details).model, retryability: "requires_action" } } : {}),
       ...(failureCause ? { failureCause } : {}),
+      // Fork: spend the last resume attempt at the original save deadline, not a second later.
+      ...(setupFailureErrorCode === reusableSandboxResumeFailure?.code && reusableSandboxResumeFailure.retryNotBefore
+        ? { errorFamily: "transient_upstream", retryNotBefore: reusableSandboxResumeFailure.retryNotBefore.toISOString() } : {}),
       ...(repositoryCatalogUnavailable ? { errorFamily: "transient_upstream",
         ...(repositoryCatalogUnavailable.retryAt ? { retryNotBefore: new Date(repositoryCatalogUnavailable.retryAt).toISOString() } : {}),
       } : {}),

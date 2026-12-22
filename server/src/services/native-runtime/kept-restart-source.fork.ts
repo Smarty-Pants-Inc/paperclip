@@ -3,11 +3,12 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agentTaskSessions, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions,
+import { agentTaskSessions, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions,
   nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SCHEMA } from "../recovery/continuation-ledger.js";
+import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { nativeSha256 } from "./canonical.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 
@@ -24,9 +25,33 @@ type SavedWake = { id: string; author: string; ids: string[] };
 export const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
 type Pin = {
   pointerId: string; lastRunId: string; writerId: string; sessionId: string; stage: boolean;
-  sourceDigest: string; writerDigest: string; uploads: string[]; wake?: SavedWake;
+  sourceDigest: string; writerDigest: string; uploads: string[]; wake?: SavedWake; acceptedTransport?: true;
   events: { run: string; last: string; count: number }[];
 };
+
+// Fork: the provider accepted the opening, then its notification channel
+// died. Only the lease's later stop receipt, not the failure, proves exit.
+// Check at both the release decision and the exact successor's selection.
+async function stoppedAcceptedTransport(db: Pick<Db, "select">, source: Source) {
+  const { id: runId, companyId, nativeIssueId: issueId } = source;
+  if (!issueId) return false;
+  const [failure] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.phase, "terminal_failure"),
+      eq(nativeRunFinalizations.failureCode, "native_provider_terminal_failed"),
+      sql`${nativeRunFinalizations.leaseOwner} is null and ${nativeRunFinalizations.resultId} is null
+        and ${nativeRunFinalizations.failureDetail} @> '{"originalFailureCode":"notification_transport_failed",
+          "providerSessionEstablished":true,"providerEventsExist":true}'::jsonb`))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.driverKind, "pi_rpc"), eq(heartbeatRuns.errorCode, "native_provider_terminal_failed"),
+      sql`${heartbeatRuns.error} ~ '\\mrunner_process_termination_unconfirmed\\M'
+        and ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb
+        and ${heartbeatRuns.resultJson}->'nativeExactResumeRefusal' is null`));
+  if (!failure || await readProviderAttemptOutcome(db, { companyId, runId, sinceSeq: 0 }) === "provider_not_started") return false;
+  const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+    eq(environmentLeases.heartbeatRunId, runId)));
+  return leases.length > 0 && leases.every(lease => lease.issueId === issueId && hasRemoteTerminationReceipt(lease));
+}
 
 /** Record identities and digests only. A later event is not part of the turn
  * the system settled. Lifecycle and accounting updates are not provider work. */
@@ -82,6 +107,8 @@ export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, che
     } else if (pointer.phase !== "committed" || !pointer.result) return;
   } else if (writerId !== source.id || wake) return;
   if (pointer.lastRunId !== writerId && !uploads.includes(pointer.lastRunId)) return;
+  const acceptedTransport = source.errorCode === "native_provider_terminal_failed";
+  if (acceptedTransport && (stage || !await stoppedAcceptedTransport(db, source))) return;
   const events = await db.select({ run: heartbeatRunEvents.runId,
     last: sql<string>`max(${heartbeatRunEvents.id})::text`, count: sql<number>`count(*)::int`,
   }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
@@ -90,7 +117,8 @@ export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, che
     .groupBy(heartbeatRunEvents.runId).orderBy(heartbeatRunEvents.runId);
   if (stage && events.some(event => event.run === source.id)) return;
   return { pointerId: pointer.id, lastRunId: pointer.lastRunId, writerId, sessionId, stage, events, uploads,
-    writerDigest, sourceDigest: nativeSha256(staged), ...(wake ? { wake } : {}) };
+    writerDigest, sourceDigest: nativeSha256(staged), ...(wake ? { wake } : {}),
+    ...(acceptedTransport ? { acceptedTransport: true as const } : {}) };
 }
 
 /** The selector, not an untrusted context hint, binds the exact receiving run
