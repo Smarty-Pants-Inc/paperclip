@@ -13,6 +13,7 @@ import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
+import { laterStatusHoldsReviewRequests } from "../superseded-review-stop.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
   isProcessRunAdmissionClosed,
@@ -5302,6 +5303,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (selected && (selected !== pending.id || durableRequest?.id !== selected || !durableRequest.resumeDeferred)) {
               return { kind: "deferred" as const };
             }
+            // Fork: a click on Interrupt is a newer request.
+            if (!opts.queuedCommentInterruptId && await laterStatusHoldsReviewRequests(tx as unknown as Db, { companyId: agent.companyId, issueId }))
+              return { kind: "deferred" as const };
             incomingRequestedAt = pending.requestedAt;
             if (opts.taskRetryRequestId && durableRequest?.failedRunRetry) {
               if (pending.id !== durableRequest.id || pending.payload?.taskRetryRequestId !== opts.taskRetryRequestId)

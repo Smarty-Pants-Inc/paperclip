@@ -266,6 +266,38 @@ for await (const line of createInterface({input:process.stdin})) {
     expect(await blockedChanges(f.issueId)).toEqual([]);
   }, 200_000);
 
+  it("keeps a block that a person sets while the old Runner is still ending, and starts the newer review when it is lifted", async () => {
+    const f = await runningReviewWithNewerHead();
+    const board = express(); board.use(express.json());
+    board.use((req, _res, next) => { req.actor = boardActor(f.companyId); next(); });
+    board.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: f.service })); board.use(errorHandler);
+    const setStatus = async (body: Record<string, unknown>) => {
+      const set = await request(board).patch(`/api/issues/${f.issueId}`).send(body);
+      expect([set.status, set.body.status], set.text).toEqual([200, body.status]);
+    };
+    await stopForNewerHead(f);
+    await setStatus({ status: "blocked", unblockDescriptor: { owner: "board", action: "Decide whether this review is still wanted." } });
+    expect(await hasNativeLocalProcessStop(db, f.companyId, f.run.id)).toBe(false);
+    const asSet = (await f.task()).statusVersion;
+    // What is admitted stays queued (no successor provider turn), so it can be read.
+    closeProcessRunAdmission();
+    await waitFor(() => hasNativeLocalProcessStop(db, f.companyId, f.run.id), stopped => stopped, "the old Runner did not stop", 60_000);
+    await heartbeat.drainActiveRunExecutions();
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await f.task()).toMatchObject({ status: "blocked", statusVersion: asSet });
+    expect(await f.runs()).toHaveLength(1);
+    expect(await open(f.issueId)).toEqual([]);
+    await setStatus({ status: "todo" });
+    for (let turn = 0; turn < 4; turn++) {
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      const live = (await f.runs()).filter(run => run.status === "queued");
+      expect(live).toHaveLength(1);
+      if (live[0]!.wakeupRequestId === f.wake!.id) break;
+      await heartbeat.cancelRun(live[0]!.id);
+    }
+    expect((await f.runs()).filter(run => run.wakeupRequestId === f.wake!.id)).toHaveLength(1);
+  }, 200_000);
+
   it("is released when the old Runner has stopped, also while the newer review cannot be admitted yet", async () => {
     const f = await runningReviewWithNewerHead();
     // The inbound owner is down, so nothing admits the saved newer review now.

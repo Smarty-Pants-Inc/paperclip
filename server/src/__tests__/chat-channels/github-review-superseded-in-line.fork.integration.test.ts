@@ -45,7 +45,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     await db.update(companies).set({ defaultResponsibleUserId: "owner-user" }).where(eq(companies.id, companyId));
     await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
     // The agent is busy, so the older request waits in the line. It stays busy: what is admitted later stays queued.
-    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() });
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
     f.wakeup.mockImplementation((id, options) => heartbeat.wakeup(id, { ...options, allowRunCoalescing: false }));
     let head = "e".repeat(40);
     const pull = () => ({ number: 418, title: "Review", body: "", state: "open", draft: false,
@@ -147,12 +147,15 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     // The old environment has no stop receipt yet: nothing starts beside it.
     expect(await started()).toEqual([]);
 
-    const resume = async () => heartbeat.resumeRemoteStopComments((await h.readHeartbeatRunsById(runId))[0]!);
-    const environmentStops = async () => {
+    const resume = async (controllers = [heartbeat]) => {
+      const [run] = await h.readHeartbeatRunsById(runId);
+      await Promise.all(controllers.map(controller => controller.resumeRemoteStopComments(run!)));
+    };
+    const environmentStops = async (controllers?: Array<typeof heartbeat>) => {
       await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date(), metadata: { remoteCwd,
         driver: "sandbox", remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId, state: "destroyed" }) } })
         .where(eq(environmentLeases.id, leaseId));
-      await resume();
+      await resume(controllers);
     };
     /** Recovery has saved the files that the old run left. */
     const filesSaved = async () => {
@@ -174,7 +177,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
         attemptLimit: 6, retryable: true, requestIds: [] } } }).where(eq(issueRecoveryActions.id, files.id));
       await resume();
     };
-    return { db, heartbeat, board, retry, commentId, issueId, newestId, pushes, started, wakes, holds, pass, environmentStops, filesSaved,
+    return { companyId, agentId, runId, busyRunId: busy!.id, db, heartbeat, board, retry, commentId, issueId, newestId, pushes, started, wakes, holds, pass, environmentStops, filesSaved,
       task: async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!,
       blockedChanges: async () => (await db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
         eq(activityLog.action, "issue.updated")))).filter(row => row.details?.status === "blocked") };
@@ -301,5 +304,154 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect(review).toMatchObject({ wakeupRequestId: f.newestId, status: "queued" });
     expect(await retry()).toMatchObject({ status: "coalesced", runId: review!.id });
     expect((await f.holds()).filter(row => ["active", "escalated"].includes(row.status))).toEqual([]);
+  }, 60_000);
+
+  type Fixture = Awaited<ReturnType<typeof supersededInLine>>;
+  const FORMS = ["the hold is closed at once", "the hold stays active"] as const;
+  const SAVED = { comment: { pushes: 0, files: false, comment: true }, review: { pushes: 1, files: false }, "review, files to save": { pushes: 1, files: true } };
+  type Saved = keyof typeof SAVED;
+
+  /** The task's own route, as the board and as an agent use it. */
+  async function setStatus(f: Fixture, status: string, by: "board" | "agent" = "board") {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "agent", agentId: f.agentId, companyId: f.companyId, runId: f.busyRunId, source: "agent_jwt" }; next(); });
+    app.use("/api", issueRoutes(f.db, h.createStorageService().storage, {}));
+    app.use(errorHandler);
+    const set = await request(by === "board" ? f.board : app).patch(`/api/issues/${f.issueId}`).send(status === "blocked"
+      ? { status, unblockDescriptor: { owner: by === "board" ? "board" : { agentId: f.agentId },
+        action: "Decide whether this review is still wanted." } } : { status });
+    expect([set.status, set.body.status], set.text).toEqual([200, status]);
+  }
+  /** An earlier release set Blocked itself, and wrote with its hold which change of the status was its own. */
+  async function releaseBlocked(f: Fixture) {
+    const [task] = await f.db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date() }).where(eq(issues.id, f.issueId)).returning();
+    const hold = (await f.holds()).find(row => row.fingerprint === `native-continuation:${f.runId}`)!;
+    await f.db.update(issueRecoveryActions).set({ evidence: { ...hold.evidence,
+      nativeFailureBlock: { runId: f.runId, statusVersion: task!.statusVersion } } }).where(eq(issueRecoveryActions.id, hold.id));
+  }
+  async function stopIsProven(f: Fixture, files = false) {
+    await f.environmentStops();
+    if (files) await f.filesSaved();
+    for (let i = 0; i < 3; i += 1) await f.pass();
+  }
+  const openHolds = async (f: Fixture) => (await f.holds()).filter(row => ["active", "escalated"].includes(row.status)
+    || (row.evidence.automaticRecovery as { replay?: string } | undefined)?.replay === "blocked");
+  const saved = async (f: Fixture) => (await f.wakes()).filter(wake => wake.status === "deferred_issue_execution");
+  const startedIds = async (f: Fixture) => (await f.started()).map(run => run.wakeupRequestId);
+  const statusOf = async (f: Fixture) => { const { status, statusVersion } = await f.task(); return { status, statusVersion }; };
+
+  it.each(FORMS.flatMap(form => [...(Object.keys(SAVED) as Saved[]).map(input => ({ form, by: "board" as const, input })),
+    { form, by: "agent" as const, input: "comment" as const }]))(
+    "keeps a block that the $by sets while the old Runner is still stopping, and starts nothing until it is lifted ($form, saved: $input)", async ({ form, by, input }) => {
+    const f = await supersededInLine({ form, ...SAVED[input] });
+    await setStatus(f, "blocked", by);
+    const asSet = await statusOf(f);
+    await stopIsProven(f, SAVED[input].files);
+    expect(await statusOf(f)).toEqual(asSet);
+    expect(await startedIds(f)).toEqual([]);
+    // Saved files keep their own hold until the task goes on.
+    if (!SAVED[input].files) expect(await openHolds(f)).toEqual([]);
+    expect(await saved(f)).toHaveLength(1);
+    // Whoever lifts the block lets the saved input go, once.
+    await setStatus(f, "todo");
+    const order: Array<string | null> = [];
+    for (let turn = 0; turn < 4; turn += 1) {
+      await f.pass();
+      const live = (await f.started()).filter(run => run.status === "queued");
+      if (!live.length) break;
+      expect(live).toHaveLength(1);
+      order.push(live[0]!.wakeupRequestId);
+      await f.heartbeat.cancelRun(live[0]!.id);
+    }
+    expect(await saved(f)).toEqual([]);
+    if (input === "comment") expect(await carrying(f)).toHaveLength(1);
+    else expect(order.filter(id => id === f.newestId)).toHaveLength(1);
+  }, 60_000);
+
+  it.each([{ form: FORMS[0], input: "comment" }, { form: FORMS[1], input: "comment" }, { form: FORMS[1], input: "review" }] as const)(
+    "undoes the block that the release itself set, and starts the saved input ($form, saved: $input)", async ({ form, input }) => {
+    const f = await supersededInLine({ form, ...SAVED[input] });
+    await releaseBlocked(f);
+    await stopIsProven(f);
+    expect((await f.task()).status).toBe("todo");
+    const [run, ...others] = await f.started();
+    expect(others).toEqual([]);
+    if (input === "comment") expect(run).toMatchObject({ status: "queued", contextSnapshot: { wakeCommentIds: [f.commentId] } });
+    else expect(run).toMatchObject({ status: "queued", wakeupRequestId: f.newestId });
+  }, 60_000);
+
+  it("keeps a block that the board sets again after it lifted the one of the release", async () => {
+    const f = await supersededInLine({ form: "the hold is closed at once", ...SAVED.comment });
+    await releaseBlocked(f);
+    await setStatus(f, "todo");
+    const before = (await f.started()).length;
+    await setStatus(f, "blocked");
+    const asSet = await statusOf(f);
+    await stopIsProven(f);
+    expect(await statusOf(f)).toEqual(asSet);
+    expect(await startedIds(f)).toHaveLength(before);
+  }, 60_000);
+
+  it.each((["done", "cancelled"] as const).flatMap(status => [{ form: FORMS[0], status, input: "comment" as const },
+    { form: FORMS[1], status, input: "review" as const }]))(
+    "keeps a person's '$status' from while the old Runner is still stopping ($form, saved: $input)", async ({ form, status, input }) => {
+    const f = await supersededInLine({ form, ...SAVED[input] });
+    await setStatus(f, status);
+    const asSet = await statusOf(f);
+    await stopIsProven(f);
+    expect(await statusOf(f)).toEqual(asSet);
+    expect(await startedIds(f)).toEqual([]);
+  }, 60_000);
+
+  it.each(["board", "release"] as const)("two controllers read the proof at the same time: one answer (block set by the %s)", async by => {
+    const f = await supersededInLine({ form: "the hold stays active", ...SAVED.comment });
+    if (by === "board") await setStatus(f, "blocked"); else await releaseBlocked(f);
+    const other = heartbeatService(f.db);
+    onTestFinished(async () => { await other.drainActiveRunExecutions(); });
+    await f.environmentStops([f.heartbeat, other]);
+    await Promise.all([f.heartbeat, other].map(controller => controller.resumeDeferredExecutionReceipts({ companyId: f.companyId })));
+    await f.pass();
+    expect((await f.task()).status).toBe(by === "board" ? "blocked" : "todo");
+    expect(await startedIds(f)).toHaveLength(by === "board" ? 0 : 1);
+    expect((await f.db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueId),
+      eq(activityLog.action, "issue.execution_recovery_settled")))).filter(row => row.details?.reason === "superseded_review_stopped")).toHaveLength(1);
+  }, 60_000);
+
+  it.each(FORMS)("hands a stop that is never proven to the board also on a task that a person blocked, and keeps the block (%s)", async form => {
+    const f = await supersededInLine({ form, ...SAVED.review });
+    await setStatus(f, "blocked");
+    const asSet = await statusOf(f);
+    for (const at of [29, 31, 32, 60]) await f.pass(minute(at));
+    expect(await f.holds()).toEqual([expect.objectContaining({ status: "active", ownerType: "board", nextAction: TEXT })]);
+    expect(await statusOf(f)).toEqual(asSet);
+    expect(await startedIds(f)).toEqual([]);
+  }, 60_000);
+
+  it("keeps a person's block when the files of the old Runner are never saved, and starts the newest review when it is lifted", async () => {
+    const f = await supersededInLine({ form: "the hold stays active", ...SAVED["review, files to save"] });
+    await setStatus(f, "blocked");
+    const asSet = await statusOf(f);
+    for (const at of [5, 12, 31, 32]) await f.pass(minute(at));
+    expect(await statusOf(f)).toEqual(asSet);
+    expect(await startedIds(f)).toEqual([]);
+    await setStatus(f, "todo");
+    // A hold that was left to a person is read again after an hour.
+    for (const at of [33, 100, 101]) await f.pass(minute(at));
+    expect(await startedIds(f)).toEqual([f.newestId]);
+  }, 60_000);
+
+  it.each([{ form: FORMS[0], ask: "Retry" }, { form: FORMS[1], ask: "comment" }] as const)(
+    "control: a person's $ask after the block is a new request, and starts work once the stop is proven ($form)", async ({ form, ask }) => {
+    const f = await supersededInLine({ form, ...SAVED.review });
+    await setStatus(f, "blocked");
+    const asked = ask === "Retry" ? await f.retry()
+      : await request(f.board).post(`/api/issues/${f.issueId}/comments`).send({ body: "Go on, please." });
+    expect(asked.status, asked.text).toBe(ask === "Retry" ? 202 : 201);
+    expect(await startedIds(f)).toEqual([]);
+    await stopIsProven(f);
+    const [run, ...others] = await f.started();
+    expect(others).toEqual([]);
+    expect(run).toMatchObject({ status: "queued" });
   }, 60_000);
 });

@@ -155,6 +155,20 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await f.task()).status).toBe("in_progress");
   });
 
+  it("keeps a Blocked status that the hold of an earlier release has no receipt for, however close in time", async () => {
+    const f = await stoppedReview();
+    await f.runnerStops();
+    await db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(), executionRunId: null, checkoutRunId: null })
+      .where(eq(issues.id, f.issueId));
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      status: "active", ownerType: "board", returnOwnerAgentId: f.agentId, cause: "native_continuation_requires_reconciliation",
+      fingerprint: `native-continuation:${f.runId}`, nextAction: "The run stopped before it finished.",
+      evidence: { runId: f.runId, originalFailureCode: "github_review_superseded" } });
+    await f.resume();
+    expect(await f.holds()).toEqual([expect.objectContaining({ status: "resolved", outcome: "cancelled", ownerType: "system" })]);
+    expect((await f.task()).status).toBe("blocked");
+  });
+
   it("also clears the board's hold, and the Blocked status, that an earlier release left", async () => {
     const f = await stoppedReview();
     await f.runnerStops();

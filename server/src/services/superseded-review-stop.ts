@@ -1,7 +1,7 @@
 // Fork: the end of a GitHub review that the system stopped for a newer version is planned. It is not an incident that a
 // person must resolve. One question stays open after such a Stop: has the old Runner really ended? This module answers it,
 // and clears the system's hold on the event that proves it.
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { nativeStopExecutionHasStopped } from "./acknowledged-native-stop.js";
@@ -80,6 +80,24 @@ export async function settleSupersededReviewHold(db: Db, scope: { companyId: str
     }
     return true;
   });
+}
+
+/** The system's Stop lets the saved requests go on by themselves. Whoever blocks or closes the task after the last of them
+ * was saved decides against that: they wait while that status stands. A newer request, or another status, lets them go. */
+export async function laterStatusHoldsReviewRequests(db: Db, scope: { companyId: string; issueId: string }): Promise<boolean> {
+  const [task] = await db.select({ status: issues.status, blocked: issues.blockedTransitionAt, done: issues.completedAt,
+    cancelled: issues.cancelledAt }).from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
+  const decidedAt = task && (task.status === "blocked" || task.status === "done" || task.status === "cancelled") ? task[task.status] : null;
+  if (!decidedAt) return false;
+  const [latest] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId), or(eq(heartbeatRuns.nativeIssueId, scope.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${scope.issueId}`)))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  if (!latest || !isSupersededReviewStop(latest)) return false;
+  const [newer] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`, gt(agentWakeupRequests.requestedAt, decidedAt))).limit(1);
+  return !newer;
 }
 
 /** A person's comment can have joined a newer review's saved request. That review starts with its own message only, so
