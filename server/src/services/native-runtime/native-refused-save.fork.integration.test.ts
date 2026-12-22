@@ -15,7 +15,7 @@ import { createRunnerTestTlsTunnel } from "../../__tests__/helpers/docker-comman
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
-import { canonicalNativeRuntimeContextDigest, defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
+import { canonicalNativeRuntimeContextDigest, configuredEnvironmentProjection, defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
@@ -27,8 +27,8 @@ import { canonicalProviderPackJson } from "./remote-provider-pack-verification.j
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
-// Fork: every step of the save of a finished Pi turn, refused by its transport: once, and until the wait ends. The real Runner,
-// the real save and the real retirement run here. Only the box's transport, the object store and the model are stand-ins.
+// Fork: every step of the save of a finished Pi turn, refused by its transport: once, and until the wait ends. And a changed
+// setting: a new program with today's values, on the same thread. The real Runner, save and retirement run here. Only the box's transport, the object store and the model are stand-ins.
 const store = vi.hoisted(() => ({ storage: null as unknown }));
 vi.mock("./native-harness-backup-storage.js", async original => ({
   ...await original<typeof import("./native-harness-backup-storage.js")>(), durableNativeHarnessStorage: () => store.storage,
@@ -45,6 +45,7 @@ async function installProvider(pack: string, workspace: string, history: string)
   await writeFile(join(pack, lock), "test\n");
   await writeFile(join(pack, "dist/cli/pi-rpc-command.sh"),
     `#!/bin/sh\nset -eu\nmkdir -p '${dirname(history)}'\nprintf '%s\\n' '{"turn":1}' >> '${history}'\nchmod 600 '${history}'\n` +
+    `printf '%s|%s\\n' "\${DEPLOY_TOKEN-none}" "\${MAIL_TOKEN-none}" >> '${workspace}/started-with'\n` +
     `exec '${fakeCodexAppServer}' --state-file '${workspace}/provider.json' --terminal-result-file '${workspace}/result.json' --durable-turn-ids\n`, { mode: 0o755 });
   const artifact = async (path: string) => ({ path, sha256: await sha256FileStreamed(join(pack, path)) });
   const distDigest = await sha256DirectoryTreeStreamed(join(pack, "dist"), path => new Error(path));
@@ -123,10 +124,9 @@ function box(runnerPort: number, refuse: (step: Step) => boolean): CommandManage
   } };
 }
 
-describeEmbeddedPostgres("the save of a finished Pi turn, refused step by step", () => {
+describeEmbeddedPostgres("a kept Pi conversation with the real Runner: a refused save, a changed setting", () => {
   const environment = nativeRestartFixture();
-  const steps: Step[] = ["the runner's state", "the runner's state, no answer in time", "the provider's state", "the archive", "the upload"];
-  realProcessIt.each(steps.flatMap(step => [[step, "once"], [step, "until the wait ends"]] as const))("%s refused %s: the next turn is in the same conversation", async (step, times) => {
+  async function scene() {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
     const workspace = join(runtimeRoot, runId), remoteCwd = join(workspace, "box");
@@ -167,7 +167,8 @@ describeEmbeddedPostgres("the save of a finished Pi turn, refused step by step",
     const delays = warmRetirementSaveWait.delaysMs;
     warmRetirementSaveWait.delaysMs = [5, 5, 5];
     const failures: string[] = [];
-    const run = async (turn: typeof execution, runnerInstanceId: string, changedSetting: string) => {
+    type Setting = { digest: string; env?: Record<string, string>; context?: typeof runtimeContext };
+    const run = async (turn: typeof execution, runnerInstanceId: string, setting: Setting) => {
       const leaseId = randomUUID();
       await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: turn.binding.runId, issueId,
         provider: "test-container", providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd } });
@@ -181,11 +182,11 @@ describeEmbeddedPostgres("the save of a finished Pi turn, refused step by step",
           return endpoint;
         } };
       return executePaperclipNativeSession({ db, execution: turn, useRunnerd: true, runnerInstanceId, runnerIngressAuthorized: true,
-        runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: pack, runnerEnvironment: { PATH: process.env.PATH! },
-        otherConfiguredEnvironmentDigest: changedSetting, allowPiSettingsChange: true, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
+        runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: pack, runnerEnvironment: { PATH: process.env.PATH!, ...configuredEnvironmentProjection(setting.env ?? {}) },
+        otherConfiguredEnvironmentDigest: setting.digest, allowPiSettingsChange: true, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
         onLog: async (_stream, line) => { failures.push(line.trim()); } });
     };
-    const followUp = async (changedSetting: string) => {
+    const followUp = async (setting: Setting) => {
       const id = randomUUID();
       const [row] = await db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
         invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId }, nativeSessionId: normalizedSessionId }).returning();
@@ -195,42 +196,25 @@ describeEmbeddedPostgres("the save of a finished Pi turn, refused step by step",
       await db.insert(nativeRunFinalizations).values({ runId: id, companyId, issueId, phase: "observed" });
       const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId, currentRunId: id, beforeCreatedAt: row!.createdAt });
       const continuation = buildNativeExecutionWithCheckpoint({ normalizedSessionId, previousRun, executionTargetKind: "remote", assignedRemoteRoot: remoteCwd,
-        allowPiSettingsChange: true, buildExecution: selected => ({ ...execution, binding: { ...execution.binding, runId: id },
+        allowPiSettingsChange: true, buildExecution: selected => ({ ...execution, ...(setting.context ? { runtimeContext: setting.context } : {}), binding: { ...execution.binding, runId: id },
           session: { ...execution.session, normalizedSessionId: selected.normalizedSessionId }, task: { ...execution.task, prompt: "Go on." } }) });
       expect(continuation.checkpoint, "the saved conversation is offered").not.toBeNull();
       await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", runnerProfileJson: { ...preparedProfile, nativeExecutionInput: continuation.execution,
         nativeToolContractFingerprint: fingerprint, sessionCheckpoint: continuation.checkpoint } }).where(eq(heartbeatRuns.id, id));
-      return { id, result: run(continuation.execution as typeof execution, prepared.runnerInstanceId, changedSetting) };
+      return { id, result: run(continuation.execution as typeof execution, prepared.runnerInstanceId, setting) };
     };
     const states = async (id: string) => (await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, id),
       eq(heartbeatRunEvents.eventType, "native.runner_connection"))).orderBy(heartbeatRunEvents.seq)).map(event => event.payload?.state);
     const thread = async () => JSON.parse(await readFile(join(workspace, "provider.json"), "utf8")) as { threadId: string; nextTurn: number };
-    try {
-      expect(await run(execution, native.runnerInstanceId, "before")).toMatchObject({ exitCode: 0, timedOut: false });
+    const startedWith = async () => (await readFile(join(workspace, "started-with"), "utf8")).trim().split("\n");
+    const first = async (setting: Setting) => {
+      expect(await run(execution, native.runnerInstanceId, setting)).toMatchObject({ exitCode: 0, timedOut: false });
       await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
       const saved = await thread();
       expect(saved.nextTurn).toBe(1);
-
-      Object.assign(refusal, { step, left: times === "once" ? 1 : 1_000 });
-      let next = await followUp("after");
-      // Without the Runner's state nothing proves that it is suspended. It is ended, and the turn goes on from what the box holds.
-      const waits = !step.startsWith("the runner's state");
-      if (times === "until the wait ends" && waits) {
-        await expect(next.result).rejects.toThrow("could not be retired");
-        expect(refusal.refused, "the first attempt and three repeats").toBeGreaterThanOrEqual(4);
-        expect(await states(next.id)).toEqual(["saving_last_turn", "save_not_finished"]);
-        await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.id));
-        refusal.left = 0;
-        next = await followUp("after");
-      }
-      expect(await next.result, failures.slice(-8).join("\n")).toMatchObject({ exitCode: 0, timedOut: false });
-      if (times === "once") {
-        expect(refusal.refused).toBe(1);
-        // The save repeats a dropped or refused read of its own accord where it can. Where it cannot, the next turn waits.
-        expect([[], ["saving_last_turn", "restored"]]).toContainEqual(await states(next.id));
-      }
-      expect(await thread(), "one thread, one turn more").toMatchObject({ threadId: saved.threadId, nextTurn: 2 });
-    } finally {
+      return saved;
+    };
+    const end = async () => {
       warmRetirementSaveWait.delaysMs = delays;
       refusal.left = 0;
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" }).catch(() => undefined);
@@ -241,6 +225,58 @@ describeEmbeddedPostgres("the save of a finished Pi turn, refused step by step",
       for (const item of await readdir(workspace, { recursive: true, withFileTypes: true })) {
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
       }
-    }
+    };
+    return { db, refusal, failures, runtimeContext, first, followUp, states, thread, startedWith, end };
+  }
+
+  const steps: Step[] = ["the runner's state", "the runner's state, no answer in time", "the provider's state", "the archive", "the upload"];
+  realProcessIt.each(steps.flatMap(step => [[step, "once"], [step, "until the wait ends"]] as const))("%s refused %s: the next turn is in the same conversation", async (step, times) => {
+    const { db, refusal, failures, first, followUp, states, thread, end } = await scene();
+    try {
+      const saved = await first({ digest: "before" });
+
+      Object.assign(refusal, { step, left: times === "once" ? 1 : 1_000 });
+      let next = await followUp({ digest: "after" });
+      // Without the Runner's state nothing proves that it is suspended. It is ended, and the turn goes on from what the box holds.
+      const waits = !step.startsWith("the runner's state");
+      if (times === "until the wait ends" && waits) {
+        await expect(next.result).rejects.toThrow("could not be retired");
+        expect(refusal.refused, "the first attempt and three repeats").toBeGreaterThanOrEqual(4);
+        expect(await states(next.id)).toEqual(["saving_last_turn", "save_not_finished"]);
+        await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.id));
+        refusal.left = 0;
+        next = await followUp({ digest: "after" });
+      }
+      expect(await next.result, failures.slice(-8).join("\n")).toMatchObject({ exitCode: 0, timedOut: false });
+      if (times === "once") {
+        expect(refusal.refused).toBe(1);
+        // The save repeats a dropped or refused read of its own accord where it can. Where it cannot, the next turn waits.
+        expect([[], ["saving_last_turn", "restored"]]).toContainEqual(await states(next.id));
+      }
+      expect(await thread(), "one thread, one turn more").toMatchObject({ threadId: saved.threadId, nextTurn: 2 });
+    } finally { await end(); }
+  }, 120_000);
+
+  type Scene = Awaited<ReturnType<typeof scene>>;
+  const withContext = (context: Scene["runtimeContext"]) => ({ ...context, aggregateDigest: canonicalNativeRuntimeContextDigest(context) });
+  type Change = Omit<Parameters<Scene["followUp"]>[0], "digest">;
+  realProcessIt.each<[string, (scene: Scene) => Change | Promise<Change>, string]>([
+    ["a secret's new version", () => ({ env: { DEPLOY_TOKEN: "value-2" } }), "value-2|none"],
+    ["a variable added", () => ({ env: { DEPLOY_TOKEN: "value-1", MAIL_TOKEN: "new" } }), "value-1|new"],
+    ["a skill added", async ({ runtimeContext }) => ({ env: { DEPLOY_TOKEN: "value-1" }, context: withContext({ ...runtimeContext, skills: [{ key: "fixture/booking",
+      runtimeName: "booking", versionId: null, bundle: await materializeAsset([{ path: "SKILL.md", mode: 0o444, content: Buffer.from("---\nname: booking\ndescription: Books rooms.\n---\nBook it.\n") }]) }] }) }), "value-1|none"],
+    ["a connected app's note", ({ runtimeContext }) => ({ env: { DEPLOY_TOKEN: "value-1" }, context: withContext({ ...runtimeContext,
+      connectionInstructions: { text: "Ask before you book a room.", digest: hash("Ask before you book a room.") } } as typeof runtimeContext) }), "value-1|none"],
+  ])("%s starts the Runner's program anew, in the same conversation", async (_name, change, expected) => {
+    const it = await scene();
+    try {
+      const saved = await it.first({ digest: "same", env: { DEPLOY_TOKEN: "value-1" } });
+      expect(await it.startedWith()).toEqual(["value-1|none"]);
+      const next = await it.followUp({ digest: "same", ...await change(it) });
+      expect(await next.result, it.failures.slice(-8).join("\n")).toMatchObject({ exitCode: 0, timedOut: false });
+      expect(await it.startedWith(), "one program more, with today's values").toEqual(["value-1|none", expected]);
+      expect(await it.thread(), "one thread, one turn more").toMatchObject({ threadId: saved.threadId, nextTurn: 2 });
+      expect(await it.states(next.id)).toEqual([]);
+    } finally { await it.end(); }
   }, 120_000);
 });
