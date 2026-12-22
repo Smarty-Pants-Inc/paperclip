@@ -3,8 +3,8 @@
 // system-owned only while the save and continuation can act, then reach the
 // board once with one card.
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { expect, it, vi } from "vitest";
 import {
   activityLog, agents, approvals, authUsers, companies, companyMemberships, createDb, environmentLeases, environments,
   heartbeatRuns, issueApprovals, issueRecoveryActions, issues, nativeRunFinalizations,
@@ -119,6 +119,31 @@ describeEmbeddedPostgres("system-owned holds beside a run's save", () => {
     expect(await f.db.select().from(activityLog).where(and(eq(activityLog.entityId, f.issueId),
       eq(activityLog.action, "issue.execution_recovery_handed_off")))).toHaveLength(1);
     expect((await f.holds()).find(row => row.id === continuation.id)).toMatchObject({ ownerType: "board" });
+  }, 60_000);
+
+  it("a save that exhausts never deadlocks with the pass that is deciding the same task", async () => {
+    const f = await seed("LCK");
+    await f.db.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
+      nextAttemptAt: null, failureCode: "adapter_failed" }).where(eq(nativeRunFinalizations.runId, f.runId));
+    const [failed] = await f.db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(),
+      errorCode: "adapter_failed" }).where(eq(heartbeatRuns.id, f.runId)).returning();
+    expect(await preserveNativeFailedWorkspace(f.db, failed!)).toBeTruthy();
+    const [save] = await f.holds();
+    const previous = readSystemRecovery(save!.evidence)!;
+    const exhausted = failSystemRecovery(previous, new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"));
+    const blockedWriters = async () => Number((await f.db.execute<{ count: string }>(sql`select count(*) as count from pg_locks where not granted`))[0]!.count);
+    let exhausting!: Promise<unknown>;
+    // The pass locks the task first and then every hold of the run (continueFreshInTransaction).
+    const pass = f.db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+      exhausting = updateSystemRecovery(f.db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: save!.id },
+        previous, exhausted).catch(error => error);
+      await vi.waitFor(async () => expect(await blockedWriters()).toBeGreaterThan(0), { timeout: 10_000, interval: 20 });
+      await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)).for("update");
+    });
+    const outcomes = [await pass.then(() => "decided", error => String(error.cause ?? error)), await exhausting];
+    expect(outcomes).toEqual(["decided", true]);
+    expect(readSystemRecovery((await f.holds()).find(row => row.id === save!.id)!.evidence)?.state).toBe("exhausted");
   }, 60_000);
 
   it("writes the restart writer's hold system-owned beside its save, quiet until one board hand-off", async () => {
