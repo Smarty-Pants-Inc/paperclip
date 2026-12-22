@@ -35,7 +35,7 @@ import { TaskChatReasoningSummary } from "./TaskChatReasoningSummary";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { useInlineReasoning } from "./reasoning-display";
 import { latestReasoningHeadline } from "./reasoning-summary";
-import { retriedLabel, sentenceRowLabel, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
+import { assignedToolTitle, readableSubject, retriedLabel, sentenceRowLabel, SUBJECT_FAMILIES, subjectRowLabel, toolActivityPresentation, type ToolIcon } from "./tool-taxonomy";
 import { useTaskChatShimmer } from "./TaskChatShimmer";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { TaskChatDiffCounts, TaskChatDiffView } from "./TaskChatDiffView";
@@ -219,17 +219,32 @@ function presentation(item: Activity, active: boolean, taskLabel?: string): Acti
   };
 }
 
+/** Ours: the same activity as the one line of a folded group says it, in words. The opened list and "Full" keep what was sent. */
+function inWords(item: Activity): Activity {
+  if (item.kind === "tool") {
+    return { ...item, rawName: assignedToolTitle(item.appToolName ?? item.rawName ?? item.name), target: readableSubject(item.target) };
+  }
+  if (item.kind !== "protocol" || item.surface !== "provider_activity" || item.family !== "tool_execution") return item;
+  return { ...item, summary: readableSubject(item.summary), details: item.details.flatMap((entry) => {
+    if (entry.label === "Name") return [{ ...entry, value: assignedToolTitle(entry.value) }];
+    return ["Subject", "Target", "Progress"].includes(entry.label) && !readableSubject(entry.value) ? [] : [entry];
+  }) };
+}
+
 function ActivityContent({
-  item,
+  item: source,
   active,
+  folded = false,
 }: {
   item: Activity;
   active: boolean;
+  folded?: boolean;
 }) {
+  const item = folded ? inWords(source) : source;
   if (item.kind === "tool" && item.taskRefId) {
-    return <TaskReferenceActivityContent item={item} taskRefId={item.taskRefId} active={active} />;
+    return <TaskReferenceActivityContent item={item} taskRefId={item.taskRefId} active={active} folded={folded} />;
   }
-  return <ActivityRowContent item={item} active={active} />;
+  return <ActivityRowContent item={item} active={active} folded={folded} />;
 }
 
 /** A tool row about one task names it by identifier, resolved from its UUID. */
@@ -237,23 +252,27 @@ function TaskReferenceActivityContent({
   item,
   taskRefId,
   active,
+  folded,
 }: {
   item: Activity;
   taskRefId: string;
   active: boolean;
+  folded: boolean;
 }) {
   const taskLabel = useTaskReferenceLabel(taskRefId);
-  return <ActivityRowContent item={item} active={active} taskLabel={taskLabel} />;
+  return <ActivityRowContent item={item} active={active} taskLabel={taskLabel} folded={folded} />;
 }
 
 function ActivityRowContent({
   item,
   active,
   taskLabel,
+  folded,
 }: {
   item: Activity;
   active: boolean;
   taskLabel?: string;
+  folded: boolean;
 }) {
   const presented = presentation(item, active, taskLabel);
   const shimmer = useTaskChatShimmer(item.id);
@@ -261,7 +280,7 @@ function ActivityRowContent({
   if (!presented) return null;
   // The pinned line owns the live verb and motion; retain the icon and subject.
   const row = dockRunId && presented.running ? { ...presented, running: false,
-    label: presented.target ? "" : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
+    label: presented.target ? "" : folded ? presented.label : item.kind === "tool" ? item.rawName ?? item.name : "Activity" } : presented;
   const Icon = row.icon;
   const autoReview = itemAutoReview(item);
   const exitCode = "exitCode" in row ? row.exitCode : null;
@@ -383,7 +402,7 @@ function RollingActivity({
             )
           }
         >
-          <ActivityContent item={frame.previous} active={false} />
+          <ActivityContent item={frame.previous} active={false} folded />
         </span>
       ) : null}
       <span
@@ -393,7 +412,7 @@ function RollingActivity({
           frame.previous && !reducedMotion && "runner-activity-roll-in",
         )}
       >
-        <ActivityContent item={item} active={active} />
+        <ActivityContent item={item} active={active} folded />
       </span>
     </span>
   );
