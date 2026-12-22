@@ -4,8 +4,12 @@ Settings → Connections is always available. It contains Decision model, Prompt
 Injection Prevention, and (when its experiment is enabled) Fast response.
 Decision model settings are no longer duplicated in General settings.
 
-A connection manager can choose a **shared OpenRouter API-key connection**,
-optionally edit the model, enable model checks, and save. The default is
+A connection manager can choose a **shared OpenRouter API-key connection** or a
+**shared model gateway connection**, optionally edit the model, enable model
+checks, and save. A gateway connection sends each check to its own saved address
+with its own key, over Chat Completions, Responses or Messages, and offers the
+models saved on it. Its checks go nowhere else: if the gateway is slow, full or
+down, built-in detection decides. For OpenRouter, the default is
 `openai/gpt-oss-safeguard-20b`. Use an OpenRouter API model ID without an extra
 `openrouter/` prefix. Model suggestions are optional; a catalog outage does not
 prevent manual entry. New companies and existing installations stay unconfigured
@@ -69,7 +73,7 @@ permission. No API returns credentials.
 | --- | --- | --- |
 | GET | (none) | Settings/defaults and eligible shared connections |
 | PUT | (none) | Strict `{ enabled, connectionId, grantId, model }` settings |
-| GET | `/models?connectionId=...` | Authorized cached OpenRouter suggestions |
+| GET | `/models?connectionId=...` | Authorized cached OpenRouter suggestions, or a gateway connection's saved models |
 | POST | `/test` | Empty object; two fixed sample classifications |
 
 Identified users retain membership and credential audience restrictions. Agents
@@ -90,8 +94,11 @@ transaction without the company writer mutex. Financial changes leave durable
 work for asynchronous threshold enforcement. Late receipts correct provisional
 interrupted accounting without rerunning the classifier.
 
-Charges use `usageKind: prompt_injection`, biller `openrouter`, and idempotency
-key `prompt-injection:<invocation-id>`. Run correlation stays on the invocation;
+Charges use `usageKind: prompt_injection`, biller `openrouter` (or the gateway
+connection's kind, such as `chat-completions-api`), and idempotency
+key `prompt-injection:<invocation-id>`. A gateway check records its tokens,
+and a price only if the gateway reports one. It places no budget hold, because a
+hold without a price would never settle; budgets still refuse new checks. Run correlation stays on the invocation;
 these service costs have no heartbeat run receipt. Known provider rejection
 releases the hold. Uncertain billing stays unpriced and retains its reservation
 until billing reconciliation. Agent deletion cannot discard unresolved classifier

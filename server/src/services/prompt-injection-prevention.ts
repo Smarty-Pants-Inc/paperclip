@@ -4,12 +4,13 @@ import { and, asc, eq, inArray, lt, sql } from "drizzle-orm";
 import { agents, budgetReservations, companies, companyPromptInjectionPrevention,
   connectionGrantMembers, connectionGrants, promptInjectionInvocations, companySecrets, heartbeatRuns,
   runIdentityContexts, issues, projects, costEvents, toolConnections, type Db } from "@paperclipai/db";
-import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, aiConnectionMetadataSchema, decisionProviderForConnection,
+import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, aiConnectionCatalogSlug, aiConnectionMetadataSchema,
   updatePromptInjectionPreventionSchema, centsToUnits, unitsToCents,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention, type PromptInjectionModelOutcome,
   type PromptInjectionFallbackReason, type PromptInjectionTestResult, type DecisionUsage } from "@paperclipai/shared";
 import { HttpError, forbidden } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { supportsPromptInjectionChecks } from "./prompt-injection-connection.js";
 import { withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
@@ -69,7 +70,7 @@ export function promptInjectionPreventionService(db: Db, options: {
     if (membershipResult.status === "rejected") throw membershipResult.reason;
     if (!membershipResult.value) throw forbidden();
     if (rowsResult.status === "rejected") throw rowsResult.reason;
-    return rowsResult.value.filter(row => row.ownership === "shared" && decisionProviderForConnection(row) === "openrouter");
+    return rowsResult.value.filter(row => row.ownership === "shared" && supportsPromptInjectionChecks(row));
   }
   async function resolveModelsConnection(companyId: string, userId: string, connectionId: string) {
     const connections = aiConnectionService(db);
@@ -100,7 +101,7 @@ export function promptInjectionPreventionService(db: Db, options: {
     if (rowsResult.status === "rejected") throw rowsResult.reason;
     const candidates = rowsResult.value.filter(({ connection }) => {
       const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai);
-      return metadata.success && decisionProviderForConnection(metadata.data) === "openrouter";
+      return metadata.success && supportsPromptInjectionChecks(metadata.data);
     });
     if (candidates.length === 0) throw forbidden();
     const grantIds = candidates.map(({ grant }) => grant.id);
@@ -235,15 +236,22 @@ export function promptInjectionPreventionService(db: Db, options: {
           }, publications);
         }
         event = existing;
-      } else event = await createCostEventInTransaction(tx, invocation.companyId, {
+      } else {
+        const [connection] = await tx.select({ config: toolConnections.config }).from(toolConnections).where(and(
+          eq(toolConnections.companyId, invocation.companyId), eq(toolConnections.id, invocation.connectionId)));
+        const metadata = aiConnectionMetadataSchema.safeParse(connection?.config.ai);
+        const gateway = metadata.success && metadata.data.routing?.kind === "gateway"
+          ? aiConnectionCatalogSlug(metadata.data.provider, metadata.data.routing) : null;
+        event = await createCostEventInTransaction(tx, invocation.companyId, {
         usageKind: "prompt_injection", responsibleUserId: invocation.responsibleUserId, ...links,
         // Run attribution lives on the invocation. Run receipt reconciliation must not ingest this independent charge.
         heartbeatRunId: null, idempotencyKey: `prompt-injection:${invocation.id}`,
-        provider: invocation.model.split("/")[0] || "openrouter", biller: "openrouter",
+        provider: gateway ?? (invocation.model.split("/")[0] || "openrouter"), biller: gateway ?? "openrouter",
         billingType: "metered_api", costStatus: receipt.costStatus, model: invocation.model,
         inputTokens: receipt.inputTokens ?? 0, outputTokens: receipt.outputTokens ?? 0, costCents: receipt.costCents ?? "0",
         providerRequestId: receipt.providerRequestId, pricingProvenance: receipt.pricingProvenance, occurredAt: invocation.startedAt,
       }, publications, { actorType: invocation.actorType as "system" | "user" | "agent", actorId: invocation.actorId, agentId: links.agentId });
+      }
       const finishedAt = new Date();
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, invocation.companyId);
       await tx.update(promptInjectionInvocations).set({ status: outcome.verdict ? "succeeded" : receipt.costStatus === "unpriced" ? "unknown" : "failed",
@@ -324,7 +332,8 @@ export function promptInjectionPreventionService(db: Db, options: {
         issueId: current.issueId, projectId: current.projectId, runId: current.runId, identityContextId: current.identityContextId,
         connectionId: current.connection.connection.id, grantId: current.connection.grant.id, policyVersion: PROMPT_INJECTION_POLICY_VERSION, model: current.config.model!,
       }).returning();
-      await tx.insert(budgetReservations).values({ companyId: context.companyId, promptInjectionInvocationId: invocation.id, agentId: current.agentId,
+      // A gateway need not report a price, so a hold might never settle: it would count against budgets and block deleting the agent for good.
+      if (current.connection.metadata.routing?.kind !== "gateway") await tx.insert(budgetReservations).values({ companyId: context.companyId, promptInjectionInvocationId: invocation.id, agentId: current.agentId,
         projectId: current.projectId, amountCents: unitsToCents(amount), providerStartedAt: invocation.startedAt });
       await queueBudgetEvaluation(tx, { companyId: context.companyId, agentId: current.agentId, projectId: current.projectId });
       return { invocation };
@@ -339,7 +348,8 @@ export function promptInjectionPreventionService(db: Db, options: {
           ...providerUsageReceipt(), inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",
           pricingProvenance: { source: "unknown", evidence: "Caller cancelled before provider dispatch" },
         } }
-      : await providerCall({ credential, model: invocation.model, prompt, signal });
+      : await providerCall({ credential, model: invocation.model, prompt, signal,
+        ...(selected.connection.metadata.routing?.kind === "gateway" ? { gateway: selected.connection.metadata } : {}) });
     await settle(invocation, outcome);
     signal?.throwIfAborted();
     const { inputTokens, outputTokens, costCents, costStatus } = outcome.receipt;

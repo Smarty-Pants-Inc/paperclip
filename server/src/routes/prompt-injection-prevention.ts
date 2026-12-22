@@ -44,8 +44,9 @@ export function promptInjectionPreventionRoutes(db: Db) {
     const modelsPromise = listOpenRouterModels();
     // Prevent an unhandled rejection if connection validation fails before a slow catalog request rejects.
     modelsPromise.catch(() => {});
-    await connectionPromise;
-    const models = await modelsPromise;
+    const routing = (await connectionPromise)?.metadata?.routing;
+    // A gateway serves the models saved on its connection, not OpenRouter's catalog.
+    const models = routing?.kind === "gateway" ? routing.models : await modelsPromise;
     const payload = models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") }));
     res.setHeader("Cache-Control", "private, max-age=300");
     res.json(payload);

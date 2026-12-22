@@ -1,11 +1,13 @@
 import { generateText } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import type { AiConnectionMetadata } from "@paperclipai/shared";
 import { OPENROUTER_ATTRIBUTION_HEADERS } from "@paperclipai/shared/openrouter-attribution";
 import {
   PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_DEADLINE_MS, PROMPT_INJECTION_MAX_REQUEST_BYTES,
   PROMPT_INJECTION_MAX_OUTPUT_TOKENS, PROMPT_INJECTION_POLICY_VERSION, promptInjectionVerdictSchema,
   type PromptInjectionVerdict, type PromptInjectionFallbackReason,
 } from "@paperclipai/shared";
+import { fastResponseModel } from "./fast-response-provider.js";
 import { providerUsageReceipt } from "./provider-usage.js";
 import type { DecisionProviderReceipt } from "./decision-model-provider.js";
 
@@ -65,6 +67,8 @@ export interface PromptInjectionProviderOutcome {
 const object = (v: unknown): Record<string, unknown> => v && typeof v === "object" ? v as Record<string, unknown> : {};
 export async function runPromptInjectionProvider(input: {
   credential: string; model: string; prompt: string; signal?: AbortSignal;
+  /** A gateway connection's saved address and protocol. Without one the request goes to OpenRouter. */
+  gateway?: AiConnectionMetadata;
 }, options: { fetch?: typeof fetch; deadlineMs?: number } = {}): Promise<PromptInjectionProviderOutcome> {
   input.signal?.throwIfAborted();
   let receipt = providerUsageReceipt();
@@ -74,15 +78,17 @@ export async function runPromptInjectionProvider(input: {
   const timer = setTimeout(() => deadline.abort(new DOMException("Classifier deadline expired", "TimeoutError")), options.deadlineMs ?? PROMPT_INJECTION_DEADLINE_MS);
   const signal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
   try {
-    const native = createOpenRouter({ apiKey: input.credential, headers: OPENROUTER_ATTRIBUTION_HEADERS,
-      fetch: (url, init) => {
-        if (typeof init?.body === "string" && Buffer.byteLength(init.body, "utf8") > PROMPT_INJECTION_MAX_REQUEST_BYTES) {
-          requestTooLarge = true;
-          throw new Error("Classifier request exceeds byte limit");
-        }
-        return (options.fetch ?? globalThis.fetch)(url, { ...init, redirect: "error" });
-      },
-    }).chat(input.model, { usage: { include: true } });
+    const guardedFetch: typeof fetch = async (url, init) => {
+      if (typeof init?.body === "string" && Buffer.byteLength(init.body, "utf8") > PROMPT_INJECTION_MAX_REQUEST_BYTES) {
+        requestTooLarge = true;
+        throw new Error("Classifier request exceeds byte limit");
+      }
+      return (options.fetch ?? globalThis.fetch)(url, { ...init, redirect: "error" });
+    };
+    const native = input.gateway
+      ? fastResponseModel({ metadata: input.gateway, credential: input.credential, model: input.model }, guardedFetch)
+      : createOpenRouter({ apiKey: input.credential, headers: OPENROUTER_ATTRIBUTION_HEADERS, fetch: guardedFetch })
+        .chat(input.model, { usage: { include: true } });
     const model = { ...native, specificationVersion: native.specificationVersion, provider: native.provider,
       modelId: native.modelId, supportedUrls: native.supportedUrls, doStream: native.doStream.bind(native),
       async doGenerate(args: Parameters<typeof native.doGenerate>[0]) {
@@ -93,6 +99,9 @@ export async function runPromptInjectionProvider(input: {
     };
     const result = await generateText({ model, system: PROMPT_INJECTION_POLICY, prompt: input.prompt,
       maxOutputTokens: PROMPT_INJECTION_MAX_OUTPUT_TOKENS, maxRetries: 0, abortSignal: signal,
+      // Every tool result waits for this verdict: little reasoning, and nothing stored by the provider.
+      ...(input.gateway?.routing?.protocol === "messages" ? { providerOptions: { anthropic: { thinking: { type: "disabled" } } } }
+        : input.gateway?.routing?.protocol === "responses" ? { providerOptions: { openai: { store: false, reasoningEffort: "low" } } } : {}),
       telemetry: { isEnabled: false, recordInputs: false, recordOutputs: false },
     });
     const normalized = providerUsageReceipt(result);

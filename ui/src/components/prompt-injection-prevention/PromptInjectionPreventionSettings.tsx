@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PROMPT_INJECTION_DEFAULT_MODEL, updatePromptInjectionPreventionSchema,
+import { PROMPT_INJECTION_DEFAULT_MODEL, aiConnectionCatalogSlug, updatePromptInjectionPreventionSchema,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention,
   type PromptInjectionTestResult, type AiManagedConnectionSummary } from "@paperclipai/shared";
 import { promptInjectionPreventionApi } from "@/api/prompt-injection-prevention";
@@ -18,6 +18,13 @@ import { Link } from "@/lib/router";
 const editable = (s: PromptInjectionPreventionSettings): UpdatePromptInjectionPrevention => ({
   enabled: s.enabled, connectionId: s.connectionId, grantId: s.grantId, model: s.model,
 });
+/** A gateway serves only its own models; any OpenRouter model ID carries over between OpenRouter connections. */
+function modelFor(next: AiManagedConnectionSummary, previous: AiManagedConnectionSummary | undefined, model: string) {
+  const gatewayModels = (c?: AiManagedConnectionSummary) => c?.routing?.kind === "gateway" ? c.routing.models.map(m => m.id) : null;
+  const offered = gatewayModels(next);
+  if (offered) return offered.includes(model) ? model : offered[0] ?? "";
+  return (gatewayModels(previous) ? "" : model) || PROMPT_INJECTION_DEFAULT_MODEL;
+}
 export function PromptInjectionPreventionSettingsView({ settings, choices, models = [], newlyConnectedId, saving, testing, error, result,
   onSave, onTest, onAdd, onConnectionChange, onDraftChange, onRequestModels,
 }: {
@@ -39,7 +46,8 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
     const c = choices.find(c => c.id === newlyConnectedId);
     if (!c) return;
     appliedConnection.current = newlyConnectedId;
-    setDraft(d => ({ ...d, connectionId: c.id, grantId: c.grantId, model: d.model || PROMPT_INJECTION_DEFAULT_MODEL, enabled: true }));
+    setDraft(d => ({ ...d, connectionId: c.id, grantId: c.grantId, enabled: true,
+      model: modelFor(c, choices.find(p => p.grantId === d.grantId), d.model) }));
     onConnectionChange?.(c.id);
     onRequestModels?.();
   }, [newlyConnectedId, choices, onConnectionChange, onRequestModels]);
@@ -50,14 +58,15 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
     <p className="text-sm text-muted-foreground">Check tool results for instructions that could redirect your agents. The selected provider receives tool content and charges API usage. Built-in detection is used when the model is unavailable.</p>
     <ConnectionChoiceList selectedId={draft.grantId ?? undefined} disabled={saving || testing}
       choices={choices.map(c => ({ id: c.grantId, name: c.name, description: c.status === "connected" ? "Connected" : "Needs attention",
-        icon: <AppLogo name="OpenRouter" brandKey="openrouter" size={24} /> }))}
+        icon: <AppLogo name={c.name} brandKey={aiConnectionCatalogSlug(c.provider, c.routing)} size={24} /> }))}
       onSelect={grantId => {
         const c = choices.find(c => c.grantId === grantId)!;
-        setDraft(d => ({ ...d, connectionId: c.id, grantId, model: d.model || PROMPT_INJECTION_DEFAULT_MODEL, enabled: true }));
+        setDraft(d => ({ ...d, connectionId: c.id, grantId, enabled: true,
+          model: modelFor(c, choices.find(p => p.grantId === d.grantId), d.model) }));
         onConnectionChange?.(c.id);
         onRequestModels?.();
       }} />
-    {!choices.length && <p className="text-sm text-muted-foreground">Add a shared OpenRouter API connection to use model checks.</p>}
+    {!choices.length && <p className="text-sm text-muted-foreground">Add a shared OpenRouter API connection or a model gateway connection to use model checks.</p>}
     <div className="flex items-center gap-3">
       {onAdd && <Button variant="outline" size="sm" disabled={saving || testing} onClick={onAdd}>Add OpenRouter connection</Button>}
       <Link to="/apps" className="text-sm underline underline-offset-4">Manage connections</Link>
