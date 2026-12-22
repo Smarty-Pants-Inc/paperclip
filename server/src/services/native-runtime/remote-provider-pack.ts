@@ -202,7 +202,7 @@ export const BOAT_COMMAND_UNCONFIRMED = /^Boat command result_unconfirmed, evide
 /** The Boat add-on's evidence when it could not confirm a command's result
  * (its closed "possibly ran" message), or null for any other failure. The plug-in RPC
  * carries only the message of an environmentExecute error (worker-rpc-host.ts
- * sends no error data for it), so the add-on's closed message is read here.
+ * sends no evidence with it but an asked wait), so the add-on's closed message is read here.
  * not_recorded: Boat's own command history after the timeout does not hold
  * the command. An unconfirmed result is never proof that saved state is lost. */
 export function boatCommandUnconfirmedEvidence(error: unknown): "ran" | "not_recorded" | "unknown" | null {
