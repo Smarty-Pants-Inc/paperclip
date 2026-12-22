@@ -466,10 +466,10 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       return external ? recorded.catch(async (err: unknown) => {
         // A retained runner's provider-ingress transport keeps reporting its state after the
         // opening run's object log was sealed: it reconnects and authenticates when the next run
-        // attaches, and it closes when it is released. Keep every such transport line, and the
+        // attaches, and it closes when it is released. (Fork: a dial the provider refused is such a line too.) Keep every such transport line, and the
         // remote checkpoint line, on that run without reopening its log or masking other write failures.
         if (!(err instanceof Error && err.message === "Object run log writer is closed" && stream === "stderr" &&
-          /^\[paperclip-runner\] (?:transport mode=provider_ingress state=[a-z_]+\b|remote checkpoint\b)/.test(redacted))) {
+          /^\[paperclip-runner\] (?:transport mode=(?:provider_ingress state=[a-z_]+|(?:provider_ingress|plugin_task) dial_refused)\b|remote checkpoint\b)/.test(redacted))) {
           return reportRecordingFailure(err);
         }
         const message = compactRunLogChunk(redactCurrentUserText(redacted, currentUserRedactionOptions)).trimEnd();

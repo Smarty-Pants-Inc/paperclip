@@ -122,6 +122,9 @@ const runnerDigestPattern = /^sha256:[0-9a-f]{64}$/;
 export function isRunnerRecoveryMaintenanceCommand(type: string): boolean {
   return ["session.snapshot", "session.goal.get", "runner.drain", "runner.suspend", "runner.shutdown", "turn.stop"].includes(type);
 }
+// Fork: a one-use bootstrap ticket must outlive the controller's whole wait for the Runner it launched: 120 s, the
+// checkpoint flush and launch before it, and the last dial's 15 s handshake and sign-in after it. No longer than that.
+const maxBootstrapTicketTtlMs = 150_000;
 const orderIndependentResultTypes = new Set(["session.snapshot", "session.goal.get", "runner.drain", "semantic_tool.result"]);
 const attachBurstCoalescibleEventTypes = new Set([
   "session.started",
@@ -4632,7 +4635,7 @@ export class DurablePrpControlPlane {
         "Warm transition recovery requires its explicit one-use bootstrap capability.",
       );
     }
-    if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > 60_000) {
+    if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > maxBootstrapTicketTtlMs) {
       throw new Error("Durable PRP bootstrap TTL is invalid.");
     }
     this.#pruneCredentials();
@@ -4697,7 +4700,7 @@ export class DurablePrpControlPlane {
       input.transitionId !== proof.transition.receipt.transitionId ||
       !Number.isInteger(ttlMs) ||
       ttlMs < 1_000 ||
-      ttlMs > 60_000
+      ttlMs > maxBootstrapTicketTtlMs
     ) {
       throw new Error(
         "Warm transition bootstrap snapshot proof is not authorized.",
