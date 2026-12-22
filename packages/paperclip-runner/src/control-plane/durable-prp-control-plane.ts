@@ -5292,6 +5292,7 @@ export class DurablePrpControlPlane {
         processing = processing
           .then(() => "raw" in frame
             ? this.#handleJson(connection, frame.raw).finally(() => { undecryptedFrames -= 1; })
+            // Fork: unless it was answered past a held event.
             : this.#handleArrivedFrame(connection, frame.decrypted))
           .then(() => connection.queuedInboundFrames === 1 ? this.#acknowledgeDeferredEvents(connection) : undefined)
           .catch(() => connection.close())

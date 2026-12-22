@@ -2500,6 +2500,7 @@ export function resolveRunnerdSessionIdentity(input: unknown): {
   };
 }
 
+// Fork: sourceSeq and ofBacklog.
 type NotificationQueueEntry =
   | { kind: "notification"; value: CodexRpcNotification; bytes: number; sourceSeq?: number; ofBacklog?: true }
   | { kind: "control"; dispatch(): void; bytes: number; sourceSeq?: number; ofBacklog?: true };
@@ -4721,6 +4722,7 @@ export function parseAcpxTurnControlCapabilities(
 class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #root: string;
   readonly #ownsRoot: boolean;
+  // Fork: it is told how far the Runner's backlog reaches.
   readonly #queue = new NotificationQueue(() => this.#core?.replayedThroughSourceSeq ?? 0);
   readonly #startedAt = new Date().toISOString();
   readonly #evidence: CapabilityRunnerdProcessEvidence;
@@ -4990,6 +4992,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #bridgedRuntimeInputs = new Map<string, { durableTurnId: string; permission?: boolean }>();
 
   constructor(readonly options: CapabilityRunnerdCodexTransportOptions) {
+    // Fork: a read can be what a held event waits for.
     this.#queue.onRead = () => this.#wakeHeldEvent();
     this.#authorityRunId = options.recoveryLaunch ? () => {
       const owner = options.authorityRunId;
@@ -5396,6 +5399,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (activeProviderTurnId !== null && this.#recoveryTurnBindingPending) await this.#awaitSnapshotTurnStart(activeProviderTurnId);
       this.#snapshotActiveProviderTurnId = activeProviderTurnId;
       if (activeProviderTurnId !== null) this.#turnId = activeProviderTurnId;
+      // Fork: let, see endingUnread.
       let recoveredTurns: Array<Record<string, unknown>> =
         activeProviderTurnId === null
           ? []
@@ -5443,6 +5447,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       recoveredTurns.unshift(...priorTerminals.values());
       // Only the turn this controller's checkpoint names, live or just ended.
       // A different live turn has not been accepted by the driver yet.
+      // Fork: or the one whose end is unread.
       const reattachedTurnId = endingUnread ?? activeProviderTurnId ?? endedProviderTurnId;
       if (endingUnread !== null) {
         const from = recoveredTurns.findIndex(turn => turn.id === endingUnread);
@@ -5954,7 +5959,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (this.#closed || this.#failure !== null) throw new NativeRunnerClosedBeforeAttachmentError();
       this.#assertStartupOpen();
       return this.#attachRun(input, earlyClaim);
-    }).finally(() => { this.#attachmentOperation = null; this.#leavingRun = false; });
+    }).finally(() => { this.#attachmentOperation = null; this.#leavingRun = false; }); // Fork: #leavingRun.
     this.#attachmentOperation = operation;
     return operation;
   }
@@ -10579,6 +10584,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     } });
   }
 
+  // Fork: also for an event that has only arrived.
   #applyProviderIdentityEvent(event: Pick<DurableRecoveryCommittedEvent, "eventType" | "envelope">): void {
     if (
       event.eventType !== "harness.ready" &&

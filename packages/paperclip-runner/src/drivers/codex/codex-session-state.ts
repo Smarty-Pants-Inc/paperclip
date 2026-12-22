@@ -85,7 +85,7 @@ class AsyncQueue<T> implements AsyncIterable<T> {
     const waiter = this.#waiters.shift();
     if (waiter === undefined) this.#values.push(value);
     else {
-      this.#taken = value;
+      this.#taken = value; // Fork
       waiter.resolve({ value, done: false });
     }
   }
@@ -119,6 +119,7 @@ class AsyncQueue<T> implements AsyncIterable<T> {
   [Symbol.asyncIterator](): AsyncIterator<T> {
     return {
       next: async () => {
+        // Fork: the consumer has kept what it took last.
         this.#taken = undefined;
         this.onNext?.();
         if (this.#failure !== null) throw this.#failure;
