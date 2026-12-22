@@ -53,6 +53,10 @@ export interface ExecutionContinuationEnvelope {
   resumeDelta?: {
     baseRunId: string;
     messages: ExecutionContinuationEnvelope["messages"];
+    /** Ours: a person's messages of this delta that the session was never told of. An opening that leaves one out still owes it. */
+    owedMessageIds?: string[];
+    /** Ours: the session was told of every message outside this delta, so the delta holds only what is new to it. */
+    historyAccounted?: true;
   };
   recoveryOutcomes?: Array<{ recoveryActionId: string; decision: unknown }>;
   completedWork: string | null;

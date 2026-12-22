@@ -1,0 +1,82 @@
+import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+
+/**
+ * Ours: what a run's opening did with the history it did not carry whole. The messages it carried whole keep their own
+ * list (nativeDeliveredContinuationMessages); this receipt adds the ones it carried cut and the ones it left out and
+ * said so: its omission note counts them and names the calls that read them. The conversation knows of both, so they
+ * are not sent to it again (execution-continuation.ts), except those the receipt lists as owed.
+ *
+ * The left-out messages are not listed. A long task leaves out more than a thousand at every opening, and the run's
+ * saved snapshot already holds each message's id and revision. So the receipt says which list the opening was rendered
+ * from and names the exceptions: every other message of that list was carried whole, or left out and counted. It holds
+ * ids and revisions, never text. It can't say whether a message was carried whole or left out without the whole list,
+ * and it proves nothing about a message the snapshot no longer holds.
+ */
+export const OPENING_HISTORY_KEY = "nativeOpeningHistory";
+const OPENING_HISTORY_SCHEMA = "paperclip.opening-history.v1";
+
+type Message = ExecutionContinuationEnvelope["messages"][number];
+type Revisions = Record<string, string>;
+
+export type OpeningHistory = {
+  /** The list the opening was rendered from: the task's whole history, or the run's own resume delta. */
+  of: "snapshot" | "delta";
+  /** How many messages of that list it left out, as its omission note says. */
+  leftOut: number;
+  /** Carried cut. A person's message is sent again while it is that person's newest. */
+  cut: Revisions;
+  /** Not told, though left out or cut: a message the run was woken for, and a person's message that no earlier turn
+   * told the conversation of. The next turn carries it. */
+  owed: Revisions;
+};
+/** One entry for each form the runner may submit: the resumed turn's, and the bootstrap a failed resume falls back to. */
+export type OpeningHistoryReceipt = { schema: typeof OPENING_HISTORY_SCHEMA; delivered: OpeningHistory | null; bootstrap: OpeningHistory | null };
+
+const record = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** A person's own words: a comment a run wrote for a person is not one. */
+export const isPersonMessage = (message: Pick<Message, "authorType" | "createdByRunId">) =>
+  message.authorType === "user" && !message.createdByRunId;
+
+/** The receipt of one form, or null when the form left out a message without saying so: then only what it carried whole counts. */
+export function openingHistory(input: {
+  of: OpeningHistory["of"];
+  source: readonly Message[];
+  shown: readonly Message[];
+  /** The left-out messages the form's omission note counts. */
+  noted: number;
+  continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">;
+  /** Whether a short turn could carry this message whole. */
+  fitsShortTurn: (message: Message) => boolean;
+}): OpeningHistory | null {
+  const shown = new Map(input.shown.map(message => [message.id, message]));
+  const mustTell = new Set([...(input.continuation.originCommentIds ?? []), ...(input.continuation.resumeDelta?.owedMessageIds ?? [])]);
+  const cut: Revisions = {}, owed: Revisions = {};
+  let leftOut = 0;
+  for (const message of input.source) {
+    const carried = shown.get(message.id);
+    if (!carried) {
+      leftOut += 1;
+      if (mustTell.has(message.id) && !message.deleted) owed[message.id] = message.updatedAt;
+    } else if (carried.bodyTruncated === true) {
+      // A person's cut message follows whole, and so does one the run was woken for. Only a message that no short turn
+      // can hold stays cut once such a turn showed it.
+      const follows = (isPersonMessage(message) || mustTell.has(message.id)) && (input.of === "snapshot" || input.fitsShortTurn(message));
+      (follows ? owed : cut)[message.id] = message.updatedAt;
+    }
+  }
+  return leftOut === input.noted ? { of: input.of, leftOut, cut, owed } : null;
+}
+
+export const openingHistoryReceipt = (delivered: OpeningHistory | null, bootstrap: OpeningHistory | null): OpeningHistoryReceipt =>
+  ({ schema: OPENING_HISTORY_SCHEMA, delivered, bootstrap });
+
+/** The saved receipt of one form. A run of an older server has none. */
+export function readOpeningHistory(profile: Record<string, unknown>, form: "delivered" | "bootstrap"): OpeningHistory | null {
+  const receipt = record(profile[OPENING_HISTORY_KEY]);
+  const history = record(receipt[form]);
+  if (receipt.schema !== OPENING_HISTORY_SCHEMA || (history.of !== "snapshot" && history.of !== "delta")
+    || typeof history.leftOut !== "number") return null;
+  return { of: history.of, leftOut: history.leftOut, cut: record(history.cut) as Revisions, owed: record(history.owed) as Revisions };
+}

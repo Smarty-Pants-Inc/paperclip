@@ -1,7 +1,8 @@
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
-import { buildNativeContinuationPrompt } from "./native-continuation.js";
+import { buildNativeContinuationPrompt, fitsShortTurn } from "./native-continuation.js";
+import { openingHistory, openingHistoryReceipt, type OpeningHistory, type OpeningHistoryReceipt } from "./opening-history-receipt.js";
 import { nativeSha256 } from "./canonical.js";
 import type {
   NativeAcpxAgent,
@@ -61,8 +62,10 @@ export interface BuildNativeExecutionInput {
    * Receives the task prompt, the continuation messages the turn delivers whole,
    * and those the bootstrap prompt delivers whole. The runner can still replace
    * a failed resume with the bootstrap envelope after this point.
+   * Fork: and what each of the two did with the messages it did not deliver whole (opening-history-receipt.ts).
    */
-  onDeliveredContinuationMessages?: (prompt: string, delivered: Record<string, string>, bootstrapDelivered: Record<string, string>) => void;
+  onDeliveredContinuationMessages?: (prompt: string, delivered: Record<string, string>, bootstrapDelivered: Record<string, string>,
+    history: OpeningHistoryReceipt) => void;
   onOpeningHumanResponses?: (prompt: string, responses: Record<"bootstrap" | "resume", Record<string, string>>) => void;
   companyId: string;
   runId: string;
@@ -462,20 +465,35 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     const resumePrompt = (prepared as { continuationPrompt?: string | null }).continuationPrompt;
     const bootstrapDelivered = renderedContinuation
       ? continuationMessageRevisions((renderedContinuation as ExecutionContinuationEnvelope).messages ?? []) : {};
+    // Fork: the messages each form was rendered from, and what it did with those it did not carry whole.
+    const source = normalizePaperclipWakePayload(wakePayload)?.executionContinuation;
+    const historyOf = (of: OpeningHistory["of"], shown: ExecutionContinuationEnvelope["messages"] | undefined, noted: number) => {
+      const messages = of === "snapshot" ? source?.messages : source?.resumeDelta?.messages;
+      return source && Array.isArray(messages) && Array.isArray(shown)
+        ? openingHistory({ of, source: messages, shown, noted, continuation: source, fitsShortTurn }) : null;
+    };
+    const boundedHistory = (of: OpeningHistory["of"], bounded: ExecutionContinuationEnvelope | null) =>
+      historyOf(of, bounded?.messages, bounded?.coverage?.omitted?.messages ?? 0);
+    const bootstrapHistory = boundedHistory("snapshot", renderedContinuation);
+    let history: OpeningHistory | null = null;
     let delivered: Record<string, string> = {};
     if (typeof resumePrompt === "string" && resumePrompt) {
       try {
         const events = JSON.parse(resumePrompt) as { messages?: unknown };
         delivered = Array.isArray(events.messages) ? continuationMessageRevisions(events.messages) : {};
+        history = historyOf("delta", events.messages as ExecutionContinuationEnvelope["messages"] | undefined, 0);
       } catch {
         delivered = {};
       }
     } else if (resumedTaskPrompt && resumedContinuation) {
       delivered = continuationMessageRevisions((resumedContinuation as ExecutionContinuationEnvelope).messages);
+      history = boundedHistory("delta", resumedContinuation);
     } else {
       delivered = bootstrapDelivered;
+      history = bootstrapHistory;
     }
-    input.onDeliveredContinuationMessages(prepared.task.prompt, delivered, bootstrapDelivered);
+    input.onDeliveredContinuationMessages(prepared.task.prompt, delivered, bootstrapDelivered,
+      openingHistoryReceipt(history, bootstrapHistory));
   }
   if (input.onOpeningHumanResponses) {
     const resumePrompt = (prepared as { continuationPrompt?: string | null }).continuationPrompt;
