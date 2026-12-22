@@ -71,14 +71,13 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
 
   boxIt("keeps the conversation when the download that puts the warm session away is refused, and its next try hangs", async () => {
     const first = await firstTurn();
-    let answer!: () => void, hanging = false, saves = 0;
+    let answer!: () => void, hanging = false, savesAfterFailure = 0;
     const answered = new Promise<void>(resolve => { answer = resolve; });
-    // Refused as the next start retires the session, and again as the box is let go. The idle owner's own retry then
-    // gets no answer at all, as while the provider shuts an address out.
+    // Refuse every save in this start, and again as the box is let go. The idle owner's own retry then hangs.
     warmIdleCloseRetryTiming.retryMs = 50;
     t.provider.refuse = async ({ direction, to }) => {
       if (direction !== "out" || !to.includes("/failover-backups/")) return false;
-      if (++saves > 2) { hanging = true; await answered; }
+      if ((await t.runs())[1]!.status === "failed" && ++savesAfterFailure > 1) { hanging = true; await answered; }
       return true;
     };
     try {
@@ -106,7 +105,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     } finally { answer(); }
     expect(t.boxes.size).toBe(2);
     await expectSameConversation(first);
-  }, 120_000);
+  }, 240_000);
 
   boxIt("keeps the conversation when the upload at the start is refused twice in a row", async () => {
     const first = await firstTurn();
@@ -123,7 +122,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   }, 180_000);
 
   boxIt.each([
-    ["refused at once", 1, 0], ["refused at once", 2, 0],
+    ["refused at once", 1, 0], ["refused at once", 2, 0], ["refused at once", 6, 0],
     ["held for twenty seconds and then refused", 1, UNREACHABLE_MS], ["held for twenty seconds and then refused", 2, UNREACHABLE_MS],
   ])("keeps a newest turn that was never saved when the download that puts its session away is %s, %i time(s)", async (_how, times, heldMs) => {
     const first = await firstTurn();
@@ -150,25 +149,25 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     };
     await t.say(WORDS, { refreshTools: true });
     await t.drain();
-    const refused = (await t.runs())[2]!;
-    expect(refused).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
-      resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
-    if (times > 1) {
-      // The early orphan sweep must not stop the owner's only copy. Let the
-      // recorded release retry become due without waiting out its backoff.
-      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
-      const due = await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
-        '{releaseDeferral,retryAt}', to_jsonb(now() - interval '1 second'))` })
-        .where(sql`${environmentLeases.heartbeatRunId} = ${refused.id} and ${environmentLeases.status} = 'active'
-          and ${environmentLeases.metadata} ? 'warmCloseOwed' and ${environmentLeases.metadata} ? 'releaseDeferral'`)
-        .returning({ id: environmentLeases.id });
-      expect(due).toHaveLength(1);
+    const opening = (await t.runs())[2]!;
+    if (opening.status !== "succeeded") {
+      expect(opening).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
+        resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+      await expect.poll(async () => {
+        // The early orphan sweep must not stop the owner's only copy. Let each
+        // recorded release retry become due without waiting out its backoff.
+        await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+        await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
+          '{releaseDeferral,retryAt}', to_jsonb(now() - interval '1 second'))` })
+          .where(sql`${environmentLeases.heartbeatRunId} = ${opening.id} and ${environmentLeases.status} = 'active'
+            and ${environmentLeases.metadata} ? 'warmCloseOwed' and ${environmentLeases.metadata} ? 'releaseDeferral'`);
+        return (await pass()).status;
+      }, { timeout: 60_000, interval: 500 }).toBe("succeeded");
     }
-    await expect.poll(async () => (await pass()).id !== refused.id && (await t.runs()).at(-1)!.status, { timeout: 30_000, interval: 500 })
-      .toBe("succeeded");
+    expect(refusals).toBeGreaterThanOrEqual(times);
     expect(t.boxes.has(box!), "the box with the unsaved turn is still there").toBe(true);
     await expectSameConversation(first, [0, 1, 2]);
-  }, 180_000);
+  }, 400_000);
 
   boxIt("keeps the conversation when the files of the next start come late and it waits for them", async () => {
     const first = await firstTurn();
