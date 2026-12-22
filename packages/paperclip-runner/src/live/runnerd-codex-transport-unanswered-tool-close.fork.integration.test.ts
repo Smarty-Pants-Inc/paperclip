@@ -137,16 +137,34 @@ it("records the real answer when it comes while the close still waits for it", a
   } finally { await session.dispose(); }
 }, 60_000);
 
-it.each([{ late: false }, { late: true }])("does not hold the next run on the same warm Runner to the earlier run's unanswered call (it answers late: $late)", async ({ late }) => {
+it("closes when the unanswered call fails right after the close recorded it", async () => {
+  let fail!: (error: Error) => void;
+  const session = await warmSession({ handler: () => new Promise<Reply>((_, reject) => { fail = reject; }) });
+  let failed = false;
+  const poll = setInterval(() => { if (!failed && session.toolResults().length > 0) { failed = true; fail(new Error("too late")); } }, 1);
+  try {
+    await session.turn(session.runId, 1);
+    expect(await session.close()).toBeNull();
+    expect(failed).toBe(true);
+    expect(session.toolResults()).toEqual([{ status: "completed", isError: true, code: "semantic_tool_result_expired" }]);
+  } finally { clearInterval(poll); await session.dispose(); }
+}, 60_000);
+
+it.each([{ late: "never" }, { late: "answers" }, { late: "fails" }])("does not hold the next run on the same warm Runner to the earlier run's unanswered call (late: $late)", async ({ late }) => {
   let answer!: (reply: Reply) => void;
-  const session = await warmSession({ handler: call => call === 1 ? new Promise<Reply>(resolve => { answer = resolve; }) : Promise.resolve(answered) });
+  let fail!: (error: Error) => void;
+  const session = await warmSession({ handler: call => call === 1
+    ? new Promise<Reply>((resolve, reject) => { answer = resolve; fail = reject; }) : Promise.resolve(answered) });
   try {
     await session.turn(session.runId, 1);
     const next = `${session.runId}-next`;
     await session.attach(next);
     await session.turn(next, 2);
     await vi.waitFor(() => expect(session.toolResults()).toEqual([{ status: "completed", isError: false, code: null }]), { timeout: 5_000 });
-    if (late) { answer(answered); await new Promise(done => setTimeout(done, 100)); }
+    if (late === "answers") answer(answered);
+    if (late === "fails") fail(new Error("too late"));
+    if (late !== "never") await new Promise(done => setTimeout(done, 100));
+    expect(session.core().activeRunnerConnectionCount()).toBe(1);
     const startedAt = Date.now();
     expect(await session.close()).toBeNull();
     // Nothing is owed, so nothing is waited for; the earlier run's answer never enters this run's journal.

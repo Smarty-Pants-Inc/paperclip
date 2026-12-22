@@ -6813,14 +6813,16 @@ export class DurablePrpControlPlane {
             this.disconnectActiveRunner();
           }
         };
+        // Fork: an answer or a failure that comes after its run was replaced, or after the close journaled this call
+        // as unanswered, has no waiter. Queued, the answer would fail in the Runner and block every later close;
+        // recorded, the failure would disconnect the Runner from the run that uses it now.
+        const droppedWithoutWaiter = (): boolean => {
+          if (this.#identity === identity && !this.#settledUnansweredCalls.has(commandId)) return false;
+          this.#liveDispatchedSemanticCalls.delete(commandId);
+          return true;
+        };
         const queueResult = (result: unknown, isError: boolean): void => {
-          if (this.#semanticCallbacksRetired) return;
-          // Fork: an answer that comes after its run was replaced, or after the close journaled this call as
-          // unanswered, has no waiter. Queued, it would fail in the Runner and block every later close.
-          if (this.#identity !== identity || this.#settledUnansweredCalls.has(commandId)) {
-            this.#liveDispatchedSemanticCalls.delete(commandId);
-            return;
-          }
+          if (this.#semanticCallbacksRetired || droppedWithoutWaiter()) return;
           try {
             // Retain the full input once in its canonical event. Copying a
             // large write into its result command can exceed the wire bound
@@ -6853,6 +6855,7 @@ export class DurablePrpControlPlane {
               } }, true);
               return;
             }
+            if (droppedWithoutWaiter()) return;
             // A rejected dispatcher promise does not prove that its effect
             // rolled back. Do not fabricate a final failure or retry the write.
             recordFailure("dispatch", error);
