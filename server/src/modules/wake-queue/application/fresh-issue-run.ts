@@ -74,6 +74,8 @@ type FreshIssueRunInput = {
   durableChatReceiptId?: string;
   /** Keep the person's original request as the run's only primary receipt. */
   savedPersonId?: string;
+  /** A board review that waited for the reviewer to resume is itself the primary receipt. */
+  savedReviewId?: string;
   allowRunCoalescing?: boolean;
   executionWaitRequestId?: string;
   queuedCommentInterruptId?: string;
@@ -147,7 +149,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // Chat keeps separate batches, but an exact resumed receipt must be consumed with its successor.
     const canCoalesceComments = !durableChatReceiptId && !issue.isConversation && input.allowRunCoalescing !== false;
     const isPromotedDurableChat = Boolean(durableChatReceiptId && durableChatReceiptId === executionWaitRequestId);
-    const rawRequiredReceiptId = input.queuedCommentInterruptId ?? input.queuedCommentRequestId ?? input.boardRetryReceiptId ?? null;
+    const rawRequiredReceiptId = input.queuedCommentInterruptId ?? input.queuedCommentRequestId ?? input.boardRetryReceiptId ?? input.savedReviewId ?? null;
     if (isPromotedDurableChat && rawRequiredReceiptId && rawRequiredReceiptId !== durableChatReceiptId) {
       throw new Error("wake-queue: promoted durable chat wake cannot require a separate resumed receipt");
     }
@@ -174,7 +176,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
-    const savedId = input.savedPersonId;
+    const savedId = input.savedPersonId ?? input.savedReviewId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
     // One person's input per run: the held-input author, else the person whose saved message this run was asked to send
