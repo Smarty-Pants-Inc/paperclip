@@ -201,7 +201,7 @@ export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof 
 }
 
 async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, recovery: Record<string, unknown> = {},
-  retention?: { leasePolicy: string; metadata: Record<string, unknown> }, condition?: SQL) {
+  retention?: { leasePolicy: string; metadata: Record<string, unknown>; dropKey?: string }, condition?: SQL) {
   const requestId = randomUUID(), now = new Date();
   const intent = { schema: "paperclip.sandbox-stop-and-retain.v1", requestId,
     companyId: lease.companyId, runId: lease.heartbeatRunId, leaseId: lease.id,
@@ -213,7 +213,7 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     ...(retention ? { leasePolicy: retention.leasePolicy } : {}),
     // A destroy claim turned into this stop drops its recorded destroy method.
     metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'
-      - ${fromStatus === "pending_cleanup" ? "pluginLeaseCleanupMethod" : ""}::text) || ${JSON.stringify({
+      - ${fromStatus === "pending_cleanup" ? "pluginLeaseCleanupMethod" : ""}::text - ${retention?.dropKey ?? ""}::text) || ${JSON.stringify({
       [SANDBOX_STOP_AND_RETAIN_KEY]: intent, pendingCleanupAttemptId: requestId,
       ...(fromStatus === "active" && Object.keys(recovery).length
         ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { ...recovery, runId: lease.heartbeatRunId, recoveredAt: now.toISOString() } } : {}),
@@ -238,9 +238,12 @@ export function stopReplacesRefusedDestroy(lease: Pick<Lease, "metadata">): bool
 }
 
 /** A destroy refused because the save of a workspace on the sandbox can't be read
- * back: stop and keep the sandbox, with the hold that says so. Any sandbox that has
- * no confirmed stop yet is stopped, so that keeping it costs its disk only. The
- * retained-orphan settlement asks for the save again and destroys it when it can. */
+ * back, or can't be checked now: stop and keep the sandbox, with the hold that says
+ * so. It always goes through the stop-only contract, so the provider confirms the
+ * stop, also of a sandbox that had stopped before and was only queued to be
+ * destroyed. The retained-orphan settlement asks for the save again and destroys
+ * the sandbox when it can be read; it lists a reusable lease, or an ephemeral one
+ * with the orphan's mark, so a lease of any other policy becomes the latter. */
 export async function prepareUnreadableSaveSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
   options: { claimAttemptId?: unknown; hold: SavedCopyHold }) {
   if (!lease.heartbeatRunId || !lease.providerLeaseId || lease.status === "expired" || readStopOnlyCleanup(lease)
@@ -249,16 +252,19 @@ export async function prepareUnreadableSaveSandboxStop(db: Db, lease: typeof env
   const claimed = lease.status === "pending_cleanup" && inFlight && typeof options.claimAttemptId === "string"
     && lease.metadata?.pendingCleanupAttemptId === options.claimAttemptId;
   if (!claimed && (inFlight || lease.status === "pending_cleanup")) return null;
+  const reusable = lease.leasePolicy === "reuse_by_environment";
   const metadata = { [SAVED_COPY_HOLD_KEY]: options.hold,
-    ...(lease.leasePolicy === "ephemeral" ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { workspaceSaveUnreadable: true,
-      runId: lease.heartbeatRunId, recoveredAt: options.hold.since } } : {}) };
-  if (hasRemoteTerminationReceipt(lease)) {
+    ...(reusable ? {} : { [ORPHANED_SANDBOX_RECOVERY_KEY]: { workspaceSaveUnreadable: true,
+      runId: lease.heartbeatRunId, recoveredAt: options.hold.since } }) };
+  if (reusable && hasRemoteTerminationReceipt(lease)) {
     const [held] = await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(metadata)}::jsonb` })
       .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.status, lease.status),
         sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`)).returning();
     return held ?? null;
   }
-  return prepareStopAndRetain(db, lease, lease.status, { workspaceSaveUnreadable: true }, { leasePolicy: lease.leasePolicy, metadata },
+  return prepareStopAndRetain(db, lease, lease.status, { workspaceSaveUnreadable: true },
+    // The mark of a queued destroy would hide the sandbox from every later check.
+    { leasePolicy: reusable ? lease.leasePolicy : "ephemeral", metadata, dropKey: "workspaceRecoveryCleanup" },
     sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
       AND ${heartbeatRuns.companyId} = ${environmentLeases.companyId} AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running'))`);
 }

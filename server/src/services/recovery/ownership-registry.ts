@@ -75,7 +75,7 @@ import {
   savedCopyHeldSandboxCondition,
   settleRetainedOrphanSandbox,
 } from "../environment-retained-orphan-settlement.js";
-import { readSavedCopyHold } from "../remote-workspace-saved-copy-hold.js";
+import { savedCopyDecideBy } from "../remote-workspace-saved-copy-hold.js";
 import { settleExecutionWorkspaceRuntimeLease } from "../workspace-runtime-lease-settlement.js";
 import { parseWorkspaceRuntimeLeaseOwnerKey } from "../workspace-runtime-leases.js";
 
@@ -196,8 +196,8 @@ function int(value: unknown): number | null {
 
 /** What a save that can't be read back keeps waits for an operator's decision. Past its date it is reported, never released. */
 const savedCopyDecisionOwner = (metadata: unknown): RecordOwner => {
-  const hold = readSavedCopyHold(json(metadata));
-  return hold ? { kind: "queue", queue: "operator_decision", dueAt: new Date(hold.decideBy), graceMs: 0 } : { kind: "none" };
+  const decideBy = savedCopyDecideBy(json(metadata));
+  return decideBy ? { kind: "queue", queue: "operator_decision", dueAt: decideBy, graceMs: 0 } : { kind: "none" };
 };
 
 const runOwner = (runId: string | null | undefined): RecordOwner => runId ? { kind: "run", runId } : { kind: "none" };

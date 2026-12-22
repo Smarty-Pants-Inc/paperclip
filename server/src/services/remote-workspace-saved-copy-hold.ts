@@ -1,31 +1,64 @@
 import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { logger } from "../middleware/logger.js";
 
 /** The name of a refusal to give something up, whether the save is gone or can't be checked now. */
 export const SAVED_COPY_UNAVAILABLE = "remote_workspace_saved_copy_unavailable";
 export const SAVED_COPY_HOLD_KEY = "savedCopyHold";
+/** When a sandbox was stopped, kept for a cleanup that takes its stop receipt off the lease. */
+export const STOPPED_BEFORE_CLEANUP_KEY = "stoppedBeforeCleanupAt";
 
 const RECHECK_MS = { gone: 24 * 60 * 60_000, unknown: 15 * 60_000 } as const;
 const DECIDE_MS = 7 * 24 * 60 * 60_000;
 
 /**
- * Why a stopped sandbox is still there: the workspace's current save can't be read back. It bounds
- * the cost of keeping it. The store is asked again at `nextCheckAt` only, and a save that reads back ends the hold. A
- * hold that is still there at `decideBy` is reported to the operator. The date releases nothing by itself.
+ * Why a stopped sandbox is still there: the workspace's current save can't be read back, or the store can't answer.
+ * The store is asked again at `nextCheckAt` only, and a save that reads back ends the hold. The hold releases nothing
+ * by itself. `stoppedAt` is the first stop on record.
  */
-export interface SavedCopyHold { state: "gone" | "unknown"; since: string; decideBy: string; nextCheckAt: string }
+export interface SavedCopyHold { state: "gone" | "unknown"; since: string; nextCheckAt: string; stoppedAt?: string }
+type Metadata = Record<string, unknown> | null | undefined;
 
-export function readSavedCopyHold(metadata: Record<string, unknown> | null | undefined): SavedCopyHold | null {
+const time = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : undefined;
+
+export function readSavedCopyHold(metadata: Metadata): SavedCopyHold | null {
   const value = metadata?.[SAVED_COPY_HOLD_KEY] as Partial<SavedCopyHold> | undefined;
-  return value && (value.state === "gone" || value.state === "unknown")
-    && [value.since, value.decideBy, value.nextCheckAt].every(at => typeof at === "string" && Number.isFinite(Date.parse(at)))
+  return value && (value.state === "gone" || value.state === "unknown") && time(value.since) && time(value.nextCheckAt)
     ? value as SavedCopyHold : null;
 }
 
-/** The hold to record now. One that is already there keeps its start and its date. */
-export function savedCopyHold(state: SavedCopyHold["state"], now: Date, metadata: Record<string, unknown> | null | undefined): SavedCopyHold {
-  const prior = readSavedCopyHold(metadata), at = (ms: number) => new Date(now.getTime() + ms).toISOString();
-  return { state, since: prior?.since ?? at(0), decideBy: prior?.decideBy ?? at(DECIDE_MS), nextCheckAt: at(RECHECK_MS[state]) };
+/** The first stop that the lease has on record. A later receipt can confirm a sandbox that had stopped long before. */
+export function recordedStopAt(metadata: Metadata): string | undefined {
+  const queued = metadata?.workspaceRecoveryCleanup as { stopReceipt?: unknown } | undefined;
+  const receipts = [metadata?.remoteExecutionTermination, queued?.stopReceipt] as Array<{ state?: unknown; confirmedAt?: unknown } | undefined>;
+  return [readSavedCopyHold(metadata)?.stoppedAt, metadata?.[STOPPED_BEFORE_CLEANUP_KEY],
+    ...receipts.map(receipt => receipt?.state === "stopped" ? receipt.confirmedAt : undefined)]
+    .flatMap(value => time(value) ?? []).sort((a, b) => Date.parse(a) - Date.parse(b))[0];
 }
 
-export const savedCopyHoldTimeSql = (metadata: SQLWrapper, field: "decideBy" | "nextCheckAt"): SQL =>
-  sql`(${metadata}->${sql.raw(`'${SAVED_COPY_HOLD_KEY}'`)}->>${sql.raw(`'${field}'`)})::timestamptz`;
+/** The hold to record now. One that is already there keeps its start and its stop. */
+export function savedCopyHold(state: SavedCopyHold["state"], now: Date, metadata: Metadata): SavedCopyHold {
+  const prior = readSavedCopyHold(metadata), stoppedAt = recordedStopAt(metadata);
+  return { state, since: prior?.since ?? now.toISOString(), nextCheckAt: new Date(now.getTime() + RECHECK_MS[state]).toISOString(),
+    ...(stoppedAt ? { stoppedAt } : {}) };
+}
+
+/**
+ * When the operator has to decide. It counts from the stop, because a provider keeps a stopped sandbox's disk for a
+ * limited time only. A hold that is still there then is reported.
+ */
+export function savedCopyDecideBy(metadata: Metadata): Date | null {
+  const hold = readSavedCopyHold(metadata);
+  return hold && new Date(Date.parse(recordedStopAt(metadata) ?? hold.since) + DECIDE_MS);
+}
+
+/** One line each time a sandbox's hold begins or changes its state. `state: gone` is the one that needs a person. */
+export function logSavedCopyHold(lease: { id: string; companyId: string; heartbeatRunId: string | null; executionWorkspaceId: string | null },
+  hold: SavedCopyHold, prior: SavedCopyHold | null, failureReason?: string) {
+  if (prior?.state === hold.state) return;
+  logger[hold.state === "gone" ? "error" : "warn"]({ code: SAVED_COPY_UNAVAILABLE, state: hold.state, companyId: lease.companyId, leaseId: lease.id,
+    runId: lease.heartbeatRunId, workspaceId: lease.executionWorkspaceId, since: hold.since, ...(failureReason ? { failureReason } : {}) },
+  "kept a sandbox instead of destroying it, because its workspace's save can't be read back");
+}
+
+export const savedCopyHoldNextCheckSql = (metadata: SQLWrapper): SQL =>
+  sql`(${metadata}->${sql.raw(`'${SAVED_COPY_HOLD_KEY}'`)}->>'nextCheckAt')::timestamptz`;

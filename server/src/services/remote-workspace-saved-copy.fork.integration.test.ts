@@ -19,7 +19,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
-import { nextRetainedOrphanDueAt, settleRetainedOrphanSandbox } from "./environment-retained-orphan-settlement.js";
+import { settleRetainedOrphanSandbox } from "./environment-retained-orphan-settlement.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { environmentService } from "./environments.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
@@ -158,6 +158,10 @@ describe("a workspace's save, before its box is given up", () => {
     return { listed: (await kind.listInProgress!(db, 100, 0)).records.map(record => record.recordId),
       overdue: report.violations.filter(violation => violation.kind === kindId && violation.reason === "queue_overdue").map(violation => violation.recordId) };
   }
+  /** The time has come that the hold names for the next question. */
+  const dueNow = (id: string) => db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{savedCopyHold,nextCheckAt}',
+    ${JSON.stringify(new Date(Date.now() - 1000).toISOString())}::jsonb)` }).where(eq(environmentLeases.id, id));
+
   it("destroys a finished task's box only while its save can be read back", async () => {
     const kept = await task(), run = await kept.start();
     await fs.writeFile(path.join(run.root, "work"), "only here and in the save");
@@ -165,12 +169,13 @@ describe("a workspace's save, before its box is given up", () => {
     await fs.rm(await objectPath(snapshotId));
     await kept.finish();
     await sweep();
-    const held = await lease(run.leaseId), hold = readSavedCopyHold(held.metadata)!;
+    const held = await lease(run.leaseId), stop = held.metadata!.remoteExecutionTermination as { confirmedAt: string };
     expect(held).toMatchObject({ status: "released", cleanupStatus: "success",
       metadata: { savedCopyHold: { state: "gone" }, remoteExecutionTermination: { state: "stopped" } } });
     // The operator sees it at once, and hears of it when nobody has decided by its date.
     expect(await reported("environment_saved_copy_hold", new Date())).toEqual({ listed: [run.leaseId], overdue: [] });
-    expect(await reported("environment_saved_copy_hold", new Date(Date.parse(hold.decideBy) + 1))).toEqual({ listed: [run.leaseId], overdue: [run.leaseId] });
+    expect(await reported("environment_saved_copy_hold", new Date(Date.parse(stop.confirmedAt) + 7 * DAY + 1))).toEqual({ listed: [run.leaseId], overdue: [run.leaseId] });
+    expect((await reported("environment_saved_copy_hold", new Date(Date.parse(stop.confirmedAt) + 7 * DAY - 1))).overdue).toEqual([]);
     // A second finish neither destroys it nor stops it once more.
     await kept.finish();
     await sweep();
@@ -204,16 +209,14 @@ describe("a workspace's save, before its box is given up", () => {
     await fs.rename(`${file}.away`, file);
     await settle();
     expect((await lease(run.leaseId)).status).toBe("released");
-    const due = () => db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{savedCopyHold,nextCheckAt}',
-      ${JSON.stringify(new Date(Date.now() - 1000).toISOString())}::jsonb)` }).where(eq(environmentLeases.id, run.leaseId));
+    const due = () => dueNow(run.leaseId);
     // Due, and still gone: the next day is recorded, the date to decide by stays.
     await fs.rename(file, `${file}.away`);
     await due();
     await settle();
     const second = readSavedCopyHold((await lease(run.leaseId)).metadata)!;
-    expect(second).toMatchObject({ state: "gone", since: first.since, decideBy: first.decideBy });
+    expect(second).toMatchObject({ state: "gone", since: first.since });
     expect(Date.parse(second.nextCheckAt)).toBeGreaterThan(Date.now() + DAY / 2);
-    expect(await nextRetainedOrphanDueAt(db, new Date())).toEqual(new Date(second.nextCheckAt));
     // Due, and back: the ordinary cleanup destroys the box.
     await fs.rename(`${file}.away`, file);
     await due();
@@ -227,17 +230,18 @@ describe("a workspace's save, before its box is given up", () => {
     const kept = await task(), run = await kept.start();
     const file = await objectPath((await run.save()).snapshotId), lose = () => fs.rename(file, `${file}.away`), find = () => fs.rename(`${file}.away`, file);
     const settle = () => settleOwnableKind(db, "environment_retained_orphan_sandbox");
-    const due = () => db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{savedCopyHold,nextCheckAt}',
-      ${JSON.stringify(new Date(Date.now() - 1000).toISOString())}::jsonb)` }).where(eq(environmentLeases.id, run.leaseId));
+    const due = () => dueNow(run.leaseId);
     await lose(); await kept.finish(); await sweep();
-    const stopped = (await lease(run.leaseId)).metadata!.remoteExecutionTermination;
+    const stopped = (await lease(run.leaseId)).metadata!.remoteExecutionTermination as { confirmedAt: string };
     await find(); await due(); await settle();
     expect(await lease(run.leaseId)).toMatchObject({ status: "pending_cleanup", metadata: { workspaceRecoveryCleanup: { stopReceipt: stopped } } });
-    await lose(); await sweep();
+    // The first sweep turns the destroy into a stop, and the next one has the provider confirm it.
+    await lose(); await sweep(); await sweep();
     const held = await lease(run.leaseId);
-    expect(held).toMatchObject({ status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: stopped, savedCopyHold: { state: "gone" } } });
+    expect(held).toMatchObject({ status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" }, savedCopyHold: { state: "gone" } } });
     expect(held.metadata).not.toHaveProperty("workspaceRecoveryCleanup");
-    expect((await reported("environment_saved_copy_hold", new Date())).listed).toEqual([run.leaseId]);
+    // The time to decide still counts from the first stop.
+    expect((await reported("environment_saved_copy_hold", new Date(Date.parse(stopped.confirmedAt) + 7 * DAY + 1)))).toEqual({ listed: [run.leaseId], overdue: [run.leaseId] });
     await find(); await due(); await settle(); await sweep();
     expect(await lease(run.leaseId)).toMatchObject({ status: "expired", cleanupStatus: "success" });
   }, 120_000);
@@ -255,24 +259,57 @@ describe("a workspace's save, before its box is given up", () => {
     expect(await lease(run.leaseId)).toEqual(before);
   }, 120_000);
 
-  it("keeps a finished task's box through a store outage, then destroys it", async () => {
+  it("stops a finished task's box in a store outage, and destroys it when the store answers", async () => {
     const kept = await task(), run = await kept.start();
     const { snapshotId } = await run.save();
     const restore = await outage(snapshotId);
     await kept.finish();
-    const waiting = await lease(run.leaseId), hold = readSavedCopyHold(waiting.metadata)!;
-    expect(waiting).toMatchObject({ status: "pending_cleanup", metadata: { savedCopyHold: { state: "unknown" } } });
-    expect(waiting.metadata).not.toHaveProperty("sandboxStopAndRetain");
-    // Another finish waits for the time that the hold names. The operator hears of the box when nobody has decided by its date.
+    const stopping = await lease(run.leaseId);
+    expect(stopping).toMatchObject({ status: "pending_cleanup", failureReason: "sandbox_stop_pending", metadata: { savedCopyHold: { state: "unknown" } } });
+    // Another finish waits for the time that the hold names, before the stop and after it.
     await kept.finish();
-    expect(await lease(run.leaseId)).toEqual(waiting);
-    expect(await reported("environment_saved_copy_hold", new Date())).toEqual({ listed: [run.leaseId], overdue: [] });
-    expect((await reported("environment_saved_copy_hold", new Date(Date.parse(hold.decideBy) + 1))).overdue).toEqual([run.leaseId]);
+    expect(await lease(run.leaseId)).toEqual(stopping);
     await sweep();
-    expect(await lease(run.leaseId)).toMatchObject({ status: "pending_cleanup", metadata: { savedCopyHold: { decideBy: hold.decideBy } } });
+    const stopped = await lease(run.leaseId), hold = readSavedCopyHold(stopped.metadata)!;
+    expect(stopped).toMatchObject({ status: "released", cleanupStatus: "success", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+    expect(Date.parse(hold.nextCheckAt) - Date.parse(hold.since)).toBe(15 * 60_000);
+    await kept.finish();
+    expect(await lease(run.leaseId)).toEqual(stopped);
+    expect((await reported("environment_saved_copy_hold", new Date())).listed).toEqual([run.leaseId]);
     await restore();
-    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb` })
+    await dueNow(run.leaseId);
+    await settleOwnableKind(db, "environment_retained_orphan_sandbox");
+    await sweep();
+    expect(await lease(run.leaseId)).toMatchObject({ status: "expired", cleanupStatus: "success" });
+  }, 120_000);
+
+  it("counts the time to decide from the stop, also when the box had stopped long before its task finished", async () => {
+    const kept = await task(), run = await kept.start();
+    const file = await objectPath((await run.save()).snapshotId), tenDaysAgo = new Date(Date.now() - 10 * DAY).toISOString();
+    await kept.runtime.releaseRunLeases(run.runId, "released", undefined, "stop_and_retain");
+    expect(await lease(run.leaseId)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+    await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{remoteExecutionTermination,confirmedAt}', ${JSON.stringify(tenDaysAgo)}::jsonb)` })
       .where(eq(environmentLeases.id, run.leaseId));
+    await fs.rm(file);
+    await kept.finish();
+    await sweep();
+    expect(await lease(run.leaseId)).toMatchObject({ status: "released", metadata: { savedCopyHold: { state: "gone", stoppedAt: tenDaysAgo } } });
+    expect(await reported("environment_saved_copy_hold", new Date())).toEqual({ listed: [run.leaseId], overdue: [run.leaseId] });
+  }, 120_000);
+
+  it("asks again about a kept box of any lease policy", async () => {
+    const kept = await task(), run = await kept.start();
+    const file = await objectPath((await run.save()).snapshotId);
+    await fs.rename(file, `${file}.away`);
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success", leasePolicy: "retain_on_failure" }).where(eq(environmentLeases.id, run.leaseId));
+    const row = await lease(run.leaseId), [environment] = await db.select().from(environments).where(eq(environments.id, row.environmentId!));
+    await kept.runtime.destroyRunLease({ environment: environment as never, lease: row as never, failureReason: "lease_destroyed" });
+    await sweep();
+    expect(await lease(run.leaseId)).toMatchObject({ status: "released", metadata: { savedCopyHold: { state: "gone" }, remoteExecutionTermination: { state: "stopped" } } });
+    expect((await reported("environment_saved_copy_hold", new Date())).listed).toEqual([run.leaseId]);
+    await fs.rename(`${file}.away`, file);
+    await dueNow(run.leaseId);
+    await settleOwnableKind(db, "environment_retained_orphan_sandbox");
     await sweep();
     expect(await lease(run.leaseId)).toMatchObject({ status: "expired", cleanupStatus: "success" });
   }, 120_000);

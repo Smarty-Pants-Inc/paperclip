@@ -7,7 +7,8 @@ import type { OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { savedCopyBehindBoxInTransaction, savedCopyTransaction } from "./remote-workspace-saved-copy.js";
-import { SAVED_COPY_HOLD_KEY, SAVED_COPY_UNAVAILABLE, savedCopyHold, savedCopyHoldTimeSql } from "./remote-workspace-saved-copy-hold.js";
+import { logSavedCopyHold, readSavedCopyHold, recordedStopAt, SAVED_COPY_HOLD_KEY, SAVED_COPY_UNAVAILABLE, savedCopyHold,
+  savedCopyHoldNextCheckSql, STOPPED_BEFORE_CLEANUP_KEY } from "./remote-workspace-saved-copy-hold.js";
 import { ORPHANED_SANDBOX_RECOVERY_KEY, prepareSupersededWarmSandboxStop } from "./sandbox-stop-and-retain.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 
@@ -195,7 +196,7 @@ function alwaysHeldSql() {
 // The listing is built once, so it reads the database clock.
 export function releasableRetainedOrphanCondition(now?: Date) {
   const at = now ? sql`${now.toISOString()}::timestamptz` : sql`now()`;
-  return onlyForRetainedOrphans(sql`coalesce(${savedCopyHoldTimeSql(environmentLeases.metadata, "nextCheckAt")} <= ${at}, true)
+  return onlyForRetainedOrphans(sql`coalesce(${savedCopyHoldNextCheckSql(environmentLeases.metadata)} <= ${at}, true)
     and not ${alwaysHeldSql()} and not (${softlyHeldSql(now)})`);
 }
 
@@ -227,15 +228,14 @@ function onlyForRetainedOrphans(
 }
 
 /** When the next retained orphan's retention window ends while only soft
- * references hold it, or its save is due to be asked for again; the
- * reconciler wakes then to release it. */
+ * references hold it; the reconciler wakes then to release it. */
 export async function nextRetainedOrphanDueAt(db: Db, now: Date): Promise<Date | null> {
-  const expiry = sql`case when not ${alwaysHeldSql()} and ${softlyHeldSql(now)} then ${environmentLeases.expiresAt} end`;
-  const nextCheck = savedCopyHoldTimeSql(environmentLeases.metadata, "nextCheckAt");
-  const check = sql`case when ${nextCheck} > ${now.toISOString()}::timestamptz then ${nextCheck} end`;
-  const [row] = await db.select({ due: sql<string | null>`min(least(${expiry}, ${check}))` }).from(environmentLeases)
-    .where(onlyForRetainedOrphans(sql`true`, retainedOrphanSandboxCondition(),
-      sql`(${environmentLeases.expiresAt} is not null or ${environmentLeases.metadata} ? ${SAVED_COPY_HOLD_KEY})`));
+  const [row] = await db.select({ due: sql<string | null>`min(${environmentLeases.expiresAt})` }).from(environmentLeases)
+    .where(onlyForRetainedOrphans(
+      sql`not ${alwaysHeldSql()} and ${softlyHeldSql(now)}`,
+      retainedOrphanSandboxCondition(),
+      sql`${environmentLeases.expiresAt} is not null`,
+    ));
   return row?.due ? new Date(row.due) : null;
 }
 
@@ -272,7 +272,9 @@ export async function settleRetainedOrphanSandbox(db: Db, record: InProgressReco
   context: { now: Date; proof: OwnerProof }): Promise<SettleOutcome> {
   if (!record.runId) return { settled: false, reason: "lease_has_no_run" };
   const runId = record.runId;
-  return savedCopyTransaction(db, async (transaction, savedCopies) => {
+  let changedHold: (() => void) | null = null;
+  const outcome = await savedCopyTransaction<SettleOutcome>(db, async (transaction, savedCopies) => {
+    changedHold = null;
     const tx = transaction as unknown as Db;
     // Re-judge the row under its lock with the same listing predicate.
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, record.recordId),
@@ -292,12 +294,13 @@ export async function settleRetainedOrphanSandbox(db: Db, record: InProgressReco
     }
     const savedCopy = await savedCopyBehindBoxInTransaction(tx, lease, savedCopies);
     if (savedCopy !== "there") {
-      await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata}
-        || ${JSON.stringify({ [SAVED_COPY_HOLD_KEY]: savedCopyHold(savedCopy, context.now, lease.metadata) })}::jsonb` })
+      const hold = savedCopyHold(savedCopy, context.now, lease.metadata);
+      await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ [SAVED_COPY_HOLD_KEY]: hold })}::jsonb` })
         .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId)));
+      changedHold = () => logSavedCopyHold(lease, hold, readSavedCopyHold(lease.metadata));
       return { settled: false, reason: SAVED_COPY_UNAVAILABLE, watch: false };
     }
-    const status = lease.status;
+    const status = lease.status, stoppedAt = readSavedCopyHold(lease.metadata) ? recordedStopAt(lease.metadata) : undefined;
     const now = context.now;
     // The destroy is queued through the recognized stopped-cleanup contract
     // (`workspaceRecoveryCleanup` with the verified stop receipt), so admission
@@ -308,6 +311,7 @@ export async function settleRetainedOrphanSandbox(db: Db, record: InProgressReco
       metadata: sql`(${environmentLeases.metadata} - 'remoteExecutionTermination' - ${SAVED_COPY_HOLD_KEY}::text) || ${JSON.stringify({
         workspaceRecoveryCleanup: { runId, stopReceipt: lease.metadata?.remoteExecutionTermination,
           reason: RETAINED_ORPHAN_RELEASED_REASON, releasedAt: now.toISOString(), ownerProof: context.proof.reason },
+        ...(stoppedAt ? { [STOPPED_BEFORE_CLEANUP_KEY]: stoppedAt } : {}),
         pendingCleanupInFlight: false, pendingCleanupRetryAfterMs: 0, pendingCleanupRetryAttempts: 0,
         pendingCleanupLeaseExpiresAtMs: 0 })}::jsonb`,
     }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.heartbeatRunId, runId),
@@ -316,6 +320,9 @@ export async function settleRetainedOrphanSandbox(db: Db, record: InProgressReco
       .returning({ id: environmentLeases.id }), { companyId: lease.companyId, runId, leaseId: lease.id });
     return released.length ? { settled: true, reason: context.proof.reason } : { settled: false, reason: "lease_changed_since_proof" };
   });
+  // Only once it is written: this transaction can roll back and run again.
+  (changedHold as (() => void) | null)?.();
+  return outcome;
 }
 
 async function heldBy(tx: Db, lease: LeaseRow, runId: string, now: Date): Promise<string | null> {
