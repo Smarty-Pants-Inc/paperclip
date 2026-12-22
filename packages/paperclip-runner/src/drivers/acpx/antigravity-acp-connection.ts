@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { AcpRuntimeEvent } from "acpx/runtime";
+import { NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX, NATIVE_ACPX_EXECUTABLE_CHANGED_CODE, NATIVE_ACPX_EXECUTABLE_CHANGED_MESSAGE } from "./native-distribution-integrity.js";
 
 const EXIT_OUTPUT_GRACE_MS = 200;
 
@@ -12,6 +13,32 @@ export class AntigravityRpcError extends Error {
   constructor(readonly method: string, readonly error: Json) {
     super(`${method} failed: ${typeof error.message === "string" ? error.message.slice(0, 500) : "provider error"}`);
   }
+}
+
+export class AntigravityAcpBootstrapRefusalError extends Error {
+  readonly retryable = false;
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "AntigravityAcpBootstrapRefusalError";
+  }
+}
+
+/**
+ * The bootstrap's refusal of a changed executable, read from its stderr. Only that one code is accepted, and the
+ * message is fixed here: nothing else on the process's stderr reaches the error.
+ */
+function bootstrapRefusal(stderr: string): AntigravityAcpBootstrapRefusalError | null {
+  const start = stderr.lastIndexOf(NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX);
+  if (start < 0) return null;
+  const end = stderr.indexOf("\n", start);
+  if (end < 0) return null;
+  try {
+    const parsed = JSON.parse(stderr.slice(start + NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX.length, end)) as { code?: unknown } | null;
+    if (parsed?.code === NATIVE_ACPX_EXECUTABLE_CHANGED_CODE) {
+      return new AntigravityAcpBootstrapRefusalError(NATIVE_ACPX_EXECUTABLE_CHANGED_CODE, NATIVE_ACPX_EXECUTABLE_CHANGED_MESSAGE);
+    }
+  } catch { /* A partial or malformed line stays an ordinary process loss. */ }
+  return null;
 }
 
 export interface AntigravityAcpConnectionOptions {
@@ -72,6 +99,13 @@ export class AntigravityAcpConnection {
           })));
         }
       }
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-16_384);
+      const refusal = bootstrapRefusal(stderr);
+      if (refusal) this.#fail(refusal);
     });
     child.stderr.resume();
     child.stdin.on("error", () => undefined);

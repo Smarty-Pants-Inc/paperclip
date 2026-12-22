@@ -112,6 +112,26 @@ const executionProjectionRunningAgentCountsStatement = preparedStatement((db: Db
     .groupBy(heartbeatRuns.agentId)
     .prepare("execution_projection_running_agent_counts"),
 );
+
+// A cancelled or interrupted retry is no successor: it may never have started, and it
+// offers no Retry itself, so naming it would leave the failed run without one.
+const retryTookOver = sql`${heartbeatRuns.status} not in ('cancelled', 'interrupted')`;
+
+// The newest such retry of each run, read through heartbeat_runs_company_retry_of_idx.
+const executionProjectionRetrySuccessorsStatement = preparedStatement((db: Db) =>
+  db
+    .selectDistinctOn([heartbeatRuns.retryOfRunId], { retryOfRunId: heartbeatRuns.retryOfRunId, id: heartbeatRuns.id })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRuns.retryOfRunId} = any(${sql.placeholder("runIds")}::uuid[])`,
+        retryTookOver,
+      ),
+    )
+    .orderBy(heartbeatRuns.retryOfRunId, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .prepare("execution_projection_retry_successors_by_run_ids"),
+);
 type WaitingExternalProvider = "muse" | "openai_dot";
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
@@ -220,6 +240,9 @@ export async function executionProjectionsForRuns(
   const responseWaitIssueIds = [...new Set(responseWaitRuns.map((run) => issueIdOf(run)!).filter((id) => STRICT_UUID_PATTERN.test(id)))];
   const combinedLookupIssueIds = [...new Set([...uuidQueuedIssueIds, ...responseWaitIssueIds])];
   const runIdsText = runs.map((run) => run.id);
+  const retryParentRunIds = runs
+    .filter((run) => ["failed", "timed_out", "cancelled", "interrupted", "scheduled_retry"].includes(run.status))
+    .map((run) => run.id);
 
   // Wave 1: run every independent projection lookup in parallel instead of
   // serializing 7+ sequential database round-trips.
@@ -234,6 +257,7 @@ export async function executionProjectionsForRuns(
     routineHolders,
     lookedUpIssues,
     latestSettled,
+    retrySuccessors,
   ] = await timePhase("finalizations", () => Promise.all([
     coordinatorTargetRunIds.length
       ? read(async () =>
@@ -444,6 +468,25 @@ export async function executionProjectionsForRuns(
         return [...rows];
       })
       : Promise.resolve([]),
+    // An ordinary automatic retry is a newer run whose retryOfRunId names the
+    // failed run. One read for the batch, newest first.
+    retryParentRunIds.length
+      ? read(async () =>
+        supportsPreparedStatements(db)
+          ? executionProjectionRetrySuccessorsStatement(db).execute({
+              companyId,
+              runIds: retryParentRunIds,
+            })
+          : db
+              .selectDistinctOn([heartbeatRuns.retryOfRunId], { retryOfRunId: heartbeatRuns.retryOfRunId, id: heartbeatRuns.id })
+              .from(heartbeatRuns)
+              .where(and(
+                eq(heartbeatRuns.companyId, companyId),
+                inUuidArray(heartbeatRuns.retryOfRunId, retryParentRunIds),
+                retryTookOver,
+              ))
+              .orderBy(heartbeatRuns.retryOfRunId, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))
+      : Promise.resolve([]),
   ]));
 
   const waitingByRun = new Map<string, WaitingExternalProvider>();
@@ -517,6 +560,12 @@ export async function executionProjectionsForRuns(
   }
 
   const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
+  const automaticSuccessorByRun = new Map<string, string>();
+  for (const row of retrySuccessors) {
+    if (row.retryOfRunId && !automaticSuccessorByRun.has(row.retryOfRunId)) {
+      automaticSuccessorByRun.set(row.retryOfRunId, row.id);
+    }
+  }
   const responseWaitIssueById = new Map(lookedUpIssues.map((row) => [row.id, row]));
   const currentResponseWait = (run: Run) => {
     const issue = responseWaitIssueById.get(issueIdOf(run) ?? "");
@@ -549,6 +598,7 @@ export async function executionProjectionsForRuns(
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
         serverAtCapacity && !reservedRunIds?.has(run.id),
         cleanupRequiredKeys.has(run.id),
+        automaticSuccessorByRun.get(run.id) ?? null,
       ),
     );
   }
@@ -581,6 +631,7 @@ export function projectExecution(
   routineHolder?: string,
   serverAtCapacity = false,
   predecessorCleanupRequired = false,
+  automaticSuccessorRunId: string | null = null,
 ): SetupExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId);
@@ -609,7 +660,7 @@ export function projectExecution(
     nextAction: text(detail.nextAction) ?? run.nextAction,
     permittedActions: ["inspect_run"],
     predecessorRunId: run.retryOfRunId,
-    successorRunId,
+    successorRunId: successorRunId ?? automaticSuccessorRunId,
   };
   const set = (phase: ExecutionProjection["phase"], label: string) =>
     Object.assign(projection, { phase, label });

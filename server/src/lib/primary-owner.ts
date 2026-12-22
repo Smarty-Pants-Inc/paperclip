@@ -20,3 +20,19 @@ export async function agentHasActivePrimaryOwner(
       exceptUserId ? ne(userCompanyPreferences.userId, exceptUserId) : undefined)).limit(1);
   return Boolean(row);
 }
+
+/** A hire still waiting for approval, or still in setup, has no live name yet: nobody's primary fixes it. */
+export function agentNameIsLive(agent: { status: string; lifecycleHolds: readonly string[] }): boolean {
+  return agent.status !== "pending_approval" && !agent.lifecycleHolds.includes("setup");
+}
+
+/**
+ * Is this agent's name fixed: is it live and held as their primary by an active member of the company? The rename check
+ * (agent-lifecycle configuration adapter) refuses a rename of such an agent to everyone but an instance admin; the agent
+ * detail response carries this answer as `nameFixed`, so the UI need not rebuild it from the SMARTIES list, which leaves
+ * out a person who took their primary agent off it.
+ */
+export async function agentNameFixed(db: Db, agent: { id: string; companyId: string; status: string; lifecycleHolds: readonly string[] }): Promise<boolean> {
+  if (!agentNameIsLive(agent)) return false;
+  return agentHasActivePrimaryOwner(db, agent.companyId, agent.id);
+}
