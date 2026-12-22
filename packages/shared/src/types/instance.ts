@@ -38,13 +38,13 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
+  reasoningDisplayDefault?: ReasoningDisplay;
   /**
    * Kill switch for links between a person's primary agents in two companies. `true` stops every link on
    * this server in both directions while it is set; absent or `false` means off.
    */
   primaryAgentLinksStopped?: boolean;
-  /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
-  reasoningDisplayDefault?: ReasoningDisplay;
 }
 
 export interface InstanceExperimentalSettings {

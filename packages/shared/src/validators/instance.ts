@@ -31,12 +31,12 @@ export const instanceGeneralSettingsSchema = z.object({
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
+  // Fork: "Show reasoning" for a person who has not chosen. Absent = Inline.
+  reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
   // Kill switch for links between a person's primary agents in two companies. On: every link on this server
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.
   primaryAgentLinksStopped: z.boolean().optional(),
-  // Fork: "Show reasoning" for a person who has not chosen. Absent = Inline.
-  reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z
