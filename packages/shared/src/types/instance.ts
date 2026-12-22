@@ -37,6 +37,8 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /** A theme the served page offers; null is the build's own look. */
+  uiTheme: string | null;
 }
 
 export interface InstanceExperimentalSettings {

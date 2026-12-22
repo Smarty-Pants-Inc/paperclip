@@ -194,9 +194,9 @@ Daytona snapshot for future leases.
   `instance.experimental` floors every experimental toggle write.
 - Any Instance → General section: `instance.general.censorUsernameInLogs`,
   `instance.general.backupRetention`,
-  `instance.general.feedbackDataSharingPreference` (each also rejects
-  value-changing writes via `PATCH /api/instance/settings/general`), plus the
-  UI-only `instance.general.deploymentStatus` and `instance.general.signOut`.
+  `instance.general.feedbackDataSharingPreference`, `instance.general.uiTheme`
+  (each also rejects value-changing writes via
+  `PATCH /api/instance/settings/general`), plus the UI-only `instance.general.deploymentStatus` and `instance.general.signOut`.
 - Any experimental toggle: `instance.experimental.<flagKey>` (e.g.
   `instance.experimental.enableSmokeLab`) — the card disappears and
   value-changing writes are rejected.
@@ -261,7 +261,7 @@ without a wildcard has no effect.
 
 `PAPERCLIP_SETTING_DEFAULTS` takes a JSON object whose fields come from the
 registry in `packages/shared/src/setting-defaults.ts` (currently
-`feedbackDataSharingPreference`). The operator value substitutes for the
+`feedbackDataSharingPreference` and `uiTheme`). The operator value substitutes for the
 schema default at read time: any field whose effective value is still the
 schema default resolves to the operator value, while an explicit non-default
 user choice always wins. The overlay is never persisted, so unsetting the
@@ -274,6 +274,11 @@ Example: `PAPERCLIP_SETTING_DEFAULTS='{"feedbackDataSharingPreference":"allowed"
 defaults AI feedback sharing to allowed; pairing it with
 `instance.general.feedbackDataSharingPreference` in `PAPERCLIP_HIDDEN_SETTINGS`
 also hides the control and floors value-changing writes.
+
+`uiTheme` is the id of a theme listed in the served page's `<meta name="paperclip-ui-themes" content="id:Label,id:Label">`
+tag (the build supplies it). The server reads that tag and writes the list on `<html>` for the web app. A page without the
+tag, or without an `<html>` tag, shows no Theme section and is served unchanged. A theme the page does not list counts as
+none. Choosing Default in the Theme section stores no choice, so an operator `uiTheme` keeps applying.
 
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy
