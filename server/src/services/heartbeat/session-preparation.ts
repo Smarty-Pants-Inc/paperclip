@@ -41,7 +41,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & { retryOfRunId?: string | null };
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & Partial<Pick<typeof heartbeatRuns.$inferSelect, "retryOfRunId" | "runnerProfileJson">>;
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -158,18 +158,30 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
     return !canRefresh;
   })();
-  // Fork: every automatic restart path checks its claimed opening and
-  // visible task history here, before selecting a thread.
-  if (taskSession && issueRef && context.forceFreshSession !== true &&
-      (run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string")) {
+  // Fork: the person check wins over any Retry comparison. Only the
+  // verified receipt may disregard its own default, never a person reset.
+  let resetContext = context;
+  const retry = parseObjectValue(run.runnerProfileJson?.personRetryCheckpoint);
+  if (taskSession && issueRef && (context.forceFreshSession !== true || retry.digest) &&
+      (retry.digest || run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string")) {
     const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
+    let verifiedRetrySourceId: string | undefined;
+    if (retry.digest && retry.writerId === taskSession.lastRunId && context.forceFreshSession === true &&
+        typeof context.previousRunId === "string" && !explicitResume && !acceptedPlanWakeRoutingDecision && input.config.responsibleUserId) {
+      const { personRetryCheckpoint } = await import("../native-runtime/person-retry-checkpoint.fork.js");
+      const current = await personRetryCheckpoint(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
+        sourceId: context.previousRunId, actor: input.config.responsibleUserId, runId: run.id });
+      if (current?.digest === retry.digest) verifiedRetrySourceId = context.previousRunId;
+    }
     if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
-      issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context })) context.forceFreshSession = true;
+      issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context, verifiedRetrySourceId })) {
+      context.forceFreshSession = true;
+    } else if (verifiedRetrySourceId) resetContext = { ...context, forceFreshSession: false };
   }
   const earlyResetTaskSession =
     context.workspaceSelectionChanged === true ||
     willForceFreshForToolRefresh ||
-    shouldResetTaskSessionForWake(context);
+    shouldResetTaskSessionForWake(resetContext);
   const runContentDeletedPromise =
     !earlyResetTaskSession && taskSession?.lastRunId
       ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
@@ -447,7 +459,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (willForceFreshForToolRefresh) {
     context.forceFreshSession = true;
   }
-  const wakeSessionResetReason = describeSessionResetReason(context);
+  const wakeSessionResetReason = describeSessionResetReason(resetContext);
   const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
     hasTaskSession: taskSession != null,
     // The complete fingerprint still gates continuation. Keep the exact model for the writer.
@@ -478,7 +490,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const keptByPriorConnectionComposition = keptByExactPriorConnectionComposition
     || (omissions.length > 0 && keptCandidate !== null && instructionsDigest(keptCandidate) !== instructionsDigest(sessionConfigMetadataInput));
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
-  const resetForWake = shouldResetTaskSessionForWake(context);
+  const resetForWake = shouldResetTaskSessionForWake(resetContext);
   let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset || keepRule?.trustReset === true || keepRule?.providerReset === true;
   const sessionResetReasons = [...sessionConfigFreshness.reasons];
   if (keepRule?.trustReset) sessionResetReasons.push(TRUST_RESET_REASON);
