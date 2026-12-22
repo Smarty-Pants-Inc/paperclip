@@ -192,6 +192,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await fs.writeFile(path.join(root, "notes.txt"), "untracked line\n".repeat(2000));
     await fs.writeFile(path.join(root, "large.log"), Array.from({ length: 90_000 }, (_, line) => `line ${line} of a large log\n`).join(""));
     await fs.writeFile(path.join(root, "large.bin"), randomBytes(2_500_000));
+    await fs.writeFile(path.join(root, "grows.bin"), Buffer.concat([Buffer.alloc(600), randomBytes(4_000_000)]));
     await fs.writeFile(path.join(root, "one.byte"), "x"); await fs.writeFile(path.join(root, "empty.txt"), "");
     await fs.writeFile(path.join(root, "docs/locked.txt"), "read only\n".repeat(100), { mode: 0o444 });
     await fs.symlink("../code.txt", path.join(root, "docs/link"));
@@ -215,7 +216,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       await files().list(ids.issue, { workspace: "execution", mode: "all" }), await files().list(ids.issue, { workspace: "execution", mode: "all", path: "docs" }),
       await files().list(ids.issue, { workspace: "execution", mode: "changed" }),
       await files().readContent(ids.issue, { workspace: "execution", path: "code.txt" }), await files().readContent(ids.issue, { workspace: "execution", path: "empty.txt" }),
-      ...await Promise.all(["large.log", "large.bin", "docs/tool.sh", "one.byte"].map(async file => createHash("sha256").update(await download(file)).digest("hex"))),
+      ...await Promise.all(["large.log", "large.bin", "grows.bin", "docs/tool.sh", "one.byte"].map(async file => createHash("sha256").update(await download(file)).digest("hex"))),
       await inspect("files.list", { limit: 50 }), await inspect("files.read", { path: "notes.txt" }),
       await inspect("files.download", { path: "large.log", range: { start: 1_500_000, end: 1_500_099 } }),
     ];
@@ -240,7 +241,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     const compressed = await save();
     expect(ordinary).toMatchObject({ format: PLAIN, manifestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect(compressed).toMatchObject({ format: COMPRESSED, status: "committed", manifestDigest: ordinary.manifestDigest });
-    expect(compressed.byteSize!).toBeLessThan(ordinary.byteSize! * 0.7);
+    // The large log alone shrinks by more than this; the random files do not.
+    expect(compressed.byteSize!).toBeLessThan(ordinary.byteSize! - 1_500_000);
 
     // Every byte, mode and link, Git's own files included.
     const restored = await Promise.all([ordinary, compressed].map(async saved => {
@@ -251,11 +253,16 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(restored[1]).toEqual(restored[0]);
     expect(restored[1]!.filter(row => !row.startsWith(".git/"))).toEqual(written);
 
-    // Ordinary files are compressed; Git's packs and files that do not shrink are not.
+    // Ordinary files are compressed; Git's packs, and files whose start does not shrink, are not.
     const { stored } = openCompressed(await fs.readFile(await load(first.workspaceId, compressed.id)));
     expect(Object.fromEntries(stored.map(file => [file.path, file.deflated]))).toMatchObject({ "large.log": true, "code.txt": true, ".git/index": true,
       "large.bin": false, "one.byte": false, "empty.txt": false });
     expect(stored.filter(file => file.path.startsWith(".git/objects/") && file.deflated)).toEqual([]);
+    // Only a large file's start decides: this one shrinks there, and is a little longer in the archive than on disk.
+    const grown = stored.find(file => file.path === "grows.bin")!;
+    expect(grown.deflated).toBe(true);
+    expect(grown.body.length).toBeGreaterThan(grown.size);
+    expect(grown.body.length).toBeLessThan(grown.size * 1.001);
 
     // The limit on an extracted save counts the files, not the smaller stored object.
     await expect(createSavedWorkspaceLoader(db, storage, { limits: { maxArchiveBytes: compressed.byteSize! + 1 } })({

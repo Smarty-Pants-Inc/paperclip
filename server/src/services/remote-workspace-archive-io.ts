@@ -13,8 +13,9 @@ export const WORKSPACE_ARCHIVE_FORMAT = "paperclip.remote-workspace-archive.v1";
  *
  * The list is byte for byte the list of the uncompressed archive of the same tree, so it has the same digest: it
  * describes the expanded files only. A row says how its file is stored (0 as it is, 1 raw deflate) and its stored
- * length (6 bytes). Git packs and loose objects, and a file that does not shrink, are stored as they are. Numbers
- * are big-endian. The rows are not part of the list's digest: a wrong row can only make a file fail its own hash.
+ * length (6 bytes). Git packs and loose objects, and a file whose first MiB does not shrink, are stored as they are.
+ * A larger file can start well and shrink no further, so a stored length can pass the file's own by about 0.03%.
+ * Numbers are big-endian. The rows are not part of the list's digest: a wrong row can only make a file fail its own hash.
  */
 export const COMPRESSED_WORKSPACE_ARCHIVE_FORMAT = "paperclip.remote-workspace-archive.v2";
 

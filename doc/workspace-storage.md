@@ -505,8 +505,9 @@ dependencies; unsupported entries fail the save.
 There are two archive formats. `execution_workspace_snapshots.format` names the
 one a save has. In `paperclip.remote-workspace-archive.v1` every file is stored
 as it is. In `paperclip.remote-workspace-archive.v2` each ordinary file is
-compressed on its own. Git packs, loose objects, and files that do not shrink
-stay as they are. `server/src/services/remote-workspace-archive-io.ts` describes
+compressed on its own. Git packs, loose objects, and files whose first MiB does
+not shrink stay as they are. A larger file that shrinks only at its start can
+take about 0.03% more than its own size. `server/src/services/remote-workspace-archive-io.ts` describes
 the layout. Both formats hold the same list with the same `manifest_digest`: it
 covers each path, type, mode, link, and the size and hash of the expanded file.
 
