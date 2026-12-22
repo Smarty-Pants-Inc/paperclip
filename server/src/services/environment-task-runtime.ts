@@ -36,7 +36,8 @@ import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
 import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
 import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission, withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { withoutReusableLeaseHandoff } from "./environment-lease-handoff.js";
-import { openPluginStartupWindow } from "./run-startup-stage.js";
+// Fork: acquire calls for a run can report their own startup stage too.
+import { openPluginAcquireStartupWindow, openPluginStartupWindow } from "./run-startup-stage.js";
 
 import {
   classifyPluginTaskRpcError,
@@ -633,31 +634,41 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
             issueId: lease.issueId, config: driverConfig, runId: identity.runId, creationOperationId: identity.id,
             agentId: run!.agentId, adapterType: "paperclip_runner",
             ...(typeof metadata.runnerTaskRequestedExpiresAt === "string" ? { requestedExpiresAt: metadata.runnerTaskRequestedExpiresAt } : {}) };
-          if (!context) return workers.call(plugin.id, "environmentAcquireLease", params, 30_000);
-          const settled = context.trackWorker();
-          let observedResource: Parameters<typeof queueSandboxCreationCleanup>[1] | undefined;
-          let dispatched = false;
+          // Fork: open the startup-stage window around this replacement acquire for the run,
+          // and close it when the acquire settles (including a timed-out context wait).
+          const closeStartupWindow = openPluginAcquireStartupWindow(plugin.id, {
+            runId: run?.id ?? null,
+            creationOperationId: identity.id,
+          });
           try {
-            return await context.wait(() => {
-              dispatched = true;
-              const observe = async (result: HostToWorkerMethods["environmentAcquireLease"][1]) => {
-                if (!result.providerLeaseId || result.providerLeaseId === taskId) throw new Error("Plugin replacement task identity unavailable");
-                const resource = { id: identity.id, companyId: input.companyId, environmentId: environment!.id,
-                  providerLeaseId: result.providerLeaseId, providerMetadata: result.metadata };
-                await recordSandboxCreationResource(db, resource);
-                observedResource = resource;
-                if (abandoned || !context.active || context.signal.aborted || Date.now() >= context.deadlineAtMs) {
-                  await queueSandboxCreationCleanup(db, resource);
-                }
-              };
-              return recoverableCreation ? creationWorker!.call("environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe)
-                : workers.call(plugin.id, "environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe);
-            });
-          } catch (error) {
-            if (!dispatched) settled();
-            abandoned = true;
-            if (observedResource) await queueSandboxCreationCleanup(db, observedResource);
-            throw error;
+            if (!context) return await workers.call(plugin.id, "environmentAcquireLease", params, 30_000);
+            const settled = context.trackWorker();
+            let observedResource: Parameters<typeof queueSandboxCreationCleanup>[1] | undefined;
+            let dispatched = false;
+            try {
+              return await context.wait(() => {
+                dispatched = true;
+                const observe = async (result: HostToWorkerMethods["environmentAcquireLease"][1]) => {
+                  if (!result.providerLeaseId || result.providerLeaseId === taskId) throw new Error("Plugin replacement task identity unavailable");
+                  const resource = { id: identity.id, companyId: input.companyId, environmentId: environment!.id,
+                    providerLeaseId: result.providerLeaseId, providerMetadata: result.metadata };
+                  await recordSandboxCreationResource(db, resource);
+                  observedResource = resource;
+                  if (abandoned || !context.active || context.signal.aborted || Date.now() >= context.deadlineAtMs) {
+                    await queueSandboxCreationCleanup(db, resource);
+                  }
+                };
+                return recoverableCreation ? creationWorker!.call("environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe)
+                  : workers.call(plugin.id, "environmentAcquireLease", params, 30_000, undefined, settled, context.id, observe);
+              });
+            } catch (error) {
+              if (!dispatched) settled();
+              abandoned = true;
+              if (observedResource) await queueSandboxCreationCleanup(db, observedResource);
+              throw error;
+            }
+          } finally {
+            closeStartupWindow();
           }
         });
         if (!fresh.providerLeaseId || fresh.providerLeaseId === taskId) throw new Error("Plugin replacement task identity unavailable");

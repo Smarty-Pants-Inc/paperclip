@@ -4,6 +4,8 @@ import type { RunStartupStage } from "@paperclipai/shared";
 /** The startup step a claimed run is on, in the words the board shows. */
 export const RUN_STARTUP_STAGE_LABELS: Readonly<Record<RunStartupStage, string>> = {
   getting_ready: "Getting ready",
+  // Fork: acquiring a clean sandbox can wait minutes inside a plugin provider; say what is being waited for.
+  waiting_for_sandbox: "Waiting for a clean sandbox",
   starting_environment: "Waking up",
   preparing_workspace: "Preparing workspace",
   restoring_session: "Restoring session",

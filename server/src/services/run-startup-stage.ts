@@ -184,6 +184,30 @@ export function openPluginStartupWindow(pluginId: string, taskId: string, runId:
 }
 
 /**
+ * Fork: opens the plugin startup-stage reporting window around an
+ * environmentAcquireLease call for a run. An acquire call has no task id, so a
+ * plugin may name either the call's runId or its creationOperationId; both
+ * windows point at the same run and close together. Login allocations and
+ * ad-hoc calls without a run never get a window.
+ */
+export function openPluginAcquireStartupWindow(
+  pluginId: string,
+  call: { runId: string | null; creationOperationId: string | null; purpose?: "run" | "login" },
+): () => void {
+  if (!call.runId || call.purpose === "login") return () => {};
+  const closers = [openPluginStartupWindow(pluginId, call.runId, call.runId)];
+  if (call.creationOperationId && call.creationOperationId !== call.runId) {
+    closers.push(openPluginStartupWindow(pluginId, call.creationOperationId, call.runId));
+  }
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    for (const close of closers.reverse()) close();
+  };
+}
+
+/**
  * A plugin reports the stage of its task. Accepted only inside an open window
  * for that plugin and task, and only before the run's agent turn starts.
  */
