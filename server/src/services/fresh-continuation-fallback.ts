@@ -301,18 +301,34 @@ export async function restartInputChangesPerson(db: Db, input: {
   companyId: string; issueId: string; agentId: string; runId: string; responsibleUserId: string | null;
   context: Record<string, unknown>; verifiedRetrySourceId?: string;
 }): Promise<boolean> {
-  const { companyId, issueId, agentId, runId, context, verifiedRetrySourceId } = input;
+  const { companyId, issueId, agentId, runId, context } = input;
+  let firstLossId = input.verifiedRetrySourceId;
+  // Fork: a held keep has the same newest-first loss proof. In particular
+  // a snapshot download is not a restart-class error, so its author window
+  // cannot be inferred from the automatic restart links below. The selector
+  // still revalidates the whole pin before it can use the checkpoint.
+  if (!firstLossId && typeof context.recoveryActionId === "string" && isUuidLike(context.recoveryActionId)) {
+    const [held] = await db.select({
+      first: sql<string | null>`${issueRecoveryActions.evidence}#>>'{freshContinuation,keptCheckpoint,uploads,-1}'`,
+    }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.returnOwnerAgentId, agentId),
+      eq(issueRecoveryActions.id, context.recoveryActionId), sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${runId}`,
+      sql`${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint,held}' = 'true'::jsonb`));
+    if (held) {
+      if (!held.first || !isUuidLike(held.first)) return true;
+      firstLossId = held.first;
+    }
+  }
   const comments = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId]
     .filter((id): id is string => typeof id === "string" && id.length > 0))];
   const card = context.interactionId;
   // The opening also reads task history. A later message or answer can be
   // visible there before its wake has joined (or even been delivered). Use
   // the interrupted run's exact database timestamp, not the prior writer's.
-  // Fork: a manual Retry starts at its independently verified failed run,
-  // never a source named only by the wake. Follow any earlier automatic
-  // deliveries too: a second restart cannot move the history boundary.
+  // Start at the earliest proven loss, never a source named only by the
+  // wake. Follow any earlier automatic deliveries too.
   const origin = sql`(with recursive chain(id, depth) as (
-    select ${verifiedRetrySourceId ?? runId}::uuid, ${verifiedRetrySourceId ? 1 : 0}::int
+    select ${firstLossId ?? runId}::uuid, ${firstLossId ? 1 : 0}::int
     union all
     select source.id, chain.depth + 1 from chain
     join ${heartbeatRuns} child on child.id = chain.id and child.company_id = ${companyId}
@@ -354,7 +370,7 @@ export async function restartInputChangesPerson(db: Db, input: {
   }).from(heartbeatRuns).innerJoin(origin, sql`restart_origin.id = ${heartbeatRuns.id}`)
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueId}`)).limit(1);
-  if (!decision) return !!verifiedRetrySourceId;
+  if (!decision) return !!firstLossId;
   if (!decision.person || decision.person !== input.responsibleUserId || decision.otherInput || !comments.every(isUuidLike)) return true;
   if (card) {
     if (typeof card !== "string" || !isUuidLike(card)) return true;
