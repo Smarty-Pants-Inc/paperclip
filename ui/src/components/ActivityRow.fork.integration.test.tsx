@@ -56,7 +56,7 @@ function event(overrides: Partial<ActivityEvent>): ActivityEvent {
     entityId: "grant-1",
     agentId: null,
     runId: null,
-    details: { clientName: "Agent X on Server Y" },
+    details: { mcpClientName: "Agent X on Server Y" },
     createdAt: new Date("2026-12-21T04:00:00.000Z"),
     ...overrides,
   };
@@ -72,7 +72,7 @@ it("shows the connecting client on the route row written in the same request", (
     action: "issue.created",
     entityType: "issue",
     entityId: "issue-1",
-    details: { clientName: "Agent X on Server Y" },
+    details: { mcpClientName: "Agent X on Server Y" },
   }));
   expect(row.textContent).toContain("Paul created");
   expect(row.textContent).toContain("via Agent X on Server Y");
@@ -80,7 +80,7 @@ it("shows the connecting client on the route row written in the same request", (
 
 it("cuts the client name to 80 characters and renders it as text, never HTML", () => {
   const longName = `<img src=x onerror=alert(1)>${"Z".repeat(100)}`;
-  const row = renderActivityRow(event({ details: { clientName: longName } }));
+  const row = renderActivityRow(event({ details: { mcpClientName: longName } }));
   expect(row.querySelector("img")).toBeNull();
   expect(row.textContent).toContain(`Paul via ${longName.slice(0, 80)}`);
   expect(row.textContent).not.toContain(longName.slice(0, 81));
@@ -98,13 +98,13 @@ it("does not present a generic client name in the details as an MCP connection",
 
 it("cuts a long client name between code points, so an emoji is never split", () => {
   const kept = `${"n".repeat(79)}\u{1F98A}`;
-  const row = renderActivityRow(event({ details: { clientName: `${kept} and a tail` } }));
+  const row = renderActivityRow(event({ details: { mcpClientName: `${kept} and a tail` } }));
   expect(row.textContent).toContain(`Paul via ${kept} `);
   expect(row.textContent).not.toContain("and a tail");
 });
 
 it.each(["default", "refreshed", "dashboard"] as const)("names the client as text in the %s layout", (appearance) => {
-  const details = { clientName: "<b>Agent X</b>" };
+  const details = { mcpClientName: "<b>Agent X</b>" };
   const tool = renderActivityRow(event({ details }), appearance);
   expect(tool.textContent).toContain("Paul via <b>Agent X</b> ");
   const route = renderActivityRow(event({ action: "issue.created", entityType: "issue", entityId: "issue-1", details }), appearance);

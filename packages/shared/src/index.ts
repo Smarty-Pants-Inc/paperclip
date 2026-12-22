@@ -3190,6 +3190,8 @@ export * from "./validators/skill-source.js";
 export * from "./validators/agent-commentary.js";
 export * from "./github-skill-repository.js";
 export * from "./public-mcp.js";
+// Fork: the server-set activity key that names a row's MCP client, shared by the server and the activity page.
+export * from "./mcp-activity-client.js";
 export * from "./mcp-setup.js";
 
 

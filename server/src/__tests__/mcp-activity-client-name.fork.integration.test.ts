@@ -114,16 +114,16 @@ describeEmbeddedPostgres("public MCP activity names the connecting client (fork)
       const toolRow = rows.find((row) => row.action === "mcp.tool_called");
       expect(toolRow).toMatchObject({
         actorType: "user", actorId: f.userId, entityType: "mcp_connection", entityId: principal.grant.id,
-        details: { clientId: client.client_id, operation: "paperclip_create_task", clientName: "Agent X on Server Y" },
+        details: { clientId: client.client_id, operation: "paperclip_create_task", mcpClientName: "Agent X on Server Y" },
       });
       const routeRow = rows.find((row) => row.action === "issue.created" && row.entityId === taskId);
       expect(routeRow, JSON.stringify(rows.map((row) => [row.action, row.entityId, row.details]))).toBeTruthy();
-      expect(routeRow!.details).toMatchObject({ clientName: "Agent X on Server Y" });
+      expect(routeRow!.details).toMatchObject({ mcpClientName: "Agent X on Server Y" });
 
       const readApp = appWith(activityRoutes(ctx.db), f.actor);
       const issueActivity = await request(readApp).get(`/api/issues/${taskId}/activity`).expect(200);
       const apiRouteRow = issueActivity.body.find((row: { id: string }) => row.id === routeRow!.id);
-      expect(apiRouteRow.details).toMatchObject({ clientName: "Agent X on Server Y" });
+      expect(apiRouteRow.details).toMatchObject({ mcpClientName: "Agent X on Server Y" });
 
       // A separate act by the same person without the MCP connection writes no client name.
       const manual = await request(appWith(api, f.actor)).post(`/api/companies/${f.companyId}/issues`)
@@ -136,7 +136,7 @@ describeEmbeddedPostgres("public MCP activity names the connecting client (fork)
         eq(activityLog.companyId, f.companyId), eq(activityLog.action, "issue.created"), eq(activityLog.entityId, manual.body.id),
       )))[0];
       expect(manualRow).toBeTruthy();
-      expect(manualRow!.details ?? {}).not.toHaveProperty("clientName");
+      expect(manualRow!.details ?? {}).not.toHaveProperty("mcpClientName");
     } finally {
       await cleanup();
     }
@@ -161,11 +161,11 @@ describeEmbeddedPostgres("public MCP activity names the connecting client (fork)
         eq(activityLog.companyId, f.companyId), eq(activityLog.action, "issue.created"), eq(activityLog.entityId, taskId),
       ));
       expect(rows).toHaveLength(1);
-      expect((rows[0]!.details as { clientName?: string }).clientName).toBe(longName.slice(0, 80));
+      expect((rows[0]!.details as { mcpClientName?: string }).mcpClientName).toBe(longName.slice(0, 80));
       const toolRow = (await ctx.db.select().from(activityLog).where(and(
         eq(activityLog.companyId, f.companyId), eq(activityLog.action, "mcp.tool_called"),
       )))[0];
-      expect((toolRow!.details as { clientName?: string }).clientName).toBe(longName.slice(0, 80));
+      expect((toolRow!.details as { mcpClientName?: string }).mcpClientName).toBe(longName.slice(0, 80));
       expect((await ctx.db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.clientId, client.client_id)))).toHaveLength(1);
       const task = (await ctx.db.select().from(issues).where(eq(issues.id, taskId)))[0];
       expect(task?.title).toBe("Long client name");

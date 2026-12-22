@@ -1,13 +1,11 @@
-export const MAX_ACTIVITY_CLIENT_NAME = 80;
+import { boundMcpClientName, MCP_CLIENT_NAME_DETAIL } from "@paperclipai/shared";
 
 /**
  * The connecting public-MCP client's registered name from an activity row's
- * details, bounded for display. React renders it as ordinary text, never HTML.
+ * details, bounded for display. It reads only the key the server sets from the
+ * OAuth registration, never a generic `clientName` that a caller or a gateway
+ * header supplied. React renders it as ordinary text, never HTML.
  */
 export function activityClientName(details: Record<string, unknown> | null | undefined): string | null {
-  const raw = details?.clientName;
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  return trimmed.slice(0, MAX_ACTIVITY_CLIENT_NAME);
+  return boundMcpClientName(details?.[MCP_CLIENT_NAME_DETAIL]);
 }

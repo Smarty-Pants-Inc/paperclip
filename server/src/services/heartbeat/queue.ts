@@ -230,6 +230,8 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
+// Fork: wakes and runs are background work, never an act of the MCP client whose call started them.
+import { outsideMcpRequest } from "../../lib/request-mcp-client.js";
 import { AgentRunSlotsFull, ServerRunSlotsFull, assertAgentRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunLimit } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
@@ -3570,8 +3572,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       claimedAgent: typeof agents.$inferSelect,
     ) {
       onClaimedRunPrefetch?.(claimedRun, claimedAgent);
-      const execution = outsideAgentDispatch(() => crossProcessWorkEnabled()
-        ? executeRun(claimedRun.id, { claim: claimedRun }) : executeRun(claimedRun.id)).catch((err) => {
+      // Fork: a claimed run also leaves the MCP call it may have been dispatched from.
+      const execution = outsideMcpRequest(() => outsideAgentDispatch(() => crossProcessWorkEnabled()
+        ? executeRun(claimedRun.id, { claim: claimedRun }) : executeRun(claimedRun.id))).catch((err) => {
         logger.error(
           { err, runId: claimedRun.id },
           "queued heartbeat execution failed",
@@ -3632,7 +3635,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Until its wake and run commit, this admission exists only in this process.
     const unsaved = {};
     unsavedWakeAdmissions.add(unsaved);
-    const promise = enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined, { saved: () => { unsavedWakeAdmissions.delete(unsaved); } });
+    // Fork: the wake, and every run it dispatches, starts outside the MCP call that asked for it.
+    const promise = outsideMcpRequest(() => enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined, { saved: () => { unsavedWakeAdmissions.delete(unsaved); } }));
     activeWakeupPromises.add(promise);
     void promise
       .catch(() => {})

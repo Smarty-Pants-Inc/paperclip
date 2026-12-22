@@ -7,6 +7,7 @@ import { IssueReferenceActivitySummary } from "./IssueReferenceActivitySummary";
 import { timeAgo } from "../lib/timeAgo";
 import { cn } from "../lib/utils";
 import { formatActivityVerb } from "../lib/activity-format";
+// Fork: a row written through a public MCP connection names its client.
 import { activityClientName } from "../lib/activity-client-name";
 import { deriveProjectUrlKey, type ActivityEvent, type Agent } from "@paperclipai/shared";
 import type { CompanyUserProfile } from "../lib/company-members";
@@ -37,6 +38,7 @@ export interface ActivityRowProps {
 
 export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, entityTitleMap, className, appearance = "default", density = "comfortable" }: ActivityRowProps) {
   const verb = formatActivityVerb(event.action, event.details, { agentMap, userProfileMap });
+  // Fork: "Paul via Client called a tool", and "Paul created via Client" on the rows that call wrote.
   const clientName = activityClientName(event.details);
   const clientBeforeVerb = event.action === "mcp.tool_called";
 
@@ -59,6 +61,7 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
   const actor = event.actorType === "agent" ? agentMap.get(event.actorId) : null;
   const userProfile = event.actorType === "user" ? userProfileMap?.get(event.actorId) : null;
   const actorName = actor?.name ?? (event.actorType === "system" ? "System" : userProfile?.label ?? (event.actorType === "user" ? "User" : event.actorId || "Unknown"));
+  // Fork: the plain-text row, with the client in the same place as in the markup below.
   const orderedActivityText = (subject?: string) => [
     actorName,
     clientBeforeVerb && clientName ? `via ${clientName}` : null,
@@ -89,6 +92,7 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
         metadata={<IssueReferenceActivitySummary event={event} compact />}
       >
         {actorName}
+        {/* Fork: names the MCP client. */}
         {clientBeforeVerb && clientName ? ` via ${clientName}` : null}{" "}
         <span className="text-muted-foreground">{verb}</span>
         {!clientBeforeVerb && clientName ? ` via ${clientName}` : null}{subject && ` ${subject}`}
@@ -98,6 +102,7 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
 
   if (appearance === "refreshed") {
     const subject = event.entityType === "issue" ? entityTitle || name || "Task" : [name, entityTitle].filter(Boolean).join(" — ");
+    // Fork: passes the finished text, which may name the MCP client.
     return <RefreshedActivityRow event={event} avatar={avatar} text={orderedActivityText(subject)} identifier={event.entityType === "issue" ? name ?? undefined : undefined} link={link} density={density} className={className} />;
   }
 
@@ -108,6 +113,7 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
         <div className="flex min-w-0 flex-1 flex-col gap-1 @xl:contents">
           <div className="flex min-w-0 items-baseline gap-2 @xl:contents">
             <p className="flex h-6 min-w-0 flex-1 items-center gap-1.5">
+              {/* Fork: names the MCP client, in the tooltip too. */}
               <span className="max-w-1/2 shrink-0 truncate" title={orderedActivityText()}>
                 <span>{actorName}</span>{" "}
                 {clientBeforeVerb && clientName ? (<><span className="text-muted-foreground">via {clientName}</span>{" "}</>) : null}
@@ -159,6 +165,7 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
   );
 }
 
+// Fork: takes the finished text instead of its parts, so the MCP client is placed once.
 function RefreshedActivityRow({ event, avatar, text, identifier, link, density, className }: {
   event: ActivityEvent; avatar: ReactNode; text: string;
   identifier?: string; link: string | null; density: "comfortable" | "compact"; className?: string;
