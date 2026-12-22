@@ -322,16 +322,25 @@ async function firstFailedStart(db: AttemptReader, binding: Task, pin: Record<st
     // Exclude it before the limit, both at the press and on the worker.
     not(and(eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.runnerInstanceId), noRetainedExecutionPredicate())!)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  // Fork: an older controller could publish the quarantined attachment
+  // itself. Its proved, never-authenticated follower counts as a failed
+  // start, not a writer. Do not change the pointer the receiver must match.
+  let writer = pin.lastRunId;
+  if (typeof writer === "string" && rows.some(row => row.id === writer && row.status === "failed")) {
+    const follower = await preTurnFailure(db, { ...binding, runId: writer });
+    if (follower?.errorCode === "native_continuation_requires_reconciliation" && follower.journal &&
+        "retiredLeases" in follower && follower.inherited && follower.sessionId === pin.sessionId) writer = follower.inherited;
+  }
   const attempts: typeof rows = [];
   for (const row of rows) {
     if (row.status === "cancelled" && await cancelledBeforeLaunch(db, binding, row.id)) continue;
     attempts.push(row);
-    if (row.id === pin.lastRunId || row.status === "succeeded") break;
+    if (row.id === writer || row.status === "succeeded") break;
   }
   // At the press, stop scanning failed starts at the last success. Its
-  // publication can still be in flight. On the worker it MUST be the pin.
-  const end = attempts.findIndex(row => row.id === pin.lastRunId || row.status === "succeeded");
-  if (receiverId && attempts[end]?.id !== pin.lastRunId) return null;
+  // publication can still be in flight. On the worker it MUST be the verified writer.
+  const end = attempts.findIndex(row => row.id === writer || row.status === "succeeded");
+  if (receiverId && attempts[end]?.id !== writer) return null;
   if (end < 1 || attempts[0]?.id !== pin.failedStartId) return null;
   for (const { id } of attempts.slice(receiverId ? 0 : 1, end)) {
     const failed = await preTurnFailure(db, { ...binding, runId: id, personRetry: pin.personRetry === true && id === pin.failedStartId });

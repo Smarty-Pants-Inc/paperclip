@@ -366,6 +366,39 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     expect((await readFile(join(t.root, "cut-turn"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
   }, 90_000);
 
+  realProcessIt.each(["other person", "late work"] as const)("a published quarantine follower cannot pass over %s", async change => {
+    const task = await open(undefined, true);
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(task.root, "controller"));
+    const restore = await saveConversation(task);
+    const failed = await refuseFollower(task, true, true);
+    await restore();
+    const { db, companyId, issueId, agentId } = task;
+    await db.update(agentTaskSessions).set({ lastRunId: failed }).where(and(eq(agentTaskSessions.companyId, companyId),
+      eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
+    task.edits.holdClaim = true;
+    const [, , queued] = await next(task, failed, "system");
+    expect(queued?.status).toBe("queued");
+    expect(queued?.contextSnapshot?.preTurnRetrySession).toMatchObject({ lastRunId: failed, failedStartId: failed });
+    if (change === "other person") {
+      await issueService(db).addComment(issueId, "Check the orange ledger.", { userId: randomUUID() }, { authorType: "user" });
+    } else {
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId: failed, eventType: "turn.accepted",
+        stream: "provider", level: "info", message: "A late receipt contradicts the quarantine." });
+    }
+    task.edits.holdClaim = false;
+    const [, , continued] = await task.drain();
+    if (change === "other person") {
+      expect(continued?.status).toBe("succeeded");
+      expect(continued?.nativeSessionId).not.toBe(task.first.nativeSessionId);
+      expect(await task.opens()).toEqual(["thread/start:-", "thread/start:-"]);
+      // The fresh opening includes task history. Count turns that carried the note.
+      expect((await readFile(join(task.root, "edited"), "utf8")).trim().split("\n").map(n => Number(n) > 0)).toEqual([false, true]);
+    } else {
+      expect(continued).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+      expect(await task.opens()).toEqual(["thread/start:-"]);
+    }
+  }, 90_000);
+
   realProcessIt.each([[false, false], [true, false], [true, true]] as const)("continues from the saved writer after quarantine, with a message: %s, marker missing: %s", async (message, missingMarker) => {
     const task = await open(undefined, true);
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(task.root, "controller"));
