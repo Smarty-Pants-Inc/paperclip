@@ -37,6 +37,10 @@ describeEmbeddedPostgres("a done report with no file", () => {
     "Cut 4: the build commit is not compiled into the hashed files.",
     "Every controller can read a whole save whose ordinary files are compressed one by one.",
     "A later build stage can replace that file.",
+    "Tests: the write cap and the agent files 20 of 20.",
+    "The branch was reviewed. The write cap and the agent files passed 20 of 20. The logs are clean.",
+    "The write cap and the agent files passed 20 of 20.\n\nThe files are unchanged.",
+    "The write cap and the agent files passed 20 of 20.\n\nYou are the reviewer. Reply with yes or no.",
   ])("closes a task that asks for none: %s", async description => {
     expect(await finish(description)).toEqual({ status: "done", refusal: false });
   });
@@ -68,6 +72,37 @@ describeEmbeddedPostgres("a done report with no file", () => {
     "Review the return and correct the PDF.",
     "The build is only done when the log file is on the task.",
     "The build is in the usual files. Upload them.",
+    // A report or a check, and then an order. A bare or quoted file name, a format or plain "files" is enough.
+    "Review the build and upload results.pdf.",
+    "Check the build and upload `results.pdf` to this task.",
+    "Review the build and share results.csv with me.",
+    "Check the build and update CHANGELOG.md.",
+    "Review the build and fill in the spreadsheet.",
+    "Review the build and upload files.",
+    "The build is broken in two files; fix those files.",
+    "The build has a bug in three files. Fix all three.",
+    "Ensure that the build is split into two files.",
+    "The build is ready and the files should reach the client today.",
+    // A report, and an order in the next part or in another sentence of the paragraph, with any verb.
+    "The build is out and the download is broken. Repair the download.",
+    "The write path is documented in files. Translate the files into German.",
+    "The build is broken in two files. Fix that.",
+    "The build was slow and files are big; shrink files.",
+    "The build is broken in two files. Repair the files that are broken.",
+    "The build is broken in two files. It is late. Please repair them.",
+    "The build was run twice and its files clash. Can you merge them?",
+    "The return was scanned into files. Sort by month.",
+    "Upload the files. The build is split into two files.",
+    // A report, and the order in another paragraph, or after an arrow.
+    "The build is broken in two files.\n\nFix both files.",
+    "The build is broken in two files.\n\n- Fix them.",
+    "The build is broken in two files.\n\n## Task\n\nRepair the files.",
+    "The build is broken in two files.\n\nFix that.",
+    "The build is broken in two files.\n\nPlease take care of it.",
+    "The build is broken in two files.\n\nIt started on Monday.\n\nRepair the files.",
+    "The build passed and the files are ready.\n\nSend them to Anna.",
+    "Fix both files.\n\nThe build is broken in two files.",
+    "The build is broken in two files -> fix them.",
   ])("keeps a task that asks for one open: %s", async description => {
     expect(await finish(description)).toEqual({ status: "in_progress", refusal: true });
   });
