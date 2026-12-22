@@ -104,6 +104,7 @@ import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-s
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { carriesInput, keepsInputToOnePerson, undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
+import { liveHereOrElsewhere } from "./run-live-elsewhere.fork.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import {
   findPendingPluginTaskLeaseCleanup,
@@ -6234,7 +6235,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // test. A run made now would end that resume as superseded, so the
           // wake is saved behind it, as behind a live run. A closed or
           // reassigned task releases it as before.
-          const pendingResumeHold = Boolean(activeExecutionRun && activeExecutionRun.status === "failed" &&
+          // Fork: such a run can also still read running, while it waits for its session's owner. No process holds it then.
+          const pendingResumeHold = Boolean(activeExecutionRun && (activeExecutionRun.status === "failed" ||
+            (activeExecutionRun.status === "running" && !liveRunExecutions.has(activeExecutionRun.id))) &&
             issue.status !== "done" && issue.status !== "cancelled" && activeExecutionRun.agentId === issue.assigneeAgentId &&
             await nativePendingResumeHoldsExecution(tx as unknown as Db, { companyId: issue.companyId, runId: activeExecutionRun.id }));
 
@@ -6982,7 +6985,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 : undefined,
               resumedReceipt: Boolean(receiptRequest && executionWaitRequestId === receiptRequest.id),
               reason,
-              liveRunExecutions,
+              // Fork: a run that waits for its own resume, or that is live on another server, is no zombie.
+              liveRunExecutions: pendingResumeHold ? { has: () => true }
+                : await liveHereOrElsewhere(tx, activeExecutionRun, liveRunExecutions),
               wakeCommentId,
               // An agent that keeps each turn to one person (or a run already holding one person's input): a deferred
               // comment joins only its own person's saved wake, never another person's.
@@ -7584,7 +7589,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       (beforeCapTurn(rawCoalescedTarget) || hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
         wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot))
       ? null
-      : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);
+      : filterZombieCoalesceTarget(rawCoalescedTarget, await liveHereOrElsewhere(db, rawCoalescedTarget, liveRunExecutions)); // Fork: another server's run
 
     if (coalescedTargetRun) {
       const mergedContextSnapshot = mergeCoalescedContextSnapshot(
