@@ -7,7 +7,7 @@ import { issueService } from "../issues.js";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { WebSocketServer } from "ws";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRunEvents, nativeRunFinalizations, issues } from "@paperclipai/db";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import { heartbeatService } from "../heartbeat.js";
@@ -78,7 +78,10 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
         startupFailureCode: "runner_ingress_unavailable",
         release: async () => {
           await outbound?.close();
-          if (marker === "restore committed") {
+          if (marker === "new generation") {
+            await db.update(nativeRunFinalizations).set({ controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1`,
+              leaseOwner: randomUUID() }).where(eq(nativeRunFinalizations.runId, runId));
+          } else if (marker === "restore committed") {
             await restoreNativeRunnerCheckpoint(db, execution.binding, join(root, execution.session.normalizedSessionId!),
               execution.session.normalizedSessionId!);
           } else if (marker) {
@@ -99,12 +102,12 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
     } };
   });
   realProcessIt.each(["one failure", "two failures", "next message", "person stops", "marker gone",
-    "other run", "other session", "restore committed", "second endpoint unavailable"])("the original session survives: %s", async fault => {
+    "other run", "other session", "new generation", "restore committed", "second endpoint unavailable"])("the original session survives: %s", async fault => {
     starts = 0;
     failedLaunches.length = 0;
     failures = fault === "two failures" || fault === "next message" ? 2 : 1;
     stop = fault === "person stops";
-    marker = ["marker gone", "other run", "other session", "restore committed"].includes(fault) ? fault : "";
+    marker = ["marker gone", "other run", "other session", "new generation", "restore committed"].includes(fault) ? fault : "";
     const changed = !!marker && marker !== "restore committed";
     lostEndpoint = fault === "second endpoint unavailable";
     stopped = undefined;
@@ -122,6 +125,12 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
         expect(stopped).toBeDefined();
         expect(t.crashed.status).toBe("cancelled");
         expect(starts).toBe(2);
+        return;
+      }
+      if (marker === "new generation") {
+        expect(starts).toBe(2);
+        const path = join(t.root, t.first.nativeSessionId!, "control-plane", "control-plane-state.json");
+        expect(JSON.parse(await readFile(path, "utf8")).schema).toBe("paperclip.runner.external-control-plane-state.v1");
         return;
       }
       const claims = await claimNativeSessionResumptions({ db: t.db, runnerInstanceId: "next-controller", runIds: [t.crashed.id],
