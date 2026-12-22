@@ -40,7 +40,8 @@ export type PagesBoxRecord = {
   distrusted?: string | null;
   /** Why the guard deselected the accepted generation before a first input; the next publication reports it as replaced. */
   deselected?: string | null;
-  /** On an isolated record: whose pages (ownerKey) the box held when its wipe failed. */
+  /** Whose pages (ownerKey) the box may hold beside this record's own: those there when its wipe failed, and those a restored disk
+   * may have brought back. No record of a proven wipe has it. */
   mayHold?: string[];
   /** Whose pages the box ever held before this record's epoch: a restored disk may bring them back. */
   everHeld?: string[];
@@ -50,16 +51,29 @@ export type PagesBoxRecord = {
 
 type PagesOwner = { agentId: string; scope: string };
 const ownerKey = (owner: PagesOwner): string => `${owner.agentId}:${owner.scope}`;
-/** Of a box that named an epoch no record of ours has: anyone's. */
+/** Of a box that named an epoch no record of ours has, or whose record does not say: anyone's. */
 const HELD_FOR_ANYONE = "anyone";
-/** Whose pages the box may hold by this record alone. N is saved as risen before its generation is sent. */
+/** Whose pages the box may hold by this record alone. N is saved as risen before its generation is sent. An isolated record of an
+ * earlier build does not say whose pages its failed wipe left. */
 const holdersOf = (record: PagesBoxRecord): string[] =>
-  [...(record.isolated ? record.mayHold ?? [] : []), ...(record.nextN > 1 ? [ownerKey(record.owner)] : [])];
+  [...new Set([...(record.mayHold ?? (record.isolated ? [HELD_FOR_ANYONE] : [])), ...(record.nextN > 1 ? [ownerKey(record.owner)] : [])])];
+/** Whose pages it ever held before. A record of an earlier build does not say; before a first epoch there were none. */
+const heldBefore = (record: PagesBoxRecord): string[] => record.everHeld ?? (record.epoch > 1 ? [HELD_FOR_ANYONE] : []);
+/** Takes the box out of use, and keeps whose pages it may hold. */
+const isolateBox = async (store: PagesBoxStore, record: PagesBoxRecord, why: string) => {
+  record.mayHold = holdersOf(record);
+  record.isolated = why;
+  await store.save(record).catch(() => undefined);
+};
 
 export type PagesBoxStore = {
   /** The newest record kept for this box, and the highest epoch any record for it ever took. `restores`: every restore of its disk
-   * that its lease rows name; `openRestore`: no proven wipe came after one of them. */
-  load(): Promise<{ record: PagesBoxRecord | null; maxEpoch: number; restores: string[]; openRestore: boolean }>;
+   * that its lease rows name. While no proven wipe came after one of them, the record's mayHold also has everyone whose pages this
+   * box, or the one it was restored from, ever held; so each save made from it keeps them. */
+  load(): Promise<{ record: PagesBoxRecord | null; maxEpoch: number; restores: string[] }>;
+  /** Saves that record when a restore added to it. A later attempt of the same run writes over its lease row, and once the restart
+   * counts as handled no row names the restore any more. */
+  rememberRestored(): Promise<void>;
   /** By the lease rows alone, without asking the box: may it hold pages of anyone but this owner (null: not known, so of anyone)?
    * No for a box that never had any, and for one proven empty since. While a restore of its disk is open, whatever this box, or the
    * box it was restored from, ever held counts again. */
@@ -189,7 +203,6 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   const currentLease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
   if (currentLease8.length !== 8) return finish(null, "lease_id_unusable", record ?? undefined);
 
-  const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await input.store.save(rec).catch(() => undefined); };
   const boundary = (previousEpoch: number) => retireBox(guest, input.store, record, Math.max(loaded.maxEpoch, previousEpoch), owner, input.box, currentLease8, loaded.restores);
 
   if (!sameOwner) { // the guard normally did this before the first input
@@ -241,7 +254,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
       status: { generation: gen.gen, human_only: true, digest: gen.genDigest } }));
     receipt.publish_ms = (receipt.publish_ms ?? 0) + (Date.now() - started);
     if (!staged.ok) {
-      if (staged.error === "generation_limit") await isolate(rec, "generation_limit");
+      if (staged.error === "generation_limit") await isolateBox(input.store, rec, "generation_limit");
       return `stage:${staged.error}`;
     }
     rec.pending = gen;
@@ -348,11 +361,10 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
 /** A boundary (no record, another agent or entitlement) takes a new per-box epoch by CAS in the box: kill, wipe, verify. */
 async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRecord | null, maxEpoch: number,
   owner: PagesBoxRecord["owner"], box: string, lease8: string, restores: string[]): Promise<PagesBoxRecord | string> {
-  const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await store.save(rec).catch(() => undefined); };
-  if (record && record.unconfirmedRuns.length > 0) { await isolate(record, "records_unconfirmed"); return "box_isolated:records_unconfirmed"; }
+  if (record && record.unconfirmedRuns.length > 0) { await isolateBox(store, record, "records_unconfirmed"); return "box_isolated:records_unconfirmed"; }
   let previous = record?.epoch ?? 0, epoch = Math.max(maxEpoch, previous) + 1;
   let mayHold = record ? holdersOf(record) : [];
-  const everHeld = () => [...new Set([...(record?.everHeld ?? []), ...mayHold])];
+  const everHeld = () => [...new Set([...(record ? heldBefore(record) : []), ...mayHold])];
   let retired = await guest.call("retire", [previous, epoch]);
   if (retired.error === "epoch_cas" && typeof retired.obj.epoch === "number" && retired.obj.epoch !== previous) {
     // The box holds another epoch than the record (a lost record, or a retire that never reached the box): retire from the
@@ -369,7 +381,7 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
     accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [], everHeld: everHeld() };
   if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
   if (!retired.ok) { // the old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages
-    await isolate({ ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0), mayHold }, `retire:${retired.error ?? "unverified"}`);
+    await isolateBox(store, { ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0), mayHold }, `retire:${retired.error ?? "unverified"}`);
     return `retire_unverified:${retired.error ?? "unverified"}`;
   }
   if (restores.length > 0) fresh.wipedRestores = restores; // those known before the wipe was asked for
@@ -432,8 +444,8 @@ export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; 
 }
 
 async function guardBox(input: { runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
-  box: string; leaseId: string; agentId: string; scope: string }, { record, maxEpoch, restores, openRestore }: Awaited<ReturnType<PagesBoxStore["load"]>>, lease8: string): Promise<string | null> {
-  const anothers = openRestore && await input.store.mayHoldPagesOfAnother(input); // the disk is older than what the record says of it
+  box: string; leaseId: string; agentId: string; scope: string }, { record, maxEpoch, restores }: Awaited<ReturnType<PagesBoxStore["load"]>>, lease8: string): Promise<string | null> {
+  const anothers = record !== null && holdersOf(record).some(holder => holder !== ownerKey(input)); // also on a disk older than the record
   if (record && !anothers && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") {
     const accepted = record.accepted;
     const rejected = !accepted ? null : record.distrusted === accepted.gen ? "distrusted" : Date.now() > accepted.validUntil ? "expired" : null;
@@ -457,8 +469,8 @@ class PagesReason extends Error {}
 const reason = (error: unknown): string => error instanceof PagesReason ? error.message.slice(0, 120) : safeErrorCauseCode(error);
 
 type PagesAcquisition = { providerLeaseId?: string | null; previousProviderLeaseId?: string; restoredFromSnapshotAt?: string };
-/** A restore of the box's disk, as a lease row names it. It stays on the row when the restart counts as handled; an acquisition then
- * names it no more. */
+/** A restore of the box's disk, as a lease row names it. When the restart counts as handled it stays on the row, but an acquisition
+ * names it no more: a later attempt of the same run, which replaces what the row says, takes it off (hence rememberRestored). */
 const restoreOf = (metadata: unknown): { at: string; from?: string } | null => {
   const row = metadata as (PagesAcquisition & { sandboxLeaseAcquisition?: PagesAcquisition | null }) | null, acquired = row?.sandboxLeaseAcquisition;
   const at = row?.restoredFromSnapshotAt ?? acquired?.restoredFromSnapshotAt, from = acquired?.previousProviderLeaseId;
@@ -484,32 +496,45 @@ export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; env
     const wiped = new Set(records.flatMap(r => r.isolated ? [] : r.wipedRestores ?? []));
     return { records, restored, open: restored.some(one => !wiped.has(one.at)) };
   };
+  /** The same, with whose pages an open restore may have brought back (null: none is open). */
+  const readRestored = async () => {
+    const { records, restored, open } = await read();
+    const before = !open ? [] : await Promise.all([...new Set(restored.flatMap(one => one.from && one.from !== scope.box ? [one.from] : []))].map(box => read(box)));
+    const back = open ? [...new Set([...records, ...before.flatMap(one => one.records)].flatMap(r => [...holdersOf(r), ...heldBefore(r)]))] : null;
+    return { records, restored, back };
+  };
+  const load = async () => {
+    const { records, restored, back } = await readRestored(), newest = records[0] ?? null;
+    const known = newest ? holdersOf(newest) : [], added = (back ?? []).filter(holder => !known.includes(holder));
+    // A box of which nothing is recorded yet gets a record that is nobody's, so that any run wipes it first.
+    const record: PagesBoxRecord | null = added.length === 0 ? newest : { ...(newest ?? { schema: 1, box: scope.box, epoch: 0, owner: { agentId: "", leaseId: scope.leaseId, scope: "" },
+      lease8: "", rev: 0, accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [], everHeld: [] }), mayHold: [...known, ...added] };
+    return { record, maxEpoch: newest?.epoch ?? 0, restores: [...new Set(restored.map(one => one.at))], added };
+  };
+  const save: PagesBoxStore["save"] = async record => {
+    await db.transaction(async tx => { // Compare-and-set per box: a save made from a record another writer has moved on is refused, never merged.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`hindsight-pages:${scope.environmentId}:${scope.box}`}))`);
+      const newest = (await rows(tx)).map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null).sort(newestFirst)[0];
+      if (newest && (newest.epoch > record.epoch || (newest.epoch === record.epoch && newest.rev !== record.rev)))
+        throw new PagesReason("hindsight_pages_record_changed");
+      const next = { ...record, rev: (record.rev ?? 0) + 1 };
+      await tx.update(environmentLeases).set({
+        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ hindsightPages: next })}::jsonb`,
+      }).where(and(eq(environmentLeases.id, scope.leaseId), eq(environmentLeases.companyId, scope.companyId)));
+      record.rev = next.rev;
+    });
+  };
   return {
-    async load() {
-      const { records, restored, open } = await read(), newest = records[0] ?? null;
-      return { record: newest, maxEpoch: newest?.epoch ?? 0, restores: [...new Set(restored.map(one => one.at))], openRestore: open };
+    load, save,
+    async rememberRestored() {
+      const { record, added } = await load();
+      if (record && added.length > 0) await save(record);
     },
     async mayHoldPagesOfAnother(owner) {
-      const { records, restored, open } = await read(), mine = owner && ownerKey(owner);
-      if (open) {
-        const before = await Promise.all([...new Set(restored.flatMap(one => one.from && one.from !== scope.box ? [one.from] : []))].map(box => read(box)));
-        return [...records, ...before.flatMap(one => one.records)].some(r => [...holdersOf(r), ...(r.everHeld ?? [])].some(holder => holder !== mine));
-      }
+      const { records, back } = await readRestored(), mine = owner && ownerKey(owner);
+      if (back) return back.some(holder => holder !== mine);
       const emptyAt = Math.max(0, ...records.filter(r => !r.isolated).map(r => r.epoch)); // such a record began with a proven wipe at its epoch
       return records.some(r => r.epoch >= emptyAt && holdersOf(r).some(holder => holder !== mine));
-    },
-    async save(record) {
-      await db.transaction(async tx => { // Compare-and-set per box: a save made from a record another writer has moved on is refused, never merged.
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`hindsight-pages:${scope.environmentId}:${scope.box}`}))`);
-        const newest = (await rows(tx)).map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null).sort(newestFirst)[0];
-        if (newest && (newest.epoch > record.epoch || (newest.epoch === record.epoch && newest.rev !== record.rev)))
-          throw new PagesReason("hindsight_pages_record_changed");
-        const next = { ...record, rev: (record.rev ?? 0) + 1 };
-        await tx.update(environmentLeases).set({
-          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ hindsightPages: next })}::jsonb`,
-        }).where(and(eq(environmentLeases.id, scope.leaseId), eq(environmentLeases.companyId, scope.companyId)));
-        record.rev = next.rev;
-      });
     },
     async stillCurrent(record) {
       const all = await rows();
@@ -751,10 +776,12 @@ export async function prepareHindsightPagesTurnInput(input: {
   const gateway = input.openGateway || input.assignedMcp.url ? input.gateway() : null, runner = target.runner, agentId = input.binding.agentId;
   let limit: ReturnType<typeof setTimeout> | undefined;
   const limitReached = new Promise<null>(resolve => { limit = setTimeout(() => resolve(null), HINDSIGHT_PAGES_FIRST_INPUT_MS); });
+  const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box, acquisition: target.sandboxLeaseAcquisition });
+  // Before anything else: only this attempt learns of the restore for certain, and it may end at any time.
+  const remembered = target.sandboxLeaseAcquisition?.restoredFromSnapshotAt ? store.rememberRestored().catch(() => undefined) : undefined;
   const reading = entitledPagesTools(input, gateway);
   const known = await Promise.race([reading, limitReached]);
   const tools = known?.tools ?? null; // not known in time counts here as unreadable: the guard wipes what the box holds
-  const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box, acquisition: target.sandboxLeaseAcquisition });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
   // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped
   // first. With no page tools left (or an unreadable listing), a box that still holds pages is wiped, and nothing published.
@@ -767,13 +794,13 @@ export async function prepareHindsightPagesTurnInput(input: {
     if (underWay && (!owner || underWay.owner !== ownerKey(owner))) return true;
     return store.mayHoldPagesOfAnother(owner).catch(() => true); // records that cannot be read say nothing
   };
-  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).catch(() => undefined).then(() => remembered).then(async () => {
     timing.wait_ms = Date.now() - guardStarted;
     if (typeof program === "string") return program;
     if (tools && scope !== tools.scope) { // listed, with no page tools: a box with no record has nothing of ours to wipe
-      const readStarted = Date.now(), { record, openRestore } = await store.load();
+      const readStarted = Date.now(), { record } = await store.load();
       timing.read_ms = Date.now() - readStarted;
-      if (!record && !(openRestore && await store.mayHoldPagesOfAnother({ agentId, scope }))) return null;
+      if (!record) return null;
     }
     return guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope, timing });
   }).catch(error => `guard:${safeErrorCauseCode(error)}`).then(async refused => {

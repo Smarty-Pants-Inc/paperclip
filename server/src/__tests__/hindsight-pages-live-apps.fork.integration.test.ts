@@ -159,6 +159,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       ? { exitCode: 0, stderr: "", timedOut: false, stdout: "\0PAPERCLIP_GIT_CONTEXT_V1\0\0PAPERCLIP_GIT_CONTEXT_END\0" } : box.runner.execute(input) };
     let acquired = 0;
     const place = { boxId: `box-${companyId}` }, acquisition: { restoredFromSnapshotAt?: string; previousProviderLeaseId?: string } = {}, turns = { outlastPages: true };
+    const rowPerRun = { on: false }; // each attempt of a run takes that run's lease row again, as for a box that is kept
     const spies = [
       // The provider in memory keeps no Runner state that a kept session could be restored from.
       vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" }),
@@ -173,8 +174,13 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     const runtime = environmentRuntimeService(db, { drivers: [{ driver: "sandbox",
       acquireRunLease: async input => {
         acquired += 1;
+        const [own] = rowPerRun.on ? await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, input.heartbeatRunId!)) : [];
+        const before = own?.metadata as { hindsightPages?: unknown; handledProcessRestartKey?: string } | undefined;
         return environmentService(db).acquireLease({ companyId, environmentId: environment.id, heartbeatRunId: input.heartbeatRunId!, issueId: issue!.id,
-          leasePolicy: "ephemeral", provider: "pages-box", providerLeaseId: place.boxId, metadata: { driver: "sandbox", remoteCwd: "/workspace", agentId,
+          reusesReusableLeaseId: own?.id, leasePolicy: rowPerRun.on ? "reuse_by_environment" : "ephemeral", provider: "pages-box", providerLeaseId: place.boxId, metadata: { driver: "sandbox", remoteCwd: "/workspace", agentId,
+            // What the server carries over when it writes a run's row again for its next attempt; the restore is not in it once handled.
+            ...(before?.hindsightPages ? { hindsightPages: before.hindsightPages } : {}),
+            ...(before?.handledProcessRestartKey ? { handledProcessRestartKey: before.handledProcessRestartKey } : {}),
             // As a resume that restored the disk writes it: on the row, where it stays.
             ...(acquisition.restoredFromSnapshotAt ? { restoredFromSnapshotAt: acquisition.restoredFromSnapshotAt, sandboxLeaseAcquisition: { outcome: "resumed", ...acquisition } } : {}) } });
       },
@@ -243,7 +249,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       const { configFreshness } = (settled!.resultJson ?? {}) as { configFreshness?: { session?: unknown } };
       return { run: settled!, freshness: configFreshness?.session, contract: nativeExecutionInput.runtimeContext.mcp.assignmentSetId, ...turn!, receipt: said(runId, "hindsight_pages.receipt"), skipped: said(runId, "hindsight_pages.skipped") };
     };
-    return { companyId, agentId, issueId: issue!.id, box, place, acquisition, turns, listing, pages, other, keys, offered, logged, begun: () => [...begun], lastTurn: () => turn, said, heartbeat, send, say };
+    return { companyId, agentId, issueId: issue!.id, box, place, acquisition, turns, rowPerRun, listing, pages, other, keys, offered, logged, begun: () => [...begun], lastTurn: () => turn, said, heartbeat, send, say };
   }
 
   /** How often the server itself looked at the box's folder, past the publisher. */
@@ -753,6 +759,69 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       expect(f.lastTurn()!.heldAtStart).toEqual([]);
       expect(f.lastTurn()!.looksAtStart - before).toBe(3);
     }, 120_000);
+
+    it.each(["proven empty before", "whose wipe had failed before"])("waits on a later attempt of the same run, whose lease row names the restore no more, on a box %s", async how => {
+      const f = await conversation();
+      await f.pages.give();
+      await f.say();
+      const old = f.box.disk();
+      await f.pages.take();
+      await f.say();
+      expect(f.box.held()).toEqual([]);
+      if (how === "whose wipe had failed before") {
+        await f.pages.give();
+        f.box.silence.of = "publisher"; // the server's own command answers for the empty box, and its record stays one of a failed wipe
+        await f.say();
+        await f.pages.take();
+      }
+      const before = f.begun();
+      deployedServer();
+      f.rowPerRun.on = true;
+      f.box.putBack(old);
+      f.acquisition.restoredFromSnapshotAt = new Date().toISOString();
+      f.box.silence.of = "folder";
+      const asked = looks(f.box);
+      const runId = await f.send();
+      await vi.waitFor(() => expect(looks(f.box)).toBeGreaterThan(asked), { timeout: 15_000 });
+      longestWait(1);
+      await vi.waitFor(async () => expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]?.phase).toBe("retryable_failure"), { timeout: 15_000 });
+      await vi.waitFor(() => expect(f.heartbeat.getTaskDrainStatus().quiescent).toBe(true), { timeout: 30_000 });
+      expect(f.begun()).toEqual(before);
+      longestWait(60_000);
+      delete f.acquisition.restoredFromSnapshotAt;
+      const looked = looks(f.box);
+      f.box.silence.looks = 2;
+      await vi.waitFor(async () => {
+        await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) })
+          .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "retryable_failure")));
+        await f.heartbeat.recoverNativeRunsAfterRestart(new Date(), [runId], { trigger: "same_run_retry" });
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.status).toBe("succeeded");
+      }, { timeout: 60_000, interval: 500 });
+      const rows = await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.companyId));
+      expect(rows.filter(row => row.heartbeatRunId === runId)).toHaveLength(1);
+      expect(text(rows)).not.toContain("restoredFromSnapshotAt"); // no row names it any more
+      expect(f.begun()).toEqual([...before, runId]);
+      expect(f.lastTurn()!.heldAtStart).toEqual([]);
+      expect(f.lastTurn()!.looksAtStart - looked).toBe(3);
+    }, 120_000);
+
+    it.each(["over the record of the pages", "after an epoch no record had"])("waits on a box whose failed wipe an earlier build recorded %s, without whose pages it may hold", async how => {
+      const f = await conversation();
+      await f.pages.give();
+      const first = await f.say();
+      await f.pages.take();
+      const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first.runId));
+      const { epoch, box, lease8, rev, owner } = (row!.metadata as { hindsightPages: { epoch: number; box: string; lease8: string; rev: number; owner: object } }).hindsightPages;
+      const known = how === "over the record of the pages";
+      await db.update(environmentLeases).set({ metadata: { ...row!.metadata as object, hindsightPages: { // every field that build wrote
+        schema: 1, box, epoch: epoch + 1, owner: { ...owner, scope: "none" }, lease8, rev: known ? rev + 1 : 1, accepted: null, previous: null, pending: null,
+        nextN: 1, isolated: known ? "retire:no_reply:Error" : "retire:no_reply:ETIMEDOUT", unconfirmedRuns: [] } } }).where(eq(environmentLeases.id, row!.id));
+      Object.assign(f.box.silence, { of: "folder", looks: 2 });
+      const turn = await f.say();
+      expect(turn.looksAtStart).toBe(3);
+      expect(turn.heldAtStart).toEqual([]);
+      expect(f.said(turn.runId, "hindsight_pages.waiting_for_box")).toBeTruthy();
+    });
 
     it("does not wait on a restored box for pages that are the agent's own", async () => {
       const f = await conversation();
