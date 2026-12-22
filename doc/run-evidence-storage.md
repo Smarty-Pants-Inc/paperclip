@@ -144,19 +144,22 @@ keeps the one-second deadline. A record may wait only while all of these hold:
 
 Each process sends at most one of these statements in 100 ms, and normally one in 10 seconds. A statement that fails is tried three times,
 one second apart; the next renewal says everything again. When more than 2,000 changes wait to be sent, one item stands for all of them, and
-every run counts as watched. Without the setting nothing is sent. Set the same value on every process: a page of an API process without it
-gets its text up to the longer interval late.
+every run counts as watched. Without the setting nothing is sent. Set the same value on every process: an API process without it
+cannot request an immediate write for a late reader.
 
 A waiting batch still goes out when somebody starts to watch, on Stop, at the end of the run and at the first step of a server's shutdown.
 
-Closing the writer waits for the progress and live callbacks of background output. It does not wait for the network.
-The [live publisher](live-transcript-delivery.md#cross-process-delivery) takes every committed piece, even with no known watcher.
+For records admitted to wait, the [live publisher](live-transcript-delivery.md#cross-process-delivery) takes the redacted
+text on admission, in run order. Saved size and progress still follow the upload. Starting to watch flushes the waiting
+records and then signals a history read through the last early piece, even if the run produces nothing more.
 
 The writer starts with the ordinary short timer and segment threshold. Only at a short tick with less than 256 KiB of
 recoverable output, from a batch started at rest, can it hold that write. If nothing joins it before it finishes, the next
 idle start uses the ordinary rules again. Otherwise the segment boundaries have shifted: a cut at 1 MiB can now leave
 two partial segments where one would do. Keep subsequent bursts together and let the journal split the bytes. At 256 KiB
-or more, one short interval of silence ends a burst. The oldest record's long deadline and the admission limits still apply.
+or more, count the quiet interval from the later of the last record and upload completion. Start writing at 4 MiB
+rather than waiting for the writer to fill up. At 32 MiB pending across writers, release delayed batches and use the
+ordinary clock. This leaves half the process allowance for new output while uploads finish. The oldest deadline still applies.
 After a gap, a new diagnostic or a burst that cannot have a full short interval before the deadline can release the old batch first.
 
 **Event rows are the only durable copy of a waiting record.** Code that removes event rows must first check, when it removes them, that both
@@ -169,7 +172,7 @@ Defaults and fixed safeguards:
 | Dirty batch deadline | 1 second, configurable from 1 ms to 30 seconds |
 | Dirty batch deadline of an unwatched run (fork) | As above, or `PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS`, 1 to 30 seconds |
 | Segment target | 1 MiB |
-| Background burst threshold (fork) | 256 KiB; flush on a short idle interval or at the long deadline, whichever comes first |
+| Background burst threshold (fork) | 256 KiB for quiet detection, 4 MiB write trigger, 32 MiB process pressure trigger |
 | Pending bytes per writer | 8 MiB |
 | Pending run-log bytes per process | 64 MiB |
 | Additional waiting admission | 8 MiB / 32 calls per process |
@@ -202,7 +205,7 @@ page request re-download the entire archive to compute that optional digest.
 
 Committed log receipts and captured object prefixes survive web disk loss.
 Output still buffered only by the current web process has no durable receipt.
-The live log path waits for publication before showing that output. Raw sidecar
+The live log path waits for publication except for the committed-row case above. Raw sidecar
 capture remains optional; a crash can leave an incomplete uncommitted tail, and
 only durably closed channels plus valid terminal markers qualify as complete.
 

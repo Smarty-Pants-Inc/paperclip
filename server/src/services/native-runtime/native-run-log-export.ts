@@ -335,7 +335,8 @@ export function createNativeRunLogExporter(input: {
   companyId: string;
   runId: string;
   afterCursor: number;
-  enqueue: (cursor: number, chunk: string) => Promise<void>;
+  /** A startup replay can include rows already sent live by the previous writer. */
+  enqueue: (cursor: number, chunk: string, recoveringThrough?: number) => Promise<void>;
   flush: () => Promise<void>;
   signal?: AbortSignal;
 }) {
@@ -345,6 +346,7 @@ export function createNativeRunLogExporter(input: {
     queuedRecords = 0;
   const sourceWhere = nativeRunLogSourceWhere(input.companyId, input.runId);
   async function replay(through?: number) {
+    const recovering = through === undefined;
     input.signal?.throwIfAborted();
     if (through === undefined) {
       const [last] = await input.db
@@ -367,7 +369,7 @@ export function createNativeRunLogExporter(input: {
       if (!rows.length) break;
       for (const row of rows) {
         input.signal?.throwIfAborted();
-        await input.enqueue(row.cursor, formatNativeRunLogEvent(row.event));
+        await input.enqueue(row.cursor, formatNativeRunLogEvent(row.event), recovering ? through : undefined);
         cursor = row.cursor;
       }
       await input.flush();

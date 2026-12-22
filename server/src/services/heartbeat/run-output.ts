@@ -7,7 +7,7 @@ import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
 import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { touchHeartbeatRunRuntimeStatus } from "../heartbeat-run-runtime-status.js";
-import { publishLiveEvent, type BackgroundLogFlow } from "../live-events.js";
+import { publishLiveEvent } from "../live-events.js";
 import { logger } from "../../middleware/logger.js";
 import { isRunLogStoreType, type RunLogFinalizeSummary, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
 import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk, sanitizeStructuredRunEventContent } from "./run-log.js";
@@ -33,7 +33,7 @@ export const ACTIVE_RUN_OUTPUT_PROGRESS_FLUSH_INTERVAL_MS = 60 * 1000;
 export const ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5 * 1000;
 
 type Run = typeof heartbeatRuns.$inferSelect;
-type CanonicalNativeLog = { kind: "canonical_native"; sourceCursor: number };
+type CanonicalNativeLog = { kind: "canonical_native"; sourceCursor: number; recoveringThrough?: number };
 
 export const runLogContentNotDeletedSql = sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`;
 
@@ -312,12 +312,32 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     };
     const background = runLogBackground(run.companyId, runId,
       input.chat ? CHAT_RUN_LOG_WATCH_MS : isNewRunLog(run) ? 0 : RUN_LOG_TAKEOVER_WATCH_MS);
-    // A committed write resolves before its progress update and live handoff. Closing the
-    // writer must join both, not just the S3 append. No network drain on the run's path.
-    const pendingLive = new Set<Promise<void>>();
-    let hasWaited = false;
-    const flow: BackgroundLogFlow = {};
     let writer!: RunLogHandle;
+    let lastEarly: number | undefined;
+    let liveTail: Promise<void> | undefined;
+    // Order the handoff, not admission. A row ready now cannot pass an earlier
+    // diagnostic, a watched write or a history marker on this same writer.
+    function publishInOrder(ready: Promise<unknown>, send: () => void) {
+      const sent = Promise.allSettled([ready, liveTail]).then(([result]) => {
+        if (liveTail === sent) liveTail = undefined;
+        if (result.status === "fulfilled") send();
+      });
+      liveTail = sent;
+      void sent.catch(reportRecordingFailure);
+    }
+    function publishLog(seq: number, stream: "stdout" | "stderr", ts: string, text?: string) {
+      const chunk = text?.slice(-MAX_LIVE_LOG_CHUNK_BYTES) ?? "";
+      publishLiveEvent({
+        companyId: run.companyId,
+        type: "heartbeat.run.log",
+        payload: {
+          runId: run.id, agentId: run.agentId, issueId, ts, seq, stream, chunk,
+          logRef: handle?.logRef, logStore: handle?.store,
+          truncated: text === undefined || chunk.length !== text.length,
+        },
+      });
+    }
+    const requireHistory = (seq: number) => publishLog(seq, "stdout", new Date().toISOString());
     // Overlap current-user redaction lookup with log-store begin and run-row persistence,
     // settling both before propagating any error so cleanup never races an in-flight write.
     const [logInitResult, redactionResult] = await Promise.allSettled([
@@ -332,7 +352,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           signal: input.signal,
           publishAdmittedBytesPastAbort: true,
           background,
-          drainLive: async () => { await Promise.allSettled(pendingLive); },
+          onWatchFlush: written => {
+            const through = lastEarly;
+            lastEarly = undefined;
+            if (through !== undefined) publishInOrder(written, () => requireHistory(through));
+          },
           ...(spanOptIn ? { onSpanBatchesPublished } : {}),
         }), input.signal));
         // Record handle immediately so failRun() can finalize/close the writer even if
@@ -401,7 +425,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       outputSeq += 1;
       const chunkSeq = outputSeq;
       let committed: Promise<number> = Promise.resolve(0);
-      let waits = false;
+      const ordered = handle?.earlyLive === true && runLogStore.enqueue !== undefined;
       if (handle) {
         let nativeLooking = chunk.includes('"paperclip.prp.event"');
         try { nativeLooking ||= JSON.parse(chunk)?.type === "paperclip.prp.event"; } catch { /* Diagnostics need not be JSON. */ }
@@ -415,9 +439,23 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           preservesSourceCoverage: source?.kind === "canonical_native" || !nativeLooking,
         };
         if (runLogStore.enqueue) {
-          const admitted = await runLogStore.enqueue(handle, event);
-          committed = admitted.committed;
-          waits = admitted.waits === true;
+          const admission = runLogStore.enqueue(handle, event);
+          if (ordered) {
+            // Reserve this sequence before awaiting admission (which can itself wait
+            // for storage capacity). Never wait for the publisher to answer the runner.
+            const recoveringThrough = source?.recoveringThrough;
+            const ready = admission.then(async ({ waits, committed }) => {
+              if (waits && recoveringThrough === undefined) lastEarly = chunkSeq;
+              else await committed;
+            });
+            publishInOrder(ready, () => {
+              if (recoveringThrough === undefined) publishLog(chunkSeq, stream, ts, sanitizedChunk);
+              // The previous controller may already have sent these rows. Ask
+              // for the repaired prefix once, rather than streaming the text twice.
+              else if (sourceCursor === recoveringThrough) requireHistory(chunkSeq);
+            });
+          }
+          committed = (await admission).committed;
         } else committed = runLogStore.append(handle, event);
       }
       const recorded = committed.then(async (appendedBytes) => {
@@ -452,34 +490,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           if (touchedStatus) publishHeartbeatRunRuntimeProgress(touchedStatus);
         }
 
-        const payloadChunk =
-          sanitizedChunk.length > MAX_LIVE_LOG_CHUNK_BYTES
-            ? sanitizedChunk.slice(sanitizedChunk.length - MAX_LIVE_LOG_CHUNK_BYTES)
-            : sanitizedChunk;
-
-        publishLiveEvent({
-          companyId: run.companyId,
-          type: "heartbeat.run.log",
-          payload: {
-            runId: run.id,
-            agentId: run.agentId,
-            issueId,
-            ts,
-            seq: chunkSeq,
-            stream,
-            chunk: payloadChunk,
-            logRef: handle?.logRef,
-            logStore: handle?.store,
-            truncated: payloadChunk.length !== sanitizedChunk.length,
-          },
-        }, waits ? { backgroundLog: flow } : undefined);
+        if (!ordered) publishLog(chunkSeq, stream, ts, sanitizedChunk);
       });
-      hasWaited ||= waits;
-      if (hasWaited) {
-        pendingLive.add(recorded);
-        const settled = () => pendingLive.delete(recorded);
-        void recorded.then(settled, settled);
-      }
       if (waitForCommit) await recorded;
       else void recorded.catch(reportRecordingFailure);
     };
@@ -522,25 +534,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         companyId: run.companyId,
         runId,
         afterCursor,
-        enqueue: async (cursor, chunk) => {
-          // The row is already durable. Only slow new native input on this writer;
-          // Stop must not wait for a busy live publisher.
-          if (flow.ready && background.mayWait() && !input.signal?.aborted) {
-            let wake!: () => void;
-            const urgent = new Promise<void>(resolve => { wake = resolve; });
-            const unwatch = background.onWatched(wake);
-            input.signal?.addEventListener("abort", wake, { once: true });
-            // A failed notification publisher must not stall the durable log.
-            const deadline = setTimeout(wake, 1_000);
-            try { await Promise.race([flow.ready, urgent]); }
-            finally {
-              clearTimeout(deadline);
-              input.signal?.removeEventListener("abort", wake);
-              unwatch();
-            }
-          }
-          return appendIdentityRedactedLog("stdout", chunk, false, { kind: "canonical_native", sourceCursor: cursor });
-        },
+        enqueue: (cursor, chunk, recoveringThrough) =>
+          appendIdentityRedactedLog("stdout", chunk, false, { kind: "canonical_native", sourceCursor: cursor, recoveringThrough }),
         flush: () => runLogStore.flush!(handle!),
       });
     })();

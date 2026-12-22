@@ -49,7 +49,8 @@ const interests = new Map<string, number>();
 /** Watched by another process, or read a moment ago: until when. */
 const leases = new Map<string, number>();
 /** The logs this process writes. */
-const writers = new Map<string, Set<() => void>>();
+type WakeWriter = (reason: "watch" | "shutdown") => void;
+const writers = new Map<string, Set<WakeWriter>>();
 let active = false;
 let everythingUntil = 0;
 let announce: ((keys: readonly string[]) => void) | undefined;
@@ -74,7 +75,7 @@ function becomingWatched(changed: readonly string[] | null, change: () => void) 
     return (items === null || items.has(writer) || items.has(key(companyId, EVERY_RUN))) && !watched(companyId, runId, now);
   });
   change();
-  for (const writer of affected) for (const wake of writers.get(writer) ?? []) wake();
+  for (const writer of affected) for (const wake of writers.get(writer) ?? []) wake("watch");
 }
 
 function everythingWatchedFor(ms: number) {
@@ -162,7 +163,7 @@ export interface RunLogBackground {
   /** Nobody watches the run now, and this process would hear of it if somebody did. */
   mayWait(): boolean;
   /** Called when somebody starts to watch. Returns the unsubscribe. */
-  onWatched(wake: () => void): () => void;
+  onWatched(wake: WakeWriter): () => void;
 }
 
 /**
@@ -291,7 +292,7 @@ export function registerRunLogWatch(crossProcessDb: Db | null): { stop(): void }
       for (const lost of heard.values()) clearTimeout(lost);
       heard.clear();
       alone = false;
-      for (const wakes of writers.values()) for (const wake of wakes) wake();
+      for (const wakes of writers.values()) for (const wake of wakes) wake("shutdown");
     },
   };
 }

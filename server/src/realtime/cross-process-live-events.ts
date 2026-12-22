@@ -1,12 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import { outsideDatabaseRequestFence, type Db } from "@paperclipai/db";
 import { isUuidLike, LIVE_EVENT_TYPES, type LiveEvent } from "@paperclipai/shared";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { registerCrossProcessWorkTopic, sendCrossProcessWorkBatch } from "../services/cross-process-work.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
-import { STREAMING_ONLY_LIVE_EVENTS, subscribeCompanyLivePublications, type BackgroundLogFlow } from "../services/live-events.js";
+import { STREAMING_ONLY_LIVE_EVENTS, subscribeCompanyLivePublications } from "../services/live-events.js";
 import { logger } from "../middleware/logger.js";
 import {
   liveEventEntry, materializeLiveEvent, MAX_RUN_SOURCE_FLAGS, needsLiveEventSourceRow, readLiveEventSourceRows,
@@ -47,7 +46,6 @@ function gap(companies?: string[]): QueuedGap {
   return encoded ? { ...encoded, kind: "gap", companies } : { ...liveEventGap, kind: "gap" };
 }
 
-type LogLane = { entries: EncodedLiveEvent[]; bytes: number; resume?: () => void };
 type Client = { event: (value: LiveEvent) => void; resync: () => void };
 type Assembly = {
   publisher: string;
@@ -135,11 +133,6 @@ export function registerCrossProcessLiveEvents(db: Db) {
   const seen = new Map<string, number>();
   const peers = new Map<string, number>();
   const queue: QueuedEvent[] = [];
-  // Delayed logs are pulled straight into the wire batch, never dumped into the lossy
-  // notification queue. One FIFO per (company, run); a different company gets the
-  // next slot, not the slot after this company's entire backlog.
-  const logs = new Map<string, Map<string, LogLane>>();
-  let logBytes = 0;
   let queuedBytes = 0;
   let sequence = 0;
   let nextFlushAt: number | null = null;
@@ -202,32 +195,11 @@ export function registerCrossProcessLiveEvents(db: Db) {
   presence.unref?.();
   const announced = announce();
 
-  function* batchEntries(budget: number) {
-    yield* queue;
-    let bytes = 0;
-    while (logs.size && bytes < budget) {
-      const [company, runs] = logs.entries().next().value!;
-      const [run, lane] = runs.entries().next().value!;
-      const entry = lane.entries[0]!;
-      yield entry;
-      // The packer advances only after the whole event (including fragments) fits.
-      bytes += entry.bytes;
-      lane.entries.shift();
-      lane.bytes -= entry.bytes;
-      logBytes -= entry.bytes;
-      if (lane.bytes < MAX_QUEUE_BYTES / 2) lane.resume?.();
-      runs.delete(run);
-      if (lane.entries.length) runs.set(run, lane);
-      logs.delete(company);
-      if (runs.size) logs.set(company, runs);
-    }
-  }
-
-  async function flush(logBudget = 64 * 1024) {
-    if (!retry && (queue.length || logs.size)) {
-      const batch = packLiveEventBatch(publisher, ++sequence, logs.size ? batchEntries(logBudget) : queue);
-      // Log entries are consumed by the iterator, not charged against the ordinary queue.
-      for (const event of queue.splice(0, batch.length)) queuedBytes -= event.bytes;
+  async function flush() {
+    if (!retry && queue.length) {
+      const batch = packLiveEventBatch(publisher, ++sequence, queue);
+      queue.splice(0, batch.length);
+      queuedBytes -= batch.bytes;
       retry = batch.packets;
     }
     if (!retry) return;
@@ -248,7 +220,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
     async run() {
       if (nextFlushAt === null || Date.now() < nextFlushAt) return;
       try { await flush(); }
-      finally { nextFlushAt = retry || queue.length || logs.size ? Date.now() + TICK_MS : null; }
+      finally { nextFlushAt = retry || queue.length ? Date.now() + TICK_MS : null; }
     },
     hasPending: async () => false,
     nextRunAt: () => nextFlushAt,
@@ -282,27 +254,10 @@ export function registerCrossProcessLiveEvents(db: Db) {
     if (nonStreaming) warnGap("publisher backlog", marker.companies?.length ?? null, bytes, streaming, nonStreaming);
   }
 
-  function append(event: QueuedEvent, log?: { company: string; run: string; flow?: BackgroundLogFlow }) {
-    if (log) {
-      let runs = logs.get(log.company);
-      if (!runs) logs.set(log.company, runs = new Map());
-      let lane = runs.get(log.run);
-      if (!lane) runs.set(log.run, lane = { entries: [], bytes: 0 });
-      lane.entries.push(event);
-      lane.bytes += event.bytes;
-      logBytes += event.bytes;
-      const { flow } = log;
-      if (flow && lane.bytes >= MAX_QUEUE_BYTES && !lane.resume) {
-        const full = lane;
-        flow.ready = new Promise(resolve => {
-          full.resume = () => { full.resume = undefined; flow.ready = undefined; resolve(); };
-        });
-      }
-    } else {
-      if (queue.length >= MAX_QUEUED_EVENTS || queuedBytes + event.bytes > MAX_QUEUE_BYTES) dropBacklog();
-      queuedBytes += event.bytes;
-      queue.push(event);
-    }
+  function append(event: QueuedEvent) {
+    if (queue.length >= MAX_QUEUED_EVENTS || queuedBytes + event.bytes > MAX_QUEUE_BYTES) dropBacklog();
+    queuedBytes += event.bytes;
+    queue.push(event);
     if (nextFlushAt === null) nextFlushAt = Date.now() + TICK_MS;
     // Fork: the flush's timer, and every retry it schedules, belongs to no call. Waking it inside a fenced run API call
     // made the flush run under that call's fence: 5 statements, a lock on its lease row, and no delivery once it was lost.
@@ -320,12 +275,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
       // Serialization can fail before the size is known. Never log the payload.
     }
     if (encoded) {
-      const run = event.payload.runId, company = event.companyId;
-      // Neither a later (now watched) piece nor the end of the run may overtake the tail.
-      const flow = source && "backgroundLog" in source ? source.backgroundLog : undefined;
-      const ordered = event.type === "heartbeat.run.log" || event.type === "heartbeat.run.status";
-      const log = ordered && typeof run === "string" && (flow || logs.get(company)?.has(run));
-      append({ ...encoded, kind: streaming ? "stream" : "state", companyId: company }, log ? { company, run, flow } : undefined);
+      append({ ...encoded, kind: streaming ? "stream" : "state", companyId: event.companyId });
     } else if (!streaming) {
       warnGap(oversizedBytes === null ? "serialization failure" : "oversized event", 1, oversizedBytes, 0, 1);
       append(gap([event.companyId]));
@@ -443,20 +393,12 @@ export function registerCrossProcessLiveEvents(db: Db) {
     });
     try {
       await Promise.race([coordinator.stop(), expired]);
-      // Target 32 ticks or fewer, subject to packet limits and the shutdown deadline.
-      const finalRate = Math.max(16 * 1024, logBytes / 32);
-      while (retry || queue.length || logs.size) {
-        await Promise.race([flush(finalRate), expired]);
-        // Several controllers can end together. Leave room for the receiving socket
-        // to drain, still inside the existing shutdown deadline.
-        if (logs.size) await delay(TICK_MS, undefined, { signal: deadline });
-      }
+      while (retry || queue.length) await Promise.race([flush(), expired]);
       await Promise.race([announcing, expired]);
       await Promise.race([publishPresence(`-${publisher}`), expired]);
     } catch (error) {
       logger.warn(failure(error), "could not finish cross-process live event publication");
     } finally {
-      for (const runs of logs.values()) for (const lane of runs.values()) lane.resume?.();
       unregisterTopic();
       unregisterPublishers();
     }

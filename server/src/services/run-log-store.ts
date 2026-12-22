@@ -27,6 +27,8 @@ export interface RunLogHandle {
   initialSourceCursor?: number;
   /** Exact immutable prefix has a durable source-coverage proof, not just a max cursor. */
   initialSourcePrefixVerified?: boolean;
+  /** This object writer can admit live text ahead of storage. */
+  earlyLive?: boolean;
 }
 
 export interface RunLogReadOptions {
@@ -100,8 +102,8 @@ export interface RunLogBeginInput {
   publishAdmittedBytesPastAbort?: boolean;
   /** Fork: whether anybody watches the run, for a store that may write a background run's log less often. Left off, it never does. */
   background?: RunLogBackground;
-  /** Hand off committed log events before the live publisher can be stopped. */
-  drainLive?: () => Promise<void>;
+  /** Somebody started watching. Their first read can race this write. */
+  onWatchFlush?: (written: Promise<void>) => void;
   onSpanBatchesPublished?: (batches: readonly RunLogPublishedSpanBatch[]) => Promise<void>;
 }
 
