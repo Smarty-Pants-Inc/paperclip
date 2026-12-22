@@ -161,14 +161,35 @@ for (const width of [393, 1280]) test(`a waiting message can be moved before the
     const chat = await json(await request.get(f.chatPath));
     const stored = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries
       .map((entry: { comment: { body: string } }) => entry.comment.body);
+    const drawn = async () => {
+      const text = await log(page).innerText();
+      return [first, second, third].sort((a, b) => text.indexOf(a) - text.indexOf(b));
+    };
+    // The page shows the new place at once, before the server has answered.
+    const order = /\/api\/issues\/[^/]+\/queued-comments\/order$/;
+    let answer = () => {};
+    const answered = new Promise<void>(resolve => { answer = resolve; });
+    await page.route(order, async route => { await answered; await route.continue(); });
     if (width > 500) await log(page).getByText(third).hover();
     await up.last().click();
+    await expect.poll(drawn).toEqual([first, third, second]);
+    expect(await stored(), "the server has not been asked yet").toEqual([first, second, third]);
+    answer();
     await expect.poll(stored).toEqual([first, third, second]);
-    await inOrder(page, [first, third, second]);
+    await page.unroute(order);
+    await expect(up.first()).toBeEnabled();
+    expect(await drawn()).toEqual([first, third, second]);
+    // A move that fails says so, and the message stands where it stood.
+    await page.route(order, route => route.abort());
+    if (width > 500) await log(page).getByText(third).hover();
+    await up.first().click();
+    await expect(page.getByRole("alert").filter({ hasText: "Couldn’t move it. The order is as before." })).toBeVisible();
+    await expect.poll(drawn).toEqual([first, third, second]);
+    await page.unroute(order);
     if (width > 500) await log(page).getByText(third).hover();
     await up.first().click();
     await expect.poll(stored).toEqual([third, first, second]);
-    await inOrder(page, [third, first, second]);
+    await expect.poll(drawn).toEqual([third, first, second]);
     await page.reload();
     await expect(up).toHaveCount(2, { timeout: 30_000 });
     await inOrder(page, [third, first, second]);

@@ -1888,7 +1888,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     !issueId.startsWith("chat:") &&
     Boolean(issueAssigneeAgentId || hasActiveQueuedCommentNeed) &&
     (!conversationMode || hasActiveQueuedCommentNeed || secondaryQueriesReady);
-  const { data: authoritativeQueuedCommentQueue, dataUpdatedAt: queuedCommentQueueReadAt } = useQuery({
+  const { data: readQueuedCommentQueue, dataUpdatedAt: queuedCommentQueueReadAt } = useQuery({
     queryKey: queryKeys.issues.queuedComments(issueId),
     queryFn: async () =>
       normalizeIssueQueuedCommentQueue(
@@ -1898,6 +1898,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     enabled: queuedCommentQueueEnabled,
   });
   useRereadAfterJoinedInvalidation(queryClient, queryKeys.issues.queuedComments(issueId), queuedCommentQueueEnabled);
+  // Fork: the queue as the person just ordered it, then as the server answered. A read that began before the move still
+  // has the revision the move started from; it does not put the messages back.
+  const [movedQueue, setMovedQueue] = useState<{ from: string; queue: IssueQueuedCommentQueue } | null>(null);
+  const authoritativeQueuedCommentQueue = movedQueue && readQueuedCommentQueue?.revision === movedQueue.from ? movedQueue.queue : readQueuedCommentQueue;
   const [consumedQueuedCommentIds, setConsumedQueuedCommentIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -2967,14 +2971,23 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         let nextPosition = 0;
         const fullOrder = serverEntries.map(entry =>
           hidden(entry.comment.id) ? entry.comment.id : orderedCommentIds[nextPosition++]!);
-        storeQueuedCommentQueue(
+        // Fork: a chat's messages stand in the conversation, so they change places at once, as a dragged row does.
+        if (conversationMode && authoritativeQueuedCommentQueue?.queueId === queueId) setMovedQueue({ from: revision, queue: {
+          ...authoritativeQueuedCommentQueue, entries: fullOrder.flatMap((id, position) => {
+            const entry = serverEntries.find(({ comment }) => comment.id === id);
+            return entry ? [{ ...entry, position }] : [];
+          }),
+        } });
+        const queue = storeQueuedCommentQueue(
           await issuesApi.reorderQueuedComments(issueId, {
             orderedCommentIds: fullOrder,
             queueId,
             revision,
           }),
         );
+        if (conversationMode) setMovedQueue({ from: revision, queue });
       } catch (error) {
+        setMovedQueue(null);
         await refreshQueueAfterConflict(error);
       }
     },
@@ -2983,6 +2996,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       effectiveQueuedCommentQueue,
       startingCommentIds,
       issueId,
+      conversationMode,
       refreshQueueAfterConflict,
       storeQueuedCommentQueue,
     ],
