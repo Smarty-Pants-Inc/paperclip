@@ -549,7 +549,9 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
     // The other server looks for the message before it refuses one, and then names it. A refusal that names none (its links
     // are off, a proxy answered) says nothing about an earlier try.
     const notThere = refused && claimed === row.messageId;
-    const unknown = !notThere && (unanswered || delivered || answer.status >= 500 || (answer.status === 0 && answer.json.sent !== false));
+    // Nor does an answer without a code of ours: a proxy's own page can stand in place of the other server's yes.
+    const ours = code !== null && code !== PRIMARY_AGENT_LINK_PEER_CODE_UNRECOGNIZED;
+    const unknown = !notThere && (unanswered || delivered || answer.status >= 500 || (answer.status === 0 ? answer.json.sent !== false : !ours));
     if (!unknown && current.reason === "cancel_requested") return settleOutbound(tx, current, link, "cancelled", "stopped_while_sending", claimed);
     if (!unknown && refused) return settleOutbound(tx, current, link, moved ? "cancelled" : "refused", moved ? "stop_generation_changed" : code, claimed);
     // No answer, a server error, a rate limit, a refused statement, or a delivery naming another id: try again later.

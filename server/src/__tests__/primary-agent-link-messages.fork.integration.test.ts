@@ -44,7 +44,7 @@ type TestServer = {
   db: Db;
   app: Awaited<ReturnType<typeof createApp>>;
   origin: string;
-  beforeAnswer(hook: ((kind: string) => Promise<boolean>) | null): void;
+  beforeAnswer(hook: ((kind: string) => Promise<boolean | "page">) | null): void;
   /** Stop answering on the address (the database and the process stay). */
   close(): Promise<void>;
   /** Answer again on the same address. */
@@ -80,15 +80,23 @@ const support = await getEmbeddedPostgresTestSupport();
       },
     });
     await app.locals.bundledPluginsStartup;
-    // A test may look at an exchange call's answer before it leaves, and cut it off ("true").
-    let beforeAnswer: ((kind: string) => Promise<boolean>) | null = null;
+    // A test may look at an exchange call's answer before it leaves, and cut it off (true) or put a proxy's own page in its place.
+    let beforeAnswer: ((kind: string) => Promise<boolean | "page">) | null = null;
     const handle = (req: IncomingMessage, res: ServerResponse) => {
       const statement = req.headers["paperclip-primary-agent-link-assertion"];
       if (beforeAnswer && typeof statement === "string") {
         const kind = JSON.parse(Buffer.from(statement.split(".")[1]!, "base64url").toString()).kind as string;
         const end = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
         res.end = ((...args: unknown[]) => {
-          void beforeAnswer!(kind).then((cut) => { if (cut) res.destroy(); else end(...args); });
+          void beforeAnswer!(kind).then((cut) => {
+            if (cut === "page") {
+              res.statusCode = 403;
+              for (const name of res.getHeaderNames()) res.removeHeader(name);
+              res.setHeader("content-type", "text/html");
+              end("<html><body>Blocked by the proxy</body></html>");
+            } else if (cut) res.destroy();
+            else end(...args);
+          });
           return res;
         }) as typeof res.end;
       }
@@ -1264,6 +1272,20 @@ const support = await getEmbeddedPostgresTestSupport();
       const asked = await send(s1, p.run, p.link1, input);
       expect(asked.body, JSON.stringify(asked.body)).toMatchObject({ messageId: id, state: "delivered", replayed: true });
     } finally { s2.beforeAnswer(null); }
+    expect(await sides(p, id)).toEqual({ sender: ["delivered", null], receiver: "delivered", copies: 1, wakes: 1 });
+  });
+
+  it("does not call a message cancelled when a proxy's own page came in place of the other server's yes", async () => {
+    const p = await linkedPerson("tilda");
+    const input = { body: "Is the key under the mat?", idempotencyKey: "proxy-page" };
+    s2.beforeAnswer(async (kind) => kind === "message" ? "page" : false);
+    let sent;
+    try { sent = await send(s1, p.run, p.link1, input); } finally { s2.beforeAnswer(null); }
+    const id = sent.body.messageId as string;
+    expect((await own(s1, w.a1, p.one, p.link1, "stop")).status).toBe(200);
+    expect(await sides(p, id)).toEqual({ sender: ["not_confirmed", "may_have_arrived"], receiver: "delivered", copies: 1, wakes: 1 });
+    expect((await own(s1, w.a1, p.one, p.link1, "restart")).status).toBe(200);
+    expect((await send(s1, p.run, p.link1, input)).body).toMatchObject({ messageId: id, state: "delivered" });
     expect(await sides(p, id)).toEqual({ sender: ["delivered", null], receiver: "delivered", copies: 1, wakes: 1 });
   });
 
