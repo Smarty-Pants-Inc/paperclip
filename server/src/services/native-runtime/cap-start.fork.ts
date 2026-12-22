@@ -13,18 +13,26 @@ import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
-export function beforeCapTurn(run: Run) {
-  return run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && Boolean(run.retryOfRunId) &&
-    run.contextSnapshot?.livenessContinuationSourceRunId === run.retryOfRunId && run.resultJson?.firstTurnDispatchCommitted !== true;
+/** On a retry of a start that never reached its turn: the attempt it retries. The cap's rules go on with it. */
+export const CAP_START_RETRY_KEY = "capStartRetryOfRunId";
+
+/** The run whose cap this attempt continues, until its first turn is reserved. Both links name the direct
+ * predecessor, so a copy of this context in a later run binds nothing. */
+function capSource(run: Run): string | null {
+  const context = run.contextSnapshot, source = context?.livenessContinuationSourceRunId;
+  if (!run.retryOfRunId || typeof source !== "string" || run.resultJson?.firstTurnDispatchCommitted === true) return null;
+  const link = run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE ? source : context?.[CAP_START_RETRY_KEY];
+  return link === run.retryOfRunId ? source : null;
 }
+export function beforeCapTurn(run: Run) { return capSource(run) !== null; }
 
 /** Called with the task and attempt locked, before the first turn reservation.
  * A cap is an opportunity to continue, never permission to wait ahead of input
  * or reverse a later task decision. Only the original owner can restore its wait. */
 export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "contention" | "refusal",
   publications?: ActivityPublication[]) {
-  const source = run.retryOfRunId, issueId = run.issueId;
-  if (!beforeCapTurn(run) || !source || !issueId) return "ordinary";
+  const source = capSource(run), issueId = run.issueId;
+  if (!source || !issueId) return "ordinary";
   if (run.resultJson?.startupCancellation || run.resultJson?.personStop || run.resultJson?.personStopHeld ||
       nativeRunHasStopRequest(run.resultJson)) return "stopping";
   const [prior] = await tx.select({ status: heartbeatRuns.status, executionState: issues.executionState,
@@ -43,7 +51,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE), eq(workAssessments.priorStatusVersion, issues.statusVersion),
       sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`,
       eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)));
-  const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || id === run.id || id === source);
+  const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || [run.id, run.retryOfRunId, source].includes(id));
 
   // Both services depend on heartbeat. Resolve them only on the cap path.
   const [{ issueService, listIssueDependencyReadinessMap, TERMINAL_HEARTBEAT_RUN_STATUSES }, { hasPendingRunCleanup, getExecutionBlocker }] = await Promise.all([

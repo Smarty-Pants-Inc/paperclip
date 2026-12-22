@@ -1436,7 +1436,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
 
   // The server's own start of a run, up to the hand-off to the Runner: there the previous run's Runner on the
   // reused box cannot be retired. The next attempt of an ordinary run then takes a fresh box by itself.
-  it.each(["an ordinary retry", "quiet", "person Retry", "blocked while it waits", "blocked during the start"])(
+  it.each(["an ordinary retry", "quiet", "person Retry", "blocked while it waits", "blocked as its session opens",
+    "approval as its session opens", "blocked during the start"])(
     "gives a cap continuation that only its old box stopped the same second try: %s", async order => {
       const { worker, issueId, runId, cap, due, routes, wakes, runs, processWorker } = await pendingCap(`old box, ${order}`);
       await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-opus-5-5" } }).where(eq(agents.id, worker));
@@ -1477,10 +1478,41 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       // The box's provider has settled the failed start's hold on it; this fixture has no provider.
       await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(and(
         eq(environmentLeases.heartbeatRunId, cap.id), eq(environmentLeases.provider, "sandbox")));
-      await processWorker();
+      if (!order.endsWith("as its session opens")) await processWorker();
       if (order === "blocked while it waits") await block();
       const request = order === "person Retry" ? await routes.boardRetry(issueId, second!.id, randomUUID()) : null;
       await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: second!.id, now: second!.scheduledRetryAt! });
+      const ended = async () => (await later()).find(row => row.id === second!.id);
+      if (order.endsWith("as its session opens")) {
+        // The task changes while the box is ready and the session opens, before the turn is reserved.
+        const turns: string[] = [];
+        const opening = heartbeatService(db, { nativeSessionBackendFactory: ({ binding, session: { normalizedSessionId } }) => {
+          const identity = { ...binding, sessionId: normalizedSessionId! };
+          const capabilities = { steering: false, goals: false, threadLineage: false } as never;
+          return { descriptor: async () => ({ kind: "runner", name: "opening", version: "1", capabilities,
+              runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }) as never,
+            openSession: async () => {
+              if (order.startsWith("blocked")) await block();
+              else {
+                const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+                  requestedByAgentId: worker, payload: { title: "Proceed?" } }).returning();
+                await issueApprovalService(db).link(issueId, approval!.id, { userId });
+              }
+              return { identity: () => identity, capabilities: async () => capabilities,
+                events: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+                startTurn: async () => { turns.push(binding.runId); return { turnId: "turn-1" }; }, steer: async () => {}, interrupt: async () => {},
+                snapshot: async () => ({ identity, sessionId: identity.sessionId, backendKind: "mock" }), result: async () => null,
+                cancel: () => ({ settled: Promise.resolve() }), close: async () => {} } as never;
+            } };
+        } });
+        await opening.resumeQueuedRunsForAgent(companyId, worker);
+        await opening.drainActiveRunExecutions();
+        expect(turns).toEqual([]);
+        expect(await ended()).toMatchObject({ status: "cancelled", errorCode: "pi_tool_call_limit_start_refused" });
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
+          action: order.startsWith("blocked") ? "Wait for the release owner." : externalBlocker.unblockAction } });
+        return;
+      }
       await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
       await routes.heartbeat.drainActiveRunExecutions();
       if (order === "blocked while it waits") {
@@ -1488,11 +1520,15 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
         return;
       }
-      // Exactly one run comes out of it: a person's Retry joins the waiting run. The bare process leaves the task
-      // open, so its ordinary follow-ups come only after that run has ended.
-      const ended = (await later()).find(row => row.id === second!.id)!;
-      expect(ended).toMatchObject({ status: "succeeded" });
-      expect((await later()).filter(row => row.createdAt < ended.finishedAt!).map(row => row.id)).toEqual([second!.id]);
-      if (request) expect((await wakes()).find(row => row.id === request)).toMatchObject({ status: "coalesced", runId: second!.id });
+      // Exactly one run starts. A person's Retry gets its own run, and the waiting second try stands down for it.
+      if (request) {
+        expect(await ended()).toMatchObject({ status: "cancelled", startedAt: null });
+        expect((await wakes()).find(row => row.id === request)?.runId).not.toBe(second!.id);
+      }
+      const started = (await later()).filter(row => row.startedAt).sort((x, y) => x.startedAt!.getTime() - y.startedAt!.getTime());
+      expect(started[0]).toMatchObject({ status: "succeeded", ...(request ? {} : { id: second!.id }) });
+      if (request) expect(started[0]!.contextSnapshot).toMatchObject({ taskRetryRequestId: request });
+      // The bare process leaves the task open, so its ordinary follow-ups come only after that run has ended.
+      expect(started.slice(1).every(row => row.startedAt! >= started[0]!.finishedAt!)).toBe(true);
     }, 120_000);
 });
