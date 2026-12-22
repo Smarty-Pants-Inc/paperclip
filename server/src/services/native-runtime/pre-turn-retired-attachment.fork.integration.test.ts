@@ -26,6 +26,8 @@ import { insertMigratedNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } f
 import { NATIVE_RUNNER_RETIREMENT_SCHEMA } from "./native-runner-retirement.js";
 import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { preTurnFailure } from "./pre-turn-session.js";
+import { pinKeptRestart } from "./kept-restart-source.fork.js";
+import { retrySessionDecision } from "./retry-keeps-session.js";
 
 // Save the actual completed Runner and the external test peer's durable thread.
 // The only copy the next launch can use is the one published by the writer.
@@ -148,14 +150,17 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
   const open = piConversationFixture();
   beforeEach(() => { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex")); });
   afterEach(() => { vi.unstubAllEnvs(); });
-  realProcessIt("an accepted message is not sent again after the Runner's connection died", async () => {
+  realProcessIt.each(["live file", "previous save", "edited message"])("an accepted message survives a lost transport: %s", async shape => {
     const t = await open(undefined, true);
+    const restore = shape === "previous save" ? await saveConversation(t) : null;
+    await restore?.();
     const { companyId, agentId, db, issueId, owner } = t;
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
       body: "Check the violet ledger" }).returning();
     await writeFile(t.mode, "accepted-then-failed");
-    // A local turn failure also schedules a status repair. Lock the source receipt until
-    // that local-only intent is superseded by the remote failure, before any dispatch.
+    // A local turn failure also schedules a status repair. On this disposable database
+    // queue a lock behind its INSERT but ahead of dispatch's UPDATE. Polling for a
+    // committed row would race the dispatch and could start the local-only retry.
     const code = "native_provider_terminal_failed";
     let classified: Promise<void> | undefined;
     t.edits.afterResume = async () => {
@@ -165,25 +170,28 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
       classified = db.transaction(async tx => {
         const [wake] = await tx.select().from(agentWakeupRequests).where(and(
           eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
-          sql`${agentWakeupRequests.payload}->>'commentId' = ${comment!.id}`)).for("no key update");
+          sql`${agentWakeupRequests.payload}->>'commentId' = ${comment!.id}`));
         const runId = wake!.runId!;
         expect(runId).toBeTruthy();
+        await tx.execute(sql`lock table agent_wakeup_requests in share mode`);
         locked();
-        const statusIntent = and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
-          eq(agentWakeupRequests.reason, "issue_status_changed"), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
-          sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeStatusRetry,sourceRunId}' = ${runId}`);
-        await waitForCondition("local status retry reserved", async () => {
-          const [intent] = await tx.select().from(agentWakeupRequests).where(statusIntent).for("update");
-          if (!intent) return false;
-          expect(intent).toMatchObject({ runId: null, status: "queued" });
-          return true;
+        const waiting = async (mode: string) => (await tx.execute(sql`select 1 from pg_locks
+          where relation = 'agent_wakeup_requests'::regclass and not granted and mode = ${mode}
+          and pg_backend_pid() = any(pg_blocking_pids(pid))`)).length > 0;
+        await waitForCondition("local status retry inserting", () => waiting("RowExclusiveLock"));
+        const skip = db.transaction(async owner => {
+          await owner.execute(sql`lock table agent_wakeup_requests in share row exclusive mode`);
+          const repair = await owner.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date() })
+            .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+              eq(agentWakeupRequests.reason, "issue_status_changed"), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+              eq(agentWakeupRequests.status, "queued"), isNull(agentWakeupRequests.runId),
+              sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeStatusRetry,sourceRunId}' = ${runId}`))
+            .returning({ id: agentWakeupRequests.id });
+          expect(repair).toHaveLength(1);
         });
-        // Dispose of the local status retry before it can take the opening. The
-        // remote coordinator records no assessment or decision on this path.
-        const repair = await tx.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date() })
-          .where(and(statusIntent, isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
-        expect(repair).toHaveLength(1);
-      });
+        await waitForCondition("hold before dispatch", () => waiting("ShareRowExclusiveLock"));
+        return { skip };
+      }).then(({ skip }) => skip);
       await Promise.race([ready, classified]);
     };
     const requested = await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
@@ -211,21 +219,41 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     expect(await deliveries()).toEqual(["0", "1"]);
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
     const [environment] = await db.insert(environments).values({ name: `sandbox-${lost.id}`, driver: "sandbox" }).returning();
-    const lease = { id: randomUUID(), companyId, heartbeatRunId: lost.id, provider: "sandbox", providerLeaseId: randomUUID() };
-    await db.insert(environmentLeases).values({ ...lease, issueId, environmentId: environment!.id, status: "expired",
-      releasedAt: new Date(), cleanupStatus: "success", metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
-        { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
+    // Project the remote lease in place of the local transport's one lease.
+    // Until its own termination receipt arrives, no new writer may start.
+    const [lease] = await db.update(environmentLeases).set({ provider: "sandbox", providerLeaseId: randomUUID(),
+      environmentId: environment!.id, status: "expired", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, lost.id))).returning();
+    const source = { ...lost, errorCode: code };
+    const readPin = () => pinKeptRestart(db, source, source.runnerProfileJson?.sessionCheckpoint, false);
+    expect(await readPin()).toBeUndefined();
+    await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease!,
+      { providerLeaseId: lease!.providerLeaseId, state: "stopped" }) } }).where(eq(environmentLeases.id, lease!.id));
     if (!(await t.holds()).length) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
       kind: "active_run_watchdog", status: "active", cause: code, ownerType: "board", returnOwnerAgentId: agentId,
       fingerprint: lost.id, nextAction: "Waiting for recovery", evidence: { runId: lost.id, originalFailureCode: "notification_transport_failed" } });
     const [fin] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, lost.id));
     expect(fin).toMatchObject({ phase: "terminal_failure", resultId: null, leaseOwner: null, failureCode: code });
+    expect(await retrySessionDecision(db, { companyId, agentId, issueId, adapterType: "paperclip_runner", sourceRunId: lost.id })).toBe(true);
+    expect((await readPin())?.acceptedTransport).toBe(true);
+    if (restore) {
+      // Take the entire earlier generation, including its Runner journal.
+      // Replacing only the provider file would reuse a settled turn id.
+      await rename(join(t.root, t.first.nativeSessionId!), join(t.root, "cut-off"));
+      await rename(join(t.root, "provider.json"), join(t.root, "cut-off", "provider.json"));
+      await restore();
+    } else if (shape === "edited message") {
+      await db.update(issueComments).set({ body: "Check the orange ledger", updatedAt: new Date() }).where(eq(issueComments.id, comment!.id));
+    }
     await writeFile(t.mode, "ok");
     const continued = (await next(t, lost.id, "system")).at(-1)!;
     expect.soft(continued.contextSnapshot?.forceFreshSession).not.toBe(true);
     expect.soft(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
     expect.soft(continued.status, continued.error ?? "continued").toBe("succeeded");
-    expect(await deliveries()).toEqual(["0", "1", "0"]);
+    // The same thread id does not prove which turn its file includes. Carry
+    // the current revision once in the restart, with the interruption notice.
+    expect.soft(await deliveries()).toEqual(["0", "1", shape === "edited message" ? "0" : "1"]);
+    expect((await readFile(join(t.root, "edited"), "utf8")).trim().split("\n")).toEqual(["0", "0", shape === "edited message" ? "1" : "0"]);
     expect((await readFile(join(t.root, "cut-turn"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
   }, 90_000);
 

@@ -1269,6 +1269,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               runId: run.id,
               issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
               taskPrompt: assignment,
+              // Fork: a failed provider terminal can only be rebound with the accepted-transport pin.
+              resumeAcceptedTurn: resumedSession && previousNativeRun?.errorCode === "native_provider_terminal_failed",
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(maskForProvider(context.paperclipTaskCommunicationGuidance)),
               // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
               wakePayload: maskForProvider(context.paperclipWake),

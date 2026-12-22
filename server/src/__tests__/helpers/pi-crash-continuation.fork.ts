@@ -81,6 +81,7 @@ createInterface({input:process.stdin}).on('line', line => {
   if (method === 'turn/start') {
     appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
     appendFileSync(${JSON.stringify(join(root, "deliveries"))}, String(JSON.stringify(params.input ?? []).split('Check the violet ledger').length - 1) + '\\n');
+    appendFileSync(${JSON.stringify(join(root, "edited"))}, String(JSON.stringify(params.input ?? []).split('Check the orange ledger').length - 1) + '\\n');
     appendFileSync(${JSON.stringify(join(root, "cut-turn"))}, String(JSON.stringify(params.input ?? []).split('The last turn was cut short and may already have taken action.').length - 1) + '\\n');
   }
   if (method === 'thread/start' || method === 'thread/resume') {

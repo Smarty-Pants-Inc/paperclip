@@ -310,7 +310,9 @@ export async function restartInputChangesPerson(db: Db, input: {
           then child.retry_of_run_id end,
         ${canonicalExecutionUuid(sql`retry.payload#>>'{taskRetry,sourceRunId}'`)},
         ${canonicalExecutionUuid(sql`action.evidence#>>'{freshContinuation,sourceRunId}'`)})
-      and source.error_code in (${sql.join(RESTART_CLASS_FAILURE_CODES.map(code => sql`${code}`), sql`, `)})
+      and (source.error_code in (${sql.join(RESTART_CLASS_FAILURE_CODES.map(code => sql`${code}`), sql`, `)})
+        or (source.error_code = 'native_provider_terminal_failed'
+          and action.evidence#>'{freshContinuation,keptCheckpoint,acceptedTransport}' = 'true'::jsonb))
     where chain.depth < 32
   ) select id, depth from chain where depth > 0 order by depth desc limit 1) restart_origin`;
   const [decision] = await db.select({
@@ -1219,6 +1221,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const unverified = [...new Set([...await unverifiedActions(tx, run),
     ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   if (preservedAfterCompanyPause && unverified.length) return { kind: "person_owned", reason: "execution_reconciliation_required" };
+  // Fork: an accepted opening is not saved input. The only automatic way
+  // forward after losing its transport is a verified, stopped writer, never
+  // replaying that opening while the previous process may still be acting.
+  const lostTransport = run.errorCode === "native_provider_terminal_failed" && run.driverKind === "pi_rpc"
+    && coordinator?.failureDetail?.originalFailureCode === "notification_transport_failed"
+    && /\brunner_process_termination_unconfirmed\b/.test(run.error ?? "") && run.resultJson?.firstTurnDispatchCommitted === true;
+  const acceptedPin = lostTransport && !unverified.length && delivery === "recorded" && !savedInput && !providerCrash &&
+    await retrySessionDecision(tx, { companyId, issueId: issue.id, agentId: run.agentId,
+      adapterType: "paperclip_runner", sourceRunId: run.id }) === true
+    ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, false) : undefined;
+  if (lostTransport && !acceptedPin) return pending("transport_release_pending", recheck)
+    ?? { kind: "person_owned", reason: "execution_reconciliation_required" };
   const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
   const workspaceBindingInvalidated = workspaceProviderFailure?.retryable === false
     && workspaceProviderFailure.reason === "binding_mismatch";
@@ -1259,7 +1273,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const preTurnWriter = providerCrash || stage || handover ? null : await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
   const restart = !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
-  const sessionKept = providerCrash || untouched || preTurnWriter !== null || restart;
+  const sessionKept = providerCrash || untouched || preTurnWriter !== null || restart || !!acceptedPin;
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -1290,8 +1304,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // on the decision that can let its own successor read the checkpoint.
   const savedWake = delivery === "saved_input" ? await markSavedInputContinuation(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, sourceRunId: run.id, sessionKept, reviewWakeId: review?.id }) : undefined;
-  const keptCheckpoint = restart || (stage && untouched && (delivery === "recorded" || savedWake))
-    ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage && untouched, savedWake) : undefined;
+  const keptCheckpoint = acceptedPin ?? (restart || (stage && untouched && (delivery === "recorded" || savedWake))
+    ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage && untouched, savedWake) : undefined);
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     ...(keptCheckpoint ? { keptCheckpoint } : {}),
     // No pin is also a decision: only the restart rules may select a writer.
