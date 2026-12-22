@@ -485,7 +485,11 @@ export async function admitExplicitNativeContinuation(input: {
     const stoppedAt = userStopBoundaryAt(run)!;
     if (!queuedInterrupt && !queuedRequest && authorizedAt <= stoppedAt &&
         !(await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId))) {
-      return blocked("message_predates_stop",
+      // Fork: a Retry of this failed opening may precede the same run's
+      // final recovery write. It can never predate a person's Stop.
+      const failed = taskRetry?.sourceRunId === run.id && run.status === "failed" && !recordedUserStop(run)
+        ? await (await import("./native-runtime/pre-turn-session.js")).preTurnFailure(db, { companyId, agentId, issueId, runId }) : null;
+      if (!failed || failed.person !== actorId || !("retiredLeases" in failed)) return blocked("message_predates_stop",
         "This message arrived before the previous run stopped. Send a new message to continue.");
     }
     const failedPreparation = await isFailedNativePreparation(db, run, coordinator)

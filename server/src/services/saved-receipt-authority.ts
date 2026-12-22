@@ -99,12 +99,27 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     )).limit(1);
     if (veto) return false;
   }
+  if (!await savedReplyStillWanted(tx, task, agentId, decision.sourceRunId, cutoff)) return false;
+  if (decision.kind === "dependency") {
+    const { listIssueDependencyReadinessMap } = await import("./issues.js");
+    return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
+  }
+  if (task.status !== "blocked") return true;
+  return Boolean((decision.kind === "answer" && await agentBlockingQuestionState(tx, {
+    companyId: task.companyId, issueId: task.id, agentId, context: wake.payload,
+  })) || await hasCurrentDependencyBlock(tx, task.companyId, task.id));
+}
+
+// Fork: an owner reply can supersede a hand-back, not a later Stop or completion.
+export async function savedReplyStillWanted(tx: Db, task: Pick<Task, "companyId" | "id" | "status">,
+  agentId: string, sourceRunId: string | null, cutoff: Date): Promise<boolean> {
+  if (["done", "cancelled", "backlog"].includes(task.status)) return false;
   const stops = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
     resultJson: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${heartbeatRuns.resultJson}->'cancellation',
       'personStop', ${heartbeatRuns.resultJson}->'personStop')` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, task.companyId), eq(boundRunIssueIdSql(), task.id),
     eq(heartbeatRuns.agentId, agentId),
-    or(decision.sourceRunId ? eq(heartbeatRuns.id, decision.sourceRunId) : undefined,
+    or(sourceRunId ? eq(heartbeatRuns.id, sourceRunId) : undefined,
       gte(heartbeatRuns.finishedAt, cutoff), isNull(heartbeatRuns.finishedAt)),
     sql`${heartbeatRuns.resultJson} ?| array['cancellation', 'personStop']`,
   ));
@@ -114,14 +129,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     const pressed = parseObject(run.resultJson.personStop).requestedAt;
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
   }
-  if (decision.kind === "dependency") {
-    const { listIssueDependencyReadinessMap } = await import("./issues.js");
-    return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
-  }
-  if (task.status !== "blocked") return true;
-  return Boolean((decision.kind === "answer" && await agentBlockingQuestionState(tx, {
-    companyId: task.companyId, issueId: task.id, agentId, context: wake.payload,
-  })) || await hasCurrentDependencyBlock(tx, task.companyId, task.id));
+  return true;
 }
 
 /** Only the successful run of an actual person Retry can resume older input.
