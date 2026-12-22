@@ -1369,7 +1369,8 @@ export function inspectUnclaimedBootstrapCheckpoint(
   } catch { return null; }
 }
 
-function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>): boolean {
+function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Partial<DurableRecoveryIdentity>,
+  opening: "prepare" | "attach"): boolean {
   const history = state.bootstrapHistory;
   const matches = (candidate: DurableRecoveryIdentity | undefined) => candidate !== undefined
     && (Object.keys(expected) as Array<keyof DurableRecoveryIdentity>).every(key => candidate[key] === expected[key]);
@@ -1384,17 +1385,22 @@ function isUnauthenticatedBootstrapState(state: StoredCoreState, expected: Parti
       || Object.values(state.tickets).some(ticket => ticket.usedAt !== null || ticket.warmTransitionId !== undefined)
       || Object.keys(state.leases).length !== 0 || state.lastLeaseId !== null || state.lastLeaseExpiresAt !== null
       || state.replayDeliveries !== 0 || state.duplicateCommandResults !== 0
-      || state.commands.length < 2 || state.commands[0]?.type !== "run.prepare"
-      || state.commands[1]?.type !== "session.open"
-      || state.commands.some(command => command.status !== "pending" || command.result !== null));
+      || state.commands.some(command => command.status !== "pending" || command.result !== null)
+      // Fork: the retired follower must have only an undelivered attach and optional shutdown commands.
+      // The original bootstrap check never admits an attach.
+      || (opening === "attach"
+        ? state.commands[0]?.type !== "run.attach" || Object.keys(state.commandDeliveryCounts).length !== 0 ||
+          state.commands.slice(1).some(command => !["runner.drain", "runner.suspend", "runner.shutdown"].includes(command.type))
+        : state.commands.length < 2 || state.commands[0]?.type !== "run.prepare" || state.commands[1]?.type !== "session.open"));
 }
 
 export function inspectUnauthenticatedBootstrapCheckpoint(
   records: ReadonlyMap<string, string>, expected: Partial<DurableRecoveryIdentity>,
+  opening: "prepare" | "attach" = "prepare",
 ): boolean {
   try {
     if ([...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return false;
-    return isUnauthenticatedBootstrapState(checkpointState(records).state, expected);
+    return isUnauthenticatedBootstrapState(checkpointState(records).state, expected, opening);
   } catch { return false; }
 }
 

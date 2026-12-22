@@ -29,6 +29,7 @@ import {
   isCloudTrialExhaustedError,
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
+import { piModelRefusedBeforeTurn } from "../native-runtime/failed-before-provider-turn.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
@@ -41,6 +42,7 @@ import { measureRunPhase } from "../execution-preparation-timing.js";
 import { measureRunTransaction } from "../execution-transaction-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "../native-runtime/native-turn-start-refusal.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
@@ -332,6 +334,7 @@ function findWorkspaceValidationFailure(error: unknown) {
 
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
   if (error instanceof NativeProviderStateIncompatibleError) return error.code;
+  if (nativeTurnStartRefusalMessage(error)) return NATIVE_TURN_START_REFUSED;
   if (findProjectAccessDeniedError(error)) return PROJECT_ACCESS_DENIED;
   if (findSecretProviderAccessDenied(error)) return "permission_denied";
   const gitAuthCode = findGitAuthenticationFailureCode(error);
@@ -2022,6 +2025,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
     const nonRetryablePreflightCode = nonRetryablePreflightFailureCode(err);
+    const turnStartRefusal = nativeTurnStartRefusalMessage(err);
     const failureErrorCode =
       (err instanceof NativeTurnPromptExceedsCommandBoundError ? err.code : null) ??
       nonRetryablePreflightCode ??
@@ -2045,6 +2049,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? describeRefusedExactResume(interruptedExactResume, thrownMessage)
       // A refused /swarm explains itself in one plain sentence (its provider failure); the
       // Runner's command JSON stays in the run's log and recovery history, not in the error.
+      : failureErrorCode === NATIVE_TURN_START_REFUSED && turnStartRefusal ? turnStartRefusal
       : failureErrorCode === ANTIGRAVITY_SWARM_UNAVAILABLE && providerFailure?.message.trim()
         ? redactFailureText(providerFailure.message.trim())
       : !storageUnavailable ? thrownMessage
@@ -2354,15 +2359,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         let taskSessionSaved = false;
         let taskSessionSaveFailure: { error: unknown } | null = null;
         try {
-          // A native run that failed only on a controller's lease or hand-over, before any provider turn, ran nothing in
-          // the task's session. The session the task names stays as it is, whatever this attempt prepared, unless the
-          // run's own wake asked for a fresh session.
-          // A refused crash resume never opened a turn. Re-publishing the pointer
+          // A failed startup leaves the saved session alone unless this wake asked to reset it.
+          // A refused exact resume never opened a turn. Re-publishing the pointer
           // from preparation would undo a concurrent Reset Sessions or a new writer.
-          const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+          // Fork: a system replacement that failed before native selection
+          // cannot publish either an empty pointer or the prior writer's id.
+          const recovery = parseObject(livenessRun.resultJson?.executionRecovery);
+          const unpublishedReplacement = agent.adapterType === "paperclip_runner" && taskSession && !goalCheckpointSession.current
+            && livenessRun.contextSnapshot?.source === "execution.reconciled" && livenessRun.contextSnapshot.forceFreshSession === true
+            && livenessRun.runtimeMode === "legacy" && !livenessRun.nativeSessionId && !livenessRun.sessionIdAfter
+            && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
+          // Fork: a rejected model never wrote the inherited thread or its settings.
+          const sessionUntouched = unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
-            && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
+            && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false));
           // A native run that opened a session keeps that session for the task even when it fails, as completeRun
           // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
           // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was
@@ -2504,7 +2515,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const thrownFailureCause = failureCauseFromError(outerErr, providerFailure);
     // A lost controller lease takes the code below and its own retry, so only a
     // `storage_unavailable` failure carries the storage wait's text.
-    const message = storageUnavailable && !controllerLeaseLost ? storageUnavailableMessage(outerErr) : withoutSqlStatementText(redactCurrentUserText(
+    const turnStartRefusal = nativeTurnStartRefusalMessage(outerErr);
+    const message = storageUnavailable && !controllerLeaseLost ? storageUnavailableMessage(outerErr) : turnStartRefusal ?? withoutSqlStatementText(redactCurrentUserText(
       identityRedactor.redact(outerErr instanceof Error
         ? outerErr.message
         : "Unknown setup failure"),
@@ -2726,6 +2738,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(nonRetryablePreflightCode === PI_MODEL_PROVIDER_REQUIRED && outerErr instanceof HttpError
         ? { modelSelection: { model: parseObject(outerErr.details).model, retryability: "requires_action" } } : {}),
       ...(failureCause ? { failureCause } : {}),
+      // Fork: spend the last resume attempt at the original save deadline, not a second later.
+      ...(setupFailureErrorCode === reusableSandboxResumeFailure?.code && reusableSandboxResumeFailure.retryNotBefore
+        ? { errorFamily: "transient_upstream", retryNotBefore: reusableSandboxResumeFailure.retryNotBefore.toISOString() } : {}),
       ...(repositoryCatalogUnavailable ? { errorFamily: "transient_upstream",
         ...(repositoryCatalogUnavailable.retryAt ? { retryNotBefore: new Date(repositoryCatalogUnavailable.retryAt).toISOString() } : {}),
       } : {}),
