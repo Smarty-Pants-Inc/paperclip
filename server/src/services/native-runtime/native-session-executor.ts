@@ -10746,6 +10746,11 @@ function hasRetiredSessionContinuityBreak(
       rootEntries.some(entry => !NATIVE_SESSION_ROOT_RETIRED_ENTRIES.includes(entry))) {
     return false;
   }
+  return hasRetiredPriorRunArchive(root, execution);
+}
+
+/** True when `continuity-breaks/` archives a retired prior run of this session. */
+function hasRetiredPriorRunArchive(root: string, execution: NativeExecutionInput): boolean {
   const archiveRoot = resolve(root, "continuity-breaks");
   if (!isSafeNativeStateDirectory(archiveRoot)) return false;
   let archiveEntries: string[];
@@ -10763,6 +10768,98 @@ function hasRetiredSessionContinuityBreak(
     }
   }
   return false;
+}
+
+/**
+ * The runner lineage that a continuity break retired. A saved backup of this
+ * session made by another runner instance belongs to that retired lineage: no
+ * restore path accepts it (each verifies the current runner instance), so it
+ * must not hold the fresh runner's untouched session either.
+ */
+export type RetiredRunnerLineage = { normalizedSessionId: string; currentRunnerInstanceIds: readonly string[] };
+
+function retiredRunnerLineage(input: {
+  root: string; execution: NativeExecutionInput; currentRunnerInstanceIds: readonly string[];
+}): RetiredRunnerLineage | undefined {
+  return hasRetiredPriorRunArchive(input.root, input.execution)
+    ? { normalizedSessionId: nativeSessionKey(input.execution), currentRunnerInstanceIds: input.currentRunnerInstanceIds }
+    : undefined;
+}
+
+function harnessBackupHoldsSession(root: string, retiredLineage: RetiredRunnerLineage | undefined): boolean {
+  return harnessBackupCandidates(root).some((candidate) => {
+    const manifestPath = resolve(candidate, "manifest.json");
+    if (!existsSync(manifestPath)) return false;
+    if (!retiredLineage) return true;
+    try {
+      const manifest = record(JSON.parse(readFileSync(manifestPath, "utf8")));
+      const runnerInstanceId = manifest.runnerInstanceId;
+      const retired = manifest.schema === "paperclip.native-harness-backup.v1"
+        && manifest.normalizedSessionId === retiredLineage.normalizedSessionId
+        && typeof runnerInstanceId === "string" && runnerInstanceId.length > 0
+        && !retiredLineage.currentRunnerInstanceIds.includes(runnerInstanceId);
+      return !retired;
+    } catch {
+      return true;
+    }
+  });
+}
+
+export async function resolveResumedIncompleteHarnessRecovery(input: {
+  root: string;
+  backupAvailable: boolean;
+  incompleteReason: string | null | undefined;
+  reusableLeaseConfigured: boolean | undefined;
+  restartableBootstrap: boolean;
+  restoreDurableBackup: () => Promise<void>;
+  takeProvenBootstrapRestart: () => Promise<boolean>;
+  retiredSourceBackupAuthorized: () => Promise<boolean>;
+  claimUntouchedRemoteSession: () => Promise<boolean>;
+  /** Present only after a continuity break retired this session's prior runner. */
+  retiredLineage?: RetiredRunnerLineage;
+}): Promise<"proven_restart" | "restore_retired_source" | "untouched_session" | "fail_closed"> {
+  let resumedBackupAvailable = input.backupAvailable
+    && (input.retiredLineage === undefined || harnessBackupHoldsSession(input.root, input.retiredLineage));
+  if (!resumedBackupAvailable) {
+    // A warm fast path may have skipped eager failover backup prefetch when a
+    // live owner was retained; lazily load any durable backup now that resumed
+    // remote state is incomplete.
+    await input.restoreDurableBackup();
+    resumedBackupAvailable = harnessBackupHoldsSession(input.root, input.retiredLineage);
+  }
+  const provenRestart = input.restartableBootstrap && !resumedBackupAvailable
+    && await input.takeProvenBootstrapRestart();
+  // A resumed allocation that never held this session (for example the created
+  // lease of a run that failed before restoring) takes the backup under the
+  // same retired-or-idle source proof.
+  const restoresRetiredSource = !provenRestart && input.incompleteReason === "unavailable"
+    && resumedBackupAvailable && input.reusableLeaseConfigured === true
+    && await input.retiredSourceBackupAuthorized();
+  if (restoresRetiredSource) return "restore_retired_source";
+  if ((input.incompleteReason !== "unavailable" && !provenRestart) || resumedBackupAvailable
+    || !(await input.claimUntouchedRemoteSession())) {
+    return "fail_closed";
+  }
+  return provenRestart ? "proven_restart" : "untouched_session";
+}
+
+export function shouldFastPathWarmControllerRestore(input: {
+  execution: NativeExecutionInput;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  retiredContinuityBreak: boolean;
+  retainedRunId: string | undefined;
+  existingIdentity: Record<string, unknown> | null;
+}): boolean {
+  if (input.retiredContinuityBreak || !input.retainedRunId) return false;
+  if (input.runnerExecutionTarget?.kind !== "remote") return false;
+  // Require explicit proven sandbox lease reuse for sandbox targets; created,
+  // replacement, or unproven leases still prefetch durable failover backups.
+  if (input.runnerExecutionTarget.transport === "sandbox"
+    && input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome !== "resumed") {
+    return false;
+  }
+  return durableIdentityMatchesSession(input.existingIdentity, input.execution)
+    && input.existingIdentity.runId === input.retainedRunId;
 }
 
 /** Materialize opaque controller state before ordinary warm admission reads it.
@@ -10786,6 +10883,20 @@ async function restoreWarmRunnerdController(input: {
     if (prior?.runId === input.execution.binding.runId) return;
   }
   const retiredContinuityBreak = hasRetiredSessionContinuityBreak(root, input.execution);
+  // Fast-path an active in-memory warm owner reusing a proven resumed sandbox
+  // when the durable identity on disk already matches that owner. Retaining
+  // that owner makes the checkpoint restore steps below no-ops; if a resumed
+  // sandbox later discovers incomplete remote harness state, that path lazily
+  // restores the durable backup before deciding recovery or fail-closed.
+  if (shouldFastPathWarmControllerRestore({
+    execution: input.execution,
+    runnerExecutionTarget: input.runnerExecutionTarget,
+    retiredContinuityBreak,
+    retainedRunId: idleWarmNativeSessionOwnerRunId(input),
+    existingIdentity: readRunnerdDurableIdentity(root),
+  })) {
+    return;
+  }
   if (!retiredContinuityBreak) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
   }
@@ -26141,19 +26252,25 @@ async function createRunnerdBackendWithinSessionClaim(
                       if (unsentAttachPending()) {
                         throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
                       }
-                      const provenRestart = restartableBootstrapState(state) && !backupAvailable
-                        && await moveInterruptedBootstrapSessionAside()
-                        && takeRemoteBootstrapRestartProof(input.execution.binding.runId);
-                      // A resumed allocation that never held this session (for example
-                      // the created lease of a run that failed before restoring) takes
-                      // the backup under the same retired-or-idle source proof.
-                      const restoresRetiredSource = !provenRestart && state.incompleteReason === "unavailable"
-                        && backupAvailable && remoteTarget.reusableLeaseConfigured === true
-                        && await retiredSourceBackupAuthorized();
-                      if (restoresRetiredSource) {
+                      const decision = await resolveResumedIncompleteHarnessRecovery({
+                        root,
+                        backupAvailable,
+                        incompleteReason: state.incompleteReason,
+                        reusableLeaseConfigured: remoteTarget.reusableLeaseConfigured,
+                        restartableBootstrap: restartableBootstrapState(state),
+                        restoreDurableBackup: () => input.restartRecovery && startsInOwnSandbox(remoteTarget)
+                          ? restoreInterruptedStartHarness(input, root) : restoreDurableHarnessForExecution(input.db, input.execution, root),
+                        takeProvenBootstrapRestart: async () =>
+                          await moveInterruptedBootstrapSessionAside()
+                          && takeRemoteBootstrapRestartProof(input.execution.binding.runId),
+                        retiredSourceBackupAuthorized,
+                        claimUntouchedRemoteSession,
+                        retiredLineage: retiredRunnerLineage({ root, execution: input.execution,
+                          currentRunnerInstanceIds: [input.runnerInstanceId, effectiveRunnerInstanceId] }),
+                      });
+                      if (decision === "restore_retired_source") {
                         await restoreBackupIntoResumedSandbox(null);
-                      } else if ((state.incompleteReason !== "unavailable" && !provenRestart) || backupAvailable ||
-                          !(await claimUntouchedRemoteSession())) {
+                      } else if (decision === "fail_closed") {
                         await logMissingHarnessState();
                         throw new Error(`runner_harness_state_mismatch: resumed_${state.incompleteReason}`);
                       }
