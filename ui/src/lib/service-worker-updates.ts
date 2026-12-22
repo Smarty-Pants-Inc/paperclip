@@ -51,9 +51,14 @@ export function startServiceWorkerUpdates(
   let wasControlled = Boolean(container.controller);
   let reloaded = false;
   let reloadPending = false;
+  // Leaving the page hides it too; a reload then would replace the page being opened.
+  let leaving = false;
+  const onPageTransition = (event: Event) => { leaving = event.type === "pagehide"; };
+  documentRef.defaultView?.addEventListener("pagehide", onPageTransition);
+  documentRef.defaultView?.addEventListener("pageshow", onPageTransition);
   const applyUpdate = () => {
     if (reloaded) return;
-    if (documentRef.visibilityState !== "hidden" || options.canReload?.() === false) {
+    if (leaving || documentRef.visibilityState !== "hidden" || options.canReload?.() === false) {
       reloadPending = true;
       return;
     }
@@ -61,15 +66,8 @@ export function startServiceWorkerUpdates(
     reload();
   };
   const onControllerChange = () => {
-    if (!wasControlled) {
-      wasControlled = true;
-      return;
-    }
-    if (documentRef.visibilityState === "hidden") {
-      applyUpdate();
-    } else {
-      reloadPending = true;
-    }
+    if (wasControlled) applyUpdate();
+    wasControlled = true;
   };
   container.addEventListener("controllerchange", onControllerChange);
   const unsubscribeReloadSafety = options.subscribeReloadSafety?.(() => {
@@ -105,6 +103,8 @@ export function startServiceWorkerUpdates(
   return () => {
     container.removeEventListener("controllerchange", onControllerChange);
     documentRef.removeEventListener("visibilitychange", onVisibilityChange);
+    documentRef.defaultView?.removeEventListener("pagehide", onPageTransition);
+    documentRef.defaultView?.removeEventListener("pageshow", onPageTransition);
     clearInterval(intervalId);
     unsubscribeReloadSafety?.();
   };
