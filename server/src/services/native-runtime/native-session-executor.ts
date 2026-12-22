@@ -21750,6 +21750,61 @@ export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'elif test -f "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3" && command -v cmp >/dev/null 2>&1 && cmp -s "$1" "$3"; then rm -f -- "$1"; ' +
   'else exit 1; fi; base64 < "$3"';
 
+// Fork: the launch.prepare archive step is exported for the fork integration
+// test so base and head drive the same function against real files and sh.
+export async function archiveRemoteRunnerAuthorityState(input: {
+  runner: Pick<CommandManagedRuntimeRunner, "execute">;
+  remoteStateDirectory: string;
+  remoteSessionRoot: string;
+  archiveKey: string;
+  priorIdentity?: DurableRecoveryIdentity;
+}): Promise<Record<string, unknown>> {
+  if (!/^[0-9a-f]{24}$/.test(input.archiveKey)) {
+    throw new Error("runner_remote_authority_archive_invalid");
+  }
+  const sourcePath = posix.join(
+    input.remoteStateDirectory,
+    "runner-state.json",
+  );
+  const archiveDirectory = posix.join(
+    input.remoteSessionRoot,
+    "authority-epochs",
+    `epoch-${input.archiveKey}`,
+  );
+  const archivedStatePath = posix.join(
+    archiveDirectory,
+    "runner-state.json",
+  );
+  const result = await input.runner.execute({
+    command: "sh",
+    args: [
+      "-c",
+      REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT,
+      "paperclip-runner-authority-archive",
+      sourcePath,
+      archiveDirectory,
+      archivedStatePath,
+    ],
+    bypassSession: true,
+    timeoutMs: 10_000,
+  });
+  if (result.exitCode !== 0 || result.timedOut) {
+    throw new Error("runner_remote_authority_archive_failed");
+  }
+  try {
+    return record(
+      JSON.parse(
+        Buffer.from(
+          result.stdout.replace(/\s+/g, ""),
+          "base64",
+        ).toString("utf8"),
+      ),
+    );
+  } catch {
+    throw new Error("runner_remote_authority_archive_failed");
+  }
+}
+
 /**
  * A detached remote runnerd has no controller-side stderr. Its stderr goes to
  * this file in its private diagnostics directory instead of /dev/null, so the
@@ -26609,55 +26664,23 @@ async function createRunnerdBackendWithinSessionClaim(
       : undefined;
   const archiveExternalRunnerState =
     remoteCommandRunner && remoteStateDirectory && remoteSessionRoot
-      ? async (archive: { archiveKey: string }) => {
-          if (!/^[0-9a-f]{24}$/.test(archive.archiveKey)) {
-            throw new Error("runner_remote_authority_archive_invalid");
-          }
-          const sourcePath = posix.join(
+      // Fork: delegate to the exported launch.prepare archive step exercised by the fork integration test.
+      ? async (archive: { archiveKey: string; priorIdentity?: DurableRecoveryIdentity }) => {
+          const archivedState = await archiveRemoteRunnerAuthorityState({
+            runner: remoteCommandRunner,
             remoteStateDirectory,
-            "runner-state.json",
-          );
-          const archiveDirectory = posix.join(
+            remoteSessionRoot,
+            archiveKey: archive.archiveKey,
+            priorIdentity: archive.priorIdentity,
+          });
+          // A resumed rotation never prepared the host before this move, so
+          // the launch's host preparation must find the state here.
+          archivedRotationRunnerStatePath = posix.join(
             remoteSessionRoot,
             "authority-epochs",
             `epoch-${archive.archiveKey}`,
-          );
-          const archivedStatePath = posix.join(
-            archiveDirectory,
             "runner-state.json",
           );
-          const result = await remoteCommandRunner.execute({
-            command: "sh",
-            args: [
-              "-c",
-              REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT,
-              "paperclip-runner-authority-archive",
-              sourcePath,
-              archiveDirectory,
-              archivedStatePath,
-            ],
-            bypassSession: true,
-            timeoutMs: 10_000,
-          });
-          if (result.exitCode !== 0 || result.timedOut) {
-            throw new Error("runner_remote_authority_archive_failed");
-          }
-          let archivedState: Record<string, unknown>;
-          try {
-            archivedState = record(
-              JSON.parse(
-                Buffer.from(
-                  result.stdout.replace(/\s+/g, ""),
-                  "base64",
-                ).toString("utf8"),
-              ),
-            );
-          } catch {
-            throw new Error("runner_remote_authority_archive_failed");
-          }
-          // A resumed rotation never prepared the host before this move, so
-          // the launch's host preparation must find the state here.
-          archivedRotationRunnerStatePath = archivedStatePath;
           return archivedState;
         }
       : undefined;

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { expect } from "vitest";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
-import { REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT } from "./native-session-executor.js";
+import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { registerNativeRunnerCheckpoint, loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
@@ -41,14 +41,18 @@ describeEmbeddedPostgres("Pi authority rotation with a retained Runner", () => {
       archiveExternalRunnerState: async ({ archiveKey, priorIdentity }) => {
         const rotation = { source: priorIdentity.runId, next: execution.binding.runId, key: archiveKey, code: "ok" };
         rotations.push(rotation);
-        const destination = epoch(box, archiveKey);
-        const result = spawnSync("sh", ["-c", REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT, "paperclip-runner-authority-archive",
-          state(runner), destination, state(destination)], { encoding: "utf8", timeout: 10_000 });
-        if (result.status !== 0) {
-          rotation.code = "runner_remote_authority_archive_failed";
-          throw new Error(rotation.code);
+        try {
+          return await archiveRemoteRunnerAuthorityState({ archiveKey, priorIdentity, remoteSessionRoot: box,
+            remoteStateDirectory: runner, runner: { execute: async ({ command, args, timeoutMs }) => {
+              const result = spawnSync(command, args ?? [], { encoding: "utf8", timeout: timeoutMs });
+              if (result.error) throw result.error;
+              return { exitCode: result.status, signal: result.signal, timedOut: false, stdout: result.stdout,
+                stderr: result.stderr, pid: result.pid, startedAt: null };
+            } } });
+        } catch (error) {
+          rotation.code = (error as Error).message;
+          throw error;
         }
-        return JSON.parse(Buffer.from(result.stdout, "base64").toString("utf8"));
       },
     };
   });
