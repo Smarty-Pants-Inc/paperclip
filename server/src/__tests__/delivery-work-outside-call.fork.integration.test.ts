@@ -60,16 +60,28 @@ async function startRelay(databaseUrl: string, seen: ReturnType<typeof arrivals>
     let held: Buffer[] | undefined;
     const close = () => { client.destroy(); target.destroy(); };
     for (const socket of [client, target]) { sockets.add(socket); socket.on("error", close); socket.on("close", () => { sockets.delete(socket); close(); }); }
+    // Only whole protocol messages go on: TCP may cut a statement anywhere, so the text to hold is looked for in a
+    // complete message. The first message of a connection has no type byte.
+    let unread = Buffer.alloc(0);
+    let started = false;
     client.on("data", chunk => {
-      if (held) { held.push(chunk); return; }
-      if (holdNext && chunk.includes(holdNext.marker)) {
-        const buffered = held = [chunk];
-        const { armed } = holdNext;
-        holdNext = undefined;
-        armed.resolve({ release() { held = undefined; for (const pending of buffered) forward(pending); } });
-        return;
+      unread = Buffer.concat([unread, chunk]);
+      for (;;) {
+        const type = started ? 1 : 0;
+        if (unread.length < type + 4) return;
+        const size = type + unread.readInt32BE(type);
+        if (unread.length < size) return;
+        const message = unread.subarray(0, size);
+        unread = unread.subarray(size);
+        started = true;
+        if (held) held.push(message);
+        else if (holdNext && message.includes(holdNext.marker)) {
+          const buffered = held = [message];
+          const { armed } = holdNext;
+          holdNext = undefined;
+          armed.resolve({ release() { held = undefined; for (const pending of buffered) forward(pending); } });
+        } else forward(message);
       }
-      forward(chunk);
     });
     target.on("data", chunk => client.write(chunk));
   });
