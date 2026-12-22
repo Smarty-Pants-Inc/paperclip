@@ -1,9 +1,10 @@
 /**
  * The `onepassword` secrets provider against a real 1Password account, through the server's real HTTP routes and a
- * real database. It runs only with `PAPERCLIP_ONEPASSWORD_LIVE=1`. From the repository root:
+ * real database. It runs only with `PAPERCLIP_ONEPASSWORD_LIVE=1`. `PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN` (the service
+ * account token) must already be in the environment, put there by a secret store; it is never typed into a command.
+ * From the repository root:
  *
  *   PAPERCLIP_ONEPASSWORD_LIVE=1 \
- *   PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN=<service account token> \
  *   PAPERCLIP_ONEPASSWORD_LIVE_VAULT_ID=<26-character id of a vault the token can read and write> \
  *   pnpm --filter @paperclipai/server exec vitest run src/__tests__/onepassword-secrets-provider.live.integration.test.ts
  *

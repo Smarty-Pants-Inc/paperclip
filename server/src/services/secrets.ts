@@ -3221,7 +3221,7 @@ function createSecretService(db: Db | DbTransaction) {
       };
       const prepared = prepareOnePasswordPointerVersion(verifiedIds);
       const { name, key } = onePasswordPointerIdentity(verifiedIds);
-      const sameName = await getByName(companyId, name);
+      const sameName = await getByNameUncached(companyId, name);
       if (sameName && !(sameName.provider === ONEPASSWORD_PROVIDER_ID && sameName.externalRef === prepared.externalRef)) {
         throw conflict(`Secret already exists: ${name}`);
       }
