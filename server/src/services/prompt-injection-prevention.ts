@@ -290,9 +290,23 @@ export function promptInjectionPreventionService(db: Db, options: {
     options: { completeContext?: () => Promise<PromptInjectionContext> } = {}): Promise<PromptInjectionModelOutcome & { usage?: DecisionUsage }> {
     signal?.throwIfAborted();
     const prompt = promptInjectionInput(content, { name: context.toolName, type: context.toolType });
-    let selected: Awaited<ReturnType<typeof resolve>>;
-    try { selected = await resolve(context, db, false, options.completeContext); context = selected.context; }
-    catch (error) { const reason = unavailableReason(error); if (reason) return { status: "unavailable", reason }; throw error; }
+    const selected = await resolve(context, db, false, options.completeContext).catch((error: unknown) => {
+      const reason = unavailableReason(error);
+      if (reason) return reason;
+      throw error;
+    });
+    // Checks that are off or not set up change nothing for the caller, stopped or not.
+    if (selected === "disabled" || selected === "not_configured") return { status: "unavailable", reason: selected };
+    const outcome = typeof selected === "string" ? { status: "unavailable" as const, reason: selected }
+      : await check(selected, prompt, signal);
+    // Every other outcome comes after a wait in which the caller may have stopped. Then no answer reaches it, by the patterns either.
+    signal?.throwIfAborted();
+    return outcome;
+  }
+  /** One check on a usable selection. `classify` ends it as stopped when its caller has stopped. In here an abort can only
+   * prevent the hold: once the hold is committed, it must be settled before anything throws. */
+  async function check(selected: Awaited<ReturnType<typeof resolve>>, prompt: string, signal?: AbortSignal): ReturnType<typeof classify> {
+    const { context } = selected;
     if (!promptInjectionRequestFits(prompt, selected.config.model)) return { status: "unavailable", reason: "input_too_large" };
     // Settings samples bypass the pause. Only a passing pair on the same selection clears it.
     const pauseKey = pauseKeyFor(context.companyId, selected.config);
@@ -379,7 +393,6 @@ export function promptInjectionPreventionService(db: Db, options: {
     // A stopped caller says nothing about the connection.
     if (!signal?.aborted) recordPromptInjectionOutcome(pauseKey, outcome, context.source);
     await settle(invocation, outcome, selected.connection.metadata);
-    signal?.throwIfAborted();
     const { inputTokens, outputTokens, costCents, costStatus } = outcome.receipt;
     const usage = { inputTokens, outputTokens, costCents, costStatus };
     return outcome.verdict ? { status: "classified", ...outcome.verdict, model: invocation.model,

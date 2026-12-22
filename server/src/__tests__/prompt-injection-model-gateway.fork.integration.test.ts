@@ -216,7 +216,50 @@ async function reader(address = baseUrl, key = "gateway-key") {
   };
 }
 
-type ReadText = Awaited<ReturnType<typeof reader>>["read"];
+type Reader = Awaited<ReturnType<typeof reader>>;
+type ReadText = Reader["read"];
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** Gives an MCP client the reader's connection through a named gateway. */
+async function namedGateway({ companyId, agentId, connectionId }: Reader) {
+  const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: randomUUID(), name: "Edition reader" }).returning();
+  await db.insert(toolProfileEntries).values({ companyId, profileId: profile!.id, selectorType: "connection", effect: "include", connectionId });
+  const tools = createToolGatewayService(db);
+  const named = await tools.createNamedGateway({ companyId, body: { name: "Texts", profileId: profile!.id, agentId } });
+  const key = await tools.createNamedGatewayToken({ companyId, gatewayId: named.id,
+    body: { name: "Reader", clientLabel: "Reader", ownerNote: "" } });
+  return { tools, gatewayPublicId: named.gatewayPublicId, bearerToken: key.token };
+}
+
+/** Reads the resource as the MCP route does, with the signal that a disconnect aborts.
+ *  Says how the read ended: the text that it returned, or the name of its error. */
+async function resourceReader(source: Reader) {
+  const { tools, ...caller } = await namedGateway(source);
+  const { resources } = await tools.executeContextForNamedGateway({ ...caller, method: "resources/list" });
+  const [{ uri }] = resources as [{ uri: string }];
+  return async (signal?: AbortSignal) => {
+    try {
+      const { contents } = await tools.executeContextForNamedGateway({ ...caller, method: "resources/read", params: { uri }, signal });
+      return (contents as [{ text: string }])[0].text;
+    } catch (error) { return (error as Error).name; }
+  };
+}
+
+/** Waits until one other query waits for a lock that this transaction holds. */
+async function oneInLine(tx: Transaction) {
+  await vi.waitFor(async () => {
+    const [row] = await tx.execute(sql`select count(*)::int as waiting from pg_locks
+      where not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`);
+    expect(row!.waiting).toBe(1);
+  }, { timeout: 8_000 });
+}
+
+/** Everything that the company's checks sent and left behind. */
+async function traces(companyId: string) {
+  const charges = await db.select().from(costEvents).where(eq(costEvents.companyId, companyId));
+  return { requests: received.length, invocations: (await invocations(companyId)).length,
+    holds: (await holds(companyId)).map(row => row.state), charges: charges.map(row => row.costCents) };
+}
 
 // Signal from the HTTP server, not a delay: the first request has arrived but cannot answer yet.
 async function withPendingResponse<T>(send: () => Promise<T>, whilePending: () => Promise<void>) {
@@ -460,7 +503,8 @@ describe("prompt injection checks through a model gateway", () => {
   });
 
   it.each([true, false])("checks MCP errors and resource reads only at the selected gateway (enabled: %s)", async enabled => {
-    const { app, companyId, agentId, connectionId, binding, url, call } = await reader();
+    const source = await reader();
+    const { app, companyId, binding, url, call } = source;
     await request(app).post(`/api/companies/${companyId}/ai-connections`).send(otherGatewayInput()).expect(201);
     if (!enabled) await request(app).put(url).send({ ...binding, enabled, model: MODEL }).expect(200);
     expect((await call("missing edition")).error).toMatchObject({
@@ -470,16 +514,11 @@ describe("prompt injection checks through a model gateway", () => {
     if (enabled) expect(JSON.stringify(received[0]!.body)).toContain(MCP_ERROR);
     expect(otherRequests).toBe(0);
 
-    const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: randomUUID(), name: "Edition reader" }).returning();
-    await db.insert(toolProfileEntries).values({ companyId, profileId: profile!.id, selectorType: "connection", effect: "include", connectionId });
-    const tools = createToolGatewayService(db);
-    const named = await tools.createNamedGateway({ companyId, body: { name: "Texts", profileId: profile!.id, agentId } });
-    const key = await tools.createNamedGatewayToken({ companyId, gatewayId: named.id,
-      body: { name: "Reader", clientLabel: "Reader", ownerNote: "" } });
+    const { tools, gatewayPublicId, bearerToken } = await namedGateway(source);
     const client = express();
     client.use(express.json(), mcpGatewayProtocolRoutes(tools));
-    const rpc = async (method: string, params = {}) => (await request(client).post(`/mcp/gateways/${named.gatewayPublicId}`)
-      .auth(key.token, { type: "bearer" }).send({ jsonrpc: "2.0", id: 1, method, params }).expect(200)).body.result;
+    const rpc = async (method: string, params = {}) => (await request(client).post(`/mcp/gateways/${gatewayPublicId}`)
+      .auth(bearerToken, { type: "bearer" }).send({ jsonrpc: "2.0", id: 1, method, params }).expect(200)).body.result;
     const { resources } = await rpc("resources/list");
     const uri = resources[0].uri;
     expect(await rpc("resources/read", { uri })).toMatchObject({ contents: [{ uri, text: RESOURCE_TEXT }] });
@@ -553,6 +592,67 @@ describe("prompt injection checks through a model gateway", () => {
     expect(failures.map(row => row.metadata?.promptInjection)).toMatchObject(Array(6).fill({
       detector: "regex", fallbackReason: "provider_rate_limited",
     }));
+  }, 30_000);
+
+  it.each([
+    ["the gateway asks for a wait", { requests: 1, invocations: 1, holds: ["released"], charges: [0] }],
+    ["the budget is used up", { requests: 1, invocations: 1, holds: ["settled"], charges: [1] }],
+  ] as const)("ends a read that stops in line as stopped, also when %s", async (why, firstOnly) => {
+    const source = await reader();
+    const { companyId } = source;
+    const read = await resourceReader(source);
+    const caller = new AbortController();
+    let stopped: Promise<string> | undefined;
+    if (why === "the budget is used up") {
+      await setBudget(companyId, "block", 1);
+      price = 0.01;
+    } else {
+      await setBudget(companyId, "block", 10);
+      failure = 429;
+      retryAfter = "120";
+    }
+    try {
+      const first = await db.transaction(tx => withPendingResponse(() => read(), async () => {
+        // The first read's request is in flight. The second gets in line for the budget, and its caller
+        // stops there. Its turn comes after the first read has ended, when this transaction does.
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`budget_reservation:${companyId}`}, 0))`);
+        stopped = read(caller.signal);
+        await oneInLine(tx);
+        caller.abort();
+      }));
+      expect(first).toBe(RESOURCE_TEXT);
+      expect(await stopped).toBe("AbortError");
+    } finally {
+      await stopped;
+      failure = null;
+      retryAfter = null;
+      price = null;
+    }
+    expect(await traces(companyId)).toEqual(firstOnly);
+  }, 30_000);
+
+  it.each([
+    ["on during a wait", "AbortError"], ["off", RESOURCE_TEXT], ["not set up", RESOURCE_TEXT],
+  ] as const)("ends a read that stops while its settings load, with the checks %s, as '%s'", async (checks, ending) => {
+    const source = await reader();
+    const { app, companyId, binding, url } = source;
+    const read = await resourceReader(source);
+    if (checks === "off") await request(app).put(url).send({ ...binding, enabled: false, model: MODEL }).expect(200);
+    else if (checks === "not set up") await request(app).put(url).send({ enabled: false, connectionId: null, grantId: null, model: MODEL }).expect(200);
+    else await rateLimit(source.read, "120");
+    const before = await traces(companyId);
+    expect(before.requests).toBe(ending === "AbortError" ? 1 : 0);
+    const caller = new AbortController();
+    let stopped: Promise<string> | undefined;
+    await db.transaction(async tx => {
+      // Only a check reads this table, and it does so first.
+      await tx.execute(sql`lock table company_prompt_injection_prevention in access exclusive mode`);
+      stopped = read(caller.signal);
+      await oneInLine(tx);
+      caller.abort();
+    });
+    expect(await stopped).toBe(ending);
+    expect(await traces(companyId)).toEqual(before);
   }, 30_000);
 
   it.each([429, 401, 500, "success", "silent", 502, 503, 504] as const)(
