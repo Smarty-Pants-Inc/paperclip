@@ -655,6 +655,8 @@ export interface IssueBlockerStalledWakeContext {
     ownerType: string;
     nextAction: string;
   };
+  // Fork: set when this wake is the one-shot notice that a blocker was cancelled.
+  cancelledBlocker?: { cancelledAt: string | null };
 }
 
 export interface IssueRecoveryAction {

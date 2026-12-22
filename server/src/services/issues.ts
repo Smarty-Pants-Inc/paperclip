@@ -4424,13 +4424,21 @@ export type PreloadedBlockerAttentionFacts = {
     companyId: string;
     status: string;
     recoveryActionId?: string | null;
+    // Fork: preloaded cancelled-blocker wake facts.
+    issueId?: string | null;
+    cancelledBlockerKind?: string | null;
+    stalledIssueId?: string | null;
   }[];
   activeWakes?: readonly {
     companyId: string;
     status: string;
     runId: string | null;
     payloadIssueId?: string | null;
+    issueId?: string | null;
     recoveryActionId?: string | null;
+    // Fork: preloaded cancelled-blocker wake facts.
+    cancelledBlockerKind?: string | null;
+    stalledIssueId?: string | null;
   }[];
   pendingInteractions?: readonly {
     companyId: string;
@@ -5285,6 +5293,85 @@ export async function preloadBlockerAttentionGraph(
   return edges === null ? { status: "capped" } : { status: "loaded", edges };
 }
 
+/** Fork: live cancellation wakes (`issue_blocker_stalled`, blocker_cancelled) keyed by waiter issue. */
+async function readLiveCancelledBlockerWakes(dbOrTx: any, companyId: string, waiterIssueIds: string[]) {
+  const live = new Map<string, Set<string>>();
+  if (waiterIssueIds.length === 0) return live;
+  const add = (issueId: string | null, blockerId: string | null) => {
+    if (!issueId || !blockerId) return;
+    const set = live.get(issueId) ?? new Set<string>();
+    set.add(blockerId);
+    live.set(issueId, set);
+  };
+  const [wakeRows, runRows] = await Promise.all([
+    dbOrTx.select({
+      issueId: sql<string | null>`coalesce(
+        ${agentWakeupRequests.payload} ->> 'issueId',
+        ${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId'
+      )`,
+      blockerId: sql<string | null>`coalesce(
+        ${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,blockerStall,stalledIssueId}',
+        ${agentWakeupRequests.payload} ->> 'stalledIssueId'
+      )`,
+    }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId),
+      activeWakeupRequestStatusCondition(),
+      sql`coalesce(
+        ${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,blockerStall,recoveryAction,kind}',
+        ${agentWakeupRequests.payload} #>> '{recoveryAction,kind}'
+      ) = 'blocker_cancelled'`,
+      or(
+        inArray(sql<string>`${agentWakeupRequests.payload} ->> 'issueId'`, waiterIssueIds),
+        inArray(sql<string>`${agentWakeupRequests.payload} -> '_paperclipWakeContext' ->> 'issueId'`, waiterIssueIds),
+      ),
+    )),
+    dbOrTx.select({
+      issueId: sql<string | null>`coalesce(
+        ${heartbeatRuns.contextSnapshot} ->> 'issueId',
+        ${heartbeatRuns.contextSnapshot} ->> 'taskId'
+      )`,
+      blockerId: sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{blockerStall,stalledIssueId}'`,
+    }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId),
+      inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+      sql`${heartbeatRuns.contextSnapshot} #>> '{blockerStall,recoveryAction,kind}' = 'blocker_cancelled'`,
+      or(
+        inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`, waiterIssueIds),
+        inArray(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'taskId'`, waiterIssueIds),
+      ),
+    )),
+  ]);
+  for (const row of [...wakeRows, ...runRows]) add(row.issueId, row.blockerId);
+  return live;
+}
+
+// Fork: derive live cancelled-blocker wakes from preloaded liveness facts without an extra query.
+function liveCancelledBlockerWakesFromPreloaded(
+  preloaded: PreloadedBlockerAttentionFacts,
+  companyId: string,
+) {
+  const live = new Map<string, Set<string>>();
+  const add = (issueId: string | null | undefined, blockerId: string | null | undefined) => {
+    if (!issueId || !blockerId) return;
+    const set = live.get(issueId) ?? new Set<string>();
+    set.add(blockerId);
+    live.set(issueId, set);
+  };
+  for (const row of preloaded.activeWakes ?? []) {
+    if (row.companyId !== companyId) continue;
+    if (row.status !== "queued" && row.status !== "claimed" && row.status !== "deferred_issue_execution") continue;
+    if (row.cancelledBlockerKind !== "blocker_cancelled") continue;
+    add(row.issueId ?? row.payloadIssueId, row.stalledIssueId);
+  }
+  for (const row of preloaded.activeRuns ?? []) {
+    if (row.companyId !== companyId) continue;
+    if (row.status !== "queued" && row.status !== "running") continue;
+    if (row.cancelledBlockerKind !== "blocker_cancelled") continue;
+    add(row.issueId, row.stalledIssueId);
+  }
+  return live;
+}
+
 async function readIssueBlockerAttentionBatch(
   dbOrTx: any,
   companyId: string,
@@ -6107,6 +6194,7 @@ async function readIssueBlockerAttentionBatch(
     nodeId: string,
     seen: Set<string>,
     truncated: boolean,
+    waiterIssueId: string,
   ): PathClassification => {
     const sample = blockerSampleIdentifier(nodesById.get(nodeId));
     if (truncated || seen.has(nodeId)) {
@@ -6182,6 +6270,15 @@ async function readIssueBlockerAttentionBatch(
       };
     }
     if (node.status === "cancelled") {
+      // Fork: while the cancellation wake is queued or running, no card.
+      if (liveCancelledBlockerWakes.get(waiterIssueId)?.has(node.id)) {
+        return {
+          covered: true,
+          stalled: false,
+          sampleBlockerIdentifier: nodeSample,
+          sampleStalledBlockerIdentifier: null,
+        };
+      }
       return {
         covered: false,
         stalled: false,
@@ -6211,7 +6308,7 @@ async function readIssueBlockerAttentionBatch(
       const nextSeen = new Set(seen);
       nextSeen.add(nodeId);
       const classified = downstream.map((edge) =>
-        classifyPath(edge.blockerIssueId, nextSeen, truncated),
+        classifyPath(edge.blockerIssueId, nextSeen, truncated, waiterIssueId),
       );
       const stalledChild = classified.find(
         (result) => result.stalled || result.sampleStalledBlockerIdentifier,
@@ -6309,6 +6406,13 @@ async function readIssueBlockerAttentionBatch(
     });
   };
 
+  // Fork: use the already-preloaded wake facts when present so the fast path stays one SQL query.
+  const liveCancelledBlockerWakes = options?.preloaded?.activeWakes !== undefined
+    ? liveCancelledBlockerWakesFromPreloaded(options.preloaded, companyId)
+    : await readLiveCancelledBlockerWakes(
+        dbOrTx, companyId, admittedRoots.map((root) => root.id),
+      );
+
   const issueIdForSample = (sample: string | null | undefined) => {
     if (!sample) return null;
     for (const node of nodesById.values()) {
@@ -6352,7 +6456,7 @@ async function readIssueBlockerAttentionBatch(
 
     const classified = topLevelEdges.map((edge) => ({
       edge,
-      result: classifyPath(edge.blockerIssueId, new Set([root.id]), traversal.truncated),
+      result: classifyPath(edge.blockerIssueId, new Set([root.id]), traversal.truncated, root.id),
     }));
     const coveredBlockerCount = classified.filter(
       (entry) => entry.result.covered,
@@ -7346,6 +7450,8 @@ async function listIssueBlockedInboxAttentionMap(
             )`,
             agentId: heartbeatRuns.agentId,
             status: heartbeatRuns.status,
+            cancelledBlockerId: sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{blockerStall,stalledIssueId}'`,
+            cancelledBlockerWake: sql<boolean>`${heartbeatRuns.contextSnapshot} #>> '{blockerStall,recoveryAction,kind}' = 'blocker_cancelled'`,
           })
           .from(heartbeatRuns)
           .where(
@@ -7376,6 +7482,14 @@ async function listIssueBlockedInboxAttentionMap(
             )`,
             agentId: agentWakeupRequests.agentId,
             status: agentWakeupRequests.status,
+            cancelledBlockerId: sql<string | null>`coalesce(
+              ${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,blockerStall,stalledIssueId}',
+              ${agentWakeupRequests.payload} ->> 'stalledIssueId'
+            )`,
+            cancelledBlockerWake: sql<boolean>`coalesce(
+              ${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,blockerStall,recoveryAction,kind}',
+              ${agentWakeupRequests.payload} #>> '{recoveryAction,kind}'
+            ) = 'blocker_cancelled'`,
           })
           .from(agentWakeupRequests)
           .where(
@@ -7409,6 +7523,8 @@ async function listIssueBlockedInboxAttentionMap(
             )`,
             agentId: heartbeatRuns.agentId,
             status: heartbeatRuns.status,
+            cancelledBlockerId: sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{blockerStall,stalledIssueId}'`,
+            cancelledBlockerWake: sql<boolean>`${heartbeatRuns.contextSnapshot} #>> '{blockerStall,recoveryAction,kind}' = 'blocker_cancelled'`,
           })
           .from(heartbeatRuns)
           .where(
@@ -7570,6 +7686,12 @@ async function listIssueBlockedInboxAttentionMap(
           ]
         : [],
     ),
+    cancelledBlockerWakes: [
+      ...(wakeRows as Array<{ companyId: string; issueId: string | null; cancelledBlockerId: string | null; cancelledBlockerWake: boolean }>),
+      ...(activeRunRows as Array<{ companyId: string; issueId: string | null; cancelledBlockerId: string | null; cancelledBlockerWake: boolean }>),
+      ...(scheduledRetryRows as Array<{ companyId: string; issueId: string | null; cancelledBlockerId: string | null; cancelledBlockerWake: boolean }>),
+    ].flatMap((row) => row.issueId && row.cancelledBlockerId && row.cancelledBlockerWake
+      ? [{ companyId: row.companyId, issueId: row.issueId, blockerIssueId: row.cancelledBlockerId }] : []),
     queuedWakeRequests: [
       ...(wakeRows as Array<{
         companyId: string;
