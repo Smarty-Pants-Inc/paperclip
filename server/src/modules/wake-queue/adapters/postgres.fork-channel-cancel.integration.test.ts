@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints,
   chatExternalPrincipals, chatMessageLinks, companies, completionContracts,
@@ -21,6 +21,7 @@ import { finalizeNativeRun } from "../../../services/native-runtime/native-run-f
 import { PaperclipControlPlanePort } from "../../../services/native-runtime/paperclip-control-plane-port.js";
 import { readChatControlRecoveryStop } from "../../../services/chat-control-recovery-stop.js";
 import { cancellationResultJson } from "../../../services/run-cancellation.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../../services/execution-recovery-resolution.js";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT,
   CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../../vendor/paperclip-runner/testing.js";
 
@@ -36,14 +37,16 @@ describe("release after a native channel run ends", () => {
   afterAll(async () => { await heartbeat?.drainActiveRunExecutions(); });
 
   async function complete(source: "review" | "message" | "automation" | "retry" | "unlinked" | "mixed",
-    end: "cancelled" | "stop" | "failed" | "personStop" | "requested" = "cancelled",
+    end: "cancelled" | "stop" | "failed" | "personStop" | "requested" | "detached" | "no checkpoint" | "partial checkpoint" = "cancelled",
     bot?: Awaited<ReturnType<typeof reviewBotFixture>>) {
     const { companyId, assignedAgentId: agentId } = bot ?? await h.seedCompany();
     const userId = "owner-user", issueId = randomUUID();
     const runId = randomUUID(), contractId = randomUUID(), wakeId = randomUUID(), commentId = randomUUID();
     const now = new Date();
     await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
-    await db.update(agents).set({ status: "running", adapterType: "process",
+    const cut = end === "detached" || end === "no checkpoint" || end === "partial checkpoint";
+    await db.update(agents).set({ status: "running", adapterType: cut ? "paperclip_runner" : "process",
+      ...(cut && { adapterConfig: { provider: "pi_rpc", model: "example/model" } }),
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } }).where(eq(agents.id, agentId));
     // Occupy the only dispatch slot with unrelated work so the real release leaves its successor queued.
     await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: now });
@@ -106,6 +109,7 @@ describe("release after a native channel run ends", () => {
       canonicalSha256: contractId, createdByActorType: "system", createdByActorId: "test" });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, responsibleUserId: userId,
       wakeupRequestId: wakeId, status: "running", runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: runId,
+      ...(cut && { driverKind: "pi_rpc" }),
       runnerInstanceId: contractId, completionContractId: contractId, completionContractSha256: contractId, startedAt: now,
       contextSnapshot: { issueId, ...(source === "automation" ? {} : { source: "chat:github", chatConversationId: conversationId, wakeCommentId: commentId }) },
     });
@@ -119,9 +123,9 @@ describe("release after a native channel run ends", () => {
       completionContractId: contractId, completionContractSha256: contractId, sourceInstanceId: contractId, controlPlaneSourceInstanceId: randomUUID() });
     await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity: { companyId, issueId, agentId, runId, sessionId: runId }, sourceInstanceId: contractId });
     await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, callerResultId: randomUUID(),
-      terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: end === "failed" ? "failed" : "interrupted",
+      terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: end === "failed" ? "failed" : cut ? "cancelled" : "interrupted",
         runTerminalState: end === "failed" ? "failed" : "cancelled" } });
-    if (end !== "failed") {
+    if (end !== "failed" && end !== "detached") {
       const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const resultJson = cancellationResultJson(current!, "cancelled", end === "stop"
         ? { cancelledByActorType: "user", cancelledByUserId: userId }
@@ -131,6 +135,10 @@ describe("release after a native channel run ends", () => {
       if (end === "requested") resultJson!.cancellation = { ...resultJson!.cancellation as object, expected: true };
       await db.update(heartbeatRuns).set({ resultJson, errorCode: "cancelled" }).where(eq(heartbeatRuns.id, runId));
     }
+    if (end === "partial checkpoint") await db.update(heartbeatRuns).set({ runnerProfileJson: sql`
+      coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ sessionCheckpoint: {
+        identity: { companyId, issueId, agentId, runId, sessionId: runId }, sessionId: randomUUID(), driverKind: "pi_rpc",
+      } })}::jsonb` }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
     await db.insert(workspaceOperations).values({ companyId, heartbeatRunId: runId, issueId, phase: "workspace_finalize", status: "succeeded" });
     if (end === "failed") {
       // Live heartbeat dispatches the status retry immediately after finalization.
@@ -160,6 +168,41 @@ describe("release after a native channel run ends", () => {
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
     return { companyId, agentId, issueId, runId, wakeId, commentId, decision, task, holds, cards, successors };
   }
+
+  afterEach(() => { vi.unstubAllEnvs(); });
+  it("a stored Pi checkpoint missing its provider id is held rather than treated as absent", async () => {
+    vi.stubEnv("PAPERCLIP_PI_CUT_CONTINUATION", "on");
+    const f = await complete("automation", "partial checkpoint");
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = await db.select({ fresh: sql`${heartbeatRuns.contextSnapshot}->'forceFreshSession'` }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.retryOfRunId, f.runId)));
+    expect.soft(successors).toEqual([]);
+    expect(f.holds).toMatchObject([{ ownerType: "board" }]);
+    expect(f.cards).toHaveLength(1);
+  });
+
+  it.each(["detached", "no checkpoint"] as const)("a finalizer with no saved Pi checkpoint: %s", async end => {
+    vi.stubEnv("PAPERCLIP_PI_CUT_CONTINUATION", "on");
+    const f = await complete("automation", end);
+    expect(f.decision?.reasonCode).toBe("cancellation_run_only");
+    const [source] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+    expect(source?.status).toBe("cancelled");
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.retryOfRunId, f.runId)));
+    if (end === "detached") {
+      expect(source?.resultJson?.cancellation).toBeUndefined();
+      expect(source?.errorCode).toBeNull();
+      expect(f.holds).toMatchObject([{ ownerType: "board" }]);
+      expect(successors).toEqual([]);
+    } else {
+      expect(f.holds).toMatchObject([{ ownerType: "system" }]);
+      expect(successors).toMatchObject([{ status: "queued", contextSnapshot: { forceFreshSession: true,
+        crashStatusVersion: f.task!.statusVersion, piCutDecisionId: f.decision!.id } }]);
+    }
+  });
 
   it.each(["review", "automation"] as const)("continues an unexpected cancellation from %s", async source => {
     const f = await complete(source);

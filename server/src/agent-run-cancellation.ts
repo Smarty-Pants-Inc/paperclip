@@ -1,5 +1,5 @@
-import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { forbidden } from "./errors.js";
 
 /** Stop revokes write authority before waiting for the executor to settle.
@@ -19,6 +19,22 @@ export const FRESH_CONTINUATION_SUPERSEDED_KEY = "freshContinuationSupersededAt"
 
 export function agentRunSupersededByFreshContinuation(run: { resultJson?: Record<string, unknown> | null } | null | undefined) {
   return typeof run?.resultJson?.[FRESH_CONTINUATION_SUPERSEDED_KEY] === "string";
+}
+
+// Fork: cancelled already revokes writes. Keep the source checkpoint fenced
+// by the watchdog's settlement, including after delivery or invalidation,
+// without adding anything to the completed run's result.
+export function freshContinuationSupersededSql() {
+  return sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)
+    or case when ${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.driverKind} = 'pi_rpc' then exists (
+      select 1 from ${issueRecoveryActions} cut
+      where cut.company_id = ${heartbeatRuns}.company_id and cut.source_issue_id = ${heartbeatRuns}.native_issue_id
+        and cut.return_owner_agent_id = ${heartbeatRuns}.agent_id and cut.kind = 'active_run_watchdog'
+        and cut.evidence->>'runId' = ${heartbeatRuns}.id::text and cut.evidence->>'piCutDecisionId' is not null
+        and cut.evidence#>>'{freshContinuationSettlement,sourceRunId}' = ${heartbeatRuns}.id::text
+        and cut.evidence#>>'{freshContinuationSettlement,decision}' = 'continue_in_fresh_run'
+        and cut.evidence->>'continuationDelivery' is not null
+    ) else false end`;
 }
 
 /** The caller must supply its write transaction, so Stop and commit serialize. */

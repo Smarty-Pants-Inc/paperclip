@@ -42,7 +42,8 @@ import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-r
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-runtime/native-recovery-wait-codes.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
-import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { unrequestedPiCut, piCheckpointSession, piCutStatusAuthor, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { hasNewerIssueRun } from "../../../services/native-runtime/native-run-ownership.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -51,7 +52,7 @@ import {
 } from "../../../services/pre-provider-input-carry.js";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
-import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
+import { agentRunSupersededByFreshContinuation, freshContinuationSupersededSql } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
@@ -1384,8 +1385,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
   if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;
-  // A committed task decision stands. A cancellation receipt alone still needs explicit new input.
-  const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx) }).from(nativeRunFinalizations)
+  // A committed task decision stands. A run-only cancellation did not decide the task.
+  const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx), decisionId: nativeRunFinalizations.decisionId }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),
       eq(nativeRunFinalizations.phase, "committed")));
   if (committed && !committed.runOnly) return false;
@@ -1432,6 +1433,46 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       ),
     )
     .limit(1);
+  // Fork: a cancelled Pi turn that nobody asked to stop leaves its own continuation,
+  // not a board block. A control's mark wins even if its terminal also says unknown.
+  const binding = { companyId: issue.companyId, issueId: issue.id, agentId: run.agentId, runId: run.id };
+  const cut = committed?.decisionId && await unrequestedPiCut(tx, run, issue.id, committed.decisionId);
+  const after = run.resultJson?.statusVersionAfter, dispatched = run.resultJson?.piDispatchStatusVersion;
+  // Only positive evidence that another decision won can retire the request silently.
+  // An unchanged parked task or a missing version still needs the visible hold below.
+  if (cut && (existing.length || issue.assigneeUserId || await hasNewerIssueRun(tx, binding))) return true;
+  let canContinue = issue.status === "in_progress" && issue.statusVersion === after;
+  if (cut && typeof after === "number") {
+    if (issue.statusVersion > after) return true;
+    if (typeof dispatched === "number" && issue.statusVersion > dispatched) {
+      const author = await piCutStatusAuthor(tx, binding, issue, dispatched);
+      if (author === "other" || (author === "self" && ["in_review", "blocked"].includes(issue.status))) return true;
+      if (author === "unknown") canContinue = false;
+    } else if (issue.status === "blocked" && issue.blockedTransitionAt && run.startedAt && issue.blockedTransitionAt > run.startedAt) {
+      // Already blocked while this run was opening, before the turn reservation.
+      return true;
+    }
+  }
+  let repeatedCut = false;
+  if (cut && canContinue) {
+    const [prior] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), piCutWatchdog(),
+      sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${run.id}`)).limit(1);
+    repeatedCut = Boolean(prior);
+    const session = repeatedCut ? null : await piCheckpointSession(tx, binding);
+    // A present but unusable checkpoint needs the visible hold below, not forceFreshSession.
+    if (session !== null) {
+      await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: issue.companyId, sourceIssueId: issue.id,
+        kind: "active_run_watchdog", ownerType: "system", returnOwnerAgentId: run.agentId,
+        cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${run.id}`,
+        evidence: { runId: run.id, originalFailureCode: run.errorCode, piCutDecisionId: committed.decisionId,
+          crashStatusVersion: issue.statusVersion, crashStatusDecisionId: issue.lastStatusDecisionId,
+          ...(session ? { crashSession: session } : { piCutNoCheckpoint: true }) },
+        nextAction: "The turn was interrupted. Paperclip will continue the task.", maxAttempts: 1, wakePolicy: null, createOnly: true });
+      return true;
+    }
+  }
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
   if (issue.status !== "blocked") {
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);
@@ -1478,13 +1519,13 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       companyId: issue.companyId,
       sourceIssueId: issue.id,
       kind: "active_run_watchdog",
-      // Only the uncommitted turn is still eligible for the system's fresh continuation.
       ownerType: committed ? "board" : "system",
       returnOwnerAgentId: run.agentId,
       cause: "native_continuation_requires_reconciliation",
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}) },
-      nextAction: "The run stopped before it finished.",
+      nextAction: repeatedCut ? "The turn and its automatic follow-up were both interrupted. Review the task before retrying."
+        : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,
@@ -2079,6 +2120,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
               `,
         );
         const lockedIssueIds = Array.from(lockedRows, (row) => String(row.id));
+        // Fork: a cut's settlement is on the watchdog. Recheck after the task lock
+        // so a late release cannot recreate the hold or promote a stale claim.
+        const superseded = agentRunSupersededByFreshContinuation(run) || (run.status === "cancelled" && run.driverKind === "pi_rpc" &&
+          (await tx.select({ fenced: freshContinuationSupersededSql() }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, run.id))))[0]?.fenced);
 
         // A run the fresh-continuation fallback replaced is settled for good: its
         // finalization may stay terminal_failure (restart recovery ended it), and
@@ -2102,7 +2148,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const obsoleteStall = input.resumeStrandedQueue && await hasObsoleteStallReceipt(tx, run, contextIssueId);
         // So does a refused waiter that ended at its bound before any provider turn: it has no result to commit.
         const refusedWaiterEnd = input.resumeStrandedQueue && !obsoleteStall && await hasRefusedWaiterEndReceipt(tx, run, contextIssueId);
-        if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)
+        if (input.resumeStrandedQueue && run.runtimeMode === "native" && !superseded
           && !settledHoldRelease && !obsoleteStall && !refusedWaiterEnd) {
           const [finalized] = contextIssueId && run.nativeIssueId === contextIssueId
             ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
@@ -2116,7 +2162,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // continuation in a new isolated workspace (or an abandoned remote epoch)
         // reuses none of them, so they no longer hold the task's next turn; any
         // other replacement still waits for them.
-        const isolatedReplacement = agentRunSupersededByFreshContinuation(run)
+        const isolatedReplacement = superseded
           ? await freshContinuationIsolatesRun(tx, { companyId: input.companyId, runId: run.id }) : false;
         if (!isolatedReplacement && await nativeManualAdmissionHoldsExecution(tx, { companyId: input.companyId, runId: run.id })) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
@@ -2196,7 +2242,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           issueStatus: issueRow?.status ?? "",
           hasAssigneeUser: Boolean(issueRow?.assigneeUserId),
           assigneeAgentMatchesRunAgent: issueRow?.assigneeAgentId === run.agentId,
-          legacyExecutionNeedsReconciliation: evidence.kind === "complete" && !agentRunSupersededByFreshContinuation(run) &&
+          legacyExecutionNeedsReconciliation: evidence.kind === "complete" && !superseded &&
             await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, evidence.run),
           // An operator stop never promotes old queued work by itself. The
           // next explicit wake adopts those messages atomically when it
@@ -2291,7 +2337,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
-        const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
+        const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !superseded
           && !settledHoldRelease && !obsoleteStall && !refusedWaiterEnd;
         const ownRetryId = holdBranch ? await ownRetryTheDrainPromotes(tx, deps, db, run, issueRow,
           Boolean(isolatedReplacement && isolatedReplacement.continuationPending)) : null;
