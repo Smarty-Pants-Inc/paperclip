@@ -8,8 +8,8 @@ import { and, asc, desc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments,
-  issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns,
+  instanceSettings, issueApprovals, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, processAlive, realProcessIt,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
@@ -588,6 +588,71 @@ child.on('exit', code => process.exit(code ?? 0));
     await expectSameConversation(t, await t.opened("the next run's turn is open"));
   });
 
+  scenario("a server stores the switch only when someone chose it: a later build's default still reaches the others", async () => {
+    const t = await task({ firstRun: false });
+    const stored = async () => (await t.db.select({ experimental: instanceSettings.experimental }).from(instanceSettings))[0]!.experimental;
+    await t.db.update(instanceSettings).set({ experimental: sql`${instanceSettings.experimental} - 'enableStalledRunStop'` });
+    expect((await t.setting({ enableDecisions: true })).status).toBe(200);
+    expect(await stored()).toMatchObject({ enableDecisions: true });
+    expect(await stored()).not.toHaveProperty("enableStalledRunStop");
+    for (const chosen of [false, true]) {
+      expect((await t.setting({ enableStalledRunStop: chosen })).status).toBe(200);
+      expect((await t.setting({ enableDecisions: !chosen })).status).toBe(200);
+      expect(await stored()).toMatchObject({ enableStalledRunStop: chosen });
+    }
+  });
+
+  /** The decision that the end of this run left on its task. */
+  const decided = async (t: Task, runId: string) => (await t.db.select({ reason: statusDecisions.reasonCode }).from(statusDecisions)
+    .where(and(eq(statusDecisions.companyId, t.companyId), eq(statusDecisions.runId, runId))).orderBy(asc(statusDecisions.createdAt))).map(row => row.reason);
+
+  for (const [how, option] of [
+    ["with a reply", ""],
+    ["without a reply", "--no-reply"],
+    ["in failure", "--fail-turn-on-interrupt"],
+  ] as const) scenario(`a stalled turn whose approval is pending leaves it in review when the interrupt ends ${how}`, async () => {
+    const t = await task();
+    const run = await t.openTurn(t.avery, "Check April too.", option ? [option] : []);
+    const [approval] = await t.db.insert(approvals).values({ companyId: t.companyId, type: "request_board_approval", requestedByAgentId: t.agentId,
+      payload: { title: "Send the March report" } }).returning();
+    await t.db.insert(issueApprovals).values({ companyId: t.companyId, issueId: t.issueId, approvalId: approval!.id, linkedByAgentId: t.agentId });
+    await t.quiet(run, 31);
+    await t.workers();
+    await Promise.all(t.working);
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    expect((await t.read(run)).resultJson).toHaveProperty("stallTurnStop.interrupt");
+    expect(await decided(t, run)).toEqual(["governed_gate_pending"]);
+    expect((await t.issue()).status).toBe("in_review");
+    expect(await t.runs()).toHaveLength(2);
+  });
+
+  scenario("a stalled turn whose files could not be saved keeps the save's repair, and goes on once they are saved", async () => {
+    const t = await task();
+    const run = await t.openTurn();
+    // The save of the run's files fails, as when its box can't be read.
+    await t.db.execute(sql.raw(`create function refuse_save() returns trigger language plpgsql as $$ begin raise exception 'the files could not be saved'; end $$`));
+    await t.db.execute(sql.raw(`create trigger refuse_save before insert on workspace_operations for each row
+      when (new.phase = 'workspace_finalize' and new.heartbeat_run_id = '${run}') execute function refuse_save()`));
+    try {
+      await t.quiet(run, 31);
+      await t.workers();
+      await Promise.all(t.working);
+      expect(await decided(t, run)).toEqual(["finalization_failed_claim_preserved"]);
+      expect(await t.runs()).toHaveLength(2);
+    } finally {
+      await t.db.execute(sql.raw("drop trigger refuse_save on workspace_operations; drop function refuse_save()"));
+    }
+    await t.hold();
+    // Make the repair due. The real reconciler must save the files and replay the accepted result.
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date() }).where(and(
+      eq(nativeRunFinalizations.companyId, t.companyId), eq(nativeRunFinalizations.runId, run)));
+    t.working.push(t.heartbeat.reapOrphanedRuns().then(() => t.workers()).then(t.drain));
+    const next = await t.opened("the run that the stalled turn owes has an open turn");
+    await expectSameConversation(t, next);
+    expect((await decided(t, run)).at(-1)).toBe("live_continuation_registered");
+    expect(await t.runs()).toHaveLength(3);
+  });
+
   scenario("a task that a person moved on while its stalled turn ended keeps the status they gave it", async () => {
     const t = await task();
     const run = await t.openTurn(t.avery, "Check April too.", ["--interrupt-terminal-delay-ms", "3000"]);
@@ -852,6 +917,26 @@ child.on('exit', code => process.exit(code ?? 0));
       expect((await t.issue()).status).toBe("blocked");
       await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
     });
+
+  scenario("a changed delivery receipt cannot give a held conversation to a different batch of messages", async () => {
+    const t = await task();
+    await heldTask(t);
+    // The page admits the message. Before the controller starts it the receipt no longer agrees with the admitted input.
+    const message = await t.commentOnPage(t.avery, "Please go on.");
+    const [next] = await t.delivered(message.id);
+    const [other] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId,
+      authorType: "user", authorUserId: t.blake, body: "Check June." }).returning();
+    const changed = await t.db.update(issueRecoveryActions).set({
+      evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuation,keptCheckpoint,wake,ids}', ${JSON.stringify([other!.id])}::jsonb)`,
+    }).where(and(eq(issueRecoveryActions.companyId, t.companyId), eq(issueRecoveryActions.sourceIssueId, t.issueId),
+      eq(issueRecoveryActions.status, "resolved"), sql`${issueRecoveryActions.evidence} #>> '{explicitUserContinuation,runId}' = ${next!}`))
+      .returning({ id: issueRecoveryActions.id });
+    expect(changed).toHaveLength(1);
+    const before = await t.opens();
+    await t.drain();
+    expect((await t.read(next!)).status).not.toBe("queued");
+    expect((await t.opens()).slice(before.length)).not.toContain(`thread/resume:${t.thread}`);
+  });
 
   scenario("another person's message after a stall hold does not go on in the first person's conversation", async () => {
     const t = await task();
@@ -1180,6 +1265,47 @@ child.on('exit', code => process.exit(code ?? 0));
     expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
     expect(await activeHolds(t)).toEqual([]);
     expect(await t.runs()).toHaveLength(3);
+  });
+
+  for (const proven of [false, true]) scenario(`a controller on another server keeps its lease ${proven ? "after" : "before"} proof until its last save`, async () => {
+    const t = await task();
+    const { run } = await heldTask(t);
+    // Written, not lived: the peer has either not confirmed shutdown, or is saving its last events before pinning.
+    await t.db.update(heartbeatRuns).set({
+      ...(!proven ? { resultJson: sql`${heartbeatRuns.resultJson} #- '{stallTurnStop,settlement}'` } : {}),
+      finishedAt: sql`${heartbeatRuns.finishedAt} - interval '10 minutes'`,
+    }).where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.id, run)));
+    await t.db.update(issueRecoveryActions).set({ cause: "stalled_stop_unsettled", evidence: sql`${issueRecoveryActions.evidence} - 'stalledConversation'` })
+      .where(and(eq(issueRecoveryActions.companyId, t.companyId), eq(issueRecoveryActions.sourceIssueId, t.issueId)));
+    const lease = { phase: "observed", leaseOwner: "another server", controllerBootId: randomUUID(), leaseExpiresAt: new Date(Date.now() + 60_000) };
+    const owner = and(eq(nativeRunFinalizations.companyId, t.companyId), eq(nativeRunFinalizations.runId, run));
+    const coordinator = async () => (await t.db.select().from(nativeRunFinalizations).where(owner))[0]!;
+    await t.db.update(nativeRunFinalizations).set({ ...lease, failureCode: null, recoveryState: null }).where(owner);
+    const message = await t.commentOnPage(t.avery, "Please go on.");
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    expect(await coordinator()).toMatchObject(lease);
+    expect(await t.runs()).toHaveLength(2);
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_stop_unsettled" }]);
+    const saved = and(eq(agentWakeupRequests.companyId, t.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}::text like ${`%${message.id}%`}`);
+    const [wake] = await t.db.select().from(agentWakeupRequests).where(saved);
+    const look = async () => {
+      await t.db.update(agentWakeupRequests).set({ updatedAt: sql`now() - interval '31 seconds'` }).where(saved);
+      const again: number[] = [];
+      await t.heartbeat.resumeExecutionWaitComments({ companyId: t.companyId, requestId: wake!.id, onDeferredDeadline: at => again.push(at) });
+      return again;
+    };
+    expect(await look()).toEqual([lease.leaseExpiresAt.getTime()]);
+    // That server is gone: it renews no more.
+    await t.db.update(nativeRunFinalizations).set({ leaseExpiresAt: sql`now() - interval '1 second'` }).where(owner);
+    await t.hold();
+    expect(await look()).toEqual([]);
+    t.working.push(t.drain());
+    const next = await t.opened("the message's run has an open turn");
+    expect(await t.delivered(message.id)).toEqual([next]);
+    if (proven) await expectSameConversation(t, next);
+    else expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
+    expect(await coordinator()).toMatchObject({ phase: "terminal_failure", leaseOwner: null });
   });
 
   scenario("a message that comes while nothing says yet how the stop ended is looked at again when the stop's time is over", async () => {
