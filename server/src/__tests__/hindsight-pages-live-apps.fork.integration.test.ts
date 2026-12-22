@@ -152,9 +152,8 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     // A resumed box is also asked for its Git context: it has none.
     const runner = { execute: async (input: Parameters<typeof box.runner.execute>[0]) => input.args?.some(arg => arg.includes("PAPERCLIP_GIT_CONTEXT_V1"))
       ? { exitCode: 0, stderr: "", timedOut: false, stdout: "\0PAPERCLIP_GIT_CONTEXT_V1\0\0PAPERCLIP_GIT_CONTEXT_END\0" } : box.runner.execute(input) };
-    const providerLeaseId = `box-${companyId}`;
     let acquired = 0;
-    const acquisition: { restoredFromSnapshotAt?: string } = {}, turns = { outlastPages: true };
+    const place = { boxId: `box-${companyId}` }, acquisition: { restoredFromSnapshotAt?: string; previousProviderLeaseId?: string } = {}, turns = { outlastPages: true };
     const spies = [
       // The provider in memory keeps no Runner state that a kept session could be restored from.
       vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" }),
@@ -162,7 +161,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       vi.spyOn(executionTargets, "resolveEnvironmentExecutionTransport").mockResolvedValue(null as never),
       vi.spyOn(executionTargets, "resolveEnvironmentExecutionTarget").mockImplementation(async input => ({
         kind: "remote", transport: "sandbox", providerKey: "pages-box", remoteCwd: "/workspace", environmentId: environment.id, leaseId: input.leaseId,
-        sandboxLeaseAcquisition: { outcome: acquired > 1 ? "resumed" : "created", providerLeaseId, ...acquisition }, runner }) as never),
+        sandboxLeaseAcquisition: { outcome: acquired > 1 ? "resumed" : "created", providerLeaseId: place.boxId, ...acquisition }, runner }) as never),
       vi.spyOn(workspaceSync, "readNativeWorkspaceSyncLocalCwd").mockResolvedValue(home),
       vi.spyOn(workspaceSync, "prepareNativeWorkspaceSync").mockResolvedValue(null as never),
     ];
@@ -170,7 +169,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       acquireRunLease: async input => {
         acquired += 1;
         return environmentService(db).acquireLease({ companyId, environmentId: environment.id, heartbeatRunId: input.heartbeatRunId!, issueId: issue!.id,
-          leasePolicy: "ephemeral", provider: "pages-box", providerLeaseId, metadata: { driver: "sandbox", remoteCwd: "/workspace", agentId } });
+          leasePolicy: "ephemeral", provider: "pages-box", providerLeaseId: place.boxId, metadata: { driver: "sandbox", remoteCwd: "/workspace", agentId } });
       },
       releaseRunLease: async input => environmentService(db).releaseLease(input.lease.id, input.status),
       resolveCapabilities: async () => classifyEnvironmentCapabilities({}),
@@ -237,7 +236,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       const { configFreshness } = (settled!.resultJson ?? {}) as { configFreshness?: { session?: unknown } };
       return { run: settled!, freshness: configFreshness?.session, contract: nativeExecutionInput.runtimeContext.mcp.assignmentSetId, ...turn!, receipt: said(runId, "hindsight_pages.receipt"), skipped: said(runId, "hindsight_pages.skipped") };
     };
-    return { companyId, agentId, issueId: issue!.id, box, boxId: providerLeaseId, acquisition, turns, listing, pages, other, keys, offered, logged, begun: () => [...begun], said, heartbeat, send, say };
+    return { companyId, agentId, issueId: issue!.id, box, place, acquisition, turns, listing, pages, other, keys, offered, logged, begun: () => [...begun], lastTurn: () => turn, said, heartbeat, send, say };
   }
 
   /** How often the server itself looked at the box's folder, past the publisher. */
@@ -562,7 +561,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
         return f;
       };
       const wentAhead = async (f: Awaited<ReturnType<typeof fresh>>, runId: string) => {
-        expect(f.said(runId, "hindsight_pages.start_without_pages")).toEqual({ runId, box: f.boxId, waited_for: "box" });
+        expect(f.said(runId, "hindsight_pages.start_without_pages")).toEqual({ runId, box: f.place.boxId, waited_for: "box" });
         expect(f.said(runId, "hindsight_pages.waiting_for_box")).toBeUndefined();
         await vi.waitFor(async () => expect((await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
           eq(heartbeatRunEvents.eventType, "hindsight_pages.start_without_pages")))).map(event => event.message))
@@ -677,7 +676,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       expect(turn.heldAtStart).toEqual([]);
     });
 
-    it("waits past the limit on a box restored from a time when it held pages, whatever was proven since", async () => {
+    it("waits past the limit on a box restored from a time when it held pages the agent lost, also when they were wiped since", async () => {
       const f = await conversation();
       await f.pages.give();
       await f.say();
@@ -686,13 +685,52 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       await f.say();
       expect(f.box.held()).toEqual([]); // proven empty: by the records alone it would not have to be asked
       f.box.putBack(before);
-      await f.pages.give(); // another entitlement than the last run's, so the box is asked
       f.acquisition.restoredFromSnapshotAt = new Date().toISOString();
       Object.assign(f.box.silence, { of: "folder", looks: 2 });
       const turn = await f.say();
       expect(turn.looksAtStart).toBe(3);
       expect(turn.heldAtStart).toEqual([]);
     });
+
+    it.each(["does not answer", "is not there"])("waits on the second start too on a new box restored from one that held pages, when the publisher %s", async how => {
+      const f = await conversation();
+      await f.pages.give();
+      const first = await f.say();
+      await f.pages.take();
+      // Another box now, with the disk of the one before, on a server that starts a failed run again.
+      deployedServer();
+      Object.assign(f.acquisition, { restoredFromSnapshotAt: new Date().toISOString(), previousProviderLeaseId: f.place.boxId });
+      f.place.boxId = `${f.place.boxId}-restored`;
+      f.box.silence.of = "folder";
+      if (how === "is not there") {
+        const file = process.env.PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE!;
+        vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE", "");
+        cleanups.push(() => vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE", file));
+      }
+      const runId = await f.send();
+      const row = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0]!);
+      const attempt = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(rows => rows[0]);
+      await vi.waitFor(() => expect(looks(f.box)).toBe(3), { timeout: 15_000 });
+      expect(f.begun()).toEqual([first.runId]);
+      longestWait(1);
+      await vi.waitFor(async () => expect((await attempt())?.phase).toBe("retryable_failure"), { timeout: 15_000 });
+      await vi.waitFor(() => expect(f.heartbeat.getTaskDrainStatus().quiescent).toBe(true), { timeout: 30_000 });
+      // The server starts it again, and the restart counts as handled: this acquisition names it no more.
+      longestWait(60_000);
+      delete f.acquisition.restoredFromSnapshotAt;
+      delete f.acquisition.previousProviderLeaseId;
+      const before = looks(f.box);
+      f.box.silence.looks = 2;
+      await vi.waitFor(async () => {
+        await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) })
+          .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "retryable_failure")));
+        await f.heartbeat.recoverNativeRunsAfterRestart(new Date(), [runId], { trigger: "same_run_retry" });
+        expect((await row()).status).toBe("succeeded");
+      }, { timeout: 60_000, interval: 500 });
+      expect(f.begun()).toEqual([first.runId, runId]);
+      expect(f.lastTurn()!.heldAtStart).toEqual([]);
+      expect(f.lastTurn()!.looksAtStart - before).toBe(3);
+    }, 120_000);
 
     it("waits past the limit on a box that named an epoch no record has, and then fell silent", async () => {
       const other = await conversation();
