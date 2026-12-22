@@ -618,9 +618,15 @@ describe("the log of a run that nobody watches", () => {
   }, 180_000);
 
   it("asks a late page to reread quiet output after the write, even without another piece", async () => {
-    const run = await startRun(), controller = await run.controller({ backgroundMs: LONG_MS });
+    const run = await startRun(), clock = await startRun();
+    const probe = await openPage(clock.runId);
+    const controller = await clock.controller({ backgroundMs: LONG_MS, others: [run.binding] });
     objects.slowDown(run.runId, 200);
-    for (let i = 0; i < 5; i++) await controller.emit(text("quiet"));
+    for (let i = 0; i < 5; i++) await controller.tell({ do: "event", event: run.event(text("quiet")) });
+    // Fence the early publications at the page server before opening the late
+    // socket. The probe watches only a different run on the same publisher.
+    await controller.tell({ do: "line", text: "after the quiet output\n" });
+    await probe.until(() => probe.logPieces()[0]);
     expect(objects.publications(run.runId)).toEqual([]);
     const page = await openPage(run.runId);
     const first = await readLog(run.runId);
@@ -629,7 +635,7 @@ describe("the log of a run that nobody watches", () => {
     const refreshed = await readLog(run.runId);
     console.info("quiet page", { first: first.events.length, refreshed: refreshed.events.length });
     expect(refreshed.events.map(event => event.sourceSeq)).toEqual([1, 2, 3, 4, 5]);
-    await controller.finish();
+    await controller.finish(true);
   }, 120_000);
 
   it("does not hold a heavy run's answers for the live sender", async () => {
