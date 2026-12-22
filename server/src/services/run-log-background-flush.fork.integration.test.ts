@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setInterval as cadence } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
 import { WebSocket } from "ws";
@@ -153,8 +154,8 @@ async function startRun(options: { chat?: boolean; tenant?: { companyId: string;
     return {
       tell,
       emit: (shape: Shape) => tell({ do: "event", event: event(shape) }),
-      async finish() {
-        const { result } = await tell({ do: "finish" });
+      async finish(endAll = false) {
+        const { result } = await tell({ do: "finish", endAll });
         child.disconnect();
         await exited;
         return result as { bytes: number; sha256: string };
@@ -193,7 +194,7 @@ async function openPage(runId: string, options: { older?: boolean; company?: str
     { headers: { origin: apiUrl, cookie } });
   onTestFinished(() => { socket.terminate(); });
   await once(socket, "open");
-  const seen: Array<{ type: string; payload?: { runId?: string; seq?: number } }> = [];
+  const seen: Array<{ type: string; payload?: { runId?: string; seq?: number; chunk?: string; truncated?: boolean } }> = [];
   const waiting = new Set<() => void>();
   socket.on("message", data => { seen.push(JSON.parse(String(data)) as typeof seen[number]); for (const wake of [...waiting]) wake(); });
   socket.on("close", () => { for (const wake of [...waiting]) wake(); });
@@ -221,6 +222,15 @@ async function openPage(runId: string, options: { older?: boolean; company?: str
     row: (of: string, seq: number) => seen.find(message => message.type === "heartbeat.run.event"
       && message.payload?.runId === of && message.payload.seq === seq),
     logPieces: (of = runId) => seen.filter(message => message.type === "heartbeat.run.log" && message.payload?.runId === of) };
+}
+
+/** The cadence drives the input only. Delivery and persistence have their own observable signals. */
+async function atRate(count: number, everyMs: number, send: (index: number) => Promise<unknown>) {
+  let sent = 0;
+  for await (const _ of cadence(everyMs)) {
+    await send(sent++);
+    if (sent === count) break;
+  }
 }
 
 /** A run's own pace: a piece of output every 100 ms. */
@@ -346,7 +356,7 @@ describe("without the setting on the process that holds the page", () => {
     await atExit(6, LONG_MS);
   }, 120_000);
 
-  it("does not put another company behind a large backlog", async () => {
+  it("delivers the second company's piece while the first log still waits", async () => {
     const tenant = { companyId: randomUUID(), agentId: randomUUID() };
     await db.insert(companies).values({ id: tenant.companyId, name: "Other", issuePrefix: "OTH" });
     await db.insert(agents).values({ id: tenant.agentId, companyId: tenant.companyId, name: "Worker", adapterType: "paperclip_runner" });
@@ -354,40 +364,61 @@ describe("without the setting on the process that holds the page", () => {
     const busy = await startRun(), other = await startRun({ tenant });
     const a = await openPage(busy.runId, { older: true });
     const b = await openPage(other.runId, { older: true, company: tenant.companyId });
-    // Read the order off the wire: callbacks on two different sockets can themselves race.
-    const listener = createDb(database.connectionString, { maxConnections: 1 });
-    onTestFinished(() => listener.$client.end({ timeout: 0 }));
-    const order: string[] = [];
-    await listener.$client.listen(DATABASE_WORK_CHANNEL, raw => {
-      const notice = JSON.parse(raw) as { topic: string; hints?: string[] };
-      if (notice.topic !== "live-events") return;
-      for (const packet of notice.hints ?? []) {
-        // A split event has its type and run id together in its first fragment.
-        for (const entry of JSON.parse(packet)[5]) {
-          const data = entry[0] === "s" ? entry[3] : JSON.stringify(entry);
-          if (!data.includes("heartbeat.run.log")) continue;
-          if (data.includes(busy.runId)) order.push("busy");
-          if (data.includes(other.runId)) order.push("other");
-        }
-      }
-    });
     const controller = await busy.controller({ backgroundMs: LONG_MS, others: [other.binding] });
-    for (let i = 0; i < 90; i++) await controller.emit(text("a".repeat(7_600)));
+    for (let i = 0; i < 90; i++) await controller.emit(text("a".repeat(1_700)));
     await controller.tell({ do: "event", event: other.event(text("b")) });
-    // Let the larger write commit first. Both are released by the same shutdown.
-    objects.slowDown(other.runId, 30);
-    await controller.tell({ do: "server-shutdown" });
     await b.until(() => b.logPieces()[0]);
+    const written = objects.publications(busy.runId).length;
     await a.until(() => a.logPieces()[89]);
+    await controller.tell({ do: "server-shutdown" });
     await controller.finish();
+    expect(written).toBe(0);
     expect(a.logPieces(other.runId)).toEqual([]);
     expect(b.logPieces(busy.runId)).toEqual([]);
     expect(b.logPieces().map(piece => piece.payload!.seq)).toEqual([1]);
     expect(a.logPieces().map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 90 }, (_, i) => i + 1));
-    expect(order.filter(label => label === "busy")).toHaveLength(90);
-    expect(order.indexOf("other")).toBeGreaterThanOrEqual(0);
-    expect(order.indexOf("other")).toBeLessThan(90);
   }, 120_000);
+
+  it("delivers every piece and end when one busy controller stops", async () => {
+    const runs = await Promise.all(Array.from({ length: 28 }, () => startRun()));
+    const controller = await runs[0]!.controller({ backgroundMs: LONG_MS, others: runs.slice(1).map(run => run.binding) });
+    // Measure the sender at its destination, before socket backlog limits. These pieces
+    // each fit in one packet. An independent notification after exit fences the count.
+    const wire = createDb(database.connectionString, { maxConnections: 1 });
+    onTestFinished(() => wire.$client.end({ timeout: 0 }));
+    const received = new Map(runs.map(run => [run.runId, [] as Array<number | string>]));
+    const fence = randomUUID(), exited = Promise.withResolvers<void>();
+    await wire.$client.listen(DATABASE_WORK_CHANNEL, raw => {
+      const notice = JSON.parse(raw) as { topic: string; hints?: string[] };
+      if (notice.topic === fence) exited.resolve();
+      if (notice.topic !== "live-events") return;
+      for (const packet of notice.hints ?? []) {
+        for (const [kind, event] of JSON.parse(packet)[5]) {
+          if (kind !== "f") continue;
+          const list = received.get(event.payload.runId);
+          if (event.type === "heartbeat.run.log") list?.push(event.payload.seq);
+          if (event.type === "heartbeat.run.status") list?.push(event.payload.status);
+        }
+      }
+    });
+    // Spread the input across the short ticks. Releasing the logs all at once would
+    // take over sixty full wire batches, even without the end notifications.
+    const rounds = 70;
+    await atRate(rounds * runs.length, 12, i =>
+      controller.tell({ do: "event", event: runs[i % runs.length]!.event(text("s".repeat(4_600))) }));
+    await controller.tell({ do: "server-shutdown" });
+    await controller.finish(true);
+    await db.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, ${JSON.stringify({ topic: fence })})`);
+    await exited.promise;
+    const all = [...received.values()].flat();
+    const live = all.filter(value => typeof value === "number").length;
+    const ended = all.filter(value => value === "succeeded").length;
+    console.info("one controller stopped", { live, expected: rounds * runs.length, ended });
+    expect.soft(live).toBe(rounds * runs.length);
+    expect.soft(ended).toBe(runs.length);
+    const expected = [...Array.from({ length: rounds }, (_, i) => i + 1), "succeeded"];
+    for (const list of received.values()) expect(list).toEqual(expected);
+  }, 180_000);
 
   it("stores no extra objects across segment boundaries", async () => {
     // Each publication of a diagnostic on a separate run marks a short interval. The first
@@ -440,6 +471,33 @@ describe("without the setting on the process that holds the page", () => {
     }
     for (const run of runs) await page.until(() => page.logPieces(run.runId).length === 30 ? true : undefined);
     for (const run of runs) expect(page.logPieces(run.runId).map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 30 }, (_, index) => index + 1));
+  }, 120_000);
+});
+
+// Losing a publisher can close legacy sockets. Give this takeover its own page server.
+describe("takeover without a watch signal", () => {
+  withApiServer();
+
+  it("does not repeat early text on takeover or pass an earlier diagnostic", async () => {
+    const run = await startRun();
+    const page = await openPage(run.runId, { older: true });
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    await controller.tell({ do: "line", text: "first\n" });
+    await controller.emit(text("second"));
+    await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 2));
+    const written = objects.publications(run.runId).length;
+    await controller.emit(text("third"));
+    await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 3));
+    await controller.kill();
+    expect(objects.publications(run.runId)).toHaveLength(written);
+    const successor = await run.controller({ backgroundMs: LONG_MS });
+    await successor.emit(text("fourth"));
+    await successor.finish();
+    await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 4));
+    const pieces = page.logPieces().map(piece => piece.payload!);
+    expect(pieces.filter(piece => piece.chunk).map(piece => piece.seq)).toEqual([1, 2, 3, 4]);
+    expect(pieces.filter(piece => !piece.chunk)).toMatchObject([{ seq: 3, truncated: true }]);
+    expect((await readLog(run.runId)).events.map(event => event.sourceSeq)).toEqual([1, 2, 3]);
   }, 120_000);
 });
 
@@ -507,6 +565,136 @@ describe("the log of a run that nobody watches", () => {
     await controller.finish();
   }, 120_000);
 
+  it("stores no extra objects for steady bursts across busy uploads", async () => {
+    async function play(backgroundMs?: number) {
+      const run = await startRun(), controller = await run.controller({ backgroundMs });
+      objects.slowDown(run.runId, 100);
+      await controller.emit(text("first"));
+      // 20 bursts of about 424 KB, 1.2 s apart. The next burst overlaps a three-PUT upload.
+      await atRate(20, 1_200, () => Promise.all(Array.from({ length: 14 }, () => controller.emit(text("z".repeat(30_000))))));
+      await controller.finish();
+      expect((await readLog(run.runId)).events).toHaveLength(281);
+      return objects.writes(run.runId);
+    }
+    const off = await play(), on = await play(LONG_MS);
+    console.info("steady bursts", { off, on });
+    expect(on).toBeLessThanOrEqual(off);
+  }, 240_000);
+
+  it("gets new text on opening a busy controller without draining the other logs first", async () => {
+    async function play(backgroundMs?: number) {
+      const runs = await Promise.all(Array.from({ length: 20 }, () => startRun()));
+      const first = runs[0]!;
+      const controller = await first.controller({ backgroundMs, others: runs.slice(1).map(run => run.binding) });
+      const clock = await startRun(), ticker = await clock.controller();
+      const rounds = 36;
+      await atRate(rounds * runs.length, 15, i =>
+        controller.tell({ do: "event", event: runs[i % runs.length]!.event(text("p".repeat(7_600))) }));
+      const page = await openPage(clock.runId);
+      page.show([clock.runId, ...runs.map(run => run.runId)]);
+      await Promise.all(runs.map(run => objects.published(run.runId, publication => publication.end > 0)));
+      const start = Date.now();
+      await controller.emit(text("after opening"));
+      // Count entire short log intervals that get past this piece on the same page, not
+      // elapsed seconds on the host. A congested page or slow store slows this clock too.
+      const arrived = page.until(() => page.logPieces(first.runId).find(piece => piece.payload!.seq === rounds + 1));
+      let ticks = 0;
+      for (;;) {
+        await ticker.tell({ do: "line", text: "tick\n" });
+        if (await Promise.race([arrived.then(() => true), page.until(() => page.logPieces()[ticks]).then(() => false)])) break;
+        ticks++;
+      }
+      const elapsed = Date.now() - start;
+      await ticker.finish();
+      await controller.tell({ do: "server-shutdown" });
+      await controller.finish();
+      return { ticks, elapsed };
+    }
+    const off = await play(), on = await play(LONG_MS);
+    console.info("first new text", { off, on });
+    expect(on.ticks).toBeLessThanOrEqual(off.ticks + 2);
+  }, 180_000);
+
+  it("asks a late page to reread quiet output after the write, even without another piece", async () => {
+    const run = await startRun(), controller = await run.controller({ backgroundMs: LONG_MS });
+    objects.slowDown(run.runId, 200);
+    for (let i = 0; i < 5; i++) await controller.emit(text("quiet"));
+    expect(objects.publications(run.runId)).toEqual([]);
+    const page = await openPage(run.runId);
+    const first = await readLog(run.runId);
+    await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 5));
+    expect(page.logPieces().map(piece => piece.payload)).toMatchObject([{ seq: 5, chunk: "", truncated: true }]);
+    const refreshed = await readLog(run.runId);
+    console.info("quiet page", { first: first.events.length, refreshed: refreshed.events.length });
+    expect(refreshed.events.map(event => event.sourceSeq)).toEqual([1, 2, 3, 4, 5]);
+    await controller.finish();
+  }, 120_000);
+
+  it("does not hold a heavy run's answers for the live sender", async () => {
+    async function play(backgroundMs?: number) {
+      const run = await startRun(), controller = await run.controller({ backgroundMs });
+      const listener = createDb(database.connectionString, { maxConnections: 1 });
+      onTestFinished(() => listener.$client.end({ timeout: 0 }));
+      let batches = 0, lastBatch = 0;
+      await listener.$client.listen(DATABASE_WORK_CHANNEL, raw => {
+        const notice = JSON.parse(raw) as { topic: string; hints?: string[] };
+        if (notice.topic !== "live-events") return;
+        for (const hint of notice.hints ?? []) {
+          if (!hint.includes(run.runId)) continue;
+          const sequence = JSON.parse(hint)[2] as number;
+          if (sequence !== lastBatch) batches++;
+          lastBatch = sequence;
+        }
+      });
+      let worst = 0, elapsed = 0;
+      async function send() {
+        const before = batches, start = Date.now();
+        await controller.emit(text("h".repeat(7_600)));
+        worst = Math.max(worst, batches - before);
+        elapsed = Math.max(elapsed, Date.now() - start);
+      }
+      // Start small enough to skip a tick, then fill several MiB. Probe again when
+      // the upload releases the burst. Count sends that overtake one admission.
+      const clock = await startRun(), ticker = await clock.controller();
+      await controller.emit(text("start"));
+      await ticker.tell({ do: "line", text: "tick\n" });
+      await objects.published(clock.runId, publication => publication.end > 0);
+      await atRate(360, 12, send);
+      await objects.published(run.runId, publication => publication.end > 2_700_000);
+      await atRate(30, 20, send);
+      await controller.finish();
+      await ticker.finish();
+      return { worst, elapsed };
+    }
+    const off = await play(), on = await play(LONG_MS);
+    console.info("slowest answer in publisher batches and ms", { off, on });
+    expect(on.worst).toBeLessThanOrEqual(off.worst + 4);
+  }, 180_000);
+
+  it("refuses no record of a heavy run on a slow store", async () => {
+    async function play(backgroundMs?: number) {
+      const run = await startRun(), controller = await run.controller({ backgroundMs });
+      const clock = await startRun(), ticker = await clock.controller();
+      objects.slowDown(run.runId, 1_000);
+      await controller.emit(text("first"));
+      await ticker.tell({ do: "line", text: "tick\n" });
+      await objects.published(clock.runId, publication => publication.end > 0);
+      await atRate(285, 95, () => controller.emit(text("w".repeat(30_000))));
+      const rows = await committedRows(run.runId);
+      expect(rows).toHaveLength(286);
+      const summary = await controller.finish();
+      await ticker.finish();
+      expect(summary.bytes).not.toBeNull();
+      expect(summary.bytes).toBeGreaterThan(8 * 1024 * 1024);
+      const log = await readLog(run.runId);
+      expect(log.sha256).toBe(summary.sha256);
+      expect(log.events.map(event => event.sourceSeq)).toEqual(rows.map(row => row.seq));
+      console.info("slow store", { backgroundMs, rows: rows.length, bytes: summary.bytes });
+    }
+    await play();
+    await play(LONG_MS);
+  }, 240_000);
+
   it("never costs a fast stream more writes", async () => {
     const unsetBurst = await burst(), unsetOverlap = await overlap();
     expect(await burst(LONG_MS)).toBeLessThanOrEqual(unsetBurst);
@@ -556,7 +744,8 @@ describe("the log of a run that nobody watches", () => {
     expect((await readLog(run.runId)).events).toHaveLength(45);
     await stream(controller, 30);
     await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 75));
-    expect(page.logPieces().map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 75 }, (_, index) => index + 1));
+    expect(page.logPieces()[0]!.payload).toMatchObject({ seq: 45, chunk: "", truncated: true });
+    expect(page.logPieces().slice(1).map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 30 }, (_, index) => index + 46));
     const open = objects.publications(run.runId);
     expect(open.length).toBeGreaterThan(2);
     expect(Math.max(...open.slice(1).map((publication, index) => publication.at - open[index]!.at))).toBeLessThan(LONG_MS / 3);

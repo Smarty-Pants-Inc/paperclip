@@ -8,6 +8,8 @@ import { formatNativeRunLogEvent } from "../../services/native-runtime/native-ru
 import { PaperclipControlPlanePort } from "../../services/native-runtime/paperclip-control-plane-port.js";
 import { startCrossProcessWork } from "../../services/cross-process-work.js";
 import { getRunLogStore } from "../../services/run-log-store.js";
+import { publishLiveEvent } from "../../services/live-events.js";
+import { buildHeartbeatRunStatusLiveEventPayload } from "../../services/heartbeat-run-status-payload.js";
 import { registerRunLogWatch } from "../../services/run-log-watch.fork.js";
 import { registerCrossProcessLiveEvents } from "../../realtime/cross-process-live-events.js";
 import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
@@ -18,7 +20,7 @@ export type ControllerCommand =
   | { do: "unknown-kind"; text: string; sourceCursor: number }
   | { do: "stop" }
   | { do: "server-shutdown" }
-  | { do: "finish" };
+  | { do: "finish"; endAll?: boolean };
 
 type Binding = ConstructorParameters<typeof PaperclipControlPlanePort>[1];
 const { databaseUrl, runId, chat, deaf, binding, others } = JSON.parse(process.env.RUN_LOG_CONTROLLER!) as {
@@ -49,13 +51,14 @@ async function own(binding: Binding) {
   });
   return { output, recorder, port };
 }
-const { output, recorder, port } = await own(binding);
-const ports = new Map([[runId, port]]);
-for (const other of others ?? []) ports.set(other.runId, (await own(other)).port);
+const first = await own(binding);
+const { output, recorder } = first;
+const owners = new Map([[runId, first]]);
+for (const other of others ?? []) owners.set(other.runId, await own(other));
 
 async function apply(command: ControllerCommand): Promise<unknown> {
   switch (command.do) {
-    case "event": return (await ports.get(command.event.runId)!.appendEvent(command.event)).cursor;
+    case "event": return (await owners.get(command.event.runId)!.port.appendEvent(command.event)).cursor;
     case "line": return recorder.onLog("stderr", command.text);
     case "unknown-kind":
       return void (await store.enqueue!(output.handle!, { stream: "stdout", chunk: command.text, ts: new Date().toISOString(),
@@ -64,8 +67,15 @@ async function apply(command: ControllerCommand): Promise<unknown> {
     case "server-shutdown": return watch!.stop();
     case "stop": return stop.abort(new Error("stopped by a person"));
     case "finish": {
-      const summary = await store.finalize(output.handle!);
-      await db.update(heartbeatRuns).set({ status: "succeeded", logBytes: summary.bytes, logSha256: summary.sha256 }).where(eq(heartbeatRuns.id, runId));
+      const ids = command.endAll ? [...owners.keys()] : [runId];
+      const [summary] = await Promise.all(ids.map(async id => {
+        const result = await store.finalize(owners.get(id)!.output.handle!);
+        const [ended] = await db.update(heartbeatRuns).set({ status: "succeeded", logBytes: result.bytes, logSha256: result.sha256 })
+          .where(eq(heartbeatRuns.id, id)).returning();
+        if (command.endAll) publishLiveEvent({ companyId: ended!.companyId, type: "heartbeat.run.status",
+          payload: buildHeartbeatRunStatusLiveEventPayload(ended!) });
+        return result;
+      }));
       await live.stop();
       return summary;
     }
