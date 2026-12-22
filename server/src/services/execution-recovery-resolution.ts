@@ -639,17 +639,26 @@ export async function deliverReconciledExecutions(
             continue;
           }
         }
-        // Let admission record the first refusal. On retries, check the same live
-        // gate before offering saved input again. Rotate past blocked work so it
-        // cannot fill every page ahead of a ready continuation.
+        if (await deferForUnwakeableAssignee(db, action)) { seenAgents.add(action.returnOwnerAgentId); continue; }
+        // A pause or capacity wait also counts as an attempt. Only skip a repeat
+        // offer if admission already recorded this action's dependency refusal.
         if (action.evidence.continuationDeliveryAttemptedAt) {
           const readiness = await listIssueDependencyReadinessMap(db, action.companyId, [task.id]);
           if (!readiness.get(task.id)?.isDependencyReady) {
-            await deferRefusedContinuation(action);
-            continue;
+            const [refusal] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, action.companyId),
+              eq(agentWakeupRequests.agentId, action.returnOwnerAgentId),
+              eq(agentWakeupRequests.status, "skipped"),
+              eq(agentWakeupRequests.reason, "issue_dependencies_blocked"),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`,
+              sql`${agentWakeupRequests.payload}->>'recoveryActionId' = ${action.id}`,
+            )).limit(1);
+            if (refusal) {
+              await deferRefusedContinuation(action);
+              continue;
+            }
           }
         }
-        if (await deferForUnwakeableAssignee(db, action)) { seenAgents.add(action.returnOwnerAgentId); continue; }
         if (!await agentHasRoom(action, action.returnOwnerAgentId, kind)) {
           seenAgents.add(action.returnOwnerAgentId);
           continue;

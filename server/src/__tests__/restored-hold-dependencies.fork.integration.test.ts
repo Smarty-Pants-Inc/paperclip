@@ -6,6 +6,9 @@ import {
   executionWorkspaces, issueComments, issueRecoveryActions, issueRelations, issues, workspaceOperations,
 } from "@paperclipai/db";
 import { deliverReconciledExecutions, markExecutionReconciliation } from "../services/execution-recovery-resolution.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -58,9 +61,12 @@ describe("delivery of a restored hold with unfinished dependencies", () => {
     const pass = () => deliverReconciledExecutions(db, heartbeatService(db).wakeup);
     const wakes = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.idempotencyKey, `execution-reconciliation:${hold!.id}`)));
-    const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, issueId), ne(heartbeatRuns.id, runId)));
-    const evidence = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0]!.evidence;
-    const finish = (index: number, status = "done") => db.update(issues).set({ status }).where(eq(issues.id, blockers[index]!.id));
+    const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.issueId, issueId), ne(heartbeatRuns.id, runId)));
+    const evidence = async () => (await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold!.id))))[0]!.evidence;
+    const finish = (index: number, status = "done") => db.update(issues).set({ status }).where(and(
+      eq(issues.companyId, companyId), eq(issues.id, blockers[index]!.id)));
     async function waiting() {
       expect(await runs()).toHaveLength(0);
       expect((await evidence()).continuationDelivery).toBe("pending");
@@ -77,7 +83,7 @@ describe("delivery of a restored hold with unfinished dependencies", () => {
         contextSnapshot: { wakeCommentId: comment!.id, recoveryActionId: hold!.id } }]);
       expect((await wakes()).filter(w => w.runId)).toMatchObject([{ runId: delivered.continuationRunId }]);
     }
-    return { issueId, blockerId: blockers[0]!.id, pass, finish, waiting, deliveredOnce };
+    return { agentId, issueId, blockerId: blockers[0]!.id, pass, finish, waiting, deliveredOnce, evidence, wakes };
   }
 
   it.each([2, 10])("keeps just the first refusal over %i passes and then delivers once", async passes => {
@@ -86,6 +92,40 @@ describe("delivery of a restored hold with unfinished dependencies", () => {
     await f.waiting();
     await f.finish(0);
     await f.deliveredOnce();
+  });
+
+  it.each(["before", "after"])("backs off when paused %s the first refusal and records it only once", async order => {
+    const f = await restore();
+    const lifecycle = createAgentLifecycle(db);
+    const plugins = createPluginWorkerManager();
+    const worker = configureAgentLifecycle(db, createLifecycleDriver(db, plugins));
+    try {
+      if (order === "after") {
+        await f.pass();
+        await f.waiting();
+      }
+      await lifecycle.pauseAgent(f.agentId);
+      await worker.process(f.agentId);
+      await f.pass();
+      const paused = await f.evidence();
+      expect(paused).toMatchObject({ continuationDelivery: "pending", continuationDeliveryAgentWaits: 1,
+        continuationDeliveryRetryAt: expect.any(String) });
+      await f.pass();
+      expect(await f.evidence()).toEqual(paused);
+      expect(await f.wakes()).toHaveLength(order === "after" ? 1 : 0);
+      await lifecycle.resumeAgent(f.agentId);
+      await worker.process(f.agentId);
+      expect((await f.evidence()).continuationDeliveryRetryAt).toBeUndefined();
+      await f.pass();
+      await f.waiting();
+      await f.pass();
+      await f.waiting();
+      await f.finish(0);
+      await f.deliveredOnce();
+    } finally {
+      await worker.stop();
+      await plugins.stopAll();
+    }
   });
 
   it("delivers on the very next pass if the blocker finishes between passes", async () => {
@@ -115,10 +155,12 @@ describe("delivery of a restored hold with unfinished dependencies", () => {
       mode: "isolated_workspace", strategyType: "git_worktree", providerType: "git_worktree" }).returning();
     const [save] = await db.insert(workspaceOperations).values({ companyId, issueId: f.blockerId,
       executionWorkspaceId: workspace!.id, phase: "workspace_finalize", status: "running" }).returning();
-    await db.update(issues).set({ status: "done", executionWorkspaceId: workspace!.id }).where(eq(issues.id, f.blockerId));
+    await db.update(issues).set({ status: "done", executionWorkspaceId: workspace!.id }).where(and(
+      eq(issues.companyId, companyId), eq(issues.id, f.blockerId)));
     await f.pass();
     await f.waiting();
-    await db.update(workspaceOperations).set({ status: "succeeded", finishedAt: new Date() }).where(eq(workspaceOperations.id, save!.id));
+    await db.update(workspaceOperations).set({ status: "succeeded", finishedAt: new Date() }).where(and(
+      eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.id, save!.id)));
     await f.deliveredOnce();
   });
 
@@ -128,7 +170,7 @@ describe("delivery of a restored hold with unfinished dependencies", () => {
     await f.finish(0, "cancelled");
     await f.pass();
     await f.waiting();
-    await db.delete(issueRelations).where(eq(issueRelations.relatedIssueId, f.issueId));
+    await db.delete(issueRelations).where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.relatedIssueId, f.issueId)));
     await f.deliveredOnce();
   });
 });
