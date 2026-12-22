@@ -86,7 +86,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     }
   });
 
-  type Verb = "get" | "post" | "put" | "patch";
+  type Verb = "get" | "post" | "put" | "patch" | "delete";
   const codeOf = (res: request.Response) => res.body?.code ?? res.body?.details?.code ?? null;
   async function ok(res: request.Test) {
     const done = await res;
@@ -390,7 +390,10 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
       status: "active", membershipRole: "admin", updatedAt: new Date() });
     const answers: Array<[string, request.Response]> = [];
     const keep = async (name: string, call: request.Test) => { const res = await call; answers.push([name, res]); return res; };
-    const sent = await keep("the send", w.asP("post", `/issues/${w.chat}/comments`).send({ body: "First message.", clientRequestId: randomUUID() }));
+    const message = { body: "First message.", clientRequestId: randomUUID() };
+    const sent = await keep("the send", w.asP("post", `/issues/${w.chat}/comments`).send(message));
+    const repeated = await keep("the same send again", w.asP("post", `/issues/${w.chat}/comments`).send(message));
+    expect(repeated.body.id).toBe(sent.body.id);
     const own = await turn(w);
     const said = await (await assistant(w))();
     const waiting = await keep("a send while the agent works", w.asP("post", `/issues/${w.chat}/comments`)
@@ -409,10 +412,12 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     await keep("P: the first load by the address", w.asP("get", `/companies/by-prefix/${company!.prefix}/chats/${w.SP}/bootstrap`));
     await keep("P: the waiting messages", w.asP("get", `/issues/${w.chat}/queued-comments`));
     await keep("P: an edit of a waiting message", w.asP("patch", `/issues/${w.chat}/queued-comments/${waiting.body.id}`).send({ body: "Second message, changed." }));
+    const third = await keep("a third send", w.asP("post", `/issues/${w.chat}/comments`).send({ body: "Third message.", clientRequestId: randomUUID() }));
+    await keep("P: a waiting message taken back", w.asP("delete", `/issues/${w.chat}/comments/${third.body.id}`));
     // Every answer that carries a message was a real one, and none names the mark or its value.
-    const carried = answers.filter(([, res]) => res.status < 300 && /First message\.|Second message/.test(res.text)).map(([name]) => name);
-    expect(carried).toEqual(expect.arrayContaining(["the send", "a send while the agent works", "P: the list", "K: the list", "SP: the list",
-      "P: one message", "P: the chat's first load", "P: the first load by the address"]));
+    const carried = answers.filter(([, res]) => res.status < 300 && /First message\.|Second message|Third message/.test(res.text)).map(([name]) => name);
+    expect(carried).toEqual(expect.arrayContaining(["the send", "the same send again", "a send while the agent works", "P: the list", "K: the list", "SP: the list",
+      "P: one message", "P: the chat's first load", "P: the first load by the address", "P: a waiting message taken back"]));
     expect([...answers.map(([name, res]) => [name, res.text] as const), ["the assistant's tool", JSON.stringify(said)] as const]
       .filter(([, text]) => /senderCredential|sender_credential|mcp_oauth/.test(text)).map(([name]) => name)).toEqual([]);
     await own.end();

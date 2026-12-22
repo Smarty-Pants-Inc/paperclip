@@ -1,7 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
-import type { MessageCredential } from "./message-credential.js";
+import { withoutSenderCredential, type MessageCredential } from "./message-credential.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -16119,7 +16119,7 @@ export function issueService(db: Db) {
           eq(issueComments.authorUserId, actor.userId), eq(issueComments.clientRequestId, options.clientRequestId)));
         if (existing) {
           if (existing.body !== redactedBody) throw conflict("Message request ID was already used for different content");
-          return existing;
+          return withoutSenderCredential(existing);
         }
       }
       if (options?.metadata?.chatMessage && !options.proactiveChatMessage) {

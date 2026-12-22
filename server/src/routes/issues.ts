@@ -29,7 +29,7 @@ import { listStalledDependencies } from "../services/recovery/blocker-stall-wake
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
-import { messageCredentialOf } from "../services/message-credential.js";
+import { messageCredentialOf, withoutSenderCredential } from "../services/message-credential.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -22414,7 +22414,7 @@ export function issueRoutes(
         },
       });
 
-      res.json(removed);
+      res.json(withoutSenderCredential(removed));
       return;
     }
 
