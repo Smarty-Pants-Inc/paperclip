@@ -787,7 +787,12 @@ fn pi_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
         _ => return None,
     };
     let id = params.get("compactionId")?.as_str()?;
-    let suffix = id.strip_prefix("cmp_")?;
+    // Fork: OpenAI names a compaction `cmp_…`, Anthropic by its message `msg_…`. A manual one is still confirmed by `cmp_` only.
+    let suffix = id.strip_prefix("cmp_").or_else(|| {
+        (reason == "context_window")
+            .then(|| id.strip_prefix("msg_"))
+            .flatten()
+    })?;
     let before = params.get("preTokens")?.as_u64()?;
     if suffix.is_empty()
         || id.len() > 128
