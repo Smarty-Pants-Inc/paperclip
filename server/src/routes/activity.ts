@@ -159,7 +159,7 @@ export function activityRoutes(db: Db) {
   }
 
   async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId" | "actsForPerson">) {
-    const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null, actsForPerson: actsForThePerson(req.actor) });
+    const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null, ...(actsForThePerson(req.actor) ? { actsForPerson: true } : {}) });
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items);
     const redacted = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
     // The all-actors list and its export name connections as the company feed does: same rule for hidden drafts.
