@@ -26,7 +26,9 @@ import {
   eq,
   inArray,
   isNull,
+  like,
   lte,
+  or,
   sql,
 } from "drizzle-orm";
 
@@ -66,6 +68,7 @@ import {
 import type { EndpointRecord, PreparedProviderInventory } from "../runtime-types.js";
 
 const SETUP_PING_LEASE_KEY = "github-setup-ping";
+const SETUP_PING_STATUSES: EndpointRow["status"][] = ["draft", "attention", "verifying"];
 
 // Called under the endpoint lock in the archive transaction. Even an expired
 // lease prevents a removed endpoint from being treated as idle history.
@@ -175,25 +178,25 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
     });
     // GitHub can send the ping before the manifest exchange returns.
     const stored = await endpointRecord(endpointId);
-    if (stored) await requestSetupPing(stored.endpoint);
+    if (stored) await requestSetupPing(stored.endpoint, "save");
     return get(endpointId);
   }
 
-  async function requestSetupPing(bot: EndpointRow) {
-    if (!bot.botExternalId || bot.setup.webhookVerifiedAt ||
-        !["draft", "attention", "verifying"].includes(bot.status)) return;
+  async function requestSetupPing(bot: EndpointRow, trigger: "save" | "poll") {
+    if (!bot.botExternalId || bot.setup.webhookVerifiedAt || !SETUP_PING_STATUSES.includes(bot.status)) return;
     let operation = "list";
     try {
       // Registration and every open wizard share one cooldown, even across
       // server processes. Don't hold a transaction during GitHub I/O.
-      const token = randomUUID();
+      const attemptId = randomUUID();
+      const token = `listing:${attemptId}`;
       const expiresAt = sql`now() + interval '10 seconds'`;
       // Cloud keeps its original one-shot registration replay; its wizard
       // drains the signed event queue rather than asking GitHub again.
       const cloud = bot.setup.github?.cloudRegistrationId;
       const eligible = and(
         eq(chatEndpoints.companyId, bot.companyId), eq(chatEndpoints.id, bot.id),
-        eq(chatEndpoints.botExternalId, bot.botExternalId), eq(chatEndpoints.status, bot.status),
+        eq(chatEndpoints.botExternalId, bot.botExternalId), inArray(chatEndpoints.status, SETUP_PING_STATUSES),
         sql`${chatEndpoints.setup}->>'webhookVerifiedAt' is null`,
         sql`${chatEndpoints.setup}#>>'{github,cloudRegistrationId}' is null`,
       );
@@ -208,7 +211,12 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
         }).onConflictDoUpdate({
           target: [chatEndpointLeases.endpointId, chatEndpointLeases.leaseKey],
           set: { token, expiresAt, updatedAt: sql`now()` },
-          setWhere: and(eq(chatEndpointLeases.companyId, bot.companyId), lte(chatEndpointLeases.expiresAt, sql`now()`)),
+          // Saving credentials may supersede a list, never a recent POST.
+          // Rotating the token fences the displaced caller below.
+          setWhere: and(eq(chatEndpointLeases.companyId, bot.companyId), or(
+            lte(chatEndpointLeases.expiresAt, sql`now()`),
+            trigger === "save" ? like(chatEndpointLeases.token, "listing:%") : undefined,
+          )),
         }).returning({ id: chatEndpointLeases.id });
       });
       if (!cloud && !claim) return;
@@ -217,14 +225,17 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
       if (!credentials.webhookSecret || !credentials.privateKey || credentials.appId !== bot.botExternalId) return;
       const appToken = githubAppJwt(credentials.appId, credentials.privateKey);
       const history = await listGitHubAppWebhookDeliveries({ fetch: fetchImpl, appToken });
+      // A previous endpoint may have accepted an existing App's only ping.
+      // Replay it once on save; routine polls retry only unsuccessful pings.
       const ping = history.deliveries.find(delivery => delivery.event === "ping" &&
-        (cloud || delivery.statusCode === null || delivery.statusCode < 200 || delivery.statusCode >= 300));
+        (trigger === "save" || delivery.statusCode === null || delivery.statusCode < 200 || delivery.statusCode >= 300));
       if (!ping) return;
 
       // A slow list may outlive the claim or race a verified ping. Fence the
       // POST and measure its cooldown from now, not from the start of the GET.
       if (claim) {
-        const [ready] = await db.update(chatEndpointLeases).set({ expiresAt, updatedAt: sql`now()` })
+        const [ready] = await db.update(chatEndpointLeases)
+          .set({ token: `sent:${attemptId}`, expiresAt, updatedAt: sql`now()` })
           .from(chatEndpoints).where(and(
             eq(chatEndpointLeases.id, claim.id), eq(chatEndpointLeases.token, token),
             eq(chatEndpointLeases.companyId, bot.companyId), eligible,
@@ -279,7 +290,7 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
         await persistCredentials(current.endpoint, { ...credentials, ...additional }, lease, userId, requester);
       });
     },
-    requestSetupPing,
+    requestSetupPing: bot => requestSetupPing(bot, "poll"),
     refreshRepositories: refreshGitHubRepositories, resources: listResources, replaceResources,
     configure: async (id, userId, context) => {
       await update(id, { allowGroupChats: true }, userId, context);
