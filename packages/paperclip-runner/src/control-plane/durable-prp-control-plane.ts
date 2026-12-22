@@ -406,11 +406,12 @@ export interface DurablePrpControlPlaneOptions {
   /** Persist the canonical event before the runner receives its cumulative ACK. */
   onCommittedEvent?: (event: PrpEvent) => Promise<void>;
   /**
-   * Fork: asked before the full event window gives up its event at `sourceSeq` for the next one. While that event is still
-   * needed, return a promise that settles when it is worth asking again: the next event is neither committed nor acknowledged
-   * until then, so the Runner keeps it. The results of commands pass a held event. Null gives the event up.
+   * Fork: asked before the new event `sourceSeq` is committed; `evictedSourceSeq` names the one that the full event window gives
+   * up for it, or is null while there is room. When the consumer cannot take the event yet, or the one given up is still needed, return a
+   * promise that settles when it is worth asking again: the new event is neither committed nor acknowledged until then, so the
+   * Runner keeps it. The results of commands pass a held event. Null commits the event.
    */
-  holdEventEviction?: (sourceSeq: number) => Promise<void> | null;
+  holdEvent?: (sourceSeq: number, evictedSourceSeq: number | null) => Promise<void> | null;
   /** Fork: called right before the journal of one run is replaced by the next run's: the last look at its events. */
   beforeRunRotation?: () => void;
   /**
@@ -3426,7 +3427,7 @@ class AuthorityConnection {
   readonly deliveredAtAttach = new Set<string>();
   queuedInboundFrames = 0;
   unacknowledgedEvents = 0;
-  /** Fork: it closed while an event was held (holdEventEviction). That event and every later one stay with the Runner. */
+  /** Fork: it closed while an event was held (holdEvent). That event and every later one stay with the Runner. */
   eventsLeftWithRunner = false;
   /** Fork: an event is held, and every frame that arrived behind it waits as well. */
   eventHeld = false;
@@ -3536,7 +3537,7 @@ export class DurablePrpControlPlane {
   readonly #authorityRunId: () => string | undefined;
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
-  readonly #holdEventEviction?: DurablePrpControlPlaneOptions["holdEventEviction"];
+  readonly #holdEvent?: DurablePrpControlPlaneOptions["holdEvent"];
   readonly #beforeRunRotation?: DurablePrpControlPlaneOptions["beforeRunRotation"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
   #beforeAuthenticatedConnection?: DurablePrpControlPlaneOptions["beforeAuthenticatedConnection"];
@@ -3619,7 +3620,7 @@ export class DurablePrpControlPlane {
     this.#semanticInputSourceRunId = this.#semanticInputMode === "retain_only" ? options.identity.runId : null;
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
-    this.#holdEventEviction = options.holdEventEviction;
+    this.#holdEvent = options.holdEvent;
     this.#beforeRunRotation = options.beforeRunRotation;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
     this.#beforeAuthenticatedConnection = options.beforeAuthenticatedConnection;
@@ -4663,7 +4664,7 @@ export class DurablePrpControlPlane {
     return queued === undefined ? null : Math.max(queued.queuedAt, this.#inboundFrameSettledAt);
   }
 
-  /** Fork: whether an event of the connected Runner is held (holdEventEviction), and with it everything behind it. */
+  /** Fork: whether an event of the connected Runner is held (holdEvent), and with it everything behind it. */
   get holdsEvents(): boolean {
     return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.eventHeld;
   }
@@ -6779,7 +6780,7 @@ export class DurablePrpControlPlane {
     // Keep every unpaired semantic input as a durable close/restart fence.
     // Decide capacity before the business callback: exhaustion cannot commit
     // a new external effect whose local evidence would then be discarded.
-    // Fork: a loop, because the next event waits for as long as the oldest one is still needed (holdEventEviction).
+    // Fork: a loop, because the event waits for as long as the consumer has no room or still needs the oldest one (holdEvent).
     for (;;) {
       const eventToEvict =
         existing === undefined &&
@@ -6790,8 +6791,8 @@ export class DurablePrpControlPlane {
         connection.close();
         return;
       }
-      const held = eventToEvict === null ? null
-        : this.#holdEventEviction?.(this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
+      const held = existing !== undefined ? null
+        : this.#holdEvent?.(sourceSeq, eventToEvict === null ? null : this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
       if (held === null) break;
       // The acknowledgement of the last events before it was put off to the end of this burst, and nobody sees them before their
       // checkpoint is written. What is held begins where those end, so first them.

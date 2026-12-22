@@ -145,6 +145,10 @@ const packageRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const executableSuffix = process.platform === "win32" ? ".exe" : "";
 const MAX_NOTIFICATION_COUNT = 2_048;
 const MAX_NOTIFICATION_BYTES = 4 * 1024 * 1024;
+// Fork: how much of a live stream may lie unread before the next event waits. An event is measured as the Runner sent it until it
+// is mapped, and a notification can carry its text three times.
+const LIVE_UNREAD_COUNT = 1_792;
+const LIVE_UNREAD_BYTES = 2.5 * 1024 * 1024;
 // Fork: how many events of a backlog stay in the journal although the consumer of the run's events has asked for the next one:
 // it can have 256 streamed ones still on their way to the transcript.
 const KEPT_EVENT_MARGIN = 1_024;
@@ -2528,8 +2532,17 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
   /** Fork: told whenever the reader asks for the next entry. */
   onRead: (() => void) | null = null;
 
-  constructor(backlogThrough: () => number = () => 0) {
+  /** Fork: the last Runner event that was let in because there was room for it (#holdEvent). */
+  readonly #admittedThrough: () => number;
+
+  constructor(backlogThrough: () => number = () => 0, admittedThrough: () => number = () => 0) {
     this.#backlogThrough = backlogThrough;
+    this.#admittedThrough = admittedThrough;
+  }
+
+  /** Fork: what counts towards the bound. */
+  get live(): { count: number; bytes: number } {
+    return { count: this.#values.length - this.#backlog, bytes: this.#bytes };
   }
 
   /** Fork: whether entries of a backlog are still queued. */
@@ -2561,15 +2574,17 @@ class NotificationQueue implements AsyncIterable<CodexRpcNotification> {
 
   #push(entry: NotificationQueueEntry): void {
     if (this.#closed) return;
-    // Fork: the bound is for a live stream that the driver leaves unread. A backlog is there at once, however fast the driver is;
-    // the control plane's event window and the Runner's outbox bound it, and what comes in behind it waits with it.
+    // Fork: the events of a live stream that the driver leaves unread wait with the Runner (#liveStreamIsFull), so one that was let
+    // in has its place; the bound is for all that comes without having waited. A backlog is there at once, however fast the
+    // driver is; the control plane's event window and the Runner's outbox bound it, and what comes in behind it waits with it.
     if (this.#backlog > 0 || (entry.sourceSeq !== undefined && entry.sourceSeq <= this.#backlogThrough())) {
       entry.ofBacklog = true;
       this.#backlog += 1;
       this.#backlogBytes += entry.bytes;
       this.#longBacklog ||= this.#backlog > MAX_NOTIFICATION_COUNT || this.#backlogBytes > MAX_NOTIFICATION_BYTES;
     } else {
-      if (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES) {
+      if ((entry.sourceSeq === undefined || entry.sourceSeq > this.#admittedThrough())
+        && (this.#values.length >= MAX_NOTIFICATION_COUNT || this.#bytes + entry.bytes > MAX_NOTIFICATION_BYTES)) {
         throw new Error("PRP provider notification queue bound exceeded");
       }
       this.#bytes += entry.bytes;
@@ -4723,7 +4738,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #root: string;
   readonly #ownsRoot: boolean;
   // Fork: it is told how far the Runner's backlog reaches.
-  readonly #queue = new NotificationQueue(() => this.#core?.replayedThroughSourceSeq ?? 0);
+  readonly #queue = new NotificationQueue(() => this.#core?.replayedThroughSourceSeq ?? 0, () => this.#admittedThroughSourceSeq);
   readonly #startedAt = new Date().toISOString();
   readonly #evidence: CapabilityRunnerdProcessEvidence;
   #handler: CodexServerRequestHandler = async () => ({
@@ -4759,8 +4774,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #pumpRetryMs = 0;
   #stopFollowingCore: (() => void) | null = null;
   #eventSourceSeq = 0;
-  /** Fork: the event of a backlog that has to be read and kept before the next one is committed (#holdEventEviction). */
-  #heldForSourceSeq = 0;
+  /** Fork: the event that has to be read and kept before the next one is committed, or null: a live stream has to be read (#holdEvent). */
+  #heldForSourceSeq: number | null = null;
+  /** Fork: the last live event that was let in (#holdEvent). */
+  #admittedThroughSourceSeq = 0;
+  /** Fork: the size of events that are committed and not in the driver's queue yet. */
+  readonly #eventBytes = new WeakMap<object, number>();
   readonly #heldEventWaiters = createStateChangeWaiterSet();
   /** Fork: the next run is being attached. */
   #leavingRun = false;
@@ -6002,7 +6021,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }, earlyClaim?: Promise<void>): Promise<void> {
     const { core, retainingSource } = this.#assertRunAttachmentAdmission();
-    // Fork: nothing of the old run is held from here on (#holdEventEviction).
+    // Fork: nothing of the old run is held from here on (#holdEvent).
     this.#leavingRun = true;
     this.#heldEventWaiters.notify();
     try { this.options.onRunAttachmentStart?.(input.runId); } catch { /* An early request never changes attachment. */ }
@@ -7759,7 +7778,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
-      holdEventEviction: (sourceSeq) => this.#holdEventEviction(sourceSeq),
+      holdEvent: (sourceSeq, evictedSourceSeq) => this.#holdEvent(sourceSeq, evictedSourceSeq),
       beforeRunRotation: () => this.#deliverLeftRun(),
       onAuthenticatedDisconnect: intact => this.#handle?.requestExitVerification?.(false, (): boolean => this.#core === core && intact()),
       // The runner process is up once it authenticates; provider work follows.
@@ -8334,7 +8353,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
-      holdEventEviction: (sourceSeq) => this.#holdEventEviction(sourceSeq),
+      holdEvent: (sourceSeq, evictedSourceSeq) => this.#holdEvent(sourceSeq, evictedSourceSeq),
       beforeRunRotation: () => this.#deliverLeftRun(),
       onAuthenticatedDisconnect: intact => this.#handle?.requestExitVerification?.(false, (): boolean => this.#core === core && intact()),
       // The runner process is up once it authenticates; provider work follows.
@@ -10484,15 +10503,23 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    * Fork: one rule decides what the Runner may forget. An event of a backlog leaves the journal, and so makes room for the next
    * one to be acknowledged, once the driver has mapped it and the run's transcript has kept what it became. Until then the next
    * event waits uncommitted: the Runner keeps it, and a controller that takes over finds everything here or there.
+   * An event of a live stream waits as well while the driver has as much of the stream unread as its queue may hold: nobody reads
+   * before the driver has its session, and in the middle of a turn a Runner sends thousands of small streamed pieces in that time.
    * There are two exceptions. The Runner goes to its next run, and before that tells of the end of its turn, only when its whole
    * outbox is acknowledged, and a driver may read only after that. So the unread rest is held in memory while the next run is
    * attached: at most what the outbox held. And a driver that closes the session reads no further.
    */
-  #holdEventEviction(sourceSeq: number): Promise<void> | null {
+  #holdEvent(nextSourceSeq: number, evictedSourceSeq: number | null): Promise<void> | null {
     const core = this.#core;
     if (core === null || (this.#closed && !this.#controllerDetachedForRestart) || !this.#eventIdentity
-      || !recoveryIdentityMatches(core.store.state.identity, this.#eventIdentity)
-      || (sourceSeq > core.replayedThroughSourceSeq && !this.#queue.holdsBacklog)) return null;
+      || !recoveryIdentityMatches(core.store.state.identity, this.#eventIdentity)) return null;
+    if (!this.#leavingRun && this.#liveStreamIsFull(core)) {
+      this.#heldForSourceSeq = null;
+      return this.#heldEventWaiters.wait(HELD_EVENT_RECHECK_MS);
+    }
+    this.#admittedThroughSourceSeq = nextSourceSeq;
+    const sourceSeq = evictedSourceSeq;
+    if (sourceSeq === null || (sourceSeq > core.replayedThroughSourceSeq && !this.#queue.holdsBacklog)) return null;
     // Events can arrive faster than the pump's task comes round; an event is mapped before it leaves the journal.
     if (sourceSeq > this.#eventSourceSeq && this.#pumpActive) {
       if (this.#leavingRun) this.#deliverLeftRun();
@@ -10503,9 +10530,37 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return this.#heldEventWaiters.wait(HELD_EVENT_RECHECK_MS);
   }
 
+  /** Fork: whether the driver has as much of a live stream unread as its queue may hold, wherever it lies: queued, deferred or only committed. */
+  #liveStreamIsFull(core: DurablePrpControlPlane): boolean {
+    // The rest of a backlog comes before anything live, and mostly the driver has read everything: then there is nothing to measure.
+    if (this.#failure !== null || core.store.state.ackedSourceSeq < core.replayedThroughSourceSeq
+      || this.#queue.live.count + this.#deferredTurnStartEvents.length + core.store.state.ackedSourceSeq - this.#eventSourceSeq < 2) return false;
+    const full = () => {
+      let { count, bytes } = this.#queue.live;
+      const add = (event: DurableRecoveryCommittedEvent) => {
+        if (event.sourceSeq <= core.replayedThroughSourceSeq) return;
+        let size = this.#eventBytes.get(event);
+        if (size === undefined) this.#eventBytes.set(event, size = Buffer.byteLength(JSON.stringify(record(event.envelope.payload).payload ?? null)));
+        count += 1;
+        bytes += size;
+      };
+      this.#deferredTurnStartEvents.forEach(add);
+      const committed = core.store.state.committedEvents;
+      for (let index = committed.length - 1; index >= 0 && committed[index]!.sourceSeq > this.#eventSourceSeq; index -= 1) add(committed[index]!);
+      return count >= LIVE_UNREAD_COUNT || bytes >= LIVE_UNREAD_BYTES;
+    };
+    if (!full()) return false;
+    // Perhaps only the pump's task has not come round yet.
+    if (this.#pumpActive) this.#pumpEventsSafely();
+    return this.#failure === null && full();
+  }
+
   #wakeHeldEvent(): void {
-    if (this.#heldEventWaiters.size > 0
-      && this.#heldForSourceSeq + KEPT_EVENT_MARGIN + HELD_EVENT_WAKE_STEP <= this.#keptThroughSourceSeq()) this.#heldEventWaiters.notify();
+    if (this.#heldEventWaiters.size === 0) return;
+    if (this.#heldForSourceSeq === null) {
+      const { count, bytes } = this.#queue.live;
+      if (count <= LIVE_UNREAD_COUNT / 2 && bytes <= LIVE_UNREAD_BYTES / 2) this.#heldEventWaiters.notify();
+    } else if (this.#heldForSourceSeq + KEPT_EVENT_MARGIN + HELD_EVENT_WAKE_STEP <= this.#keptThroughSourceSeq()) this.#heldEventWaiters.notify();
   }
 
   /** Fork: the driver tells which Runner event the oldest thing it made names that the transcript has not kept yet. */

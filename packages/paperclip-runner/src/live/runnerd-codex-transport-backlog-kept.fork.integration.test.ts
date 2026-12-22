@@ -96,6 +96,20 @@ describe("the next run attaches before the driver has read the last one's backlo
     expect(seen).toEqual([...range(acked, last), 1]);
   }, 40_000);
 
+  it("delivers all of a live stream as well, of which the Runner had kept a part because it was unread", async () => {
+    const { runner, core, second, last: away, notifications } = await absence(items(1), false);
+    await second.transport.request("thread/read", {});
+    await readThrough(notifications, away);
+    runner.emit(...items(3_000));
+    await vi.waitFor(() => expect(core().holdsEvents).toBe(true), { timeout: 10_000 });
+    runner.completeTurn();
+    const last = runner.lastSourceSeq;
+    await second.transport.attachRun!(nextRun);
+    expect(runner.leftRunsAt).toEqual([last]);
+    runner.emit(...items(1));
+    expect(await readThrough(notifications, 1)).toEqual([...range(away + 1, last), 1]);
+  }, 40_000);
+
   it.each([1_500, 2_500])("delivers all %i when the Runner signs in for the new run only after run.attach has returned", async (unread) => {
     let returned!: () => void;
     const attached = new Promise<void>(resolve => { returned = resolve; });

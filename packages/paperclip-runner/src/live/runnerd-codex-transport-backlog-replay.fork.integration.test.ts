@@ -1,5 +1,6 @@
 // A Runner that reattaches after a long absence sends every event it committed meanwhile. The transport takes them as fast as
 // the driver reads and the transcript keeps them, so the notification queue's bound never ends the session.
+import type { SyntheticEvent } from "../../test/support/synthetic-runner-peer.js";
 import { describe, expect, it, vi } from "vitest";
 import { makeDriver } from "../drivers/codex/codex-app-server-driver.test-support.js";
 import { backlog, identity, output, range, readThrough, session, type Bundle } from "../../test/support/runner-backlog-session.js";
@@ -216,9 +217,9 @@ describe("a reattach with a committed backlog", () => {
 });
 
 describe("live events", () => {
-  it.each(["a first session", "a session whose replay has ended"])("still end %s that a driver leaves unread past the queue's bound", async (kind) => {
-    const { runner, first, attach, applied, restore } = await session();
-    let transport = first.transport;
+  it.each(["a first session", "a session whose replay has ended"])("wait with the Runner of %s when a driver leaves more of them unread than its queue holds", async (kind) => {
+    const { runner, first, attach, applied, restore, core } = await session();
+    let transport = first.transport, read = runner.lastSourceSeq;
     if (kind !== "a first session") {
       await first.detachControllerForRestart();
       await restore();
@@ -227,11 +228,40 @@ describe("live events", () => {
       const second = attach(applied(acked));
       await second.transport.request("thread/read", {});
       transport = second.transport;
-      await readThrough(transport.notifications()[Symbol.asyncIterator](), runner.lastSourceSeq);
+      read = runner.lastSourceSeq;
+      await readThrough(transport.notifications()[Symbol.asyncIterator](), read);
       // The delivery task that finds nothing left ends the replay.
       await new Promise<void>(resolveTask => setImmediate(() => setImmediate(resolveTask)));
     }
     runner.emit(...backlog(2_100));
-    await vi.waitFor(() => expect(transport.request("turn/interrupt", {})).rejects.toThrow("PRP provider notification queue bound exceeded"), { timeout: 10_000 });
+    await vi.waitFor(() => expect(core().holdsEvents).toBe(true), { timeout: 10_000 });
+    // The Runner keeps the rest, and a command is answered all the same.
+    expect(runner.ackedSourceSeq).toBeLessThan(runner.lastSourceSeq);
+    await transport.request("turn/steer", { input: [{ type: "text", text: "Go on." }] });
+    const last = runner.lastSourceSeq;
+    expect((await readThrough(transport.notifications()[Symbol.asyncIterator](), last)).filter(sourceSeq => sourceSeq > read)).toEqual(range(read + 1, last));
   }, 60_000);
+
+  // The driver's copy of an event is larger than the Runner's: some carry their text three times.
+  it.each(["item.completed", "item.delta", "tool.execution.completed"].flatMap(eventType => [40, 4_200].map(bytes => ({ eventType, bytes }))))(
+    "wait with the Runner while a controller that takes over looks something up: 3,000 $eventType of $bytes bytes", async ({ eventType, bytes }) => {
+      const { runner, first, attach, restore, core } = await session();
+      const text = "x\"\n".repeat(bytes / 3);
+      const live = (index: number): SyntheticEvent => ({ eventType, payload: eventType === "tool.execution.completed"
+        ? { schema: "paperclip.tool.execution.v1", executionId: `tool-${index}`, transport: "process", operation: "execute", name: "check", target: null, namespace: null,
+          readOnly: null, status: "completed", durationMs: null, exitCode: 0, progress: null, output: text, outputBytes: text.length, outputTruncated: false, outputDigest: `sha256:${"a".repeat(64)}` }
+        : { provider: "codex", itemId: `message-${index}`, kind: "agentMessage", status: "completed", channel: "progress", text } });
+      runner.emit({ eventType: "item.completed", payload: { itemId: "first", kind: "agentMessage", status: "completed", text: "Starting." } });
+      await vi.waitFor(() => expect(runner.ackedSourceSeq).toBe(runner.lastSourceSeq));
+      await first.detachControllerForRestart();
+      await restore();
+      const acked = runner.ackedSourceSeq;
+      const { transport } = attach({ recordedTurnItemIds: async (_turnId, itemIds) => {
+        runner.emit(...Array.from({ length: 3_000 }, (_, index) => live(index)));
+        await vi.waitFor(() => expect(core().holdsEvents).toBe(true), { timeout: 20_000 });
+        return itemIds;
+      } });
+      await transport.request("thread/read", {});
+      expect(await readThrough(transport.notifications()[Symbol.asyncIterator](), runner.lastSourceSeq)).toEqual(range(acked + 1, runner.lastSourceSeq));
+    }, 60_000);
 });
