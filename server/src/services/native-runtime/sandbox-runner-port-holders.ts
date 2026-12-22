@@ -229,18 +229,6 @@ export type CheckedIdleRunner = Omit<SandboxRunnerHolder, "idle" | "runId" | "pr
   runId: string; processStartFingerprint: string;
 };
 
-// Fork: diagnostics only. Never signal these processes or read their argv.
-export async function unattributedProcessNames(runner: CommandManagedRuntimeRunner, remaining: unknown): Promise<string[]> {
-  if (!Array.isArray(remaining)) return [];
-  const pids = remaining.filter(id => Number.isSafeInteger(id) && id > 0).slice(0, 16).map(String);
-  if (!pids.length) return [];
-  const result = await runner.execute({ command: "sh", args: ["-c",
-    'for pid do cat "/proc/$pid/comm" 2>/dev/null || :; done', "paperclip-runner-orphan-names", ...pids],
-    bypassSession: true, timeoutMs: 2_000 }).catch(() => null);
-  if (!result || result.timedOut || result.exitCode !== 0) return [];
-  return [...new Set(result.stdout.split("\n").filter(name => /^[A-Za-z0-9_.+-]{1,15}$/.test(name)))].slice(0, 16);
-}
-
 const ENDED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
 const LINEAGE_REAPED_ACTION = "native.runner_lineage_reaped";
 

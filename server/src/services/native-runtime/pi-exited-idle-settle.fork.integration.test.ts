@@ -40,7 +40,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const servicePid = Number(service.stdout);
         expect(servicePid).toBeGreaterThan(2);
         if (fault === "missing at first read") await rename(marker, `${marker}.old`);
-        let moved = false, reappeared = false, reaps = 0;
+        let moved = false, reappeared = false, reaps = 0, remaining = 0;
         const execute = box.runner.execute.bind(box.runner);
         box.runner.execute = async request => {
           if (!moved && request.args?.[2] === "paperclip-runner-recovery-check" &&
@@ -55,8 +55,12 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
             if (fault === "reappeared as link") await symlink(`${marker}.absent`, marker);
             else await writeFile(marker, previous);
           }
-          if (request.args?.[2] === "paperclip-runner-predecessor-reap") reaps++;
-          return execute(request);
+          const result = await execute(request);
+          if (request.args?.[2] === "paperclip-runner-predecessor-reap") {
+            reaps++;
+            remaining = JSON.parse(result.stdout.trim().split("\n").at(-1)!).remaining.length;
+          }
+          return result;
         };
         const next = await box.send({ reply: "The follow-up.", pack: box.packA, expectFailure: true });
         const proof = box.logs.filter(line => line.includes("[paperclip-runner]")).slice(-6).join("\n");
@@ -71,7 +75,9 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(await box.transcript()).toEqual(["The submitted turn."]);
           if (fault === "same boot") {
             expect(reaps).toBe(1);
-            expect(proof).toMatch(/lineage_unattributed_orphan.*tail/);
+            expect(proof).not.toContain("tail");
+            expect(remaining).toBeGreaterThan(0);
+            expect(proof).toContain(`lineage_unattributed_orphan count=${remaining}`);
             expect(proof).not.toContain("/dev/null");
           }
         }
@@ -80,7 +86,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
       } finally { await box.close(); }
     }, 180_000);
 
-  realProcessIt.each(["hydration", "torn history", "rewritten history", "appended history", "live runner journal", "live provider journal", "copied runner journal",
+  realProcessIt.each(["hydration", "large backup", "torn history", "rewritten history", "appended history", "live runner journal", "live provider journal", "copied runner journal",
     "copied provider journal", "lost second archive", "changed turn", "changed thread", "regressed cursor",
     "other sandbox", "still running", "lost GET", "refused GET", "two lost GETs", "GET deadline", "GET changed runner", "GET changed provider",
     "unconfirmed inspection", "unconfirmed syncOut", "unconfirmed syncOut with reset", "GET at suspend"])(
@@ -97,6 +103,11 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const pid = Number((await readFile(join(state, "runner-process.identity"), "utf8")).split("\n")[1]);
         expect(pid).toBeGreaterThan(1);
         if (fault !== "still running") await stopOwnedProcessGroup(pid, box.remoteCwd);
+        if (fault === "large backup") {
+          // More than the external importer's limit, still a legal backup.
+          const entry = JSON.stringify({ type: "custom", customType: "tool-output", data: "x".repeat(1 << 20) }) + "\n";
+          for (let i = 0; i < 64; i++) await appendFile(box.transcriptPath, entry);
+        }
         const execute = box.runner.execute.bind(box.runner), sync = box.runner.syncOut!.bind(box.runner);
         box.runner.execute = async request => {
           const script = request.args?.[1] ?? "";
@@ -126,7 +137,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
             const journal = JSON.parse(await readFile(join(state, "runner-state.json"), "utf8"));
             // Inject the transport failure only at the preliminary tar of the
             // suspend-only close. The provider transfer runs a real archive.
-            if (journal.lifecycle === "suspended" && fault !== "still running") {
+            if (journal.lifecycle === "suspended" && fault !== "still running" && fault !== "large backup") {
               return { exitCode: 1, signal: null, timedOut: false, startedAt: new Date().toISOString(), pid: null,
                 stdout: "", stderr: "tar: ./restored-file: file changed as we read it\n" };
             }
@@ -190,7 +201,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(paths).toHaveLength(0);
           expect(copied, proof).toEqual([]);
           expect(second.result?.exitCode, proof).toBe(0);
-        } else if (["hydration", "appended history", "lost GET", "refused GET", "unconfirmed inspection"].includes(fault)) {
+        } else if (["hydration", "large backup", "appended history", "lost GET", "refused GET", "unconfirmed inspection"].includes(fault)) {
           expect(unconfirmed).toBe(fault === "unconfirmed inspection" ? 1 : 0);
           expect(second.error, proof).toBeNull();
           expect(second.result?.exitCode).toBe(0);
@@ -198,7 +209,9 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(copied).toEqual(fault.endsWith(" GET") ? ["ready", "ready", "suspended"] : ["ready", "suspended"]);
           expect(tars).toBe(0);
           expect(paths).toEqual([expect.stringContaining("provider archive")]);
-          expect(log.filter(row => row.event === "thread/resume").at(-1)).toMatchObject({ thread: original.thread, replies: [reply] });
+          const resumed = log.filter(row => row.event === "thread/resume").at(-1);
+          expect(resumed?.thread).toBe(original.thread);
+          expect(resumed?.replies).toEqual(fault === "large backup" ? [reply, ...Array(64).fill(null)] : [reply]);
           expect(log.filter(row => row.event === "turn/start").map(row => row.thread)).toEqual([original.thread, original.thread]);
           expect(await box.transcript()).toEqual([reply, "Second turn."]);
         } else {
