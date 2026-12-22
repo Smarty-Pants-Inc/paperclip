@@ -254,7 +254,8 @@ that person, with a standard credential.
   Then its send gets `409 waits_for_person`, and the person's page shows
   `waitsForPerson: true`. It goes on once the person writes in the thread, or has the
   agent send from another task or from their chat. Each side counts its own answers.
-- A half sends and receives at most 120 messages in an hour (`429 link_rate_limited`).
+- A half sends and receives at most 120 messages in an hour (`429 link_rate_limited`),
+  and keeps at most 100,000 for good (`409 link_limit`). Nothing is deleted to make room.
 - **The agent is told, in its prompt.** In a person's chat with their primary agent: where
   links are listed and how to write over one. Others in the company may read that chat and
   its runs, so the text is the same for every person, with a link or without. In the

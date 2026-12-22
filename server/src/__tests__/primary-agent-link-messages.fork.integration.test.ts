@@ -1235,6 +1235,22 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect.poll(async () => (await outboxRow(s1, sent.body.messageId)).state, { timeout: 20_000 }).toBe("delivered");
   });
 
+  it("keeps a fixed number of messages on a half: at it neither side stores another, and the sender hears why", async () => {
+    const p = await linkedPerson("tess");
+    const fill = (s: TestServer, company: string, link: string) => s.db.execute(sql`
+      insert into primary_agent_link_messages (company_id, link_id, direction, message_id, body_sha256, state, created_at)
+      select ${company}::uuid, ${link}::uuid, 'inbound', gen_random_uuid(), 'made-up', 'delivered', now() - interval '2 days' from generate_series(1, 100000)`);
+    const held = async (s: TestServer, link: string) => (await s.db.select({ n: sql<number>`count(*)::int` }).from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.linkId, link)))[0]!.n;
+    const companyOf = async (s: TestServer, link: string) => (await s.db.select({ id: primaryAgentLinks.companyId }).from(primaryAgentLinks).where(eq(primaryAgentLinks.id, link)))[0]!.id;
+    await fill(s2, await companyOf(s2, p.link2), p.link2);
+    const refused = await send(s1, p.run, p.link1, { body: "One more?", idempotencyKey: "full-there" });
+    expect(refused.body).toMatchObject({ state: "refused", reason: "link_limit" });
+    expect([await held(s2, p.link2), (await threadComments(s2, p.link2)).length]).toEqual([100_000, 0]);
+    await fill(s1, await companyOf(s1, p.link1), p.link1);
+    const own = await send(s1, p.run, p.link1, { body: "And one more?", idempotencyKey: "full-here" });
+    expect([own.status, own.body.code, await held(s1, p.link1)]).toEqual([409, "link_limit", 100_001]);
+  }, 120_000);
+
   /** Everything one server knows of a message: its row, its comments and its wakes. */
   async function sides(p: Awaited<ReturnType<typeof linkedPerson>>, messageId: string) {
     const own = await outboxRow(s1, messageId);

@@ -145,6 +145,7 @@ export const PRIMARY_AGENT_LINK_TERMINAL_EXCHANGE_CODES = [
   "message_id_conflict",
   "envelope_invalid",
   "body_too_large",
+  "link_limit",
 ] as const;
 /**
  * Answers after which the same message may be tried again, with a fresh statement and the same message id:

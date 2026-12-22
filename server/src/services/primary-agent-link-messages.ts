@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, gte, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import {
   agentApiKeys,
   agentWakeupRequests,
@@ -19,6 +19,7 @@ import {
   PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS,
   PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES as CODES,
   PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+  PRIMARY_AGENT_LINK_MESSAGES_IN_ALL,
   PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR,
   PRIMARY_AGENT_LINK_ORIGIN_KIND,
   PRIMARY_AGENT_LINK_PEER_CODE_UNRECOGNIZED,
@@ -67,6 +68,7 @@ import {
   registerPrimaryAgentLinkWaitsForPersonReader,
   type PrimaryAgentLinkEvaluation,
 } from "./primary-agent-links.js";
+import { linkCompanyIds } from "./primary-agent-link-storage.js";
 import { isPersonalDashboardConversation } from "./responsibility-privacy.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
@@ -331,11 +333,15 @@ async function repliesWithoutThePerson(tx: Db, link: Pick<PrimaryAgentLinkRow, "
   return row?.count ?? 0;
 }
 
-async function messagesInLastHour(tx: Db, link: Pick<PrimaryAgentLinkRow, "id" | "companyId">) {
-  const [row] = await tx.select({ count: sql<number>`count(*)::int` }).from(primaryAgentLinkMessages).where(and(
-    eq(primaryAgentLinkMessages.companyId, link.companyId), eq(primaryAgentLinkMessages.linkId, link.id), gte(primaryAgentLinkMessages.createdAt, new Date(Date.now() - 3_600_000)),
-  ));
-  return row?.count ?? 0;
+/** Which of a half's two limits is reached, if any: for good, or for this hour. Asked under the half's lock, before a new message. */
+async function messageLimitReached(tx: Db, link: Pick<PrimaryAgentLinkRow, "id" | "companyId">): Promise<"all" | "hour" | null> {
+  const [used] = await tx.select({
+    all: sql<number>`count(*)::int`,
+    hour: sql<number>`count(*) filter (where ${primaryAgentLinkMessages.createdAt} >= ${new Date(Date.now() - 3_600_000).toISOString()}::timestamptz)::int`,
+  }).from(primaryAgentLinkMessages)
+    .where(and(eq(primaryAgentLinkMessages.companyId, link.companyId), eq(primaryAgentLinkMessages.linkId, link.id)));
+  if ((used?.all ?? 0) >= PRIMARY_AGENT_LINK_MESSAGES_IN_ALL) return "all";
+  return (used?.hour ?? 0) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR ? "hour" : null;
 }
 
 function blockedRefusal(evaluation: PrimaryAgentLinkEvaluation) {
@@ -674,9 +680,9 @@ async function sendMessage(
     }
     if (!evaluation.usable) throw blockedRefusal(evaluation);
     if (!evaluation.pairConfirmed) return { needsHello: true as const };
-    if (await messagesInLastHour(tx, link) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR) {
-      throw refuse(429, CODES.linkRateLimited, "Too many messages on this link in the last hour.");
-    }
+    const limit = await messageLimitReached(tx, link);
+    if (limit === "all") throw refuse(409, CODES.linkLimit, "This link holds as many messages as this server keeps for one link.");
+    if (limit === "hour") throw refuse(429, CODES.linkRateLimited, "Too many messages on this link in the last hour.");
     if (context.source.id === link.threadIssueId && await repliesWithoutThePerson(tx, link) >= PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON) {
       throw refuse(409, CODES.waitsForPerson, `You have answered ${PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON} times on this link without a word from your person. `
         + "Do not send again: tell them in this task where it stands and what you need. The link goes on when they write here.");
@@ -869,9 +875,10 @@ async function receiveMessage({ db, link: verified, claims, envelope }: Paramete
       await inboundRefusal(tx, link, messageId, inReplyTo, "stale_generation", envelope.generation);
       return { answer: { status: 409, json: { error: "This message was sent on generations that are no longer the confirmed ones.", code: "stale_generation", generation: link.stopGeneration, messageId } } };
     }
-    if (await messagesInLastHour(tx, link) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR) {
-      return { answer: { status: 429, json: { error: "Too many messages on this link in the last hour.", code: "link_rate_limited" } } };
-    }
+    const limit = await messageLimitReached(tx, link);
+    // For good, and the message is named: its sender ends it as refused instead of trying again.
+    if (limit === "all") return { answer: { status: 409, json: { error: "This link holds as many messages as this server keeps for one link.", code: CODES.linkLimit, messageId } } };
+    if (limit === "hour") return { answer: { status: 429, json: { error: "Too many messages on this link in the last hour.", code: "link_rate_limited" } } };
     const thread = await ensureThread(tx, link, evaluation.primaryAgentId, true);
     const comment = await addThreadComment(tx, {
       thread, body, authorAgentId: null, marker: { linkId: link.id, messageId, inReplyToMessageId: inReplyTo, direction: "inbound",
@@ -947,36 +954,39 @@ export function startPrimaryAgentLinkMessageWork(
     async run(signal) {
       requested = false;
       const now = new Date();
-      // One worker serves every company of this server, so these scans name none. Each row they find is then read and
-      // written with its own company.
-      const pendingWakes = await db.select().from(primaryAgentLinkMessages)
-        .where(eq(primaryAgentLinkMessages.wakeState, "pending")).orderBy(asc(primaryAgentLinkMessages.createdAt)).limit(OUTBOX_BATCH);
-      for (const row of pendingWakes) {
-        signal.throwIfAborted();
-        await requestWake(db, row);
+      let soonest: number | null = null;
+      // One worker serves the whole server, company by company: every read and write names its own.
+      for (const companyId of await linkCompanyIds(db)) {
+        const own = eq(primaryAgentLinkMessages.companyId, companyId);
+        const waiting = and(own, eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.state, "not_confirmed"));
+        const pending = and(own, eq(primaryAgentLinkMessages.wakeState, "pending"));
+        const pendingWakes = await db.select().from(primaryAgentLinkMessages).where(pending).orderBy(asc(primaryAgentLinkMessages.createdAt)).limit(OUTBOX_BATCH);
+        for (const row of pendingWakes) {
+          signal.throwIfAborted();
+          await requestWake(db, row);
+        }
+        const due = await db.select({ companyId: primaryAgentLinkMessages.companyId, id: primaryAgentLinkMessages.id }).from(primaryAgentLinkMessages).where(and(
+          waiting, isNull(primaryAgentLinkMessages.inFlightAt),
+          or(lte(primaryAgentLinkMessages.nextAttemptAt, now), lte(primaryAgentLinkMessages.deadlineAt, now)),
+        )).orderBy(asc(primaryAgentLinkMessages.nextAttemptAt)).limit(OUTBOX_BATCH);
+        for (const row of due) {
+          signal.throwIfAborted();
+          await attemptDelivery(db, row, { due: true });
+        }
+        // An attempt left in flight by a stopped process is unknown, not lost: try it again with the same id.
+        await db.update(primaryAgentLinkMessages).set({ inFlightAt: null, nextAttemptAt: now, reason: UNANSWERED, updatedAt: now }).where(and(
+          waiting, isNotNull(primaryAgentLinkMessages.inFlightAt),
+          lte(primaryAgentLinkMessages.inFlightAt, new Date(now.getTime() - IN_FLIGHT_STALE_MS)),
+        ));
+        // Also when an attempt still with the transport will have been left behind: nothing else wakes this worker for it.
+        const [next] = await db.select({ at: sql<Date | null>`least(min(${primaryAgentLinkMessages.nextAttemptAt}), min(${primaryAgentLinkMessages.deadlineAt}),
+            min(${primaryAgentLinkMessages.inFlightAt}) + ${`${IN_FLIGHT_STALE_MS} milliseconds`}::interval)` })
+          .from(primaryAgentLinkMessages).where(waiting);
+        const [stillPending] = await db.select({ id: primaryAgentLinkMessages.id }).from(primaryAgentLinkMessages).where(pending).limit(1);
+        const at = Math.min(next?.at ? new Date(next.at).getTime() : Number.POSITIVE_INFINITY, stillPending ? Date.now() + 30_000 : Number.POSITIVE_INFINITY);
+        if (Number.isFinite(at)) soonest = Math.min(soonest ?? at, at);
       }
-      const due = await db.select({ companyId: primaryAgentLinkMessages.companyId, id: primaryAgentLinkMessages.id }).from(primaryAgentLinkMessages).where(and(
-        eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.state, "not_confirmed"),
-        isNull(primaryAgentLinkMessages.inFlightAt),
-        or(lte(primaryAgentLinkMessages.nextAttemptAt, now), lte(primaryAgentLinkMessages.deadlineAt, now)),
-      )).orderBy(asc(primaryAgentLinkMessages.nextAttemptAt)).limit(OUTBOX_BATCH);
-      for (const row of due) {
-        signal.throwIfAborted();
-        await attemptDelivery(db, row, { due: true });
-      }
-      // An attempt left in flight by a stopped process is unknown, not lost: try it again with the same id.
-      await db.update(primaryAgentLinkMessages).set({ inFlightAt: null, nextAttemptAt: now, reason: UNANSWERED, updatedAt: now }).where(and(
-        eq(primaryAgentLinkMessages.state, "not_confirmed"), isNotNull(primaryAgentLinkMessages.inFlightAt),
-        lte(primaryAgentLinkMessages.inFlightAt, new Date(now.getTime() - IN_FLIGHT_STALE_MS)),
-      ));
-      // Also when an attempt still with the transport will have been left behind: nothing else wakes this worker for it.
-      const [next] = await db.select({ at: sql<Date | null>`least(min(${primaryAgentLinkMessages.nextAttemptAt}), min(${primaryAgentLinkMessages.deadlineAt}),
-          min(${primaryAgentLinkMessages.inFlightAt}) + ${`${IN_FLIGHT_STALE_MS} milliseconds`}::interval)` })
-        .from(primaryAgentLinkMessages).where(and(eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.state, "not_confirmed")));
-      const [stillPending] = await db.select({ id: primaryAgentLinkMessages.id }).from(primaryAgentLinkMessages)
-        .where(eq(primaryAgentLinkMessages.wakeState, "pending")).limit(1);
-      nextDeadline = next?.at ? new Date(next.at).getTime() : null;
-      if (stillPending) nextDeadline = Math.min(nextDeadline ?? Number.POSITIVE_INFINITY, Date.now() + 30_000);
+      nextDeadline = soonest;
     },
     hasPending: async () => false,
     nextRunAt: () => requested ? Date.now() : nextDeadline,

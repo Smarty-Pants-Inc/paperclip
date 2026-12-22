@@ -33,6 +33,8 @@ export const PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES = {
   needsReissue: "needs_reissue",
   idempotencyConflict: "idempotency_conflict",
   linkRateLimited: "link_rate_limited",
+  /** The half holds as many messages as a server keeps for one link. */
+  linkLimit: "link_limit",
   /** The agent has answered as often as it may without a word from its person. */
   waitsForPerson: "waits_for_person",
   messageTooLong: "message_too_long",
@@ -56,6 +58,8 @@ export const PRIMARY_AGENT_LINK_WAKE_MAX_ATTEMPTS = 12;
 
 /** Messages one half may send or receive in an hour. */
 export const PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR = 120;
+/** Messages one half keeps for good, sent and received together. Nothing is deleted to make room, so what a link stores has a fixed upper bound. */
+export const PRIMARY_AGENT_LINK_MESSAGES_IN_ALL = 100_000;
 
 /**
  * How often an agent may answer from the link's thread without a word from its person. Two agents that answer each

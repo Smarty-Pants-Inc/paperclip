@@ -60814,6 +60814,12 @@
           "name": "primary_agent_link_messages_outbox_idx",
           "columns": [
             {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
               "expression": "next_attempt_at",
               "isExpression": false,
               "asc": true,
@@ -60829,6 +60835,12 @@
         "primary_agent_link_messages_pending_wake_idx": {
           "name": "primary_agent_link_messages_pending_wake_idx",
           "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
             {
               "expression": "created_at",
               "isExpression": false,

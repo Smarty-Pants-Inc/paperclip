@@ -35,5 +35,5 @@ ALTER TABLE "primary_agent_link_messages" ADD CONSTRAINT "primary_agent_link_mes
 ALTER TABLE "primary_agent_link_messages" ADD CONSTRAINT "primary_agent_link_messages_sender_agent_id_agents_id_fk" FOREIGN KEY ("sender_agent_id") REFERENCES "public"."agents"("id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
 CREATE UNIQUE INDEX "primary_agent_link_messages_message_uq" ON "primary_agent_link_messages" USING btree ("link_id","direction","message_id");--> statement-breakpoint
 CREATE INDEX "primary_agent_link_messages_company_link_created_idx" ON "primary_agent_link_messages" USING btree ("company_id","link_id","created_at");--> statement-breakpoint
-CREATE INDEX "primary_agent_link_messages_outbox_idx" ON "primary_agent_link_messages" USING btree ("next_attempt_at") WHERE "primary_agent_link_messages"."state" = 'not_confirmed';--> statement-breakpoint
-CREATE INDEX "primary_agent_link_messages_pending_wake_idx" ON "primary_agent_link_messages" USING btree ("created_at") WHERE "primary_agent_link_messages"."wake_state" = 'pending';
+CREATE INDEX "primary_agent_link_messages_outbox_idx" ON "primary_agent_link_messages" USING btree ("company_id","next_attempt_at") WHERE "primary_agent_link_messages"."state" = 'not_confirmed';--> statement-breakpoint
+CREATE INDEX "primary_agent_link_messages_pending_wake_idx" ON "primary_agent_link_messages" USING btree ("company_id","created_at") WHERE "primary_agent_link_messages"."wake_state" = 'pending';

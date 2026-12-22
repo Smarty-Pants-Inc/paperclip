@@ -48,9 +48,9 @@ export const primaryAgentLinkMessages = pgTable("primary_agent_link_messages", {
   companyLinkCreatedIdx: index("primary_agent_link_messages_company_link_created_idx")
     .on(table.companyId, table.linkId, table.createdAt),
   outboxIdx: index("primary_agent_link_messages_outbox_idx")
-    .on(table.nextAttemptAt).where(sql`${table.state} = 'not_confirmed'`),
+    .on(table.companyId, table.nextAttemptAt).where(sql`${table.state} = 'not_confirmed'`),
   pendingWakeIdx: index("primary_agent_link_messages_pending_wake_idx")
-    .on(table.createdAt).where(sql`${table.wakeState} = 'pending'`),
+    .on(table.companyId, table.createdAt).where(sql`${table.wakeState} = 'pending'`),
   directionCheck: check("primary_agent_link_messages_direction_check", sql`${table.direction} in ('outbound', 'inbound')`),
   stateCheck: check(
     "primary_agent_link_messages_state_check",
