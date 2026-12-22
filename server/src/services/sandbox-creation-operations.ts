@@ -63,6 +63,8 @@ type CreationOwner = {
   metadata: Record<string, unknown>;
   timeoutMs?: number;
   requestKey?: string;
+  // Fork: commit a source-specific spend limit with the new intent, before the provider sees it.
+  reserveReplacement?: (tx: Pick<Db, "update">, operationId: string) => Promise<void>;
   configSchema?: Record<string, unknown> | null;
   resolvedConfig?: Record<string, unknown>;
 };
@@ -103,7 +105,10 @@ export async function createOwnedSandbox(
         creationController, creationSettleAt: settleAt.toISOString() },
       nextAttemptAt: settleAt,
     }).onConflictDoNothing().returning();
-    if (inserted) return inserted;
+    if (inserted) {
+      await owner.reserveReplacement?.(tx, id);
+      return inserted;
+    }
     const [existing] = await tx.select().from(sandboxCreationOperations).where(and(
       eq(sandboxCreationOperations.companyId, owner.companyId), eq(sandboxCreationOperations.originalEnvironmentId, owner.environmentId),
       eq(sandboxCreationOperations.runId, runId), eq(sandboxCreationOperations.requestKey, owner.requestKey ?? "run"),

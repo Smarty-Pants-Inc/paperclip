@@ -21,6 +21,7 @@ import {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
   REUSABLE_SANDBOX_RESUME_BUDGET_MS,
   keepReplacedReusableSandboxLease,
+  planSavedExportReplacement,
   retireReplacedReusableSandboxLease,
   reusableSandboxKeptAfterReplacement,
   reusableSandboxLeaseIsIdle,
@@ -2406,6 +2407,7 @@ function createSandboxEnvironmentDriver(
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
+        let reserveReplacement: Awaited<ReturnType<typeof planSavedExportReplacement>> = null;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         let replacementReason:
           | "not_found"
@@ -2444,9 +2446,12 @@ function createSandboxEnvironmentDriver(
           }) : null;
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
           let idleStartWaitSpent = false;
-          if (replacingUnretiredOwner) {
+          // Fork: restore a settled export on a new allocation rather than
+          // attempting to attach to its uncommitted Runner. Preserve the source.
+          if (!replacingUnretiredOwner) reserveReplacement = await planSavedExportReplacement(db, reusableLease, input);
+          if (replacingUnretiredOwner || reserveReplacement) {
             replacementReason = "resume_failed";
-            replacementPlan = unretiredOwnerPlan;
+            replacementPlan = unretiredOwnerPlan ?? "keep";
           } else try {
             // One run spends a bounded budget resuming, retries included; the
             // provider's own start deadline (five minutes on Daytona) is not it.
@@ -2582,6 +2587,7 @@ function createSandboxEnvironmentDriver(
           }
         }
         const acquiredLease = providerLease ?? await createOwnedSandbox(db, {
+          reserveReplacement: reserveReplacement ?? undefined,
           companyId: input.companyId, environmentId: input.environment.id,
           heartbeatRunId: input.heartbeatRunId, issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,
           provider: parsed.config.provider, pluginId: pluginProvider.resolved.plugin.id, driverKey: parsed.config.provider,
