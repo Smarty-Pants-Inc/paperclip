@@ -53,7 +53,8 @@ import {
   evaluateAssigneeProjectStorageCompatibility,
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
-import { type AuthorizationActor, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { assignmentLabels, isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
+import { type AuthorizationActor, authorizationService, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -2248,6 +2249,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   assertCanCreateIssue?: (tx: DbTransaction) => Promise<void>;
   /** Route check for a new task only: runs in the transaction once the idempotency lookup finds no stored task, before any insert. */
   assertNewIssueAllowed?: () => Promise<void>;
+  // Fork: plugin tool calls have an authenticated origin independent of workspace selection.
+  assignmentActor?: AuthorizationActor;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
 };
 type IssueChildCreateInput = IssueCreateInput & {
@@ -12122,6 +12125,7 @@ export function issueService(db: Db) {
         assertCanReuseIssue,
         assertCanCreateIssue,
         assertNewIssueAllowed,
+        assignmentActor = workspaceSelectionActor,
         onDeduplicated,
         parentDepthPolicy = "flatten",
         expectedParentId,
@@ -12338,6 +12342,15 @@ export function issueService(db: Db) {
           return withRelations;
         }
 
+        // Fork: apply the transition only to a new row, after deduplication and
+        // after child placement has resolved its status and structured labels.
+        if (assignmentActor && !issueData.conversationAgentId) {
+          const hold = await authorizationService(tx).parkPrimaryAgentHandover({
+            actor: assignmentActor, companyId, agentId: issueData.assigneeAgentId,
+          });
+          if (hold) issueData.status = hold.status;
+          issueData.kvLabels = assignmentLabels(issueData.kvLabels, hold);
+        }
         if (issueData.status === "done" && requiredQualityReview(issueData.executionPolicy)) {
           throw unprocessable("A new task with required quality review cannot start completed", { code: "required_quality_review_incomplete" });
         }
@@ -14810,21 +14823,25 @@ export function issueService(db: Db) {
             throw conflict("Issue checkout conflict");
           }
         }
-        const checkoutPrevious = options.actorUserId
-          ? await tx
-              .select({
-                assigneeAgentId: issues.assigneeAgentId,
-                assigneeUserId: issues.assigneeUserId,
-                responsibleUserId: issues.responsibleUserId,
-                createdByUserId: issues.createdByUserId,
-                conversationAgentId: issues.conversationAgentId,
-                originKind: issues.originKind,
-              })
-              .from(issues)
-              .where(and(eq(issues.id, id), eq(issues.companyId, companyId)))
-              .for("update")
-              .then((rows) => rows[0] ?? null)
-          : null;
+        // Fork: board and heartbeat checkout share the same locked delivery gate.
+        const checkoutTarget = await tx
+          .select({
+            kvLabels: issues.kvLabels,
+            assigneeAgentId: issues.assigneeAgentId,
+            assigneeUserId: issues.assigneeUserId,
+            responsibleUserId: issues.responsibleUserId,
+            createdByUserId: issues.createdByUserId,
+            conversationAgentId: issues.conversationAgentId,
+            originKind: issues.originKind,
+          })
+          .from(issues)
+          .where(and(eq(issues.id, id), eq(issues.companyId, companyId)))
+          .for("update")
+          .then((rows) => rows[0] ?? null);
+        if (isWaitingPrimaryAgentHandover(checkoutTarget)) {
+          throw forbidden("This hand-over must be accepted before checkout.");
+        }
+        const checkoutPrevious = options.actorUserId ? checkoutTarget : null;
         const claimedResponsibleUserId = checkoutPrevious
           ? resolveResponsibleUserIdForAssignmentUpdate({
               previousAssigneeAgentId: checkoutPrevious.assigneeAgentId,

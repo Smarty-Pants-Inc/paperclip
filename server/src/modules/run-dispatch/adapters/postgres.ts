@@ -1,3 +1,4 @@
+import { isWaitingPrimaryAgentHandover } from "../../../lib/primary-agent-handover.js";
 import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
@@ -511,6 +512,7 @@ export function createPostgresRunDispatchAdapter(
         companyId: issues.companyId,
         projectId: issues.projectId,
         status: issues.status,
+        kvLabels: issues.kvLabels,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         responsibleUserId: issues.responsibleUserId,
@@ -534,6 +536,8 @@ export function createPostgresRunDispatchAdapter(
     if (!facts.issueFound) return { agentFound: true, facts };
 
     facts.issueStatus = issue.status;
+    // Fork: a retry may predate the hand-over.
+    facts.waitingForHandover = isWaitingPrimaryAgentHandover(issue);
     facts.continuesNoWorkRunOnBlockedTask = retryReasonKind === "native_safe_replacement" && issue.status === "blocked"
       && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
     facts.issueAssigneeAgentId = issue.assigneeAgentId;
@@ -852,6 +856,7 @@ export function createPostgresRunDispatchAdapter(
       issueFound: issue !== null,
       continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))),
       issueStatus: issue?.status ?? null,
+      waitingForHandover: isWaitingPrimaryAgentHandover(issue),
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
       issueCheckoutRunId: issue?.checkoutRunId ?? null,
@@ -1467,6 +1472,7 @@ export function createPostgresRunDispatchAdapter(
   }
 
   const stalenessIssueFields = {
+    kvLabels: issues.kvLabels,
     id: issues.id,
     companyId: issues.companyId,
     projectId: issues.projectId,

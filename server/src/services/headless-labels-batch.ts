@@ -52,7 +52,10 @@ import {
   resolveProjectReference,
   touchChannelsLastActivity,
   type HeadlessActorContext,
+  buildAuthActorFromHeadless,
 } from "./headless-common.js";
+import { assignmentLabels, PRIMARY_AGENT_HANDOVER_WAIT_LABEL } from "../lib/primary-agent-handover.js";
+import { authorizationService } from "./authorization.js";
 import {
   assertSchemaExists,
   formatBlocksAsFencedJson,
@@ -181,6 +184,10 @@ export async function mutateIssueKvLabels(
         conflictingKeys: applied.conflictingKeys,
         currentLabels: currentKvLabels,
       });
+    }
+    // Fork: the label endpoint is not an acceptance or parking transition.
+    if (applied.labels[PRIMARY_AGENT_HANDOVER_WAIT_LABEL] !== currentKvLabels[PRIMARY_AGENT_HANDOVER_WAIT_LABEL]) {
+      throw badRequest("The hand-over label is reserved", { code: "reserved_label" });
     }
 
     const now = new Date();
@@ -491,10 +498,14 @@ export async function createBatchIssuesPlan(
       const taskIssueId = randomUUID();
       const privacyRootIssueId = taskVisibility === "private" ? taskIssueId : null;
 
-      const unifiedBatchTaskKv = mergeLegacyLabelsIntoKvLabels(
+      // Fork: batch inserts bypass issueService.create.
+      const hold = await authorizationService(tx).parkPrimaryAgentHandover({
+        actor: buildAuthActorFromHeadless(actor), companyId, agentId: cfg.assigneeAgentId,
+      });
+      const unifiedBatchTaskKv = assignmentLabels(mergeLegacyLabelsIntoKvLabels(
         task.labels,
         task.tagLabels.map((name) => ({ name })),
-      );
+      ), hold);
 
       const [inserted] = await tx
         .insert(issues)
@@ -507,7 +518,7 @@ export async function createBatchIssuesPlan(
           privacyRootIssueId,
           title: credentialSafeTaskTitle(task.title),
           description,
-          status: "todo",
+          status: hold?.status ?? "todo",
           scope,
           priority: task.priority,
           assigneeAgentId: cfg.assigneeAgentId,

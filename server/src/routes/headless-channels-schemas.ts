@@ -48,6 +48,7 @@ import {
   type ThreadDetailView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { assignmentLabels, isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
 import { authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
@@ -1130,6 +1131,14 @@ export function headlessChannelsSchemasRoutes(
         const statusChanging = nextStatus !== undefined && nextStatus !== locked.status;
         const assigneeChanging =
           nextAssigneeAgentId !== undefined && nextAssigneeAgentId !== locked.assigneeAgentId;
+        // Fork: do not turn a headless edit into implicit acceptance.
+        const hold = assigneeChanging ? await authorizationService(tx).parkPrimaryAgentHandover({
+          actor: req.actor, companyId: locked.companyId, agentId: nextAssigneeAgentId,
+        }) : null;
+        if (isWaitingPrimaryAgentHandover(locked) && (assigneeChanging || statusChanging || labelPatch !== undefined)) {
+          throw forbidden("Accept or withdraw the hand-over before changing this task.");
+        }
+        if (hold) nextStatus = hold.status;
         if ((statusChanging || assigneeChanging) && locked.claimTokenHash !== null) {
           const claimToken = extractClaimToken(
             typeof b.claimToken === "string" ? b.claimToken : undefined,
@@ -1224,8 +1233,8 @@ export function headlessChannelsSchemasRoutes(
         }
 
         const previousKv = (locked.kvLabels ?? {}) as Record<string, string>;
-        if (labelPatch !== undefined) {
-          updates.kvLabels = { ...previousKv, ...labelPatch };
+        if (labelPatch !== undefined || hold) {
+          updates.kvLabels = assignmentLabels({ ...previousKv, ...labelPatch }, hold);
         }
 
         const [saved] = await tx

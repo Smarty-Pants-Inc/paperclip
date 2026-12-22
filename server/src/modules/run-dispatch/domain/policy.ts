@@ -54,6 +54,7 @@ export type ScheduledRetryGateErrorCode =
   | "budget_blocked"
   | "issue_not_found"
   | "issue_reassigned"
+  | "issue_in_backlog"
   | "issue_cancelled"
   | "issue_terminal_status"
   | "issue_not_in_progress"
@@ -93,6 +94,7 @@ export type ScheduledRetryFacts = {
 
   issueFound: boolean;
   issueStatus: string | null;
+  waitingForHandover?: boolean;
   issueAssigneeAgentId: string | null;
   issueExecutionRunId: string | null;
   issueCheckoutRunId?: string | null;
@@ -149,6 +151,7 @@ export type QueuedRunFacts = {
 
   issueFound: boolean;
   issueStatus: string | null;
+  waitingForHandover?: boolean;
   issueAssigneeAgentId: string | null;
   issueExecutionRunId: string | null;
   issueCheckoutRunId?: string | null;
@@ -322,6 +325,11 @@ export function decideScheduledRetryGate(
   }
 
   if (!facts.issueId) return { allowed: true };
+  // Fork: already scheduled work is subject to the same hold as fresh wakes.
+  if (facts.waitingForHandover) return {
+    allowed: false, issueId: facts.issueId, errorCode: "issue_in_backlog",
+    reason: "Retry suppressed while the hand-over awaits acceptance", details: { issueId: facts.issueId },
+  };
 
   if (!facts.issueFound) {
     return {
@@ -528,6 +536,11 @@ export function decideQueuedRunStaleness(
       details: { issueId: facts.issueId },
     };
   }
+
+  if (facts.waitingForHandover) return {
+    stale: true, errorCode: "issue_in_backlog",
+    reason: "Cancelled because the hand-over awaits acceptance", details: { issueId: facts.issueId },
+  };
 
   if (facts.continuationDecisionChanged) {
     return { stale: true, errorCode: "issue_not_in_progress",

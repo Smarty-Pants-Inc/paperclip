@@ -274,6 +274,8 @@ import { trackAgentTaskCompleted } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { emitArtifactCreatedAfterCommit } from "../services/product-telemetry.js";
+// Fork: shared with issueService.create, which also parks children of accepted plans.
+import { PRIMARY_AGENT_HANDOVER_WAIT_LABEL, PRIMARY_AGENT_HANDOVER_WAIT_VALUE } from "../lib/primary-agent-handover.js";
 import { isUniqueViolation } from "../db-errors.js";
 import type { StorageService } from "../storage/types.js";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
@@ -559,21 +561,6 @@ import { readLimitFromEnv } from "../services/env-limits.js";
 import { INTERRUPT_DENIAL, isHiringManagerOf, NOT_CURRENT_HIRING_MANAGER } from "../services/hiring-manager.js";
 
 const MAX_ISSUE_COMMENT_LIMIT = 500;
-// Fork: kvLabels key that records a task waiting in backlog for another person's main agent to accept.
-const PRIMARY_AGENT_HANDOVER_WAIT_LABEL = "primary-agent-handover";
-const PRIMARY_AGENT_HANDOVER_WAIT_VALUE = "waiting";
-
-/** Fork: set, keep or clear the waiting hand-over label in a task's existing kvLabels field. */
-function withPrimaryAgentHandoverWaitLabel(
-  kvLabels: Record<string, string> | undefined,
-  waiting: boolean,
-): Record<string, string> | undefined {
-  const hasMarker = kvLabels !== undefined
-    && Object.prototype.hasOwnProperty.call(kvLabels, PRIMARY_AGENT_HANDOVER_WAIT_LABEL);
-  if (!waiting && !hasMarker) return kvLabels;
-  const { [PRIMARY_AGENT_HANDOVER_WAIT_LABEL]: _marker, ...rest } = kvLabels ?? {};
-  return waiting ? { ...rest, [PRIMARY_AGENT_HANDOVER_WAIT_LABEL]: PRIMARY_AGENT_HANDOVER_WAIT_VALUE } : rest;
-}
 const commentAttachmentIdsSchema = z.lazy(() => z.array(z.string().uuid())
   .max(readLimitFromEnv("PAPERCLIP_MAX_CHAT_ATTACHMENTS", 20))
   .refine(ids => new Set(ids).size === ids.length, { message: "Attachment ids must be unique" }));
@@ -14968,10 +14955,6 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, companyId, createAssignmentScope);
       }
-      // Fork: another person's main agent waits for its owner's acceptance before it wakes.
-      const createWaitsForPrimaryAgentAcceptance = await authorizationService(db).primaryAgentAssignmentNeedsAcceptance({
-        actor: req.actor, companyId, agentId: createBody.assigneeAgentId ?? null,
-      });
       // A keyed retry is not a new choice, and only the create service's own idempotency lookup knows whether a key
       // replays. A keyed request this check refuses goes to the service with the refusal: a replay returns its stored
       // task as before, a new task is refused there before any insert, and the named channel below is created only
@@ -15031,14 +15014,9 @@ export function issueRoutes(
         channelPublications: createChannelPublications,
         patch: structuredCreatePatch,
       } = piLevelRefusalForNewIssue ? { channelPublications: [] as ActivityPublication[], patch: {} } : await resolveStructuredCreateFields();
-      // Fork: a waiting hand-over carries its waiting label in kvLabels for the person's list.
-      const createKvLabels = withPrimaryAgentHandoverWaitLabel(createBody.kvLabels, createWaitsForPrimaryAgentAcceptance);
       const createInput = {
         ...createBody,
         ...structuredCreatePatch,
-        // Fork: a waiting hand-over stays parked in backlog instead of waking the main agent.
-        ...(createWaitsForPrimaryAgentAcceptance ? { status: "backlog" } : {}),
-        ...(createKvLabels !== undefined ? { kvLabels: createKvLabels } : {}),
         ...(piLevelRefusalForNewIssue ? { assertNewIssueAllowed: async () => { throw piLevelRefusalForNewIssue; } } : {}),
         ...(Boolean(rawCreateBody.projectId) ? { projectIdExplicit: true } : {}),
         workspaceSelectionActor: req.actor,
@@ -15451,10 +15429,6 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
-      // Fork: another person's main agent waits for its owner's acceptance before it wakes.
-      const childWaitsForPrimaryAgentAcceptance = await authorizationService(db).primaryAgentAssignmentNeedsAcceptance({
-        actor: req.actor, companyId: parent.companyId, agentId: createBody.assigneeAgentId ?? null,
-      });
       await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
       await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, parent.companyId, createBody.assigneeAgentId, {
         projectId: childAssignmentScope.projectId,
@@ -15509,14 +15483,9 @@ export function issueRoutes(
         schemaBlocks: createBody.schemaBlocks,
         description: createBody.description,
       });
-      // Fork: a waiting hand-over carries its waiting label in kvLabels for the person's list.
-      const childKvLabels = withPrimaryAgentHandoverWaitLabel(createBody.kvLabels, childWaitsForPrimaryAgentAcceptance);
       const { issue, parentBlockerAdded } = await svc.createChild(parent.id, {
         ...createBody,
         ...structuredChildPatch,
-        // Fork: a waiting hand-over stays parked in backlog instead of waking the main agent.
-        ...(childWaitsForPrimaryAgentAcceptance ? { status: "backlog" } : {}),
-        ...(childKvLabels !== undefined ? { kvLabels: childKvLabels } : {}),
         ...(Boolean(createBody.projectId) ? { projectIdExplicit: true } : {}),
         parentDepthPolicy: childParentDepthPolicy,
         ...(childParentDepthPolicy === "flatten" ? { expectedParentId: childPlacement.effectiveParentId } : {}),

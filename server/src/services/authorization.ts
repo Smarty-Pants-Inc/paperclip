@@ -1,3 +1,4 @@
+import { PRIMARY_AGENT_HANDOVER_WAIT_LABEL, PRIMARY_AGENT_HANDOVER_WAIT_VALUE } from "../lib/primary-agent-handover.js";
 import { dashboardConversationCondition, dashboardConversationReadable } from "./responsibility-privacy.js";
 import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import {
@@ -1912,21 +1913,28 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return { exempt, person, owners: await primaryAgentOwners(db, input.companyId, input.agentId) };
   }
 
-  /**
-   * Fork: a one-time task handed by an agent to another person's main agent waits in backlog for that person's
-   * acceptance instead of waking the agent. The owner and their own agents never wait.
-   */
-  async function primaryAgentAssignmentNeedsAcceptance(input: {
+  // Fork: all one-time writers use the same transition. Only a run acting for
+  // a person can hand work across owners. Own-grant agents require no owner read.
+  async function parkPrimaryAgentHandover(input: {
     actor: AuthorizationActor;
     companyId: string;
     agentId: string | null | undefined;
-  }): Promise<boolean> {
-    if (input.actor.type !== "agent" || !input.actor.agentId || !input.agentId) return false;
-    if (input.actor.companyId !== input.companyId || input.actor.agentId === input.agentId) return false;
-    const { exempt, person, owners } = await primaryAgentHandoverOwnerRule(input);
-    if (exempt) return false;
-    if (!person || !(await getActiveMembership(input.companyId, "user", person))) return false;
-    return owners.length > 0 && !owners.some((owner) => owner.userId === person);
+  }) {
+    const { actor, companyId, agentId } = input;
+    if (actor.type !== "agent" || !actor.agentId || !agentId || actor.companyId !== companyId
+      || actor.agentId === agentId || !actor.onBehalfOfUserId?.trim()) return null;
+    const { person, owners } = await primaryAgentHandoverOwnerRule(input);
+    if (!person || !owners.length || owners.some(owner => owner.userId === person)) return null;
+    if (!await getActiveMembership(companyId, "user", person)) return null;
+    return {
+      status: "backlog" as const,
+      kvLabels: { [PRIMARY_AGENT_HANDOVER_WAIT_LABEL]: PRIMARY_AGENT_HANDOVER_WAIT_VALUE },
+    };
+  }
+
+  // PATCH also has to handle acceptance and withdrawal of an existing marker.
+  async function primaryAgentAssignmentNeedsAcceptance(input: Parameters<typeof parkPrimaryAgentHandover>[0]) {
+    return (await parkPrimaryAgentHandover(input)) !== null;
   }
 
   /**
@@ -4383,6 +4391,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,
     decidePrimaryAgentControl,
+    parkPrimaryAgentHandover,
     primaryAgentAssignmentNeedsAcceptance,
     // Fork: backlog exit for a waiting hand-over reuses the same owner rule.
     primaryAgentHandoverNeedsOwner,

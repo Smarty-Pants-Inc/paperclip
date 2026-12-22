@@ -53,7 +53,10 @@ import {
   type AppendBoardEventInput,
   type DbOrTx,
   type HeadlessActorContext,
+  buildAuthActorFromHeadless,
 } from "./headless-common.js";
+import { assignmentLabels } from "../lib/primary-agent-handover.js";
+import { authorizationService } from "./authorization.js";
 
 export interface CoalescedChannelPostInput {
   actor: HeadlessActorContext;
@@ -127,7 +130,14 @@ async function prevalidateChannelPostItem(
     for: item.forInput,
   });
   if (assigneeAgentId) await item.assertMayAssignAgent?.(assigneeAgentId);
+  // Fork: channel posts write directly. Carry the effective fields through
+  // insertion, activity and the returned view, not just the stored task.
+  const hold = await authorizationService(tx).parkPrimaryAgentHandover({
+    actor: buildAuthActorFromHeadless(item.actor), companyId, agentId: assigneeAgentId,
+  });
 
+  entry.item = { ...item, requestedStatus: hold?.status ?? item.requestedStatus,
+    mergedKvLabels: assignmentLabels(item.mergedKvLabels, hold) };
   return {
     entry,
     existingChannel,

@@ -1,7 +1,9 @@
+import { isWaitingPrimaryAgentHandover } from "../../../lib/primary-agent-handover.js";
 import { canActorRetryConversation, isConversation, isConversationExecutionWake, isWaitingConversation } from "../../../lib/conversation-wake-policy.js";
 import type { RunSummary } from "./types.js";
 
 type ConversationWakeIssue = {
+  kvLabels?: Record<string, string>;
   conversationAgentId: string | null;
   conversationUserId: string | null;
   conversationState: string | null;
@@ -27,6 +29,8 @@ export function createIssueWakePreflight(readIssue: (companyId: string, issueId:
     | { kind: "conversation_owner_required"; action: "start" | "retry" }
   > {
     const issue = await readIssue(input.companyId, input.issueId);
+    // Fork: no receipt, including a deferred message, before acceptance.
+    if (isWaitingPrimaryAgentHandover(issue)) return { kind: "skipped" };
     if (input.taskRetryActorId && issue && !canActorRetryConversation(issue, input.taskRetryActorId)) {
       return { kind: "conversation_owner_required", action: "retry" };
     }

@@ -38,6 +38,7 @@ import {
   type SchemaBlock,
   type TaskClaimView,
 } from "@paperclipai/shared";
+import { isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { ensureChannel, validateWritableKvLabelsOrThrow } from "./headless-channels.js";
@@ -387,7 +388,8 @@ export async function claimTask(
             reason: "assigned_to_other_user",
           });
         }
-        if (!allowedStatuses.includes(fresh.status as ClaimableTaskStatus)) {
+        // Fork: a lease is a checkout too, including an explicit backlog claim.
+        if (isWaitingPrimaryAgentHandover(fresh) || !allowedStatuses.includes(fresh.status as ClaimableTaskStatus)) {
           throw conflict("task_not_claimable", {
             code: "task_not_claimable",
             status: fresh.status,
@@ -711,6 +713,10 @@ export async function claimTask(
             .from(issues)
             .where(eq(issues.id, candidateId));
           if (!candidate) return null;
+          if (isWaitingPrimaryAgentHandover(candidate)) {
+            skippedCandidateIds.push(candidateId);
+            continue;
+          }
           fresh = candidate;
           break;
         }
