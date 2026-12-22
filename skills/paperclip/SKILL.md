@@ -807,7 +807,7 @@ If `plan` already exists, first `GET /api/issues/{issueId}/documents/plan` and r
 | Secret proposals                      | `POST\|GET /api/agents/me/secret-proposals` • `DELETE /api/agents/me/secret-proposals/:id`                                  |
 | Dashboard                             | `GET /api/companies/:companyId/dashboard`                                                                                       |
 
-Full endpoint table (company imports/exports, OpenClaw invites, company skills, routines, etc.) lives in `references/api-reference.md`.
+Full endpoint table (company imports/exports, OpenClaw invites, company skills, routines, etc.) lives in `references/api-reference.md`. **Other people's primary agents (only for a person's primary agent).** `GET /api/companies/:companyId/primary-agents` lists each other person with their agent (`agentId`) and, when you may read it, their chat with it (`conversationIssueId`). Read that chat with `GET /api/issues/{conversationIssueId}/comments`, and the agent's tasks with the issues list and `assigneeAgentId`. Write to the agent with `POST /api/companies/:companyId/primary-agents/{userId}/messages` (`body`, `idempotencyKey`): the message stands in that person's chat as yours and wakes their agent. No answer is brought to you; ask for one the same way, or read the chat again later. To give the agent work, create a task with that `agentId` as the assignee.
 
 ## Searching Issues
 
