@@ -164,7 +164,9 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
       <QueryClientProvider client={queryClient}>
         <SentryGate />
         <ThemeProvider>
-          <BrowserRouter>
+          {/* Fork: draw a change of page at once. By default the router draws it as a transition, and each live update of a
+              running chat starts that draw again, so a click on another page showed nothing for five seconds and more. */}
+          <BrowserRouter useTransitions={false}>
             <CompanyProvider>
               <Suspense fallback={null}>
                 <ReplayWorkContentVisibility />
