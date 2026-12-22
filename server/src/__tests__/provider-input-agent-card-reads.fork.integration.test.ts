@@ -1,7 +1,8 @@
 // Ours (fork-only), never-OK: an agent never reads back a card's question or choice id that holds one of the task's secret
 // values (provider-input-redaction.ts: both registries of the task's runs and the reading run). A card whose ids hold one
-// is left out of what the agent reads, and the task's other cards stay: the task's cards (GET /issues/:id/interactions),
-// both chat-bootstrap forms, and the task's queue (GET /issues/:id/queued-comments). A board user still reads them as stored.
+// is withheld, and the task's other cards stay. In the task's cards (GET /issues/:id/interactions) and both chat-bootstrap
+// forms a placeholder stands where it was, holding only what the server wrote; in the task's queue
+// (GET /issues/:id/queued-comments) it is left out. A board user still reads them as stored.
 // Each case was caught RED: the agent read the value back. Real PostgreSQL and the real issue routes; nothing is mocked.
 import { randomUUID } from "node:crypto";
 import request from "supertest";
@@ -49,15 +50,78 @@ describeEmbeddedPostgres("an agent never reads back a card's id that holds a tas
     return interaction!;
   }
 
+  // Registered only after its card is answered: a card a person answered must not vanish from what the agent lists.
+  const LATER = "MNBVCXZLKJHGFDSAPOIUMNBVCXZL";
+
+  type Card = { id: string; withheld?: boolean } & Record<string, unknown>;
+
+  it("an agent reads a placeholder where a withheld card stood, in all three reads, and it is not a read answer", async () => {
+    const f = await task();
+    const stored = async (values: Partial<typeof issueThreadInteractions.$inferInsert> & { kind: string; payload: unknown },
+      at: number) => (await ctx.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
+      sourceRunId: f.runId, status: "answered", continuationPolicy: "wake_assignee", createdByAgentId: f.agentId,
+      resolvedByUserId: f.userId, resolvedAt: new Date(), createdAt: new Date(Date.now() - 60_000 + at), ...values } as never)
+      .returning())[0]!;
+    const hidden = await stored({ kind: "ask_user_questions", title: "Lantern title", summary: "Lantern summary",
+      idempotencyKey: "lantern-idempotency-key",
+      payload: { version: 1, questions: [{ id: "which-lantern", prompt: "Which lantern should hang?", selectionMode: "single",
+        required: true, allowOther: true, options: [{ id: `lantern-${LATER}`, label: "The harbor lantern" }] }] },
+      result: { version: 1, answers: [{ questionId: "which-lantern", optionIds: [`lantern-${LATER}`],
+        otherText: "Above the blue door" }] } }, 0);
+    const safe = await answeredCard(f, "plain-choice");
+    // A confirmation, which the resume-review projection reads the payload of; its resolver's id itself holds the value.
+    const confirmation = await stored({ kind: "request_confirmation", status: "accepted", resolvedByUserId: `person-${LATER}`,
+      payload: { version: 1, prompt: "Ship the lantern?" }, result: { version: 1, outcome: "accepted" } }, 120_000);
+    // A readable completion review makes the card list run that projection too.
+    const review = await stored({ kind: "request_confirmation", status: "pending", resolvedByUserId: null, resolvedAt: null,
+      payload: { version: 1, prompt: "Is it done?", target: { type: "custom", key: "native_completion_review" } } }, 180_000);
+
+    const agent = { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId, runId: f.runId };
+    const app = routeApp(ctx.db, agent as never, issueRoutes);
+    const reads = async (as: typeof app) => {
+      const list = await request(as).get(`/api/issues/${f.issueId}/interactions`);
+      const one = await request(as).get(`/api/issues/${f.issueId}/chat-bootstrap`);
+      const many = await request(as).get(`/api/companies/${f.companyId}/issues/chat-bootstrap`).query({ ids: f.issueId });
+      return { status: [list.status, one.status, many.status],
+        cards: [list.body, one.body.interactions, many.body.items?.[0]?.interactions] as Card[][] };
+    };
+    const person = await reads(f.app);
+    await createRunSecretRedactionRegistry(ctx.db).register(f.companyId, f.runId, LATER);
+
+    const seen = await reads(app);
+    expect(seen.status).toEqual([200, 200, 200]);
+    const placeholder = (card: typeof hidden, resolvedByUserId: string | null) => ({ id: card.id, companyId: f.companyId,
+      issueId: f.issueId, kind: card.kind, status: card.status, createdByAgentId: f.agentId, createdByUserId: null,
+      resolvedByAgentId: null, resolvedByUserId, createdAt: card.createdAt.toISOString(), updatedAt: card.updatedAt.toISOString(),
+      resolvedAt: card.resolvedAt!.toISOString(), dismissedAt: null, withheld: true,
+      withheldReason: "provider_input_id_holds_registered_value" });
+    for (const cards of seen.cards) {
+      expect(cards.map(card => card.id)).toEqual([hidden.id, safe.id, confirmation.id, review.id]);
+      expect(cards[0]).toEqual(placeholder(hidden, f.userId));
+      expect(cards[2]).toEqual(placeholder(confirmation, null));
+      expect([cards[1]!.withheld, cards[3]!.withheld]).toEqual([undefined, undefined]);
+      expect(JSON.stringify(cards)).not.toMatch(new RegExp(`${LATER}|lantern|blue door`, "i"));
+    }
+    // The run's read receipts name the card it was given, never the withheld one: that answer stays owed.
+    const receipts = async () => (await ctx.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, f.runId), eq(heartbeatRunEvents.eventType, INTERACTION_RESPONSE_READ_EVENT))))
+      .map(event => (event.payload as { interactionId: string }).interactionId);
+    await expect.poll(receipts, { timeout: 10_000 }).toContain(safe.id);
+    expect(await receipts()).toEqual([safe.id]);
+    // What the person reads does not change.
+    expect(await reads(f.app)).toEqual(person);
+  }, 60_000);
+
   it("(B) an agent reading the task's cards never reads back an id that holds a registered value; its other cards stay", async () => {
     const f = await task();
     const refused = await answeredCard(f, REGISTERED);
     const safe = await answeredCard(f, "plain-choice");
     const agent = { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId, runId: f.runId };
     const res = await request(routeApp(ctx.db, agent as never, issueRoutes)).get(`/api/issues/${f.issueId}/interactions`);
-    const ids = (res.body as Array<{ id: string }>).map(card => card.id);
-    expect({ status: res.status, raw: JSON.stringify(res.body).includes(REGISTERED), refused: ids.includes(refused.id), safe: ids.includes(safe.id) })
-      .toEqual({ status: 200, raw: false, refused: false, safe: true });
+    const read = (id: string) => (res.body as Card[]).find(card => card.id === id);
+    expect({ status: res.status, raw: JSON.stringify(res.body).includes(REGISTERED), refused: read(refused.id)?.withheld,
+      safe: Boolean(read(safe.id)) && !read(safe.id)!.withheld })
+      .toEqual({ status: 200, raw: false, refused: true, safe: true });
   }, 60_000);
 
   it("(B) an agent's chat bootstrap never carries back an id that holds a registered value; its other cards stay", async () => {
@@ -70,8 +134,9 @@ describeEmbeddedPostgres("an agent never reads back a card's id that holds a tas
     const app = routeApp(ctx.db, agent as never, issueRoutes);
     const one = await request(app).get(`/api/issues/${f.issueId}/chat-bootstrap`);
     const many = await request(app).get(`/api/companies/${f.companyId}/issues/chat-bootstrap`).query({ ids: f.issueId });
-    const cards = (payload: { interactions?: Array<{ id: string }> } | undefined) => (payload?.interactions ?? []).map(card => card.id);
-    const seen = [cards(one.body), cards((many.body as { items?: Array<{ interactions?: Array<{ id: string }> }> }).items?.[0])];
+    const readable = (payload: { interactions?: Card[] } | undefined) =>
+      (payload?.interactions ?? []).filter(card => !card.withheld).map(card => card.id);
+    const seen = [readable(one.body), readable((many.body as { items?: Array<{ interactions?: Card[] }> }).items?.[0])];
     const sent = JSON.stringify([one.body, many.body]);
     expect({ status: [one.status, many.status], raw: sent.includes(REGISTERED) || sent.includes(OUTPUT_ONLY),
       refused: seen.map(ids => ids.includes(refused.id) || ids.includes(outputOnly.id)), safe: seen.map(ids => ids.includes(safe.id)) })
