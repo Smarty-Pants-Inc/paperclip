@@ -1,11 +1,12 @@
 // Fork: a person's Stop on a run whose Runner was never launched has written nothing, so it costs neither the task's
 // folder nor its conversation. Real Stop route, queue, worker, PostgreSQL, executor and Runner. The provider is a
 // stand-in at its plug-in's RPC edge: a test holds or refuses exactly the named transfer, and nothing else.
+import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { errorHandler } from "../../middleware/index.js";
@@ -242,4 +243,37 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       expect(remoteWorkspace).toMatchObject({ dirty: false, writerRunId: null });
       expect(remoteWorkspaceAbandonedEpochs === undefined).toBe(proven);
     }), 240_000);
+
+  /** Another member of the company writes on the task, as the board's own route does. */
+  async function anotherPersonSays(body: string) {
+    const person = randomUUID();
+    await t.db.insert(authUsers).values({ id: person, name: "Another", email: `${person}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: person, principalType: "user", status: "active", membershipRole: "owner" });
+    await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: person, body }).returning();
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: person, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+  }
+
+  // The conversation can hold what was read with the first person's access. After a Stop another person begins anew, whatever the
+  // stopped run was doing. A start that failed without a Stop leaves the conversation to whoever writes next, as it always did.
+  boxIt.each([["begins a new conversation", "a Stop", 2], ["goes on, as before this wait existed,", "a failed save", 1]] as const)(
+    "%s for another person after the start that waited was ended by %s", (_what, ending, conversations) => onTask(false, async () => {
+      const first = await firstTurn();
+      const { run, draining, saved } = await startThatWaitsForTheSave("Check April too.", "is refused");
+      if (ending === "a Stop") expect((await stop(run.id)).status).toBe(200);
+      await draining;
+      const ended = (await t.runs()).find(row => row.id === run.id)!;
+      expect(ended).toMatchObject({ status: ending === "a Stop" ? "cancelled" : "failed", responsibleUserId: t.owner });
+      expect(await events(run.id)).toContain("native.predecessor_wait_ended");
+      saved();
+      await anotherPersonSays("Only June, please.");
+      await answered("Only June, please.", 180_000);
+      const seen = await report(), last = (await t.runs()).at(-1)!;
+      expect(await t.heard("Only June, please.")).toBe(1);
+      expect.soft(last.nativeSessionId === first.nativeSessionId, seen).toBe(conversations === 1);
+      expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(conversations);
+      expect.soft((await t.turns()).at(-1)!.before, "the turns it knows").toBe(conversations === 1 ? 1 : 0);
+    }), 480_000);
 });

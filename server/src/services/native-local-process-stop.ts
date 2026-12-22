@@ -2,7 +2,7 @@ import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyInstructionCollection, notifyInstructionCopyStopEvidence, notifyInstructionCopyStopEvidenceForRuns } from "./instruction-collection-notifications.js";
 import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { preparedStatements } from "./prepared-statements.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -764,4 +764,20 @@ export async function releaseOwnedSettledNativeRunProcessesAtShutdown(db: Db, op
   }).finally(() => { for (const done of intake) done(); });
   for (const run of released) pendingSettledProcessReleases.delete(run.runId);
   return { candidates: candidates.length, stillRunning: candidates.length - stopped.length, released: released.length };
+}
+
+/** Fork: whether what the waiting run left goes on for whoever writes now. It is the conversation of the person that run acted
+ * for. Anybody else begins as after any stopped run. A run that nobody asked for, the server's own next one, goes on. */
+export async function waitedRunActedForWriter(db: Db, input: { companyId: string; runId: string;
+  /** Null when no person asked for the new run. */
+  personId: string | null | undefined; byPerson: boolean; commentId: string | null }): Promise<boolean> {
+  if (input.byPerson && !input.personId) return false;
+  const [run] = await db.select({ actedFor: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  if (!run || (input.byPerson && run.actedFor !== input.personId)) return false;
+  if (!input.commentId) return true;
+  // One person can send another one's waiting message on. The words count, not who released them.
+  const [comment] = await db.select({ author: issueComments.authorUserId }).from(issueComments)
+    .where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.id, input.commentId)));
+  return comment !== undefined && comment.author === run.actedFor;
 }
