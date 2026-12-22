@@ -1,3 +1,4 @@
+// Fork: export calls name their requester ("system": no requester); only that argument changed.
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { companies, createDb, issueLabels, issueRelations, issues, labels } from "@paperclipai/db";
@@ -67,7 +68,7 @@ describeEmbeddedPostgres("export fidelity counts", () => {
       { companyId, issueId: issueA, relatedIssueId: issueB, type: "blocks" as const },
     ]);
 
-    const counts = await collectExportFidelityCounts(db, companyId);
+    const counts = await collectExportFidelityCounts(db, companyId, "system");
     expect(counts).toEqual({
       labelDefinitions: 1,
       issueLabelReferences: 1,
@@ -81,7 +82,7 @@ describeEmbeddedPostgres("export fidelity counts", () => {
       issueMonitors: 1,
     });
 
-    const otherCounts = await collectExportFidelityCounts(db, otherCompanyId);
+    const otherCounts = await collectExportFidelityCounts(db, otherCompanyId, "system");
     expect(otherCounts.labelDefinitions).toBe(1);
     expect(otherCounts.issueBlockerRelations).toBe(0);
     expect(otherCounts.issueMonitors).toBe(1);
@@ -96,7 +97,7 @@ describeEmbeddedPostgres("export fidelity counts", () => {
     await db.insert(labels).values([{ id: labelId, companyId, name: "bug", color: "#ff0000" }]);
     await db.insert(issueLabels).values([{ issueId, labelId, companyId }]);
 
-    const report = buildExportFidelityReport(companyId, await collectExportFidelityCounts(db, companyId));
+    const report = buildExportFidelityReport(companyId, await collectExportFidelityCounts(db, companyId, "system"), "system");
     expect(report.schema).toBe("paperclip-export-fidelity-v1");
     expect(report.companyId).toBe(companyId);
     // Labels travel in the bundle now, so their counts stay informational.
