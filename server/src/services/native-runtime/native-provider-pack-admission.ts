@@ -5,13 +5,16 @@ import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { canonicalProviderPackJson, type ProviderPackIdentity } from "./remote-provider-pack-verification.js";
 import { providerPackProxy, type ProviderPackProxy } from "./provider-pack-compatibility.js";
 import { PI_PACK_ADMISSION_SCHEMA, STOCK_PACK_ADMISSION_SCHEMA, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
-import type { PiPackPredecessor } from "./pi-pack-successor.fork.js";
+// Fork (pi_rpc): the driver a run used is recorded beside its admission.
+import { savedPiPackDriver, type PiPackDriver, type PiPackPredecessor } from "./pi-pack-successor.fork.js";
 import { assertNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
 import { isTransientLockContention, postgresErrorCode } from "../transient-lock-contention.js";
 
 type Selection = {
   admittedRunId: string;
   predecessor?: PiPackPredecessor;
+  /** Fork (pi_rpc): the driver this session's provider runs. */
+  driver?: PiPackDriver;
   companyId: string;
   agentId: string;
   sessionId: string;
@@ -22,7 +25,8 @@ type Selection = {
   sourceRevision: string;
 };
 
-export type NativeProviderPackAdmission = Omit<Selection, "admittedRunId" | "environmentLeaseId" | "proxy" | "predecessor"> & ProviderPackProxy & {
+// Fork (pi_rpc): the driver is its own profile field, never part of the closed receipt.
+export type NativeProviderPackAdmission = Omit<Selection, "admittedRunId" | "environmentLeaseId" | "proxy" | "predecessor" | "driver"> & ProviderPackProxy & {
   schema: typeof PI_PACK_ADMISSION_SCHEMA | typeof STOCK_PACK_ADMISSION_SCHEMA;
   stage: "session_admitted";
   authority: "core_verified_selection";
@@ -39,7 +43,8 @@ export type NativeProviderPackAdmissionRefusal = "session_identity_unavailable" 
   | "source_state_pending" | "source_state_unknown" | "source_state_missing" | "receipt_missing"
   | "runner_instance_differs" | "environment_lease_differs" | "receipt_invalid";
 
-export type NativeProviderPackAdmissionSource ={ runId: string; receipt: unknown; state: unknown; artifacts?: unknown };
+// Fork (pi_rpc): `driver` is the source run's recorded driver.
+export type NativeProviderPackAdmissionSource ={ runId: string; receipt: unknown; state: unknown; artifacts?: unknown; driver?: unknown };
 
 export function nativeProviderPackAdmissionPending(admissionEpoch: string) {
   return { schema: "paperclip.native-provider-pack-admission-state.v1" as const, state: "pending" as const, admissionEpoch };
@@ -63,7 +68,8 @@ export function prepareNativeProviderPackAdmission(runId: string, profile: Recor
   const recovery = receiptDigest !== null && verifiedState(state)
     ? { schema: "paperclip.native-provider-pack-admission-recovery.v1", runId, receiptDigest, state } : null;
   return {
-    source: { runId, receipt, state, artifacts: profile?.nativeProviderArtifacts },
+    source: { runId, receipt, state, artifacts: profile?.nativeProviderArtifacts,
+      driver: profile?.nativeProviderPackDriver }, // Fork (pi_rpc)
     patch: { nativeProviderPackAdmissionState: nativeProviderPackAdmissionPending(admissionEpoch),
       nativeProviderPackAdmissionRecovery: recovery },
   };
@@ -94,6 +100,8 @@ export function rememberAdmittedNativeProviderPack(session: NativeSession, input
   environmentLeaseId: string;
   manifest: ProviderPackIdentity;
   predecessor?: PiPackPredecessor;
+  /** Fork (pi_rpc): the driver of the attachment runnerd accepted. */
+  driver?: PiPackDriver;
 }): boolean {
   const unavailable = () => { admitted.delete(session); return false; };
   if (typeof session.identity !== "function") return unavailable();
@@ -111,6 +119,7 @@ export function rememberAdmittedNativeProviderPack(session: NativeSession, input
     runnerInstanceId: input.runnerInstanceId, environmentLeaseId: input.environmentLeaseId,
     providerPackDigest: input.manifest.digest, proxy, sourceRevision: revision,
     ...(input.predecessor ? { predecessor: input.predecessor } : {}),
+    ...(input.driver ? { driver: input.driver } : {}), // Fork (pi_rpc)
   };
   return rememberSelection(session, selected);
 }
@@ -134,6 +143,7 @@ export async function rememberRecoveredNativeProviderPack(db: Db, session: Nativ
   const source = input.source?.runId === input.sourceRunId ? input.source : (await db.select({
     receipt: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeProviderPackAdmission'`,
     state: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeProviderPackAdmissionState'`,
+    driver: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeProviderPackDriver'`, // Fork (pi_rpc)
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.companyId, input.identity.companyId),
     eq(heartbeatRuns.agentId, input.identity.agentId), eq(heartbeatRuns.runtimeMode, "native"))).limit(1))[0];
   if (!verifiedState(source?.state)) {
@@ -149,10 +159,12 @@ export async function rememberRecoveredNativeProviderPack(db: Db, session: Nativ
     runnerInstanceId: input.runnerInstanceId, environmentLeaseId: input.environmentLeaseId, receipt, state: source?.state });
   if (!verified) return refuse("receipt_invalid");
   const { providerPackDigest, sourceRevision, ...proxy } = verified;
+  // Fork (pi_rpc): an adopted provider keeps the driver its source run recorded.
+  const driver = savedPiPackDriver(source?.driver);
   return rememberSelection(session, { admittedRunId: String(receipt.inheritedFromRunId ?? receipt.runId),
     companyId: input.identity.companyId, agentId: input.identity.agentId, sessionId: input.identity.sessionId,
     runnerInstanceId: input.runnerInstanceId, environmentLeaseId: input.environmentLeaseId,
-    providerPackDigest, proxy, sourceRevision });
+    providerPackDigest, proxy, sourceRevision, ...(driver ? { driver } : {}) });
 }
 
 export function admittedNativeProviderPack(session: NativeSession, identity: NativeRunIdentity): NativeProviderPackAdmission | null {
@@ -161,7 +173,8 @@ export function admittedNativeProviderPack(session: NativeSession, identity: Nat
   const actual = session.identity();
   if (canonicalProviderPackJson(actual) !== canonicalProviderPackJson(identity)
     || actual.companyId !== selected.companyId || actual.agentId !== selected.agentId || actual.sessionId !== selected.sessionId) return null;
-  const { admittedRunId, environmentLeaseId, proxy, predecessor: _link, sourceRevision, ...identityFields } = selected;
+  // Fork (pi_rpc): the driver stays out of the receipt.
+  const { admittedRunId, environmentLeaseId, proxy, predecessor: _link, driver: _driver, sourceRevision, ...identityFields } = selected;
   const schema = "piProxySha256" in proxy ? PI_PACK_ADMISSION_SCHEMA : STOCK_PACK_ADMISSION_SCHEMA;
   return { schema, stage: "session_admitted", authority: "core_verified_selection",
     ...identityFields, ...proxy, sourceRevision, runId: actual.runId, runnerEnvironmentLeaseId: environmentLeaseId,
@@ -254,9 +267,13 @@ async function recordNativeProviderPackAdmissionOnce(db: Db, input: AdmissionInp
     const superseded = previous != null && !unchanged && receipt != null && current.state === "pending"
       && receipt.inheritedFromRunId === undefined && run.profile?.nativeProviderArtifacts == null;
     const verified = receipt != null && (previous == null ? current.state === "pending" : unchanged || superseded);
-    if (verified && current.state === "verified") return true;
+    // Fork (pi_rpc): the receipt names the pack; this one field names the driver that ran, and whether it is that pack's own.
+    const driver = selection?.driver && canonicalProviderPackJson(run.profile?.nativeProviderPackDriver ?? null)
+      !== canonicalProviderPackJson(selection.driver) ? selection.driver : undefined;
+    if (verified && current.state === "verified" && !driver) return true;
     const patch = { ...(verified && (previous == null || superseded) ? { nativeProviderPackAdmission: receipt } : {}),
       ...(verified && previous == null && link ? { nativeProviderPackAdmissionPredecessor: link } : {}),
+      ...(verified && driver ? { nativeProviderPackDriver: driver } : {}),
       ...(run.profile?.nativeProviderPackAdmissionRecovery != null ? { nativeProviderPackAdmissionRecovery: null } : {}),
       nativeProviderPackAdmissionState: { ...nativeProviderPackAdmissionPending(input.admissionEpoch), state: verified ? "verified" : "unknown" } };
     const saved = await tx.update(heartbeatRuns).set({

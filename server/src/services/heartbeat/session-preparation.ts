@@ -41,7 +41,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & Partial<Pick<typeof heartbeatRuns.$inferSelect, "runnerProfileJson">>;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & Partial<Pick<typeof heartbeatRuns.$inferSelect, "retryOfRunId" | "runnerProfileJson">>;
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -158,16 +158,23 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
     return !canRefresh;
   })();
-  // Fork: never clear the persisted reset. Only this exact receipt can
-  // disregard its own default in a local freshness comparison.
+  // Fork: the person check wins over any Retry comparison. Only the
+  // verified receipt may disregard its own default, never a person reset.
   let resetContext = context;
   const retry = parseObjectValue(run.runnerProfileJson?.personRetryCheckpoint);
-  if (retry.digest && retry.writerId === taskSession?.lastRunId && context.forceFreshSession === true &&
-    typeof context.previousRunId === "string" && issueRef && !explicitResume && !acceptedPlanWakeRoutingDecision && input.config.responsibleUserId) {
-    const { personRetryCheckpoint } = await import("../native-runtime/person-retry-checkpoint.fork.js");
-    const current = await personRetryCheckpoint(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
-      sourceId: context.previousRunId, actor: input.config.responsibleUserId, runId: run.id });
-    if (current?.digest === retry.digest) resetContext = { ...context, forceFreshSession: false };
+  if (taskSession && issueRef && (context.forceFreshSession !== true || retry.digest) &&
+      (retry.digest || run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string")) {
+    const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
+    if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
+      issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context })) {
+      context.forceFreshSession = true;
+    } else if (retry.digest && retry.writerId === taskSession.lastRunId && context.forceFreshSession === true &&
+        typeof context.previousRunId === "string" && !explicitResume && !acceptedPlanWakeRoutingDecision && input.config.responsibleUserId) {
+      const { personRetryCheckpoint } = await import("../native-runtime/person-retry-checkpoint.fork.js");
+      const current = await personRetryCheckpoint(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
+        sourceId: context.previousRunId, actor: input.config.responsibleUserId, runId: run.id });
+      if (current?.digest === retry.digest) resetContext = { ...context, forceFreshSession: false };
+    }
   }
   const earlyResetTaskSession =
     context.workspaceSelectionChanged === true ||

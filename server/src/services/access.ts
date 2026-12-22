@@ -8,6 +8,7 @@ import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notificat
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
+import { retireConnectionIntentGrants } from "./tool-access/connection-intent-policies.js"; // Fork: member departure revokes personal grants.
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -294,6 +295,7 @@ export function accessService(db: Db) {
         .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIdsToDelete)))
         .orderBy(companySecrets.id).for("update", { noWait: true });
     }
+    await retireConnectionIntentGrants(tx, companyId, grantIds); // Fork: identify affected agents before removing delegations.
     await lockAgentRuntimeEvents(tx, companyId, { allActive: true });
     const removedDelegations = grantIds.length === 0 ? [] : await tx
       .delete(connectionGrantDelegations)

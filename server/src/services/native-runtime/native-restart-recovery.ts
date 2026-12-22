@@ -1285,6 +1285,35 @@ function readStartupCancellationErrorCode(resultJson: Record<string, unknown> | 
   return typeof code === "string" && code.length > 0 ? code : null;
 }
 
+/** Shown to people on a run that restart recovery ended: plain words only. */
+const ENDED_RUN_NEXT_ACTION = "This run stopped before it finished. Your saved work is kept.";
+
+/** Settles the scheduled-resume notice of a retry that a newer run superseded.
+ * The pass that settles holds skips a run with a recorded successor, so the
+ * notice would stay open. Only the run's own agent-held notice is closed:
+ * never another run's, nor one that a person or the system took over. */
+async function settleSupersededResumeNotice(tx: Db, scope: { companyId: string; issueId: string; runId: string }) {
+  const [notice] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, scope.companyId),
+    eq(issueRecoveryActions.sourceIssueId, scope.issueId),
+    sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+    eq(issueRecoveryActions.kind, "active_run_watchdog"),
+    eq(issueRecoveryActions.ownerType, "agent"),
+    sql`${issueRecoveryActions.evidence}->>'runId' = ${scope.runId}`,
+    sql`${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'`,
+    sql`${issueRecoveryActions.wakePolicy}->>'runId' = ${scope.runId}`,
+  )).for("update").limit(1);
+  if (!notice) return;
+  await issueRecoveryActionService(tx).resolveActiveForIssue({
+    companyId: scope.companyId,
+    sourceIssueId: scope.issueId,
+    actionId: notice.id,
+    status: "cancelled",
+    outcome: "cancelled",
+    resolutionNote: "A newer run continued this task, so this run's scheduled resume was cancelled.",
+  });
+}
+
 /**
  * Settles a deferred retryable_failure run cleanly without flipping it to
  * native_restart_recovery_blocked or raising a board-owned recovery hold.
@@ -1378,6 +1407,8 @@ async function retireRetryableNativeRun(
       failureDetail: {
         ...coordinator.failureDetail,
         reason: dispositionReason,
+        // The saved one tells people to resume this run, which never runs again.
+        nextAction: ENDED_RUN_NEXT_ACTION,
         ...(outcome.kind === "superseded" ? { successorRunId: outcome.successorRunId } : {}),
       },
       recoveryState: "blocked",
@@ -1424,6 +1455,12 @@ async function retireRetryableNativeRun(
         eq(issues.checkoutRunId, run.id),
       ),
     );
+
+  // A cancelled retry records no successor: the pass that settles holds still
+  // decides its notice, and links it to the run's workspace recovery.
+  if (outcome.kind === "superseded") {
+    await settleSupersededResumeNotice(tx, { companyId: run.companyId, issueId: coordinator.issueId, runId: run.id });
+  }
 
   if (updatedRun) {
     input.onRetiredRun?.(updatedRun);
@@ -2523,9 +2560,9 @@ export async function claimNativeRestartRecoveries(input: {
           : interruptionExpired ? "native_interruption_deadline_exceeded" : classification.reason);
       // No person is asked to inspect or reconcile: unless the cause is the
       // person's, the fresh-continuation fallback continues the task.
-      // Shown to people: plain words only. A person's Stop or pause keeps the
-      // task as they asked; otherwise the fallback continues it.
-      const nextAction = "This run stopped before it finished. Your saved work is kept.";
+      // A person's Stop or pause keeps the task as they asked; otherwise the
+      // fallback continues it.
+      const nextAction = ENDED_RUN_NEXT_ACTION;
 
       if (!claimKind && supersededByRunId) {
         // Its controller is resolved: the superseded retry ends keeping its own

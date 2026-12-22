@@ -1867,7 +1867,8 @@ export function createToolGatewayService(
   const upstreamHandoffs = new Map<string, { pending: ToolUpstreamPending; expires: number }>();
   // An approved call runs when a person approves it, so its result has no caller then. On a connection that holds another
   // party's data nothing keeps that result's text: it waits here, in memory only and briefly, for the agent that made
-  // the call, which collects it once by making the same call again (deliveredInvocationResult).
+  // the call, which collects it once by making the same call again (deliveredInvocationResult). What waits is the cut
+  // that a kept result's repeat gets (storedInvocationResult), never the whole result.
   const unkeptResults = new McpResultCache<unknown>(256, () => Date.now(), 32 * 1024 * 1024, 2 * 1024 * 1024);
   const UNKEPT_RESULT_TTL_MS = 15 * 60_000;
   const unkeptResultHolds = new Map<string, { timer: ReturnType<typeof setTimeout>; expiresAt: number }>();
@@ -12394,7 +12395,7 @@ export function createToolGatewayService(
   }
 
   /**
-   * What a repeated approved call returns: the live result held for it (unkeptResults), or else the stored one. Only the
+   * What a repeated approved call returns: the cut of its result held for it (unkeptResults), or else the stored one. Only the
    * call's own run, or the run woken to take its run's outcomes, gets the held result, and it gets it once: `held` is set
    * when the caller took it, and a caller that then fails its own checks puts it back until the same end (`holdUnkeptResult`).
    */
@@ -12439,7 +12440,11 @@ export function createToolGatewayService(
     invocation: typeof toolInvocations.$inferSelect,
   ): unknown {
     const summary = invocation.resultSummary?.summary;
-    if (typeof summary !== "string") return null;
+    return typeof summary === "string" ? resultOfSummaryText(summary) : null;
+  }
+
+  /** A result as its summary's text gives it: whole when it fits the summary, else the cut text. */
+  function resultOfSummaryText(summary: string): unknown {
     try {
       return JSON.parse(summary);
     } catch {
@@ -13028,8 +13033,9 @@ export function createToolGatewayService(
                 "approved_execution_unsupported",
               );
             })();
+      const maskSummary = await handed.mask(session);
       const resultValidation = await validateToolContent({
-        maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
+        maskSummary, withholdShapeDigest: handed.handedAny(),
         keepNoText: keepsNoResultText(tool),
         value: result,
         direction: "result",
@@ -13048,7 +13054,9 @@ export function createToolGatewayService(
         );
       }
       // Its text is not stored: hold it for the agent that made the call before the call reads as done (unkeptResults).
-      if (keepsNoResultText(tool)) holdUnkeptResult(invocation.id, resultValidation.value);
+      if (keepsNoResultText(tool)) {
+        holdUnkeptResult(invocation.id, resultOfSummaryText(summarizeToolValue(resultValidation.auditValue, maskSummary).summary));
+      }
       const now = new Date();
       await db
         .update(toolInvocations)

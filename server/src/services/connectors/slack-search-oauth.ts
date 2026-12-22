@@ -23,6 +23,7 @@ import {
 } from "../../errors.js";
 import { secretService } from "../secrets.js";
 import { toolAccessService } from "../tool-access.js";
+import { retireConnectionIntentGrants } from "../tool-access/connection-intent-policies.js"; // Fork: disconnect revokes a personal grant.
 import { logActivity } from "../activity-log.js";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../assigned-mcp-invalidation-guard.js";
 import { object, slackClient } from "./slack-client.js";
@@ -707,7 +708,7 @@ export function slackSearchOAuthService(
     async disconnect(companyId: string, endpointId: string, userId: string) {
       const row = await endpoint(companyId, endpointId);
       await searchConnectionTransaction(companyId, row.connection.id, userId, async (tx) => {
-        await tx
+        const revoked = await tx // Fork: clean up only the grants this operation revoked.
           .update(connectionGrants)
           .set({
             status: "revoked",
@@ -722,7 +723,8 @@ export function slackSearchOAuthService(
               eq(connectionGrants.kind, "user"),
               eq(connectionGrants.subjectUserId, userId),
             ),
-          );
+          ).returning({ id: connectionGrants.id }); // Fork: identify grants in this transaction.
+        await retireConnectionIntentGrants(tx, companyId, revoked.map(grant => grant.id)); // Fork: retire dependent policies.
         await tx
           .delete(toolOauthStates)
           .where(

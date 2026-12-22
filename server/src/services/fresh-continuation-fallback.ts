@@ -1,4 +1,5 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
@@ -278,6 +279,86 @@ export async function nativeSessionKeepForSourceRun(db: Pick<Db, "select">, inpu
   const [run] = await db.select().from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
   return Boolean(run && await restartCanKeepSession(db, run));
+}
+
+// Fork: a Send may itself deliver a recorded restart, or join it before
+// claim. Check every message in the claimed opening, not the wake actor or
+// the recovery's inherited identity. A resolved card has its own wake.
+export async function restartInputChangesPerson(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; runId: string; responsibleUserId: string | null;
+  context: Record<string, unknown>;
+}): Promise<boolean> {
+  const { companyId, issueId, agentId, runId, context } = input;
+  const comments = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId]
+    .filter((id): id is string => typeof id === "string" && id.length > 0))];
+  const card = context.interactionId;
+  // The opening also reads task history. A later message or answer can be
+  // visible there before its wake has joined (or even been delivered). Use
+  // the interrupted run's exact database timestamp, not the prior writer's.
+  // Fork: follow only server-recorded automatic deliveries. The retry table
+  // link can survive a coalesced wake whose reason now describes a comment.
+  // A second restart must not move the person or the history boundary forward.
+  const origin = sql`(with recursive chain(id, depth) as (
+    select ${runId}::uuid, 0
+    union all
+    select source.id, chain.depth + 1 from chain
+    join ${heartbeatRuns} child on child.id = chain.id and child.company_id = ${companyId}
+      and child.agent_id = ${agentId} and coalesce(child.native_issue_id, child.issue_id) = ${issueId}
+    left join ${agentWakeupRequests} retry on retry.company_id = child.company_id and retry.agent_id = child.agent_id
+      and retry.id = ${canonicalExecutionUuid(sql`child.context_snapshot->>'taskRetryRequestId'`)}
+      and retry.run_id = child.id and retry.reason = 'task_retry' and retry.payload->>'issueId' = ${issueId}
+      and retry.payload#>>'{taskRetry,initiatedBy}' = 'restart_recovery'
+    left join ${issueRecoveryActions} action on action.company_id = child.company_id and action.return_owner_agent_id = child.agent_id
+      and action.source_issue_id = ${issueId} and action.id = ${canonicalExecutionUuid(sql`child.context_snapshot->>'recoveryActionId'`)}
+      and action.evidence#>>'{freshContinuation,delivery}' = 'recorded'
+      and action.evidence#>>'{freshContinuation,session}' = 'kept'
+    join ${heartbeatRuns} source on source.company_id = child.company_id and source.agent_id = child.agent_id
+      and coalesce(source.native_issue_id, source.issue_id) = ${issueId}
+      and source.id = coalesce(
+        case when child.scheduled_retry_reason in ('transient_failure', 'server_restart', 'interrupted_preparation')
+          then child.retry_of_run_id end,
+        ${canonicalExecutionUuid(sql`retry.payload#>>'{taskRetry,sourceRunId}'`)},
+        ${canonicalExecutionUuid(sql`action.evidence#>>'{freshContinuation,sourceRunId}'`)})
+      and source.error_code in (${sql.join(RESTART_CLASS_FAILURE_CODES.map(code => sql`${code}`), sql`, `)})
+    where chain.depth < 32
+  ) select id, depth from chain where depth > 0 order by depth desc limit 1) restart_origin`;
+  const [decision] = await db.select({
+    // A corrupt cycle or an unproven longer chain cannot authorize a keep.
+    person: sql<string | null>`case when restart_origin.depth < 32 then ${heartbeatRuns.responsibleUserId} end`,
+    otherInput: sql<boolean>`exists (
+      select 1 from ${issueComments}
+      where ${issueComments.companyId} = ${companyId} and ${issueComments.issueId} = ${issueId}
+        and ${issueComments.createdAt} >= ${heartbeatRuns}.created_at and ${issueComments.deletedAt} is null
+        and ${issueComments.authorType} = 'user' and (${issueComments.authorUserId} is null
+          or ${issueComments.authorUserId} is distinct from ${heartbeatRuns}.responsible_user_id)
+    ) or exists (
+      select 1 from ${issueThreadInteractions}
+      where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${issueId}
+        and ${issueThreadInteractions.resolvedAt} >= ${heartbeatRuns}.created_at
+        and ${issueThreadInteractions.resolvedByUserId} is not null
+        and ${issueThreadInteractions.resolvedByUserId} is distinct from ${heartbeatRuns}.responsible_user_id
+    )`,
+  }).from(heartbeatRuns).innerJoin(origin, sql`restart_origin.id = ${heartbeatRuns.id}`)
+    .where(eq(heartbeatRuns.companyId, companyId)).limit(1);
+  if (!decision) return false;
+  if (!decision.person || decision.person !== input.responsibleUserId || decision.otherInput || !comments.every(isUuidLike)) return true;
+  if (card) {
+    if (typeof card !== "string" || !isUuidLike(card)) return true;
+    const [answer] = await db.select({ person: issueThreadInteractions.resolvedByUserId, agent: issueThreadInteractions.resolvedByAgentId })
+      .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.id, card)));
+    if (!answer || (answer.person ? answer.person !== decision.person : !answer.agent)) return true;
+  }
+  if (!comments.length) return false;
+  const authors = await db.select({ type: issueComments.authorType, agent: issueComments.authorAgentId, person: issueComments.authorUserId })
+    .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+      inArray(issueComments.id, comments), isNull(issueComments.deletedAt)));
+  // Only peers are neutral. A system comment may carry an outside sender's
+  // words; a missing, deleted or unattributed message cannot authorize a resume.
+  return authors.length !== comments.length || authors.some(({ type, agent, person }) => {
+    if (type === "agent" || (type === null && agent)) return false;
+    return !person || person !== decision.person;
+  });
 }
 
 // Fork: the no-waiting-input decision and its delivery must see the same receipts.
