@@ -437,8 +437,9 @@ export function approvalRoutes(
     const approval = await svc.create(companyId, {
       ...approvalInput,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
+      // Fork: the authenticated submitting agent is the requester; callers cannot choose another agent's identity.
       requestedByAgentId:
-        approvalInput.requestedByAgentId ?? (actor.actorType === "agent" ? actor.actorId : null),
+        actor.actorType === "agent" ? actor.actorId : approvalInput.requestedByAgentId ?? null,
       status: "pending",
       decisionNote: null,
       decidedByUserId: null,
