@@ -9,6 +9,7 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
+  nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
@@ -476,7 +477,8 @@ export async function buildExecutionContinuation(input: {
   const previousRun = input.previousContextRunId
     ? (
         await db
-          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt })
+          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId,
+            profile: heartbeatRuns.runnerProfileJson, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt })
           .from(heartbeatRuns)
           .where(
             and(
@@ -559,6 +561,8 @@ export async function buildExecutionContinuation(input: {
   const recordedReceipt = previousProfile.nativeDeliveredContinuationMessages !== null
     && typeof previousProfile.nativeDeliveredContinuationMessages === "object";
   const receiptWitness = readStateWitness || (sameGeneration && !legacySameSession && taskOpening && recordedReceipt);
+  // Fork: keep the actual opening receipt separate from revisions carried forward.
+  let submittedWhole = new Map<string, string>();
   /** The revisions a run's opening carried whole (its receipt, in the form it submitted) and those it carried forward. */
   const wholeDelivery = (run: { profile: Record<string, unknown>; envelope: Record<string, unknown>; opening: boolean;
     generationEvent: string | null; warmAttached: boolean }) => {
@@ -572,6 +576,7 @@ export async function buildExecutionContinuation(input: {
     for (const [id, revision] of Object.entries(receipt)) {
       if (typeof revision === "string" && (submittedForm !== "both" || bootstrap[id] === revision)) proven.set(id, revision);
     }
+    if (originCommentIds.length) submittedWhole = new Map(proven);
     const ownDelta = Array.isArray(object(run.envelope.resumeDelta).messages)
       ? (object(run.envelope.resumeDelta).messages as unknown[]).map(object) : null;
     if (ownDelta && Array.isArray(run.envelope.messages)) {
@@ -702,27 +707,100 @@ export async function buildExecutionContinuation(input: {
       && prior.deleted === message.deleted && prior.authorId === message.authorId
       && (prior.createdByRunId ?? null) === message.createdByRunId && JSON.stringify(prior.sourceTrust) === JSON.stringify(message.sourceTrust));
   };
+  // Fork: the read set carries history forward even from a failed turn. For
+  // a wake, find the successful run whose *own submitted form* carried that
+  // revision, not the last run whose snapshot remembered it. Ask once for
+  // just the origins the retained conversation would otherwise omit.
+  const origins = !deliveredMessages || !originCommentIds.length ? [] : messages.filter(message => originCommentIds.includes(message.id) &&
+    (acceptedSnapshotRevision(message) || legacyReadRevision(message)));
+  const direct = origins.filter(message => joinedFirstTurn(message) || submittedWhole.get(message.id) === message.updatedAt);
+  const consumed = new Set<string>();
+  if (readRun && direct.length) {
+    const [carrier] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
+        eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "committed")))
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.id, readRun.id),
+        eq(heartbeatRuns.status, "succeeded"), sql`exists (select 1 from ${heartbeatRunEvents} a where a.company_id = ${companyId}
+          and a.run_id = ${heartbeatRuns.id} and a.event_type = 'turn.accepted')`));
+    if (carrier) for (const message of direct) consumed.add(message.id);
+  }
+  const candidates = origins.filter(message => !consumed.has(message.id));
+  if (candidates.length && input.nativeSessionId && input.nativeProviderSessionId) {
+    // No prompt or message bodies cross this boundary. The same generation
+    // and submitted-form rules as wholeDelivery apply, with no inherited delta.
+    // Fork: look for the first successful delivery after each revision. Bound
+    // the keys before reading profiles. Without proof the message remains owed.
+    const carriers = await db.execute<{ id: string }>(sql`
+      with plausible as materialized (
+        select wanted.id, wanted.revision, candidate.run_id
+        from jsonb_to_recordset(${JSON.stringify(candidates.map(({ id, updatedAt }) =>
+          ({ id, revision: updatedAt })))}::jsonb) wanted(id text, revision text)
+        cross join lateral (
+          select h.id run_id from ${heartbeatRuns} h
+          join ${nativeRunFinalizations} f on f.company_id = h.company_id and f.issue_id = h.native_issue_id
+            and f.run_id = h.id and f.phase = 'committed'
+          where h.company_id = ${companyId} and h.agent_id = ${input.agentId}
+            and h.native_issue_id = ${issueId} and h.native_session_id = ${input.nativeSessionId}
+            and h.status = 'succeeded' and h.id is distinct from ${input.runId ?? null}::uuid
+            and (h.finished_at >= wanted.revision::timestamptz or h.finished_at is null)
+          order by coalesce(h.finished_at, h.started_at, h.created_at), h.id limit 32
+        ) candidate
+      )
+      select distinct wanted.id from plausible wanted
+      join ${heartbeatRuns} r on r.id = wanted.run_id and r.company_id = ${companyId}
+      join lateral (select seq from ${heartbeatRunEvents} accepted where accepted.company_id = r.company_id
+        and accepted.run_id = r.id and accepted.event_type = 'turn.accepted' order by seq limit 1) a on true
+      left join lateral (select event_type, payload#>>'{prpEvent,payload,providerSessionId}' provider
+        from ${heartbeatRunEvents} e where e.company_id = r.company_id and e.run_id = r.id and e.seq <= a.seq
+          and e.event_type in ('session.started','session.resumed','session.reconciled') order by seq desc limit 1) g on true
+      where nullif(btrim(r.context_snapshot->>'contextCompactionRequestId'), '') is null
+        and nullif(btrim(r.context_snapshot->>'goalControlRequestId'), '') is null
+        and r.context_snapshot->'resumeSessionGoalHeartbeat' is distinct from 'true'::jsonb
+        and coalesce(g.provider, r.context_snapshot#>>'{executionContinuation,coverage,providerSessionId}',
+          case when r.context_snapshot#>>'{nativeContinuationReadState,nativeSessionId}' = r.native_session_id::text
+            and coalesce(r.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}',
+              r.context_snapshot#>>'{nativeContinuationReadState,providerSessionId}') = r.context_snapshot#>>'{nativeContinuationReadState,providerSessionId}'
+            then r.context_snapshot#>>'{nativeContinuationReadState,providerSessionId}' end) = ${input.nativeProviderSessionId}
+        and (case when r.runner_profile_json#>>'{nativeExecutionInput,continuationPrompt}' is null
+            or exists (select 1 from ${heartbeatRunEvents} w where w.company_id = r.company_id and w.run_id = r.id
+              and w.seq <= a.seq and w.event_type = 'run.attached' and w.payload#>>'{prpEvent,payload,runId}' = r.id::text
+              and w.payload#>'{prpEvent,payload,sameSession}' = 'true'::jsonb)
+            then r.runner_profile_json->'nativeDeliveredContinuationMessages'->>wanted.id = wanted.revision
+          when g.event_type = 'session.started' then r.runner_profile_json->'nativeBootstrapDeliveredContinuationMessages'->>wanted.id = wanted.revision
+          else r.runner_profile_json->'nativeDeliveredContinuationMessages'->>wanted.id = wanted.revision and
+            (g.event_type is not null or r.runner_profile_json->'nativeBootstrapDeliveredContinuationMessages'->>wanted.id = wanted.revision) end
+          or (r.context_snapshot#>>'{firstTurnQueuedInput,schema}' = 'paperclip.first-turn-queued-input.v1'
+            and r.context_snapshot#>>'{firstTurnQueuedInput,runId}' = r.id::text
+            and r.context_snapshot#>'{firstTurnQueuedInput,commentIds}' ? wanted.id
+            and r.context_snapshot#>'{firstTurnQueuedInput,wholeCommentIds}' ? wanted.id
+            and (r.context_snapshot#>>'{firstTurnQueuedInput,claimedAt}')::timestamptz >= wanted.revision::timestamptz))`);
+    for (const row of carriers) consumed.add(row.id);
+  }
   const resumeDelta =
     deliveredMessages && input.previousContextRunId
       ? {
           baseRunId: input.previousContextRunId,
-          messages: messages.filter(
-            (message) =>
-              originCommentIds.includes(message.id) ||
-              // A saved snapshot without provider evidence is not authority
-              // to hide a body from a selected native generation, either.
-              !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
-                (prior) =>
-                  prior.id === message.id &&
-                  prior.updatedAt === message.updatedAt &&
-                  sameStoredBody(priorEnvelope, prior, message) &&
-                  prior.deleted === message.deleted &&
-                  prior.authorId === message.authorId &&
-                  (prior.createdByRunId ?? null) === message.createdByRunId &&
-                  JSON.stringify(prior.sourceTrust) ===
-                    JSON.stringify(message.sourceTrust),
-              ))),
-          ),
+          messages: messages.filter((message) => {
+            // A wake comment may be left out only when the run that received it
+            // whole committed a successful turn. A failed, stopped or
+            // interrupted receiving turn still owes its comment.
+            if (originCommentIds.includes(message.id)) {
+              return !consumed.has(message.id);
+            }
+            // A saved snapshot without provider evidence is not authority
+            // to hide a body from a selected native generation, either.
+            return !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
+              (prior) =>
+                prior.id === message.id &&
+                prior.updatedAt === message.updatedAt &&
+                sameStoredBody(priorEnvelope, prior, message) &&
+                prior.deleted === message.deleted &&
+                prior.authorId === message.authorId &&
+                (prior.createdByRunId ?? null) === message.createdByRunId &&
+                JSON.stringify(prior.sourceTrust) ===
+                  JSON.stringify(message.sourceTrust),
+            )));
+          }),
         }
       : undefined;
   const latestRequest = messages.findLast(
