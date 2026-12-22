@@ -21,7 +21,7 @@ import { startLoopbackObjectStore } from "../__tests__/helpers/loopback-object-s
 import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
 
 const BUCKET = "run-log-closed-whole";
-type Refusal = { method: string; status: 403 | 404; matches: (key: string) => boolean; once: boolean; met: () => void };
+type Refusal = { method: string; matches: (key: string) => boolean; once: boolean; met: () => void };
 
 /** Passes every request on to the object store, except the ones that a test wants refused. */
 async function startDoor(target: string) {
@@ -31,8 +31,8 @@ async function startDoor(target: string) {
     if (refusal) {
       if (refusal.once) refusals.delete(refusal);
       req.resume().once("end", () => {
-        res.writeHead(refusal.status, { "content-type": "application/xml" });
-        res.end(`<Error><Code>${refusal.status === 404 ? "NoSuchKey" : "AccessDenied"}</Code></Error>`);
+        res.writeHead(403, { "content-type": "application/xml" });
+        res.end("<Error><Code>AccessDenied</Code></Error>");
         refusal.met();
       });
       return;
@@ -46,7 +46,7 @@ async function startDoor(target: string) {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   return {
     endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    refuse(refusal: Pick<Refusal, "method" | "status" | "matches"> & { once?: boolean }) {
+    refuse(refusal: Pick<Refusal, "method" | "matches"> & { once?: boolean }) {
       let met!: () => void;
       const reached = new Promise<void>(resolve => { met = resolve; });
       const entry = { once: false, ...refusal, met };
@@ -164,15 +164,14 @@ async function startRun() {
   return {
     runId, controller, isSegment,
     get sent() { return sent; },
-    /** The first controller dies after its last write reached the store, and before that write's proof did. */
+    /** The first controller writes these events to the log, and is killed. The next one reads that log before it adds to it. */
     async firstControllerDies(shapes: Shape[]) {
       const first = await controller();
-      const proof = door.refuse({ method: "GET", status: 404, matches: key => key.includes(`/${runId}/`) && key.includes("source-prefix-proof") });
-      for (const shape of shapes) await first.emit(shape);
+      for (const shape of shapes.slice(0, -1)) await first.emit(shape);
       const written = objects.publications(runId).at(-1)?.end ?? 0;
+      await first.emit(shapes.at(-1)!);
       await objects.published(runId, ({ end }) => end > written);
       await first.kill();
-      return proof;
     },
   };
 }
@@ -198,7 +197,7 @@ const all = (count: number) => Array.from({ length: count }, (_, index) => index
 it("closes a whole log after one read fails while another controller takes the run over", async () => {
   const run = await startRun();
   await run.firstControllerDies(all(5).map(n => text(`before ${n}`)));
-  const read = door.refuse({ method: "GET", status: 403, matches: run.isSegment, once: true });
+  const read = door.refuse({ method: "GET", matches: run.isSegment, once: true });
   const second = await run.controller({ takeover: true });
   await read.reached;
   // The run goes on, and its log catches up long before the end: a later event tries again.
@@ -213,7 +212,7 @@ it("closes a whole log after one read fails while another controller takes the r
 it("closes a whole log when the failure is not tried again before the run ends", async () => {
   const run = await startRun();
   await run.firstControllerDies(all(5).map(n => text(`before ${n}`)));
-  const read = door.refuse({ method: "GET", status: 403, matches: run.isSegment, once: true });
+  const read = door.refuse({ method: "GET", matches: run.isSegment, once: true });
   const second = await run.controller({ takeover: true });
   await read.reached;
   await second.emit(text("the last"));
@@ -240,7 +239,7 @@ it("ends whole after one write is refused in the middle of a run", async () => {
   const controller = await run.controller();
   await controller.emit(text("before"));
   await objects.published(run.runId, ({ end }) => end > 0);
-  const write = door.refuse({ method: "PUT", status: 403, matches: run.isSegment, once: true });
+  const write = door.refuse({ method: "PUT", matches: run.isSegment, once: true });
   await controller.emit(text("refused"));
   await write.reached;
   for (const n of all(10)) await controller.emit(text(`after ${n}`));
@@ -251,7 +250,7 @@ it("ends whole after one write is refused in the middle of a run", async () => {
 it("leaves a log open that it cannot complete, and the next read completes it", async () => {
   const run = await startRun();
   await run.firstControllerDies(all(5).map(n => text(`before ${n}`)));
-  const reads = door.refuse({ method: "GET", status: 403, matches: run.isSegment });
+  const reads = door.refuse({ method: "GET", matches: run.isSegment });
   const second = await run.controller({ takeover: true });
   for (const n of all(10)) await second.emit(text(`after ${n}`));
   expect(await second.finish()).toContain("native_log_short_at_run_end");
