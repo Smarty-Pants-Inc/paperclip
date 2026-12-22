@@ -8,7 +8,6 @@ import { hindsightPagesPublisherInvocation, loadHindsightPagesProgram, type Hind
 
 /** The one first-input line of every run with Pages: constant (cache-friendly), no digests, no claim of success. */
 export const HINDSIGHT_PAGES_LINE = "Read-only Hindsight Pages: ~/hindsight-pages (also /opt/hindsight-pages/current); they may still be publishing early in a run.";
-export const HINDSIGHT_PAGES_BASE = "/opt/hindsight-pages";
 export const HINDSIGHT_PAGES_VALIDITY_MS = 6 * 3600_000; // valid_until = derived_at + 6 h
 export const HINDSIGHT_PAGES_MAX_PAGES = 12; // the 12-fetch limit; the rest stay on the live tools
 const COMMAND_TIMEOUT_MS = 60_000;

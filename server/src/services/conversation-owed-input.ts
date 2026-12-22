@@ -1,9 +1,13 @@
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 import { authoredReportReplySql } from "./queued-comment-delivery.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
+
+/** A chat message's own request that the drain can start. Parked input is not one: only a later run's opening takes it. */
+export const runnableChatWake = sql`${agentWakeupRequests.idempotencyKey} like 'conversation-comment:%'
+  and ${agentWakeupRequests.payload}->>'preDispatchInputOnly' is distinct from 'true'`;
 
 /** A resource-recovery receipt is not a delivery receipt. Only committed work
  * can promise another turn. Correlated with the current issue/assignee; no
@@ -211,15 +215,14 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
       sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`))
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-      sql`(${heartbeatRuns.contextSnapshot}->>'wakeCommentId' is not null
-        or (jsonb_typeof(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') = 'array'
-          and jsonb_array_length(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') > 0))`,
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
       sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
-      sql`exists (select 1 from heartbeat_run_events en
+      // A turn that failed reads nothing more: a steer it acknowledged but never took in leaves the opening unanswered too.
+      sql`((${heartbeatRuns.status} in ('failed', 'timed_out', 'interrupted') and jsonb_path_exists(${heartbeatRuns.resultJson},
+          '$.queuedSteeringAcknowledgements.* ? (@.status == "acknowledged")')) or exists (select 1 from heartbeat_run_events en
         where en.company_id = ${heartbeatRuns.companyId} and en.run_id = ${heartbeatRuns.id} and en.event_type = 'item.started'
           and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
-          and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged')`));
+          and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged'))`));
   if (!row?.userId) return null;
   const carried = Array.isArray(row.carried) ? row.carried.filter((id): id is string => typeof id === "string") : [];
   const candidates = [row.commentId, ...carried].filter((id): id is string => typeof id === "string" && isUuidLike(id));

@@ -110,9 +110,3 @@ export function withheldSummary<T extends ToolRedactedValueSummary | null | unde
 export function withheldText(text: string | null | undefined): string | null {
   return text == null ? null : CALL_TEXT_WITHHELD_SUMMARY;
 }
-
-/** A summary that arrived as a bare object in an event's details (`argumentsSummary`, `resultSummary`). */
-export function withheldDetailSummary(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return value == null ? value : CALL_TEXT_WITHHELD_SUMMARY;
-  return withheldSummary(value as ToolRedactedValueSummary);
-}
