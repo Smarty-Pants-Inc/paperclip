@@ -4423,10 +4423,6 @@ export type PreloadedBlockerAttentionFacts = {
     companyId: string;
     status: string;
     recoveryActionId?: string | null;
-    // Fork: preloaded cancelled-blocker wake facts.
-    issueId?: string | null;
-    cancelledBlockerKind?: string | null;
-    stalledIssueId?: string | null;
   }[];
   activeWakes?: readonly {
     companyId: string;
@@ -4436,6 +4432,7 @@ export type PreloadedBlockerAttentionFacts = {
     issueId?: string | null;
     recoveryActionId?: string | null;
     // Fork: preloaded cancelled-blocker wake facts.
+    reason?: string | null;
     cancelledBlockerKind?: string | null;
     stalledIssueId?: string | null;
   }[];
@@ -5359,14 +5356,10 @@ function liveCancelledBlockerWakesFromPreloaded(
   for (const row of preloaded.activeWakes ?? []) {
     if (row.companyId !== companyId) continue;
     if (row.status !== "queued" && row.status !== "claimed" && row.status !== "deferred_issue_execution") continue;
+    // Promotion renames the receipt, but keeps its blocker evidence.
+    if (row.reason !== "issue_blocker_stalled" && row.reason !== "issue_execution_promoted") continue;
     if (row.cancelledBlockerKind !== "blocker_cancelled") continue;
     add(row.issueId ?? row.payloadIssueId, row.stalledIssueId);
-  }
-  for (const row of preloaded.activeRuns ?? []) {
-    if (row.companyId !== companyId) continue;
-    if (row.status !== "queued" && row.status !== "running") continue;
-    if (row.cancelledBlockerKind !== "blocker_cancelled") continue;
-    add(row.issueId, row.stalledIssueId);
   }
   return live;
 }
