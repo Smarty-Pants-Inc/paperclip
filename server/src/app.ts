@@ -241,7 +241,7 @@ import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
-import { applyUiBranding, applyUiTheme, pageOffersUiThemes } from "./ui-branding.js";
+import { applyUiBranding, uiThemeMarker } from "./ui-branding.js";
 import { logger } from "./middleware/logger.js";
 import {
   DEFAULT_LOCAL_PLUGIN_DIR,
@@ -568,9 +568,10 @@ export async function createApp(
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
   // The instance's UI theme, written into a page that lists themes. A plain page and an unclaimed standby page
   // are returned as they are, with no settings read; a settings read failure serves the build's own look.
-  const withUiTheme = async (html: string) => pageOffersUiThemes(html) && !isWarmStandby()
-    ? applyUiTheme(html, await instanceSettingsService(db).getGeneral().then((general) => general.uiTheme, () => null))
-    : html;
+  const withUiTheme = async (html: string) => {
+    const mark = isWarmStandby() ? null : uiThemeMarker(html);
+    return mark ? mark(await instanceSettingsService(db).getGeneral().then((general) => general.uiTheme, () => null)) : html;
+  };
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) useCommitBoundDatabaseWorkSignals(db);
   const canReconcileControllerWork = mayOwnRuns ? () => !isWarmStandby() : () => false;

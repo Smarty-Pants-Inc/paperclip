@@ -278,7 +278,8 @@ also hides the control and floors value-changing writes.
 `uiTheme` is the id of a theme the served page lists in its
 `<meta name="paperclip-ui-themes" content="id:Label,id:Label">` tag (the
 build supplies the list). A page without that tag shows no Theme section and is
-served unchanged, whatever theme is stored or defaulted. Choosing Default in the
+served unchanged, whatever theme is stored or defaulted. The server does not
+write a theme that the tag does not list. Choosing Default in the
 Theme section stores no choice, so an operator `uiTheme` keeps applying.
 
 Unknown field names are logged and ignored (mixed-version fleet safe).

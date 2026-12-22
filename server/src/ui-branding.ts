@@ -1,3 +1,5 @@
+import { JSDOM, VirtualConsole } from "jsdom";
+
 const FAVICON_BLOCK_START = "<!-- PAPERCLIP_FAVICON_START -->";
 const FAVICON_BLOCK_END = "<!-- PAPERCLIP_FAVICON_END -->";
 const RUNTIME_BRANDING_BLOCK_START = "<!-- PAPERCLIP_RUNTIME_BRANDING_START -->";
@@ -230,15 +232,27 @@ export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.e
 }
 
 const UI_THEME_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const UI_THEMES_TAG = /<meta\b[^>]*\bname=["']paperclip-ui-themes["']/i;
+let lastThemedPage: { html: string; ids: string[]; at: number } | undefined;
 
-/** True when the page carries the build's theme list; a page without it is never marked. */
-export function pageOffersUiThemes(html: string): boolean {
-  return UI_THEMES_TAG.test(html);
+/** The themes a page lists, found by the web app's own selector, and where its <html> tag takes the chosen one. */
+function readThemedPage(html: string) {
+  if (lastThemedPage?.html === html) return lastThemedPage; // a parse costs ~25 ms; a build's page rarely changes
+  const source = html.replace(/^\uFEFF/, ""); // a byte order mark would hide where <html> starts
+  const dom = new JSDOM(source, { includeNodeLocations: true, virtualConsole: new VirtualConsole() });
+  const { document } = dom.window;
+  const list = document.querySelector('meta[name="paperclip-ui-themes"]')?.getAttribute("content") ?? "";
+  const ids = list.split(",").map((entry) => entry.split(":")[0]!.trim()).filter((id) => UI_THEME_ID.test(id));
+  const start = dom.nodeLocation(document.documentElement)?.startOffset;
+  dom.window.close();
+  const at = html.length - source.length + (start ?? 0) + "<html".length;
+  return (lastThemedPage = { html, ids: start === undefined ? [] : ids, at });
 }
 
-/** Marks the page with the instance's UI theme so the build's theme styles apply before first paint. */
-export function applyUiTheme(html: string, uiTheme: string | null | undefined): string {
-  if (!uiTheme || !UI_THEME_ID.test(uiTheme)) return html;
-  return html.replace(/<html\b/i, `<html data-ui-theme="${uiTheme}"`);
+/** How to mark a page with a theme it lists, or null for a page with no list: that one is served as it is. */
+export function uiThemeMarker(html: string) {
+  const page = html.includes("paperclip-ui-themes") ? readThemedPage(html) : null;
+  if (!page?.ids.length) return null;
+  return (uiTheme: string | null | undefined) => uiTheme && page.ids.includes(uiTheme)
+    ? `${html.slice(0, page.at)} data-ui-theme="${uiTheme}"${html.slice(page.at)}`
+    : html;
 }
