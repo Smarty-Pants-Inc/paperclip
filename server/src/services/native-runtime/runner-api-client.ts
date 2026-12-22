@@ -284,13 +284,19 @@ export function runnerApiPagination(headers: Headers) {
 }
 
 /**
- * How to read text that this reply only previews. One download replaces hundreds of pages, and each page is a nested
- * call that counts toward the run's call limit. Name the download only when this run can make it from this very reply.
+ * One download replaces hundreds of pages, and each page is a nested call that counts toward the run's call limit.
+ * Null when this run cannot make that call from this very reply.
  */
-function savedTextGuidance(artifact: Record<string, unknown>, downloadArtifactOffered: boolean | undefined, pages: string): string {
+function downloadGuidance(artifact: Record<string, unknown>, downloadArtifactOffered: boolean | undefined): string | null {
   const { byteSize, sha256 } = artifact;
-  if (!downloadArtifactOffered || typeof sha256 !== "string" || typeof byteSize !== "number" || byteSize > RUNNER_API_MAX_BYTES) return pages;
-  return `To read all of it, make one download_artifact call with this artifact's artifactId, byteSize and sha256, then read the file in the workspace. Read pages only for one short part, or if the download is refused: ${pages}`;
+  if (!downloadArtifactOffered || typeof sha256 !== "string" || typeof byteSize !== "number" || byteSize > RUNNER_API_MAX_BYTES) return null;
+  return "To read all of it, make one download_artifact call with this artifact's artifactId, byteSize and sha256, then read the file in the workspace.";
+}
+
+/** How to read text that this reply only previews. */
+function savedTextGuidance(artifact: Record<string, unknown>, downloadArtifactOffered: boolean | undefined, pages: string): string {
+  const download = downloadGuidance(artifact, downloadArtifactOffered);
+  return download ? `${download} Read pages only for one short part, or if the download is refused: ${pages}` : pages;
 }
 
 export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiContext, io: RunnerApiIo) {
@@ -480,9 +486,11 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
       const assetId = input.pathParams!.assetId;
       const sha256 = /^"([a-f0-9]{64})"$/.exec(response.headers.get("etag") ?? "")?.[1];
       const artifact = { artifactId: assetId, url: `/api/assets/${assetId}/content`, contentType: type, byteSize: totalBytes, ...(sha256 ? { sha256 } : {}) };
-      return { ...base, artifact, byteSize: totalBytes, preview: /json|^text\//i.test(type) ? bytes.subarray(0, 2000).toString("utf8") : null,
-        guidance: savedTextGuidance(artifact, io.downloadArtifactOffered,
-          "Read this asset with responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null.") };
+      const text = /json|^text\//i.test(type);
+      return { ...base, artifact, byteSize: totalBytes, preview: text ? bytes.subarray(0, 2000).toString("utf8") : null,
+        guidance: text ? savedTextGuidance(artifact, io.downloadArtifactOffered,
+          "Read this asset with responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null.")
+          : downloadGuidance(artifact, io.downloadArtifactOffered) ?? "This asset is not text, so responseText cannot read it." };
     }
     if (!totalBytes) return { ...base, data: null };
     if (!sensitiveResponse && (totalBytes > inlineBytes || !/json|^text\//i.test(type))) {

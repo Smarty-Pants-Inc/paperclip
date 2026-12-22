@@ -46,7 +46,10 @@ it.runIf(process.platform === "linux")("sends the caller to one download that yi
 
   const file = await readAsset((await saveText(text)).id);
   const response = await readProject(description);
-  for (const [reply, destination] of [[file, "log.txt"], [response, "project.json"]] as const) {
+  // Pages carry text only, so the reply for a binary file must not offer them.
+  const binary = await readAsset(fixture.binaryArtifactId);
+  expect(binary.guidance).not.toContain("responseText");
+  for (const [reply, destination] of [[file, "log.txt"], [response, "project.json"], [binary, "large.bin"]] as const) {
     const named = /\b(download_artifact|GET \/api\/assets\/\{assetId\}\/content|responseText)\b/.exec(reply.guidance)?.[1];
     expect(named).toBe("download_artifact");
     const { artifactId, byteSize, sha256 } = reply.artifact;
@@ -54,6 +57,7 @@ it.runIf(process.platform === "linux")("sends the caller to one download that yi
   }
   expect((await readFile(join(fixture.workspace, "log.txt"))).equals(text)).toBe(true);
   expect(JSON.parse(await readFile(join(fixture.workspace, "project.json"), "utf8"))).toMatchObject({ description });
+  expect((await readFile(join(fixture.workspace, "large.bin"))).equals(Buffer.alloc(32_000, 65))).toBe(true);
 }, 60_000);
 
 it("names only pages when the file is over the download limit or the run has no download tool", async () => {
@@ -67,4 +71,6 @@ it("names only pages when the file is over the download limit or the run has no 
     expect(guidance).toContain("nextOffsetBytes");
     expect(guidance).not.toContain("download_artifact");
   }
+  const binary = await noWorkspace.readAsset(noWorkspace.fixture.binaryArtifactId);
+  expect(binary.guidance).not.toMatch(/download_artifact|nextOffsetBytes/);
 }, 60_000);

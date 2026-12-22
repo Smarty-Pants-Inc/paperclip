@@ -154,7 +154,7 @@ before returning the snapshot. Stopping the run stops its download.
 When a reply only previews its text, its `guidance` says how to read the rest. If
 the run is offered `download_artifact`, and the reply carries a `sha256` and at
 most 10 MiB, the guidance names one download first and pages second. Otherwise it
-names pages only. One download replaces hundreds of page reads, and each page read
+names pages only. It never names pages for a binary asset, which has none. One download replaces hundreds of page reads, and each page read
 is a nested tool call that counts toward the run's limits.
 
 To read a part of saved text without creating another artifact, call its authorized
