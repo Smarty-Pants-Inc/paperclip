@@ -292,14 +292,14 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           await db.insert(nativeRunFinalizations).values({ runId: askedId, companyId, issueId, phase: "committed", controllerBootId: settled!.controllerBootId,
             controllerPid: settled!.controllerPid, controllerHostHash: settled!.controllerHostHash, controllerProcessStartedAt: settled!.controllerProcessStartedAt });
         }
-        // This process stands for both servers, so the owner's row carries another boot while the waiting run reads it.
+        // This process stands for both servers, so the session's rows carry another boot while the waiting run reads them.
         const waitsOn = async () => {
           const otherBoot = randomUUID(), undo = new Error("read only");
           let owner: string | null = null;
           await db.transaction(async tx => {
             await tx.update(nativeRunFinalizations).set({ controllerBootId: otherBoot,
               failureDetail: sql`replace(${nativeRunFinalizations.failureDetail}::text, ${currentControllerBootId()}, ${otherBoot})::jsonb` })
-              .where(eq(nativeRunFinalizations.runId, askedId));
+              .where(eq(nativeRunFinalizations.controllerBootId, currentControllerBootId()));
             const [waiting] = await tx.insert(heartbeatRuns).values({ ...row, id: randomUUID(), status: "queued", createdAt: new Date(Date.now() + 1_000),
               startedAt: null, finishedAt: null }).returning();
             owner = (await predecessorWarmOwner(tx, waiting!, thread, new Date()))?.runId ?? null;
@@ -314,23 +314,23 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         if (lost) return void await expect(waitEnds(2_000)).rejects.toThrow("Timed out waiting for the end of the wait");
         await waitEnds(5_000);
         if (scenario === "opened again") {
-          // The session's next run opens it in this process again. Its Runner lives, so the earlier close ends no wait any
-          // more, asked for or not, until this session is closed as well. The earlier close's record stands on its row, also
-          // when the server that writes it is slow and the write lands after the opening.
+          // The session's next run opens it in this process again and ends without success, so the last run that succeeded stays
+          // the one that is named. Its Runner lives, so the earlier close ends no wait any more, until this session is closed as
+          // well. The earlier close's record stands on its row, also when the server that writes it is slow and the write lands
+          // after the opening. The waiting run asks for the later run's session, not for the closed one.
           const [closed] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, askedId));
           expect(closed!.failureDetail).toMatchObject({ warmSessionClosed: { controllerBootId: currentControllerBootId() } });
           await unseal(remoteCwd);
           const holder = await continueSession();
           expect(readNativeSessionIdleWork()).toBe("present");
           await db.update(nativeRunFinalizations).set({ failureDetail: closed!.failureDetail }).where(eq(nativeRunFinalizations.runId, askedId));
-          expect(await waitsOn()).toBe(askedId);
+          expect(await waitsOn()).toBe(holder);
           await requestHandover(askedId);
           await expect(waitEnds(2_000)).rejects.toThrow("Timed out waiting for the end of the wait");
           release();
           await requestHandover(holder);
-          await waitForCondition("the second close", () => readNativeSessionIdleWork() === "none", 20_000);
-          await requestHandover(askedId);
-          await waitEnds(5_000);
+          await waitEnds(20_000);
+          expect(readNativeSessionIdleWork()).toBe("none");
         }
         const saved = await verifyNativeHarnessBackupStreamed({ db, root, execution, runnerInstanceId: native.runnerInstanceId });
         for (const file of ["runner-state.json", history]) {

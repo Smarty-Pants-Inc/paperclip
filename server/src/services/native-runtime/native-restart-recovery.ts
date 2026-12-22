@@ -34,6 +34,7 @@ import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, not
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
+import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import {
   agents,
   environmentLeases,
@@ -206,43 +207,19 @@ export function warmSessionOwnerClosed(owner: { controllerBootId: string | null;
     && (closed as Record<string, unknown>).controllerBootId === owner.controllerBootId;
 }
 
-/**
- * Fork: a close record speaks for one session, the one a single run held, and not for the conversation. It ends no wait once
- * a controller has claimed a later run of the same conversation: that run may have opened a session whose Runner still lives.
- * The runs of a conversation follow each other, so the order of their starts is the order of their sessions. The run that
- * waits does not count, and neither does one that no controller claimed. A close whose run cannot be read ends no wait.
- */
-export async function warmSessionOpenedSinceClose(db: Pick<Db, "select">, owner: { companyId: string; runId: string; failureDetail?: unknown },
-  waitingRunId: string): Promise<boolean> {
-  const closed = (owner.failureDetail as { warmSessionClosed?: { heldByRunId?: unknown } } | null | undefined)?.warmSessionClosed;
-  const holder = alias(heartbeatRuns, "closed_session_run");
-  const [standing] = await db.select({ id: holder.id }).from(holder).where(and(
-    eq(holder.companyId, owner.companyId), eq(holder.id, typeof closed?.heldByRunId === "string" ? closed.heldByRunId : owner.runId),
-    notExists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-      .innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
-      .where(and(eq(heartbeatRuns.companyId, holder.companyId), eq(heartbeatRuns.agentId, holder.agentId),
-        eq(heartbeatRuns.nativeIssueId, holder.nativeIssueId), eq(heartbeatRuns.nativeSessionId, holder.nativeSessionId),
-        ne(heartbeatRuns.id, holder.id), ne(heartbeatRuns.id, waitingRunId), isNotNull(nativeRunFinalizations.controllerBootId),
-        sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= coalesce(${holder.startedAt}, ${holder.createdAt})`))),
-  )).limit(1);
-  return !standing;
-}
-
 export async function liveWarmSessionOwnerRetryAt(input: {
   owner: Pick<typeof nativeRunFinalizations.$inferSelect, "controllerBootId" | "controllerPid" | "controllerHostHash"
     | "controllerProcessStartedAt" | "updatedAt"> & { failureDetail?: unknown };
   finishedAt: Date | null;
   idleTimeoutMs: number | null;
   now?: Date;
-  /** Fork: whether a later run may hold the conversation's session again (`warmSessionOpenedSinceClose`). Read only for a recorded close. */
-  openedSinceClose: () => Promise<boolean>;
 }): Promise<Date | null> {
   const { owner } = input;
   const now = input.now ?? new Date();
   if (!owner.controllerBootId || owner.controllerBootId === currentControllerBootId()) return null;
   // The owner closed the session (for example, handing it over to this waiting run): nothing is left to wait for,
   // although its process is still alive.
-  if (warmSessionOwnerClosed(owner) && !await input.openedSinceClose()) return null;
+  if (warmSessionOwnerClosed(owner)) return null;
   const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();
   const closesBy = releasedAt + (input.idleTimeoutMs ?? PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS) + WARM_OWNER_CLOSE_MARGIN_MS;
   if (closesBy <= now.getTime()) return null;
@@ -255,6 +232,49 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   }, { ...currentProcessProbe(), readOnly: true });
   if (proof.verdict !== "alive") return null;
   return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
+}
+
+/** A conversation has at most a few runs after its last one that succeeded; more than this say nothing new. */
+const LATER_WARM_HOLDERS_MAX = 16;
+
+/**
+ * Fork: the live owner that a run waits for, and asks to hand the conversation over. That is the named run's controller. But
+ * its record of a close speaks for one session, the one a single run held, and not for the conversation: a later run may have
+ * opened the next session on another controller and ended without success, so nobody names it. Then that later run is the
+ * owner, judged by its own controller, idle time and close record. A run that never started a Runner (it waited, was turned
+ * away or was stopped before) holds nothing, and what this process holds itself it knows without asking.
+ */
+export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
+  owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
+  finishedAt: Date | null; idleTimeoutMs: number | null; waitingRunId: string; now?: Date;
+}): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
+  const { owner, now } = input;
+  const retryAt = await liveWarmSessionOwnerRetryAt(input);
+  if (retryAt) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  if (!warmSessionOwnerClosed(owner)) return null;
+  const { heldByRunId } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown } }).warmSessionClosed;
+  const holder = alias(heartbeatRuns, "closed_session_run");
+  const later = await db.select({ owner: nativeRunFinalizations, finishedAt: heartbeatRuns.finishedAt,
+    profile: sql<unknown>`jsonb_build_object('nativeExecutionInput', jsonb_build_object('session', jsonb_build_object('lifecyclePolicy',
+      ${heartbeatRuns.runnerProfileJson}#>'{nativeExecutionInput,session,lifecyclePolicy}')))` })
+    .from(holder)
+    // The runs of a conversation follow each other, so the order of their starts is the order of their sessions.
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, holder.companyId), eq(heartbeatRuns.agentId, holder.agentId),
+      eq(heartbeatRuns.nativeIssueId, holder.nativeIssueId), eq(heartbeatRuns.nativeSessionId, holder.nativeSessionId),
+      ne(heartbeatRuns.id, holder.id), ne(heartbeatRuns.id, input.waitingRunId),
+      sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= coalesce(${holder.startedAt}, ${holder.createdAt})`))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), isNotNull(nativeRunFinalizations.controllerBootId)))
+    .where(and(eq(holder.companyId, owner.companyId), eq(holder.id, typeof heldByRunId === "string" ? heldByRunId : owner.runId),
+      exists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
+        eq(heartbeatRunEvents.runId, heartbeatRuns.id), or(isNotNull(heartbeatRunEvents.sourceEventId),
+          inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES])))))))
+    .orderBy(desc(sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})`)).limit(LATER_WARM_HOLDERS_MAX);
+  for (const run of later) {
+    const policy = persistedWarmLifecyclePolicy(run.profile);
+    const at = policy && await liveWarmSessionOwnerRetryAt({ owner: run.owner, finishedAt: run.finishedAt, idleTimeoutMs: policy.idleTimeoutMs, now });
+    if (at) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
+  }
+  return null;
 }
 
 /**
@@ -332,13 +352,13 @@ export async function predecessorWarmOwner(
   }
   const priorWarm = persistedWarmLifecyclePolicy(prior.run.runnerProfileJson);
   if (!priorWarm) return null;
-  return named(await liveWarmSessionOwnerRetryAt({
-    owner: prior.owner,
+  return liveWarmConversationOwner(tx, {
+    owner: { ...prior.owner, runId: prior.run.id, companyId: run.companyId },
     finishedAt: prior.run.finishedAt,
     idleTimeoutMs: priorWarm.idleTimeoutMs,
+    waitingRunId: run.id,
     now,
-    openedSinceClose: () => warmSessionOpenedSinceClose(tx, { companyId: run.companyId, runId: prior.run.id, failureDetail: prior.owner.failureDetail }, run.id),
-  }));
+  });
 }
 
 export function nextNativeProviderAttempt(
