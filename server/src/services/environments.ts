@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { cleanupLastUsedAt, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -2001,7 +2001,9 @@ export function environmentService(db: Db) {
               expected.leaseController === undefined ? undefined
                 : sql`coalesce(${environmentLeases.metadata}->'leaseController', 'null'::jsonb) = ${JSON.stringify(expected.leaseController ?? null)}::jsonb`)
             : eq(environmentLeases.id, id)).for("update");
-        if (!lease) return null;
+        // Fork: a late whole-row copy is not authority to clear a replacement
+        // marker, erase its stop receipt or refresh the predecessor's use time.
+        if (!lease || reusableSandboxKeptAfterReplacement(lease)) return null;
         await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });
         return tx.update(environmentLeases)
         .set({

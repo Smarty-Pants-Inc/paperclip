@@ -3851,8 +3851,12 @@ function createSandboxEnvironmentDriver(
       if (!attempt || input.lease.status !== "pending_cleanup" || input.lease.metadata?.pendingCleanupAttemptId !== attempt) return null;
       const [owned] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
         eq(environmentLeases.companyId, input.lease.companyId), eq(environmentLeases.id, input.lease.id),
-        eq(environmentLeases.status, "pending_cleanup"),
+        eq(environmentLeases.status, "pending_cleanup"), eq(environmentLeases.environmentId, input.environment.id),
+        sql`${environmentLeases.provider} = ${input.lease.provider} and ${environmentLeases.providerLeaseId} = ${input.lease.providerLeaseId}`,
         sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'disposition' = 'retire'`,
+        sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+          then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric > extract(epoch from clock_timestamp()) * 1000
+          else false end`,
         sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attempt}`,
         sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
         sql`not (${environmentLeases.metadata} ? 'sandboxStopAndRetain')`));
