@@ -222,6 +222,7 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   findExistingIssueBlockersResolvedWakeForReadyState,
   isDependencyResolvedWakePayload,
+  isOwedDependencyWake,
   dependencyResolvedWakePayloadSql,
 } from "../issue-dependency-wakeups.js";
 import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
@@ -6408,7 +6409,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Stop or a returned receipt can commit after the backstop's scan.
           // Recheck this cycle under the same lock as admission.
           if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && opts.requestedByActorType === "system" && payload?.backstop &&
-              (issue.status !== "blocked" || issue.assigneeAgentId !== agentId || !dependencyReadiness?.isDependencyReady ||
+              ((issue.status !== "blocked" && !(await isOwedDependencyWake(tx, issue))) ||
+                issue.assigneeAgentId !== agentId || !dependencyReadiness?.isDependencyReady ||
                 await findExistingIssueBlockersResolvedWakeForReadyState(tx as unknown as Db, {
                   companyId: issue.companyId, dependentIssueId: issue.id, blockerIssueIds: dependencyReadiness.blockerIssueIds,
                   blockedTransitionAt: issue.blockedTransitionAt,

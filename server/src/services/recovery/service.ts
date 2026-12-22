@@ -57,7 +57,7 @@ import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUATION_SOURCE, type AssignedWorkDeps } from "./assigned-work-sweep.js";
-import { continuationAllowance, SETTLING_MAX_MS } from "./assigned-work-invariant.js";
+import { continuationAllowance, SETTLING_GRACE_MS, SETTLING_MAX_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "./assigned-work-invariant.js";
 import { taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { isExplicitContinuationRetryClaim } from "../explicit-continuation-retry-claim.js";
 import {
@@ -206,6 +206,7 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   buildIssueBlockersResolvedWakeStateKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
+  owedDependencyWakeCondition,
 } from "../issue-dependency-wakeups.js";
 import { evaluateAgentInvokabilityFromDb, type AgentOrgRow } from "../agent-invokability.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
@@ -7000,6 +7001,13 @@ export function recoveryService(
           result.skipped += 1;
           continue;
         }
+        // The dependency gate cancelled a queued wake: the task waits for its dependencies, it is not stranded.
+        // When none of them can wake it any more, the escalation below still applies.
+        if (classification.errorCode === "issue_dependencies_blocked" &&
+          await dependencyWakeStillDue(issue, opts?.onDeferredDeadline)) {
+          result.skipped += 1;
+          continue;
+        }
         if (classification.kind === "non_retryable" && !preparationRetry) {
           const updated = await escalateStrandedAssignedIssue({
             issue,
@@ -7133,6 +7141,36 @@ export function recoveryService(
     return result;
   }
 
+  /** Whether every dependency of a task can still end in a wake. An open one can. A done one can while its workspace is
+   * saved, up to a limit, because the gate counts it as open until then. A cancelled one never can, so the board gets the
+   * task even when another dependency is still open. Without these ends, a failed save or a lost wake would leave the
+   * task silent. */
+  async function dependencyWakeStillDue(issue: RecoveryIssue, onDeferredDeadline?: (at: number) => void) {
+    // Read the statuses first: a dependency that ends before the second read only makes the task wait for its next check.
+    const blockers = await db.select({ id: issues.id, status: issues.status, completedAt: issues.completedAt })
+      .from(issueRelations)
+      .innerJoin(issues, and(eq(issues.companyId, issueRelations.companyId), eq(issues.id, issueRelations.issueId)))
+      .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id),
+        eq(issueRelations.type, "blocks")));
+    const readiness = (await issuesSvc.listDependencyReadiness(issue.companyId, [issue.id])).get(issue.id);
+    const saving = new Set(readiness?.pendingFinalizeBlockerIssueIds);
+    const open = blockers.filter(blocker => blocker.status !== "done" && blocker.status !== "cancelled");
+    if (!readiness?.blockerIssueIds.length || readiness.unresolvedBlockerCount > open.length + saving.size) return false;
+    const limits = await Promise.all(blockers.map(async blocker => {
+      if (blocker.status !== "done" || (!saving.has(blocker.id) && open.length + saving.size > 0)) return Infinity;
+      const run = await getLatestIssueRun(issue.companyId, blocker.id);
+      // Its live run still has to save the workspace, and wakes the waiting tasks when it ends.
+      const ended = run && !isTerminalIssueRun(run) ? Date.now()
+        : Math.max(blocker.completedAt?.getTime() ?? 0, run?.finishedAt?.getTime() ?? 0);
+      return ended + (saving.has(blocker.id) ? SYSTEM_RECOVERY_WORKING_BOUND_MS : SETTLING_GRACE_MS);
+    }));
+    // The first save to run out ends the wait. With everything saved, the last end is the one whose wake is due.
+    const until = saving.size > 0 ? Math.min(...limits) : Math.max(...limits);
+    if (Date.now() >= until) return false;
+    if (Number.isFinite(until)) onDeferredDeadline?.(until);
+    return true;
+  }
+
   async function reconcileResolvedDependencyWakeBackstop(
     opts?: ResolvedDependencyWakeBackstopOptions,
   ) {
@@ -7166,7 +7204,8 @@ export function recoveryService(
 
     const queryCandidates = (afterIssueId: string | null) => {
       const filters = [
-        eq(issues.status, "blocked"),
+        // The dependency's own end also wakes a task in progress, but only one whose queued wake the gate cancelled.
+        opts?.blockerIssueId ? or(eq(issues.status, "blocked"), owedDependencyWakeCondition) : eq(issues.status, "blocked"),
         isNull(issues.conversationAgentId),
         visibleIssueCondition(),
         sql`${issues.assigneeAgentId} is not null`,
