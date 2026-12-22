@@ -1,5 +1,5 @@
 import { containsTransferCapabilityUrl } from "@paperclipai/adapter-utils/command-redaction";
-import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata } from "@paperclipai/shared";
+import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata, ToolRedactedValueSummary } from "@paperclipai/shared";
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { redactEventPayload, redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { deriveLocalEncryptedInstanceSecret, type LocalEncryptedKeyEnv } from "../secrets/local-encrypted-provider.js";
@@ -502,6 +502,33 @@ export function summarizeToolValue(value: unknown, display?: (text: string) => s
       ...(described === serialized ? [] : [WITHHELD_SHAPE_DIGEST]),
     ],
   };
+}
+
+/** A whole value that an invocation's arguments summary masks. The call's events write REDACTED_EVENT_VALUE in its place. */
+export const MASKED_ARGUMENT = "[REDACTED]";
+export const withEventMarkers = (text: string) => text.replaceAll(JSON.stringify(MASKED_ARGUMENT), JSON.stringify(REDACTED_EVENT_VALUE));
+
+/** Marks an arguments summary in which a value registered for the run is masked, whole or in pieces. */
+export const RUN_SECRET_MASKED = "run_secret";
+
+/** An event's arguments summary as it is read. An event stored before events took their invocation's text can show more of
+ * the arguments than the invocation does: it is read with the invocation's text, masked as an event's text is, and the
+ * row is not rewritten. Deleted content stays deleted. A row with the run's values masked, or with a mask where the
+ * invocation has none (a value used as a field's name), is read as stored. */
+export function readableEventArguments<T extends ToolRedactedValueSummary | null>(
+  stored: T,
+  invocation: ToolRedactedValueSummary | null | undefined,
+): T {
+  if (!stored || typeof invocation?.summary !== "string" || stored.contentDeletedAt || stored.redactedFields?.includes(RUN_SECRET_MASKED)) return stored;
+  let text = invocation.summary;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (isPlainObject(parsed)) text = stableSerialize(redactEventPayload(parsed));
+  } catch { /* A text cut at its end is masked as text only. */ }
+  const summary = withEventMarkers(redactSensitiveText(text));
+  if (stored.summary.includes(REDACTED_EVENT_VALUE) && !summary.includes(REDACTED_EVENT_VALUE)) return stored;
+  return { ...stored, summary,
+    redactedFields: [...new Set([...(stored.redactedFields ?? []), ...(invocation.redactedFields ?? [])])] };
 }
 
 /** The hash and size of a value's withheld 1Password item shape, or null when it holds no withheld item. */

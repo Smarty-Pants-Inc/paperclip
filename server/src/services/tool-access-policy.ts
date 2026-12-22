@@ -54,9 +54,10 @@ import {
 } from "./tool-profile-binding-precedence.js";
 import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
+import { redactEventPayload, redactNativeReplyText, redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
-import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
-  WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
+import { canonicalToolArguments, maskProviderSecrets, MASKED_ARGUMENT, priorToolRequestIdentityHash, readSignedToolArgumentsPayload,
+  RUN_SECRET_MASKED, toolRequestIdentityHash, withEventMarkers, WITHHELD_SHAPE_DIGEST, withheldProviderShapeDigest } from "./tool-content-guards.js";
 import {
   compilePolicySelector,
   indexPoliciesBySelector,
@@ -652,7 +653,8 @@ function auditOutcome(accessDecision: ToolAccessDecision): "pending" | "success"
   return "denied";
 }
 
-function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, display?: (text: string) => string): RedactionResult {
+/** `stored`: the text goes into a row, so it is also masked as an event's text is. A pass for its hash leaves that out. */
+function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, display?: (text: string) => string, stored = false): RedactionResult {
   if (value === undefined || value === null || (isRecord(value) && !hasOwnKeys(value))) {
     return {
       summary: {
@@ -677,10 +679,11 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, displ
     if (typeof current === "string") {
       if (SECRET_VALUE_RE.test(current)) {
         if (!showing) redactedFields.push(path || "$");
-        return "[REDACTED]";
+        return MASKED_ARGUMENT;
       }
-      const shown = showing && display ? display(current) : current;
-      if (shown !== current) displayMasked = true;
+      const registered = showing && display ? display(current) : current;
+      if (registered !== current) displayMasked = true;
+      const shown = showing && stored ? redactNativeReplyText(registered) : registered;
       return shown.length > 500 ? `${shown.slice(0, 500)}...[truncated]` : shown;
     }
     if (Array.isArray(current)) return current.slice(0, 50).map((entry, index) => visit(entry, `${path}[${index}]`));
@@ -690,7 +693,7 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, displ
       const nestedPath = path ? `${path}.${key}` : key;
       if (SENSITIVE_KEY_RE.test(normalizeSensitiveKeys ? key.replace(/([a-z0-9])([A-Z])/g, "$1_$2") : key)) {
         if (!showing) redactedFields.push(nestedPath);
-        out[key] = "[REDACTED]";
+        out[key] = MASKED_ARGUMENT;
       } else {
         out[key] = visit(nested, nestedPath);
       }
@@ -698,15 +701,21 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, displ
     return out;
   };
   const redacted = visit(value ?? {}, "");
-  showing = true;
-  const shownValue = display ? visit(value ?? {}, "") : redacted, masked = maskProviderSecrets(shownValue);
+  showing = true; // each string is masked before it is cut, then the fields and the whole text
+  const shownValue = display || stored ? visit(value ?? {}, "") : redacted, masked = maskProviderSecrets(shownValue);
   if (masked !== shownValue) redactedFields.push("provider_secret"); // never replayed as complete arguments
-  if (displayMasked) redactedFields.push("run_secret");
+  const own = stableStringify(masked);
+  const further = stored ? redactSensitiveText(stableStringify(isRecord(masked) ? redactEventPayload(masked) : masked)) : own;
+  const sanitized = withEventMarkers(further) === withEventMarkers(own) ? own : further;
+  const text = display ? display(sanitized) : sanitized;
+  if (text !== sanitized) displayMasked = true;
+  if (displayMasked) redactedFields.push(RUN_SECRET_MASKED);
   // A withheld 1Password item's hash and size describe its withheld shape: a hash or length of its content would let a
   // reader of the stored summary test guesses of a short note offline.
   const shape = withheldProviderShapeDigest(redacted);
   if (shape) redactedFields.push(WITHHELD_SHAPE_DIGEST);
-  const plain = stableStringify(redacted), text = masked === redacted ? plain : stableStringify(masked);
+  const plain = stableStringify(redacted);
+  if (redactedFields.length === 0 && text !== plain) redactedFields.push("sensitive_value");
   return {
     summary: {
       summary: text.length > 4000 ? `${text.slice(0, 4000)}...[truncated]` : text,
@@ -722,6 +731,18 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, displ
   };
 }
 
+/** `own`, the summary of a call's arguments that a gateway row holds (its hash, size and flags), with the text that the
+ * call's invocation stores: an event of the call and its activity-log copy show no more of the arguments than the
+ * invocation does. `display` masks the run's registered values, as in the invocation. */
+export function storedArgumentsSummary<T extends { summary: string; redactedFields: string[] }>(
+  args: unknown,
+  own: T,
+  display?: (text: string) => string,
+): T {
+  const shown = summarizeAndRedact(args ?? {}, true, display, true).summary;
+  return { ...own, summary: withEventMarkers(shown.summary), redactedFields: [...new Set([...own.redactedFields, ...(shown.redactedFields ?? [])])] };
+}
+
 const RUN_ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for the run's secret values]";
 
 /** The argument summary as stored (invocations, call events, audit and activity rows): the run's registered values are
@@ -729,12 +750,12 @@ const RUN_ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked f
  * and sizes are unchanged. The summary is withheld when the values cannot be read. A masked summary is never replayed
  * as complete arguments (its redactedFields say so). */
 async function runMaskedRedaction(db: Db, companyId: string, runId: string | null, args: unknown, decided: RedactionResult): Promise<RedactionResult> {
-  if (!runId) return decided;
+  if (!runId) return summarizeAndRedact(args ?? {}, true, undefined, true);
   try {
     const redactRun = await createRunSecretRedactionRegistry(db).registeredValuesRedactorForRun(companyId, runId);
-    return summarizeAndRedact(args ?? {}, true, (text) => redactRun(text));
+    return summarizeAndRedact(args ?? {}, true, (text) => redactRun(text), true);
   } catch {
-    const redactedFields = [...decided.redactionPlan.redactedFields, "run_secret"];
+    const redactedFields = [...decided.redactionPlan.redactedFields, RUN_SECRET_MASKED];
     return { summary: { ...decided.summary, summary: RUN_ARGUMENTS_WITHHELD, redactedFields }, redactionPlan: { redactedFieldCount: redactedFields.length, redactedFields },
       plainSha256: decided.plainSha256 };
   }
