@@ -4,6 +4,7 @@ import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueCo
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
+import { piModelRefusedBeforeTurn } from "./failed-before-provider-turn.js";
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
@@ -323,7 +324,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // message was never answered or offered Retry.
     const claimedNativeFailure = row.run.runtimeMode === "native" && row.run.status === "failed"
       && REMOTE_PROVIDER_PRE_LAUNCH_FAILURES.has(row.run.errorCode ?? "");
-    const preDispatch = pauseStopped || recovery.providerWorkStarted !== true &&
+    // Fork: the Runner started but its own journal proves the model was
+    // rejected before the person's input was sent. Use the same one-shot receipt.
+    const preDispatch = pauseStopped || piModelRefusedBeforeTurn(row.run) || recovery.providerWorkStarted !== true &&
       (recovery.providerWorkStarted === false || hasNativePreDispatchFailureRecord(result) || claimedNativeFailure) &&
       !row.run.sessionIdAfter && (inheritedProcess || !row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt) &&
       !(await hasNativeExecutionStartEvidence(tx, row.run)) &&
