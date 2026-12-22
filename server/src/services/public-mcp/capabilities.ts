@@ -12,6 +12,8 @@ import {
 import { errorHandler } from "../../middleware/error-handler.js";
 import { DEFAULT_JSON_BODY_LIMIT } from "../../http/body-limits.js";
 import { logActivity } from "../activity-log.js";
+// Fork: activity rows of a tool call name the connected OAuth client.
+import { runWithMcpClient } from "../../lib/request-mcp-client.js";
 import { hashMcpSecret, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 
 export { McpApiError, McpCapabilityError } from "./contracts.js";
@@ -44,10 +46,11 @@ export function createMcpApiDispatch(api: Router, parentLocals?: Record<string, 
     app.use((req, _res, next) => { req.actor = principal.actor; next(); });
     app.use("/api", api);
     app.use(errorHandler);
-    const response = await inject(app, {
+    // Fork: rows the dispatched route writes for this person name their client until the route answers.
+    const response = await runWithMcpClient(principal, () => inject(app, {
       method, url: "/api" + path, Request: IncomingMessage,
       ...(body === undefined ? {} : { payload: JSON.stringify(body), headers: { "content-type": "application/json" } }),
-    });
+    }));
     if (response.statusCode >= 400) {
       // Keep upstream error details out of the public tool boundary.
       let payload: Record<string, unknown> = {};
@@ -231,8 +234,9 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
       return { outcome: "unknown", requestId: key.requestId, message: "This action is in progress or its outcome is unknown. Inspect tasks/comments in Paperclip before taking another action. Do not retry with a new requestId." };
     }
     try {
-      await logActivity(db, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
-        action: "mcp.tool_called", entityType: "mcp_connection", entityId: principal.grant.id, details: { clientId: principal.grant.clientId, operation: name, requestId: key.requestId } });
+      // Fork: the tool call's own row names the client too.
+      await runWithMcpClient(principal, () => logActivity(db, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
+        action: "mcp.tool_called", entityType: "mcp_connection", entityId: principal.grant.id, details: { clientId: principal.grant.clientId, operation: name, requestId: key.requestId } }));
       const result = await capability.run(principal, args, api, oauth.config.origin, transfers);
       await db.update(mcpMutationReceipts).set({ status: "completed", result }).where(eq(mcpMutationReceipts.id, receipt.id));
       return result;

@@ -22,6 +22,8 @@ import { sanitizeRecord } from "../redaction.js";
 import { logger } from "../middleware/logger.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import { instanceSettingsService } from "./instance-settings.js";
+// Fork: a row that records an MCP-connected person's own act names the client they connected with.
+import { withMcpClient } from "../lib/request-mcp-client.js";
 
 const PLUGIN_EVENT_SET: ReadonlySet<string> = new Set(PLUGIN_EVENT_TYPES);
 const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>> = {
@@ -196,13 +198,15 @@ async function prepareActivityRow(
   input: LogActivityInput,
   redactor?: ActivityDetailsRedactor,
 ) {
+  // Fork: the MCP client's name comes only from the current call's OAuth registration, never from input.details.
+  const details = withMcpClient(input);
   const rawDetails = input.authorization
     ? {
-        ...input.details,
+        ...details,
         permissionDecision: input.authorization,
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
-    : (input.details ?? null);
+    : details;
   const redactedDetails = redactor
     ? redactor(rawDetails)
     : await redactActivityDetails(db, rawDetails);

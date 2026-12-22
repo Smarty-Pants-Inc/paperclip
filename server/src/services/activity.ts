@@ -43,6 +43,8 @@ import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query
 import { latestRunSpanAtSql, runSpanCountSql } from "./heartbeat/run-span-index.js";
 import { readArchivedRunLogExcerpts } from "./run-log-excerpts.js";
 import { RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
+// Fork: posted activity cannot claim an MCP client.
+import { withoutMcpClient } from "../lib/request-mcp-client.js";
 
 export interface ActivityFilters {
   companyId: string;
@@ -1040,7 +1042,8 @@ export function activityService(db: Db) {
 
     create: (data: typeof activityLog.$inferInsert) => db.transaction(async tx => {
       if (data.entityType === "issue") await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${data.entityId}`);
-      const [row] = await tx.insert(activityLog).values(data).returning();
+      // Fork: a posted row cannot claim an MCP client; only the server sets that key.
+      const [row] = await tx.insert(activityLog).values({ ...data, details: withoutMcpClient(data.details) }).returning();
       return row;
     }),
   };
