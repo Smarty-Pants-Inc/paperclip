@@ -33,6 +33,8 @@
   "server/src/services/native-runtime/native-failed-first-run-session-continuity.fork.integration.test.ts",
   "server/src/services/heartbeat/restart-recovery-kept-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/native-retired-runner-reattach.integration.test.ts",
+  "server/src/services/native-runtime/saved-context-one-copy.fork.integration.test.ts",
+  "server/src/services/native-runtime/masked-texts-of-one-start.fork.integration.test.ts",
   "server/src/services/native-runtime/remote-runner-monitor-reconnect.fork.integration.test.ts",
   "server/src/services/native-runtime/native-codex-runner.fork-streamed-text.integration.test.ts",
   "server/src/services/native-runtime/streamed-text.fork-restart.integration.test.ts",
