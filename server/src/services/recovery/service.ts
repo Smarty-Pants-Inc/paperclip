@@ -106,6 +106,7 @@ import { authorizeChatConversationForBoundRun, resolveExternalChatResponseWaitAu
 import { EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST } from "../native-runtime/status-arbiter.js";
 import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
   requiresExecutionReconciliation,
@@ -2834,7 +2835,8 @@ export function recoveryService(
   ) {
     if (
       issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
-      issue.originKind !== "chat_channel"
+      issue.originKind !== "chat_channel" &&
+      issue.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND
     ) {
       return false;
     }
@@ -5616,6 +5618,9 @@ export function recoveryService(
         }
       }
       if (issue.hiddenAt || isWaitingConversation(issue)) { result.skipped += 1; continue; }
+      // The thread of a primary agent link, whatever ran in it before: a run queued after a stop of the link, or after its
+      // answer, would only be held again or answer twice.
+      if (issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND && await isAwaitingFirstUserInput(issue)) { result.skipped += 1; continue; }
       const executionState = issue.status === "in_review"
         ? parseIssueExecutionState(issue.executionState)
         : null;

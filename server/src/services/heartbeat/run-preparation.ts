@@ -34,6 +34,9 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES,
+  PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   CHAT_PROVIDERS,
   CONNECTION_INTENT_AGENT_GUIDANCE,
   CONNECTION_RUNTIME_TOOL_NAMES,
@@ -70,6 +73,7 @@ import {
   toolConnections,
   toolProfileEntries,
   toolProfiles,
+  userCompanyPreferences,
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { isAiConnectionIncompatible } from "../ai-connection-runtime.js";
@@ -824,6 +828,22 @@ export interface WakeupOptions {
     agentId: string;
     issueId: string;
     requestId: string;
+    idempotencyKey: string;
+    requestedAt: Date;
+  };
+  /**
+   * Server-owned receipt of the one wake a delivered primary agent link message owes its primary agent; never
+   * accepted from API payloads. Its id is derived from the link and the message, so asking again makes no second wake.
+   */
+  durablePrimaryAgentLinkRequest?: {
+    id: string;
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    linkId: string;
+    messageId: string;
+    /** Server-set from the receiving half's local user; never taken from the message or a caller's actor. */
+    responsibleUserId: string;
     idempotencyKey: string;
     requestedAt: Date;
   };
@@ -2387,7 +2407,21 @@ export async function attestReviewedExternalChatRun(input: {
   throw new ReviewedChatBindingNotReadyError();
 }
 
-export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]) {
+/**
+ * Fork: a wake can name any comment of the company, with or without its task. A comment of a person's primary agent link
+ * thread goes only to the agent that thread is assigned to and that is still this person's primary agent, and only into a
+ * run of that thread: the saved context of a run without a task is open to everyone in the company.
+ */
+function linkThreadCommentCondition(issueId: string | null, agentId: string | null) {
+  const reader = issueId && agentId ? sql`t.assignee_agent_id = ${agentId} and exists (
+      select 1 from ${userCompanyPreferences} p join ${companyMemberships} m on m.company_id = p.company_id
+        and m.principal_type = 'user' and m.principal_id = p.user_id and m.status = 'active'
+      where p.company_id = t.company_id and p.user_id = t.responsible_user_id and p.primary_agent_id = ${agentId})` : sql`false`;
+  return sql`not exists (select 1 from ${issues} t where t.id = ${issueComments.issueId} and t.company_id = ${issueComments.companyId}
+    and t.origin_kind = ${PRIMARY_AGENT_LINK_ORIGIN_KIND} and not coalesce(${reader}, false))`;
+}
+
+export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[], agentId: string | null = null) {
   if (commentIds.length === 0) return [];
   return db
     .select({
@@ -2415,6 +2449,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
         eq(issueComments.companyId, companyId),
         issueId ? eq(issueComments.issueId, issueId) : undefined,
         inArray(issueComments.id, commentIds),
+        linkThreadCommentCondition(issueId, agentId),
       ),
     );
 }
@@ -2647,7 +2682,7 @@ export async function buildPaperclipWakePayload(input: {
 
   const commentRows = input.wakeCommentRows
     ? input.wakeCommentRows.filter(row => row.companyId === input.companyId && (!issueId || row.issueId === issueId) && commentIds.includes(row.id))
-    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds);
+    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds, input.agentId ?? null);
 
   const commentsById = new Map(
     commentRows.map((comment) => [comment.id, comment]),
@@ -3588,6 +3623,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       source?: WakeupOptions["source"] | null;
       triggerDetail?: WakeupOptions["triggerDetail"] | null;
       existingRunResponsibleUserId?: string | null;
+      durablePrimaryAgentLinkRequest?: WakeupOptions["durablePrimaryAgentLinkRequest"] | null;
       reader?: Pick<Db, "select">;
     } & (
       | {
@@ -3602,6 +3638,21 @@ export function createHeartbeatRunPreparation(db: Db) {
         }
     ),
   ) {
+    // A link-message wake belongs to the receiving link's own local person, set by the server. It comes before
+    // every other source (comment author, retry origin, context, existing run, routine, actor, issue, default).
+    if (input.contextSnapshot.wakeReason === PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON) {
+      const serverLinkPerson = readNonEmptyString(input.contextSnapshot.primaryAgentLinkResponsibleUserId);
+      if (serverLinkPerson) return serverLinkPerson;
+    }
+    if (input.durablePrimaryAgentLinkRequest) {
+      const linkResponsibleUserId = readNonEmptyString(input.durablePrimaryAgentLinkRequest.responsibleUserId);
+      if (!linkResponsibleUserId) {
+        throw new HttpError(409, "Primary agent link wake has no responsible person.", {
+          code: PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES.responsiblePersonMissing,
+        });
+      }
+      return linkResponsibleUserId;
+    }
     const contextResponsibleUserId = readNonEmptyString(
       input.contextSnapshot.responsibleUserId,
     );

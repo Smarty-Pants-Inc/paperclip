@@ -5,6 +5,7 @@ import { and, eq, inArray, or } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { agents, agentApiKeys, heartbeatRuns, runIdentityContexts, issues, projects, toolApplications, toolCatalogEntries, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileEntries, toolProfileBindings, toolMcpGateways, aiConnectionPools, connectionGrants, routines, type Db } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
+import { ownerRuleCoversTask } from "./responsibility-privacy.js"; // Fork
 import { authorizationService, authorizationDeniedDetails, canActorReadIssuePrivacy, canActorReadProjectPrivacy, type AuthorizationActor, type AuthorizationDecision } from "./authorization.js";
 import { captureRunIdentity, runIdentityTaskFields, type RunIdentityCapture } from "./run-identity.js";
 import type { LogActivityInput } from "./activity-log.js";
@@ -88,6 +89,9 @@ export async function assertAgentToolAssignmentInteractions(db: Db, actorAgentId
       lock: index === 0 && lockPeers ? "update" : false, lockAgentIds: index === 0 ? targets : undefined });
   }
 }
+
+/** Fork: each list of calls asks with one of these for each row, and only for a request, whose actor carries `linkThreadId`. The server's own work asks with the others. */
+const CALL_READS: ReadonlySet<ConnectionManagementAction> = new Set(["connections:read", "connections:audit", "connections:runtime"]);
 
 /** Used at HTTP and service boundaries; capability probes call the same evaluator. */
 export function connectionManagementService(db: Db) {
@@ -308,6 +312,10 @@ export function connectionManagementService(db: Db) {
       if (resource.issueId) {
         const [issue] = await db.select().from(issues).where(and(eq(issues.id, resource.issueId), eq(issues.companyId, resource.companyId)));
         if (!issue || !(await canActorReadIssuePrivacy(db, actor, issue))) throw forbidden("Task is unavailable to this delegated principal");
+        // Fork: what an app was asked in a run on a link thread is read only in a run on that thread, as its messages are. Left out means no.
+        if (CALL_READS.has(action) && !ownerRuleCoversTask(issue) && actor.linkThreadId !== issue.id) {
+          throw forbidden("Task is unavailable to this delegated principal");
+        }
         if (options.mutation ?? action !== "connections:read") {
           if (issue.assigneeAgentId) expandedTargets.add(issue.assigneeAgentId);
           else {
