@@ -217,7 +217,9 @@ async function openPage(runId: string, options: { older?: boolean; company?: str
     show([runId]);
     await until(() => seen.find(message => message.type === "live.subscribed"));
   }
-  return { openedAt, until, show, 
+  return { openedAt, until, show,
+    row: (of: string, seq: number) => seen.find(message => message.type === "heartbeat.run.event"
+      && message.payload?.runId === of && message.payload.seq === seq),
     logPieces: (of = runId) => seen.filter(message => message.type === "heartbeat.run.log" && message.payload?.runId === of) };
 }
 
@@ -312,6 +314,12 @@ describe("without the setting on the process that holds the page", () => {
     const controllers = await Promise.all(runs.map(run => run.controller({ backgroundMs })));
     for (let piece = 0; piece < 30; piece++) {
       await Promise.all(controllers.map(controller => controller.emit(text("y".repeat(7_600)))));
+      // These same 1.4 MB also travel *before* any log write as live event rows.
+      // Keep that independent stream below the socket limit while filling the logs.
+      // Do not pace their release: all six writers still close on the very next step.
+      if (count > 1 && (piece + 1) % 10 === 0) {
+        await Promise.all(runs.map(run => page.until(() => page.row(run.runId, piece + 1))));
+      }
     }
     for (const run of runs) expect(objects.publications(run.runId)).toEqual([]);
     await Promise.all(controllers.map(controller => controller.finish()));
