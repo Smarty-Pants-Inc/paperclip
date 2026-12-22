@@ -19,6 +19,7 @@ import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHE
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
+import { answerRunIsContinuation } from "./answer-cancelled-while-blocked.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { savedDecision } from "./saved-receipt-authority.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
@@ -2853,7 +2854,8 @@ export function heartbeatService(
               return issuesSvc.checkout(issueId, agent.id, [status], run.id, { removal, companyId: agent.companyId });
             }
             const startsUnstartedTask = issueStatus === "todo" &&
-              await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
+              (await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId })
+                || await answerRunIsContinuation(db, { companyId: agent.companyId, issueId, runId: run.id }));
             const blockedState = issueStatus === "blocked"
               ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
               : null;
