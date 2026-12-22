@@ -199,6 +199,19 @@ const PI_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_NORMALIZED_SESSION_ID",
     "PAPERCLIP_NATIVE_RUNTIME_CONTEXT_PATH",
 ];
+/// Fork: how long Pi's own driver may take for this one start, in whole milliseconds. The Runner sets it itself from the
+/// controller's wait. It is not in the list above on purpose: a value in the Runner's own environment must not reach Pi.
+const PI_START_LIMIT_ENVIRONMENT: &str = "PAPERCLIP_PI_START_LIMIT_MS";
+/// Fork: the driver ends first, so that its own report of a silent Pi still reaches the Runner inside the Runner's limit.
+const PI_START_LIMIT_MARGIN: Duration = Duration::from_secs(2);
+
+fn pi_start_limit_ms(deadline: std::time::Instant) -> String {
+    let left = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .saturating_sub(PI_START_LIMIT_MARGIN);
+    left.as_millis().max(1).to_string()
+}
+
 const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "CURSOR_API_KEY",
     "PAPERCLIP_CURSOR_CLOUD_CONFIG_PATH",
@@ -1409,12 +1422,17 @@ impl CodexProvider {
                 )
             } else {
                 observe(ProviderStartupObservation::SpawnStarting)?;
-                SupervisedProcess::spawn_in_directory_with_environment_keys(
+                // Fork: with the controller's wait known, Pi's own driver learns how long this start may take.
+                let start_limit = start_deadline
+                    .filter(|_| config.provider == "pi_rpc")
+                    .map(|deadline| (PI_START_LIMIT_ENVIRONMENT, pi_start_limit_ms(deadline)));
+                SupervisedProcess::spawn_in_directory_with_environment_values(
                     &config.command,
                     &launch_args,
                     Duration::from_secs(2),
                     CODEX_APP_SERVER_MAX_FRAME_BYTES,
                     &environment_keys,
+                    start_limit.as_slice(),
                     Path::new(&config.cwd),
                 )
             }
