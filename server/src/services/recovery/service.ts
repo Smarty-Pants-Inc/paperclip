@@ -1,6 +1,6 @@
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
-import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { wakeWaitersOfCancelledBlockers, wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import type { RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -4376,10 +4376,13 @@ export function recoveryService(
     }
     // A child or blocker stalled on a board-owned action: tell whoever waits on it, once per stall.
     const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
+    // Fork: a cancelled blocker stays unresolved; wake each waiter once past the dependency gate.
+    const cancelled = await wakeWaitersOfCancelledBlockers(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
     const retryAts = [stalls.retryAt, pendingWakeRetryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");
-    return { ...result, blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed,
+    return { ...result, blockerStallWakes: stalls.woken + cancelled.woken,
+      blockerStallWakeFailures: stalls.failed + cancelled.failed,
       blockerStallRetryAt: retryAts.length ? Math.min(...retryAts) : null };
   }
 
@@ -7452,8 +7455,11 @@ export function recoveryService(
     if (!opts?.runId && !opts?.blockerIssueId) {
       const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup,
         { companyId: opts?.companyId ?? null, issueId: opts?.issueId ?? null });
+      // Fork: cancelled blockers keep the same one-shot issue_blocker_stalled owner.
+      const cancelled = await wakeWaitersOfCancelledBlockers(db, deps.enqueueWakeup as BlockerStallWakeup,
+        { companyId: opts?.companyId ?? null, issueId: opts?.issueId ?? null });
       // Counted with the dependency wakes, so the worker retries a failed one.
-      result.enqueueFailed += stalls.failed;
+      result.enqueueFailed += stalls.failed + cancelled.failed;
       if (stalls.retryAt !== null) opts?.onDeferredDeadline?.(stalls.retryAt);
     }
     if (opts?.blockerIssueId) {

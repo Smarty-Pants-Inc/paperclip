@@ -713,6 +713,8 @@ type PaperclipWakeBlockerStall = {
     ownerType: string | null;
     nextAction: string | null;
   };
+  // Fork: this is the one-shot notice that the named blocker was cancelled.
+  cancelledBlocker: boolean;
 };
 
 type PaperclipWakeBlockerSummary = {
@@ -1405,6 +1407,7 @@ function normalizePaperclipWakeBlockerStall(value: unknown): PaperclipWakeBlocke
       ownerType: text(action.ownerType),
       nextAction: text(action.nextAction),
     },
+    cancelledBlocker: Boolean(stall.cancelledBlocker),
   };
 }
 
@@ -3367,7 +3370,17 @@ function renderPaperclipWakePromptBody(
     const stall = normalized.blockerStall;
     const label = stall.stalledIssueIdentifier ?? stall.stalledIssueId ?? "unknown";
     const action = stall.recoveryAction;
-    if (action.ownerType === "agent" && (action.cause === "low_trust_boundary_mismatch" || action.cause === "project_access_denied")) {
+    // Fork: tell the assigned agent which blocker was cancelled and how to repair its list.
+    if (stall.cancelledBlocker) {
+      lines.push(
+        "",
+        "## Cancelled blocker",
+        "",
+        `Your blocker ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""} was cancelled. A cancelled blocker stays unresolved until you remove the relation, so this task is held for now.`,
+        "",
+        "Remove it from this task's blockers if it is no longer needed, then continue the remaining work in this conversation. Do not redo completed work.",
+      );
+    } else if (action.ownerType === "agent" && (action.cause === "low_trust_boundary_mismatch" || action.cause === "project_access_denied")) {
       lines.push("", "## Assignment refused", "", `You assigned ${label} from this task. ${action.nextAction}`);
     } else lines.push(
       "",

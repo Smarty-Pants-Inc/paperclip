@@ -460,8 +460,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         .groupBy(issueApprovals.issueId),
       database.select({
         issueId: issueRelations.relatedIssueId,
-        openCount: sql<number>`count(*) filter (where ${issues.status} not in ('done', 'cancelled'))::int`,
-        resolvedAt: sql<string | null>`max(coalesce(${issues.completedAt}, ${issues.cancelledAt})) filter (where ${issues.status} in ('done', 'cancelled'))`,
+        // Fork: a cancelled blocker stays unresolved, matching admission (issues.ts listUnresolvedBlockerIssueIds).
+        openCount: sql<number>`count(*) filter (where ${issues.status} not in ('done'))::int`,
+        resolvedAt: sql<string | null>`max(${issues.completedAt}) filter (where ${issues.status} = 'done')`,
       }).from(issueRelations)
         .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
         .where(and(eq(issueRelations.companyId, companyId), inArray(issueRelations.relatedIssueId, ids),
@@ -850,10 +851,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         and ${activeIssueInteractionCondition()})`,
       // Plain waits on someone else, decided without the full read. The
       // predicate re-checks every task this lets through.
+      // Fork: cancelled blockers remain unresolved, so a task waiting on one is not a sweep suspect.
       sql`not exists (select 1 from issue_relations rel inner join issues blocker
         on blocker.id = rel.issue_id and blocker.company_id = rel.company_id
         where rel.company_id = ${issues.companyId} and rel.related_issue_id = ${issues.id}
-          and rel.type = 'blocks' and blocker.status not in ('done', 'cancelled'))`,
+          and rel.type = 'blocks' and blocker.status not in ('done'))`,
       sql`not exists (select 1 from issue_approvals ia inner join approvals ap on ap.id = ia.approval_id
         where ia.company_id = ${issues.companyId} and ia.issue_id = ${issues.id} and ap.status = 'pending')`,
       // A credential or board-confirmation hold waits on a person; any active

@@ -31,11 +31,12 @@
  * its run could only fail the same way. It is woken once the hold settles.
  */
 import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Placeholder } from "drizzle-orm";
-import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, approvals, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import type { BlockerStallGate, StallTarget } from "../issue-recovery-notifications.js";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
   type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
+import { logger } from "../../middleware/logger.js";
 import { REFUSED_ASSIGNMENT_POLICY, isAssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
@@ -43,6 +44,8 @@ import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { authorizationService } from "../authorization.js";
 import { preparedStatements } from "../prepared-statements.js";
 import { awaitingWorkspaceAdoption } from "../workspace-recovery-source.js";
+import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { issueTreeControlService } from "../issue-tree-control.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 
@@ -84,6 +87,140 @@ export type BlockerStallWakeup = (agentId: string, input: {
 
 export function issueBlockerStalledWakeKey(input: { waiterIssueId: string; stalledIssueId: string; recoveryActionId: string }) {
   return [ISSUE_BLOCKER_STALLED_WAKE_REASON, input.waiterIssueId, input.stalledIssueId, input.recoveryActionId].join(":");
+}
+
+// Fork: key of the one-shot wake for one cancellation of one blocker.
+export function issueCancelledBlockerWakeKey(input: { waiterIssueId: string; blockerIssueId: string; cancelledAt: string | null }) {
+  return [ISSUE_BLOCKER_STALLED_WAKE_REASON, input.waiterIssueId, input.blockerIssueId,
+    `cancelled:${input.cancelledAt ?? "unknown"}`].join(":");
+}
+
+type CancelledBlockerWaiterRow = {
+  issueId: string;
+  companyId: string;
+  assigneeAgentId: string;
+  responsibleUserId: string | null;
+  executionWorkspaceId: string | null;
+  blockerId: string;
+  blockerIdentifier: string | null;
+  blockerTitle: string;
+  cancelledAt: string | Date | null;
+};
+
+function isoDate(value: string | Date | null | undefined): string | null {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function cancelledBlockerContext(row: CancelledBlockerWaiterRow): IssueBlockerStalledWakeContext {
+  const label = row.blockerIdentifier ?? row.blockerId;
+  return {
+    stalledIssueId: row.blockerId,
+    stalledIssueIdentifier: row.blockerIdentifier,
+    stalledIssueTitle: row.blockerTitle,
+    stalledIssueStatus: "cancelled",
+    relation: "blocker",
+    cancelledBlocker: { cancelledAt: isoDate(row.cancelledAt) },
+    recoveryAction: {
+      id: `cancelled:${row.blockerId}`,
+      kind: "blocker_cancelled",
+      cause: "blocker_cancelled",
+      status: "cancelled",
+      ownerType: "none",
+      nextAction: `${label} was cancelled. Remove it from this task's blockers if it is no longer needed, then continue the remaining work in this conversation.`,
+    },
+  };
+}
+
+// Fork: a person's hold, pending card, approval or human recovery hold keeps the cancellation wake out.
+async function waiterHasPersonHold(db: Db, companyId: string, issueId: string) {
+  if (await issueTreeControlService(db).getActivePauseHoldGate(companyId, issueId)) return true;
+  const [interaction] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+    .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+      eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
+  if (interaction) return true;
+  const [approval] = await db.select({ id: approvals.id }).from(issueApprovals)
+    .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
+    .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId),
+      eq(approvals.companyId, companyId), eq(approvals.status, "pending"))).limit(1);
+  if (approval) return true;
+  const [hold] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      or(inArray(issueRecoveryActions.ownerType, ["user", "board"]), eq(issueRecoveryActions.status, "escalated")))).limit(1);
+  return Boolean(hold);
+}
+
+// Fork: a cancelled blocker is not resolved, so it never fires `issue_blockers_resolved`.
+// Wake each open, agent-assigned waiter once per cancellation through the
+// existing `issue_blocker_stalled` path, which may run past the dependency gate.
+export async function wakeWaitersOfCancelledBlockers(db: Db, enqueueWakeup: BlockerStallWakeup,
+  opts: { companyId?: string | null; issueId?: string | null; blockerIssueId?: string | null; limit?: number } = {}) {
+  const result = { woken: 0, alreadyWoken: 0, deferred: 0, failed: 0 };
+  const raw = await db.execute<CancelledBlockerWaiterRow>(sql`
+    select w.id as "issueId", w.company_id as "companyId", w.assignee_agent_id as "assigneeAgentId",
+      w.responsible_user_id as "responsibleUserId", w.execution_workspace_id as "executionWorkspaceId",
+      b.id as "blockerId", b.identifier as "blockerIdentifier", b.title as "blockerTitle", b.cancelled_at as "cancelledAt"
+    from issues b
+    join issue_relations r on r.issue_id = b.id and r.company_id = b.company_id and r.type = 'blocks'
+    join issues w on w.id = r.related_issue_id and w.company_id = r.company_id
+    where b.status = 'cancelled'
+      and w.status in ('todo', 'in_progress', 'in_review', 'blocked')
+      and w.hidden_at is null and w.assignee_agent_id is not null and w.id <> b.id
+      ${opts.companyId ? sql`and b.company_id = ${opts.companyId}::uuid` : sql``}
+      ${opts.issueId ? sql`and (w.id = ${opts.issueId}::uuid or b.id = ${opts.issueId}::uuid)` : sql``}
+      ${opts.blockerIssueId ? sql`and b.id = ${opts.blockerIssueId}::uuid` : sql``}
+    order by b.cancelled_at desc nulls last, w.id
+    limit ${opts.limit ?? MAX_STALLS_PER_PASS}`);
+  const rows = Array.isArray(raw) ? raw : (raw as { rows?: CancelledBlockerWaiterRow[] }).rows ?? [];
+  const agentsById = new Map<string, typeof agents.$inferSelect | null>();
+  for (const row of rows) {
+    const cancelledAt = isoDate(row.cancelledAt);
+    const idempotencyKey = issueCancelledBlockerWakeKey({ waiterIssueId: row.issueId,
+      blockerIssueId: row.blockerId, cancelledAt });
+    const [prior] = await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, row.companyId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${row.issueId}`,
+        eq(agentWakeupRequests.idempotencyKey, idempotencyKey))).limit(1);
+    if (prior && DELIVERED_OR_PENDING_WAKE_STATUSES.includes(prior.status)) { result.alreadyWoken += 1; continue; }
+    if (!agentsById.has(row.assigneeAgentId)) {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, row.assigneeAgentId));
+      agentsById.set(row.assigneeAgentId, agent ?? null);
+    }
+    const agent = agentsById.get(row.assigneeAgentId);
+    if (!agent || NON_INVOKABLE_AGENT_STATUSES.includes(agent.status) || !parseHeartbeatPolicy(agent).wakeOnDemand) {
+      result.deferred += 1;
+      continue;
+    }
+    if (await waiterHasPersonHold(db, row.companyId, row.issueId)) { result.deferred += 1; continue; }
+    const context = cancelledBlockerContext(row);
+    try {
+      const wake = await enqueueWakeup(row.assigneeAgentId, {
+        source: "automation", triggerDetail: "system", reason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
+        payload: { issueId: row.issueId, ...context }, idempotencyKey,
+        requestedByActorType: "system", requestedByActorId: "issue-blocker-cancelled",
+        contextSnapshot: { issueId: row.issueId, taskId: row.issueId,
+          wakeReason: ISSUE_BLOCKER_STALLED_WAKE_REASON, source: "issue.blocker_cancelled", blockerStall: context },
+        allowRunCoalescing: false,
+        issueStateGuard: { statuses: WAKEABLE_WAITER_STATUSES, assigneeAgentId: row.assigneeAgentId },
+      });
+      if (!wake) { result.deferred += 1; continue; }
+      await logActivity(db, {
+        companyId: row.companyId, actorType: "system", actorId: "issue-blocker-cancelled",
+        action: "issue.blocker_cancelled_wake", entityType: "issue", entityId: row.issueId,
+        agentId: row.assigneeAgentId, issueId: row.issueId,
+        details: { cancelledBlockerIssueId: row.blockerId,
+          cancelledBlockerIdentifier: row.blockerIdentifier, cancelledAt },
+      });
+      result.woken += 1;
+    } catch (error) {
+      logger.warn({ err: error, companyId: row.companyId, issueId: row.issueId, blockerId: row.blockerId },
+        "failed to enqueue cancelled-blocker wake");
+      result.failed += 1;
+    }
+  }
+  return result;
 }
 
 /** Stop keeps its board watchdog for repair proof. Until adoption, a conservative
@@ -369,6 +506,18 @@ async function currentMakerStall(db: Db, stall: StallRow, originId: string, agen
 export async function currentBlockerStall(db: Db, companyId: string, issueId: string | null,
   agentId: string | null | undefined, snapshot: unknown, runId?: string | null) {
   const stall = snapshot as Partial<IssueBlockerStalledWakeContext> | undefined;
+  // Fork: verify the cancelled-blocker wake still matches the cancelled blocker and edge.
+  if (stall?.cancelledBlocker) {
+    if (!issueId || !stall.stalledIssueId || !isUuidLike(stall.stalledIssueId)) return null;
+    const [blocker] = await db.select({ status: issues.status, cancelledAt: issues.cancelledAt }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, stall.stalledIssueId)));
+    if (!blocker || blocker.status !== "cancelled"
+      || (stall.cancelledBlocker.cancelledAt ?? null) !== isoDate(blocker.cancelledAt)) return null;
+    const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
+      .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks"),
+        eq(issueRelations.issueId, stall.stalledIssueId), eq(issueRelations.relatedIssueId, issueId))).limit(1);
+    return edge ? snapshot ?? null : null;
+  }
   const action = stall?.recoveryAction;
   // Maker references have just the two IDs. Also recheck older full snapshots.
   if (!action || (action.ownerType && !(action.ownerType === "agent" && isAssignmentRefusal(action.cause)))) return snapshot ?? null;
@@ -656,6 +805,19 @@ export async function verifyBlockerStallWake(db: Db, input: {
   if (!serverRetry && input.requestedByActorType !== "system") return false;
   const stall = context.blockerStall as Partial<IssueBlockerStalledWakeContext> | undefined;
   const stalledIssueId = typeof stall?.stalledIssueId === "string" ? stall.stalledIssueId : null;
+  // Fork: admit a cancellation wake past the dependency gate only while it is still current and unheld.
+  if (stall?.cancelledBlocker) {
+    if (!stalledIssueId || stalledIssueId === input.issueId) return false;
+    const [blocker] = await db.select({ status: issues.status, cancelledAt: issues.cancelledAt }).from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, stalledIssueId)));
+    if (!blocker || blocker.status !== "cancelled"
+      || (stall.cancelledBlocker.cancelledAt ?? null) !== isoDate(blocker.cancelledAt)) return false;
+    const [edge] = await db.select({ id: issueRelations.id }).from(issueRelations)
+      .where(and(eq(issueRelations.companyId, input.companyId), eq(issueRelations.type, "blocks"),
+        eq(issueRelations.issueId, stalledIssueId), eq(issueRelations.relatedIssueId, input.issueId))).limit(1);
+    if (!edge) return false;
+    return !(await waiterHasPersonHold(db, input.companyId, input.issueId));
+  }
   const actionId = typeof stall?.recoveryAction?.id === "string" ? stall.recoveryAction.id : null;
   if (!stalledIssueId || !actionId || stalledIssueId === input.issueId) return false;
   const [current] = await readStalls(db, { companyId: input.companyId, issueIds: [stalledIssueId] }, 1);

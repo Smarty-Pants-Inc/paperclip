@@ -25,7 +25,7 @@ import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-acce
 import { RESULT_TEXT_NOT_KEPT_INSTRUCTIONS, RESULT_TEXT_NOT_KEPT_SUMMARY } from "../services/tool-content-guards.js";
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
-import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
+import { listStalledDependencies, wakeWaitersOfCancelledBlockers, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -12448,7 +12448,8 @@ export function issueRoutes(
                 eq(issueRelations.companyId, existing.companyId),
                 eq(issueRelations.relatedIssueId, existing.id),
                 eq(issueRelations.type, "blocks"),
-                notInArray(issueRows.status, ["done", "cancelled"]),
+                // Fork: a cancelled blocker is still unresolved.
+                notInArray(issueRows.status, ["done"]),
               ),
             )
             .limit(1);
@@ -17209,10 +17210,26 @@ export function issueRoutes(
       const updateReferenceSummaryBefore = titleOrDescriptionChanged
         ? await issueReferencesSvc.listIssueReferenceSummary(existing.id)
         : null;
+      const nextBlockedByIssueIdsForReadiness = Array.isArray(req.body.blockedByIssueIds)
+        ? [...new Set(req.body.blockedByIssueIds as string[])]
+        : null;
       const hasUnresolvedFirstClassBlockers =
         isBlocked && effectiveMoveToTodoRequested
-          ? (await svc.getDependencyReadiness(existing.id))
-              .unresolvedBlockerCount > 0
+          ? nextBlockedByIssueIdsForReadiness !== null
+            ? (nextBlockedByIssueIdsForReadiness.length > 0 &&
+              (await db
+                .select({ id: issueRows.id })
+                .from(issueRows)
+                .where(and(
+                  eq(issueRows.companyId, existing.companyId),
+                  inArray(issueRows.id, nextBlockedByIssueIdsForReadiness),
+                  // Fork: cancelled blockers stay unresolved, same as admission.
+                  notInArray(issueRows.status, ["done"]),
+                ))
+                .limit(1)
+                .then((rows) => rows.length > 0)))
+            : (await svc.getDependencyReadiness(existing.id))
+                .unresolvedBlockerCount > 0
           : false;
       if (
         resumeRequested === true &&
@@ -17571,7 +17588,8 @@ export function issueRoutes(
                 and(
                   eq(issueRows.companyId, existing.companyId),
                   inArray(issueRows.id, requestedBlockerIds),
-                  notInArray(issueRows.status, ["done", "cancelled"]),
+                  // Fork: a cancelled blocker is still unresolved.
+                  notInArray(issueRows.status, ["done"]),
                 ),
               )
               .limit(1)
@@ -19142,6 +19160,20 @@ export function issueRoutes(
         requestedByActorType: actor.actorType,
         requestedByActorId: actor.actorId,
       });
+
+      // Fork: a cancelled blocker stays unresolved; wake each open waiter once past the gate.
+      // Enqueue before responding so the wake is durable and no card or sweep races it.
+      const becameCancelled =
+        existing.status !== "cancelled" && issue.status === "cancelled";
+      if (becameCancelled) {
+        await wakeWaitersOfCancelledBlockers(
+          db,
+          ((agentId, opts) => heartbeat.wakeup(agentId, opts)) as BlockerStallWakeup,
+          { companyId: issue.companyId, blockerIssueId: issue.id },
+        ).catch((err) => {
+          logger.warn({ err, issueId: issue.id }, "failed to wake waiters of cancelled blocker");
+        });
+      }
 
       // Merge all wakeups from this update into one enqueue per agent to avoid duplicate runs.
       void (async () => {
