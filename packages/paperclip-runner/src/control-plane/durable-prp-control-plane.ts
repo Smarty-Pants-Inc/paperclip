@@ -353,6 +353,7 @@ interface PendingChallenge {
   warmTransitionId?: string;
   requestedIdentity?: DurableRecoveryIdentity;
   acknowledgedSourceSeq?: number;
+  producedSourceSeq?: number;
 }
 
 interface SecureChannel {
@@ -404,6 +405,12 @@ export interface DurablePrpControlPlaneOptions {
   }) => Promise<{ readonly result: unknown; readonly isError?: boolean }>;
   /** Persist the canonical event before the runner receives its cumulative ACK. */
   onCommittedEvent?: (event: PrpEvent) => Promise<void>;
+  /**
+   * Fork: asked before the full event window gives up its event at `sourceSeq` for the next one. While the reader still needs
+   * it, return a promise that settles when it is worth asking again: the next event is neither committed nor acknowledged
+   * until then, so the Runner keeps it. Null gives the event up.
+   */
+  holdEventEviction?: (sourceSeq: number) => Promise<void> | null;
   /**
    * Resolve a saved input that has no durable result. Return null to keep it
    * pending. `admission` says whether this controller instance dispatched the
@@ -3417,10 +3424,14 @@ class AuthorityConnection {
   readonly deliveredAtAttach = new Set<string>();
   queuedInboundFrames = 0;
   unacknowledgedEvents = 0;
+  /** Fork: it closed while an event waited for the reader. That event and every later one stay with the Runner. */
+  eventsLeftWithRunner = false;
   activationReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
   readonly whenAuthenticated: Promise<void>;
+  readonly whenClosed: Promise<void>;
   #resolveAuthenticated!: () => void;
+  #resolveClosed!: () => void;
   #closed = false;
   #onClose: () => void;
   #onJson: (value: unknown) => void;
@@ -3434,12 +3445,19 @@ class AuthorityConnection {
     this.whenAuthenticated = new Promise<void>(resolve => {
       this.#resolveAuthenticated = resolve;
     });
+    this.whenClosed = new Promise<void>(resolve => {
+      this.#resolveClosed = resolve;
+    });
     this.#onClose = input.onClose;
     this.#onJson = input.onJson;
   }
 
   markAuthenticated(): void {
     this.#resolveAuthenticated();
+  }
+
+  get isClosed(): boolean {
+    return this.#closed;
   }
 
   start(): void {
@@ -3461,6 +3479,7 @@ class AuthorityConnection {
   close(code?: number): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#resolveClosed();
     this.wire.close(code);
     this.#onClose();
   }
@@ -3468,6 +3487,7 @@ class AuthorityConnection {
   #markClosed(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#resolveClosed();
     this.#onClose();
   }
 }
@@ -3509,6 +3529,7 @@ export class DurablePrpControlPlane {
   readonly #authorityRunId: () => string | undefined;
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
+  readonly #holdEventEviction?: DurablePrpControlPlaneOptions["holdEventEviction"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
   #beforeAuthenticatedConnection?: DurablePrpControlPlaneOptions["beforeAuthenticatedConnection"];
   #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
@@ -3540,6 +3561,7 @@ export class DurablePrpControlPlane {
   #waitingCheckpoint: { snapshot: IncrementalCheckpointSnapshot; published: StoredCoreState; revision: number } | null = null;
   #sendQueues = new Map<AuthorityConnection, Promise<void>>();
   #recoveredCursor: { runId: string; sourceSeq: number } | null = null;
+  #replayedThrough: { runId: string; sourceSeq: number } | null = null;
   #readableStateListeners = new Set<() => void>();
   /** Tool inputs already journaled by an earlier controller when this one started. */
   readonly #restoredToolInputEventIds: ReadonlySet<string>;
@@ -3589,6 +3611,7 @@ export class DurablePrpControlPlane {
     this.#semanticInputSourceRunId = this.#semanticInputMode === "retain_only" ? options.identity.runId : null;
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
+    this.#holdEventEviction = options.holdEventEviction;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
     this.#beforeAuthenticatedConnection = options.beforeAuthenticatedConnection;
     this.#onCommandJournalFull = options.onCommandJournalFull;
@@ -4030,6 +4053,14 @@ export class DurablePrpControlPlane {
 
   get recoveredSourceSeq(): number {
     return this.#recoveredCursor?.runId === this.#identity.runId ? this.#recoveredCursor.sourceSeq : 0;
+  }
+
+  /**
+   * Fork: the last event the Runner had produced when it last authenticated. Everything after the cursor through it is a
+   * backlog the Runner sends in one pass; later events are its live output.
+   */
+  get replayedThroughSourceSeq(): number {
+    return this.#replayedThrough?.runId === this.#identity.runId ? this.#replayedThrough.sourceSeq : 0;
   }
 
   setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>,
@@ -4620,6 +4651,11 @@ export class DurablePrpControlPlane {
   queuedCommandResultProgressAt(commandId: string): number | null {
     const queued = this.#queuedCommandResults.get(commandId);
     return queued === undefined ? null : Math.max(queued.queuedAt, this.#inboundFrameSettledAt);
+  }
+
+  /** Fork: a command result that keeps its place in the Runner's order has arrived and waits behind that Runner's events. */
+  commandResultWaitsBehindEvents(): boolean {
+    return this.#queuedCommandResults.size > 0;
   }
 
   committedEventProgressAt(): number | null {
@@ -5871,6 +5907,7 @@ export class DurablePrpControlPlane {
         : {}),
       requestedIdentity: structuredClone(authorization.identity),
       acknowledgedSourceSeq,
+      ...(acknowledgedSourceSeq === undefined ? {} : { producedSourceSeq: ((resume as Record<string, unknown>).nextSourceEventSeq as number) - 1 }),
     };
     this.#sendJson(connection, {
       protocol,
@@ -6054,6 +6091,9 @@ export class DurablePrpControlPlane {
       this.#store.state.ackedSourceSeq = cursor;
       this.#recoveredCursor = { runId: this.#identity.runId, sourceSeq: cursor };
       this.#readableStateChanged();
+    }
+    if (pending.producedSourceSeq !== undefined) {
+      this.#replayedThrough = { runId: requestedIdentity.runId, sourceSeq: pending.producedSourceSeq };
     }
     connection.pendingChallenge = null;
     connection.lease = lease;
@@ -6563,7 +6603,7 @@ export class DurablePrpControlPlane {
     connection: AuthorityConnection,
     envelope: Record<string, unknown>,
   ): Promise<void> {
-    if (this.#eventOwner !== connection) return;
+    if (this.#eventOwner !== connection || connection.eventsLeftWithRunner) return;
     const identity = this.#identity;
     if (this.#protocolIntegrityError !== null) {
       connection.close();
@@ -6675,14 +6715,30 @@ export class DurablePrpControlPlane {
     // Keep every unpaired semantic input as a durable close/restart fence.
     // Decide capacity before the business callback: exhaustion cannot commit
     // a new external effect whose local evidence would then be discarded.
-    const eventToEvict =
-      existing === undefined &&
-      this.#store.state.committedEvents.length >= maxCommittedEventWindow
-        ? this.#store.evictionCandidate()
-        : null;
-    if (eventToEvict === -1) {
-      connection.close();
-      return;
+    // Fork: a loop, because a reader that has not taken the event yet makes the next one wait (holdEventEviction).
+    for (;;) {
+      const eventToEvict =
+        existing === undefined &&
+        this.#store.state.committedEvents.length >= maxCommittedEventWindow
+          ? this.#store.evictionCandidate()
+          : null;
+      if (eventToEvict === -1) {
+        connection.close();
+        return;
+      }
+      const held = eventToEvict === null ? null
+        : this.#holdEventEviction?.(this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
+      if (held === null) break;
+      await Promise.race([held, connection.whenClosed]);
+      if (connection.isClosed) {
+        connection.eventsLeftWithRunner = true;
+        return;
+      }
+      if (this.#eventOwner !== connection || this.#identity !== identity) return;
+      if (this.#protocolIntegrityError !== null) {
+        connection.close();
+        return;
+      }
     }
     // The caller's durable commit is the acknowledgement authority. A crash
     // after that idempotent commit but before the local cursor save is safe:
