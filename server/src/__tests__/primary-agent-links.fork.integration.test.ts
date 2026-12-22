@@ -1401,6 +1401,10 @@ type Answer = { status: number; body: any };
     const own = paths[`${company}/primary-agent-account-links`].post, claim = paths[`${company}/primary-agent-account-links/claims`].post;
     expect.soft(own.responses[403]?.description).toContain("not_link_person");
     for (const op of [own, claim]) expect.soft(op.description, op.summary).toContain("422 self_link, invalid_peer_server");
+    // What the other server answers does not always come through as it was said, and a success is not an open link.
+    expect.soft(own.description).toContain("429 invalid_answer");
+    expect.soft(own.responses[429]?.description).toContain("invalid_answer");
+    expect.soft(own.description).toContain("not that the link is open");
     // A used claim can be made anew for the same account; only another account is refused.
     expect.soft(claim.description).toContain("409 peer_conflict only when");
     for (const status of [400, 403, 503]) expect.soft(paths["/api/primary-agent-link-exchange"].post.responses[status], `exchange ${status}`).toBeDefined();
