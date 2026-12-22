@@ -116,7 +116,7 @@ import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
-import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
+import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, NATIVE_SAVED_WORK_HOLD_CAUSES, readKeptPiCrash, WORKSPACE_UNCHANGED_KEY, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -233,6 +233,7 @@ import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerm
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
+import { remoteWorkspaceReleasedUnchanged } from "../remote-workspace-unchanged-release.js";
 import {
   boundedExecutionCleanup,
   EXECUTION_CONTROL_DEADLINE_MS,
@@ -19394,6 +19395,7 @@ async function executePaperclipNativeSessionAttempt(
         if (exhausted && !ownershipUnverified && !updated.resultId) {
           updatedRun = await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun) ?? updatedRun;
         }
+        let workspaceUnchanged = false;
         if (exhausted && (NATIVE_SAVED_WORK_HOLD_CAUSES as readonly string[]).includes(failureCode)) {
           const [savedWorkspace] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
             eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
@@ -19401,7 +19403,10 @@ async function executePaperclipNativeSessionAttempt(
             eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.ownerType, "system"),
             sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
           )).limit(1);
-          if (savedWorkspace) {
+          // Fork: a run proven not to have changed a file has no save, and the fresh continuation can act all the same.
+          workspaceUnchanged = !savedWorkspace && failureCode === "native_session_retry_exhausted"
+            && await remoteWorkspaceReleasedUnchanged(tx as unknown as Db, updatedRun);
+          if (savedWorkspace || workspaceUnchanged) {
             recoveryProjection = nativeSessionRecoveryProjection({
               phase, failureCode, recoveryMode: recoveryEvidence.recoveryMode,
               agentId: input.execution.binding.agentId, sessionKeptOnContinuation: crashSession !== null,
@@ -19519,6 +19524,7 @@ async function executePaperclipNativeSessionAttempt(
               statusVersion: failureBlockStatusVersion,
             } } : {}),
             coordinatorAttempt: attempt,
+            ...(workspaceUnchanged ? { [WORKSPACE_UNCHANGED_KEY]: true } : {}),
             ...(crashSession ? { crashSession, crashStatusVersion: failureTask!.statusVersion,
               crashStatusDecisionId: failureTask!.lastStatusDecisionId } : {}),
             sourceFailureCode,

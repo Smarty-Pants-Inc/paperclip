@@ -22,6 +22,8 @@ export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed
 /** A terminal failure whose failure transaction also records the system's save of that run's files. */
 export const NATIVE_SAVED_WORK_HOLD_CAUSES = ["native_provider_terminal_failed", "native_session_retry_exhausted",
   "native_restart_recovery_blocked"] as const;
+/** Evidence of a hold whose run left the task's saved files exactly as they were, so no save was recorded beside it. */
+export const WORKSPACE_UNCHANGED_KEY = "workspaceUnchanged";
 export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
   ...NATIVE_SAVED_WORK_HOLD_CAUSES];
 
@@ -206,10 +208,8 @@ export function systemHeldNativeTerminalHoldCondition() {
         or(sql`not (${savedWorkspaceForRunCondition()})`, savedWorkspaceStillSystems())),
       and(eq(issueRecoveryActions.status, "active"),
         inArray(issueRecoveryActions.cause, [...NATIVE_SAVED_WORK_HOLD_CAUSES]),
-        savedWorkspaceStillSystems()),
-      and(eq(issueRecoveryActions.status, "active"),
-        eq(issueRecoveryActions.cause, "native_restart_recovery_blocked"),
-        savedWorkspaceStillSystems()),
+        // A run proven not to have changed a file needs no save: its last saved version is what the continuation uses.
+        or(savedWorkspaceStillSystems(), sql`${issueRecoveryActions.evidence}->'${sql.raw(WORKSPACE_UNCHANGED_KEY)}' = 'true'::jsonb`)),
       // A third attempt can escalate the same interruption after two retryable bootstrap failures.
       and(
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
