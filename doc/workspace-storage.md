@@ -529,18 +529,27 @@ check of the successor, described above. The answers here are three:
 - *there*: go on.
 - *gone*: keep what is left. A sandbox is stopped and kept, and the workspace's
   next run in it saves everything again.
-- *unknown* (the store can't answer now): keep what is left and ask again later.
-  The destroy counts as failed, so the pending-cleanup sweep retries it. A start
-  is different: it gives nothing up, so it waits 5 seconds at most and goes on.
+- *unknown* (the store can't answer now): the same, and the store is asked again
+  soon. A start is different: it gives nothing up, so it waits 5 seconds at most and
+  goes on.
 
-A kept sandbox has a hold, `metadata.savedCopyHold`, on its lease. It bounds the
-cost: the store is asked again once a day for a lost save, and after 15 minutes
-when it did not answer. When the save can be read again, the normal cleanup goes
-on. After seven days (`decideBy`) without that, the ownership report writes a
+A kept sandbox has a hold, `metadata.savedCopyHold`, on its lease. It is always
+stopped through the ordinary stop, so it costs its disk only. The store is asked
+again once a day for a lost save, and after 15 minutes when it did not answer; a
+second finish of the task before that asks nothing. When the save can be read again,
+the normal cleanup goes on. The ownership loop asks at its first pass after that
+time, so on a server where nothing happens it can be later.
+
+Seven days after the sandbox stopped, the ownership report writes a
 `recovery.invariant_violation` activity of the kind `environment_saved_copy_hold`,
-for an operator to decide: continue the task so that it saves again, restore the
-object, or delete the environment with its sandboxes. The date alone never deletes
-anything.
+at once if the seven days are already over. The operator then decides: continue the
+task so that it saves again, restore the object, or delete the environment with its
+sandboxes. The hold itself never deletes anything. The provider can: Boat promises to
+keep the disk of a stopped sandbox for 14 days
+(https://docs.boat.dev/snapshots/stop#keep-a-stopped-sandbox-longer-than-14-days).
+Each hold that begins or changes logs one line with the code
+`remote_workspace_saved_copy_unavailable` and its `state`; an alarm belongs on
+`state: gone`.
 
 The store is asked outside database transactions. A decision made under locks
 rolls back, asks, and runs again with the answer; inside, it only compares the

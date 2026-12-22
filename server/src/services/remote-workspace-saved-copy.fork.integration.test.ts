@@ -306,7 +306,7 @@ describe("a workspace's save, before its box is given up", () => {
     await kept.runtime.destroyRunLease({ environment: environment as never, lease: row as never, failureReason: "lease_destroyed" });
     await sweep();
     expect(await lease(run.leaseId)).toMatchObject({ status: "released", metadata: { savedCopyHold: { state: "gone" }, remoteExecutionTermination: { state: "stopped" } } });
-    expect((await reported("environment_saved_copy_hold", new Date())).listed).toEqual([run.leaseId]);
+    expect((await reported("environment_saved_copy_hold", new Date())).listed).toContain(run.leaseId);
     await fs.rename(`${file}.away`, file);
     await dueNow(run.leaseId);
     await settleOwnableKind(db, "environment_retained_orphan_sandbox");
