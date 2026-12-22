@@ -21,8 +21,8 @@ const debugDir = resolve(import.meta.dirname, "../../../packages/paperclip-runne
 const runnerBinary = join(debugDir, "paperclip-runnerd"), fakeCodex = join(debugDir, "fake-codex-app-server");
 const SHUT_OUT_MS = 65_000;
 
-type Edge = "rate_limited" | "retry_after" | "retry_soon" | "retry_too_late" | "held" | "starting";
-const RETRY_AFTER_S: Partial<Record<Edge, number>> = { retry_after: 7, retry_soon: 2, retry_too_late: 600 };
+type Edge = "rate_limited" | "retry_after" | "retry_late" | "retry_soon" | "retry_too_late" | "held" | "starting";
+const RETRY_AFTER_S: Partial<Record<Edge, number>> = { retry_after: 7, retry_soon: 2, retry_late: 13, retry_too_late: 600 };
 type Dial = { at: number; outcome: "refused" | "held" | "forwarded" | "not_listening" };
 
 describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dial through a provider shut-out", () => {
@@ -106,7 +106,7 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     const stateDirectory = await mkdtemp(join(scratch, "runner-"));
     const runnerPort = await freePort();
     const address = await sandboxAddress(edge, runnerPort, shutOutMs);
-    const refusals: Array<{ httpStatus: number | null; refusals: number; redialInMs: number }> = [];
+    const refusals: Array<{ httpStatus: number | null; refusals: number; redialInMs: number | null }> = [];
     const states: string[] = [];
     if (dropOnceLive) address.openAt(0);
     let outbound: RunnerPrpOutboundHandle | null = null, launches = 0, activatedAt = 0;
@@ -219,12 +219,22 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     expect(o.dials.map(dial => dial.outcome).filter(outcome => outcome !== "not_listening")).toEqual(["refused", "forwarded"]);
   }, 60_000);
 
+  it("obeys a Retry-After that ends inside the wait's last part", async () => {
+    // Asked for 13 s of a 16 s wait, whose last dial would otherwise start at 12 s, still inside the shut-out.
+    const o = await start("retry_late", 12_800, { startupDeadlineMs: 16_000 });
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1 });
+    expect(o.dials.filter(dial => dial.outcome === "refused")).toHaveLength(1);
+    expect(o.dials[1]!.at).toBeGreaterThanOrEqual(12_950);
+  }, 60_000);
+
   it("ends with the shut-out's own error when the last dial is refused too", async () => {
     // The edge opens a second before the deadline: too late for a sign-in.
     const o = await start("retry_too_late", 14_500, { startupDeadlineMs: 16_000 });
     expect(o.thread).toBeNull();
     expect(o.error).toContain("runner_ingress_unavailable");
     expect(o.dials.map(dial => dial.outcome)).toEqual(["refused", "refused"]);
+    // Both are in the run log's report, the one that ended the wait too.
+    expect(o.refusals).toEqual([{ httpStatus: 429, refusals: 1, redialInMs: expect.any(Number) }, { httpStatus: 429, refusals: 2, redialInMs: null }]);
   }, 60_000);
 
   it.each([
@@ -255,8 +265,9 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
       return { kind: "accepted", taskId: "task" };
     };
     const refused: Array<number | null> = [];
-    const owner = createPluginRunnerTaskOwner({ taskId: "task", projectAuthCheckVersion: 1, task: task as never, projectIds: [],
-      harness: "codex", pollMs: 1, onDialRefused: refusal => { refused.push(refusal.httpStatus); exited = true; } });
+    const input = { taskId: "task", projectAuthCheckVersion: 1 as const, task: task as never, projectIds: [], harness: "codex", pollMs: 1 };
+    const owner = createPluginRunnerTaskOwner({ ...input,
+      onDialRefused: refusal => { refused.push(refusal.httpStatus); exited = true; } });
     await owner.driver.prepareLaunch!({ schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex", model: "fixture",
       instructions: "Core policy", runtimeContext: null, settings: {}, approvalPolicy: "never", readOnly: false,
       preparedConversation: false, includeCollaborationModeInstructions: false } as never);
@@ -273,6 +284,33 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
       expect(seen).toMatchObject({ code: 137 });
       expect(Date.now() - from).toBeLessThan(12_000);
       expect(refused[0]).toBe(429);
+    } finally {
+      await registration.release().catch(() => undefined);
+      await address.close();
+    }
+  }, 60_000);
+
+  it("reports a kept plug-in Runner's refused dial to the run that holds it now", async () => {
+    const address = await sandboxAddress("rate_limited", await freePort(), 60_000);
+    const identity = { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "first", normalizedSessionId: "session",
+      turnId: "turn", itemId: "item" };
+    const task = async (operation: { kind: string }): Promise<unknown> => operation.kind === "connection"
+      ? { kind: "connection", taskId: "task", endpoint: { kind: "authenticated_websocket", websocketUrl: address.url("/connect"),
+        generation: "fixture", secretHeaders: [] } }
+      : operation.kind === "status" ? { kind: "status", taskId: "task", phase: "running", executionStopped: false, sessionStateAvailable: false }
+        : operation.kind === "read_state" ? { kind: "state", taskId: "task", state: { schema: "paperclip.runner.durable.state.v1", ...identity, lifecycle: "running" } }
+          : { kind: "accepted", taskId: "task" };
+    const input = { taskId: "task", task: task as never, projectIds: [], harness: "codex", pollMs: 1, adoptIdentity: identity };
+    const heard: string[] = [];
+    const owner = createPluginRunnerTaskOwner({ ...input, onDialRefused: () => { heard.push("first run"); } });
+    const registration = await owner.registration({ identity } as never, "first");
+    void registration.failure.catch(() => undefined);
+    try {
+      registration.activate();
+      owner.rebind({ ...input, onDialRefused: () => { heard.push("second run"); } });
+      const refused = (async () => { while (heard.length === 0) await new Promise(done => setTimeout(done, 25)); })();
+      await Promise.race([refused, registration.ready()]);
+      expect(heard[0]).toBe("second run");
     } finally {
       await registration.release().catch(() => undefined);
       await address.close();
