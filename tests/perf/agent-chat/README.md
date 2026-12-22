@@ -4,13 +4,15 @@
 600-message, 300-run synthetic conversation. Completed runs have valid native
 assistant events; there are no model calls. It verifies recent-only startup,
 one backward page per upward gesture, delayed/error recovery, an unobscured latest reply, retained rows and
-drafts, Back, older links, one saved live message, and sending before the first upward scroll. The send check uses separate retained fixture files per browser project so queued board input cannot alter the main history dataset. The live-message check posts one reply with a temporary key for the fixture agent, then revokes it. It starts no agent execution. Delayed inline images verify both following the latest reply and retaining an unpinned reading anchor. Additional checks keep message paging available during a receipts outage and verify that successive pages request each newly revealed metadata id once and avoid rereading previously hydrated terminal streams. Native stream recovery still refreshes on retry, resume, mode change, or reconnect. The disposable board user dismisses the current optional announcement before the journeys.
+drafts, Back, older links, one saved live message, and sending before the first upward scroll. The send check uses separate retained fixture files per browser project so queued board input cannot alter the main history dataset. The live-message check posts one reply with a temporary key for the fixture agent, then tries to revoke it. If the creation response is lost, the spec looks up the key by its unique name. It reports a failed revoke. It starts no agent execution. Delayed inline images verify both following the latest reply and retaining an unpinned reading anchor. Additional checks keep message paging available during a receipts outage and verify that successive pages request each newly revealed metadata id once and avoid rereading previously hydrated terminal streams. Native stream recovery still refreshes on retry, resume, mode change, or reconnect. The disposable board user dismisses the current optional announcement before the journeys.
 
 Use a disposable loopback instance in `local_trusted` mode with Agent Chat enabled;
 the spec does not sign in. The first seed needs the instance's PostgreSQL URL: a
 loopback host, a database name ending in `_test`, and no query or fragment. The
-database clients read `host`, `database` and other settings from the query, so the
-fixture refuses one before it writes anything:
+database clients read `host`, `database` and other settings from the query. The
+spec checks any supplied URL before it changes server settings, even with a saved
+chat. Verify that the server uses the same disposable database. The URL check
+cannot verify the server's configuration:
 
 ```sh
 PAPERCLIP_ISSUE_PERF_BASE_URL=http://127.0.0.1:3221 \
@@ -165,11 +167,14 @@ PAPERCLIP_OPEN_TIMER_COOKIE_JAR=/tmp/board.jar \
   server/node_modules/.bin/tsx tests/perf/agent-chat/seed-chat.ts
 ```
 
-   `seed-chat.ts` checks its settings, signs up one test user, makes that user an
+   `seed-chat.ts` checks the database URL, server origin and presence of the cookie
+   jar setting before sign-up. It signs up one test user, makes that user an
    admin of this server in the database, and writes the same fixture as the spec
    (`test-results/agent-chat/fixture-600.json`). It saves the user's session in the
    cookie jar, readable by you only, and prints the chat path. It works once per
-   database, because the test user can sign up only once.
+   database, because the test user can sign up only once. The command checks the
+   message count and reads the seed file after it changes the server. It writes
+   the cookie jar last.
 5. Run the timer, with the base build first:
 
 ```sh
@@ -192,8 +197,10 @@ PAPERCLIP_OPEN_TIMER_CHROME_CPUS=1 PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results
    that no italic message is on screen in the plain run.
 
 Use a bare HTTP(S) loopback origin, a loopback database URL with no query or
-fragment, and a local chat path. A rejected setting is named in the error and its
-value is not printed. Accepted settings are not hidden: variant labels (letters,
+fragment, and a local chat path. The timer checks for the `_test` suffix before
+it connects. The URL checks reject nonempty queries and fragments. If the URL has
+one, confirm the intended database and use its plain address. Do not just remove
+the query. Database URL errors name the setting, not the supplied value. Accepted settings are not hidden: variant labels (letters,
 digits, underscores, hyphens and non-leading dots), kinds, the network and CPU
 settings and request paths appear in the results, so keep them synthetic. Request
 diagnostics omit URL credentials, queries and fragments.

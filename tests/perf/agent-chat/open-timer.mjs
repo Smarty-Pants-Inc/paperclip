@@ -47,7 +47,8 @@ if (server.username || server.password || server.search || server.hash || server
 const origin = server.origin;
 const database = loopbackUrl("DATABASE_URL", ["postgres:", "postgresql:"]);
 // The driver sends query parameters to PostgreSQL as connection settings, so ?database= replaces the database in the path.
-if (database.search || database.hash) throw new Error("PAPERCLIP_OPEN_TIMER_DATABASE_URL must have no query or fragment");
+if (!database.pathname.endsWith("_test") || database.search || database.hash)
+  throw new Error("PAPERCLIP_OPEN_TIMER_DATABASE_URL must name a database ending in _test, with no query or fragment");
 const databaseUrl = database.href;
 const [CO, AG, ISSUE] = withSetting("FIXTURE", () => {
   const fixture = JSON.parse(readFileSync(required("FIXTURE"), "utf8"));

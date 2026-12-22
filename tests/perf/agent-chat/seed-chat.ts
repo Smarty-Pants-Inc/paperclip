@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { request } from "@playwright/test";
 import { connectFixtureDatabase, fixtureDatabaseUrl, longChatFixture, succeeded } from "./agent-chat-fixture";
 
-// Check every setting before the first write.
+// Check the database URL, server origin and presence of the jar setting before sign-up.
 const databaseUrl = fixtureDatabaseUrl();
 const server = URL.parse(process.env.PAPERCLIP_ISSUE_PERF_BASE_URL ?? "");
 if (!server || !["http:", "https:"].includes(server.protocol) || !["localhost", "127.0.0.1", "[::1]"].includes(server.hostname) ||

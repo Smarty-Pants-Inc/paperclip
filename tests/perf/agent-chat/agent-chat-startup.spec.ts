@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
-import { answered, longChatFixture, succeeded, type ChatFixture } from "./agent-chat-fixture";
+import { answered, fixtureDatabaseUrl, longChatFixture, succeeded, type ChatFixture } from "./agent-chat-fixture";
 import { coordinatorTaskQuestion, coordinatorTaskQuestionAttention } from "../../../ui/src/fixtures/coordinatorTaskQuestion";
 
 function requestUrl(value: string) {
@@ -57,8 +57,10 @@ async function scrollUp(page: Page, distance = 100_000) {
   }));
 }
 test.beforeAll(async ({ request }) => {
-  await succeeded("Change settings", request.patch("/api/instance/settings/experimental", { data: { enableAgentChat: true, enableStreamlinedUi: true } }));
+  // A saved chat needs no database URL. Still reject a bad one before changing the server.
+  if (process.env.PAPERCLIP_CHAT_PERF_DATABASE_URL !== undefined) fixtureDatabaseUrl();
   fixture = await longChatFixture(request);
+  await succeeded("Change settings", request.patch("/api/instance/settings/experimental", { data: { enableAgentChat: true, enableStreamlinedUi: true } }));
   await succeeded("Save preference", request.put(`/api/companies/${fixture.company.id}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: true } }));
   const announcementResponse = await answered("Read announcement", request.get("/api/announcements/current"));
   const announcement = await announcementResponse.json();
@@ -238,16 +240,26 @@ test("live updates keep an unpinned reader and draft, and the saved message appe
   }
   expect(sourceRunId).toBeTruthy();
   const body = `Live saved message ${randomUUID()}`;
-  const keyResponse = await answered("Create key", request.post(`/api/agents/${fixture.agent.id}/keys`, { data: { name: "Disposable chat history regression" } }));
-  expect(keyResponse.status()).toBe(201);
-  const key = await keyResponse.json();
+  const keysPath = `/api/agents/${fixture.agent.id}/keys`;
+  const name = `Disposable chat history ${randomUUID()}`;
+  let keyId: string | undefined;
   let response;
   try {
+    const keyResponse = await answered("Create key", request.post(keysPath, { data: { name } }));
+    expect(keyResponse.status()).toBe(201);
+    const key = await keyResponse.json().catch(() => { throw new Error("Create key: unreadable response"); });
+    keyId = key.id;
     response = await succeeded("Save reply", request.post(`/api/issues/${fixture.issue.id}/comments`, {
       headers: { authorization: `Bearer ${key.token}`, "x-paperclip-run-id": sourceRunId! }, data: { body },
     }));
   } finally {
-    await succeeded("Revoke key", request.delete(`/api/agents/${fixture.agent.id}/keys/${key.id}`));
+    // The server can save the key before the creation response is lost.
+    if (!keyId) {
+      const list = await succeeded("Find key", request.get(keysPath));
+      const keys: { id: string; name: string; revokedAt: string | null }[] = await list.json();
+      keyId = keys.find(key => key.name === name && !key.revokedAt)?.id;
+    }
+    if (keyId) await succeeded("Revoke key", request.delete(`${keysPath}/${keyId}`));
   }
   const message = await response.json();
   await expect(page.locator(`[id="comment-${message.id}"]`)).toBeAttached({ timeout: 15_000 });
