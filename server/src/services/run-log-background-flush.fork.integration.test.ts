@@ -1,0 +1,342 @@
+// Fork-only: a run that nobody watches writes its log to the object store at a longer interval, and loses nothing by it.
+//
+// Every process here is a real one. A controller process owns the run and writes its log (fixtures/run-log-controller.fork.ts).
+// Another is the API server, with the real routes and the real page socket (fixtures/run-log-api-server.fork.ts). They share
+// PostgreSQL, with every migration, and hear of each other only through its notifications. The log goes through the real S3 provider
+// to an object store on the loopback interface, which records when more of the log became readable and counts the requests.
+import { fork, type ChildProcess } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { eq, sql } from "drizzle-orm";
+import { WebSocket } from "ws";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
+import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issues,
+  startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import type { ControllerCommand } from "../__tests__/fixtures/run-log-controller.fork.js";
+import { startLoopbackObjectStore } from "../__tests__/helpers/loopback-object-store.fork.js";
+import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
+
+const SHORT_MS = 1_000, LONG_MS = 30_000;
+const BUCKET = "run-log-background";
+
+const root = await mkdtemp(path.join(tmpdir(), "run-log-background-"));
+const objects = await startLoopbackObjectStore(BUCKET);
+const environment = {
+  AWS_ACCESS_KEY_ID: "fixture-access-key", AWS_SECRET_ACCESS_KEY: "fixture-secret-key", AWS_EC2_METADATA_DISABLED: "true",
+  BETTER_AUTH_SECRET: randomUUID(), PAPERCLIP_HOME: root, PAPERCLIP_CONFIG: path.join(root, "config.json"), PAPERCLIP_DISABLE_CWD_ENV_FILE: "true",
+  PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_STORAGE_PROVIDER: "s3", PAPERCLIP_STORAGE_S3_BUCKET: BUCKET,
+  PAPERCLIP_STORAGE_S3_REGION: "us-east-1", PAPERCLIP_STORAGE_S3_ENDPOINT: objects.endpoint, PAPERCLIP_STORAGE_S3_PREFIX: "fixture",
+  PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true",
+};
+const companyId = randomUUID(), agentId = randomUUID(), person = randomUUID();
+let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+let db: ReturnType<typeof createDb>;
+let api: ChildProcess;
+let apiUrl: string, cookie: string;
+
+/** One of the server's processes, from its TypeScript source. */
+function startProcess(file: string, env: Record<string, string>) {
+  return fork(fileURLToPath(new URL(`../__tests__/fixtures/${file}`, import.meta.url)), { execArgv: ["--import", import.meta.resolve("tsx")],
+    stdio: ["ignore", "ignore", "inherit", "ipc"], env: { ...process.env, ...environment, LOG_LEVEL: "error", ...env } });
+}
+async function answer<T>(child: ChildProcess): Promise<T> {
+  const ended = new AbortController();
+  try {
+    return await Promise.race([
+      once(child, "message", { signal: ended.signal }).then(([message]) => message as T),
+      once(child, "exit", { signal: ended.signal }).then(([code]) => { throw new Error(`the process ended early (${String(code)})`); }),
+    ]);
+  } finally { ended.abort(); }
+}
+
+beforeAll(async () => {
+  database = await startEmbeddedPostgresTestDatabase("run-log-background-");
+  db = createDb(database.connectionString);
+  await db.insert(companies).values({ id: companyId, name: "Logs", issuePrefix: "LOG" });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner" });
+  await db.insert(authUsers).values({ id: person, name: "Reader", email: "reader@example.test", emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+  await db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person, status: "active", membershipRole: "owner" });
+  api = startProcess("run-log-api-server.fork.ts", { RUN_LOG_API_DATABASE_URL: database.connectionString });
+  ({ apiUrl } = await answer<{ apiUrl: string }>(api));
+  api.send({ signIn: person });
+  ({ cookie } = await answer<{ cookie: string }>(api));
+}, 2 * EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+afterAll(async () => {
+  if (api?.exitCode === null) {
+    const exited = once(api, "exit");
+    api.send("close");
+    await exited;
+  }
+  await db?.$client.end({ timeout: 0 });
+  await database?.cleanup();
+  await objects.close();
+  await rm(root, { recursive: true, force: true });
+});
+
+/** What each harness's driver reports for a turn: a session, streamed text, tool calls and the end. */
+const captured = JSON.parse(readFileSync(new URL("../__tests__/fixtures/native-plan-write-events.json", import.meta.url), "utf8")) as {
+  captures: Array<{ provider: string; events: Array<{ eventType: string; payload: { prpEvent: { payload: Record<string, unknown> } } }> }>;
+};
+type Shape = { eventType: string; payload: Record<string, unknown> };
+const text = (part: string): Shape => ({ eventType: "item.delta", payload: { kind: "agentMessage", text: `${part} 再開 ${"x".repeat(300)}` } });
+const digest = (output: string) => `sha256:${createHash("sha256").update(output).digest("hex")}`;
+const piTool = (state: string, status: string, output: string): Shape => ({ eventType: `tool.execution.${state}`, payload: {
+  schema: "paperclip.tool.execution.v1", executionId: "toolu_fixture", name: "bash", namespace: null, operation: "unknown", transport: "builtin",
+  status, output, outputBytes: Buffer.byteLength(output), outputDigest: digest(output), outputTruncated: false, durationMs: null, exitCode: null,
+  progress: null, readOnly: null, target: null } });
+const harnesses: Record<string, Shape[]> = {
+  Pi: [text("reading"), piTool("started", "running", ""), piTool("progressed", "running", "a\n"), piTool("completed", "completed", "a\nb\n")],
+  // The retained captures replace each string by "fixture"; the schema wants a real digest.
+  ...Object.fromEntries(captured.captures.map(({ provider, events }) => [provider, [text("planning"), ...events.map(event => {
+    const { payload } = event.payload.prpEvent;
+    return { eventType: event.eventType, payload: "outputDigest" in payload ? { ...payload, outputDigest: digest("fixture") } : payload };
+  })]])),
+};
+
+async function startRun(options: { chat?: boolean } = {}) {
+  const runId = randomUUID(), issueId = randomUUID();
+  await db.insert(issues).values({ id: issueId, companyId, title: "Work", responsibleUserId: person, assigneeAgentId: agentId, status: "in_progress" });
+  await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, scopeKind: "issue", status: "running", runtimeMode: "native",
+    startedAt: new Date(), contextSnapshot: { issueId } });
+  const binding = { companyId, runId, issueId, agentId, sessionId: randomUUID(), sourceInstanceId: randomUUID(),
+    controlPlaneSourceInstanceId: randomUUID(), completionContractId: randomUUID(), completionContractSha256: "fixture" };
+  let sent = 0;
+  const event = (shape: Shape): PrpEvent => {
+    sent++;
+    return { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceInstanceId: binding.sourceInstanceId, sourceEventId: `${binding.sourceInstanceId}:${sent}`,
+      sourceSeq: sent, sourceKind: "runner", runId, normalizedSessionId: binding.sessionId, turnId: "turn-1", itemId: "item-1",
+      priority: 2, emittedAt: new Date().toISOString(), ...shape } as PrpEvent;
+  };
+  async function controller(settings: { backgroundMs?: number; deaf?: boolean } = {}) {
+    const child = startProcess("run-log-controller.fork.ts", {
+      ...(settings.backgroundMs === undefined ? {} : { PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS: String(settings.backgroundMs) }),
+      RUN_LOG_CONTROLLER: JSON.stringify({ databaseUrl: database.connectionString, runId, binding, chat: options.chat, deaf: settings.deaf }),
+    });
+    const answers = new Map<number, (answer: { at: number; result?: unknown; error?: string }) => void>();
+    let commands = 0;
+    const exited = once(child, "exit");
+    onTestFinished(async () => { child.kill("SIGKILL"); await exited; });
+    await answer(child);
+    child.on("message", (message: { id: number; at: number; result?: unknown; error?: string }) => {
+      answers.get(message.id)?.(message);
+      answers.delete(message.id);
+    });
+    const tell = async (command: ControllerCommand) => {
+      const id = ++commands;
+      const reply = await new Promise<{ at: number; result?: unknown; error?: string }>(resolve => {
+        answers.set(id, resolve);
+        child.send({ id, command });
+      });
+      if (reply.error) throw new Error(reply.error);
+      return reply;
+    };
+    return {
+      tell,
+      emit: (shape: Shape) => tell({ do: "event", event: event(shape) }),
+      async finish() {
+        const { result } = await tell({ do: "finish" });
+        child.disconnect();
+        await exited;
+        return result as { bytes: number; sha256: string };
+      },
+      async kill() { child.kill("SIGKILL"); await exited; },
+    };
+  }
+  return { runId, issueId, event, controller };
+}
+
+/** What a person reads: the run's log, through the server's own route. */
+async function readLog(runId: string) {
+  let content = "", offset = 0;
+  for (;;) {
+    const response = await fetch(`${apiUrl}/api/heartbeat-runs/${runId}/log?offset=${offset}&limitBytes=1000000`,
+      { headers: { cookie, origin: apiUrl } });
+    if (!response.ok) throw new Error(`the log could not be read: ${response.status} ${await response.text()}`);
+    const page = await response.json() as { content: string; nextOffset?: number };
+    content += page.content;
+    if (page.nextOffset === undefined) break;
+    offset = page.nextOffset;
+  }
+  const lines = content.trim() ? content.trim().split("\n").map(line => JSON.parse(line) as { stream: string; chunk: string; seq: number }) : [];
+  return {
+    sha256: createHash("sha256").update(content).digest("hex"),
+    events: lines.filter(line => line.chunk.includes('"paperclip.prp.event"')).map(line => (JSON.parse(line.chunk) as { event: PrpEvent }).event),
+    others: lines.filter(line => !line.chunk.includes('"paperclip.prp.event"')).map(line => line.chunk),
+  };
+}
+const committedRows = (runId: string) => db.select({ seq: heartbeatRunEvents.sourceSeq }).from(heartbeatRunEvents)
+  .where(eq(heartbeatRunEvents.runId, runId)).orderBy(heartbeatRunEvents.seq);
+
+/** A page on the run's task. */
+async function openPage(runId: string) {
+  const socket = new WebSocket(`${apiUrl.replace("http:", "ws:")}/api/companies/${companyId}/events/ws`,
+    { headers: { origin: apiUrl, cookie } });
+  onTestFinished(() => { socket.terminate(); });
+  await once(socket, "open");
+  const seen: Array<{ type: string; payload?: { runId?: string; seq?: number } }> = [];
+  const waiting = new Set<() => void>();
+  socket.on("message", data => { seen.push(JSON.parse(String(data)) as typeof seen[number]); for (const wake of [...waiting]) wake(); });
+  const until = <T>(find: () => T | undefined) => new Promise<T>(resolve => {
+    const check = () => { const found = find(); if (found !== undefined) { waiting.delete(check); resolve(found); } };
+    waiting.add(check);
+    check();
+  });
+  const openedAt = Date.now();
+  socket.send(JSON.stringify({ type: "live.interests", version: 1, revision: 1, runIds: [runId] }));
+  await until(() => seen.find(message => message.type === "live.subscribed"));
+  return { openedAt, until, logPieces: () => seen.filter(message => message.type === "heartbeat.run.log" && message.payload?.runId === runId) };
+}
+
+/** A run's own pace: a piece of output every 100 ms. */
+async function stream(controller: Awaited<ReturnType<Awaited<ReturnType<typeof startRun>>["controller"]>>, pieces: number) {
+  for (let piece = 0; piece < pieces; piece++) {
+    await controller.emit(text(`piece ${piece}`));
+    await new Promise<void>(resolve => setTimeout(resolve, 100));
+  }
+}
+
+describe("the log of a run that nobody watches", () => {
+  it("reaches the store at the longer interval, with fewer writes and the same bytes; unset, nothing changes", async () => {
+    const measured = [];
+    for (const backgroundMs of [undefined, 6_000]) {
+      const run = await startRun();
+      const controller = await run.controller({ backgroundMs });
+      await stream(controller, 120);
+      const summary = await controller.finish();
+      const log = await readLog(run.runId);
+      expect(log.events.map(event => event.sourceSeq)).toEqual(Array.from({ length: 120 }, (_, index) => index + 1));
+      expect(log.sha256).toBe(summary.sha256);
+      const open = objects.publications(run.runId).filter(publication => !publication.closed);
+      measured.push({ writes: objects.writes(run.runId), requests: objects.requests(run.runId),
+        gaps: open.slice(1).map((publication, index) => publication.at - open[index]!.at) });
+    }
+    const [unset, background] = measured as [typeof measured[number], typeof measured[number]];
+    console.info("12 s of output at 10 pieces a second:", JSON.stringify(measured));
+    expect(Math.min(...unset.gaps)).toBeLessThan(2 * SHORT_MS);
+    expect(background.writes * 3).toBeLessThan(unset.writes);
+    expect(background.requests * 3).toBeLessThan(unset.requests);
+  }, 120_000);
+
+  it.each([
+    ["a line of the runner itself", { do: "line", text: "[paperclip-runner] transport mode=provider_ingress state=ready\n" }],
+    ["a kind the store does not know", { do: "unknown-kind", text: "added later\n", sourceCursor: 2 }],
+  ] as const)("does not wait with %s, which no committed row could give back", async (_name, command) => {
+    const run = await startRun();
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    await controller.emit(text("first"));
+    const { at } = await controller.tell(command);
+    // What waited before it goes out with it.
+    const published = await objects.published(run.runId, publication => publication.end > 0);
+    expect(published.at - at).toBeLessThan(LONG_MS / 3);
+    const log = await readLog(run.runId);
+    expect([log.events.length, log.others.length]).toEqual([1, 1]);
+    await controller.finish();
+  }, 120_000);
+
+  it("does not wait in a process that cannot hear who watches", async () => {
+    const run = await startRun();
+    const controller = await run.controller({ backgroundMs: LONG_MS, deaf: true });
+    const { at } = await controller.emit(text("first"));
+    expect((await objects.published(run.runId, publication => publication.end > 0)).at - at).toBeLessThan(LONG_MS / 3);
+    await controller.finish();
+  }, 120_000);
+
+  it("does not hold a chat's first words", async () => {
+    const run = await startRun({ chat: true });
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    const { at } = await controller.emit(text("hello"));
+    expect((await objects.published(run.runId, publication => publication.end > 0)).at - at).toBeLessThan(LONG_MS / 3);
+    await controller.finish();
+  }, 120_000);
+
+  it("is written at once when the run is stopped", async () => {
+    const run = await startRun();
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    await controller.emit(text("first"));
+    expect(objects.publications(run.runId)).toEqual([]);
+    const { at } = await controller.tell({ do: "stop" });
+    expect((await objects.published(run.runId, publication => publication.end > 0)).at - at).toBeLessThan(LONG_MS / 3);
+    await controller.finish();
+  }, 120_000);
+
+  it("is written at once when a page opens, and then as often as before", async () => {
+    const run = await startRun();
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    await stream(controller, 20);
+    expect(objects.publications(run.runId)).toEqual([]);
+    const page = await openPage(run.runId);
+    const first = await objects.published(run.runId, publication => publication.end > 0);
+    expect(first.at - page.openedAt).toBeLessThan(LONG_MS / 3);
+    // One notice for the pieces nobody saw; it carries the last number, so the page finds the gap and reads the log.
+    const notice = await page.until(() => page.logPieces()[0]);
+    expect(notice.payload!.seq).toBe(20);
+    expect((await readLog(run.runId)).events).toHaveLength(20);
+    await stream(controller, 30);
+    await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 50));
+    expect(page.logPieces().map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 31 }, (_, index) => index + 20));
+    const open = objects.publications(run.runId);
+    expect(open.length).toBeGreaterThan(2);
+    expect(Math.max(...open.slice(1).map((publication, index) => publication.at - open[index]!.at))).toBeLessThan(LONG_MS / 3);
+    await controller.finish();
+  }, 120_000);
+
+  describe.each(Object.entries(harnesses))("when its controller is killed between two writes (%s)", (_harness, shapes) => {
+    it.each(["another process reads the ended run", "another process takes the run over"])("keeps every event once and in order: %s", async way => {
+      const run = await startRun();
+      const controller = await run.controller({ backgroundMs: LONG_MS });
+      await controller.tell({ do: "line", text: "[paperclip-runner] ready\n" });
+      await objects.published(run.runId, publication => publication.end > 0);
+      const atStart = objects.publications(run.runId).length;
+      for (let round = 0; round < 12; round++) for (const shape of shapes) await controller.emit(shape);
+      await controller.kill();
+      const rows = await committedRows(run.runId);
+      expect(rows.map(row => row.seq)).toEqual(Array.from({ length: 12 * shapes.length }, (_, index) => index + 1));
+      expect(objects.publications(run.runId)).toHaveLength(atStart);
+
+      if (way.endsWith("over")) {
+        const successor = await run.controller({ backgroundMs: LONG_MS });
+        await successor.emit(text("after the takeover"));
+        await successor.finish();
+        rows.push({ seq: rows.length + 1 });
+      } else {
+        await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.runId));
+      }
+      const log = await readLog(run.runId);
+      expect(log.events.map(event => event.sourceSeq)).toEqual(rows.map(row => row.seq));
+      expect(log.others).toEqual(["[paperclip-runner] ready\n"]);
+    }, 120_000);
+  });
+
+  it("never holds an event whose row was refused: it is neither in the log nor waiting, and its repeat is there once", async () => {
+    const run = await startRun();
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    await controller.emit(text("first"));
+    const refused = run.event(text("refused"));
+    await db.execute(sql.raw(`create function refuse_event() returns trigger language plpgsql as $$ begin
+      if new.source_event_id = '${refused.sourceEventId}' then raise exception 'refused for the test'; end if; return new; end $$`));
+    await db.execute(sql`create trigger refuse_event before insert on heartbeat_run_events for each row execute function refuse_event()`);
+    onTestFinished(async () => {
+      await db.execute(sql`drop trigger if exists refuse_event on heartbeat_run_events`);
+      await db.execute(sql`drop function if exists refuse_event()`);
+    });
+    await expect(controller.tell({ do: "event", event: refused })).rejects.toThrow();
+    await db.execute(sql`drop trigger refuse_event on heartbeat_run_events`);
+    await controller.tell({ do: "event", event: refused });
+    await controller.finish();
+    expect((await readLog(run.runId)).events.map(event => event.sourceSeq)).toEqual([1, 2]);
+  }, 120_000);
+
+  it.each(["0", "999", "30001", "1e4", "ten"])("refuses the setting %s when the server starts", async value => {
+    const run = await startRun();
+    await expect(run.controller({ backgroundMs: value as unknown as number })).rejects.toThrow("ended early");
+  }, 120_000);
+});
+
+it("the object store stand-in met no request it does not know", () => { expect(objects.errors).toEqual([]); });

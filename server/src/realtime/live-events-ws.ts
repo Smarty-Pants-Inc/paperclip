@@ -36,6 +36,7 @@ import { createActivityToastIdentity } from "./activity-toast-identity.js";
 import { recentSubtaskParents } from "./recent-subtask-parents.js";
 import { taskToastEligible } from "./task-toast-eligibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { watchRunLogsOfConnection } from "../services/run-log-watch.fork.js";
 import { trackIdleWork } from "../services/task-admission.js";
 import { createLiveRunEventRedactor } from "../services/live-run-event-redaction.js";
 
@@ -777,7 +778,8 @@ export function setupLiveEventsWebSocketServer(
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }
-    const delivery = createLiveEventDelivery({ socket, companyId: context.companyId, authorize: async (event, reads) => {
+    const runLogs = watchRunLogsOfConnection(context.companyId);
+    const delivery = createLiveEventDelivery({ socket, companyId: context.companyId, onInterests: runLogs.set, authorize: async (event, reads) => {
       const visible = await visibleEvent(event, reads);
       if (!visible || visible.type !== "heartbeat.run.event") return visible;
       const payload = visible.payload.payload;
@@ -803,7 +805,7 @@ export function setupLiveEventsWebSocketServer(
       if (isBinary) { socket.close(1003, "text messages required"); return; }
       delivery.receive(data.toString());
     });
-    cleanupByClient.set(socket, () => { unsubscribe(); unsubscribeInvalidation?.(); delivery.dispose(); });
+    cleanupByClient.set(socket, () => { runLogs.stop(); unsubscribe(); unsubscribeInvalidation?.(); delivery.dispose(); });
     aliveByClient.set(socket, true);
 
     socket.on("pong", () => {

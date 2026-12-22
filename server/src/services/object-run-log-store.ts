@@ -2,7 +2,7 @@ import { beginIdleTrackedWork } from "./task-admission.js";
 import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import type { StorageProvider } from "../storage/types.js";
-import type { RunLogStore, RunLogHandle, RunLogBeginInput, RunLogFinalizeSummary, RunLogPublishedSpanBatch } from "./run-log-store.js";
+import { ROW_BACKED_LOG_KINDS, type RunLogStore, type RunLogHandle, type RunLogBeginInput, type RunLogFinalizeSummary, type RunLogPublishedSpanBatch } from "./run-log-store.js";
 import { createObjectByteJournal, ObjectJournalSourcePrefixProofUnavailableError, acquireObjectJournalUpload, trackObjectJournalWriter,
   type ObjectJournalIOPriority, type ObjectJournalWriter } from "./object-byte-journal.js";
 import { MAX_RUN_LOG_EXCERPT_READ_BYTES, projectRunLogExcerpts } from "./run-log-excerpts.js";
@@ -26,6 +26,11 @@ export interface ObjectRunLogStoreOptions {
   provider: StorageProvider;
   keyPrefix: string;
   flushMs?: number;
+  /**
+   * Fork: how long records that recovery can write again from their committed rows may wait, while nobody watches the run
+   * (RunLogBeginInput.background). Unset: every record waits at most `flushMs`.
+   */
+  backgroundFlushMs?: number;
   segmentBytes?: number;
 
   assertWriterAuthority: (input: RunLogBeginInput) => Promise<void>;
@@ -47,6 +52,13 @@ interface WriterState {
   publishingSpanBatches?: Promise<void>;
   onSpanBatchesPublished?: RunLogBeginInput["onSpanBatchesPublished"];
   timer?: NodeJS.Timeout;
+  timerDue: number;
+  /** When the oldest pending record was admitted. */
+  waitingSince?: number;
+  /** A pending record has no committed row of its own, so nothing could write it again. */
+  unrecoverablePending: boolean;
+  background?: RunLogBeginInput["background"];
+  stopWatching?: () => void;
   flushing?: Promise<void>;
   closed: boolean;
   admitting: Set<Promise<unknown>>;
@@ -61,6 +73,7 @@ interface WriterState {
 
 export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunLogStore {
   const flushMs = options.flushMs ?? 1000;
+  const { backgroundFlushMs } = options;
   const segmentBytes = options.segmentBytes ?? MAX_SEGMENT_BYTES;
   // Per handle: the execution that owns it opts in (RunLogBeginInput.publishAdmittedBytesPastAbort); a repair keeps upstream's cancellation.
   const publicationSignal = (state: { signal?: AbortSignal; publishPastAbort?: boolean }) => state.publishPastAbort ? undefined : state.signal;
@@ -68,6 +81,8 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     !Number.isSafeInteger(flushMs) ||
     flushMs < 1 ||
     flushMs > 30_000 ||
+    (backgroundFlushMs !== undefined &&
+      (!Number.isSafeInteger(backgroundFlushMs) || backgroundFlushMs < flushMs || backgroundFlushMs > 30_000)) ||
     !Number.isSafeInteger(segmentBytes) ||
     segmentBytes < 1024 ||
     segmentBytes > MAX_SEGMENT_BYTES
@@ -91,13 +106,22 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       readPriority,
     });
   }
+  const mayWait = (state: WriterState) =>
+    backgroundFlushMs !== undefined && !state.unrecoverablePending && !state.signal?.aborted && state.background?.mayWait() === true;
   function schedule(state: WriterState) {
-    if (state.closed || state.failure || state.timer || state.flushing || !state.pending.length)
+    if (state.closed || state.failure || state.flushing || !state.pending.length)
       return;
+    const now = Date.now();
+    const due = mayWait(state) ? Math.max(now, (state.waitingSince ?? now) + backgroundFlushMs!) : now + flushMs;
+    if (state.timer) {
+      if (state.timerDue <= due) return;
+      clearTimeout(state.timer);
+    }
+    state.timerDue = due;
     state.timer = setTimeout(() => {
       state.timer = undefined;
       void flush(state).catch(() => undefined);
-    }, flushMs);
+    }, due - now);
   }
   function publishSpanBatches(state: WriterState, batch: PendingAppend[], offset: number): number {
     const publish = state.onSpanBatchesPublished;
@@ -143,6 +167,8 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     if (state.failure) throw state.failure;
     if (!state.pending.length) return;
     const batch = state.pending.splice(0);
+    state.waitingSince = undefined;
+    state.unrecoverablePending = false;
     const bytes = Buffer.concat(batch.map((p) => p.bytes));
     const offset = state.writer.head.end;
     state.flushing = (async () => {
@@ -268,6 +294,11 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       state.admittedSourceCursor = Math.max(state.admittedSourceCursor, event.sourceCursor ?? 0);
       state.pendingBytes += bytes.length;
       totalPendingBytes += bytes.length;
+      state.waitingSince ??= Date.now();
+      // Only a kind known to have its own committed row may wait. Any other, also one added later, keeps the short interval.
+      if (event.kind === undefined || !ROW_BACKED_LOG_KINDS.has(event.kind) || event.sourceCursor === undefined)
+        state.unrecoverablePending = true;
+      const waits = mayWait(state);
       const finishIdle = beginIdleTrackedWork();
       const committed = new Promise<number>((resolve, reject) =>
         state.pending.push({
@@ -281,7 +312,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       ).finally(finishIdle);
       if (state.pendingBytes - state.publishingSpanBytes >= segmentBytes) void flush(state).catch(() => undefined);
       else schedule(state);
-      return { committed };
+      return { committed, waits };
     } finally {
       if (waiting) {
         admissions--;
@@ -308,11 +339,14 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         initialSourceCursor: writer.head.sourceCursor,
         initialSourcePrefixVerified: sourcePrefixVerified,
       };
-      writers.set(handle, {
+      const state: WriterState = {
         journal: store,
         writer,
         pending: [],
         pendingBytes: 0,
+        timerDue: 0,
+        unrecoverablePending: false,
+        background: input.background,
         publishingSpanBytes: 0,
         onSpanBatchesPublished: input.onSpanBatchesPublished,
         closed: false,
@@ -323,7 +357,15 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         sourcePrefixVerified,
         coverageEligible: true,
         admittedSourceCursor: writer.head.sourceCursor,
-      });
+      };
+      writers.set(handle, state);
+      if (backgroundFlushMs !== undefined && input.background) {
+        // Somebody starts to watch, or the run is stopped: what is waiting goes out now.
+        const writeNow = () => { void flush(state).catch(() => undefined); };
+        const unsubscribe = input.background.onWatched(writeNow);
+        input.signal?.addEventListener("abort", writeNow, { once: true });
+        state.stopWatching = () => { unsubscribe(); input.signal?.removeEventListener("abort", writeNow); };
+      }
       return handle;
     },
     enqueue,
@@ -421,6 +463,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         );
         return { bytes: null, sha256: null, compressed: false };
       } finally {
+        state.stopWatching?.();
         writers.delete(handle);
         state.releaseUploadDemand();
       }

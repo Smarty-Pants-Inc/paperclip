@@ -30,6 +30,8 @@ export async function startRunnerApiTestServer(options: {
   humanSessions?: boolean;
   // Fork: opt in only for tests with real browser sessions.
   liveEvents?: boolean;
+  // Fork: what the live socket receives from other server processes.
+  subscribeLiveEvents?: (db: ReturnType<typeof createDb>) => Parameters<typeof setupLiveEventsWebSocketServer>[2]["subscribeLiveEvents"];
   databaseUrl?: string;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "paperclip-api-eval-"));
@@ -66,6 +68,7 @@ export async function startRunnerApiTestServer(options: {
   // Fork: authenticate upgrades with the same Better Auth instance as HTTP.
   const live = options.liveEvents && auth ? setupLiveEventsWebSocketServer(http, db, {
     deploymentMode: "authenticated",
+    subscribeLiveEvents: options.subscribeLiveEvents?.(db),
     resolveSessionFromHeaders: headers => resolveBetterAuthSessionFromHeaders(auth, headers),
   }) : undefined;
   return {

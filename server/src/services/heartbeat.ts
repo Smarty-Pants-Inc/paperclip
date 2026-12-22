@@ -464,6 +464,7 @@ import {
 } from "../vendor/paperclip-runner/index.js";
 
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
+import { noteRunLogRead } from "./run-log-watch.fork.js";
 import {
   providerTraceStore,
 } from "./provider-trace-store.js";
@@ -4173,6 +4174,7 @@ export function heartbeatService(
         assertWriterAuthority: createRunLogWriterAuthority(db, run, runOptions.nativeLeaseOwner),
         runtimeLogSecretValues: observabilitySecretValues(observability),
         deferNativeLogRecovery: runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner",
+        chat: issueContext !== null && isConversation(issueContext),
         signal: executionControl.controller.signal,
       });
       const goalCheckpointSession: {
@@ -5627,6 +5629,8 @@ export function heartbeatService(
       if (!run.logStore || !run.logRef) throw notFound("Run log not found");
 
       if (!isRunLogStoreType(run.logStore)) throw notFound("Run log backend not supported");
+      // Fork: a reader without a live connection, for example a poll. Its next read finds the log up to date.
+      if (run.status === "running") noteRunLogRead(run.companyId, runId);
       const result = await readRecoverableRunLog(db, runLogStore,
         {
           store: run.logStore,

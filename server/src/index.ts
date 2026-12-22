@@ -190,6 +190,7 @@ import { getOperatorSettingDefaults } from "./services/setting-defaults.js";
 import { setupEnvironmentCustomImageTerminalWebSocketServer } from "./realtime/environment-custom-image-terminal-ws.js";
 import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
 import { registerCrossProcessLiveEvents } from "./realtime/cross-process-live-events.js";
+import { registerRunLogWatch } from "./services/run-log-watch.fork.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "./middleware/auth.js";
 import {
@@ -825,7 +826,9 @@ async function startServerWithDatabaseTeardown(
   // by the fail-loud startup path, so no exit leaves pooled backends behind.
   let stopCrossProcessWork: (() => Promise<void>) | undefined;
   let stopCrossProcessLiveEvents: (() => Promise<void>) | undefined;
+  let stopRunLogWatch: (() => void) | undefined;
   const closeDatabaseClients = async () => {
+    stopRunLogWatch?.();
     if (stopCrossProcessLiveEvents) await stopCrossProcessLiveEvents();
     await stopCrossProcessWork?.();
     setSentryRunLinkResolver(null);
@@ -1217,6 +1220,8 @@ async function startServerWithDatabaseTeardown(
     stopCrossProcessLiveEvents = crossProcessLiveEvents.stop;
     await crossProcessLiveEvents.ready;
   }
+  // Fork: volume-free servers without cross-process work cannot hear who watches a run on their peer, so no log waits there.
+  if (crossProcessWork || deploymentListenUrl === null) stopRunLogWatch = registerRunLogWatch(crossProcessWork ? db as any : null).stop;
   const liveEventsWebSocketServer = setupLiveEventsWebSocketServer(server, db as any, {
     deploymentMode: config.deploymentMode,
     subscribeInvalidation: deploymentHints?.subscribeCompany,

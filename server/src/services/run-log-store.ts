@@ -11,6 +11,7 @@ import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 import type { RunLogExcerptReference } from "./run-log-excerpts.js";
+import type { RunLogBackground } from "./run-log-watch.fork.js";
 
 export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
 export function isRunLogStoreType(value: unknown): value is RunLogStoreType {
@@ -73,6 +74,12 @@ export interface RunLogPublishedSpanBatch extends RunLogSpanBatchRange {
   spanEvents: readonly RunLogSpanEntry[];
 }
 
+/**
+ * Fork: record kinds whose content is committed in the database, under the record's `sourceCursor`, before the log gets it.
+ * Recovery writes them again from there, so only they may wait longer for the store. A kind that is not here keeps the short interval.
+ */
+export const ROW_BACKED_LOG_KINDS: ReadonlySet<string> = new Set(["canonical_native"]);
+
 export interface RunLogBeginInput {
   companyId: string;
   agentId: string;
@@ -91,6 +98,8 @@ export interface RunLogBeginInput {
    * repair gives its queued upload back and cannot leave a prefix behind.
    */
   publishAdmittedBytesPastAbort?: boolean;
+  /** Fork: whether anybody watches the run, for a store that may write a background run's log less often. Left off, it never does. */
+  background?: RunLogBackground;
   onSpanBatchesPublished?: (batches: readonly RunLogPublishedSpanBatch[]) => Promise<void>;
 }
 
@@ -99,6 +108,8 @@ export interface RunLogStore {
   append(
     handle: RunLogHandle,
     event: { stream: "stdout" | "stderr" | "system"; chunk: string; ts: string; seq?: number; sourceCursor?: number;
+      /** Fork: what the record is. See ROW_BACKED_LOG_KINDS. */
+      kind?: string;
       /** Caller proved this is ordered canonical output or a non-native diagnostic. */
       preservesSourceCoverage?: boolean;
       spanEvents?: readonly RunLogSpanEntry[] },
@@ -106,7 +117,7 @@ export interface RunLogStore {
   enqueue?(
     handle: RunLogHandle,
     event: Parameters<RunLogStore["append"]>[1],
-  ): Promise<{ committed: Promise<number> }>;
+  ): Promise<{ committed: Promise<number>; /** Fork: the record waits for the longer background interval. */ waits?: boolean }>;
   flush?(handle: RunLogHandle): Promise<void>;
   /** Record the caller's complete ordered source-prefix proof without changing log bytes. */
   recordVerifiedSourcePrefix?(handle: RunLogHandle, sourceCursor: number): Promise<void>;
@@ -726,6 +737,16 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
   };
 }
 
+/** Fork: PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS. Another value is refused when the store is made, so a typo never changes the interval silently. */
+export function runLogBackgroundFlushMs(env: Record<string, string | undefined> = process.env): number | undefined {
+  const raw = env.PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS?.trim();
+  if (!raw) return undefined;
+  const value = /^[0-9]{1,6}$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!(value >= 1_000 && value <= 30_000))
+    throw new Error("PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS must be a whole number of milliseconds from 1000 to 30000");
+  return value;
+}
+
 let cachedStore: RunLogStore | null = null;
 
 export function getRunLogStore() {
@@ -735,6 +756,7 @@ export function getRunLogStore() {
   const s3 = resolveRunEvidenceStorage();
   const external = s3 ? createObjectRunLogStore({
     provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
+    backgroundFlushMs: runLogBackgroundFlushMs(),
     assertWriterAuthority: async input => {
       if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
       await input.assertWriterAuthority();

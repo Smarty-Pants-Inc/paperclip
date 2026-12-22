@@ -59,6 +59,7 @@ import { issueApprovalService } from "./issue-approvals.js";
 import { approvalService } from "./approvals.js";
 import { getStorageService } from "../storage/index.js";
 import { subscribeCompanyLiveEvents } from "./live-events.js";
+import { watchRunLog } from "./run-log-watch.fork.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { connect as netConnect, type Socket } from "node:net";
 import path from "node:path";
@@ -3794,7 +3795,8 @@ export function buildHostServices(
             if (event.payload.runId === run.id &&
                 ["heartbeat.run.log", "heartbeat.run.event", "heartbeat.run.status"].includes(event.type)) delivery.enqueue(event);
           });
-          const stopDelivery = () => { active = false; delivery.dispose(); unsubscribe(); };
+          const unwatchLog = watchRunLog(companyId, run.id);
+          const stopDelivery = () => { active = false; unwatchLog(); delivery.dispose(); unsubscribe(); };
 
           // Safety-net timeout: if the run never reaches a terminal status,
           // force-cleanup the subscription to prevent unbounded leaks.

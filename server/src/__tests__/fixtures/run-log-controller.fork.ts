@@ -1,0 +1,72 @@
+// Fork-only. A controller process for run-log-background-flush.fork.integration.test.ts. It owns one run the way heartbeat does:
+// the real recorder over the real store and S3 provider, and the real control-plane port, which commits each event before the log
+// gets it. The test drives it over IPC, and can kill it at any moment.
+import { eq } from "drizzle-orm";
+import { createDb, heartbeatRuns } from "@paperclipai/db";
+import { createHeartbeatRunOutput } from "../../services/heartbeat/run-output.js";
+import { formatNativeRunLogEvent } from "../../services/native-runtime/native-run-log-export.js";
+import { PaperclipControlPlanePort } from "../../services/native-runtime/paperclip-control-plane-port.js";
+import { startCrossProcessWork } from "../../services/cross-process-work.js";
+import { getRunLogStore } from "../../services/run-log-store.js";
+import { registerRunLogWatch } from "../../services/run-log-watch.fork.js";
+import { registerCrossProcessLiveEvents } from "../../realtime/cross-process-live-events.js";
+import type { PrpEvent } from "../../vendor/paperclip-runner/index.js";
+
+export type ControllerCommand =
+  | { do: "event"; event: PrpEvent }
+  | { do: "line"; text: string }
+  | { do: "unknown-kind"; text: string; sourceCursor: number }
+  | { do: "stop" }
+  | { do: "finish" };
+
+const { databaseUrl, runId, chat, deaf, binding } = JSON.parse(process.env.RUN_LOG_CONTROLLER!) as {
+  databaseUrl: string; runId: string; chat?: boolean; deaf?: boolean;
+  binding: ConstructorParameters<typeof PaperclipControlPlanePort>[1];
+};
+const db = createDb(databaseUrl);
+await startCrossProcessWork(db, databaseUrl, () => true);
+const live = registerCrossProcessLiveEvents(db);
+await live.ready;
+// A process that cannot hear who watches is the same process without this line.
+if (!deaf) registerRunLogWatch(db);
+
+const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+const store = getRunLogStore();
+const stop = new AbortController();
+const output = createHeartbeatRunOutput(db, {
+  run: run!, runId, issueId: null, runLogStore: store, chat,
+  identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value },
+  secretKeys: new Set(), appendRunEvent: async () => undefined as never,
+  getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+  assertWriterAuthority: async () => undefined,
+  signal: stop.signal,
+});
+const recorder = await output.begin(run!);
+const port = new PaperclipControlPlanePort(db, binding, {
+  onCommittedEvent: (event, cursor) => recorder.onPersistedNativeLog!(cursor, formatNativeRunLogEvent(event)),
+});
+
+async function apply(command: ControllerCommand): Promise<unknown> {
+  switch (command.do) {
+    case "event": return (await port.appendEvent(command.event)).cursor;
+    case "line": return recorder.onLog("stderr", command.text);
+    case "unknown-kind":
+      return void (await store.enqueue!(output.handle!, { stream: "stdout", chunk: command.text, ts: new Date().toISOString(),
+        kind: "added_later", sourceCursor: command.sourceCursor })).committed.catch(() => undefined);
+    case "stop": return stop.abort(new Error("stopped by a person"));
+    case "finish": {
+      const summary = await store.finalize(output.handle!);
+      await db.update(heartbeatRuns).set({ status: "succeeded", logBytes: summary.bytes, logSha256: summary.sha256 }).where(eq(heartbeatRuns.id, runId));
+      await live.stop();
+      return summary;
+    }
+  }
+}
+let queue = Promise.resolve();
+process.on("message", ({ id, command }: { id: number; command: ControllerCommand }) => {
+  queue = queue.then(() => apply(command)).then(
+    result => { process.send!({ id, at: Date.now(), result }); },
+    error => { process.send!({ id, error: String(error) }); });
+});
+process.on("disconnect", () => process.exit(0));
+process.send!({ ready: true });

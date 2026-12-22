@@ -125,11 +125,32 @@ reports incomplete persistence and leaves the final size/digest unknown rather
 than claiming a complete snapshot. The original progress projection remains
 coarsely throttled; concurrent batch completions share a single progress write.
 
+### Runs that nobody watches (fork)
+
+`PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS` lets the log of a run that nobody watches wait longer before it is written. Unset, every log
+keeps the one-second deadline. A record may wait only while all of these hold:
+
+- **Its own database row is committed.** The store knows such records by their kind (`ROW_BACKED_LOG_KINDS`). Recovery can write them
+  again from those rows, in the same process or another. A kind that is not in the list keeps the short deadline, and so does
+  everything that waits with it: runner and adapter diagnostics, span batches, and the output of runs without the native runtime.
+- **Nobody watches the run.** A page names the runs it shows (`live.interests`). The process that holds its connection passes them to
+  the controllers at once and every 10 seconds, over the `run-log-watch` notification topic. A controller forgets a run after 30
+  seconds without that. An older client that names no runs watches every run of its company. A read of a running run's log and a
+  plugin session also count. A chat run counts as watched for its first minute, and a run taken over from another process for 15 seconds.
+- **The process can hear.** If nothing has arrived on the topic for 30 seconds, not even a process's own beat, no log waits.
+
+A batch still goes out at 1 MiB, when somebody starts to watch, on Stop, on shutdown and at the end of the run. One background write
+sends one `heartbeat.run.log` notice, for its last record. A page that opens later sees the gap before that record and reads the log.
+
+**Event rows are the only durable copy of a waiting record.** Code that removes event rows must first check, when it removes them,
+that the run's log is sealed past those rows.
+
 Defaults and fixed safeguards:
 
 | Limit | Value |
 | --- | --- |
 | Dirty batch deadline | 1 second, configurable from 1 ms to 30 seconds |
+| Dirty batch deadline of an unwatched run (fork) | As above, or `PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS`, 1 to 30 seconds |
 | Segment target | 1 MiB |
 | Pending bytes per writer | 8 MiB |
 | Pending run-log bytes per process | 64 MiB |
