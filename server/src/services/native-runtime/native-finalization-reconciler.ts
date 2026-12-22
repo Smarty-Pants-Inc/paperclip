@@ -138,7 +138,9 @@ function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordi
 function refusedWaiterMayEnd(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect, now: Date) {
   return run.runtimeMode === "native" && run.status === "running" && !isNativeRunnerOwnershipHeld(run)
     && run.processPid === null && run.processGroupId === null && !coordinator.resultId
-    && coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT
+    && coordinator.phase === "retryable_failure"
+    // Fork: a start-rule claim that came back before any provider work still waits on the clock of its first wait.
+    && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || carriedStartRuleWait(run, coordinator))
     && !(coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
     && !(coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now);
 }
@@ -262,17 +264,16 @@ export async function claimNativeSessionResumptions(input: {
       };
       // A blocked task's stall notification needs the original admission check again.
       const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator));
-      // Fork: a run that only waited on a warm owner is judged by its own wake's start rule until the wait's bound;
-      // past the bound it ends as before (endRefusedOwnerWaitAtBound), its messages back in line.
+      // Fork: a run that only waited on a warm owner, or whose start-rule claim came back before any provider work, is
+      // judged by its own wake's start rule until the first named wait's bound; past the bound it ends as before
+      // (endRefusedOwnerWaitAtBound), its messages back in line.
       const waitSince = Date.parse(String(record(record(coordinator.failureDetail).waitingForOwner).since ?? ""));
-      // A claim handed back before any provider work has no end at the bound here, so the rule judges it at any time; its
-      // next attempt's owner wait ends it at the bound.
-      const ownerWaiter = carriedStartRuleWait(run, coordinator) || (isRefusedWarmOwnerWaiter(run, coordinator)
-        && !(Number.isFinite(waitSince) && now.getTime() - waitSince >= WARM_OWNER_HANDOVER_TIMEOUT_MS));
+      const onlyWaited = isRefusedWarmOwnerWaiter(run, coordinator) || carriedStartRuleWait(run, coordinator);
+      const ownerWaiter = onlyWaited && !(Number.isFinite(waitSince) && now.getTime() - waitSince >= WARM_OWNER_HANDOVER_TIMEOUT_MS);
       if (!recheckStall && !ownerWaiter && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         refusedBy = "task_status";
         if (await endRefusedWaiterAtBound()) return false;
-        waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
+        waiterRefused = onlyWaited;
         return false;
       }
       const row = { run, coordinator };
@@ -323,7 +324,7 @@ export async function claimNativeSessionResumptions(input: {
         // keeps its own revalidation and its own end when obsolete.
         if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status")
           && await endRefusedWaiterAtBound()) return false;
-        waiterRefused = recheckStall || ownerWaiter || isRefusedWarmOwnerWaiter(run, coordinator);
+        waiterRefused = recheckStall || onlyWaited;
         return false;
       }
       const { agent } = admission;

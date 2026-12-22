@@ -10,8 +10,9 @@ import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { REFUSED_WAITER_ENDED_AT_BOUND } from "./refused-waiter-end-receipt.js";
 import { handBackRefusedWaiterMessages } from "./refused-waiter-handback.js";
-import { giveBackRefusedWaiterBox, START_RULE_WAKE_KEY } from "./native-owner-waiter-start.fork.js";
+import { carriedStartRuleWait, didNoProviderWork, giveBackRefusedWaiterBox, START_RULE_WAKE_KEY } from "./native-owner-waiter-start.fork.js";
 import { warmSessionOwnerClosed } from "./native-restart-recovery.js";
+import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -110,11 +111,11 @@ const WARM_OWNER_WEDGED_WINDOW_MS = 60 * 60_000;
 /** The run stopped waiting on a warm owner that did not hand its session over; it ends before any provider turn. */
 export class NativeWarmOwnerHandoverTimeoutError extends Error {
   readonly code = NATIVE_WARM_OWNER_HANDOVER_TIMEOUT;
-  // Fork: `refusedBy` set = the holder had released the session; the wait ended because the task did not admit the run.
+  // Fork: `refusedBy` set = the holder had released the session; it names what kept the run from going on.
   constructor(readonly owner: NativeRetainedOwnerWait, readonly waitedSeconds: number, readonly refusedBy?: string) {
     super(refusedBy === undefined
       ? `${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}: the controller holding this session did not hand it over in ${waitedSeconds} s`
-      : `${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}: the session was free, but the task did not let this run go on (${refusedBy}) in ${waitedSeconds} s`);
+      : `${NATIVE_WARM_OWNER_HANDOVER_TIMEOUT}: the session was free, but this run could not go on (${refusedBy}) in ${waitedSeconds} s`);
     this.name = "NativeWarmOwnerHandoverTimeoutError";
   }
 }
@@ -211,14 +212,8 @@ export async function deferNativeControllerRecovery(db: Db, input: {
       ? priorWait.since : new Date(clock.now).toISOString();
     const waitedMs = new Date(clock.now).getTime() - Date.parse(waitingSince);
     if (input.waitingForOwner && waitedMs >= WARM_OWNER_HANDOVER_TIMEOUT_MS) {
-      const ended = await endOwnerWaitAtBound(tx, { ...input, waitingForOwner: input.waitingForOwner, run, waitingSince, waitedMs, now: clock.now });
-      // Fork: a claim the start rule admitted can be on a blocked task, which nothing continues: its messages go back in line.
-      if (run.wakeupRequestId && resumeClaim?.[START_RULE_WAKE_KEY] === run.wakeupRequestId) {
-        await handBackRefusedWaiterMessages(tx as unknown as Db, { run, issueId: input.issueId });
-        await tx.update(nativeRunFinalizations).set({ failureDetail: sql`${nativeRunFinalizations.failureDetail}
-          || ${JSON.stringify({ [REFUSED_WAITER_ENDED_AT_BOUND]: true })}::jsonb` }).where(eq(nativeRunFinalizations.runId, input.runId));
-      }
-      return ended;
+      return endClaimedOwnerWaitAtBound(tx, { ...input, waitingForOwner: input.waitingForOwner, run, waitingSince, waitedMs, now: clock.now,
+        stoppedBy: NATIVE_RETAINED_OWNER_WAIT }, resumeClaim);
     }
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
@@ -256,13 +251,15 @@ const RECORDED_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellation
 export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
   run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect; now: Date;
   /** Fork: the check that refused the claim, said instead of blaming a holder that had released the session. */
-  refusedBy?: string;
+  refusedBy: string;
 }): Promise<typeof heartbeatRuns.$inferSelect | null> {
   const { run, coordinator, now } = input;
   const wait = record(record(coordinator.failureDetail).waitingForOwner);
   const since = typeof wait.since === "string" ? Date.parse(wait.since) : Number.NaN;
+  // Fork: a start-rule claim that came back before any provider work keeps the wait it first named, and its bound.
+  const cameBack = carriedStartRuleWait(run, coordinator);
   if (run.status !== "running" || coordinator.phase !== "retryable_failure" || coordinator.resultId
-    || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || typeof wait.runId !== "string"
+    || !(coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || cameBack) || typeof wait.runId !== "string"
     || typeof wait.controllerBootId !== "string" || !Number.isFinite(since)) return null;
   // A Stop or cancellation recorded on the locked run, pending or settled, is left to settle its own way: run control
   // commits a person's Stop fence before it dispatches the cancellation, and an end here in that gap would take the
@@ -280,11 +277,14 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.completed"]))).limit(1);
   if (authority || result || turn || (await nativeSessionProviderEvidence(tx as unknown as Db, [run.id])).size) return null;
-  // Fork: only the holder's own record that it closed this session counts as released; anything else keeps the old words.
-  const [holder] = await tx.select({ controllerBootId: nativeRunFinalizations.controllerBootId, failureDetail: nativeRunFinalizations.failureDetail })
-    .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, wait.runId)));
-  const released = Boolean(holder && holder.controllerBootId === wait.controllerBootId && warmSessionOwnerClosed(holder));
-  const timeout = await endOwnerWaitAtBound(tx, { ...(released ? { refusedBy: input.refusedBy ?? "not_admitted" } : {}),
+  // Fork: a claim that came back proves again, under these locks, that it holds the task and started nothing of its own.
+  if (cameBack) {
+    const [task] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
+      .where(and(eq(issues.companyId, run.companyId), eq(issues.id, coordinator.issueId)));
+    if (task?.executionRunId !== run.id || run.processStartedAt || run.sessionIdAfter || nativeRunHasStopRequest(run.resultJson)
+      || !await didNoProviderWork(tx as unknown as Db, run)) return null;
+  }
+  const timeout = await endOwnerWaitAtBound(tx, { stoppedBy: cameBack && coordinator.failureCode ? coordinator.failureCode : input.refusedBy,
     companyId: run.companyId, agentId: run.agentId, issueId: coordinator.issueId,
     runId: run.id, waitingForOwner: { runId: wait.runId, controllerBootId: wait.controllerBootId }, run,
     waitingSince: wait.since as string, waitedMs, now });
@@ -314,6 +314,26 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   return ended;
 }
 
+type OwnerWaitAtBound = Parameters<typeof endOwnerWaitAtBound>[1];
+
+/**
+ * Fork: the end at the bound of an attempt that holds its claim. A claim the start rule admitted can be on a blocked
+ * task, which nothing continues, so its messages go back in line here, once, whichever of its waits met the bound.
+ */
+async function endClaimedOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: OwnerWaitAtBound,
+  resumeClaim: Record<string, unknown> | null) {
+  const { run } = input;
+  const timeout = await endOwnerWaitAtBound(tx, input);
+  if (run.wakeupRequestId && resumeClaim?.[START_RULE_WAKE_KEY] === run.wakeupRequestId) {
+    await handBackRefusedWaiterMessages(tx as unknown as Db, { run, issueId: input.issueId });
+    await tx.update(nativeRunFinalizations).set({ failureDetail: sql`${nativeRunFinalizations.failureDetail}
+      || ${JSON.stringify({ [REFUSED_WAITER_ENDED_AT_BOUND]: true })}::jsonb` }).where(and(
+      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
+      eq(nativeRunFinalizations.runId, input.runId)));
+  }
+  return timeout;
+}
+
 /**
  * Ends a run's wait on a warm owner that did not hand its session over within the bound: the run ends before any
  * provider turn, so the task keeps its session and its continuation resumes it. The owner is left to a person.
@@ -321,14 +341,23 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
  */
 async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
   companyId: string; agentId: string; issueId: string; runId: string; waitingForOwner: NativeRetainedOwnerWait;
-  run: typeof heartbeatRuns.$inferSelect; waitingSince: string; waitedMs: number; now: Date | string; refusedBy?: string;
+  run: typeof heartbeatRuns.$inferSelect; waitingSince: string; waitedMs: number; now: Date | string;
+  /** Fork: what kept the run from going on, said when the holder had released the session. */
+  stoppedBy: string;
 }): Promise<NativeWarmOwnerHandoverTimeoutError> {
   const { run, waitingSince, waitedMs } = input;
+  // Fork: read here, for every end at the bound. Only the holder's own record that it closed this session counts as
+  // released; anything else keeps the words that name the holder, and counts toward a wedged one.
+  const [holder] = await tx.select({ controllerBootId: nativeRunFinalizations.controllerBootId, failureDetail: nativeRunFinalizations.failureDetail })
+    .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, input.companyId),
+      eq(nativeRunFinalizations.issueId, input.issueId), eq(nativeRunFinalizations.runId, input.waitingForOwner.runId)));
+  const refusedBy = holder && holder.controllerBootId === input.waitingForOwner.controllerBootId && warmSessionOwnerClosed(holder)
+    ? input.stoppedBy : undefined;
   const clock = { now: input.now };
   // The owner was asked on every re-check and did not hand the session over. Stop waiting: the run ends before
   // any provider turn, so the task keeps its session and its continuation resumes it. The owner is left to a
   // person (Stop on its run); it is never abandoned here, which could lose the turns it holds unsaved.
-  const timeout = new NativeWarmOwnerHandoverTimeoutError(input.waitingForOwner, Math.floor(waitedMs / 1000), input.refusedBy);
+  const timeout = new NativeWarmOwnerHandoverTimeoutError(input.waitingForOwner, Math.floor(waitedMs / 1000), refusedBy);
   const owner = { runId: input.waitingForOwner.runId, controllerBootId: input.waitingForOwner.controllerBootId };
   await tx.update(nativeRunFinalizations).set({
     phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, nextAttemptAt: null,
@@ -338,21 +367,22 @@ async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[
       providerSessionEstablished: false, providerEventsExist: false,
       waitingForOwner: { ...owner, since: waitingSince }, waitedSeconds: timeout.waitedSeconds },
     updatedAt: new Date(),
-  }).where(eq(nativeRunFinalizations.runId, input.runId));
+  }).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
+    eq(nativeRunFinalizations.runId, input.runId)));
   await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
-    .where(eq(heartbeatRuns.id, input.runId));
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: "lifecycle", stream: "system", level: "error",
-    message: input.refusedBy === undefined
+    message: refusedBy === undefined
       ? `native continuation stopped waiting: the controller holding this session did not hand it over in ${
         timeout.waitedSeconds} s; the task keeps its session`
-      : `native continuation stopped waiting: the session was free, but the task did not let this run go on (${
-        input.refusedBy}) in ${timeout.waitedSeconds} s; the task keeps its session`,
+      : `native continuation stopped waiting: the session was free, but this run could not go on (${
+        refusedBy}) in ${timeout.waitedSeconds} s; the task keeps its session`,
     payload: { code: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT, retryReasonCode: NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
       ownerRunId: owner.runId, ownerControllerBootId: owner.controllerBootId, waitedSeconds: timeout.waitedSeconds,
-      ...(input.refusedBy === undefined ? {} : { ownerReleased: true, refusedBy: input.refusedBy }) } });
+      ...(refusedBy === undefined ? {} : { ownerReleased: true, refusedBy }) } });
   // Fork: a holder that had released is not wedged.
-  if (input.refusedBy !== undefined) return timeout;
+  if (refusedBy !== undefined) return timeout;
   // Repeated timeouts on one task within the hour name the owner once, for whoever watches for a wedged controller.
   const since = new Date(new Date(clock.now).getTime() - WARM_OWNER_WEDGED_WINDOW_MS);
   const recent = await tx.select({ code: sql<string>`${heartbeatRunEvents.payload}->>'code'`,
@@ -423,9 +453,10 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
     const waitedMs = new Date(clock.now).getTime() - claimedSince;
     if (claimedWait && typeof claimedWait.runId === "string" && typeof claimedWait.controllerBootId === "string"
       && Number.isFinite(claimedSince) && waitedMs >= WARM_OWNER_HANDOVER_TIMEOUT_MS) {
-      endedAtBound(await endOwnerWaitAtBound(tx, { companyId: input.companyId, agentId: run.agentId, issueId: current.issueId,
+      endedAtBound(await endClaimedOwnerWaitAtBound(tx, { companyId: input.companyId, agentId: run.agentId, issueId: current.issueId,
         runId: input.runId, waitingForOwner: { runId: claimedWait.runId, controllerBootId: claimedWait.controllerBootId },
-        run, waitingSince: claimedWait.since as string, waitedMs, now: clock.now }));
+        run, waitingSince: claimedWait.since as string, waitedMs, now: clock.now, stoppedBy: NATIVE_AGENT_DIRECTORY_BUSY_WAIT },
+      currentSameRunResumeClaim(owner)));
       return "refused";
     }
     if (deferrals >= input.maxDeferrals) return "refused";

@@ -14,6 +14,7 @@ import { startsPastOpenDependency } from "../heartbeat/queued-dependency-start.f
 import { issueService } from "../issues.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { requestedRunCancellation } from "../run-cancellation.js";
+import { isBorrowedReusableSandboxLease } from "../sandbox-creation-operations.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { settleNativeTerminalWake } from "./native-run-projection.js";
@@ -81,7 +82,8 @@ export async function readOwnerWaiterStart(tx: Db, task: Task, run: Run, owner: 
   return decision.stale ? { starts: false, again, code: decision.errorCode, reason: decision.reason } : { starts: true };
 }
 
-async function didNoProviderWork(tx: Db, run: Run): Promise<boolean> {
+/** No journal, result, turn, launch or provider event of its own. */
+export async function didNoProviderWork(tx: Db, run: Run): Promise<boolean> {
   const [journal] = await tx.select({ id: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
     .where(and(eq(nativeRunnerCheckpoints.companyId, run.companyId), eq(nativeRunnerCheckpoints.runId, run.id))).limit(1);
   const [result] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults)
@@ -108,7 +110,8 @@ export async function settleRefusedOwnerWaiter(tx: Db, run: Run, issueId: string
     failureDetail: { originalFailureCode: NATIVE_RETAINED_OWNER_WAIT, message: reason, providerEventsExist: false,
       providerSessionEstablished: false, [REFUSED_WAITER_ENDED_AT_BOUND]: true },
     leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, updatedAt: now,
-  }).where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)));
+  }).where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
+    eq(nativeRunFinalizations.runId, run.id)));
   const [ended] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now, error: reason, errorCode: code,
     nativePhase: "terminal_failure", nativePhaseUpdatedAt: now,
     resultJson: { ...run.resultJson, stopReason: code, cancellation: requestedRunCancellation({}, reason) },
@@ -128,21 +131,23 @@ export async function settleRefusedOwnerWaiter(tx: Db, run: Run, issueId: string
 }
 
 /**
- * A refused waiter ends in the database, with no executor to give its box back. Leave the ordinary release owed on each
- * of its leases, due now: the lease sweep stops and keeps the box (never destroys it: it can be the session's own box),
- * instead of finding an ended run's lease later.
+ * A refused waiter ends in the database, with no executor to give its box back, so the lease sweep is told now. The
+ * session's own box is asked to be stopped and kept: a reusable box that this run resumed and did not make. It was being
+ * kept before the run took it, so this keeps nothing new, and it ends as every reusable box does. Any other lease (one
+ * that cannot be reused, or a box this run made, which holds no session) is left to the ordinary cleanup.
  */
 export async function giveBackRefusedWaiterBox(tx: Db, run: Pick<Run, "id" | "companyId">, now: Date): Promise<void> {
-  const leases = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-    eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id), eq(environmentLeases.status, "active"),
-    sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${LEASE_RELEASE_DEFERRAL_KEY})`));
+  // Asked of the write as well as the read: a release another pass has recorded since is that pass's decision.
+  const undecided = and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
+    eq(environmentLeases.status, "active"), sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${LEASE_RELEASE_DEFERRAL_KEY})`);
+  const leases = await tx.select().from(environmentLeases).where(undecided);
   const owed: LeaseReleaseDeferral = { reason: "refused_owner_waiter", attempts: 0, retryAt: now.toISOString(),
     failingSince: now.toISOString(), providerResourceDisposition: "stop_and_retain" };
   for (const lease of leases) {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.orphanActiveLeases, JSON.stringify({ companyId: run.companyId, runId: run.id, leaseId: lease.id }));
+    if (record(lease.metadata?.sandboxLeaseAcquisition).outcome !== "resumed" || !await isBorrowedReusableSandboxLease(tx, lease)) continue;
     await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
-      || ${JSON.stringify({ [LEASE_RELEASE_DEFERRAL_KEY]: owed })}::jsonb` })
-      .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "active")));
+      || ${JSON.stringify({ [LEASE_RELEASE_DEFERRAL_KEY]: owed })}::jsonb` }).where(and(eq(environmentLeases.id, lease.id), undecided));
   }
 }
 

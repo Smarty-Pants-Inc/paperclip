@@ -78,9 +78,10 @@ export async function admitNativeSessionResumptionAgent(db: Db, input: NativeSes
   if (issue.assigneeAgentId !== run.agentId && !await getNativeReviewAssignment(db, {
     companyId: run.companyId, issueId: issue.id, agentId: run.agentId, contextSnapshot: run.contextSnapshot,
   })) {
-    // Fork: a wake its start rule refuses now that the task is another agent's ends; one it admits keeps the strict refusal.
+    // Fork: a wake its start rule admits keeps the strict refusal. One it refuses goes on through the checks below, so a
+    // pause, another run and a Stop still win over the end that refusal brings.
     const start = await readWaiter();
-    return { refused: "agent_not_assignee", ...(start && !start.starts ? { start } : {}) };
+    if (!start || start.starts) return { refused: "agent_not_assignee" };
   }
   if (await isAutomaticRecoverySuppressedByPauseHold(db, run.companyId, issue.id)) return { refused: "pause_hold" };
   // Fork: the start rule read above covers the dependencies too.
