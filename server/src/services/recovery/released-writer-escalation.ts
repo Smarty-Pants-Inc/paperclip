@@ -4,6 +4,7 @@ import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
+import { savedCopyTransaction, type SavedCopyAnswers } from "../remote-workspace-saved-copy.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { deliverPendingRecoveryWakes, invalidatePendingRecoveryWakeCache, type PendingRecoveryWake, type RehomeWakeup } from "./legacy-workspace-rehome.js";
@@ -60,7 +61,7 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
     for (const candidate of candidates) {
       let settled: Awaited<ReturnType<typeof continueOne>>;
       try {
-        settled = await db.transaction(tx => continueOne(tx as unknown as Db, candidate));
+        settled = await savedCopyTransaction(db, (tx, savedCopies) => continueOne(tx as unknown as Db, candidate, savedCopies));
       } catch (error) {
         logger.warn({ err: error, issueId: candidate.issueId }, "Task held by an earlier writer stays blocked until the next sweep");
         continue;
@@ -76,7 +77,7 @@ export async function continueTasksAfterWorkspaceWriterReleased(db: Db, wake: Re
   return { continued, nextWakeRetryAt };
 }
 
-async function continueOne(tx: Db, input: { actionId: string; companyId: string; issueId: string }) {
+async function continueOne(tx: Db, input: { actionId: string; companyId: string; issueId: string }, savedCopies: SavedCopyAnswers | null) {
   // Lock order: task, then recovery action.
   const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
   const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
@@ -123,7 +124,7 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
     .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, issue.executionWorkspaceId))).for("update");
   let authority = workspace ? readRemoteWorkspaceAuthority(workspace.metadata) : null;
   if (workspace && authority?.dirty && authority.writerRunId) {
-    const released = await releaseSupersededRemoteWorkspaceWriter(tx, { workspace, authority });
+    const released = await releaseSupersededRemoteWorkspaceWriter(tx, { workspace, authority, savedCopies });
     if (released) authority = released.authority;
   }
   if (!authority || (await readRemoteWorkspaceWriterHold(tx, { companyId: input.companyId, authority })).kind !== "free") return null;

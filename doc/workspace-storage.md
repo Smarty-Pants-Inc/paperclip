@@ -513,6 +513,44 @@ pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
 
+A committed row does not prove that its object is still there. Before anything
+that could be the last other copy is given up, the server checks that the
+workspace's current save can be read back: its key opens, and the stored object
+has the recorded size and the store's own tag from the upload (`storedEtag`). An
+object with another tag is read in full once, and then its new tag is recorded.
+Saves from before the tag was recorded, and stores that report no tag, are
+compared by size: a damaged object of the same size is not noticed there.
+`remote-workspace-saved-copy.ts` owns the check.
+It runs before a sandbox is destroyed, a workspace that still has a sandbox is
+closed, an unavailable sandbox is replaced, unsaved files are set aside, or an
+unchanged save is confirmed. The cleanup of older saves has its own, stricter
+check of the successor, described above. The answers here are three:
+
+- *there*: go on.
+- *gone*: keep what is left. A sandbox is stopped and kept, and the workspace's
+  next run in it saves everything again.
+- *unknown* (the store can't answer now): keep what is left and ask again later.
+  The destroy counts as failed, so the pending-cleanup sweep retries it. A start
+  is different: it gives nothing up, so it waits 5 seconds at most and goes on.
+
+A kept sandbox has a hold, `metadata.savedCopyHold`, on its lease. It bounds the
+cost: the store is asked again once a day for a lost save, and after 15 minutes
+when it did not answer. When the save can be read again, the normal cleanup goes
+on. After seven days (`decideBy`) without that, the ownership report writes a
+`recovery.invariant_violation` activity of the kind `environment_saved_copy_hold`,
+for an operator to decide: continue the task so that it saves again, restore the
+object, or delete the environment with its sandboxes. The date alone never deletes
+anything.
+
+The store is asked outside database transactions. A decision made under locks
+rolls back, asks, and runs again with the answer; inside, it only compares the
+rows. Deleting an environment with its sandboxes is a person's explicit choice
+to discard them, so that path does not run the check. Work that runs inside
+another owner's transaction, such as a fresh continuation or the preservation of
+a failed run, can't ask the store. It may still hand a workspace on or set its
+files aside, because that destroys nothing: the sandbox stays, and is checked
+before it is destroyed.
+
 Configure retention at startup on every controller (or the combined server),
 not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
 `on`, `dry-run` (log the company and snapshot IDs it would claim,

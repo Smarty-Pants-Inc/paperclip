@@ -21,6 +21,7 @@ import { continueTasksAfterWorkspaceWriterReleased, RELEASED_WORKSPACE_WRITER_OU
   from "../services/recovery/released-writer-escalation.js";
 import { recoveryActionSweepCondition } from "../services/recovery/blocker-stall-wakeups.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { committedWorkspaceSave } from "./helpers/committed-workspace-save.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -85,9 +86,10 @@ describePostgres("a task stranded behind its own workspace's ended writer", () =
     await db.insert(heartbeatRuns).values({ id: writerRunId, companyId, agentId, issueId: task.id, nativeIssueId: task.id,
       runtimeMode: "native", status: "failed", errorCode: "native_finalization_superseded",
       createdAt: new Date(base - 4 * hour), finishedAt: new Date(base), contextSnapshot: { issueId: task.id } });
-    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: task.id, name: "Task workspace",
+    const workspaceId = randomUUID(), snapshotId = await committedWorkspaceSave(db, { companyId, workspaceId });
+    const [workspace] = await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: task.id, name: "Task workspace",
       mode: "isolated_workspace", strategyType: "project_primary", status: "active", providerType: "cloud_sandbox",
-      metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 3, snapshotId: randomUUID(),
+      metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 3, snapshotId,
         source: { kind: "empty" }, writerRunId, dirty: true, location: null } } }).returning();
     await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, task.id));
     // Its queued runs failed setup on that hold, the last one finishing at 16:00:52.
@@ -396,10 +398,11 @@ describePostgres("a task stranded behind its own workspace's ended writer", () =
     const [environment] = await db.insert(environments).values({ name: `Reservation ${randomUUID()}`, driver: "sandbox", config: {} }).returning();
     const [task] = await db.insert(issues).values({ companyId: company!.id, projectId: project!.id,
       projectWorkspaceId: source!.id, title: "Continue saved work", status: "todo", assigneeAgentId: agent!.id }).returning();
-    const snapshotId = randomUUID();
+    const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(home, company!.id))), provider: "s3" as const };
+    const workspaceId = randomUUID(), snapshotId = await committedWorkspaceSave(db, { companyId: company!.id, workspaceId }, storage);
     const authority = { schema: "paperclip.remote-workspace.v1" as const, epoch: 3, snapshotId,
       source: { kind: "empty" as const }, location: null, writerRunId: null, dirty: false };
-    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: company!.id, sourceIssueId: task!.id,
+    const [workspace] = await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: company!.id, sourceIssueId: task!.id,
       projectId: project!.id, projectWorkspaceId: source!.id, name: "Task files", mode: "isolated_workspace",
       strategyType: "project_primary", providerType: "cloud_sandbox", cwd: `/workspaces/${randomUUID()}`,
       metadata: { remoteWorkspace: authority } }).returning();
@@ -407,7 +410,6 @@ describePostgres("a task stranded behind its own workspace's ended writer", () =
       executionWorkspaceSettings: { mode: "isolated_workspace" } }).where(eq(issues.id, task!.id));
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company!.id, agentId: agent!.id,
       issueId: task!.id, status: "running", runtimeMode: "legacy" }).returning();
-    const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(home, company!.id))), provider: "s3" as const };
     const input = { db, storage, companyId: company!.id, issueId: task!.id, runId: run!.id, agentId: agent!.id,
       environmentId: environment!.id, projectId: project!.id, projectWorkspaceId: source!.id,
       existingWorkspaceId: workspace!.id, source: authority.source };

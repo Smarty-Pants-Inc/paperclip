@@ -29,6 +29,16 @@ export function recordStorageFailure(error: unknown, diagnostics: StorageFailure
   recorded.set(error, Object.freeze({ ...diagnostics }));
 }
 
+/** A short code for a log line. The error itself can carry an object key, a path or a provider's own text. */
+export function storageErrorCode(error: unknown): string {
+  const storage = storageFailureDiagnosticsFor(error);
+  if (storage) return storage.errorCode;
+  const code = error instanceof Error
+    ? Object.getOwnPropertyDescriptor(error, "code")?.value ?? Object.getOwnPropertyDescriptor(error, "name")?.value
+    : undefined;
+  return typeof code === "string" && /^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(code) ? code : "unknown";
+}
+
 export function storageFailureDiagnosticsFor(error: unknown): Readonly<StorageFailureDiagnostics> | null {
   if (!error || typeof error !== "object") return null;
   return recorded.get(error) ?? null;

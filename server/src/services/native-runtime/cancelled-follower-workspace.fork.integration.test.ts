@@ -46,6 +46,7 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
   beforeEach(async () => {
     vi.stubEnv("DATABASE_URL", databaseUrl); vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
     root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "pc-cancelled-follower-")));
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", path.join(root, "objects"));
     storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(root, "objects"))), provider: "s3" };
     ids = Object.fromEntries(["company", "agent", "issue", "run", "environment", "lease"].map(key => [key, randomUUID()])) as typeof ids;
     await db.insert(companies).values({ id: ids.company, name: "Cancelled follower proof", issuePrefix: "CFP" });

@@ -9,9 +9,10 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
-import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasNativeWorkspaceExportResume, readNativeWorkspaceExportResume, settleNativeWorkspaceExportResume } from "./native-runtime/native-workspace-export-resume.js";
 import type { SandboxAbsenceProof } from "./sandbox-absence-proof.js";
+import { SAVED_COPY_HOLD_KEY, type SavedCopyHold } from "./remote-workspace-saved-copy-hold.js";
 
 type Lease = Pick<typeof environmentLeases.$inferSelect,
   "id" | "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId" | "metadata">;
@@ -228,6 +229,51 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
     condition,
   )).returning(), { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
   return updated ?? null;
+}
+
+/** Whether this stop stands in for a refused destroy, so its receipt removes nothing. */
+export function stopReplacesRefusedDestroy(lease: Pick<Lease, "metadata">): boolean {
+  const intent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as { warmSessionBackupOwed?: unknown; workspaceSaveUnreadable?: unknown } | undefined;
+  return intent?.warmSessionBackupOwed === true || intent?.workspaceSaveUnreadable === true;
+}
+
+/** A destroy refused because the save of a workspace on the sandbox can't be read
+ * back: stop and keep the sandbox, with the hold that says so. Any sandbox that has
+ * no confirmed stop yet is stopped, so that keeping it costs its disk only. The
+ * retained-orphan settlement asks for the save again and destroys it when it can. */
+export async function prepareUnreadableSaveSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
+  options: { claimAttemptId?: unknown; hold: SavedCopyHold }) {
+  if (!lease.heartbeatRunId || !lease.providerLeaseId || lease.status === "expired" || readStopOnlyCleanup(lease)
+    || (lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return null;
+  const inFlight = lease.metadata?.pendingCleanupInFlight === true;
+  const claimed = lease.status === "pending_cleanup" && inFlight && typeof options.claimAttemptId === "string"
+    && lease.metadata?.pendingCleanupAttemptId === options.claimAttemptId;
+  if (!claimed && (inFlight || lease.status === "pending_cleanup")) return null;
+  const metadata = { [SAVED_COPY_HOLD_KEY]: options.hold,
+    ...(lease.leasePolicy === "ephemeral" ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { workspaceSaveUnreadable: true,
+      runId: lease.heartbeatRunId, recoveredAt: options.hold.since } } : {}) };
+  // The sandbox was stopped already and only queued to be destroyed. Take the queued destroy back, with the stop receipt
+  // that it carried: the marker of a queued destroy would hide the sandbox from every later check.
+  if (claimed && hasRecoveredCleanupStopReceipt(lease)) {
+    const { stopReceipt } = lease.metadata!.workspaceRecoveryCleanup as { stopReceipt: unknown };
+    const [held] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+      status: "released", cleanupStatus: "success", failureReason: null, updatedAt: new Date(),
+      metadata: sql`(${environmentLeases.metadata} - 'workspaceRecoveryCleanup') || ${JSON.stringify({ ...metadata,
+        remoteExecutionTermination: stopReceipt, pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0 })}::jsonb`,
+    }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.status, "pending_cleanup"),
+      sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`)).returning(),
+    { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
+    return held ?? null;
+  }
+  if (hasRemoteTerminationReceipt(lease)) {
+    const [held] = await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(metadata)}::jsonb` })
+      .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.status, lease.status),
+        sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`)).returning();
+    return held ?? null;
+  }
+  return prepareStopAndRetain(db, lease, lease.status, { workspaceSaveUnreadable: true }, { leasePolicy: lease.leasePolicy, metadata },
+    sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
+      AND ${heartbeatRuns.companyId} = ${environmentLeases.companyId} AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running'))`);
 }
 
 /** A destroy refused because a warm session on the sandbox has no newer backup:
