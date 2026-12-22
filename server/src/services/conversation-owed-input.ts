@@ -85,6 +85,9 @@ function personRequestedAfter() {
  * receipts: settling the steer must not revive unrelated older comments. */
 export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: string, issueIds: string[], through?: Date, only?: string) {
   if (!issueIds.length) return new Map<string, { commentId: string; createdAt: Date; deliveryOwner: boolean }>();
+  const openedRun = sql`(answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+    or coalesce(jsonb_typeof(answer_run.context_snapshot->'carriedQuestionCommentIds') = 'array'
+      and answer_run.context_snapshot->'carriedQuestionCommentIds' ? person.id::text, false))`;
   const rows = await db.select({ issueId: issues.id, deliveryOwner: committedDeliveryOwner(),
     input: sql<{ id: string; createdAt: string; awaitingFirstWake: boolean } | null>`(select jsonb_build_object(
       'id', person.id, 'createdAt', person.created_at,
@@ -133,7 +136,7 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and (case
               -- The run's later presentation or receipts can be for the steer alone. Keep the opening's
               -- own reply from before the first ACK, unless that reply has its own exact attribution.
-              when answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+              when ${openedRun}
                 and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
                 and (reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
                   from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
@@ -166,19 +169,15 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
                 where receipt.value->>'commentId' = reply.id::text and receipt.value->'questionCommentIds' ? person.id::text)
               else ((not coalesce(answer_run.result_json ? 'presentationDecision', false)
                 or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text)
-                -- A reply after a steer cannot be credited to every message that run received.
-                -- An opening already answered before the steer keeps its original credit. So does a message the run
-                -- carried in (an earlier turn's input it was handed, carriedQuestionCommentIds).
-                and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
-                    then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
-                  where ack.value->>'status' = 'acknowledged' and (ack.key = person.id::text
-                    or ((answer_run.context_snapshot->>'wakeCommentId' = person.id::text
-                        or coalesce(jsonb_typeof(answer_run.context_snapshot->'carriedQuestionCommentIds') = 'array'
-                          and answer_run.context_snapshot->'carriedQuestionCommentIds' ? person.id::text, false))
-                      and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))
-                  and not ${steeredReplyCoversSql({ companyId: sql`answer_run.company_id`, issueId: sql`person.issue_id`,
+                -- A reply after a steer cannot be credited to every message that run received. A message that opened the
+                -- run keeps an earlier reply's credit, or one joint answer's, whatever another steer still owes.
+                and coalesce((select bool_or(${steeredReplyCoversSql({ companyId: sql`answer_run.company_id`, issueId: sql`person.issue_id`,
                     runId: sql`answer_run.id`, agentId: sql`issues.conversation_agent_id`, commentId: sql`ack.key`,
                     answerId: sql`person.id::text`, ackAt: sql`(ack.value->>'acknowledgedAt')::timestamptz` })})
+                  from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                    then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
+                  where ack.value->>'status' = 'acknowledged' and (ack.key = person.id::text
+                    or (${openedRun} and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))), true)
                 and (answer_run.id is null or ${runReceived(sql`person.id::text`)}
                   or (not ${runReceived(null)} and ${personRequestedAfter()}))) end)
             ${only ? sql`and not coalesce(answer_run.status = 'failed'
