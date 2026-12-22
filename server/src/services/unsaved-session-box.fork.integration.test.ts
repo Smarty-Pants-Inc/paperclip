@@ -1,0 +1,234 @@
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, companies, controllerInstances, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns,
+  issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+import { LEASE_RELEASE_DEFERRAL_KEY, type LeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
+import { environmentRuntimeService } from "./environment-runtime.js";
+import { environmentService } from "./environments.js";
+import { heartbeatService } from "./heartbeat.js";
+import { recordWarmSessionOwnerClosed } from "./native-runtime/native-restart-recovery.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "./recovery/ownership-invariant-report.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { releaseBoxHeldForOwner } from "./unsaved-session-box.fork.js";
+import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
+
+const suite = (await getEmbeddedPostgresTestSupport()).supported ? describe : describe.skip;
+const MINUTE = 60_000;
+
+// A run finished and left its session warm on a sandbox. The next run borrowed the sandbox, waited for that session
+// and was stopped before it started a Runner. The sandbox's newest row is the stopped run's; the only copy of the
+// session is on its disk. Real database, services and built-in sandbox provider; no part of the server is replaced.
+suite("a sandbox that holds an earlier run's unsaved session", () => {
+  let db!: ReturnType<typeof createDb>;
+  let temporary!: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  const companyId = randomUUID(), agentId = randomUUID(), environmentId = randomUUID();
+
+  beforeAll(async () => {
+    temporary = await startEmbeddedPostgresTestDatabase("unsaved-session-box-");
+    db = createDb(temporary.connectionString);
+    await db.insert(companies).values({ id: companyId, name: "Kept", issuePrefix: "KEP", requireBoardApprovalForNewAgents: false });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+    await db.insert(environments).values({ id: environmentId, name: "Sandbox", driver: "sandbox", status: "active",
+      config: { provider: "fake", image: "ubuntu:24.04", reuseLease: true } });
+  }, 60_000);
+  afterAll(async () => { await temporary?.cleanup(); });
+
+  const workspace = async () => (await db.insert(executionWorkspaces).values({ companyId, mode: "isolated_workspace",
+    strategyType: "remote_sandbox", name: "Task folder" }).returning({ id: executionWorkspaces.id }))[0]!.id;
+  const row = async (id: string) => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]!;
+  const boxState = async (id: string) => ((await row(id)).metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state;
+
+  async function run(issueId: string, at: number, input: { status: string; started: boolean; controllerBootId?: string }) {
+    const id = randomUUID();
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, nativeIssueId: issueId, invocationSource: "on_demand",
+      status: input.status, runtimeMode: "native", nativeSessionId: issueId, startedAt: new Date(at), createdAt: new Date(at),
+      finishedAt: input.status === "running" ? null : new Date(at + 20_000) });
+    if (input.started) await db.insert(heartbeatRunEvents).values({ companyId, runId: id, agentId, seq: 1, eventType: "turn.started",
+      sourceEventId: randomUUID() });
+    if (input.controllerBootId) await db.insert(nativeRunFinalizations).values({ runId: id, companyId, issueId, phase: "observed",
+      controllerBootId: input.controllerBootId });
+    return id;
+  }
+  async function lease(issueId: string, runId: string, workspaceId: string, box: string, at: number, status: string) {
+    const id = randomUUID(), time = new Date(at), stopped = status === "released";
+    await db.insert(environmentLeases).values({ id, companyId, environmentId, issueId, heartbeatRunId: runId, executionWorkspaceId: workspaceId,
+      status, cleanupStatus: status === "active" ? null : "success", leasePolicy: "reuse_by_environment", provider: "fake", providerLeaseId: box,
+      acquiredAt: time, releasedAt: status === "active" ? null : time, createdAt: time, updatedAt: time, lastUsedAt: time,
+      metadata: { agentId, driver: "sandbox", provider: "fake", image: "ubuntu:24.04", reuseLease: true, warmSandboxIdleTimeoutMs: 5 * MINUTE,
+        ...(stopped ? { remoteExecutionTermination: { schema: "paperclip.remote-termination.v1", companyId, runId, leaseId: id,
+          provider: "fake", providerLeaseId: box, state: "stopped", confirmedAt: time.toISOString() } } : {}) } });
+    return id;
+  }
+  async function stoppedWaiter(input: { waiterLease: "active" | "released"; ownerBootId?: string }) {
+    const issueId = randomUUID(), folder = await workspace(), box = `sandbox://fake/${randomUUID()}`, now = Date.now();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Kept session", status: "blocked", assigneeAgentId: agentId, executionWorkspaceId: folder });
+    const owner = await run(issueId, now - 10 * MINUTE, { status: "succeeded", started: true, controllerBootId: input.ownerBootId });
+    const ownerLease = await lease(issueId, owner, folder, box, now - 10 * MINUTE, "expired");
+    const waiter = await run(issueId, now - MINUTE, { status: "cancelled", started: false });
+    return { issueId, owner, ownerLease, waiter, held: await lease(issueId, waiter, folder, box, now - MINUTE, input.waiterLease) };
+  }
+  /** What the owner's close writes when it saved the session. */
+  const save = (leaseId: string) => db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata}
+    || ${JSON.stringify({ nativeHarnessBackup: { completedAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, leaseId));
+  async function sweep() {
+    for (let pass = 0; pass < 2; pass++) {
+      await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: true });
+      await heartbeatService(db).sweepPendingCleanupLeases({ backoffMs: 0 });
+    }
+  }
+  const roads: Record<string, (issueId: string) => Promise<unknown>> = {
+    "a Retry moves the task to a new folder": async issueId => {
+      await db.update(issues).set({ executionWorkspaceId: await workspace() }).where(eq(issues.id, issueId));
+    },
+    "the task is finished": async issueId => {
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
+      await environmentRuntimeService(db).destroyReusableSandboxLeases({ companyId, issueId, failureReason: "issue_terminal" });
+    },
+  };
+
+  it.each(Object.keys(roads))("keeps it when %s, until the session is saved and the task is finished", async road => {
+    const task = await stoppedWaiter({ waiterLease: "released" });
+    await roads[road]!(task.issueId);
+    await sweep();
+    expect(await row(task.held)).toMatchObject({ status: "released", cleanupStatus: "success" });
+    expect(await boxState(task.held)).toBe("stopped");
+
+    await save(task.ownerLease);
+    await roads["the task is finished"]!(task.issueId);
+    await sweep();
+    expect((await row(task.held)).status).toBe("expired");
+  }, 60_000);
+
+  it("does not take the previous run's save, made while this run waited, for this run's own", async () => {
+    const issueId = randomUUID(), folder = await workspace(), box = `sandbox://fake/${randomUUID()}`, now = Date.now();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Two turns", status: "blocked", assigneeAgentId: agentId, executionWorkspaceId: folder });
+    const earlier = await lease(issueId, await run(issueId, now - 10 * MINUTE, { status: "succeeded", started: true }), folder, box, now - 10 * MINUTE, "expired");
+    const held = await lease(issueId, await run(issueId, now - 5 * MINUTE, { status: "succeeded", started: true }), folder, box, now - 5 * MINUTE, "released");
+    await save(earlier);
+    await roads["the task is finished"]!(issueId);
+    await sweep();
+    expect((await row(held)).status).toBe("released");
+  }, 60_000);
+
+  // The provider is an outside service: a small stand-in that hands out and destroys sandboxes. No waiting run is needed here.
+  it("keeps it when the environment changed before the task's next start, until the session is saved", async () => {
+    const pluginId = randomUUID(), destroyed: string[] = [];
+    let made = 0;
+    await db.insert(plugins).values({ id: pluginId, pluginKey: "test.sandboxes", packageName: "@test/sandboxes", version: "1.0.0", apiVersion: 1,
+      categories: ["automation"], status: "ready", installOrder: 1, manifestJson: { id: "test.sandboxes", apiVersion: 1, version: "1.0.0",
+        displayName: "Test sandboxes", description: "Test sandboxes", author: "Test", categories: ["automation"],
+        capabilities: ["environment.drivers.register"], entrypoints: { worker: "dist/worker.js" },
+        environmentDrivers: [{ driverKey: "test-sandboxes", kind: "sandbox_provider", displayName: "Test sandboxes", supportsReusableLeases: true,
+          configSchema: { type: "object", properties: { image: { type: "string" }, reuseLease: { type: "boolean" } } } }] } } as typeof plugins.$inferInsert);
+    const workers = {
+      isRunning: (id: string) => id === pluginId,
+      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
+      call: async (_id: string, method: string, params: { providerLeaseId?: string; config: { image: string } }) => {
+        if (method === "environmentAcquireLease") return { providerLeaseId: `box-${++made}`,
+          metadata: { provider: "test-sandboxes", image: params.config.image, reuseLease: true, remoteCwd: "/workspace" } };
+        if (method === "environmentDestroyLease") destroyed.push(params.providerLeaseId!);
+        return undefined;
+      },
+    } as unknown as PluginWorkerManager;
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers }), environmentsOf = environmentService(db);
+    const [made1] = await db.insert(environments).values({ name: "Plugin sandboxes", driver: "sandbox", status: "active",
+      config: { provider: "test-sandboxes", image: "one", reuseLease: true } }).returning({ id: environments.id });
+    const issueId = randomUUID(), folder = await workspace();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Changed environment", status: "in_progress", assigneeAgentId: agentId, executionWorkspaceId: folder });
+    const start = async (image: string) => {
+      await environmentsOf.update(made1!.id, { config: { provider: "test-sandboxes", image, reuseLease: true } });
+      const heartbeatRunId = await run(issueId, Date.now(), { status: "running", started: true });
+      const { lease: acquired } = await runtime.acquireRunLease({ companyId, environment: (await environmentsOf.getById(made1!.id))!, issueId, agentId,
+        heartbeatRunId, persistedExecutionWorkspace: { id: folder, mode: "isolated_workspace" }, adapterType: "paperclip_runner",
+        warmRunnerIdleTimeoutMs: 5 * MINUTE });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, heartbeatRunId));
+      await runtime.releaseRunLeases(heartbeatRunId);
+      return acquired;
+    };
+    const first = await start("one");
+    expect((await start("two")).providerLeaseId).not.toBe(first.providerLeaseId);
+    expect(destroyed).toEqual([]);
+    expect((await row(first.id)).status).toBe("released");
+
+    await save(first.id);
+    await start("three");
+    expect(destroyed).toEqual([first.providerLeaseId]);
+  }, 60_000);
+
+  describe("while the session is still warm on another live controller", () => {
+    const release = (waiter: string) => environmentRuntimeService(db).releaseRunLeases(waiter, "expired");
+    async function onPeer() {
+      const bootId = randomUUID();
+      await db.insert(controllerInstances).values({ bootId, pid: 1, processSpace: "peer",
+        leaseExpiresAt: new Date(Date.now() + 10 * MINUTE) });
+      return { bootId, ...await stoppedWaiter({ waiterLease: "active", ownerBootId: bootId }) };
+    }
+
+    it("asks that controller to close it, and stops the sandbox only after that close", async () => {
+      const task = await onPeer();
+      const asked: unknown[] = [];
+      const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => {
+        if (event === "settled") for (const hint of hints ?? []) asked.push(JSON.parse(hint));
+      });
+      try {
+        await release(task.waiter);
+        expect((await row(task.held)).status).toBe("active");
+        expect(asked).toEqual([{ companyId, runId: task.owner, controllerBootId: task.bootId }]);
+        // Another pass before the close keeps waiting, and does not ask again.
+        await release(task.waiter);
+        expect((await row(task.held)).status).toBe("active");
+        expect(asked).toHaveLength(1);
+
+        await save(task.ownerLease);
+        await release(task.waiter);
+        expect((await row(task.held)).status, "the owner still collects the agent's files after its save").toBe("active");
+        await recordWarmSessionOwnerClosed(db, { companyId, runId: task.owner, controllerBootId: task.bootId });
+        await release(task.waiter);
+        expect(await row(task.held)).toMatchObject({ status: "released", cleanupStatus: "success" });
+        expect(await boxState(task.held)).toBe("stopped");
+      } finally { unsubscribe(); }
+    }, 60_000);
+
+    it("waits a bounded time, then stops and keeps the sandbox", async () => {
+      const task = await onPeer();
+      await release(task.waiter);
+      await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{warmCloseOwed,since}',
+        to_jsonb(${new Date(Date.now() - WARM_CLOSE_HOLD_MS).toISOString()}::text))` }).where(eq(environmentLeases.id, task.held));
+      await release(task.waiter);
+      expect(await row(task.held)).toMatchObject({ status: "released", cleanupStatus: "success" });
+      expect(await boxState(task.held)).toBe("stopped");
+    }, 60_000);
+
+    it("does not wait for a controller that is gone", async () => {
+      const task = await onPeer();
+      await db.update(controllerInstances).set({ leaseExpiresAt: new Date(Date.now() - MINUTE) }).where(eq(controllerInstances.bootId, task.bootId));
+      await release(task.waiter);
+      expect(await boxState(task.held)).toBe("stopped");
+    }, 60_000);
+
+    it("makes the waiting release due as soon as the owner closed the session", async () => {
+      const task = await stoppedWaiter({ waiterLease: "active", ownerBootId: currentControllerBootId() });
+      const inAnHour = new Date(Date.now() + 60 * MINUTE).toISOString();
+      const deferral: LeaseReleaseDeferral = { reason: "release_skipped", attempts: 1, retryAt: inAnHour, failingSince: new Date().toISOString(),
+        attemptedByBootIds: [currentControllerBootId()], providerResourceDisposition: null };
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+        warmCloseOwed: { leaseId: task.held, since: new Date().toISOString(), failedCloses: 0, borrowedCloseBootId: currentControllerBootId() },
+        [LEASE_RELEASE_DEFERRAL_KEY]: deferral })}::jsonb` }).where(eq(environmentLeases.id, task.held));
+      const pass = () => heartbeatService(db).sweepOrphanedActiveLeases({ backoffMs: 0, companyId, leaseId: task.held });
+      await pass();
+      expect((await row(task.held)).status).toBe("active");
+
+      await save(task.ownerLease);
+      await releaseBoxHeldForOwner(db, { companyId, providerLeaseId: (await row(task.held)).providerLeaseId });
+      await pass();
+      expect(await row(task.held)).toMatchObject({ status: "released", cleanupStatus: "success" });
+      expect(await boxState(task.held)).toBe("stopped");
+    }, 60_000);
+  });
+});

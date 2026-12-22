@@ -494,6 +494,7 @@ import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { applyWarmSnapshotMode, tryWarmHandoverCapture } from "./warm-handover-capture.js";
+import { releaseBoxHeldForOwner } from "../unsaved-session-box.fork.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -1684,6 +1685,9 @@ async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
   await recordWarmSessionOwnerClosed(entry.sandboxLeaseDb, { companyId: entry.companyId, runId: entry.runId,
     controllerBootId: currentControllerBootId() }).catch(error => {
     logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not record that the warm native session closed");
+  });
+  await releaseBoxHeldForOwner(entry.sandboxLeaseDb, entry).catch(error => {
+    logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not wake the release that waits for this warm native session");
   });
 }
 
