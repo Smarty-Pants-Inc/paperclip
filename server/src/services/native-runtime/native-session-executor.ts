@@ -22782,8 +22782,9 @@ function idleReadyHarnessStateIsSettled(runner: Record<string, unknown>, provide
     && (provider.activeProviderResultFingerprint == null
       // A prepared task retains its accepted finish receipt after the turn.
       // It is not pending work once that exact provider turn is complete.
+      // Fork: a person's chat may close its turn with the same tool, and keeps the same receipt.
       || (record(provider.config).provider === "pi_rpc"
-        && record(provider.config).conversationMode === "prepared"
+        && ["prepared", "conversation"].includes(String(record(provider.config).conversationMode))
         && provider.completedTurnAuthoritative === true
         && typeof provider.completedProviderTurnId === "string" && provider.completedProviderTurnId.trim().length > 0
         && record(provider.toolBridge).turnClosed === true
