@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
+import request from "supertest";
 import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -30,6 +31,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 import { agentRoutes } from "../routes/agents.js";
 import { accessRoutes } from "../routes/access.js";
+import { publicMcpIngressRoutes } from "../routes/public-mcp.js";
 import { secretRoutes } from "../routes/secrets.js";
 import { environmentRoutes } from "../routes/environments.js";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
@@ -69,6 +71,7 @@ suite("public MCP operator operations", () => {
   let oauth!: ReturnType<typeof createPublicMcpOAuth>;
   let execute!: ReturnType<typeof createPublicMcpExecutor>;
   let adminToken = "";
+  let secondAdminToken = "";
   let memberToken = "";
   let runLogDir = "";
   const companyId = randomUUID();
@@ -193,6 +196,7 @@ suite("public MCP operator operations", () => {
       return tokens.access_token;
     }
     adminToken = await personalGrant(adminId);
+    secondAdminToken = await personalGrant(adminId);
     memberToken = await personalGrant(memberId);
 
     const api = express.Router();
@@ -435,8 +439,102 @@ suite("public MCP operator operations", () => {
     const inviteArgs = { allowedJoinTypes: "agent", humanRole: null, requestId };
     const first = await callAdmin("paperclip_create_invite", inviteArgs);
     const replay = await callAdmin("paperclip_create_invite", inviteArgs);
-    expect(replay).toEqual(first);
+    expect(replay.invite).toEqual(first.invite);
     await expect(callAdmin("paperclip_create_invite", { ...inviteArgs, allowedJoinTypes: "human" }))
       .rejects.toThrow("requestId was already used with different arguments.");
+  });
+
+  it("shows an invite's token once: neither the stored receipt nor a replay holds it or a link made from it", async () => {
+    const args = { allowedJoinTypes: "human", humanRole: "operator", requestId: randomUUID() };
+    const first = await callAdmin("paperclip_create_invite", args);
+    const token = String(first.token);
+    expect(token.length).toBeGreaterThan(10);
+    expect(String(first.inviteUrl ?? first.invitePath)).toContain(token);
+
+    const [receipt] = await db.select().from(mcpMutationReceipts).where(eq(mcpMutationReceipts.requestId, args.requestId));
+    expect(receipt).toMatchObject({ status: "completed", operation: "paperclip_create_invite" });
+    expect(JSON.stringify(receipt)).not.toContain(token);
+
+    const replay = await callAdmin("paperclip_create_invite", args);
+    expect(JSON.stringify(replay)).not.toContain(token);
+    expect(replay).toMatchObject({ invite: { id: first.invite.id }, tokenAlreadyShown: true });
+    expect(String(replay.message)).toMatch(/shown once/);
+    // The replay made no second invite.
+    const listed = await callAdmin("paperclip_list_invites", { state: "active", limit: 100 });
+    expect((listed.invites as Array<Record<string, unknown>>).filter((invite) => invite.id === first.invite.id)).toHaveLength(1);
+  });
+
+  it("refuses to replay an operator receipt to the same person's other connection, and does not run the operation again", async () => {
+    const args = { companyId, allowedJoinTypes: "agent", humanRole: null, requestId: randomUUID() };
+    const first = await execute(adminToken, "paperclip_create_invite", args) as any;
+    const before = await callAdmin("paperclip_list_invites", { limit: 100 });
+    const other = await execute(secondAdminToken, "paperclip_create_invite", args).then((value) => ({ value }), (error: Error) => ({ error }));
+    expect(other).toMatchObject({ error: { message: "requestId was already used by another connection." } });
+    expect(JSON.stringify(other)).not.toContain(String(first.invite.id));
+    expect((await callAdmin("paperclip_list_invites", { limit: 100 })).invites).toHaveLength((before.invites as unknown[]).length);
+    // The other connection's own operations still work.
+    expect((await execute(secondAdminToken, "paperclip_get_run", { companyId, runId }) as any).run).toMatchObject({ id: runId });
+  });
+
+  it("does not offer a run status filter that the runs route would ignore", async () => {
+    const runningId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runningId, companyId, agentId: runAgentId, scopeKind: "company",
+      invocationSource: "on_demand", status: "failed", startedAt: new Date(), finishedAt: new Date(), runtimeMode: "legacy" });
+    const asked = await callAdmin("paperclip_list_runs", { agentId: runAgentId, status: "failed" })
+      .then((value: any) => (value.runs as Array<Record<string, unknown>>).map((run) => run.status), () => "refused");
+    // Either only failed runs, or a refusal: never other runs under a status the caller asked for.
+    expect(asked === "refused" || (asked as unknown[]).every((status) => status === "failed"), JSON.stringify(asked)).toBe(true);
+    const found = await callAdmin("paperclip_search_api", { query: "paperclip_list_runs" });
+    expect(JSON.stringify(found.operations[0].inputSchema.properties)).not.toContain('"status"');
+    expect(String(found.operations[0].description)).not.toMatch(/filtered by agent or status/);
+  });
+
+  it("a pause whose Stop is not confirmed says so and names the runs", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const agentId = await seedPrimaryAgent(adminId);
+    const foreignRunId = randomUUID();
+    // A live run another controller executes: this process gets no receipt that it ended.
+    await db.insert(heartbeatRuns).values({ id: foreignRunId, companyId, agentId, scopeKind: "company", invocationSource: "on_demand",
+      status: "running", startedAt: new Date(), runtimeMode: "legacy", controllerBootId: randomUUID(),
+      controllerLeaseExpiresAt: new Date(Date.now() + 60_000), processPid: 4242, processStartedAt: new Date() });
+    const args = { agentId, requestId: randomUUID() };
+    const paused = await callAdmin("paperclip_pause_agent", args);
+    expect(paused.agent).toMatchObject({ id: agentId, status: "paused" });
+    expect(paused.stop).toMatchObject({ state: "pending", runIds: [foreignRunId], runs: [{ runId: foreignRunId, reason: "unconfirmed" }] });
+    expect(String(paused.stop.reason)).toMatch(/not confirmed stopped/);
+    expect(await callAdmin("paperclip_pause_agent", args)).toEqual(paused);
+    // A pause with nothing left running names no pending Stop.
+    const quiet = await callAdmin("paperclip_pause_agent", { agentId: await seedPrimaryAgent(adminId), requestId: randomUUID() });
+    expect(quiet).not.toHaveProperty("stop");
+  }, 90_000);
+
+  it("offers and runs the operator operations only while the instance is operator-managed", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(publicMcpIngressRoutes(oauth, execute));
+    const toolNames = async () => {
+      const answer = await request(app).post("/mcp/paperclip").set("Authorization", `Bearer ${adminToken}`)
+        .set("Accept", "application/json, text/event-stream").send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+      expect(answer.status).toBe(200);
+      return (answer.body.result.tools as Array<{ name: string }>).map((tool) => tool.name);
+    };
+    expect(await toolNames()).toEqual(expect.arrayContaining(newOperationNames));
+
+    await instanceSettingsService(db).updateGeneral({ operatorManaged: false });
+    try {
+      const offered = await toolNames();
+      expect(offered.filter((name) => newOperationNames.includes(name))).toEqual([]);
+      expect(offered).toEqual(expect.arrayContaining(["paperclip_update_agent", "paperclip_create_task"]));
+      for (const name of newOperationNames) {
+        const found = await callAdmin("paperclip_search_api", { query: name });
+        expect((found.operations as Array<Record<string, unknown>>).some((operation) => operation.operationId === name), name).toBe(false);
+        await expect(callAdmin(name, { requestId: randomUUID() }), name).rejects.toThrow(new McpCapabilityError("Unknown Paperclip operation."));
+        await expect(callAdmin("paperclip_call_api", { operationId: name, arguments: { companyId } }), name)
+          .rejects.toThrow(new McpCapabilityError("Unknown Paperclip operation."));
+      }
+    } finally {
+      await instanceSettingsService(db).updateGeneral({ operatorManaged: true });
+    }
+    expect(await toolNames()).toEqual(expect.arrayContaining(newOperationNames));
   });
 });
