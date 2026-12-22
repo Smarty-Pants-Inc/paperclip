@@ -4145,6 +4145,13 @@
       "when": 1797876182516,
       "tag": "0600_reasoning_display_choices",
       "breakpoints": true
+    },
+    {
+      "idx": 601,
+      "version": "7",
+      "when": 1797876182517,
+      "tag": "0601_invite_primary_agent",
+      "breakpoints": true
     }
   ]
 }
