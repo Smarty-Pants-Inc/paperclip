@@ -204,7 +204,7 @@ Most remote workspace commands have a fixed 300-second budget. The `capture`
 command, and the extraction step of `restore`, read, hash and verify the whole
 tree, including every Git repository's object store, so their budget follows the
 tree's size like the archive transfer's: 60 seconds plus 1 second per MiB, never
-below 300 seconds, up to a ceiling. Restore uses the archive's size. Capture uses
+below 300 seconds, up to a ceiling. Restore uses the archive's expanded size. Capture uses
 an estimate that it takes while it installs the archive helper: the sizes of the
 files the archive will read, without reading them. Like the archive, the estimate
 skips dependency trees that Git does not track. If an entry cannot be read, or
@@ -501,6 +501,31 @@ checkout/index/object state, including unpushed history. Linked worktrees and
 object alternates are normalized into standalone Git storage. The versioned
 exclusion policy omits runtime transport material and proven rebuildable
 dependencies; unsupported entries fail the save.
+
+There are two archive formats. `execution_workspace_snapshots.format` names the
+one a save has. In `paperclip.remote-workspace-archive.v1` every file is stored
+as it is. In `paperclip.remote-workspace-archive.v2` each ordinary file is
+compressed on its own. Git packs, loose objects, and files whose first MiB does
+not shrink stay as they are. A larger file that shrinks only at its start can
+take about 0.03% more than its own size. `server/src/services/remote-workspace-archive-io.ts` describes
+the layout. Both formats hold the same list with the same `manifest_digest`: it
+covers each path, type, mode, link, and the size and hash of the expanded file.
+
+**This build reads the second format and does not write it.** The capture has an
+option for it, `compressFiles`, which nothing in the product passes and no
+setting turns on. A later build may write it only when every server, controller
+and cleanup worker reads it. After the first such save, do not go back to a
+build without this reader: it refuses the save with
+`remote_workspace_archive_invalid_header`.
+
+A restore expands every compressed file once, up to its listed size, and checks
+its hash before it writes anything. A file that fails is
+`remote_workspace_archive_file_size_exceeded` or
+`remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
+archive of an unknown format is `remote_workspace_archive_invalid_header`. The
+limits of Files and the time budget of a restore count the expanded size. On the
+server's own disk, an archive that would leave less than 256 MiB free is refused
+before anything is written (`remote_workspace_archive_no_room_to_expand`).
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
