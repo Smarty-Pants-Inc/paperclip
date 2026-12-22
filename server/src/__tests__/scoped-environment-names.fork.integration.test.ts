@@ -29,6 +29,8 @@ const GUARDED = {
   BASH_ENV: "/workspace/start.sh",
   ANTHROPIC_BASE_URL: "https://models.example.test",
 };
+/** The only names a run's process writes down. It picks them itself, so nothing else of its environment reaches a file. */
+const REPORTED = [...Object.keys(GUARDED), "PAPERCLIP_PI_DISABLED_TOOLS", "PAPERCLIP_PI_PROVIDERS", "MY_FEATURE"];
 vi.setConfig({ testTimeout: 180_000 });
 const plain = (value: string) => ({ type: "plain", value });
 
@@ -73,7 +75,7 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     if (directory) await rm(directory, { recursive: true, force: true });
   });
 
-  /** One company: an agent that writes, another agent whose runs report the environment they start with. */
+  /** One company: an agent that writes, another agent whose runs report the names above as they start with them. */
   async function seed(input: { projectEnv?: Record<string, unknown>; agentEnv?: Record<string, unknown>; writerRole?: string } = {}) {
     const { companyId, userId } = await seedCompanyWithBoardAccess(db, "Scoped names");
     await db.insert(authUsers).values({ id: userId, name: "Project manager", email: `${userId}@example.test`,
@@ -81,7 +83,9 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     const report = path.join(directory, `${randomUUID()}.json`);
     const reporting = {
       command: process.execPath, cwd: directory,
-      args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(report)}, JSON.stringify(process.env))`],
+      args: ["-e", `const names = ${JSON.stringify(REPORTED)};
+        const picked = Object.fromEntries(names.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]]));
+        require("node:fs").writeFileSync(${JSON.stringify(report)}, JSON.stringify(picked));`],
     };
     const [writer, runner] = await db.insert(agents).values([
       { companyId, name: "Writer", role: input.writerRole ?? "engineer", status: "idle", adapterType: "process", adapterConfig: reporting },
@@ -120,6 +124,7 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     return { runId: run!.id, env: await reported(f, names) };
   }
   async function reported(f: Fixture, names: string[]) {
+    expect(REPORTED).toEqual(expect.arrayContaining(names));
     const env = JSON.parse(await readFile(f.report, "utf8")) as Record<string, string>;
     return Object.fromEntries(names.flatMap(name => env[name] === undefined ? [] : [[name, env[name]]]));
   }
