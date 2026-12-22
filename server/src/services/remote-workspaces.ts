@@ -26,6 +26,7 @@ import {
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
+import { loadSupersededSnapshotGraceMs } from "../storage/config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { createGitRemoteAuthProvider } from "./git-credentials.js";
@@ -46,6 +47,7 @@ import {
   beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
+import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
@@ -1403,7 +1405,7 @@ export async function saveRemoteWorkspace(input: {
         action: unchanged ? "workspace.snapshot_skipped_unchanged" : "workspace.snapshot_saved", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
         details: { snapshotId: saved.id, generation: saved.generation, epoch: current.epoch, boundary } });
       if (snapshot.parentSnapshotId && !unchanged) await tx.update(executionWorkspaceSnapshots).set({ status: "superseded",
-        deleteAfter: new Date(at.getTime() + 7 * 86400_000), updatedAt: at }).where(and(eq(executionWorkspaceSnapshots.id, snapshot.parentSnapshotId),
+        deleteAfter: new Date(at.getTime() + loadSupersededSnapshotGraceMs()), updatedAt: at }).where(and(eq(executionWorkspaceSnapshots.id, snapshot.parentSnapshotId),
         eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id)));
     });
     timing.publishMs = Math.max(0, Math.round(performance.now() - publishStarted));
@@ -1501,10 +1503,12 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     const saved = row ? await getWorkspaceSnapshot(db, input) : null;
     input.signal?.throwIfAborted();
     if (!saved) throw new Error("remote_workspace_snapshot_unavailable");
-    if (saved.byteSize > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+    // Every limit counts the expanded files, so a workspace gets the same answer however its save is stored.
+    const expandedBytes = await savedWorkspaceExpandedBytes(storage, saved, input.signal);
+    if (expandedBytes > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
     // Decryption can hold ciphertext, plaintext, and its atomic publication at
     // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = 3 * saved.byteSize + limits.maxEntries * 16 * 1024;
+    const reservation = 3 * expandedBytes + limits.maxEntries * 16 * 1024;
     if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }

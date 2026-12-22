@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
 import { gitHubRepositoryHint } from "../git-credentials.js";
+import { logger } from "../../middleware/logger.js"; // Fork: the count of credential requests.
 
 type Binding = { companyId: string; agentId: string; issueId: string; runId: string };
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
@@ -69,6 +70,7 @@ export async function createNativeGitHubAccess(input: {
   const launcherDirectory = githubOperationLauncherDirectory(launcherLocation);
   const launcherOwner = Symbol("GitHub launcher owner");
   let active: Binding | null = null;
+  let credentialRequests = 0; // Fork: of the active run.
   let stopped = false;
   let ready = true;
   // False only while a deferred transport check has not passed.
@@ -116,6 +118,7 @@ export async function createNativeGitHubAccess(input: {
       reply(403, { error: "No active GitHub run" });
       return;
     }
+    credentialRequests += 1; // Fork: see `activate`.
     try {
       // Bind at receipt; body/headers cannot select a run or responsible user.
       const requested = req.headers["x-paperclip-github-repository"];
@@ -233,7 +236,13 @@ export async function createNativeGitHubAccess(input: {
             binding.issueId !== input.scope.issueId) throw new Error("GitHub session scope mismatch");
         const owner = { ...binding };
         active = owner;
-        return () => { if (active === owner) active = null; };
+        credentialRequests = 0;
+        return () => {
+          if (active !== owner) return;
+          active = null;
+          // Fork: each request of a `gh` or `git` command is several calls to the sandbox provider, so a script that asks in a loop shows here.
+          if (credentialRequests > 0) logger.info({ runId: owner.runId, agentId: owner.agentId, credentialRequests }, "GitHub credentials that a run's commands asked for");
+        };
       },
       stop,
     });
