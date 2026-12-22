@@ -17,8 +17,8 @@ const discoveryPageSize = 200;
 export function chatInboundWakeNoticeWork(service: Pick<ChatChannelService,
   "loadInboundWakeNoticeScopes" | "reconcileInboundWakeNotices">) {
   // Fork: a wider discovery sweep spans bounded pages across load() passes. Keep
-  // its keyset cursor per scope, and the tasks it has already given: giving one
-  // again would replace the progress of its walk with an empty cursor.
+  // its keyset cursor per scope, and the tasks it must not give (again): a task
+  // given twice would have the progress of its walk replaced with an empty cursor.
   const sweeps = new Map<string, { cursor: InboundWakeNoticeCursor; given: Set<string> }>();
   const scopeKey = (scope?: InboundWakeNoticeScope) =>
     scope ? `${scope.companyId}:${scope.issueId ?? ""}` : "*";
@@ -27,12 +27,13 @@ export function chatInboundWakeNoticeWork(service: Pick<ChatChannelService,
   function load(scope?: InboundWakeNoticeScope, signal?: AbortSignal): Promise<Entry[] | { rows: Entry[]; complete: false }>;
   async function load(scope?: InboundWakeNoticeScope, signal?: AbortSignal): Promise<Entry[] | { rows: Entry[]; complete: false }> {
     const key = scopeKey(scope);
-    // A load that names one task follows a change to it: running sweeps may give it again.
-    if (scope?.issueId) for (const sweep of sweeps.values()) sweep.given.delete(key);
     const sweep = sweeps.get(key);
     const page = await service.loadInboundWakeNoticeScopes(scope, signal, {
       cursor: sweep?.cursor ?? null, limit: discoveryPageSize,
     });
+    // A load that names one task follows a change to it, and its walk starts again from the start.
+    // A running sweep has nothing to add to that walk; the next change loads the task by name again.
+    if (scope?.issueId) for (const running of sweeps.values()) running.given.add(key);
     const given = sweep?.given ?? new Set<string>();
     const rows = page.rows.map(row => ({
       ...row, id: `${row.companyId}:${row.issueId}`, dueAt: 0, cursor: null, contended: false,

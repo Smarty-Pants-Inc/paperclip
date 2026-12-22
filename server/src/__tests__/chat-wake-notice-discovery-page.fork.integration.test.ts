@@ -25,6 +25,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { credentialFingerprint } from "../services/chat-channels/credential-fingerprint.js";
 import { chatChannelService } from "../services/chat-channels.js";
+import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-notice-notifications.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { chatInboundWakeNoticeWork } from "../services/chat-inbound-wake-notice-work.js";
@@ -667,11 +668,11 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
     });
 
     expect((await queuedNotices()).map((row) => row.wakeId)).toEqual([waiting!.id]);
-    const sweeps = selects.filter((statement) => /order by/i.test(statement.sql) && /limit/i.test(statement.sql));
-    expect(sweeps.length).toBeGreaterThanOrEqual(3);
+    // One candidate read for each send, of one page of 50 and the row that says whether more follow.
     const read: number[] = [];
-    for (const statement of sweeps) read.push(await chatActionRowsRead(statement));
-    expect(Math.max(...read), `chat_actions rows read by each send: ${read.join(", ")}`).toBeLessThanOrEqual(100);
+    for (const statement of selects) read.push(await chatActionRowsRead(statement));
+    expect(Math.max(...read), `chat_actions rows read by each send: ${read.join(", ")}`).toBeLessThanOrEqual(51);
+    expect(selects).toHaveLength(3);
   }, 180_000);
 
   it("keeps a task's walk when a later discovery page names the same task", async () => {
@@ -715,7 +716,64 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
     expect([...new Set(checks.values())]).toEqual([1]);
   }, 180_000);
 
-  it("gives a task once per sweep, and again after a change to it or a new sweep", async () => {
+  it("starts a changed task again once, and the running sweep leaves that walk alone", async () => {
+    const endpoint = await seedEndpoint();
+    const task = await addTask(endpoint);
+    // 260 refused messages take three batches of the task's walk. The first 200 fill page one, and the
+    // last 60 lie on page four, so the sweep meets the task again while the restarted walk is open.
+    const firstBatch = (await addMessages(endpoint, task, range(0, 200), { refused: true })).slice(0, 100);
+    await addHistory(endpoint, range(200, 400));
+    await addMessages(endpoint, task, range(600, 60), { refused: true });
+    await db.$client.unsafe("analyze");
+    const service = startService();
+
+    await db.$client.unsafe(`
+      create function tell_queued_notice() returns trigger language plpgsql as
+        $$ begin perform pg_notify('queued_notice', new.comment_id::text); return new; end $$;
+      create trigger tell_queued_notice after insert on chat_publications for each row execute function tell_queued_notice();`);
+    const noticed: string[] = [];
+    let waitingFor: string | undefined;
+    let published!: () => void;
+    const notice = new Promise<void>((resolve) => { published = resolve; });
+    await db.$client.listen("queued_notice", (commentId) => {
+      noticed.push(commentId);
+      if (commentId === waitingFor) published();
+    });
+
+    const checks = new Map(firstBatch.map((message) => [message.id, 0]));
+    let walkedOnce!: () => void;
+    const firstWalk = new Promise<void>((resolve) => { walkedOnce = resolve; });
+    let seen = 0;
+    const previousDebug = db.$client.options.debug;
+    db.$client.options.debug = (_connection: number, text: string, params: unknown[]) => {
+      const id = String(params[0]);
+      if (/^select .* from "agent_wakeup_requests" where "agent_wakeup_requests"\."id" = \$1$/.test(text) && checks.has(id)) {
+        checks.set(id, checks.get(id)! + 1);
+        if (++seen === firstBatch.length) walkedOnce();
+      }
+    };
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: (error) => errors.push(error) });
+    try {
+      chatInboundWakeNoticeWork(service).register(coordinator, () => true);
+      await firstWalk;
+      // A new message arrives, told the way the product tells it, before the sweep reaches the task's next page.
+      const [message] = await addMessages(endpoint, task, [700], { refused: false });
+      for (const id of checks.keys()) checks.set(id, 0);
+      waitingFor = message!.commentId;
+      await db.transaction((tx) => notifyChatInboundWakeNotices(tx, { companyId: endpoint.companyId, issueId: task.issueId }));
+      if (noticed.includes(waitingFor)) published();
+      await notice;
+    } finally {
+      await coordinator.stop();
+      db.$client.options.debug = previousDebug;
+    }
+    expect(errors).toEqual([]);
+    // After the change the walk ran from the start once, and no later page restarted it.
+    expect([...new Set(checks.values())]).toEqual([1]);
+  }, 180_000);
+
+  it("gives a task once per sweep, again after each change to it, and again in the next sweep", async () => {
     const endpoint = await seedEndpoint();
     const unchanged = await addTask(endpoint);
     const changed = await addTask(endpoint);
@@ -744,9 +802,11 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
     expect(tasks(change.rows)).toEqual([changed.issueId]);
     expect(await worker.check(change.rows[0]!)).toBeNull();
     expect((await queuedNotices()).map((row) => row.wakeId)).toEqual([message!.id]);
+    // A second change to it starts it again.
+    expect(tasks((await load({ companyId: endpoint.companyId, issueId: changed.issueId })).rows)).toEqual([changed.issueId]);
 
     const second = await load();
-    expect({ tasks: tasks(second.rows), complete: second.complete }).toEqual({ tasks: [changed.issueId], complete: true });
+    expect({ tasks: tasks(second.rows), complete: second.complete }).toEqual({ tasks: [], complete: true });
 
     // The sweep ended, so the next one gives both again.
     expect(tasks((await load()).rows)).toEqual(both);
