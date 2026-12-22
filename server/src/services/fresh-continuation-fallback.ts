@@ -215,7 +215,7 @@ export function restartOwnsKeep(evidence: Record<string, unknown>) {
 /** A new execution environment need not replace a conversation the failed run never used. */
 export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id">): Promise<boolean> {
-  return nativeSessionUntouchedBySourceRun(tx, { companyId: run.companyId, runId: run.id });
+  return Boolean(await preTurnFailure(tx, { companyId: run.companyId, runId: run.id }, "publish"));
 }
 
 export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }) {
@@ -1208,7 +1208,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
-  const remoteSource = remoteWorkspaceRunReferenceSchema.safeParse(object(run.runnerProfileJson).remoteWorkspace).success;
+  const remoteReference = remoteWorkspaceRunReferenceSchema.safeParse(object(run.runnerProfileJson).remoteWorkspace);
+  const remoteSource = remoteReference.success;
   const writer = remoteSource ? null : await localWriterState(tx, run);
   // A local process still running on this host is executing: its own owner
   // (the reaper or a Stop) settles it first, then the fallback continues.
@@ -1225,15 +1226,22 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || (!remoteSource && !(writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated)))) {
     return { kind: "not_applicable", reason: "controller_continues" };
   }
-  const canKeepWriter = writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated;
-  const fenced = remoteSource ? await fenceSourceWorkspace(tx, run)
+  // Fork: an undelivered attach left the saved workspace untouched. Settle the
+  // exact stopped lease under the writer lock before fencing an unverified epoch.
+  const retired = !review && !workspaceBindingInvalidated && remoteReference.success && remoteReference.data.state === "prepared" &&
+    (run.errorCode === "native_continuation_requires_reconciliation" ||
+      (run.errorCode === "native_session_interrupted" && run.contextSnapshot?.preTurnRetrySession != null)) && !unverified.length &&
+    await tx.transaction(async savepoint => (await import("./remote-workspace-unchanged-release.js")).releaseUnchangedRemoteWorkspaceWriterById(
+      savepoint, { companyId, runId: run.id, workspaceId: remoteReference.data.workspaceId, retiredAttachmentOnly: true }));
+  const canKeepWriter = retired || (writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated);
+  const fenced = retired ? null : remoteSource ? await fenceSourceWorkspace(tx, run)
     : canKeepWriter ? null : await fenceUnpublishedReplacement(tx, run, issue);
   if (review && !fenced) return { kind: "not_applicable", reason: "review_workspace_not_fenced" };
   // Never claim a stop that was not proven: record what isolates the successor.
   // Only a workspace binding mismatch forces a fresh isolated workspace; other
   // non-retryable operator/provider errors (e.g. credential_unavailable,
   // unsupported_operation) preserve the usable task workspace.
-  const isolation: FreshContinuationIsolation = fenced || remoteSource ? "remote_epoch"
+  const isolation: FreshContinuationIsolation = !retired && (fenced || remoteSource) ? "remote_epoch"
     : canKeepWriter ? "writer_ended" : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace") {
     // Even a commentless Retry can pick up another person's message while

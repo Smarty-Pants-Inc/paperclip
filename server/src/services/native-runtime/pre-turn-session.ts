@@ -21,7 +21,7 @@ type Source = { companyId: string; runId: string; issueId?: string; agentId?: st
 
 /** A failure of this run, not just its last attempt. Missing usage/acceptance is not a proof:
  * require a before-turn receipt or a controller that never acquired this run's authority. */
-export async function preTurnFailure(db: Reader, input: Source, legacy = false) {
+export async function preTurnFailure(db: Reader, input: Source, purpose: "resume" | "legacy" | "publish" = "resume") {
   const [row] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: boundRunIssueIdSql(), sessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId,
@@ -78,7 +78,7 @@ export async function preTurnFailure(db: Reader, input: Source, legacy = false) 
   if (row.mode !== "native") return null;
   // Fork: after settlement only the restart selector can pass the upload barrier.
   // The older unpinned receipt reader checks its original pointer separately.
-  if (failedAtRunnerStageUpload(row)) return !legacy && result.freshContinuationSupersededAt ? null : row;
+  if (failedAtRunnerStageUpload(row)) return purpose !== "legacy" && result.freshContinuationSupersededAt ? null : row;
   if (failedOnlyOnControllerLease(row)) return row;
   if (!row.issueId || !row.sessionId || !row.runnerInstanceId || row.lease || row.adopted
     || (row.phase !== "terminal_failure" && row.phase !== "retryable_failure")) return null;
@@ -87,27 +87,56 @@ export async function preTurnFailure(db: Reader, input: Source, legacy = false) 
   if (SESSION_CANNOT_CONTINUE_CODES.has(row.errorCode ?? "") || row.errorCode === "native_provider_process_crashed"
     || row.errorCode === "native_provider_model_rejected" || row.errorCode === "native_checkpoint_resume_refused") return null;
   if (readFailedBeforeProviderTurnRecord({ failedBeforeProviderTurn: row.proof })) return row;
-  if (!row.journal) return row.detail?.beforeFirstTurn === true && row.detail.providerEventsExist === false ? row : null;
+  const beforeRegistration = !row.journal && row.detail?.beforeFirstTurn === true && row.detail.providerEventsExist === false;
   const binding = { companyId: row.companyId, issueId: row.issueId, runId: row.id };
+  // Fork: do not publish a failed attach as the writer while it still owes
+  // retirement. This is not permission for a successor to launch.
+  if (purpose === "publish" && row.detail?.beforeFirstTurn === true && row.detail.providerEventsExist === false &&
+      (beforeRegistration || await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
+        runnerInstanceId: row.runnerInstanceId }, "attach"))) return row;
   // Fork: a retired follower can own a journal even though its Runner never
   // received the attach. Neither missing turn events nor a closed lease alone
   // proves this. Do not use the refused controller directory as a checkpoint.
   if (row.phase === "terminal_failure" && !row.decisionId && row.detail?.providerEventsExist === false &&
-      row.errorCode === "native_continuation_requires_reconciliation" && row.inherited && row.inherited !== row.id &&
+      ((row.journal && row.errorCode === "native_continuation_requires_reconciliation") ||
+        (beforeRegistration && row.errorCode === "native_session_interrupted" && row.contextSnapshot?.preTurnRetrySession != null)) &&
+      row.inherited && isUuidLike(row.inherited) && row.inherited !== row.id &&
       checkpoint.cursor == null && record(checkpoint.identity).runId === row.id) {
-    const retired = readNativeRunnerRetirement(row.retirement, row.runnerInstanceId);
-    const exit = retired?.stopEvidence;
-    if (!retired?.incarnation || exit?.kind !== "process_exit" || exit.nonce !== retired.incarnation.nonce ||
-        exit.pid !== retired.incarnation.pid || !["not_running", "stopped"].includes(exit.observed)) return null;
+    if (row.journal) {
+      const retired = readNativeRunnerRetirement(row.retirement, row.runnerInstanceId);
+      const exit = retired?.stopEvidence;
+      if (!retired || exit?.kind !== "process_exit" || !["not_running", "stopped"].includes(exit.observed) ||
+          !exit.nonce || !Number.isSafeInteger(exit.pid) || exit.pid <= 0) return null;
+      // An upload may fail before launch records the incarnation. Recovery can
+      // then prove exit from the box's own marker. Require the startup receipt,
+      // explicit null (not corrupt identity) and the stopped lease as well.
+      if (retired.incarnation
+        ? exit.nonce !== retired.incarnation.nonce || exit.pid !== retired.incarnation.pid
+        : record(row.retirement).incarnation !== null || row.detail.beforeFirstTurn !== true || exit.observed !== "not_running") return null;
+    } else if (!beforeRegistration || row.retirement != null) return null;
     const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, row.companyId),
       eq(environmentLeases.heartbeatRunId, row.id)));
     if (!leases.length || !leases.every(lease => lease.issueId === row.issueId && hasRemoteTerminationReceipt(lease))) return null;
     const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
-    if (saved?.lastRunId !== row.inherited || saved.sessionId !== row.sessionId || !saved.providerSessionId ||
-        saved.providerSessionId !== checkpoint.providerSessionId || saved.threadId !== checkpoint.sessionId) return null;
-    return await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
-      runnerInstanceId: row.runnerInstanceId }, "attach") ? row : null;
+    if (!saved || (saved.lastRunId !== row.inherited && saved.lastRunId !== row.id) || saved.sessionId !== row.sessionId ||
+        !saved.providerSessionId || saved.providerSessionId !== checkpoint.providerSessionId || saved.threadId !== checkpoint.sessionId) return null;
+    if (!row.journal) {
+      const retry = record(row.contextSnapshot?.preTurnRetrySession);
+      if (retry.receivingRunId !== row.id || !samePreTurnWriter(retry, saved)) return null;
+    }
+    // Older servers also published the failed follower itself. Verify its
+    // inherited writer independently; never infer lineage from the copied ID.
+    const [parent] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.agentId, row.agentId), eq(heartbeatRuns.nativeIssueId, row.issueId),
+      eq(heartbeatRuns.id, row.inherited), eq(heartbeatRuns.nativeSessionId, row.sessionId), eq(heartbeatRuns.status, "succeeded"),
+      sql`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}' = ${saved.providerSessionId}
+        and ${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,sessionId}' = ${saved.threadId}`));
+    if (!parent) return null;
+    if (row.journal && !await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
+      runnerInstanceId: row.runnerInstanceId }, "attach")) return null;
+    return { ...row, retiredLeases: leases.map(l => ({ id: l.id, providerLeaseId: l.providerLeaseId })) };
   }
+  if (!row.journal) return beforeRegistration ? row : null;
   // Until attachment the source owns the journal. Its old commands aren't this run's.
   // Check the bounded handover header rather than loading a conversation under the task lock.
   if (row.errorCode === "runner_ingress_startup_failed" && row.detail?.providerEventsExist === false
@@ -188,7 +217,7 @@ export async function preTurnRetrySession(db: Reader, input: Required<Source>, l
  * Under the task lock, recover the ID only from an unchanged pointer that
  * predates that attempt and agrees with its recorded conversation. */
 export async function legacyPreTurnWriter(db: Reader, input: Required<Source>) {
-  const source = await preTurnFailure(db, input, true);
+  const source = await preTurnFailure(db, input, "legacy");
   if (!source || source.mode !== "native" || !source.sessionId ||
       !(failedOnlyOnControllerLease(source) || failedAtRunnerStageUpload(source))) return null;
   const saved = await savedTaskSession(db, input, true);
