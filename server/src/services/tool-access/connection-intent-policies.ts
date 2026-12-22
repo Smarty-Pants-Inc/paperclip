@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
+  connectionGrantDelegations, connectionGrants, // Fork: scope identity revocation to its affected agents.
   toolCatalogEntries,
   toolConnections,
   toolPolicies,
@@ -135,7 +136,7 @@ export async function deleteConnectionIntentPolicies(
     sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
     sql`${toolPolicies.config}->>'connectionId' = ${input.connectionId}`,
   ];
-  if (input.agentId) {
+  if (input.agentId !== undefined) { // Fork: an empty agent id must not widen a scoped deletion.
     conditions.push(sql`${toolPolicies.config}->>'agentId' = ${input.agentId}`);
   }
   if (input.catalogEntryIds) {
@@ -145,6 +146,33 @@ export async function deleteConnectionIntentPolicies(
     );
   }
   await client.delete(toolPolicies).where(and(...conditions));
+}
+
+// Fork: the policy records the connection and agent, not a credential id. Before dropping
+// delegations, retire policies for agents losing their last grant on that connection.
+// An account can also stop sharing with just some agents while its owner retains access.
+export async function retireConnectionIntentGrants(
+  client: Pick<ToolAccessMutationDb, "delete">,
+  companyId: string,
+  grantIds: string[],
+  delegates?: "all" | string[],
+) {
+  if (!grantIds.length || delegates?.length === 0) return;
+  const matches = sql`select 1 from ${connectionGrants} g
+    where g.company_id = ${companyId} and g.connection_id::text = ${toolPolicies.config}->>'connectionId'`;
+  const delegated = sql`exists (select 1 from ${connectionGrantDelegations} d
+    where d.company_id = g.company_id and d.grant_id = g.id
+    and d.agent_id::text = ${toolPolicies.config}->>'agentId')`;
+  const served = sql`(g.kind = 'organization' or g.subject_agent_id::text = ${toolPolicies.config}->>'agentId' or ${delegated})`;
+  const ending = sql`g.id = any(${sql.param(grantIds)}::uuid[])`;
+  await client.delete(toolPolicies).where(and(
+    eq(toolPolicies.companyId, companyId),
+    inArray(toolPolicies.policyType, CONNECTION_INTENT_POLICY_TYPES),
+    sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
+    Array.isArray(delegates) ? sql`${toolPolicies.config}->>'agentId' = any(${sql.param(delegates)}::text[])` : undefined,
+    sql`exists (${matches} and ${ending} and ${delegates ? delegated : served})`,
+    sql`not exists (${matches} and not (${ending}) and g.status = 'active' and ${served})`,
+  ));
 }
 
 async function loadCatalogEntriesById(

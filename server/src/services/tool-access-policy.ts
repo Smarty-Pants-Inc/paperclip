@@ -205,6 +205,7 @@ type CompiledProfileEntryIndex = {
 };
 
 type EffectiveProfileState = {
+  activeBindings: Array<typeof toolProfileBindings.$inferSelect>; // Fork: verify the original agent binding without another read.
   profiles: Array<typeof toolProfiles.$inferSelect>;
   effectiveProfileIds: string[];
   entries: Array<typeof toolProfileEntries.$inferSelect>;
@@ -2405,6 +2406,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
     if (matchingBindings.length === 0) {
       return {
+        activeBindings: [], // Fork: no bindings matched.
         profiles: [],
         effectiveProfileIds: [],
         entries: [],
@@ -2549,6 +2551,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       };
     }
     return {
+      activeBindings, // Fork: retain the binding tier used to select these profiles.
       profiles: activeProfiles,
       effectiveProfileIds: activeProfileIds,
       entries: entryState.entries,
@@ -3152,6 +3155,18 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
+          // Fork: a named intent allow needs its own active, permitting profile and agent binding.
+          // Old orphan rows must fall through to later policies, not grant access or suppress approval.
+          if (policy.config?.source === "connection_intent") {
+            const { connectionId, agentId } = policy.config;
+            if (!ctx.connectionId || connectionId !== ctx.connectionId || !ctx.agentId || agentId !== ctx.agentId) continue;
+            const origin = permittingProfiles.find(profile =>
+              profile.profileKey === `connection-intent:${connectionId}:${agentId}` && isConnectionAccessProfile(profile, connectionId),
+            );
+            if (!origin || !profileState.activeBindings.some(binding =>
+              binding.profileId === origin.id && binding.targetType === "agent" && binding.targetId === agentId,
+            )) continue;
+          }
           if (lowTrustCompanyWide) {
             if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
             if (!policyNamesAgentById(policy, ctx.agentId!)) continue;
