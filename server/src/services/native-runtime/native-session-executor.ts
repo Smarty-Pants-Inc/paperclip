@@ -864,6 +864,11 @@ const PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   // the session HOME at every launch. Box state, not conversation: an absolute link is refused by the checkpoint
   // archive check (assertSafeRemoteCheckpointArchive) and by Boat's sync-out (a second, confined archive pass).
   "hindsight-pages",
+  // Fork: where the same tools go when a command runs without XDG_DATA_HOME and XDG_CACHE_HOME: pnpm's package store and
+  // the caches. Such a store alone held 95,417 of the 100,000 entries a save may have; one more install and the
+  // conversation could not be saved any more. Everything else below .local stays in the save.
+  ".local/share/pnpm",
+  ".cache",
   // The model route Pi reads, re-written at every launch. A copy kept in a save, a backup copy
   // or a hand-back would hold whatever credential an older driver put there. Last, so the list before it stays a prefix
   // (validWebBinding accepts a receipt written under that shorter list).

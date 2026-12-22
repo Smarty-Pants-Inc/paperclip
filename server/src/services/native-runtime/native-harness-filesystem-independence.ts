@@ -546,9 +546,13 @@ function validWebBinding(facts: Awaited<ReturnType<typeof databaseFacts>>, web: 
       ? profiles.map(profile => profile.name === "runner" ? { ...profile, excludeEntries: [] } : profile) : null;
     // A receipt written before Pi's models.json was excluded (the same lists less that last entry)
     // is checked against the profile it was written under. Where the list has no such entry this is the current profile.
-    const beforePiModels = profiles.map(profile => ({ ...profile,
-      excludeEntries: profile.excludeEntries.filter(entry => !/(?:^|\/)pi-home\/(?:agent\/)?models\.json$/u.test(entry)) }));
-    if (web.profileDigest !== digest(profiles) && web.profileDigest === digest(beforePiModels)) profiles = beforePiModels;
+    const without = (from: typeof profiles, dropped: RegExp) => from.map(profile => ({ ...profile,
+      excludeEntries: profile.excludeEntries.filter(entry => !dropped.test(entry)) }));
+    // Fork: the same for a receipt written before pnpm's store and the caches in the session's plain home were left out.
+    const beforePiHomeStores = without(profiles, /(?:^|\/)pi-home\/\.(?:local\/share\/pnpm|cache)$/u);
+    const beforePiModels = without(beforePiHomeStores, /(?:^|\/)pi-home\/(?:agent\/)?models\.json$/u);
+    if (web.profileDigest !== digest(profiles) && web.profileDigest === digest(beforePiHomeStores)) profiles = beforePiHomeStores;
+    else if (web.profileDigest !== digest(profiles) && web.profileDigest === digest(beforePiModels)) profiles = beforePiModels;
     else if (beforePiExclusions && web.profileDigest === digest(beforePiExclusions)) profiles = beforePiExclusions;
     const profileDigest = digest(profiles);
     if (web.profileDigest !== profileDigest && !(resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "codex"
