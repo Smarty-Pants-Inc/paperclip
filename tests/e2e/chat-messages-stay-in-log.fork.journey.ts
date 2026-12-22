@@ -5,7 +5,7 @@ test.setTimeout(150_000);
 
 const log = (page: Page) => page.getByTestId("task-chat-scroller");
 const tray = (page: Page) => page.getByTestId("task-chat-queued-messages");
-/** Keeps every place a text was drawn in, frame by frame: "log", "tray", "none" once it had been drawn, or "out of order". */
+/** Keeps every place a text was drawn in, frame by frame: "log", "tray", "none" once it had been drawn, "twice", or "out of order". */
 async function watchPlaces(page: Page, texts: string[]) {
   await page.evaluate(texts => {
     const seen: Record<string, string[]> = (window as any).__places = Object.fromEntries(texts.map(text => [text, []]));
@@ -15,7 +15,8 @@ async function watchPlaces(page: Page, texts: string[]) {
       const at = texts.map(text => drawn.indexOf(text)).filter(index => index >= 0);
       const ordered = at.every((index, i) => i === 0 || index > at[i - 1]!);
       for (const text of texts) {
-        const now = area("task-chat-queued-messages").includes(text) ? "tray" : drawn.includes(text) ? ordered ? "log" : "out of order" : "none";
+        const now = area("task-chat-queued-messages").includes(text) ? "tray" : drawn.filter(line => line === text).length > 1 ? "twice"
+          : drawn.includes(text) ? ordered ? "log" : "out of order" : "none";
         if (seen[text]!.at(-1) !== now && (now !== "none" || seen[text]!.length)) seen[text]!.push(now);
       }
       requestAnimationFrame(look);
@@ -83,8 +84,19 @@ test("a waiting message can be edited and deleted where it stands, and a file st
     await expect(log(page).getByText("Book the small room.")).toHaveCount(0);
 
     await log(page).getByText("Never mind the room.").hover();
+    const chat = await json(await request.get(f.chatPath));
+    const stored = async () => {
+      const queue = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+      return queue.entries.map((entry: { comment: { body: string } }) => entry.comment.body);
+    };
+    expect(await stored()).toEqual(["Book the large room.", "Never mind the room."]);
     await remove.last().click();
     await expect(log(page).getByText("Never mind the room.")).toHaveCount(0, { timeout: 20_000 });
+    // The server let go of it as well, so it stays gone, and the other one still waits.
+    await expect.poll(stored).toEqual(["Book the large room."]);
+    await page.reload();
+    await expect(log(page).getByText("Book the large room.")).toBeVisible({ timeout: 30_000 });
+    await expect(log(page).getByText("Never mind the room.")).toHaveCount(0);
 
     await page.locator('input[type="file"]').last().setInputFiles({ name: "offer.txt", mimeType: "text/plain", buffer: Buffer.from("made-up offer") });
     await expect(page.getByText("offer.txt").last()).toBeVisible({ timeout: 20_000 });
@@ -153,7 +165,19 @@ test("waiting messages stand in the order the server delivers them", async ({ pa
     } }));
     await page.reload();
     await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(2, { timeout: 30_000 });
-    await inOrder(page, [...texts].reverse());
+    const served = [...texts].reverse();
+    await inOrder(page, served);
+    // Delivery changes the bubble, not its place: the first of the two is answered now, the other one still waits.
+    const places = await watchPlaces(page, served);
+    await log(page).getByText(served[0]!, { exact: true }).hover();
+    await page.getByRole("button", { name: "Stop this reply and answer this message now" }).click();
+    await page.waitForTimeout(6_000);
+    await inOrder(page, served);
+    expect(await places()).toEqual(Object.fromEntries(served.map(text => [text, ["log"]])));
+    await page.reload();
+    await expect(log(page).getByText(served[1]!, { exact: true })).toBeVisible({ timeout: 30_000 });
+    await page.waitForTimeout(2_000);
+    await inOrder(page, served);
   } finally {
     await f.restore();
   }

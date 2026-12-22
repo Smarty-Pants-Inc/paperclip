@@ -3061,6 +3061,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ],
   );
 
+  const serverQueueOrder = useMemo(() => [...(authoritativeQueuedCommentQueue?.entries ?? [])].sort((a, b) => a.position - b.position)
+    .map(entry => entry.comment.id), [authoritativeQueuedCommentQueue]);
   const interruptQueuedComments = useCallback(
     async (runId: string | null, expected?: QueuedInterruptWitness) => {
       const queuedComments = effectiveQueuedCommentQueue?.targetRunId === runId
@@ -3074,11 +3076,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const anchorAt = new Date().toISOString();
       setClassicQueuedDeliveryError(null);
       try {
-        // Fork: after Stop the end of the stopped run changes the queue's revision under the button. Read the queue as it
-        // is now, and send only the message whose button was pressed: never the one behind it.
+        // Fork: after Stop the end of the stopped run changes the queue's revision under the button, so the queue is read as
+        // it is now. The person pressed on one message, as they saw it: it must still be the next one, unchanged, with
+        // nothing running. Never send the one behind it.
         const current = conversationMode && expected && runId === null ? await issuesApi.getQueuedComments(issueId) : null;
-        if (current && current.entries[0]?.comment.id !== expected!.target.commentId) throw new Error("This message is no longer the next one.");
-        const witness = current ? queuedInterruptWitness(current, expected!.target.commentId) : expected;
+        const next = current?.entries[0]?.comment;
+        const witness = current && next?.id === expected!.target.commentId ? queuedInterruptWitness(current, next.id) : expected;
+        if (current && (witness === expected || witness!.target.revision !== expected!.target.revision || current.targetRunId)) {
+          storeQueuedCommentQueue(current);
+          throw new Error("The waiting message changed. Look at it again before you send it.");
+        }
         const updatedQueue = witness ? await onInterruptQueued(runId, witness) : await onInterruptQueued(runId);
         setConsumedQueuedCommentIds((current) => new Set([...current, ...ids]));
         setLocalInterruptPlacements((current) => {
@@ -3442,7 +3449,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               authoritativeQueuedCommentQueue?.entries.some(entry => entry.automaticHold))}
             sentCommentIds={sentCommentIds}
             hiddenThreadCommentIds={hiddenThreadCommentIds}
-            hiddenQueuedCommentIds={hiddenQueuedCommentIds} waitingInLogCommentIds={waitingInLogCommentIds}
+            hiddenQueuedCommentIds={hiddenQueuedCommentIds} waitingInLogCommentIds={waitingInLogCommentIds} serverQueueOrder={serverQueueOrder}
             onRetainedSubmissionChange={setRetainedSubmissionId}
             onRestoreReady={onRestoreReady}
             onEditQueuedComment={editQueuedComment}

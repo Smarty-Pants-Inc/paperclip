@@ -10,6 +10,7 @@ import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity, TaskChatNewestMessage, TaskChatOwnMessageActions, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
 import { TaskChatSendWaitingMessage, TaskChatWaitingMessageActions } from "./task-chat/TaskChatWaitingMessageActions";
+import type { QueuedRowActions } from "./task-chat/TaskChatQueuedMessages";
 import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
 import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
@@ -808,6 +809,8 @@ const NONE_WAITING: ReadonlySet<string> = new Set();
 const NO_INPUT_ORDER: ReadonlyMap<string, number> = new Map();
 /** From the end of a message's wait in the queue to the read that names its run. */
 const LEFT_QUEUE_GRACE_MS = 8_000;
+/** Of a message seen waiting: null until a render missed it in the queue, then when that was. */
+const justWaited = (leftAt: number | null | undefined) => leftAt === null || (leftAt !== undefined && Date.now() - leftAt < LEFT_QUEUE_GRACE_MS);
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   composerInactive?: boolean; // the dock is drawn but inert until the task's pause state is known
@@ -832,6 +835,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   hiddenQueuedCommentIds?: ReadonlySet<string>;
   /** Fork: a chat's saved messages that still wait for delivery; they stand in the log, not in the tray. */
   waitingInLogCommentIds?: ReadonlySet<string>;
+  /** Fork: the server's own order of what it still holds, also of what this page no longer shows as queued. */
+  serverQueueOrder?: readonly string[];
   /** Local send identities of queue discards confirmed by the server. */
   discardedQueuedRequestIds?: ReadonlySet<string>;
   onStopDeferredRun?: (runId: string) => Promise<void>;
@@ -1080,6 +1085,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     hiddenThreadCommentIds,
     hiddenQueuedCommentIds,
     waitingInLogCommentIds: currentWaitingInLogCommentIds,
+    serverQueueOrder,
     onRetainedSubmissionChange,
     onRestoreReady,
     onEditQueuedComment,
@@ -2692,16 +2698,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         (entry.kind === "thinking" || entry.kind === "tool_call" || entry.kind === "tool_result" || entry.kind === "diff" ||
           (entry.kind === "assistant" && Boolean(entry.text.trim())))));
     const pinned = new Set<string>();
-    const justWaited = (id: string) => {
-      const leftAt = seenWaitingInLog.current.get(id);
-      return leftAt === null || (leftAt !== undefined && Date.now() - leftAt < LEFT_QUEUE_GRACE_MS);
-    };
     let olderUnheard = false;
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
       if (comment.deletedAt || comment.authorType !== "user" || comment.conversationSessionGeneration != null || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
       // Fork: a message that waits in the log stays below everything already delivered, in the order sent.
       if (waitingInLogCommentIds.has(comment.id) ||
-        (justWaited(comment.id) && !comment.consumedByRunId && !comment.steeredIntoRunId &&
+        (justWaited(seenWaitingInLog.current.get(comment.id)) && !comment.consumedByRunId && !comment.steeredIntoRunId &&
           !runs.some(run => openingInputsByRun.get(run.id)?.questionIds.has(comment.id)))) {
         pinned.add(comment.id);
         olderUnheard = true;
@@ -2744,17 +2746,41 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   })), [conversationMode, comments, runs, openingInputsByRun, pinnedInputIds]));
 
   // Fork: the one order of the messages persons sent in a chat, for the waiting and the delivered alike. It is the order
-  // sent; waiting ones whose order was changed elsewhere stand in the order the server delivers them.
+  // sent, unless the waiting ones were put into another order. Then those that open a reply of their own stand in the order
+  // the server delivers them, also after delivery, and one the running reply took stands after the last one sent before it.
+  const waitingOrder = useRef<string[]>([]);
   const inputOrder = useSameEntries(useMemo(() => {
     if (!conversationMode) return NO_INPUT_ORDER;
-    const at = new Map(comments.flatMap(comment => comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id)
-      ? [] : [[comment.id, toMs(comment.createdAt)] as const]));
-    const waiting = (queuedMessageQueue?.entries ?? []).flatMap(({ comment }) => waitingInLogCommentIds.has(comment.id) && at.has(comment.id) ? [comment.id] : []);
-    const times = waiting.map(id => at.get(id)!).sort((a, b) => a - b);
-    waiting.forEach((id, index) => at.set(id, times[index]!));
-    const place = new Map(waiting.map((id, index) => [id, index]));
-    return new Map([...at].sort(([a, atA], [b, atB]) => atA - atB || (place.get(a) ?? 0) - (place.get(b) ?? 0) || a.localeCompare(b)).map(([id], index) => [id, index] as const));
-  }, [conversationMode, comments, returnedCommentIds, queuedMessageQueue, waitingInLogCommentIds]));
+    const openedAt = new Map(runs.flatMap(run => [...(openingInputsByRun.get(run.id)?.questionIds ?? [])].map(id => [id, toMs(run.createdAt)] as const)));
+    // The waiting ones as last known. The server can list only the one it is delivering, so the others keep their place.
+    const listed = [...new Set([...(serverQueueOrder ?? []), ...(queuedMessageQueue?.entries ?? []).map(({ comment }) => comment.id)])];
+    const known = new Set(waitingOrder.current);
+    const moved = listed.filter(id => known.has(id));
+    const listedNow = new Set(listed);
+    waitingOrder.current = [...waitingOrder.current.map(id => listedNow.has(id) ? moved.shift()! : id), ...listed.filter(id => !known.has(id))];
+    const place = new Map(waitingOrder.current.map((id, index) => [id, index]));
+    const delivering = queuedMessageQueue?.executionWait?.reason === "interrupt_handoff";
+    const lastOpenedAt = Math.max(0, ...openedAt.values());
+    const messages = comments.filter(comment => !comment.deletedAt && comment.authorType === "user" && !returnedCommentIds.has(comment.id))
+      .map(comment => {
+        const sentAt = toMs(comment.createdAt);
+        const steered = Boolean(comment.steeredIntoRunId) || inputHeardPoints.has(comment.id) && !openedAt.has(comment.id);
+        const opened = openedAt.get(comment.id) ?? (comment.consumedByRunId
+          ? toMs(comment.conversationAnchorAt ?? linkedRunMetaById.get(comment.consumedByRunId)?.createdAt ?? comment.createdAt) : undefined);
+        // Delivered ones first, by their reply; then the waiting ones in their order; then one still on its way into the
+        // queue, or left out of the server's list while it delivers another.
+        const turn: [number, number] | null = steered ? null : opened !== undefined ? [0, opened]
+          : place.has(comment.id) ? [1, place.get(comment.id)!]
+          : waitingInLogCommentIds.has(comment.id) || (delivering && sentAt > lastOpenedAt) ? [2, 0] : null;
+        return { id: comment.id, sentAt, turn };
+      }).sort((a, b) => a.sentAt - b.sentAt || a.id.localeCompare(b.id));
+    const byTurn = messages.filter(message => message.turn).sort((a, b) => a.turn![0] - b.turn![0] || a.turn![1] - b.turn![1] || a.sentAt - b.sentAt);
+    const inSendOrder = byTurn.every((message, index) => index === 0 || message.sentAt >= byTurn[index - 1]!.sentAt);
+    if (!inSendOrder) for (const message of messages) if (!message.turn) {
+      byTurn.splice(byTurn.findLastIndex(other => other.sentAt <= message.sentAt) + 1, 0, message);
+    }
+    return new Map((inSendOrder ? messages : byTurn).map(({ id }, index) => [id, index] as const));
+  }, [conversationMode, comments, returnedCommentIds, queuedMessageQueue, serverQueueOrder, runs, openingInputsByRun, inputHeardPoints, linkedRunMetaById, waitingInLogCommentIds]));
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId: builtSteeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringOpeningSlotByCommentId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
@@ -6841,40 +6867,36 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     if (queuedEdit?.commentId === commentId)
       setQueuedEdit(null);
   };
-  // Fork: a message that waits in the log keeps its Edit and Delete on the message itself, until the agent has it. Null
-  // while nothing waits, so that a streaming reply redraws no message for this.
-  const discardQueuedCommentRef = useRef(discardQueuedComment);
-  discardQueuedCommentRef.current = discardQueuedComment;
+  // Fork: a message that waits in the log keeps its actions on the message itself, until the agent has it. The strip still
+  // owns the queue: it says what may be done now, with its own guards, and does it (TaskChatQueuedMessages, onRowActions).
+  // Null while nothing waits, so that a streaming reply redraws no message for this.
+  const [queuedRowActions, setQueuedRowActions] = useState<QueuedRowActions | null>(null);
   const offersOwnMessageActions = Boolean(waitingInLogCommentIds.size) && !stopPending && !stoppingReply && !composerPause;
+  const nextQueuedId = queuedMessageQueue?.entries[0]?.comment.id;
+  const nextQueuedHasFiles = Boolean(nextQueuedId && attachments?.some(attachment => attachment.issueCommentId === nextQueuedId));
+  const nextQueuedWithdrawn = queuedInterruptUnavailableReason(queuedMessageQueue?.entries[0]?.comment.chatDeliveryIntent);
   const ownMessageActions = useMemo(() => {
-    if (!offersOwnMessageActions || !queuedMessageQueue?.queueId) return null;
-    const { entries, revision, state, targetRunId, steeringDisposition } = queuedMessageQueue;
-    const next = entries[0];
-    const nextIsFree = Boolean(next && (!targetRunId || !queuedInterruptUnavailableReason(next.comment.chatDeliveryIntent)));
-    const interrupt = onInterruptQueued && nextIsFree
-      ? async () => { await onInterruptQueued(targetRunId, queuedInterruptWitness(queuedMessageQueue, next!.comment.id)); } : undefined;
-    // The next message in line keeps the one delivery action it had in the tray: Steer when the reply can take it,
-    // otherwise Interrupt. A message with a file always waits for the next reply, so it offers Interrupt.
-    const hasFiles = Boolean(next && attachments?.some(attachment => attachment.issueCommentId === next.comment.id));
-    const steer = targetRunId && steeringDisposition === "available" && onSteerQueuedComment && !hasFiles && !next?.source
-      ? () => onSteerQueuedComment(next!.comment.id, revision, false) : undefined;
+    if (!offersOwnMessageActions || !queuedMessageQueue?.queueId || !queuedRowActions) return null;
+    const { entries, targetRunId } = queuedMessageQueue;
+    const { busy, run } = queuedRowActions;
     return (item: TaskChatMessageItem) => {
       const entry = waitingInLogCommentIds.has(item.id) ? entries.find(({ comment }) => comment.id === item.id) : undefined;
       if (!entry || entry.comment.authorUserId !== currentUserId) return null;
-      const isNext = entry === next;
+      // Only the next message in line can be delivered by hand. One with a file always needs a reply of its own.
+      const offered = item.id === nextQueuedId ? queuedRowActions.delivery(item.id) : null;
+      const delivery = offered === "steer" && nextQueuedHasFiles ? "interrupt" : offered;
       return {
-        always: isNext && interrupt && !targetRunId && state === "deferred" && !queuedMessageQueue.executionWait
-          ? <TaskChatSendWaitingMessage messageId={item.id} atOnce={isUserStop(newestLinkedRunId ?? "")}
-            onSend={interrupt} /> : undefined,
-        onHover: <TaskChatWaitingMessageActions messageId={item.id}
-          onSteer={isNext ? steer : undefined}
-          onInterrupt={isNext && !steer && targetRunId && steeringDisposition !== "temporarily_unavailable" ? interrupt : undefined}
+        always: delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
+          onSend={() => run(item.id, "interrupt")} /> : undefined,
+        onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
+          onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
+          onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
           onEdit={entry.canEdit && onEditQueuedComment ? () => beginQueuedEdit(item.id) : undefined}
-          onDelete={entry.canDiscard && onDiscardQueuedComment ? () => discardQueuedCommentRef.current(item.id, revision) : undefined} />,
+          onDelete={entry.canDiscard && onDiscardQueuedComment ? () => run(item.id, "discard") : undefined} />,
       };
     };
-  }, [offersOwnMessageActions, queuedMessageQueue, waitingInLogCommentIds, currentUserId, attachments, onSteerQueuedComment, onEditQueuedComment,
-    onDiscardQueuedComment, onInterruptQueued, beginQueuedEdit, isUserStop, newestLinkedRunId]);
+  }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
+    nextQueuedWithdrawn, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId]);
   const mountQueuedMessages =
     showComposer &&
     !composerPause &&
@@ -7243,6 +7265,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                               : undefined
                           }
                           onDiscard={discardQueuedComment}
+                          onRowActions={conversationMode ? setQueuedRowActions : undefined}
                         /> : null}
                       </Suspense>
                       <div className="relative z-10">

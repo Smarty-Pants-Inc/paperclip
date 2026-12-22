@@ -1,5 +1,5 @@
 import { lazy, memo, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useSharedRows } from "./stable-inputs";
+import { useSameEntries, useSharedRows } from "./stable-inputs";
 import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, TaskChatQuestionOrder, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
 import { groupFastReplies } from "./task-chat-adapter";
@@ -540,6 +540,7 @@ function renderItem(
 type ThreadRowRender = Pick<TaskChatThreadViewProps, "onApprovalDecision" | "renderInteraction" | "renderBrief" | "renderMessageActions" |
   "renderQueuedAction" | "onRuntimeRequestDecision" | "onTryAgainNoLiveExecutionPath" | "tryAgainNoLiveExecutionPathPending" | "onRetryFailedRun" |
   "retryFailedRunId" | "attachments" | "onOpenSkill" | "onOpenBrowser" | "renderStoppedRunPause" | "companyId" | "renderTurn">;
+const NO_PLACED_PINS: ReadonlySet<string> = new Set();
 type ThreadRowProps = {
   item: TaskChatItem;
   render: ThreadRowRender;
@@ -553,6 +554,8 @@ type ThreadRowProps = {
   historyVisible?: boolean;
   pluginEmbedRunId?: string;
   turnInput?: unknown;
+  /** Fork: a waiting message drawn among the rows still says that the agent has not heard it. */
+  unheard?: boolean;
   /** The row's content when the parent had to build it to know whether the row draws (streamlined layout). */
   content?: { node: ReactNode };
   className?: string;
@@ -591,7 +594,7 @@ function sameThreadRow(previous: ThreadRowProps, next: ThreadRowProps) {
     rowRenderFields(next.item).every(field => Object.is(previous.render[field], next.render[field]));
 }
 
-function threadRowContent({ item, render: r, notice, opening, retry, retryable, welcome, historyVisible = true, pluginEmbedRunId, turnInput }: ThreadRowProps): ReactNode {
+function threadRowContent({ item, render: r, notice, opening, retry, retryable, welcome, historyVisible = true, pluginEmbedRunId, turnInput, unheard = false }: ThreadRowProps): ReactNode {
   if (notice) return notice.content;
   const renderedTurn = item.kind === "turn" ? r.renderTurn?.(item, opening, turnInput) : undefined;
   if (renderedTurn !== undefined) return renderedTurn;
@@ -602,7 +605,7 @@ function threadRowContent({ item, render: r, notice, opening, retry, retryable, 
     item, r.onApprovalDecision, r.renderInteraction, r.renderBrief, r.renderMessageActions, r.renderQueuedAction, r.onRuntimeRequestDecision, "classic",
     runRetry ?? r.onTryAgainNoLiveExecutionPath, runRetry ? r.retryFailedRunId === runId : r.tryAgainNoLiveExecutionPathPending,
     retryable ? item.id : undefined, r.onRetryFailedRun, r.retryFailedRunId, r.attachments, r.onOpenSkill, r.onOpenBrowser,
-    false, r.renderStoppedRunPause, r.companyId, pluginEmbedRunId,
+    unheard, r.renderStoppedRunPause, r.companyId, pluginEmbedRunId,
   );
 }
 
@@ -613,7 +616,7 @@ const TaskChatThreadRow = memo(function TaskChatThreadRow(row: ThreadRowProps) {
   const { item, questionId, endsQuestion } = row;
   return (
     <div data-conversation-typography="" data-thread-anchor={threadRowKey(item)}
-      id={item.kind === "message" ? `comment-${item.id}` : undefined} className={row.className} data-thread-item-kind={row.kindAttr}>
+      id={item.kind === "message" ? `comment-${item.id}` : undefined} className={row.className} data-thread-item-kind={row.kindAttr} data-pinned-input={row.unheard ? "" : undefined}>
       <TaskChatAnswerFooterScope questionId={questionId}><TaskChatQuestionGroup questionId={questionId}>
         {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
         <TaskChatChronologicalItem item={item}>{row.content ? row.content.node : threadRowContent(row)}</TaskChatChronologicalItem>
@@ -761,6 +764,7 @@ export function TaskChatThreadView({
     const grouped = groupFastReplies(openSegment ? visible.slice(0, -1) : visible, fastReplies.comments, fastReplies);
     return openSegment ? { items: [...grouped.items, last], segmentOpening: grouped.tailOpening, placedPins } : { ...grouped, placedPins };
   }, [groupedItems, pinnedInputIds, inputOrder, inputHeardPoints, runOutputRuns, fastReplies]);
+  const unheardRows = useSameEntries(placedPins ?? NO_PLACED_PINS);
   const visibleItems = useSharedRows(builtItems, item => `${item.kind}:${item.id}`);
   const tail = typeof renderTail === "function" ? renderTail(tailOpening) : renderTail;
   const pinnedItems = useMemo(() => {
@@ -827,6 +831,7 @@ export function TaskChatThreadView({
         retry: item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined, retryable: item.id === retryableMarkerId,
         welcome, historyVisible: welcome ? historyVisible : undefined, pluginEmbedRunId: pluginEmbedRunByItemId.get(item.id),
         turnInput: item.kind === "turn" ? turnInput?.(item) : undefined,
+        unheard: unheardRows.has(item.id) || undefined,
       };
       if (!streamlined) {
         rows.push({ ...row, className: cn(
@@ -854,7 +859,7 @@ export function TaskChatThreadView({
     return rows;
   }, [
     visibleItems, segmentOpening, retryMarkers, streamlined, answerQuestions, rowRender, executionNotice, onboardingWelcomeAnimation, historyVisible,
-    retryableMarkerId, replayMask, pluginEmbedRunByItemId, turnInput,
+    retryableMarkerId, replayMask, pluginEmbedRunByItemId, turnInput, unheardRows,
   ]);
   const headerRef = useRef<HTMLDivElement>(null);
   const hasHeader = Boolean(header);
