@@ -1,4 +1,6 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { evaluateAgentInvokability } from "./agent-invokability.js";
+import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -54,6 +56,7 @@ import {
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
 import { type AuthorizationActor, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { isPersonalDashboardConversation } from "./responsibility-privacy.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -98,12 +101,13 @@ import {
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
   assertValidCreatedFromIssueId,
   createdFromIssueCondition,
 } from "./issue-creation-origin.js";
-import { loadRunBoundIssue } from "./issue-creation-source.js";
+import { loadRunSourceIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import type { IssueParentAdjustment } from "@paperclipai/shared";
@@ -117,7 +121,7 @@ import {
 import { Buffer } from "node:buffer";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import { isExplicitContinuationRetryClaim } from "./explicit-continuation-retry-claim.js";
+import { explicitContinuationClaimRunColumns, isExplicitContinuationRetryClaim } from "./explicit-continuation-retry-claim.js";
 import { nativeManualAdmissionHoldsExecution } from "./native-runtime/native-runner-ownership.js";
 import { markdownToPlainText, parseMarkdown } from "chat";
 import { createExternalReviewWaitReader, type ExternalReviewWaitReader } from "./native-runtime/external-review-wait.js";
@@ -207,6 +211,7 @@ import {
 import type {
   AcceptedPlanDecomposition,
   ExecutionWorkspace,
+  IssueExecutionPolicy,
   IssueBlockerStalledWakeContext,
   IssueComment,
   IssueCommentAuthorType,
@@ -294,7 +299,9 @@ import {
   assertExpectedExecutionStageMatch,
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
 } from "./issue-execution-policy.js";
+import { scheduledIssueMonitorWait } from "./issue-monitors.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { sandboxProviderForAssignee } from "./agent-runner-selection.js";
@@ -366,6 +373,7 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
@@ -670,7 +678,12 @@ async function resolveCommentCreatedByRun(
   const existing = await dbOrTx
     .select({
       id: heartbeatRuns.id,
-      contextSnapshot: heartbeatRuns.contextSnapshot,
+      // Every key isExternalChatPresentationContext reads.
+      contextSnapshot: heartbeatRunJsonKeys(
+        heartbeatRuns.contextSnapshot,
+        ["source", "externalChatContinuation", "paperclipWake"],
+        { paperclipWake: ["externalInteractionContinuation"] },
+      ),
     })
     .from(heartbeatRuns)
     .where(
@@ -2258,8 +2271,12 @@ type IssueChildCreateInput = IssueCreateInput & {
   actorUserId?: string | null;
 };
 type AcceptedPlanDecompositionInput = {
+  inOneTransaction?: true;
   acceptedPlanRevisionId: string;
   children: IssueChildCreateInput[];
+  /** Before watchdog serialization. Review IDs generated for this request are not caller choices. */
+  askedChildren?: Pick<IssueChildCreateInput, "status" | "blockedByIssueIds">[];
+  generatedReviewIds?: ReadonlySet<string>;
   actorAgentId?: string | null;
   actorUserId?: string | null;
   actorRunId?: string | null;
@@ -2502,6 +2519,7 @@ const ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS = new Set([
   "updatedByUserId",
   "actorAgentId",
   "actorUserId",
+  "channelId", // resolved from the requested channel, not a separate choice
   "executionWorkspaceInheritanceMode",
   "skipExecutionWorkspaceInheritance",
 ]);
@@ -2537,6 +2555,83 @@ function normalizeIssuePlanDecompositionChildIds(value: unknown): string[] {
   return value.filter(
     (item): item is string => typeof item === "string" && item.length > 0,
   );
+}
+
+// A retry can remove private marks, not replace the saved choices. Compare the *effective*
+// drafts, translating only values the server supplied. A match is never permission to
+// throw away a saved value whose origin (caller or server) the old claim cannot tell us.
+function resumedPlanDrafts(claim: IssuePlanDecompositionRow, data: AcceptedPlanDecompositionInput): IssueChildCreateInput[] | null {
+  const drafts = claim.requestedChildren as unknown as IssueChildCreateInput[];
+  if (claim.status !== "in_flight" || data.children.length !== drafts.length) return null;
+  const made = normalizeIssuePlanDecompositionChildIds(claim.childIssueIds);
+  // Same JSON shape as the claim. Do not mutate the request between the two claim reads.
+  const retry = JSON.parse(JSON.stringify(data.children)) as IssueChildCreateInput[];
+  for (const [i, child] of retry.entries()) {
+    const draft = drafts[i]!;
+    if (child.visibility === "private" && draft.visibility !== "private") return null;
+
+    // Bind only newly generated review IDs to their saved slots. Explicit IDs, principals,
+    // order, and the rest of the policy must still match, including in already made work.
+    const policy = child.executionPolicy as IssueExecutionPolicy | null;
+    const saved = draft.executionPolicy as IssueExecutionPolicy | null;
+    for (const [j, stage] of policy?.stages.entries() ?? []) {
+      const prior = saved?.stages[j];
+      if (!prior) return null;
+      if (data.generatedReviewIds?.has(stage.id)) stage.id = prior.id;
+      for (const [k, participant] of stage.participants.entries()) {
+        const previous = prior.participants[k];
+        if (!previous) return null;
+        if (data.generatedReviewIds?.has(participant.id)) participant.id = previous.id;
+      }
+    }
+  }
+
+  // Only fresh draft IDs prove a generated link. Compare dependencies in the
+  // original ID space, including the entire first child's list if still pending.
+  const originalIds = new Map(retry.map((child, i) => [child.id, drafts[i]!.id!]));
+  const comparable = retry.map((child, i) => {
+    if (i === 0 && made.length && data.askedChildren) {
+      // The route can now chain the first child to itself, or its earlier follow-up
+      // may have closed. Only for this already made child, keep the original link
+      // and blocked status if a watchdog chain could have supplied them.
+      const asked = data.askedChildren[0]!;
+      const first = drafts[0]!;
+      const waits = first.blockedByIssueIds;
+      if (first.status === "blocked" && waits?.length && first.id && drafts[1]?.blockedByIssueIds?.includes(first.id)) {
+        const blockers = asked.blockedByIssueIds ?? [];
+        const kept = blockers.length === waits.length - 1 ? [...blockers, waits[waits.length - 1]!] : blockers;
+        return { ...child, status: first.status, blockedByIssueIds: kept };
+      }
+      return { ...child, status: asked.status, blockedByIssueIds: asked.blockedByIssueIds };
+    }
+    if (!child.blockedByIssueIds) return child;
+    return { ...child, blockedByIssueIds: child.blockedByIssueIds.map(id => originalIds.get(id) ?? id) };
+  });
+
+  // Only the authorized sender, resolved channel and monitor scheduler are refreshed.
+  // Other than visibility, every caller field participates by default.
+  const choices = (child: IssueChildCreateInput) => {
+    const policy = child.executionPolicy as IssueExecutionPolicy | null;
+    return {
+      ...normalizeAcceptedPlanDecompositionFingerprintChild(child),
+      visibility: undefined,
+      workspaceSelectionActor: undefined,
+      actorRunId: undefined,
+      actorResponsibleUserId: undefined,
+      trustExplicitResponsibleUserId: undefined,
+      sourceTrust: undefined,
+      blockedByIssueIds: child.blockedByIssueIds,
+      executionPolicy: policy?.monitor ? { ...policy, monitor: { ...policy.monitor, scheduledBy: null } } : child.executionPolicy,
+    };
+  };
+  if (!isDeepStrictEqual(drafts.map(choices), comparable.map(choices))) return null;
+
+  const realIds = new Map(retry.map((child, i) => [child.id, made[i]]));
+  return retry.map((child, i) => {
+    if (i < made.length) return drafts[i]!;
+    if (!child.blockedByIssueIds) return child;
+    return { ...child, blockedByIssueIds: child.blockedByIssueIds.map(id => realIds.get(id) ?? id) };
+  });
 }
 
 export function readAcceptedPlanConfirmationTarget(
@@ -4359,6 +4454,9 @@ type IssueBlockerAttentionNode = {
   executionRunId?: string | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
+  executionPolicy?: Record<string, unknown> | null;
+  executionState?: Record<string, unknown> | null;
+  monitorNextCheckAt?: Date | string | null;
 };
 type IssueBlockerAttentionInputNode = Pick<
   IssueBlockerAttentionNode,
@@ -4405,6 +4503,8 @@ type IssueBlockerAttentionActivePathRow = {
 type IssueBlockerAttentionAgentRow = {
   id: string;
   companyId: string;
+  name?: string;
+  reportsTo?: string | null;
   status: string;
 };
 
@@ -4449,6 +4549,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerAgentId: string | null;
     ownerUserId: string | null;
     systemHeld: boolean;
+    fileHold: boolean;
     makerHeld: boolean;
     providerRunId: string | null;
   }[];
@@ -4670,6 +4771,34 @@ function blockerSampleIdentifier(
   node: IssueBlockerAttentionNode | null | undefined,
 ) {
   return node?.identifier ?? node?.id ?? null;
+}
+
+/** A future scheduled monitor owned by the blocker's own assignee keeps an
+ * idle in-review blocker live. A pending stage or another agent's monitor is
+ * a different wait and does not count here. */
+function blockerHasLiveScheduledReviewMonitor(
+  node: IssueBlockerAttentionNode,
+  now: number,
+) {
+  if (node.status !== "in_review" || !node.assigneeAgentId) return false;
+  if (parseIssueExecutionState(node.executionState)?.status === "pending") return false;
+  const nextCheckAt = node.monitorNextCheckAt instanceof Date
+    ? node.monitorNextCheckAt
+    : node.monitorNextCheckAt
+      ? new Date(node.monitorNextCheckAt)
+      : null;
+  if (!nextCheckAt || Number.isNaN(nextCheckAt.getTime()) || nextCheckAt.getTime() <= now) return false;
+  try {
+    return scheduledIssueMonitorWait({
+      assigneeAgentId: node.assigneeAgentId,
+      assigneeUserId: node.assigneeUserId,
+      status: node.status,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: node.executionPolicy ?? null,
+    }, node.assigneeAgentId) !== null;
+  } catch {
+    return false;
+  }
 }
 
 function appendBlockerAttentionEdges(
@@ -5097,6 +5226,9 @@ async function readBlockerGraphSingleQuery(
           bi.execution_workspace_id as "executionWorkspaceId",
           bi.assignee_agent_id as "assigneeAgentId",
           bi.assignee_user_id as "assigneeUserId",
+          bi.monitor_next_check_at as "monitorNextCheckAt",
+          bi.execution_policy as "executionPolicy",
+          bi.execution_state as "executionState",
           (bi.status = 'done') as "pendingFinalize",
           0 as "edgeKind"
         from expandable_nodes en
@@ -5125,6 +5257,9 @@ async function readBlockerGraphSingleQuery(
           child.execution_workspace_id as "executionWorkspaceId",
           child.assignee_agent_id as "assigneeAgentId",
           child.assignee_user_id as "assigneeUserId",
+          child.monitor_next_check_at as "monitorNextCheckAt",
+          child.execution_policy as "executionPolicy",
+          child.execution_state as "executionState",
           false as "pendingFinalize",
           1 as "edgeKind"
         from expandable_nodes en
@@ -5153,6 +5288,9 @@ async function readBlockerGraphSingleQuery(
         "executionWorkspaceId",
         "assigneeAgentId",
         "assigneeUserId",
+        "monitorNextCheckAt",
+        "executionPolicy",
+        "executionState",
         "pendingFinalize",
         "edgeKind"
       from bounded_raw_edges
@@ -5173,6 +5311,9 @@ async function readBlockerGraphSingleQuery(
         e."executionWorkspaceId",
         e."assigneeAgentId",
         e."assigneeUserId",
+        e."monitorNextCheckAt",
+        e."executionPolicy",
+        e."executionState",
         e."pendingFinalize",
         false as "capped"
       from deduped_edges e
@@ -5193,6 +5334,9 @@ async function readBlockerGraphSingleQuery(
         null::uuid as "executionWorkspaceId",
         null::uuid as "assigneeAgentId",
         null::text as "assigneeUserId",
+        null::timestamptz as "monitorNextCheckAt",
+        null::jsonb as "executionPolicy",
+        null::jsonb as "executionState",
         false as "pendingFinalize",
         true as "capped"
       where (select capped from edge_status)
@@ -5333,6 +5477,9 @@ async function readIssueBlockerAttentionBatch(
           executionRunId: row.executionRunId,
           assigneeAgentId: row.assigneeAgentId,
           assigneeUserId: row.assigneeUserId,
+          monitorNextCheckAt: row.monitorNextCheckAt ?? null,
+          executionPolicy: row.executionPolicy ?? null,
+          executionState: row.executionState ?? null,
         });
       }
       const edges = edgesByIssueId.get(row.issueId) ?? [];
@@ -5405,6 +5552,9 @@ async function readIssueBlockerAttentionBatch(
         executionWorkspaceId: issues.executionWorkspaceId,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        monitorNextCheckAt: issues.monitorNextCheckAt,
+        executionPolicy: issues.executionPolicy,
+        executionState: issues.executionState,
       };
       const explicitBlockerRowsPromise: Promise<IssueBlockerAttentionQueryRow[]> = dbOrTx
         .select(explicitSelectFields)
@@ -5460,6 +5610,9 @@ async function readIssueBlockerAttentionBatch(
           executionRunId: issues.executionRunId,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
+          monitorNextCheckAt: issues.monitorNextCheckAt,
+          executionPolicy: issues.executionPolicy,
+          executionState: issues.executionState,
         })
         .from(issues)
         .where(
@@ -5537,6 +5690,9 @@ async function readIssueBlockerAttentionBatch(
             id: row.blockerIssueId, companyId: row.companyId, parentId: row.parentId, identifier: row.identifier,
             title: row.title, status: row.status, executionRunId: row.executionRunId,
             assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId,
+            monitorNextCheckAt: row.monitorNextCheckAt ?? null,
+            executionPolicy: row.executionPolicy ?? null,
+            executionState: row.executionState ?? null,
           });
         }
         const edges = edgesByIssueId.get(row.issueId) ?? [];
@@ -5806,7 +5962,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.systemHeld)) &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.fileHold)) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -5819,6 +5975,7 @@ async function readIssueBlockerAttentionBatch(
             ownerAgentId: string | null;
             ownerUserId: string | null;
             systemHeld: boolean;
+            fileHold: boolean;
             makerHeld: boolean;
             providerRunId: string | null;
           }> = [];
@@ -5851,22 +6008,22 @@ async function readIssueBlockerAttentionBatch(
         })(),
     preloaded?.agents !== undefined
       ? Promise.resolve(
-          preloaded.agents.filter(
-            (row) => row.companyId === companyId && agentIds.has(row.id),
-          ),
+          agentIds.size === 0
+            ? []
+            : preloaded.agents.filter((row) => row.companyId === companyId),
         )
-      : (async () => {
-          const out: IssueBlockerAttentionAgentRow[] = [];
-          for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-            out.push(
-              ...(await dbOrTx
-                .select({ id: agents.id, companyId: agents.companyId, status: agents.status })
-                .from(agents)
-                .where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk)))),
-            );
-          }
-          return out;
-        })(),
+      : agentIds.size === 0
+        ? Promise.resolve([] as IssueBlockerAttentionAgentRow[])
+        : (dbOrTx
+            .select({
+              id: agents.id,
+              companyId: agents.companyId,
+              name: agents.name,
+              reportsTo: agents.reportsTo,
+              status: agents.status,
+            })
+            .from(agents)
+            .where(eq(agents.companyId, companyId)) as Promise<IssueBlockerAttentionAgentRow[]>),
   ]);
 
   for (const row of activeRunRows) {
@@ -5981,7 +6138,8 @@ async function readIssueBlockerAttentionBatch(
     ));
     // A save covers the task itself, not its dependencies. Do not let it
     // short-circuit traversal or make an independently blocked path live.
-    const fileHolds = recoveryActionRows.filter(row => row.status === "resolved" && row.systemHeld).map(row => row.id);
+    // Fork: adopted exports, like resolved restore holds, need bounded, same-assignee coverage.
+    const fileHolds = recoveryActionRows.filter(row => row.fileHold).map(row => row.id);
     for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
       for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
     }
@@ -5996,7 +6154,37 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
-  const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
+  const companyAgents = agentRows.map((agent) => ({
+    id: agent.id,
+    companyId: agent.companyId,
+    name: agent.name ?? agent.id,
+    reportsTo: agent.reportsTo ?? null,
+    status: agent.status,
+  }));
+  const agentsById = new Map(companyAgents.map((agent) => [agent.id, agent]));
+  const invokableAgentIds = new Map<string, boolean>();
+  const isAgentInvokable = (agentId: string | null | undefined) => {
+    if (!agentId) return false;
+    const cached = invokableAgentIds.get(agentId);
+    if (cached !== undefined) return cached;
+    const assignee = agentsById.get(agentId);
+    const invokable = Boolean(
+      assignee &&
+      assignee.companyId === companyId &&
+      evaluateAgentInvokability(assignee, companyAgents).invokable,
+    );
+    invokableAgentIds.set(agentId, invokable);
+    return invokable;
+  };
+  const scheduledMonitorNow = Date.now();
+  for (const node of evidenceNodes.values()) {
+    if (
+      blockerHasLiveScheduledReviewMonitor(node, scheduledMonitorNow) &&
+      isAgentInvokable(node.assigneeAgentId)
+    ) {
+      explicitWaitingIssueIds.add(node.id);
+    }
+  }
 
   type PathClassification = {
     covered: boolean;
@@ -9257,7 +9445,7 @@ export function issueService(db: Db) {
       ]);
       const [existingRun, actorRun] = await Promise.all([
         tx
-          .select()
+          .select(explicitContinuationClaimRunColumns)
           .from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, input.expectedCheckoutRunId))
           .then((rows) => rows[0] ?? null),
@@ -9274,7 +9462,7 @@ export function issueService(db: Db) {
         return { adopted: null, latest: lockedIssue };
       }
       if (lockedIssue.executionRunId && lockedIssue.executionRunId !== input.expectedCheckoutRunId) {
-        const executionRun = await tx.select().from(heartbeatRuns)
+        const executionRun = await tx.select(explicitContinuationClaimRunColumns).from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("no key update")
           .then(rows => rows[0] ?? null);
         if (isExplicitContinuationRetryClaim(lockedIssue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
@@ -9414,7 +9602,7 @@ export function issueService(db: Db) {
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
       );
       const run = await tx
-        .select()
+        .select(explicitContinuationClaimRunColumns)
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, issue.executionRunId))
         .then((rows) => rows[0] ?? null);
@@ -9475,7 +9663,7 @@ export function issueService(db: Db) {
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.checkoutRunId} for no key update`,
       );
       const run = await tx
-        .select()
+        .select(explicitContinuationClaimRunColumns)
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, issue.checkoutRunId))
         .then((rows) => rows[0] ?? null);
@@ -9490,7 +9678,7 @@ export function issueService(db: Db) {
           sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
         );
         const executionRun = await tx
-          .select()
+          .select(explicitContinuationClaimRunColumns)
           .from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, issue.executionRunId))
           .then((rows) => rows[0] ?? null);
@@ -11726,7 +11914,12 @@ export function issueService(db: Db) {
     decomposeAcceptedPlan: async (
       sourceIssueId: string,
       data: AcceptedPlanDecompositionInput,
-    ) => {
+    ): Promise<{
+      decomposition: ReturnType<typeof serializeAcceptedPlanDecomposition>;
+      childIssueIds: string[];
+      childIssues: Array<typeof issues.$inferSelect>;
+      newlyCreatedIssues: Array<typeof issues.$inferSelect>;
+    }> => {
       const sourceIssue = await db
         .select({
           id: issues.id,
@@ -11739,6 +11932,23 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!sourceIssue) throw notFound("Source issue not found");
 
+      // With tasks.privacy set, a plan is written whole: a refusal or any other failure leaves it as it was, and one half made
+      // before can be finished by anyone who may send it. Its locks come first, in the order one create takes them.
+      if (!data.inOneTransaction && newPrivateRootsDisabled()) {
+        const [claim] = await db.select({ made: issuePlanDecompositions.childIssueIds })
+          .from(issuePlanDecompositions).where(and(eq(issuePlanDecompositions.companyId, sourceIssue.companyId),
+            eq(issuePlanDecompositions.sourceIssueId, sourceIssue.id),
+            eq(issuePlanDecompositions.acceptedPlanRevisionId, data.acceptedPlanRevisionId)));
+        const waiting = data.children.slice(normalizeIssuePlanDecompositionChildIds(claim?.made).length);
+        const agentIds = [...new Set(waiting.map((child) => child.assigneeAgentId).filter((id): id is string => Boolean(id)))].sort();
+        return db.transaction(async (tx) => {
+          await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, sourceIssue.companyId)).for("no key update");
+          for (const agentId of agentIds) await lockAgentWork(tx as unknown as Db, sourceIssue.companyId, agentId);
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${sourceIssue.companyId}`}, 0))`);
+          return issueService(tx as unknown as Db).decomposeAcceptedPlan(sourceIssueId, { ...data, inOneTransaction: true });
+        });
+      }
+
       const requestFingerprint =
         createAcceptedPlanDecompositionRequestFingerprint({
           acceptedPlanRevisionId: data.acceptedPlanRevisionId,
@@ -11746,8 +11956,9 @@ export function issueService(db: Db) {
         });
 
       const initialClaim = await db.transaction(async (tx) => {
+        const lock = data.inOneTransaction ? sql`for no key update` : sql`for update`;
         await tx.execute(
-          sql`select ${issues.id} from ${issues} where ${issues.id} = ${sourceIssue.id} for update`,
+          sql`select ${issues.id} from ${issues} where ${issues.id} = ${sourceIssue.id} and ${issues.companyId} = ${sourceIssue.companyId} ${lock}`,
         );
 
         const belongsToPlanDocument = await tx
@@ -11833,7 +12044,8 @@ export function issueService(db: Db) {
           return created;
         }
 
-        if (existing.requestFingerprint !== requestFingerprint) {
+        if (existing.requestFingerprint !== requestFingerprint &&
+          !(data.inOneTransaction && resumedPlanDrafts(existing, data))) {
           throw conflict(
             "Accepted-plan decomposition already exists for this revision with a different child set",
           );
@@ -11846,22 +12058,25 @@ export function issueService(db: Db) {
       const newlyCreatedIssues: Array<typeof issues.$inferSelect> = [];
 
       while (true) {
+        const ownClaim = and(eq(issuePlanDecompositions.id, currentClaim.id), eq(issuePlanDecompositions.companyId, sourceIssue.companyId));
         const step = await db.transaction(async (tx) => {
           await tx.execute(
             sql`select ${issuePlanDecompositions.id}
                 from ${issuePlanDecompositions}
-                where ${issuePlanDecompositions.id} = ${currentClaim.id}
+                where ${ownClaim}
                 for update`,
           );
 
           const claim = await tx
             .select()
             .from(issuePlanDecompositions)
-            .where(eq(issuePlanDecompositions.id, currentClaim.id))
+            .where(ownClaim)
             .then((rows) => rows[0] ?? null);
           if (!claim)
             throw notFound("Accepted-plan decomposition claim not found");
-          if (claim.requestFingerprint !== requestFingerprint) {
+          const resumed = data.inOneTransaction && claim.requestFingerprint !== requestFingerprint
+            ? resumedPlanDrafts(claim, data) : null;
+          if (claim.requestFingerprint !== requestFingerprint && !resumed) {
             throw conflict(
               "Accepted-plan decomposition already exists for this revision with a different child set",
             );
@@ -11905,7 +12120,7 @@ export function issueService(db: Db) {
                 ...ownerPatch,
                 updatedAt: completedAt,
               })
-              .where(eq(issuePlanDecompositions.id, claim.id))
+              .where(ownClaim)
               .returning();
             if (!completed)
               throw new Error(
@@ -11917,7 +12132,10 @@ export function issueService(db: Db) {
             };
           }
 
-          const nextChildInput = data.children[existingChildIssueIds.length];
+          // After the first corrected step the claim holds the ids of the real chained children.
+          const drafts = resumed ?? (data.inOneTransaction && initialClaim.requestFingerprint !== requestFingerprint
+            ? claim.requestedChildren as unknown as IssueChildCreateInput[] : data.children);
+          const nextChildInput = drafts[existingChildIssueIds.length];
           if (!nextChildInput) {
             throw new Error(
               "Accepted-plan decomposition child cursor moved past the requested children",
@@ -11949,12 +12167,13 @@ export function issueService(db: Db) {
             .update(issuePlanDecompositions)
             .set({
               status: nextStatus,
+              ...(resumed ? { requestFingerprint, requestedChildren: resumed as unknown as Record<string, unknown>[] } : {}),
               childIssueIds: nextIds,
               completedAt: nextStatus === "completed" ? now : null,
               ...ownerPatch,
               updatedAt: now,
             })
-            .where(eq(issuePlanDecompositions.id, claim.id))
+            .where(ownClaim)
             .returning();
           if (!updatedClaim)
             throw new Error(
@@ -12656,20 +12875,11 @@ export function issueService(db: Db) {
           userId: issueData.createdByUserId, agentId: issueData.createdByAgentId,
         }) : null;
         // The task the creating run was bound to, when a run created this task.
-        let runSourceIssueId: string | null = null;
-        let runSourceIssueIsConversation = false;
-        const sourceRunId = issueData.originRunId ?? actorRunId;
-        if (sourceRunId && isUuidLike(sourceRunId)) {
-          const [sourceRun] = await tx.select().from(heartbeatRuns)
-            .where(and(eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, companyId)));
-          // Same binding rules as creation-source reads: native identity, issue
-          // scope, then legacy task context (including identifiers), company-scoped.
-          if (sourceRun) {
-            const runBoundIssue = await loadRunBoundIssue(tx as unknown as Db, sourceRun);
-            runSourceIssueId = runBoundIssue?.id ?? null;
-            runSourceIssueIsConversation = Boolean(runBoundIssue?.conversationAgentId);
-          }
-        }
+        // Same binding rules as creation-source reads: native identity, issue
+        // scope, then legacy task context (including identifiers), company-scoped.
+        const runSourceIssue = await loadRunSourceIssue(tx as unknown as Db, companyId, issueData.originRunId ?? actorRunId);
+        const runSourceIssueId = runSourceIssue?.id ?? null;
+        const runSourceIssueIsConversation = Boolean(runSourceIssue?.conversationAgentId);
         // Privacy follows structure: the requested parent (even when placed
         // beside it), the chat that handed this off, or the run's task.
         let privacyParentIssueId = requestedParentId ?? handoffSource?.id ?? runSourceIssueId;
@@ -12695,6 +12905,7 @@ export function issueService(db: Db) {
           privacyRootIssueId = issueData.id;
         }
 
+        let inPrivateProject = false;
         if (issueData.projectId) {
           const selectedProject = await tx
             .select({ visibility: projects.visibility })
@@ -12703,6 +12914,7 @@ export function issueService(db: Db) {
             .then((rows) => rows[0] ?? null);
           if (!selectedProject) throw notFound("Project not found");
           if (selectedProject.visibility === "private") {
+            inPrivateProject = true;
             visibility = "private";
             if (!privacyRootIssueId) {
               issueData.id ??= randomUUID();
@@ -12729,12 +12941,18 @@ export function issueService(db: Db) {
           }
         }
 
+        // A private root is private by its own mark. Inherited privacy and the welcome chat pass.
+        if (issueData.visibility === "private" && !inheritedPrivateSubtree && !inPrivateProject && !inPrivateChannel &&
+          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          assertNewPrivateRootAllowed("task");
+        }
+
         if (visibility === "private" && !issueData.projectId && !inheritedPrivateSubtree && !inPrivateChannel) {
           if (!responsibleUserId) {
             throw unprocessable("Private tasks require a responsible user");
           }
-          // A private welcome chat belongs to its participants before any project exists.
-          if (!(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          // Personal conversations stay private and unfiled; they never create a per-person project.
+          if (!isPersonalDashboardConversation(issueData.originKind ?? null)) {
             const personalProject = await ensurePersonalPrivateProject(tx, companyId, responsibleUserId);
             issueData.projectId = personalProject.id;
           }
@@ -13815,6 +14033,9 @@ export function issueService(db: Db) {
           // Privacy inherited through task ancestry can authorize saved notices
           // on descendants as well as this task.
           await notifyChatInboundWakeNotices(tx, { companyId: receiptExisting.companyId });
+          // With tasks.privacy set, an open task turns private only through a place that is private now, read under these locks.
+          const onlyByPlace = newPrivateRootsDisabled() && receiptExisting.visibility !== "private" && issueData.visibility !== "open";
+          if (onlyByPlace) { delete patch.visibility; delete patch.privacyRootIssueId; }
           const nextProjectId = issueData.projectId !== undefined ? issueData.projectId : receiptExisting.projectId;
           const [privacyProject] = nextProjectId ? await tx.select().from(projects)
             .where(and(eq(projects.id, nextProjectId), eq(projects.companyId, existing.companyId))) : [];
@@ -13873,6 +14094,7 @@ export function issueService(db: Db) {
           } else if (issueData.visibility === "private" && !patch.privacyRootIssueId) {
             patch.privacyRootIssueId = receiptExisting.id;
           }
+          if (onlyByPlace && issueData.visibility === "private" && patch.visibility !== "private") assertNewPrivateRootAllowed("task");
         }
         const effectiveNextProjectId = patch.projectId !== undefined ? patch.projectId : receiptExisting.projectId;
         if (effectiveNextProjectId !== receiptExisting.projectId && !explicitWorkspaceFieldsChanged) {
@@ -14131,6 +14353,12 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        // The old path may become private after detachment. The new task alone cannot prove who may still read it.
+        // Fork: a replaced title is withdrawn too.
+        if (replacedTitleIsWithdrawn(receiptExisting, updated.title) || receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||
+            (receiptExisting.visibility !== "private" && updated.visibility === "private"))) {
+          await recordTaskContentWithdrawn(tx, { companyId: updated.companyId, issueIds: [updated.id] });
+        }
         // A hiring manager's retirement of the new assignee cannot interleave (see the helper). It runs after
         // the write, so a caller that locked the task row first (an agent's PATCH with a comment) keeps one order.
         if (updated.assigneeAgentId && updated.assigneeAgentId !== receiptExisting.assigneeAgentId) {
@@ -14147,17 +14375,19 @@ export function issueService(db: Db) {
           // Creation and tree changes hold the same company lock. No child can
           // slip into the tree between discovering descendants and protecting them.
           const protectedRows = await tx.execute(sql`with recursive descendants as (
-            select i.id, i.parent_id, i.privacy_parent_issue_id from issues i
+            select i.id, i.channel_id is not null and i.visibility <> 'private' as withdraw_path from issues i
               where i.id = ${updated.id} and i.company_id = ${updated.companyId}
             union
-            select i.id, i.parent_id, i.privacy_parent_issue_id from issues i join descendants p
+            select i.id, i.channel_id is not null and i.visibility <> 'private' from issues i join descendants p
               on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
               where i.company_id = ${updated.companyId}
           ) update issues i set visibility = 'private',
               privacy_root_issue_id = ${updated.privacyRootIssueId ?? updated.id},
               privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id), updated_at = now()
-            from descendants d where i.id = d.id and i.id <> ${updated.id} returning i.id`);
+            from descendants d where i.id = d.id and i.id <> ${updated.id} returning i.id, d.withdraw_path`);
           if (protectedRows.length) {
+            await recordTaskContentWithdrawn(tx, { companyId: updated.companyId,
+              issueIds: protectedRows.map((row: { id: string; withdraw_path: boolean }) => row.withdraw_path ? row.id : null) });
             const descendants = await tx.select().from(issues).where(inArray(issues.id, protectedRows.map((row: { id: string }) => row.id)));
             for (const descendant of descendants) await ensureAssignmentIssueAccessGrant(tx, descendant, null, {
               agentId: actorAgentId ?? null, userId: actorUserId ?? null,
@@ -15015,7 +15245,7 @@ export function issueService(db: Db) {
         current.executionRunId !== checkoutRunId &&
         (current.assigneeAgentId === agentId || current.assigneeAgentId == null)
       ) {
-        const executionRun = await db.select().from(heartbeatRuns)
+        const executionRun = await db.select(explicitContinuationClaimRunColumns).from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, current.executionRunId)).then(rows => rows[0] ?? null);
         const stale = !executionRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status);
         if (stale && !isExplicitContinuationRetryClaim({ ...current, companyId }, executionRun)) {

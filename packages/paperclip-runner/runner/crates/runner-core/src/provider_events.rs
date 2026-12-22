@@ -930,7 +930,9 @@ fn provider_performance_spans(params: &Value) -> Vec<Value> {
             | "provider.workspace.snapshot.track" | "provider.workspace.snapshot.patch" | "provider.workspace.snapshot.diff"
             | "provider.workspace.git.discover" | "provider.workspace.git.default_branch"
             | "provider.dependencies.install" | "provider.plugins.initialize"
-            | "provider.turn.prepare" | "provider.turn.trailer" | "provider.turn.admission") { return None; }
+            | "provider.turn.prepare" | "provider.turn.trailer" | "provider.turn.admission"
+            | "opencode.prepare_state" | "opencode.prepare_runtime"
+            | "opencode.spawn_and_health" | "opencode.mcp_and_session") { return None; }
         let start = span.get("startedAtMs")?.as_f64()?;
         let end = span.get("endedAtMs")?.as_f64()?;
         if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start || end - start > 86_400_000.0 { return None; }
@@ -3391,6 +3393,17 @@ mod tests {
             ]})
         )
         .is_empty());
+        let startup = normalize_codex_notification(
+            "paperclip/providerPerformance",
+            &json!({"spans":[
+                {"name":"opencode.prepare_state","startedAtMs":100,"endedAtMs":120,"outcome":"ok"},
+                {"name":"opencode.prepare_runtime","startedAtMs":120,"endedAtMs":220,"outcome":"ok"},
+                {"name":"opencode.spawn_and_health","startedAtMs":220,"endedAtMs":820,"outcome":"ok"},
+                {"name":"opencode.mcp_and_session","startedAtMs":820,"endedAtMs":900,"outcome":"ok"}
+            ]}),
+        );
+        assert_eq!(startup.len(), 1);
+        assert_eq!(startup[0].payload["spans"].as_array().unwrap().len(), 4);
     }
 
     #[test]

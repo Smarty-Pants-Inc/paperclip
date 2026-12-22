@@ -38,6 +38,7 @@ import {
   type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
+import { listIssueDependencyReadinessMap } from "./issues.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -329,6 +330,11 @@ export async function markExecutionReconciliation(
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
   options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean },
 ) {
+  // Reconciling a turn's effects (even with a free-text file note) cannot
+  // certify or set aside the original SSH writer and its conversation.
+  if (action.evidence.sshWorkspaceRepair) {
+    throw conflict("The stopped SSH workspace still needs repair. Your saved messages remain on hold.");
+  }
   if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
     throw conflict("Controller containment records no automatic continuation.");
   if (options?.workspaceRepairOnly && (deliveryOwner || !hasRequiredWorkspaceRecovery(action.evidence))) {
@@ -634,6 +640,25 @@ export async function deliverReconciledExecutions(
           }
         }
         if (await deferForUnwakeableAssignee(db, action)) { seenAgents.add(action.returnOwnerAgentId); continue; }
+        // A pause or capacity wait also counts as an attempt. Only skip a repeat
+        // offer if admission already recorded this action's dependency refusal.
+        if (action.evidence.continuationDeliveryAttemptedAt) {
+          const readiness = await listIssueDependencyReadinessMap(db, action.companyId, [task.id]);
+          if (!readiness.get(task.id)?.isDependencyReady) {
+            const [refusal] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, action.companyId),
+              eq(agentWakeupRequests.agentId, action.returnOwnerAgentId),
+              eq(agentWakeupRequests.status, "skipped"),
+              eq(agentWakeupRequests.reason, "issue_dependencies_blocked"),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`,
+              sql`${agentWakeupRequests.payload}->>'recoveryActionId' = ${action.id}`,
+            )).limit(1);
+            if (refusal) {
+              await deferRefusedContinuation(action);
+              continue;
+            }
+          }
+        }
         if (!await agentHasRoom(action, action.returnOwnerAgentId, kind)) {
           seenAgents.add(action.returnOwnerAgentId);
           continue;

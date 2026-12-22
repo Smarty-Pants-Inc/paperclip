@@ -9,7 +9,7 @@ import {
   isCanonicalProviderEventType,
 } from "../../provider-events.js";
 import { harnessRuntimeRequestOutcome } from "../../contracts/harness-driver.js";
-import { isNativeRestartInterruption, NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
+import { isNativeRestartInterruption, NativeSessionProtocolIntegrityError, readNotificationTransportFailureCode } from "../../contracts/native-session-backend.js";
 import { isPrpAuthCredentialsUpdated, validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
 import type { CodexRpcNotification, CodexTraceInterpretation } from "./app-server-transport.js";
 import { redactCodexDiagnostic, runnerDeliveryOf } from "./app-server-transport.js";
@@ -116,6 +116,7 @@ export async function pumpNotifications(state: CodexSessionState): Promise<void>
       state.failProtocol(
         "notification_transport_failed",
         notificationTransportFailureMessage(error),
+        readNotificationTransportFailureCode(error),
       );
     }
   }

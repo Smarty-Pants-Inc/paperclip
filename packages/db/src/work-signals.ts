@@ -273,6 +273,21 @@ export async function batchDatabaseWorkOnCommit(connection: object, topic: strin
   if (!context.transaction) throw new Error("Database work must be registered inside a transaction");
   appendBatch(context.scope, topic, pendingNotification(context, topic), items);
 }
+// Fork: a batch whose publisher writes nothing else goes out as one autocommit statement, not BEGIN, pg_notify, COMMIT.
+// One statement is one implicit transaction, so every notification it sends (a batch can split into several)
+// commits together, in the same order, from the same payload code as batchDatabaseWorkOnCommit. Inside a transaction
+// it still waits for that transaction's commit.
+export async function publishDatabaseWorkBatch(connection: object, topic: string, items: readonly string[]): Promise<void> {
+  const context = contexts.get(connection);
+  if (!context?.scope.receiver || items.length === 0 || context.scope.topics?.get(topic)?.payload !== "batch") return;
+  if (context.transaction) {
+    appendBatch(context.scope, topic, pendingNotification(context, topic), items);
+    return;
+  }
+  const pending = new Map<string, PendingNotification>();
+  appendBatch(context.scope, topic, pendingNotification({ scope: context.scope, pending }, topic), items);
+  await flushNotifications(connection as Connection, context.scope, pending);
+}
 /**
  * A commit-bound hint to other server processes, sent on the transaction's own connection. Unlike
  * signalDatabaseWork it registers no local intent, so a failed transaction leaves nothing to reconcile
