@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import {
   PRIMARY_AGENT_LINK_REFUSAL_CODES as CODES,
+  PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS,
   PRIMARY_AGENT_LINK_STORED_BLOCKS,
   type CreateAccountLinkClaim,
   type MakeOwnAccountLink,
@@ -808,16 +809,20 @@ registerPrimaryAgentLinkExchangeKind("stop", async ({ db, link, envelope }) => d
  * claim made is here already (its answer never arrived), it is the answer, unchanged; an ended one is made again.
  * A person's or an admin's stop on it stays.
  */
-registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, envelope }) => {
+registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, claims, envelope }) => {
   const outcome = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     // The company first, as on every other road: the person may be using a code of the other server here at this moment,
     // which writes the same half and the same claim in the other order.
     await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, claim.companyId)).for("no key update");
-    const [current] = await tx.select().from(primaryAgentAccountLinks)
-      .where(eq(primaryAgentAccountLinks.id, claim.id)).for("update");
+    const thisClaim = and(eq(primaryAgentAccountLinks.companyId, claim.companyId), eq(primaryAgentAccountLinks.id, claim.id));
+    const [current] = await tx.select().from(primaryAgentAccountLinks).where(thisClaim).for("update");
     if (!current) {
       return { answer: { status: 404, json: { error: "The claim token is not valid.", code: CODES.claimInvalid } } };
+    }
+    // The statement was verified before the wait for these locks: it must still be current now.
+    if (Math.floor(Date.now() / 1000) > claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS) {
+      return { answer: { status: 401, json: { error: "The signed statement was refused.", code: CODES.assertionInvalid } } };
     }
     if (envelope.claimToken && sha256Hex(envelope.claimToken) !== current.claimTokenHash) {
       return { answer: { status: 403, json: { error: "The claim token is not valid.", code: CODES.claimInvalid } } };
@@ -849,7 +854,7 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, envelope }) =
       eq(primaryAgentLinks.peerCompanyId, current.peerCompanyId),
     )).for("update");
     const accepted = () => tx.update(primaryAgentAccountLinks).set({ acceptedAt: now, updatedAt: now })
-      .where(eq(primaryAgentAccountLinks.id, current.id));
+      .where(thisClaim);
     const answerFor = (half: PrimaryAgentLinkRow, blocks: PrimaryAgentLinkBlock[]) => ({
       status: 200,
       json: {
@@ -1034,7 +1039,7 @@ export function primaryAgentLinkService(db: Db) {
           const [updated] = await tx.update(primaryAgentAccountLinks).set({
             peerUserId: input.peer.userId, claimTokenHash: tokenHash, claimExpiresAt: expiresAt,
             acceptedAt: null, endedAt: null, endedReason: null, updatedAt: now,
-          }).where(eq(primaryAgentAccountLinks.id, existing.id)).returning();
+          }).where(and(eq(primaryAgentAccountLinks.companyId, companyId), eq(primaryAgentAccountLinks.id, existing.id))).returning();
           return { row: updated! } as const;
         }
         await requireClaimSlot(tx, companyId, actorUserId, now);
