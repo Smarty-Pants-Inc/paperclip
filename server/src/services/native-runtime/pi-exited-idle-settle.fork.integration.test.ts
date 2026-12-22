@@ -80,7 +80,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
       } finally { await box.close(); }
     }, 180_000);
 
-  realProcessIt.each(["hydration", "torn history", "rewritten history", "appended history", "live runner journal", "live provider journal", "copied runner journal",
+  realProcessIt.each(["hydration", "large backup", "torn history", "rewritten history", "appended history", "live runner journal", "live provider journal", "copied runner journal",
     "copied provider journal", "lost second archive", "changed turn", "changed thread", "regressed cursor",
     "other sandbox", "still running"])(
     "the next turn respects the suspended cut: %s", async fault => {
@@ -95,6 +95,11 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const pid = Number((await readFile(join(state, "runner-process.identity"), "utf8")).split("\n")[1]);
         expect(pid).toBeGreaterThan(1);
         if (fault !== "still running") await stopOwnedProcessGroup(pid, box.remoteCwd);
+        if (fault === "large backup") {
+          // More than the external importer's limit, still a legal backup.
+          const entry = JSON.stringify({ type: "custom", customType: "tool-output", data: "x".repeat(1 << 20) }) + "\n";
+          for (let i = 0; i < 64; i++) await appendFile(box.transcriptPath, entry);
+        }
         const execute = box.runner.execute.bind(box.runner), sync = box.runner.syncOut!.bind(box.runner);
         box.runner.execute = async request => {
           const script = request.args?.[1] ?? "";
@@ -119,7 +124,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
             const journal = JSON.parse(await readFile(join(state, "runner-state.json"), "utf8"));
             // Inject the transport failure only at the preliminary tar of the
             // suspend-only close. The provider transfer runs a real archive.
-            if (journal.lifecycle === "suspended" && fault !== "still running") {
+            if (journal.lifecycle === "suspended" && fault !== "still running" && fault !== "large backup") {
               return { exitCode: 1, signal: null, timedOut: false, startedAt: new Date().toISOString(), pid: null,
                 stdout: "", stderr: "tar: ./restored-file: file changed as we read it\n" };
             }
@@ -172,13 +177,15 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(paths).toHaveLength(0);
           expect(copied, proof).toEqual([]);
           expect(second.result?.exitCode, proof).toBe(0);
-        } else if (fault === "hydration" || fault === "appended history") {
+        } else if (fault === "hydration" || fault === "appended history" || fault === "large backup") {
           expect(second.error, proof).toBeNull();
           expect(second.result?.exitCode).toBe(0);
           expect(second.profile.sessionCheckpoint.identity.sessionId).toBe(first.profile.sessionCheckpoint.identity.sessionId);
           expect({ copied, tars }).toEqual({ copied: ["ready", "suspended"], tars: 0 });
           expect(paths).toEqual([expect.stringContaining("provider archive")]);
-          expect(log.filter(row => row.event === "thread/resume").at(-1)).toMatchObject({ thread: original.thread, replies: [reply] });
+          const resumed = log.filter(row => row.event === "thread/resume").at(-1);
+          expect(resumed?.thread).toBe(original.thread);
+          expect(resumed?.replies).toEqual(fault === "large backup" ? [reply, ...Array(64).fill(null)] : [reply]);
           expect(log.filter(row => row.event === "turn/start").map(row => row.thread)).toEqual([original.thread, original.thread]);
           expect(await box.transcript()).toEqual([reply, "Second turn."]);
         } else {
