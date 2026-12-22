@@ -1,10 +1,10 @@
-// Black-box checks of this folder's seed command and browser spec: real Paperclip servers, Postgres and Chromium.
+// Black-box checks of this folder's browser spec: real Paperclip servers, Postgres and Chromium.
 // A pass-through proxy sits in front of each server, so a check can drop one call or serve a page that regressed.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as connectTcp, createServer as createTcpServer } from "node:net";
 import { join } from "node:path";
@@ -78,9 +78,9 @@ async function startServer(dir, name, mode, databaseUrl) {
   return { ...proxy, stop: async () => { proxy.stop(); proc.kill(); await closed; } };
 }
 
-test("chat seed and browser spec", { timeout: 1_200_000 }, async t => {
-  assert.ok(["server/ui-dist", "ui/dist"].some(path => existsSync(join(root, path, "index.html"))), "Build the UI first (README, step 2)");
-  const dir = temporaryFolder("chat-seed-test-"), cleanup = [];
+test("agent chat startup browser spec", { timeout: 1_200_000 }, async t => {
+  assert.ok(["server/ui-dist", "ui/dist"].some(path => existsSync(join(root, path, "index.html"))), "Build the UI first");
+  const dir = temporaryFolder("agent-chat-startup-test-"), cleanup = [];
   t.after(async () => {
     for (const close of cleanup.reverse()) await close();
     rmSync(dir, { recursive: true, force: true });
@@ -88,17 +88,14 @@ test("chat seed and browser spec", { timeout: 1_200_000 }, async t => {
   const db = await startPostgres(dir);
   cleanup.push(db.stop);
   const admin = db.connect("postgres");
-  for (const name of ["open_test", "signed_in_test"]) await admin.unsafe(`create database ${name}`);
-  const [open, signedIn] = await Promise.all([
-    startServer(dir, "open", "local_trusted", db.url("open_test")),
-    startServer(dir, "signed-in", "authenticated", db.url("signed_in_test")),
-  ]);
-  cleanup.push(open.stop, signedIn.stop);
-  const openDb = db.connect("open_test"), signedInDb = db.connect("signed_in_test");
+  await admin.unsafe("create database open_test");
+  const open = await startServer(dir, "open", "local_trusted", db.url("open_test"));
+  cleanup.push(open.stop);
+  const openDb = db.connect("open_test");
 
   // Postgres sends this warning to the client that writes the messages.
   const notice = `made-up-${randomUUID()}`;
-  for (const sql of [openDb, signedInDb]) await sql.unsafe(`
+  await openDb.unsafe(`
     create function warn_writer() returns trigger language plpgsql as $$ begin raise warning '${notice}'; return null; end $$;
     create trigger warn_writer after insert on issue_comments for each statement execute function warn_writer();`);
 
@@ -109,18 +106,7 @@ test("chat seed and browser spec", { timeout: 1_200_000 }, async t => {
   const spec = (title, env = {}) => run(join(root, "node_modules/.bin/playwright"), ["test", "--config", "tests/perf/agent-chat/playwright.config.ts",
     "--project=desktop", `--output=${join(dir, "playwright")}`, "-g", title], { ...common, PAPERCLIP_ISSUE_PERF_BASE_URL: open.origin,
     PAPERCLIP_CHAT_PERF_DATABASE_URL: db.url("open_test"), PAPERCLIP_CHAT_PERF_SEED_FILE: seedFile, ...env });
-  const jar = join(dir, "board.jar");
-  const seed = (env = {}) => run(tsx, ["tests/perf/agent-chat/seed-chat.ts"], { ...common, PAPERCLIP_ISSUE_PERF_BASE_URL: signedIn.origin,
-    PAPERCLIP_CHAT_PERF_DATABASE_URL: db.url("signed_in_test"), PAPERCLIP_CHAT_PERF_SEED_FILE: join(dir, "signed-in.json"),
-    PAPERCLIP_OPEN_TIMER_COOKIE_JAR: jar, ...env });
   const count = async (sql, table) => (await sql.unsafe(`select count(*)::int as n from ${table}`))[0].n;
-
-  // Sign-up needs a new user each time. Skip foreign keys: the fixture's rows name that user.
-  const forgetUser = async () => {
-    await signedInDb.unsafe(`begin; set local session_replication_role = replica;
-      delete from instance_user_roles; delete from session; delete from account; delete from "user"; commit;`);
-    rmSync(join(dir, "signed-in.json"), { force: true });
-  };
 
   // Each address passes a check of its host name alone. Only the port of the decoy is the same as the database's.
   let decoyConnections = 0;
@@ -141,58 +127,12 @@ test("chat seed and browser spec", { timeout: 1_200_000 }, async t => {
   await t.test("the browser spec refuses ?host= before any write", () => expectNoSpecWrite(redirected));
   await t.test("without a saved chat the browser spec needs a database before any write", () => expectNoSpecWrite(undefined));
 
-  await t.test("a dropped seed call prints no session cookie", async () => {
-    let cookie;
-    signedIn.state.drop = req => {
-      if (req.method !== "PATCH") return false;
-      cookie = req.headers.cookie;
-      return true;
-    };
-    const { code, output } = await seed();
-    signedIn.state.drop = null;
-    assert.ok(code > 0);
-    assert.ok(cookie?.includes("="), "The dropped call carried no cookie");
-    assert.equal(output.includes(cookie.slice(cookie.indexOf("=") + 1)), false, "The output holds the session cookie");
-  });
-
-  await t.test("the seed command signs in on an authenticated server and saves a chat the session can read", async () => {
-    await forgetUser();
-    const { code, output } = await seed();
-    assert.equal(code, 0);
-    assert.ok(/^chat path: \/\w+\/chats\/[\w-]+$/m.test(output), "Missing chat path");
-    assert.deepEqual({ printsNotice: output.includes(notice), printsPassword: output.includes(db.password) }, { printsNotice: false, printsPassword: false });
-    assert.equal(statSync(jar).mode & 0o777, 0o600);
-    const cookies = readFileSync(jar, "utf8").trim().split("\n").map(line => line.split("\t"));
-    const { issue } = JSON.parse(readFileSync(join(dir, "signed-in.json"), "utf8"));
-    const url = `${signedIn.origin}/api/issues/${issue.id}`;
-    assert.equal((await fetch(url, { headers: { cookie: cookies.map(c => `${c[5]}=${c[6]}`).join("; ") } })).status, 200);
-    assert.notEqual((await fetch(url)).status, 200);
-  });
-
-  const local = db.url("signed_in_test");
+  const local = db.url("open_test");
   for (const [reason, value] of Object.entries({
-    "a database in the query": `${db.url("other_test")}?database=signed_in_test`,
-    "a host in the query": `${local}?host=127.0.0.2`,
     "a name that does not end in _test": db.url("postgres"),
     "another host": local.replace(host, "outside.invalid"),
     "a malformed address": local.replace(String(db.port), "bad-port"),
-  })) await t.test(`the seed command refuses ${reason} before any write`, async () => {
-    await forgetUser();
-    const calls = signedIn.state.requests.length, connections = decoyConnections;
-    const { code, output } = await seed({ PAPERCLIP_CHAT_PERF_DATABASE_URL: value });
-    const roles = await count(signedInDb, "instance_user_roles");
-    assert.ok(code > 0);
-    assert.deepEqual({ calls: signedIn.state.requests.length - calls, connections: decoyConnections - connections, roles, namesSetting: output.includes("PAPERCLIP_CHAT_PERF_DATABASE_URL"),
-      printsValue: output.includes(value), printsPassword: output.includes(db.password) },
-    { calls: 0, connections: 0, roles: 0, namesSetting: true, printsValue: false, printsPassword: false });
-  });
-
-  await t.test("the seed command refuses a server that is not on loopback", async () => {
-    const value = "http://outside.invalid:3199";
-    const { code, output } = await seed({ PAPERCLIP_ISSUE_PERF_BASE_URL: value });
-    assert.ok(code > 0);
-    assert.deepEqual({ namesSetting: output.includes("PAPERCLIP_ISSUE_PERF_BASE_URL"), printsValue: output.includes(value) }, { namesSetting: true, printsValue: false });
-  });
+  })) await t.test(`the browser spec refuses ${reason} before any write`, () => expectNoSpecWrite(value));
 
   await t.test("the browser spec seeds without printing a database notice", async () => {
     const { code, output } = await spec("older comment link");

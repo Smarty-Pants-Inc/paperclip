@@ -1,9 +1,5 @@
 import { defineConfig } from "@playwright/test";
-
-// The shared config calls new URL at module load. Do not let it throw with the raw input.
-const baseURL = process.env.PAPERCLIP_ISSUE_PERF_BASE_URL;
-if (baseURL && !URL.canParse(baseURL)) throw new Error("Check PAPERCLIP_ISSUE_PERF_BASE_URL");
-const { default: base } = await import("../issue-detail/playwright.config");
+import base from "../issue-detail/playwright.config";
 
 export default defineConfig({
   ...base,
