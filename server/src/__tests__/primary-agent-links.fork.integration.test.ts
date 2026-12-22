@@ -1404,9 +1404,9 @@ type Answer = { status: number; body: any };
     // What the other server answers does not always come through as it was said, and a success is not an open link.
     expect.soft(own.description).toContain("429 invalid_answer");
     expect.soft(own.responses[429]?.description).toContain("invalid_answer");
-    expect.soft(own.description).toContain("not that the link is open");
-    // A used claim can be made anew for the same account; only another account is refused.
-    expect.soft(claim.description).toContain("409 peer_conflict only when");
+    expect.soft(own.description).toContain("does not say that the link is open");
+    // How long an older or unused claim stays is not promised.
+    expect.soft(claim.description).toContain("Rely only on the newest claim");
     for (const status of [400, 403, 503]) expect.soft(paths["/api/primary-agent-link-exchange"].post.responses[status], `exchange ${status}`).toBeDefined();
     expect.soft(makeHalf.responses[409]?.description).toContain("link_limit");
     const adminStop = paths[`${halves}/{linkId}/admin-stop`].post;
