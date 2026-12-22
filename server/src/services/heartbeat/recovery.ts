@@ -1,3 +1,5 @@
+import { cleanUpReplacedSandboxes, handBackReplacedSandboxInUse } from "../replaced-sandbox-cleanup.js";
+import { cleanupLastUsedAt, reusableSandboxKeptAfterReplacement, reusableSandboxRetired } from "../reusable-sandbox-kept-marker.js";
 import { withGitHubRetryDecision } from "../chat-channels/github/retry-decision.fork.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
@@ -1658,7 +1660,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   // count, but Postgres serializes the two updates on the row and only the first
   // matches the guard. The loser gets zero rows and skips the lease. The persisted in-flight deadline also prevents a later tick
   // from starting another attempt while this one is still running.
-  // Returns the attempt identity only for the sweep that won the claim.
+  // Returns the attempt identity only for the sweep that won the claim, with
+  // the metadata of the row it claimed.
   //
   // The update patches cleanup ownership fields without writing a copied
   // metadata object, so a concurrent write to an unrelated metadata key
@@ -1668,7 +1671,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     leaseId: string,
     expectedAttempts: number,
     manualAttempt?: { previousId: unknown },
-  ): Promise<string | null> {
+  ): Promise<{ attemptId: string; metadata: Record<string, unknown> } | null> {
     const now = new Date();
     const attemptId = randomUUID();
     const controller = await currentControllerProcess();
@@ -1681,7 +1684,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
             pendingCleanupController: { ...controller, attemptId, countedAttempt: true },
           })}::jsonb`,
-        lastUsedAt: now,
+        lastUsedAt: cleanupLastUsedAt(now),
         updatedAt: now,
       })
       .where(
@@ -1693,8 +1696,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           pendingCleanupRetryDueSql(Boolean(manualAttempt)),
         ),
       )
-      .returning({ id: environmentLeases.id });
-    return claimed.length > 0 ? attemptId : null;
+      .returning({ metadata: environmentLeases.metadata });
+    return claimed[0] ? { attemptId, metadata: claimed[0].metadata ?? {} } : null;
   }
 
   // Atomically claim the one-time cap warning for a lease. The update only
@@ -2031,6 +2034,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       logger.warn({ errorKind: "warm_sandbox_expiry_failed" }, "warm sandbox expiry failed; a later sweep retries");
     });
 
+    // Fork: a replaced sandbox that its own run or its held files outlived joins the rows read below.
+    if (!manualRetry) await cleanUpReplacedSandboxes(db).catch(() => {
+      logger.warn({ errorKind: "replaced_sandbox_cleanup_failed" }, "replaced sandbox cleanup failed; a later sweep retries");
+    });
+
     const selectPage = () => db
       .select()
       .from(environmentLeases)
@@ -2085,8 +2093,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // path uses the provider and configuration recorded on the lease first;
       // the environment is lifecycle context and only a legacy fallback.
       const isOrphanEphemeralLease = lease.leasePolicy === "ephemeral";
-      const useRecordedTeardown = isOrphanEphemeralLease || !environment || hasStopOnlyCleanup(lease) ||
-        (metadata.driver === "plugin" && metadata.pluginLeaseCleanupMethod === "release");
 
       // Do not consume a finite cleanup attempt while the provider plugin is
       // briefly unavailable. A plugin worker restart, a plugin reload, or a
@@ -2121,11 +2127,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // cannot start another attempt while this one holds the cleanup lease.
       // The deadline survives a server restart; the counter saturates at the
       // escalation threshold while attempt identities remain unique.
-      const claimed = await claimPendingCleanupRetryAttempt(row.id, attempts,
+      const claim = await claimPendingCleanupRetryAttempt(row.id, attempts,
         manualRetry ? { previousId: metadata.pendingCleanupManualAttemptId } : undefined);
-      if (!claimed) return;
+      if (!claim) return;
+      const claimed = claim.attemptId;
+      // Fork: judge the row as claimed. Another server can have marked it since it was read above.
+      lease.metadata = claim.metadata;
+      // Fork: a replaced box can be in use again since it was handed to this cleanup.
+      if (!opts?.environmentRetry && reusableSandboxRetired(lease) && await handBackReplacedSandboxInUse(db, lease, claimed)) return;
+      if (environment && !opts?.environmentRetry && !hasStopOnlyCleanup(lease)
+        && reusableSandboxKeptAfterReplacement(lease) && !reusableSandboxRetired(lease)) {
+        await environmentsSvc.releaseLease(row.id, "retained", { expectedPendingCleanupAttemptId: claimed, cleanupStatus: "success" });
+        return;
+      }
+      const useRecordedTeardown = isOrphanEphemeralLease || !environment || hasStopOnlyCleanup(lease) ||
+        (metadata.driver === "plugin" && metadata.pluginLeaseCleanupMethod === "release");
       pendingCleanupAttemptsInFlight.add(row.id);
-      lease.metadata = { ...lease.metadata, pendingCleanupAttemptId: claimed };
       let activeRenewal: Promise<void> | null = null;
       let providerStopFailure: PluginEnvironmentStopFailure | null = null;
       const renewal = setInterval(() => {

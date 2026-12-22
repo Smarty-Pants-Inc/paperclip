@@ -9,7 +9,7 @@ import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-ha
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -148,10 +148,8 @@ export async function reusableSandboxLeaseIsIdle(input: {
  * Anything else (unsaved work, a live owner, a legacy workspace with no saved
  * version, an access refusal) keeps the strict preserve-and-retry behavior.
  *
- * This only reads. The caller creates and records the replacement first, then
- * calls `retireReplacedReusableSandboxLease` or `keepReplacedReusableSandboxLease`,
- * so a failed creation or a restart in between leaves the preserved lease
- * eligible for the next attempt.
+ * This only reads. The caller marks the predecessor in the transaction
+ * recording the replacement, so a failed creation leaves it eligible.
  */
 export async function reusableSandboxReplacementPlan(input: {
   db: Db;
@@ -219,22 +217,46 @@ async function committedNativeOwner(db: Db, companyId: string, runId: string): P
   return Boolean(row);
 }
 
+// Fork: a concurrent cleaner can change the predecessor's state but not its
+// identity. It still owns its stop, retry clock and receipt; only add the fence.
+function predecessor(lease: EnvironmentLease, companyId: string) {
+  return and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, lease.id),
+    sql`${environmentLeases.environmentId} is not distinct from ${lease.environmentId}`,
+    sql`${environmentLeases.executionWorkspaceId} is not distinct from ${lease.executionWorkspaceId}`,
+    sql`${environmentLeases.issueId} is not distinct from ${lease.issueId}`,
+    sql`${environmentLeases.provider} is not distinct from ${lease.provider}`,
+    eq(environmentLeases.providerLeaseId, lease.providerLeaseId!));
+}
+
+async function markOnly(db: Db, lease: EnvironmentLease, companyId: string, marker: Record<string, unknown>) {
+  // Preserve any earlier marker, especially a keep that forbids destruction.
+  const [marked] = await db.update(environmentLeases).set({
+    metadata: sql`${JSON.stringify(marker)}::jsonb || coalesce(${environmentLeases.metadata}, '{}'::jsonb)`,
+  }).where(predecessor(lease, companyId)).returning({ id: environmentLeases.id });
+  return Boolean(marked);
+}
+
 /**
  * Retire a preserved lease after its replacement lease is recorded. The old
  * sandbox is not destroyed here: a provider that cannot start it may also be
  * slow to delete it, and that must not delay this run's first turn. The
  * `pending_cleanup` row hands the destroy to the existing cleanup sweep. The
- * write is guarded, so a lease that another run resumed meanwhile is untouched.
+ * write is guarded, so another owner's lease receives only the marker.
  */
 export async function retireReplacedReusableSandboxLease(input: {
   db: Db;
   lease: EnvironmentLease;
   companyId: string;
   heartbeatRunId: string;
+  replacementLeaseId: string;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
   const now = new Date();
+  // Fork: even a destroy can become a stop-only release. Never resume this predecessor.
+  const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
+    runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(), disposition: "retire",
+  } };
   const held = abandonedWorkspaceFilesHeldOnLeaseRowSql();
   const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: sql`case when ${held} then 'retained' else 'pending_cleanup' end`,
@@ -243,13 +265,12 @@ export async function retireReplacedReusableSandboxLease(input: {
     releasedAt: now,
     lastUsedAt: now,
     updatedAt: now,
-    metadata: sql`case when ${held} then coalesce(${environmentLeases.metadata}, '{}'::jsonb)
-      || ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_PARKED_KEY]: { parkedAt: now.toISOString() } })}::jsonb
-      else ${environmentLeases.metadata} end`,
+    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(marker)}::jsonb
+      || case when ${held} then ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_PARKED_KEY]: { parkedAt: now.toISOString() } })}::jsonb
+      else '{}'::jsonb end`,
   }).where(and(
-    eq(environmentLeases.id, lease.id),
-    eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),
+    predecessor(lease, input.companyId),
+    reusableSandboxNotKeptAfterReplacementSql(),
     inArray(environmentLeases.status, ["released", "retained"]),
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
     sql`NOT EXISTS (
@@ -259,7 +280,7 @@ export async function retireReplacedReusableSandboxLease(input: {
         AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
     )`,
   )).returning({ id: environmentLeases.id }), { companyId: input.companyId, runId: lease.heartbeatRunId ?? undefined });
-  return Boolean(claimed);
+  return Boolean(claimed) || markOnly(db, lease, input.companyId, marker);
 }
 
 export async function keepReplacedReusableSandboxLease(input: {
@@ -275,20 +296,5 @@ export async function keepReplacedReusableSandboxLease(input: {
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(),
   } };
-  const [kept] = await db.update(environmentLeases).set({
-    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(marker)}::jsonb`,
-    updatedAt: now,
-  }).where(and(
-    eq(environmentLeases.id, lease.id),
-    eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
-    inArray(environmentLeases.status, ["released", "retained"]),
-    sql`NOT EXISTS (
-      SELECT 1 FROM ${heartbeatRuns}
-      WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
-        AND ${heartbeatRuns.id} <> ${input.heartbeatRunId}
-        AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
-    )`,
-  )).returning({ id: environmentLeases.id });
-  return Boolean(kept);
+  return markOnly(db, lease, input.companyId, marker);
 }
