@@ -1,3 +1,5 @@
+// Fork: export respects task visibility.
+import { companyExportReader, UNREADABLE_TASKS_EXPORT_WARNING, type CompanyExportRequester } from "./company-export-visibility.fork.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
@@ -3907,8 +3909,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
   async function exportBundle(
     companyId: string,
     input: CompanyPortabilityExport,
-    options: { preview?: boolean; allowExternalInstructions?: boolean } = {},
+    // Fork: the requester is required, so no caller gets the whole company by forgetting it.
+    options: { requester: CompanyExportRequester; preview?: boolean; allowExternalInstructions?: boolean },
   ): Promise<CompanyPortabilityExportResult> {
+    const reader = companyExportReader(db, companyId, options?.requester);
     const include = normalizeInclude({
       ...input.include,
       agents: input.agents && input.agents.length > 0 ? true : input.include?.agents,
@@ -3925,6 +3929,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const files: Record<string, CompanyPortabilityFileEntry> = {};
     const warnings: string[] = [];
     const envInputs: CompanyPortabilityManifest["envInputs"] = [];
+    // Fork: said to every such requester, whether or not anything was left out.
+    if (reader) warnings.push(UNREADABLE_TASKS_EXPORT_WARNING);
     const requestedSidebarOrder = normalizePortableSidebarOrder(input.sidebarOrder);
     const rootPath = normalizeAgentUrlKey(company.name) ?? "company-package";
     let companyLogoPath: string | null = null;
@@ -4007,8 +4013,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const issuesSvc = issueService(db);
     const routinesSvc = routineService(db);
     const allProjectsRaw = include.projects || include.issues ? await projectsSvc.list(companyId) : [];
-    const allProjects = allProjectsRaw.filter((project) => !project.archivedAt);
-    const allRoutinesRaw = include.issues ? await routinesSvc.list(companyId) : [];
+    // Fork: a project the requester may not read is as if it did not exist, with its routines.
+    const readableProjectIds = reader ? await reader.projects(allProjectsRaw.map((project) => project.id)) : null;
+    const allProjects = allProjectsRaw.filter((project) =>
+      !project.archivedAt && (!readableProjectIds || readableProjectIds.has(project.id)));
+    const allRoutinesRaw = (include.issues ? await routinesSvc.list(companyId) : []).filter((routine) =>
+      !readableProjectIds || !routine.projectId || readableProjectIds.has(routine.projectId));
     const builtInRoutineRows = allRoutinesRaw.filter((routine) =>
       managedRoutineIds.has(routine.id) || routine.originKind === "built_in_agent_bundle"
     );
@@ -4047,9 +4057,33 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         ? issuesSvc.getByIdentifier(trimmed)
         : issuesSvc.getById(trimmed);
     };
+    // Fork: load what every selector names first and filter all of it in this one place, so that no
+    // road skips the check. From here on a task the requester may not open is a missing one.
+    const issueSelections: Array<{ selector: string; issue: Awaited<ReturnType<typeof resolveIssueBySelector>> }> = [];
     for (const selector of input.issues ?? []) {
-      const issue = await resolveIssueBySelector(selector);
-      if (!issue || issue.companyId !== companyId) {
+      issueSelections.push({ selector, issue: await resolveIssueBySelector(selector) });
+    }
+    const projectSelections = [];
+    for (const selector of input.projectIssues ?? []) {
+      const match = projectByReference.get(selector) ?? projectByReference.get(normalizeProjectSelector(selector));
+      projectSelections.push({
+        selector,
+        match,
+        projectIssues: match ? await issuesSvc.list(companyId, { projectId: match.id }) : [],
+      });
+    }
+    const readableOnly = async <T extends { id: string }>(rows: T[]) => {
+      if (!reader) return rows;
+      const readable = await reader.issues(rows.map((row) => row.id));
+      return rows.filter((row) => readable.has(row.id));
+    };
+    const readableSelected = new Set((await readableOnly([
+      ...issueSelections.flatMap((entry) => entry.issue ? [entry.issue] : []),
+      ...projectSelections.flatMap((entry) => entry.projectIssues),
+    ])).map((issue) => issue.id));
+
+    for (const { selector, issue } of issueSelections) {
+      if (!issue || issue.companyId !== companyId || !readableSelected.has(issue.id)) {
         if (builtInRoutineById.has(selector.trim())) {
           warnings.push(`Routine selector "${selector}" is a built-in managed routine and was skipped.`);
           continue;
@@ -4073,16 +4107,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
     }
 
-    for (const selector of input.projectIssues ?? []) {
-      const match = projectByReference.get(selector) ?? projectByReference.get(normalizeProjectSelector(selector));
+    for (const { selector, match, projectIssues } of projectSelections) {
       if (!match) {
         warnings.push(`Project-issues selector "${selector}" was not found and was skipped.`);
         continue;
       }
       selectedProjects.set(match.id, match);
-      const projectIssues = await issuesSvc.list(companyId, { projectId: match.id });
       for (const issue of projectIssues) {
-        selectedIssues.set(issue.id, issue);
+        if (readableSelected.has(issue.id)) selectedIssues.set(issue.id, issue);
       }
       for (const routine of allRoutines.filter((entry) => entry.projectId === match.id)) {
         selectedRoutines.set(routine.id, routine);
@@ -4096,7 +4128,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     }
 
     if (include.issues && selectedIssues.size === 0) {
-      const allIssues = await issuesSvc.list(companyId);
+      const allIssues = await readableOnly(await issuesSvc.list(companyId));
       for (const issue of allIssues) {
         selectedIssues.set(issue.id, issue);
         if (issue.projectId) {
@@ -4266,7 +4298,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const agentInstructionsById = new Map(
         await mapWithConcurrency(agentRows, EXPORT_READ_CONCURRENCY, async (agent) => (
           // One agent with unmigrated files must not block the whole package.
-          [agent.id, await instructions.exportFiles(agent, { savedRevisionsWhenFilesUnavailable: true })] as const
+          // Fork: instructions the requester may not read travel as an empty entry file.
+          [agent.id, !reader || await reader.agentInstructions(agent.id)
+            ? await instructions.exportFiles(agent, { savedRevisionsWhenFilesUnavailable: true })
+            : { files: { "AGENTS.md": "" } as Record<string, string>, entryFile: "AGENTS.md", warnings: [] as string[] }] as const
         )),
       );
       for (const agent of agentRows) {
@@ -4452,6 +4487,19 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         },
       ),
     );
+    // Fork: an edge to a task the requester may not open is dropped and not counted.
+    let namableIssueIds: Set<string> | null = null;
+    if (reader) {
+      namableIssueIds = await reader.issues(selectedIssueRows.flatMap((issue) => {
+        const relations = issueExportDetails.get(issue.id)!.relationSummaries;
+        return [...relations.blockedBy, ...relations.blocks].map((entry) => entry.id)
+          .concat(issue.parentId ? [issue.parentId] : []);
+      }));
+      const allComments = selectedIssueRows.flatMap((issue) => issueExportDetails.get(issue.id)!.comments);
+      const metadata = await reader.commentMetadata(allComments.map((comment) => comment.metadata));
+      allComments.forEach((comment, index) => { comment.metadata = metadata[index] ?? null; });
+    }
+    const namable = (id: string) => !namableIssueIds || namableIssueIds.has(id);
     for (const issue of selectedIssueRows) {
       const details = issueExportDetails.get(issue.id)!;
       const taskSlug = taskSlugByIssueId.get(issue.id)!;
@@ -4462,7 +4510,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       const projectWorkspaceKey = issue.projectId && issue.projectWorkspaceId
         ? projectWorkspaceKeyByProjectId.get(issue.projectId)?.get(issue.projectWorkspaceId) ?? null
         : null;
-      if (issue.projectWorkspaceId && !projectWorkspaceKey) {
+      // Fork: nothing of a project the requester may not read, not even its workspace id.
+      const hiddenProject = Boolean(issue.projectId && readableProjectIds && !readableProjectIds.has(issue.projectId));
+      if (issue.projectWorkspaceId && !projectWorkspaceKey && !hiddenProject) {
         const aggregateKey = `${issue.projectId ?? "no-project"}:${issue.projectWorkspaceId}`;
         const existing = unportableTaskWorkspaceRefs.get(aggregateKey);
         if (existing) {
@@ -4483,20 +4533,20 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         const blockerSlug = taskSlugByIssueId.get(blocker.id);
         if (blockerSlug) {
           blockedBySlugs.push(blockerSlug);
-        } else {
+        } else if (namable(blocker.id)) {
           unexportedBlockerEdgeCount += 1;
         }
       }
       blockedBySlugs.sort((left, right) => left.localeCompare(right));
       unexportedBlockerEdgeCount += relationSummaries.blocks
-        .filter((blocked) => !taskSlugByIssueId.has(blocked.id))
+        .filter((blocked) => !taskSlugByIssueId.has(blocked.id) && namable(blocked.id))
         .length;
       // Parent links travel by task slug like blockers; a parent outside the
       // export selection drops the edge and is counted for one warning.
       let parentTaskSlug: string | null = null;
       if (issue.parentId) {
         parentTaskSlug = taskSlugByIssueId.get(issue.parentId) ?? null;
-        if (!parentTaskSlug) unexportedParentEdgeCount += 1;
+        if (!parentTaskSlug && namable(issue.parentId)) unexportedParentEdgeCount += 1;
       }
       const issueDocumentRows = details.issueDocumentRows;
       const documentEntries = issueDocumentRows.map((document) => {
@@ -4592,7 +4642,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           .filter((name): name is string => Boolean(name)),
         billingCode: issue.billingCode ?? null,
         projectWorkspaceKey: projectWorkspaceKey ?? undefined,
-        executionWorkspaceSettings: issue.executionWorkspaceSettings ?? undefined,
+        executionWorkspaceSettings: hiddenProject ? undefined : issue.executionWorkspaceSettings ?? undefined,
         assigneeAdapterOverrides: issue.assigneeAdapterOverrides ?? undefined,
         comments: comments.length > 0
           ? comments.map((comment) => ({
@@ -4722,7 +4772,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         // Embedded references only pull bytes for assets owned by the
         // exporting company: a crafted URL naming another company's asset id
         // must not leak that asset's bytes into the bundle.
-        if (!asset || asset.companyId !== companyId || await isRunnerApiResponseAsset(db, asset)) {
+        // Fork: an asset the requester may not open counts like a missing one.
+        if (!asset || asset.companyId !== companyId || await isRunnerApiResponseAsset(db, asset)
+          || (reader && !(await reader.asset(asset)))) {
           unownedEmbeddedAssetRefCount += 1;
           continue;
         }
@@ -4859,7 +4911,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
   async function previewExport(
     companyId: string,
     input: CompanyPortabilityExport,
-    options: { allowExternalInstructions?: boolean } = {},
+    // Fork: required, as for exportBundle.
+    options: { requester: CompanyExportRequester; allowExternalInstructions?: boolean },
   ): Promise<CompanyPortabilityExportPreviewResult> {
     const previewInput: CompanyPortabilityExport = {
       ...input,
@@ -4876,7 +4929,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     }
     const exported = await exportBundle(companyId, previewInput, {
       preview: true,
-      allowExternalInstructions: options.allowExternalInstructions,
+      requester: options?.requester,
+      allowExternalInstructions: options?.allowExternalInstructions,
     });
     return {
       ...exported,

@@ -1,3 +1,4 @@
+// Fork: export calls name their requester ("system": no requester); only that argument changed.
 // test-budget:allow-standalone-db: fork-only export/import regression; company-portability.test.ts is upstream and cannot host this case.
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -53,7 +54,7 @@ describe.skipIf(!support.supported)("a plain chat message through company export
     await svc.createAttachment({ ...stored, issueId: issue!.id, issueCommentId: second.id, createdByUserId: userId });
     const portability = companyPortabilityService(db, storage);
     const include = { company: true, agents: false, projects: false, issues: true };
-    const exported = await portability.exportBundle(companyId, { include });
+    const exported = await portability.exportBundle(companyId, { include }, { requester: "system" });
     const result = await portability.importBundle({
       source: { type: "inline", rootPath: exported.rootPath, files: exported.files }, include,
       target: { mode: "new_company", newCompanyName: "Plain copy" }, agents: "all", collisionStrategy: "rename",
