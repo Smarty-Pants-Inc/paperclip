@@ -477,8 +477,8 @@ export async function settleConversationTurn(
           .limit(1)
       : [];
     const owedOpening = !pendingFollowup && wake ? await unansweredSteeredOpening(tx, run.companyId, run.id) : null;
-    const pending = pendingFollowup ?? (owedOpening && !(await ownPendingCardHolds(tx, run.companyId, run.id, owedOpening.commentId))
-      ? owedOpening : null);
+    let pending = Boolean(pendingFollowup);
+    for (const id of owedOpening?.commentIds ?? []) pending ||= !(await ownPendingCardHolds(tx, run.companyId, run.id, id));
     if (!pending && response && issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
       onboardingWelcomeCommentId = response.id;

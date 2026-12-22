@@ -97,16 +97,16 @@ export async function ownPendingCardHolds(db: Pick<Db, "execute">, companyId: st
 }
 
 /** Give the run's opening back as one normal deferred request (the run consumed its own wake). */
-async function releaseOpening(tx: Tx, input: { companyId: string; agentId: string; runId: string; issueId: string; commentId: string; userId: string;
+async function releaseOpening(tx: Tx, input: { companyId: string; agentId: string; runId: string; issueId: string; commentIds: string[]; userId: string;
   now: Date; extra?: Record<string, unknown> }) {
-  const { issueId, commentId } = input;
+  const { issueId, commentIds } = input, commentId = commentIds.at(-1)!;
   const [wake] = await tx.insert(agentWakeupRequests).values({
     companyId: input.companyId, agentId: input.agentId, source: "on_demand", triggerDetail: "manual",
     reason: "issue_commented", status: "deferred_issue_execution", requestedAt: input.now,
     requestedByActorType: "user", requestedByActorId: input.userId, idempotencyKey: `conversation-comment:${commentId}`,
     payload: { issueId, commentId, steeredWakeReleasedFromRun: input.runId, ...input.extra, _paperclipWakeContext: {
       issueId, taskId: issueId, taskKey: issueId, source: "issue.comment", wakeReason: "issue_commented",
-      commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+      commentId, wakeCommentId: commentId, wakeCommentIds: commentIds,
     } },
   }).returning({ id: agentWakeupRequests.id });
   await notifyDeferredExecutionWork(tx, { companyId: input.companyId, requestId: wake!.id });
@@ -227,7 +227,7 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
         const [message] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
           eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
         if (message) wakeId = await releaseOpening(tx, { companyId: scope.companyId, agentId: run.agentId, runId: run.id, issueId: issueId!,
-          commentId, userId: String(record(hold.opening).userId), now, extra });
+          commentIds: [commentId], userId: String(record(hold.opening).userId), now, extra });
       } else if (!wakeId && typeof hold.queueId === "string") {
         wakeId = await releaseSteer(tx, { companyId: scope.companyId, runId: run.id, queueId: hold.queueId, commentId, now, extra });
       }
@@ -394,18 +394,21 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     // person answers, the answer's wake carries the turn on, and the opening comes back once if that card closes unanswered
     // (restoreHeldOnClosedCards).
     const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
-    if (opening && !released[opening.commentId] && !holds[opening.commentId]) {
-      const card = await ownCardTakingUp(tx, input.companyId, run.id, opening.commentId, "pending");
+    const returned: string[] = [];
+    for (const commentId of opening?.commentIds ?? []) {
+      if (released[commentId] || holds[commentId]) continue;
+      const card = await ownCardTakingUp(tx, input.companyId, run.id, commentId, "pending");
       if (card) {
-        holds[opening.commentId] = { cardId: card.id, covers: card.covers, issueId: opening.issueId, generation, at: now.toISOString(),
-          opening: { userId: opening.userId } };
+        holds[commentId] = { cardId: card.id, covers: card.covers, issueId: opening!.issueId, generation, at: now.toISOString(),
+          opening: { userId: opening!.userId } };
         held = true;
-      } else {
-        const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id,
-          issueId: opening.issueId, commentId: opening.commentId, userId: opening.userId, now });
-        released[opening.commentId] = { wakeId, at: now.toISOString() };
-        done.push(opening.commentId);
-      }
+      } else returned.push(commentId);
+    }
+    if (returned.length) {
+      const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id,
+        issueId: opening!.issueId, commentIds: returned, userId: opening!.userId, now });
+      for (const commentId of returned) released[commentId] = { wakeId, at: now.toISOString() };
+      done.push(...returned);
     }
     for (const ack of acknowledgements) {
       if (released[ack.commentId] || holds[ack.commentId] || !ack.queueId || !ack.acknowledgedAt || Number.isNaN(ack.acknowledgedAt.getTime())) continue;
