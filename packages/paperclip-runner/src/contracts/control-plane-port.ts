@@ -101,6 +101,12 @@ export interface ControlPlanePort {
   flushStreamingEvents?(): void;
   normalizeReplayPayload?(payload: PrpEvent["payload"]): PrpEvent["payload"];
   openRun(input: OpenControlPlaneRunInput): Promise<void>;
+  /**
+   * Persist this run's turn admission before the prompt is dispatched to the
+   * provider. The later canonical `turn.accepted` event adopts that admission.
+   * A failed start abandons an admission that never reached the provider.
+   */
+  admitTurnDispatch?(turnId?: string): Promise<{ abandon?(): Promise<void> } | void>;
   loadSessionCheckpoint?(): Promise<PersistedNativeSession | null>;
   checkpointSession?(
     snapshot: PersistedNativeSession,
