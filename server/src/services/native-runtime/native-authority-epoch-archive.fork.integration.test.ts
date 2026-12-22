@@ -1,33 +1,52 @@
 // Fork: real PG, heartbeat, Pi RPC fixture, Runner and controller rotation. The external
-// Runner's state directory is a second local tree, and the shell is local, not Boat.
-import { createHash } from "node:crypto";
+// Runner's state directory is a second local tree, and the command host is local, not Boat.
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { readdir, rename } from "node:fs/promises";
+import { link, mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "vitest";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
-import { archiveRemoteRunnerAuthorityState } from "./native-session-executor.js";
+import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner/index.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { archiveRemoteRunnerAuthorityState, REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT } from "./native-session-executor.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { registerNativeRunnerCheckpoint, loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
-import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 
-const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
 const state = (root: string) => join(root, "runner-state.json");
 const epoch = (root: string, key: string) => join(root, "authority-epochs", `epoch-${key}`);
+const localHost: Pick<CommandManagedRuntimeRunner, "execute"> = {
+  async execute({ command, args, timeoutMs }) {
+    const result = spawnSync(command, args ?? [], { encoding: "utf8", timeout: timeoutMs });
+    if (result.error) throw result.error;
+    return { exitCode: result.status, signal: result.signal, timedOut: false, stdout: result.stdout,
+      stderr: result.stderr, pid: result.pid, startedAt: null };
+  },
+};
+
+// Run the stock (also 15.2) reader between archiving B and the next spawn.
+function readAfterMove(box: string, key: string) {
+  const dir = epoch(box, key);
+  const result = spawnSync("sh", ["-c", REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT, "paperclip-runner-authority-archive",
+    state(join(box, "runner")), dir, state(dir)], { encoding: "utf8", timeout: 10_000 });
+  if (result.status !== 0) throw new Error("stock reader refused the archived epoch");
+  return Buffer.from(result.stdout, "base64");
+}
 
 describeEmbeddedPostgres("Pi authority rotation with a retained Runner", () => {
   const rotations: Array<{ source: string; next: string; key: string; code: string }> = [];
+  let afterMove: Buffer | undefined;
+  let loseMoveReply = false;
   const task = piCrashFixture(async ({ root, execution, db }) => {
     const controller = join(root, execution.session.normalizedSessionId!);
-    if (rotations.length === 0) {
-      const path = join(controller, "control-plane", "control-plane-state.json");
-      if (existsSync(path)) {
-        const { identity } = JSON.parse(readFileSync(path, "utf8"));
-        expect(await restoreNativeRunnerCheckpoint(db, { ...execution.binding, runId: identity.runId }, controller, identity.normalizedSessionId)).toBeTruthy();
-      }
+    const path = join(controller, "control-plane", "control-plane-state.json");
+    if (!rotations.length && existsSync(path)) {
+      const { identity } = JSON.parse(readFileSync(path, "utf8"));
+      expect(await restoreNativeRunnerCheckpoint(db, { ...execution.binding, runId: identity.runId }, controller, identity.normalizedSessionId)).toBeTruthy();
     }
     const box = join(root, "box"), runner = join(box, "runner");
     mkdirSync(runner, { recursive: true, mode: 0o700 });
@@ -42,13 +61,16 @@ describeEmbeddedPostgres("Pi authority rotation with a retained Runner", () => {
         const rotation = { source: priorIdentity.runId, next: execution.binding.runId, key: archiveKey, code: "ok" };
         rotations.push(rotation);
         try {
-          return await archiveRemoteRunnerAuthorityState({ archiveKey, priorIdentity, remoteSessionRoot: box,
-            remoteStateDirectory: runner, runner: { execute: async ({ command, args, timeoutMs }) => {
-              const result = spawnSync(command, args ?? [], { encoding: "utf8", timeout: timeoutMs });
-              if (result.error) throw result.error;
-              return { exitCode: result.status, signal: result.signal, timedOut: false, stdout: result.stdout,
-                stderr: result.stderr, pid: result.pid, startedAt: null };
-            } } });
+          const archived = await archiveRemoteRunnerAuthorityState({ archiveKey, priorIdentity, current: { db, execution },
+            remoteSessionRoot: box, remoteStateDirectory: runner, runner: {
+              async execute(input) {
+                const result = await localHost.execute(input);
+                // Lose only the acknowledgement, after the command has really moved B.
+                return loseMoveReply && result.stdout.startsWith("archived:") ? { ...result, stdout: "" } : result;
+              },
+            } });
+          if (rotations.length === 2) afterMove = readAfterMove(box, archiveKey);
+          return archived;
         } catch (error) {
           rotation.code = (error as Error).message;
           throw error;
@@ -57,34 +79,77 @@ describeEmbeddedPostgres("Pi authority rotation with a retained Runner", () => {
     };
   });
 
-  realProcessIt.each(["timeout", "second loss"] as const)("rotates from the last published authority after %s without losing either copy", async fault => {
+  realProcessIt.each(["timeout", "second loss", "linked before interruption", "lost move reply", "foreign destination",
+    "foreign live", "wrong lease", "accepted turn", "lost pointer"] as const)(
+    "rotates from the last published authority only for the proven failed start: %s", async fault => {
     rotations.length = 0;
+    afterMove = undefined;
+    loseMoveReply = fault === "lost move reply";
     const t = await task(fault === "timeout" ? "timeout" : "exit");
     const { first: a, crashed: b } = t;
     const box = join(t.root, "box"), controller = join(t.root, a.nativeSessionId!);
     expect(rotations).toMatchObject([{ source: a.id, next: b.id, code: "ok" }]);
-    const archive = state(epoch(box, rotations[0]!.key));
-    const committed = readFileSync(archive), live = readFileSync(state(join(box, "runner")));
+    const archive = state(epoch(box, rotations[0]!.key)), livePath = state(join(box, "runner"));
+    const committed = readFileSync(archive), live = readFileSync(livePath);
     const previous = JSON.parse(committed.toString()), failed = JSON.parse(live.toString());
     const attempt = await readProviderAttemptOutcome(t.db, { runId: b.id, sinceSeq: 0 });
-    console.log("epoch state", JSON.stringify({ rotations, attempt, copies: [previous, failed].map(row => ({ runId: row.runId,
-      schema: row.schema, lifecycle: row.lifecycle, runner: row.runnerInstanceId, lease: row.environmentLeaseId,
-      session: row.normalizedSessionId, seq: row.lastControllerCommandSeq,
-      commands: Object.values(row.processedCommands).map((x: any) => [x.commandType,x.status,x.controllerSeq]) })) }));
     expect(previous).toMatchObject({ runId: a.id, lifecycle: "suspended" });
-    expect(failed).toMatchObject({ runId: b.id, normalizedSessionId: a.nativeSessionId });
+    expect(failed).toMatchObject({ runId: b.id, normalizedSessionId: a.nativeSessionId, runnerInstanceId: previous.runnerInstanceId,
+      environmentLeaseId: previous.environmentLeaseId, lifecycle: "suspended", lastControllerCommandSeq: 3 });
     expect(attempt).toBe("provider_not_started");
-    // Simulate loss of the failed start's uncommitted controller projection. The retained
-    // projection is the actual epoch A that the transport rotated before starting B.
+    // Simulate losing B's local controller projection (not its durable journal). Restore
+    // the last published authority A from its actual PG checkpoint on the same session.
     await rename(join(controller, "control-plane"), join(t.root, "failed-controller"));
     const binding = { companyId: t.companyId, issueId: t.issueId, runId: b.id };
     const journal = await loadNativeRunnerCheckpoint(t.db, binding);
-    console.log("epoch journal", journal?.workCommandIds, [...(journal?.records.keys() ?? [])]);
+    const identity = inspectDurablePrpCheckpointHeader(journal!.records.get("header")!);
+    expect(identity?.runId).toBe(b.id);
+    const bEpoch = epoch(box, createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 24));
     expect(await restoreNativeRunnerCheckpoint(t.db, { ...binding, runId: a.id }, controller, a.nativeSessionId!)).toBeTruthy();
-    const runs = await t.recover(fault === "timeout" ? "ok" : "exit");
+    if (fault === "linked before interruption" || fault === "foreign destination") {
+      await mkdir(bEpoch, { mode: 0o700 });
+      if (fault === "linked before interruption") await link(livePath, state(bEpoch));
+      else await writeFile(state(bEpoch), "different", { flag: "wx" });
+    }
+    if (fault === "foreign live") await writeFile(livePath, JSON.stringify({ ...failed, runId: randomUUID() }));
+    if (fault === "wrong lease") await writeFile(livePath, JSON.stringify({ ...failed, environmentLeaseId: randomUUID() }));
+    if (fault === "lost pointer") t.edits.duringSetup = async () => {
+      delete t.edits.duringSetup;
+      expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
+    };
+    if (fault === "accepted turn") await appendHeartbeatRunEvent(t.db, { companyId: t.companyId, agentId: t.agentId, runId: b.id,
+      eventType: "turn.accepted", stream: "system", level: "info" });
+    const before = readFileSync(livePath);
+    const runs = await t.recover(fault === "second loss" ? "exit" : "ok");
     const c = runs[2]!;
-    console.log("epoch result", JSON.stringify({ rotations, status: c.status, code: c.errorCode, opens: await t.opens() }));
-    expect(rotations.at(-1)).toMatchObject({ source: a.id, next: c.id, code: "ok" });
+    expect(readFileSync(archive)).toEqual(committed);
+    if (fault === "lost move reply") {
+      expect(c).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      expect(existsSync(livePath)).toBe(false);
+      expect(readAfterMove(box, rotations[0]!.key)).toEqual(committed);
+      expect(readFileSync(state(bEpoch))).toEqual(live);
+      return;
+    }
+    if (fault === "lost pointer") {
+      expect(rotations).toHaveLength(1);
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      expect(readFileSync(livePath)).toEqual(before);
+      expect(existsSync(state(bEpoch))).toBe(false);
+      return;
+    }
+    if (fault === "foreign destination" || fault === "foreign live" || fault === "wrong lease" || fault === "accepted turn") {
+      expect(readFileSync(livePath)).toEqual(before);
+      if (fault === "foreign destination") expect(readFileSync(state(bEpoch), "utf8")).toBe("different");
+      else expect(existsSync(state(bEpoch))).toBe(false);
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      expect(rotations.at(-1)?.code).toBe("runner_remote_authority_archive_failed");
+      expect(c).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+      return;
+    }
+    expect(rotations.at(-1)).toMatchObject({ source: a.id, next: c.id, key: rotations[0]!.key, code: "ok" });
+    expect(afterMove).toEqual(committed);
+    expect(readFileSync(state(bEpoch))).toEqual(live);
     expect(c).toMatchObject({ retryOfRunId: b.id, nativeSessionId: a.nativeSessionId });
     if (fault === "second loss") {
       expect(c).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
@@ -92,8 +157,5 @@ describeEmbeddedPostgres("Pi authority rotation with a retained Runner", () => {
       expect(await t.recover("ok")).toHaveLength(3);
     } else expect(c.status).toBe("succeeded");
     expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
-    expect(digest(readFileSync(archive))).toBe(digest(committed));
-    const copies = (await readdir(join(box, "authority-epochs"))).map(name => digest(readFileSync(state(join(box, "authority-epochs", name)))));
-    expect(copies).toContain(digest(live));
   }, 150_000);
 });

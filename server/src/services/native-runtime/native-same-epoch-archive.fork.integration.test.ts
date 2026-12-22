@@ -2,6 +2,7 @@
 // archive only when that archive is provably not older than the live Runner
 // state, and it must never delete either copy of the Runner state.
 import { spawnSync } from "node:child_process";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -69,13 +70,16 @@ function runnerState(identity: AuthorityIdentity, options: StateOptions): Record
 }
 
 /** A real local shell at the remote runner boundary, so the archive step runs as a process on real files. */
-function localShellRunner() {
+function localShellRunner(withoutNode = false): Pick<CommandManagedRuntimeRunner, "execute"> {
   return {
-    execute: async ({ command, args = [], timeoutMs }: { command: string; args?: string[]; timeoutMs?: number }) => {
-      const result = spawnSync(command, args, { encoding: "utf8", timeout: timeoutMs });
+    execute: async ({ command, args = [], timeoutMs }) => {
+      const result = spawnSync(command, args, { encoding: "utf8", timeout: timeoutMs,
+        ...(command === "node" && withoutNode ? { env: { PATH: "/no-node-here" } } : {}) });
       if (result.error) throw result.error;
       return {
         exitCode: result.status,
+        pid: result.pid,
+        startedAt: null,
         signal: result.signal,
         timedOut: result.signal === "SIGTERM" && result.status === null,
         stdout: result.stdout,
@@ -140,10 +144,9 @@ async function buildBoxLayout(identity: AuthorityIdentity, options: BoxLayoutOpt
 
 type Layout = Awaited<ReturnType<typeof buildBoxLayout>>;
 
-async function invokeArchiveStep(layout: Layout) {
-  type ArchiveStepInput = Parameters<typeof archiveRemoteRunnerAuthorityState>[0];
+async function invokeArchiveStep(layout: Layout, withoutNode = false) {
   return archiveRemoteRunnerAuthorityState({
-    runner: localShellRunner() as ArchiveStepInput["runner"],
+    runner: localShellRunner(withoutNode),
     remoteStateDirectory: layout.remoteStateDirectory,
     remoteSessionRoot: layout.remoteSessionRoot,
     archiveKey: layout.targetKey,
@@ -219,6 +222,12 @@ describe("launch.prepare remote authority epoch archive", () => {
   }, 60_000);
 
   it.each([
+    ["missing Node", () => ({})],
+    ["missing sequence", () => {
+      const liveState = runnerState(priorIdentity, { lastControllerCommandSeq: 9, size: 3_125 });
+      delete liveState.lastControllerCommandSeq;
+      return { liveState };
+    }],
     ["foreign identity", () => {
       const foreign = { ...priorIdentity, runId: "foreign-run" };
       return { archiveState: runnerState(foreign, { lastControllerCommandSeq: 12, size: 72_195 }) };
@@ -238,12 +247,12 @@ describe("launch.prepare remote authority epoch archive", () => {
       archiveState: runnerState(priorIdentity, { lastControllerCommandSeq: 9, size: 72_195 }),
       liveState: runnerState(priorIdentity, { lastControllerCommandSeq: 9, size: 3_125 }),
     })],
-  ] as const)("fails closed and touches both files for %s", async (_name, makeOptions) => {
+  ] as const)("fails closed and preserves both files for %s", async (name, makeOptions) => {
     const layout = await buildBoxLayout(priorIdentity, makeOptions());
     try {
       const liveBefore = await readFile(layout.livePath);
       const archiveBefore = await readFile(layout.archivePath);
-      await expect(invokeArchiveStep(layout)).rejects.toThrow("runner_remote_authority_archive_failed");
+      await expect(invokeArchiveStep(layout, name === "missing Node")).rejects.toThrow("runner_remote_authority_archive_failed");
       expect(await readFile(layout.livePath)).toEqual(liveBefore);
       expect(await readFile(layout.archivePath)).toEqual(archiveBefore);
       expect(await readdir(layout.archiveDirectory)).toEqual(["runner-state.json"]);
