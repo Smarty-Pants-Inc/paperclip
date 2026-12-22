@@ -338,6 +338,11 @@ export interface WorkerHostCallContext {
   invocationScope?: PluginInvocationScope | null;
   invalidInvocationScope?: boolean;
   /**
+   * The host call this message comes from, as far as a startup-stage report needs it: its company, the run that an
+   * `environmentAcquireLease` call acquires for, the task that an `environmentTask` call is about. Read from the host's own record.
+   */
+  startupStageCall?: { companyId: string; runId?: string; taskId?: string };
+  /**
    * The W3C `traceparent` the host minted for the echoed invocation. The host
    * recovers it from its own invocation record, not from the worker, so a worker
    * can never forge a span parent. The span host handler validates and uses it.

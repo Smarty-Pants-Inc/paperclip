@@ -1167,6 +1167,8 @@ export type RunLivenessState = (typeof RUN_LIVENESS_STATES)[number];
  */
 export const RUN_STARTUP_STAGES = [
   "getting_ready",
+  // Fork: a clean sandbox acquisition can wait minutes inside a plugin provider, so name that wait before Waking up.
+  "waiting_for_sandbox",
   "starting_environment",
   "preparing_workspace",
   "restoring_session",

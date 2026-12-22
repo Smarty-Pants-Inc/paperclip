@@ -570,6 +570,8 @@ interface ActiveInvocation {
   scope: PluginInvocationScope;
   /** Host-only: the signed-in person a board user's performAction serves (never sent to the worker). */
   actingUserId?: string;
+  /** Host-only: the run an `environmentAcquireLease` call acquires for, or the task of an `environmentTask` call. A stage report from the call may name no other. */
+  startupStageOf?: { runId?: string; taskId?: string };
   timer?: ReturnType<typeof setTimeout>;
   // The host-minted W3C `traceparent` for the active startup span, or undefined
   // when no startup span is active. The span host handler reads it to mint the
@@ -2889,7 +2891,9 @@ export function createPluginWorkerHandle(
     }
     const entry = activeInvocations.get(invocationId);
     if (!entry) return { invalidInvocationScope: true };
-    return { invocationScope: entry.scope, traceparent: entry.traceparent, providerSpanBudget:entry.providerSpanBudget };
+    return { invocationScope: entry.scope, traceparent: entry.traceparent, providerSpanBudget:entry.providerSpanBudget,
+      ...(message.method === "environmentTasks.reportStartupStage"
+        ? { startupStageCall: { companyId: entry.scope.companyId, ...entry.startupStageOf } } : {}) };
   }
 
   /**
@@ -3710,6 +3714,12 @@ export function createPluginWorkerHandle(
       const invocationScope = deriveInvocationScope(method, params);
       const invocation = invocationScope ? registerInvocation(invocationScope, undefined, deriveActingUserId(method, params)) : null;
       if (invocation && startupContextId) activeInvocations.get(invocation.id)!.startupContextId = startupContextId;
+      if (invocation && isRecord(params)) {
+        const { runId, taskId } = params as Record<string, unknown>;
+        // An acquire without a run (a login) names none, so none of its reports is shown.
+        if (method === "environmentAcquireLease") activeInvocations.get(invocation.id)!.startupStageOf = { runId: readNonEmptyString(runId) ?? "" };
+        else if (method === "environmentTask") activeInvocations.get(invocation.id)!.startupStageOf = { taskId: readNonEmptyString(taskId) ?? "" };
+      }
       // Register the host-owned execute route only for an execute call that
       // carries a log sink. The company id comes from the host-derived
       // invocation scope, never from the worker. This binds the sink to the

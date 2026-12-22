@@ -161,7 +161,10 @@ export interface HostServices {
 
   /** Provides `environmentTasks.reportStartupStage`. */
   environmentTasks: {
-    reportStartupStage(params: WorkerToHostMethods["environmentTasks.reportStartupStage"][0]): Promise<void>;
+    reportStartupStage(
+      params: WorkerToHostMethods["environmentTasks.reportStartupStage"][0],
+      context?: WorkerHostCallContext,
+    ): Promise<void>;
   };
 
   /** Provides `activity.log`. */
@@ -811,8 +814,11 @@ export function createHostClientHandlers(
     }),
 
     // Environment tasks
-    "environmentTasks.reportStartupStage": gated("environmentTasks.reportStartupStage", async (params) => {
-      return services.environmentTasks.reportStartupStage(params);
+    "environmentTasks.reportStartupStage": gated("environmentTasks.reportStartupStage", async (params, context) => {
+      // The host's record of the call a report comes from, so that a report can only name its own run or task.
+      return context?.startupStageCall
+        ? services.environmentTasks.reportStartupStage(params, context)
+        : services.environmentTasks.reportStartupStage(params);
     }),
 
     // Metrics

@@ -1831,13 +1831,13 @@ export function buildHostServices(
     },
 
     environmentTasks: {
-      async reportStartupStage(params) {
-        // Display only: the tracker accepts it during this plugin's own task operation.
+      async reportStartupStage(params, context) {
+        // Display only: the tracker accepts it during this plugin's own task operation, or inside its own acquire call.
         const stage = (params as { stage?: unknown } | undefined)?.stage;
         const taskId = (params as { taskId?: unknown } | undefined)?.taskId;
         if (typeof taskId !== "string" || !taskId || typeof stage !== "string"
           || !(RUN_STARTUP_STAGES as readonly string[]).includes(stage)) return;
-        reportPluginStartupStage(pluginId, taskId, stage as RunStartupStage);
+        reportPluginStartupStage(pluginId, taskId, stage as RunStartupStage, context?.startupStageCall);
       },
     },
 

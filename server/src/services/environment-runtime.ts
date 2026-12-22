@@ -122,6 +122,8 @@ import {
 import { ROOT_CONTEXT, isSpanContextValid, trace, type Context } from "@opentelemetry/api";
 import { isOutsideLiveRunScope } from "./execution-preparation-timing.js";
 import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
+// Fork: plugin acquire calls can report their own startup stage for the run.
+import { openPluginAcquireStartupWindow } from "./run-startup-stage.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
@@ -2592,6 +2594,12 @@ function createSandboxEnvironmentDriver(
             pluginId: pluginProvider.resolved.plugin.id, pluginKey: pluginProvider.resolved.plugin.pluginKey, sandboxProviderPlugin: true },
           timeoutMs: resolvePluginSandboxRpcTimeoutMs(workerConfig, pluginProvider.resolved.driver.defaultAcquireTimeoutMs),
         }, async identity => {
+          // Fork: a clean sandbox acquire can wait minutes; let the provider report its stage for this run.
+          const closeStartupWindow = openPluginAcquireStartupWindow(pluginProvider.resolved.plugin.id, {
+            runId: input.heartbeatRunId ? identity.runId : null,
+            creationOperationId: identity.id,
+            purpose: input.purpose,
+          });
           try {
             return await measureRunPhase("environment.acquire.create_rpc", () =>
               pluginWorkerManager.call(pluginProvider.resolved.plugin.id, "environmentAcquireLease",
@@ -2637,6 +2645,8 @@ function createSandboxEnvironmentDriver(
               companyId: input.companyId, environmentId: input.environment.id, runId: identity.runId,
             }, diagnostic);
             throw error;
+          } finally {
+            closeStartupWindow();
           }
         });
 
@@ -4467,27 +4477,39 @@ function createPluginEnvironmentDriver(
           ? `${fingerprint}:${input.executionWorkspaceId}` : fingerprint,
         metadata: { driver: "plugin", pluginId: plugin.id, pluginKey: parsed.config.pluginKey, driverKey: parsed.config.driverKey,
           ...(input.purpose ? { purpose: input.purpose, loginCommandKey: input.loginCommandKey } : {}) },
-      }, identity => measureRunPhase("environment.acquire.create_rpc", () => workerManager.call(plugin.id, "environmentAcquireLease", {
-        driverKey: parsed.config.driverKey,
-        companyId: input.companyId,
-        environmentId: input.environment.id,
-        issueId: input.issueId,
-        config: parsed.config.driverConfig,
-        runId: identity.runId,
-        creationOperationId: identity.id,
-        ...(input.purpose ? { purpose: input.purpose, loginCommandKey: input.loginCommandKey } : {}),
-        workspaceMode: input.executionWorkspaceMode ?? undefined,
-        agentId: input.agentId ?? undefined,
-        executionWorkspaceId: input.executionWorkspaceId ?? undefined,
-        adapterType: input.adapterType ?? undefined,
-        executionWorkspaceSettings: input.executionWorkspaceSettings,
-        ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
-        // Forward a caller deadline so the provider configures a provider-side
-        // expiry at or before it and returns the real provider expiry.
-        ...(requestedExpiresAtParam(input.requestedExpiresAt) !== undefined
-          ? { requestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt) }
-          : {}),
-      } as PluginEnvironmentAcquireLeaseParams, ...timeoutOverride)));
+      }, async identity => {
+        // Fork: a clean sandbox acquire can wait minutes; let the provider report its stage for this run.
+        const closeStartupWindow = openPluginAcquireStartupWindow(plugin.id, {
+          runId: input.heartbeatRunId ? identity.runId : null,
+          creationOperationId: identity.id,
+          purpose: input.purpose,
+        });
+        try {
+          return await measureRunPhase("environment.acquire.create_rpc", () => workerManager.call(plugin.id, "environmentAcquireLease", {
+            driverKey: parsed.config.driverKey,
+            companyId: input.companyId,
+            environmentId: input.environment.id,
+            issueId: input.issueId,
+            config: parsed.config.driverConfig,
+            runId: identity.runId,
+            creationOperationId: identity.id,
+            ...(input.purpose ? { purpose: input.purpose, loginCommandKey: input.loginCommandKey } : {}),
+            workspaceMode: input.executionWorkspaceMode ?? undefined,
+            agentId: input.agentId ?? undefined,
+            executionWorkspaceId: input.executionWorkspaceId ?? undefined,
+            adapterType: input.adapterType ?? undefined,
+            executionWorkspaceSettings: input.executionWorkspaceSettings,
+            ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
+            // Forward a caller deadline so the provider configures a provider-side
+            // expiry at or before it and returns the real provider expiry.
+            ...(requestedExpiresAtParam(input.requestedExpiresAt) !== undefined
+              ? { requestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt) }
+              : {}),
+          } as PluginEnvironmentAcquireLeaseParams, ...timeoutOverride));
+        } finally {
+          closeStartupWindow();
+        }
+      });
 
       return await measureRunPhase("environment.acquire.db_record", () => environmentsSvc.acquireLease({
         creationOperationId: resumed ? undefined : providerLease.metadata?.creationOperationId as string | undefined,
