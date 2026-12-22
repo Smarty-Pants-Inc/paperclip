@@ -35,6 +35,7 @@ import {
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
+import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -847,7 +848,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // A late turn on the failed follower cannot promote its staged copy.
       const retry = parseObject(persistedRunnerProfile.personRetryCheckpoint);
       if (retry.digest && previousNativeRun && (previousNativeRun.id !== retry.writerId ||
-        nativeSha256(previousNativeRun.runnerProfileJson.sessionCheckpoint) !== retry.writerDigest)) {
+        nativeSha256(previousNativeRun.runnerProfileJson.sessionCheckpoint) !== retry.writerDigest ||
+        nativeSha256(await checkpointEvents(db, agent.companyId, [previousNativeRun.id])) !== retry.writerEventsDigest)) {
         return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId: null, previousNativeRun: null };
       }
       return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun };

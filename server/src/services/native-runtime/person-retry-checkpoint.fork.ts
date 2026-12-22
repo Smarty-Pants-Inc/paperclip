@@ -1,14 +1,14 @@
 // Fork: only the person-requested Retry may withdraw its own forced reset.
 // This never makes an ineligible writer selectable or authorizes another run.
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
+import { agentWakeupRequests, chatConversations, heartbeatRuns, nativeRunFinalizations,
   nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { createHeartbeatRunState } from "../heartbeat/run-state.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { nativeSha256 } from "./canonical.js";
-import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { checkpointEvents, failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -43,7 +43,8 @@ export async function personRetryCheckpoint(db: Db, binding: Binding, lostBefore
   } else if (receipt.reason !== "retry_failed_run" || receipt.retryOf !== sourceId) return;
 
   const proof = await untouchedWriter(db, { companyId, agentId, issueId, sourceId, runId });
-  return proof ? { writerId: proof.writerId, writerDigest: proof.writerDigest, digest: nativeSha256({ binding, receipt, proof }) } : undefined;
+  return proof ? { writerId: proof.writerId, writerDigest: proof.writerDigest, writerEventsDigest: proof.writerEventsDigest,
+    digest: nativeSha256({ binding, receipt, proof }) } : undefined;
 }
 
 /** A Retry interrupted before selection still has the old-worker reset.
@@ -128,14 +129,16 @@ export async function untouchedWriter(db: Db, input: Omit<Binding, "actor" | "ru
     if (await readProviderAttemptOutcome(db, { companyId, runId: row.id, sinceSeq: 0 }) !== "provider_not_started") return;
   }
   const ids = failures.map(row => row.id);
-  const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, companyId), inArray(heartbeatRunEvents.runId, ids),
-    sql`${heartbeatRunEvents.eventType} ~ '^(harness|session|provider|turn|item|tool)\\.'`)).limit(1);
+  // The skipped attempts must be silent, and the committed writer must
+  // still end at the event frontier seen when the keep was issued.
+  const events = await checkpointEvents(db, companyId, [...ids, writer.id]);
+  if (events.some(event => event.run !== writer.id)) return;
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
     eq(nativeRunResults.companyId, companyId), inArray(nativeRunResults.runId, ids))).limit(1);
   const [journal] = await db.select({ id: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
     eq(nativeRunnerCheckpoints.companyId, companyId), inArray(nativeRunnerCheckpoints.runId, ids))).limit(1);
-  if (event || result || journal) return;
-  return { writerId: writer.id, writerDigest: nativeSha256(saved), sessionId: session, pointerId: pointer.id, uploads: ids,
+  if (result || journal) return;
+  return { writerId: writer.id, writerDigest: nativeSha256(saved), writerEventsDigest: nativeSha256(events),
+    sessionId: session, pointerId: pointer.id, uploads: ids,
     digest: nativeSha256(failures.map(row => [row.id, row.errorCode, row.error, row.checkpoint])) };
 }

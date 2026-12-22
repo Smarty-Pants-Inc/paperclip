@@ -88,15 +88,19 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
     } else if (pointer.phase !== "committed" || !pointer.result) return;
   } else if (writerId !== source.id || wake) return;
   if (pointer.lastRunId !== writerId && !uploads.includes(pointer.lastRunId)) return;
-  const events = await db.select({ run: heartbeatRunEvents.runId,
-    last: sql<string>`max(${heartbeatRunEvents.id})::text`, count: sql<number>`count(*)::int`,
-  }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
-    inArray(heartbeatRunEvents.runId, [source.id, writerId]),
-    sql`${heartbeatRunEvents.eventType} ~ '^(harness|session|provider|turn|item|tool)\\.'`))
-    .groupBy(heartbeatRunEvents.runId).orderBy(heartbeatRunEvents.runId);
+  const events = await checkpointEvents(db, companyId, [source.id, writerId]);
   if (stage && events.some(event => event.run === source.id)) return;
   return { pointerId: pointer.id, lastRunId: pointer.lastRunId, writerId, sessionId, stage, events, uploads,
     writerDigest, sourceDigest: nativeSha256(staged), ...(wake ? { wake } : {}) };
+}
+
+export function checkpointEvents(db: Db, companyId: string, runIds: string[]) {
+  return db.select({ run: heartbeatRunEvents.runId,
+    last: sql<string>`max(${heartbeatRunEvents.id})::text`, count: sql<number>`count(*)::int`,
+  }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
+    inArray(heartbeatRunEvents.runId, runIds),
+    sql`${heartbeatRunEvents.eventType} ~ '^(harness|session|provider|turn|item|tool)\\.'`))
+    .groupBy(heartbeatRunEvents.runId).orderBy(heartbeatRunEvents.runId);
 }
 
 /** The selector, not an untrusted context hint, binds the exact receiving run
