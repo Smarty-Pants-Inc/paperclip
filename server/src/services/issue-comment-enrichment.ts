@@ -25,6 +25,7 @@ import {
   projectHistoricalHeartbeatRunComment,
 } from "./heartbeat-run-summary.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { withoutSenderCredential } from "./message-credential.js";
 import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-recovery.js";
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
 
@@ -262,13 +263,14 @@ export function redactIssueComment<
     deletedByRunId?: string | null;
   },
 >(
-  comment: T,
+  stored: T,
   censorUsernameInLogs: boolean,
 ): T & {
   authorType: IssueCommentAuthorType;
   presentation: IssueCommentPresentation | null;
   metadata: IssueCommentMetadata | null;
 } {
+  const comment = withoutSenderCredential(stored);
   const deletedAt = comment.deletedAt ?? null;
   if (deletedAt) {
     return {

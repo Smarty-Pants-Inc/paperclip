@@ -105,6 +105,15 @@ export const DEFAULT_DECISION_HISTORY_SCOPE: DecisionHistoryScope = "mine";
  * item review its verdict counts. Everything else keeps the server's label.
  */
 export function decisionHistoryHeadline(item: DecisionHistoryItem, userLabelMap?: ReadonlyMap<string, string> | null) {
+  // A person's own primary agent answered or decided for them: "Answered by <agent>, for <person>".
+  if (item.resolvedForUserId && item.resolvedByAgentId && item.action) {
+    const line = attentionReceiptText({
+      outcome: item.action.outcome,
+      actorLabel: item.resolvedByAgentName ?? "their primary agent",
+      forLabel: userLabelMap?.get(item.resolvedForUserId) ?? "them",
+    });
+    return item.action.detail ? `${line}: ${item.action.detail}` : line;
+  }
   const actorLabel = item.resolvedByUserId ? userLabelMap?.get(item.resolvedByUserId) ?? "someone" : null;
   if (item.action && actorLabel) {
     const line = attentionReceiptText({ outcome: item.action.outcome, actorLabel });
