@@ -311,7 +311,19 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
   return covering ?? null;
 }
 
+/** A task in progress whose newest run is a queued wake that the dependency gate cancelled. Nothing else has run since,
+ * so its finished dependencies still owe it a wake. */
+export const owedDependencyWakeCondition = sql`(${issues.status} = 'in_progress' and (
+  select newest.status = 'cancelled' and newest.error_code = 'issue_dependencies_blocked' from heartbeat_runs newest
+  where newest.company_id = ${issues.companyId} and newest.context_snapshot->>'issueId' = ${issues.id}::text
+  order by newest.created_at desc, newest.id desc limit 1))`;
+
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+export async function isOwedDependencyWake(tx: Db | DbTransaction, task: { companyId: string; id: string }): Promise<boolean> {
+  return (await tx.select({ id: issues.id }).from(issues)
+    .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id), owedDependencyWakeCondition))).length > 0;
+}
 
 export async function hasUnfinishedBlockers(dbOrTx: Db | DbTransaction, task: { companyId: string; id: string }): Promise<boolean> {
   try {

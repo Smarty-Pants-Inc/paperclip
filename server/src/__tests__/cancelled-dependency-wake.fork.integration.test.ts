@@ -5,7 +5,8 @@ import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
 import {
-  agents, authUsers, companies, companyMemberships, heartbeatRuns, issueRecoveryActions, issues,
+  agents, authUsers, companies, companyMemberships, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, projects,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
@@ -13,6 +14,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../services/issue-dependency-wakeups.js";
 import { issueService } from "../services/issues.js";
+import { SETTLING_GRACE_MS, SYSTEM_RECOVERY_WORKING_BOUND_MS } from "../services/recovery/assigned-work-invariant.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
@@ -81,8 +83,29 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
       return { status: task!.status, cards, holds: holds.map(hold => ({ kind: hold.kind, owner: hold.ownerType, status: hold.status,
         runId: (hold.evidence as { latestRunId?: string }).latestRunId })) };
     };
-    return { companyId, issueId, blockerId, heartbeat, patch, runs, cancelQueuedWake, strandedPass, state };
+    /** The turns the task got because its dependencies are finished. */
+    const resumes = async (cancelledId: string) => (await runs()).filter(run => run.id !== cancelledId &&
+      run.contextSnapshot?.wakeReason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
+    /** Put the dependency in a workspace that still has to be saved. The result ends the save, as the end of its run does. */
+    const openWorkspace = async () => {
+      const [project] = await h.db.insert(projects).values({ companyId, name: "Shared work" }).returning();
+      const [workspace] = await h.db.insert(executionWorkspaces).values({ companyId, projectId: project!.id, name: "Prerequisite",
+        mode: "isolated_workspace", strategyType: "git_worktree", status: "active" }).returning();
+      await h.db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, blockerId));
+      const operation = { companyId, executionWorkspaceId: workspace!.id, issueId: blockerId };
+      await h.db.insert(workspaceOperations).values({ ...operation, phase: "worktree_prepare", status: "succeeded",
+        startedAt: new Date(Date.now() - 60_000) });
+      return async (status: "succeeded" | "failed") => {
+        await h.db.insert(workspaceOperations).values({ ...operation, phase: "workspace_finalize", status, startedAt: new Date() });
+        await heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId, source: "workspace.finalize" });
+        await heartbeat.drainActiveRunExecutions();
+      };
+    };
+    const endedAgo = (ms: number) => h.db.update(issues).set({ completedAt: new Date(Date.now() - ms) }).where(eq(issues.id, blockerId));
+    return { companyId, issueId, blockerId, heartbeat, patch, runs, resumes, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, state };
   }
+  const waiting = { status: "in_progress", cards: [], holds: [] };
+  const oneTurn = [{ status: "succeeded", stdoutExcerpt: expect.stringContaining("task-turn") }];
 
   const boardHold = (runId: string) => ({ status: "blocked", cards: [{ view: "company", kind: "recovery_action" }],
     holds: [{ kind: "stranded_assigned_issue", owner: "board", status: "active", runId }] });
@@ -91,33 +114,62 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
     { order: "the working run ended well", workingRun: { status: "succeeded" as const }, wakeReason: ISSUE_BLOCKERS_RESOLVED_WAKE_REASON },
     { order: "the working run failed", workingRun: { status: "failed" as const, errorCode: "provider_policy_refusal" }, wakeReason: "issue_status_changed" },
   ])("is a wait while the dependency is open, and the finished dependency wakes the task once: $order", async ({ workingRun, wakeReason }) => {
-    const { companyId, issueId, blockerId, heartbeat, patch, runs, cancelQueuedWake, strandedPass, state } = await fixture(workingRun);
+    const { companyId, issueId, blockerId, heartbeat, patch, resumes, cancelQueuedWake, strandedPass, state } = await fixture(workingRun);
     const cancelledId = await cancelQueuedWake(wakeReason);
     for (let pass = 0; pass < 2; pass += 1) {
       expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
-      expect.soft(await state()).toEqual({ status: "in_progress", cards: [], holds: [] });
+      expect.soft(await state()).toEqual(waiting);
     }
 
     await patch(blockerId, { status: "done" });
     // The route sends the wake after it responds. Observe its run, never repeat the edit.
-    const resumes = async () => (await runs()).filter(run => run.id !== cancelledId &&
-      run.contextSnapshot?.wakeReason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
-    await expect.poll(async () => (await resumes()).length).toBe(1);
+    await expect.poll(async () => (await resumes(cancelledId)).length).toBe(1);
     await heartbeat.drainActiveRunExecutions();
-    await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
+    await heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId, source: "workspace.finalize" });
     await heartbeat.drainActiveRunExecutions();
-    expect(await resumes()).toMatchObject([{ status: "succeeded", stdoutExcerpt: expect.stringContaining("task-turn") }]);
+    expect(await resumes(cancelledId)).toMatchObject(oneTurn);
   });
 
-  it.each(["done", "cancelled"])("still reaches the board when the dependency is %s and no wake followed", async status => {
-    const { companyId, issueId, blockerId, heartbeat, cancelQueuedWake, strandedPass, state } = await fixture({ status: "succeeded" });
-    const wakeId = await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
-    expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
-    // The service call alone, without the route, sends no wake.
-    await issueService(h.db).update(blockerId, { status });
-    await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
+  it.each([
+    { order: "done after the wake was cancelled", doneFirst: false, checked: true },
+    { order: "done after the wake was cancelled, no check during the save", doneFirst: false, checked: false },
+    { order: "done before the wake was cancelled", doneFirst: true, checked: true },
+  ])("waits while the finished dependency's workspace is saved, and the end of the save wakes the task once: $order", async ({ doneFirst, checked }) => {
+    const { blockerId, patch, resumes, cancelQueuedWake, openWorkspace, strandedPass, state } = await fixture({ status: "succeeded" });
+    const endSave = await openWorkspace();
+    if (doneFirst) await patch(blockerId, { status: "done" });
+    const cancelledId = await cancelQueuedWake("issue_status_changed");
+    if (!doneFirst) await patch(blockerId, { status: "done" });
+    if (checked) expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
+    expect.soft(await state()).toEqual(waiting);
+    expect.soft(await resumes(cancelledId)).toEqual([]);
+    await endSave("succeeded");
+    expect(await resumes(cancelledId)).toMatchObject(oneTurn);
+    expect((await state()).cards).toEqual([]);
+  });
+
+  it.each([
+    { end: "is cancelled", limitMs: null },
+    { end: "is done but its workspace save failed", limitMs: SYSTEM_RECOVERY_WORKING_BOUND_MS },
+    { end: "is done but its wake was lost", limitMs: SETTLING_GRACE_MS },
+  ])("still reaches the board when the dependency $end", async ({ end, limitMs }) => {
+    const { blockerId, patch, resumes, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, state } = await fixture({ status: "succeeded" });
+    const cancelledId = await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
+    if (limitMs === null) await patch(blockerId, { status: "cancelled" });
+    else {
+      const endSave = limitMs === SYSTEM_RECOVERY_WORKING_BOUND_MS ? await openWorkspace() : null;
+      // The service call alone, without the route, sends no wake.
+      await issueService(h.db).update(blockerId, { status: "done" });
+      await endSave?.("failed");
+      // The wait is limited: a check just before the limit still waits, and the next one after it does not.
+      await endedAgo(limitMs - 30_000);
+      expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
+      expect.soft(await state()).toEqual(waiting);
+      await endedAgo(limitMs);
+    }
     expect(await strandedPass()).toMatchObject({ escalated: 1 });
-    expect(await state()).toEqual(boardHold(wakeId));
+    expect(await state()).toEqual(boardHold(cancelledId));
+    expect(await resumes(cancelledId)).toEqual([]);
   });
 
   it("does not excuse a run that failed while the dependency is open", async () => {
