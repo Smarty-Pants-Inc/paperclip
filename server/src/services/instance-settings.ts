@@ -237,6 +237,8 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      // Fork: absent => Inline; only carry through an explicit default.
+      ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
     };
   }
   return {
