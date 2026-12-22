@@ -836,6 +836,64 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(byP.body).toMatchObject({ status: "accepted", resolvedByUserId: w.P, resolvedForUserId: null });
   }, 60_000);
 
+  it("A16b: the mark alone keeps every agent out, whatever policy the asker names; the person answers it", async () => {
+    const w = await world();
+    const x = { type: "agent", source: "agent_jwt", companyId: w.companyId, agentId: w.X, runId: w.xRun };
+    const mark = async (extra: Record<string, unknown> = {}) => {
+      const made = await request(app(x)).post(`/api/issues/${await task(w)}/interactions`).send({ kind: "request_confirmation",
+        ownClickRequired: true, sourceRunId: w.xRun, title: "Buy the domain?", payload: CONFIRMATION, ...extra });
+      expect(made.status, made.text).toBe(201);
+      return made.body as { id: string; issueId: string; effectiveResolverPolicy: string };
+    };
+    const routine = await runFrom(w, w.SP, w.P, w.pChat, { initiating: { source: "automation", reason: "routine",
+      requestedByActorType: "system", requestedByActorId: "routine", idempotencyKey: null } });
+    const worker = await runFrom(w, w.W, w.P, w.pChat);
+    const own = await runFrom(w, w.SP, w.P, w.pChat);
+    const outcomes: unknown[][] = [];
+    for (const [policy, extra] of [["no policy", {}], ["anyone", { resolverPolicy: "anyone" }]] as Array<[string, Record<string, unknown>]>) {
+      for (const [who, http] of [["SP in a routine's run, switch off", routine.http], ["a worker", worker.http], ["the asker", app(x)],
+        ["SP in P's chat turn, switch on", own.http]] as Array<[string, ReturnType<typeof app>]>) {
+        const row = await mark(extra);
+        expect((await switchFor(w, w.asP, who.endsWith("switch on"))).status).toBe(200);
+        const res = await acceptCard(http, row);
+        outcomes.push([policy, who, row.effectiveResolverPolicy, res.status, codeOf(res), await status(row.id)]);
+      }
+    }
+    expect(outcomes.map(([, , ...rest]) => rest)).toEqual(outcomes.map(() => ["human_only", 403, "own_click_required", "pending"]));
+    const last = await mark();
+    const byP = await acceptCard(app(w.asP), last);
+    expect(byP.status, byP.text).toBe(200);
+    expect(byP.body).toMatchObject({ status: "accepted", resolvedByUserId: w.P });
+    // An agent may not ask a question as human_only, but may mark it for the person's own click.
+    const question = await request(app(x)).post(`/api/issues/${w.work}/interactions`).send({ kind: "ask_user_questions",
+      ownClickRequired: true, sourceRunId: w.xRun, title: "Pick a color", payload: QUESTION });
+    expect([question.status, question.body.effectiveResolverPolicy]).toEqual([201, "human_only"]);
+  }, 90_000);
+
+  it("A16c: the asker may not record P's chat reply on a marked card; the same request key with the mark added is a conflict", async () => {
+    const w = await world();
+    const earlier = await runFrom(w, w.SP, w.P, w.pChat);
+    const raise = (key: string, extra: Record<string, unknown>) => request(earlier.http).post(`/api/issues/${w.pChat}/interactions`)
+      .send({ kind: "request_confirmation", resolverPolicy: "human_only", idempotencyKey: key, sourceRunId: earlier.runId,
+        title: "Buy the domain?", payload: CONFIRMATION, ...extra });
+    const marked = await raise("domain", { ownClickRequired: true });
+    expect(marked.status, marked.text).toBe(201);
+    const again = await raise("domain", { ownClickRequired: true });
+    expect([again.status, again.body.id]).toEqual([201, marked.body.id]);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    await ctx.db.update(issues).set({ executionRunId: sp.runId }).where(eq(issues.id, w.pChat));
+    const [reply] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat,
+      authorUserId: w.P, authorType: "user", body: "Hm, what does it cost?" }).returning();
+    const relayed = await request(sp.http).post(`/api/issues/${w.pChat}/interactions/${marked.body.id}/resolve-from-comment`)
+      .send({ commentId: reply!.id, decision: "accept" });
+    expect([relayed.status, codeOf(relayed), await status(marked.body.id)]).toEqual([403, "own_click_required", "pending"]);
+    expect((await acceptCard(app(w.asP), { id: marked.body.id, issueId: w.pChat })).status).toBe(200);
+    // A card made without the mark is not handed back as if it had it.
+    const plain = await raise("banner", {});
+    expect(plain.status, plain.text).toBe(201);
+    expect((await raise("banner", { ownClickRequired: true })).status).toBe(409);
+  }, 60_000);
+
   /** An agent's read of P's Inbox (or `userId`'s) with `actor`; returns the status and the reason the read row records. */
   async function readInboxAs(w: World, actor: unknown, userId = w.P) {
     const before = new Set((await activityFor(w, "inbox.read_by_agent")).map(row => row.id));

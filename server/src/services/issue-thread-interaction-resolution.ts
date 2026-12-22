@@ -83,6 +83,8 @@ export type IssueThreadInteractionResolverAudienceInput = {
     effectiveResolverPolicy: IssueThreadInteractionResolverPolicy | string;
     effectiveResolverPolicySource?: string | null;
     resolverPolicyProvenance?: string | null;
+    /** The asker's own marker: only a person answers the card, never an agent, not even as the relay of their reply. */
+    ownClickRequired?: boolean | null;
   };
   /**
    * A server-derived restriction owned by a binding flow such as issue review.
@@ -113,6 +115,7 @@ export type IssueThreadInteractionResolverAudienceDecision =
         | "interaction_creator_excluded"
         | "interaction_addressee_mismatch"
         | "interaction_governed_action_denied"
+        | "own_click_required"
         | "review_policy_denied"
       >;
       message: string;
@@ -222,6 +225,9 @@ export function addressedHumanOnlyDenialMessage(addresseeName: string | null | u
     + "and do not ask the person asking to accept or decline it.";
 }
 
+export const OWN_CLICK_REQUIRED_MESSAGE =
+  "The asker marked this card for the person's own click; no agent can answer it for them.";
+
 /**
  * The single pure audience evaluator for issue-thread interaction resolution.
  * Resource access, run validation, containment, and current-target checks must
@@ -317,6 +323,17 @@ export function evaluateIssueThreadInteractionResolverAudience(
       status: 403,
       code: "interaction_governed_action_denied",
       message: "This interaction is bound to a governed action that requires independent authorization",
+    };
+  }
+
+  // Before every road an agent has: its own answer, an answer for its person, and the relay of a person's chat reply.
+  if (input.interaction.ownClickRequired) {
+    return {
+      allowed: false,
+      effectiveResolverPolicy,
+      status: 403,
+      code: "own_click_required",
+      message: OWN_CLICK_REQUIRED_MESSAGE,
     };
   }
 

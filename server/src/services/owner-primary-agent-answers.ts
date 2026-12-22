@@ -26,6 +26,7 @@ import { issueApprovalService } from "./issue-approvals.js";
 import {
   conversationInteractionResponderAllowed,
   evaluateIssueThreadInteractionResolverAudience,
+  OWN_CLICK_REQUIRED_MESSAGE,
   type IssueThreadInteractionResolverAudienceInput,
 } from "./issue-thread-interaction-resolution.js";
 import { evaluatePersonMessageOrigin, type PersonMessageOriginCode } from "./person-message-origin.js";
@@ -183,7 +184,7 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
   approval_requester_excluded: "This agent requested this approval itself, so it cannot decide it.",
   card_raised_by_owner_agent:
     "This agent or another primary agent of this person raised this card, so it waits for the person's own answer: they answer it on the card, or tell the agent that raised it in its own chat so it can record their reply.",
-  own_click_required: "The asker marked this card for the person's own click; no agent can answer it for them.",
+  own_click_required: OWN_CLICK_REQUIRED_MESSAGE,
   change_consent_his_own:
     "This card asks the person to consent to a change of another agent or of a skill. Only the person answers it, on the card.",
   app_question_his_own:

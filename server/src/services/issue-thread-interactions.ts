@@ -517,6 +517,8 @@ export function resolveInteractionPolicy(args: {
   governance: InteractionResolverGovernance;
   hasToolAction: boolean;
   hasSecretProposal?: boolean;
+  /** The asker's marker for the person's own click: it wins over a looser policy in the same request. */
+  ownClickRequired?: boolean;
 }) {
   const kindGovernance = args.governance[args.kind];
   const requestedPolicyInput =
@@ -534,6 +536,8 @@ export function resolveInteractionPolicy(args: {
   if (args.hasToolAction || args.hasSecretProposal) {
     effectiveResolverPolicy = "human_only";
     effectiveResolverPolicySource = "governed_action";
+  } else if (args.ownClickRequired) {
+    effectiveResolverPolicy = "human_only";
   } else if (kindGovernance?.cap) {
     const cap = normalizeIssueThreadInteractionResolverPolicy(
       kindGovernance.cap,
@@ -725,6 +729,7 @@ function isEquivalentCreateRequest(
     (row.sourceRunId ?? null) === (input.sourceRunId ?? null) &&
     (row.title ?? null) === (input.title ?? null) &&
     (row.summary ?? null) === (input.summary ?? null) &&
+    Boolean(row.ownClickRequired) === (input.ownClickRequired === true) &&
     (row.createdByAgentId ?? null) === (actor.agentId ?? null) &&
     (row.createdByUserId ?? null) === (actor.userId ?? null) &&
     isDeepStrictEqual(row.payload, input.payload)
@@ -5612,6 +5617,7 @@ export function issueThreadInteractionService(
         hasSecretProposal:
           data.kind === "request_confirmation" &&
           data.payload.secretProposal !== undefined,
+        ownClickRequired: data.ownClickRequired === true,
       });
       const normalizedData = {
         ...data,
