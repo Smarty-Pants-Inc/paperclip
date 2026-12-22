@@ -16,7 +16,7 @@ import { normalizeProjectRepositoryUrl, resolveProjectRepositorySelection } from
 import { toolAccessService } from "../services/tool-access.js";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, authUsers, companyMemberships, instanceUserRoles, projectAccessMembers } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, instanceUserRoles, projectAccessMembers, projects } from "@paperclipai/db";
 import { inArray } from "drizzle-orm";
 import {
   addProjectAccessMemberSchema,
@@ -59,6 +59,7 @@ import { assertCanManageProjectWorkspaceRuntimeServices } from "./workspace-runt
 import { getTelemetryClient } from "../telemetry.js";
 import { appendWithCap } from "../adapters/utils.js";
 import { secretService } from "../services/secrets.js";
+import { assertAgentMaySaveScopedEnv } from "../services/scoped-environment-names.js";
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
@@ -549,6 +550,8 @@ export function projectRoutes(db: Db) {
       }
       if (receiptOnly) return null;
       if (runContext && !museActor) await projectToolContext(tx as unknown as Db, req.actor, true);
+      // Fork: some names are for a person to set.
+      if (req.actor.type === "agent") assertAgentMaySaveScopedEnv(null, projectData.env);
       const service = projectService(tx as unknown as Db);
       const environment = {
         environmentId,
@@ -636,6 +639,11 @@ export function projectRoutes(db: Db) {
       ? await svc.update(id, body)
       : await db.transaction(async (tx) => {
         const targetDb = tx as unknown as Db;
+        // Fork: some names are for a person to set. Compared with the locked row, so a value that changed meanwhile isn't put back.
+        if (req.actor.type === "agent") {
+          const [stored] = await tx.select({ env: projects.env }).from(projects).where(eq(projects.id, id)).for("update");
+          assertAgentMaySaveScopedEnv(stored?.env, body.env);
+        }
         const updated = await projectService(targetDb).update(id, body);
         if (!updated) return null;
         await secretsSvc.syncEnvBindingsForTarget?.(
