@@ -4,6 +4,7 @@ import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { flushSync } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -18,8 +19,9 @@ import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { useTaskRowBudget } from "@/hooks/useTaskRowBudget";
 import { useAttentionCloseActions, useAttentionEveryoneAccess, useClaimAttentionItem, useCoordinatorAttentionCounts, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
-import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
+import { Link, useLocation, useNavigate, useNavigationType, useSearchParams } from "@/lib/router";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
@@ -85,6 +87,8 @@ function documentKeyLabel(key: string) {
 
 const EMPTY_AGENTS: ReadonlyArray<{ id: string; name: string }> = [];
 const RECENT_HISTORY_LIMIT = 30;
+/** Cards in the first frame, and in each step as the end of the list comes near. Each card is a whole form. */
+const CARD_BATCH = 6;
 const RECENT_HISTORY_STALE_TIME_MS = 60_000;
 
 function buildOptimisticReceipt(
@@ -457,7 +461,7 @@ export function CoordinatorNeedsYou() {
     }
     return { ...splitStaleAttentionItems(filtered), snoozed: [] as AttentionItem[] };
   }, [archivedView, filtered]);
-  const groups = useMemo(() => {
+  const allGroups = useMemo(() => {
     const result = new Map<string, AttentionItem[]>();
     for (const item of currentItems.slice(0, renderLimit)) {
       const label = groupBy === "type" ? needsYouSection(item) : groupBy === "task" ? item.relatedIssue?.identifier ?? item.relatedIssue?.title ?? "Other decisions"
@@ -467,6 +471,24 @@ export function CoordinatorNeedsYou() {
     // By type, decisions come before problems (Paper "A · Compact cards").
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
   }, [currentItems, groupBy, renderLimit]);
+  // 40 cards keep a phone busy for seconds, so the page draws the first ones and adds more as the person scrolls.
+  // Going back draws as many of the first 40 as that visit had, so the page has its height when the reading position is restored.
+  // Cards added with "Show more decisions" are not restored: renderLimit starts at 40 again.
+  // The count is kept per history entry, as the position is: a later visit must not replace it.
+  const cardIds = useMemo(() => allGroups.flatMap(([, items]) => items.map(item => item.id)), [allGroups]);
+  const navigationType = useNavigationType();
+  const { limit: cardLimit, hasMore: moreCards, sentinel: cardsEnd, loadMore: drawMoreCards, loadAll: drawRestOfCards } = useTaskRowBudget(cardIds, `inbox:${viewScopeKey}:${groupBy}`,
+    // Without the observer nothing would add the later cards, so draw them all.
+    { initial: typeof IntersectionObserver === "undefined" ? Infinity : CARD_BATCH, batch: CARD_BATCH, ahead: "100%", rememberAs: `inbox:${location.key}`, restore: navigationType === "POP" });
+  // Cut in the order shown, so a later step never puts a card above one that is already on screen.
+  const groups = useMemo(() => {
+    let left = cardLimit;
+    return allGroups.flatMap(([label, items]): typeof allGroups => {
+      const shown = items.slice(0, left);
+      left -= shown.length;
+      return shown.length ? [[label, shown]] : [];
+    });
+  }, [allGroups, cardLimit]);
   const keyboardItems = useMemo(() => {
     const list = groups.flatMap(([, items]) => items);
     if (staleOpen) list.push(...staleItems);
@@ -634,11 +656,16 @@ export function CoordinatorNeedsYou() {
     activeReviewTabId: reviewTabs.activeTabId,
     reducedMotion: Boolean(reducedMotion),
     resetKey: viewScopeKey,
+    drawAllCards: () => { if (moreCards) flushSync(drawRestOfCards); },
     archiveCard,
     restoreCard: closeActions.restore,
     showReview,
     closeReviewTab,
     navigate,
+  });
+  // Draw more before the next-card key reaches the last drawn card, so it does not have to wait for all of them.
+  useEffect(() => {
+    if (moreCards && selectedCardId && cardIds.indexOf(selectedCardId) >= cardLimit - 2) drawMoreCards();
   });
   markCardArchivedRef.current = markCardArchived;
   markCardRestoredRef.current = markCardRestored;
@@ -657,13 +684,13 @@ export function CoordinatorNeedsYou() {
     const index = currentItems.findIndex(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId);
     if (index >= renderLimit) { setRenderLimit(Math.ceil((index + 1) / 40) * 40); return; }
     const card = document.getElementById(`coordinator-decision-${deepLinkDecisionId}`);
-    if (!card) return;
+    if (!card) { if (moreCards) drawMoreCards(); return; }
     const target = pendingItems.find(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId);
     if (target) setSelectedCardId(target.id);
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
-  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams, setSelectedCardId]);
+  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, cardLimit, reducedMotion, setSearchParams, setSelectedCardId]);
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
   const cardMotionTravel = motionNumber("--decision-card-motion-travel");
   const cardMotionEnterScale = motionNumber("--decision-card-motion-enter-scale");
@@ -904,15 +931,16 @@ export function CoordinatorNeedsYou() {
       {groupBy === "type" ? index > 0 ? sectionHeading(label as NeedsYouSection) : null : label ? <h2 className="text-sm font-medium text-muted-foreground">{label}</h2> : null}
       <InboxLimitCards items={items} renderCard={renderCard} />
     </div>)}
-    {currentItems.length > renderLimit ? <Button variant="outline" onClick={() => setRenderLimit((value) => value + 40)}>Show more decisions</Button> : null}
-    <AttentionStaleGroup items={staleItems} open={staleOpen} onToggle={() => setStaleOpen(open => !open)} onWithdrawAll={closeActions.withdrawAll}
+    {moreCards ? <div ref={cardsEnd} aria-hidden /> : null}
+    {!moreCards && currentItems.length > renderLimit ? <Button variant="outline" onClick={() => setRenderLimit((value) => value + 40)}>Show more decisions</Button> : null}
+    {moreCards ? null : <><AttentionStaleGroup items={staleItems} open={staleOpen} onToggle={() => setStaleOpen(open => !open)} onWithdrawAll={closeActions.withdrawAll}
       busy={closeActions.bulkPending} currentUserId={userId} userLabelMap={userLabelMap} titleOf={coordinatorCardTitle}>
       <InboxLimitCards items={staleItems} renderCard={renderCard} />
     </AttentionStaleGroup>
     {/* Snoozed by you: each card says when it comes back (PAP-749 plan §3). */}
     <AttentionSnoozedGroup count={snoozedItems.length} open={snoozedOpen} onToggle={() => setSnoozedOpen(open => !open)}>
       <InboxLimitCards items={snoozedItems} renderCard={renderCard} />
-    </AttentionSnoozedGroup>
+    </AttentionSnoozedGroup></>}
     <Sheet open={isMobile && reviewPanelOpen} onOpenChange={(open) => { if (!open) setReviewPanelOpen(false); }}>
       <SheetContent
         side="bottom"
