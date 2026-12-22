@@ -11,6 +11,8 @@ import { agentTaskSessions, heartbeatRunEvents, nativeRunFinalizations, issues }
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import { heartbeatService } from "../heartbeat.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { expect } from "vitest";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
@@ -24,12 +26,19 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
   const task = piCrashFixture(async ({ execution, db, root }) => {
     const { companyId, runId } = execution.binding;
     const copy = join(root, "saved-before-sign-in");
+    if (starts === 1 && failures) {
+      const controller = join(root, execution.session.normalizedSessionId!);
+      const source = JSON.parse(await readFile(join(controller, "control-plane", "control-plane-state.json"), "utf8"));
+      expect(await restoreNativeRunnerCheckpoint(db, { ...execution.binding, runId: source.identity.runId }, controller,
+        execution.session.normalizedSessionId!)).toBeTruthy();
+    }
     if (starts === 1 && failures === 2) {
       // A different local allocation holds the original turn's exact state.
       // On the person's Retry, start from that copy, not the failed Runner root.
       await cp(join(root, execution.session.normalizedSessionId!), copy, { recursive: true, errorOnExist: true, force: false });
     }
     return { ...(starts === 3 && failures === 2 ? { stateDirectory: copy } : {}), controlPlaneRegistration: async authority => {
+      await registerNativeRunnerCheckpoint({ db, binding: execution.binding, bootId: (await currentNativeControllerIdentity()).bootId, authority });
       if (++starts === 1 || starts > failures + 1) return registerRunnerPrpAuthority({ companyId, runId, authority });
       // A real Runner listens on one port. The advertised endpoint accepts
       // the WebSocket elsewhere but never sends a PRP greeting.
