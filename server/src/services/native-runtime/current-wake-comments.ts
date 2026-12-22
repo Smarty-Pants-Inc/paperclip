@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -289,7 +290,27 @@ export async function resolveCurrentWakeCommentsBinding(
 ): Promise<CurrentWakeCommentsBinding | null> {
   const bound = await db
     .select({
-      run: heartbeatRuns,
+      run: {
+        runtimeMode: heartbeatRuns.runtimeMode,
+        status: heartbeatRuns.status,
+        // Every key read below; the wake's comments and continuation stay behind.
+        contextSnapshot: heartbeatRunJsonKeys(
+          heartbeatRuns.contextSnapshot,
+          ["paperclipExternalChatExecutionBound", "paperclipWake"],
+          {
+            paperclipWake: [
+              "externalChatProvider",
+              "commentIds",
+              "attachmentOmissions",
+              "commentWindow",
+              "checkedOutByHarness",
+              "externalChatExecutionBound",
+              "fallbackFetchNeeded",
+              "latestCommentId",
+            ],
+          },
+        ),
+      },
       issueAssigneeAgentId: issues.assigneeAgentId,
       issueExecutionRunId: issues.executionRunId,
     })
