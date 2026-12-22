@@ -40,7 +40,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const servicePid = Number(service.stdout);
         expect(servicePid).toBeGreaterThan(2);
         if (fault === "missing at first read") await rename(marker, `${marker}.old`);
-        let moved = false, reappeared = false, reaps = 0;
+        let moved = false, reappeared = false, reaps = 0, remaining = 0;
         const execute = box.runner.execute.bind(box.runner);
         box.runner.execute = async request => {
           if (!moved && request.args?.[2] === "paperclip-runner-recovery-check" &&
@@ -55,8 +55,12 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
             if (fault === "reappeared as link") await symlink(`${marker}.absent`, marker);
             else await writeFile(marker, previous);
           }
-          if (request.args?.[2] === "paperclip-runner-predecessor-reap") reaps++;
-          return execute(request);
+          const result = await execute(request);
+          if (request.args?.[2] === "paperclip-runner-predecessor-reap") {
+            reaps++;
+            remaining = JSON.parse(result.stdout.trim().split("\n").at(-1)!).remaining.length;
+          }
+          return result;
         };
         const next = await box.send({ reply: "The follow-up.", pack: box.packA, expectFailure: true });
         const proof = box.logs.filter(line => line.includes("[paperclip-runner]")).slice(-6).join("\n");
@@ -71,7 +75,9 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(await box.transcript()).toEqual(["The submitted turn."]);
           if (fault === "same boot") {
             expect(reaps).toBe(1);
-            expect(proof).toMatch(/lineage_unattributed_orphan.*tail/);
+            expect(proof).not.toContain("tail");
+            expect(remaining).toBeGreaterThan(0);
+            expect(proof).toContain(`lineage_unattributed_orphan count=${remaining}`);
             expect(proof).not.toContain("/dev/null");
           }
         }

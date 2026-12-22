@@ -124,7 +124,7 @@ import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NA
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
   inspectSandboxSessionRunner, retireSandboxRunnerPortHolders, sandboxSessionRunnerExited, type SandboxSessionRunnerInspection,
-  sandboxRunnersEndedByNewBoot, unattributedProcessNames, type CheckedIdleRunner,
+  sandboxRunnersEndedByNewBoot, type CheckedIdleRunner,
 } from "./sandbox-runner-port-holders.js";
 import { AgentDirectoryOperationBusyError } from "../agent-directory-working-copies.js";
 import { agentDirectoryBusyRetryDelayMs } from "../heartbeat/agent-directory-busy.js";
@@ -27038,9 +27038,9 @@ async function createRunnerdBackendWithinSessionClaim(
         let report: Record<string, unknown> = {};
         try { report = record(JSON.parse(reaped.stdout.trim().split("\n").pop() ?? "")); } catch { /* refused below */ }
         if (reaped.exitCode !== 0 || reaped.timedOut || report.verified !== true) {
-          const names = report.reason === "unattributed_orphan" ? await unattributedProcessNames(remoteCommandRunner, report.remaining) : [];
           const reason = typeof report.reason === "string" && /^[a-z_]{1,64}$/.test(report.reason) ? report.reason : "unproven";
-          return await refuse(`lineage_${reason}${names.length ? ` processes=${names.join(",")}` : ""}`);
+          const count = reason === "unattributed_orphan" && Array.isArray(report.remaining) ? ` count=${report.remaining.length}` : "";
+          return await refuse(`lineage_${reason}${count}`);
         }
       }
       // The warm capture reads both journals, accepts only idle_ready state that is settled at the acknowledged
