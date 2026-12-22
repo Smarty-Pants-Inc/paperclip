@@ -112,3 +112,41 @@ test("the Agents page starts the session read before the entry module finishes l
     }
   }
 });
+
+// The app's router ignores letter case, so a public address in any case is still public: the head must read nothing there.
+test("a public page starts no shell read before the entry module has loaded, in any letter case", async ({ browser }) => {
+  test.setTimeout(120_000);
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+  try {
+    for (const pathname of ["/auth", "/AUTH", "/Invite/not-a-real-invite", "/Board-Claim/not-a-real-claim"]) {
+      const page = await context.newPage();
+      const early: string[] = [];
+      let entryServed = false;
+      // Hold the entry module, so that every read seen before it is released comes from the head script.
+      let release = () => {};
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      page.on("request", (request) => {
+        const path = new URL(request.url()).pathname;
+        if (!entryServed && SHELL_READS.includes(path)) early.push(path);
+      });
+      const entryRequested = new Promise<void>((resolve) => {
+        void page.route(/\/assets\/index-[^/]+\.js$/, async (route) => {
+          resolve();
+          await held;
+          await route.continue().catch(() => {});
+        });
+      });
+      const opened = page.goto(`${BASE_URL}${pathname}`, { waitUntil: "commit" });
+      await opened;
+      await entryRequested;
+      // The head script runs before the entry module's tag is parsed; one round trip to the page settles its requests.
+      await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+      expect(early, `shell reads from the head on ${pathname}`).toEqual([]);
+      entryServed = true;
+      release();
+      await page.close();
+    }
+  } finally {
+    await context.close();
+  }
+});

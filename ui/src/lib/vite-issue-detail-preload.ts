@@ -13,7 +13,7 @@ import {
   evaluateMineRouteDecision,
 } from "./task-views";
 
-// Same value as the shared LOCAL_OPERATOR_FRAGMENT_KEY (a test compares them): the build config loads this file without the workspace.
+// Same value as the shared LOCAL_OPERATOR_FRAGMENT_KEY: the build config loads this file without the workspace.
 const LOCAL_OPERATOR_FRAGMENT_KEY = "paperclip-local-operator";
 const LAZY_EDITOR_CHUNK_FILE_RE =
   /(?:^|\/)(?:MarkdownEditor|CodeMirror|Lexical)(?:[-.]|$)|(?:codemirror|lexical|mdxeditor)/i;
