@@ -58,11 +58,11 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq, is } from "drizzle-orm";
+import { eq, is, sql } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
-import { forbidden } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
@@ -317,6 +317,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableCodeMode: parsed.data.enableCodeMode ?? false,
       // Absent while unset, so the settings object stays as it was before the key existed.
       ...(parsed.data.principalAgentIds ? { principalAgentIds: parsed.data.principalAgentIds } : {}),
+      // Fork: preserve the old settings shape unless explicitly enabled.
+      ...(parsed.data.enableCodexResumeTimeoutRecovery ? { enableCodexResumeTimeoutRecovery: true } : {}),
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -741,9 +743,13 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
             experimental: { ...nextExperimental },
             updatedAt: now,
           })
-          .where(eq(instanceSettings.id, current.id))
+          // Fork: an unrelated edit must not restore a stale rollout choice.
+          .where(sql`${instanceSettings.id} = ${current.id} and
+            ((${instanceSettings.experimental}->'enableCodexResumeTimeoutRecovery' = 'true'::jsonb) is true)
+              = ${current.experimental.enableCodexResumeTimeoutRecovery === true}`)
           .returning();
-        const row = rows[0] ?? current;
+        const row = rows[0];
+        if (!row) throw conflict("The Codex recovery setting changed. Refresh settings and try again.");
         const settings = toInstanceSettings(row, projectExperimental(row.experimental));
         if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
           currentView.enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {

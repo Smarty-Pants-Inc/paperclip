@@ -194,6 +194,8 @@ export interface InstanceExperimentalSettings {
    * only if it is listed; unset (absent or null) keeps every member's main agent.
    */
   principalAgentIds?: string[] | null;
+  /** Fork: opt in after all controllers can honor a queued Codex resume. */
+  enableCodexResumeTimeoutRecovery?: boolean;
   /**
    * Allow agents to attach sandboxed interactive HTML/JS review and decision
    * surfaces (`request_decision_view`) to task decisions. Agents only receive
