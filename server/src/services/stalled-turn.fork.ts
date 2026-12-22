@@ -396,7 +396,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     // The coordinator, the task, then the run: the order of the run's own finalization.
     const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
       eq(nativeRunFinalizations.runId, runId))).for("update");
-    if (!coordinator || coordinator.issueId !== issueId || await stalledRunStillOwned(tx, companyId, runId)) return;
+    if (!coordinator || coordinator.issueId !== issueId || await stalledRunPeerUntil(tx, companyId, runId) !== null) return;
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
     await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runScope(companyId, runId)).for("no key update");
     const [run] = await tx.select().from(heartbeatRuns).where(runScope(companyId, runId));
@@ -406,13 +406,25 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
       sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`)).for("update");
     const stop = readStallTurnStop(run?.resultJson);
     if (run?.status !== "cancelled" || !hold || !stop) return;
+    const now = new Date();
+    // The local watchdog already knows that shutdown was not confirmed, even if the
+    // executor is still draining. Report that outcome now, without taking its lease.
+    if (stop.settlement?.settled === false) {
+      const nextAction = `Paperclip cancelled a run whose turn made no progress for ${minutes(stop.limitMs)}, but could not confirm that its Runner stopped. `
+        + "Open the run and check its environment. Once the run has stopped, the next message starts a new conversation.";
+      if (hold.nextAction !== nextAction || hold.cause !== STALLED_STOP_UNSETTLED) {
+        await tx.update(issueRecoveryActions).set({ cause: STALLED_STOP_UNSETTLED, updatedAt: now, nextAction })
+          .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
+        logStalledStop(run, stop, "held_without_saved_point");
+      }
+    }
+    if (activeNativeExecutionRunIds.has(runId)) return;
     // No finalizer will come for a cancelled run without a result: a hold that its own release did not make must close it.
     if (!coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase)) {
       await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null,
         recoveryState: "blocked", failureCode: RUN_STALLED_CODE, updatedAt: new Date() }).where(and(
           eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
     }
-    const now = new Date();
     if (stop.settlement?.settled && !record(hold.evidence.stalledConversation).keptCheckpoint) {
       const person = await personOfRun(tx, run);
       const keptCheckpoint = person ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, false) : undefined;
@@ -423,12 +435,6 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
           : "Its conversation has no saved point. The next message starts a new conversation."),
       }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
       if (!hold.evidence.stalledConversation) logStalledStop(run, stop, keptCheckpoint ? "held_with_saved_point" : "held_without_saved_point");
-    } else if (stop.settlement && !stop.settlement.settled) {
-      await tx.update(issueRecoveryActions).set({ cause: STALLED_STOP_UNSETTLED, updatedAt: now,
-        nextAction: `Paperclip cancelled a run whose turn made no progress for ${minutes(stop.limitMs)}, but could not confirm that its Runner stopped. `
-          + "Open the run and check its environment. Once the run has stopped, the next message starts a new conversation.",
-      }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
-      if (!hold.nextAction?.includes("could not confirm")) logStalledStop(run, stop, "held_without_saved_point");
     }
     // A message that came while the stop was under way waits for this decision.
     if (stop.settlement) await notifyDeferredWakesForIssue(tx, { companyId, issueId });
