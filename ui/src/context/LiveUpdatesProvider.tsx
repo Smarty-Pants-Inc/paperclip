@@ -2213,9 +2213,12 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.org(companyId) });
     if (entityId) {
       queryClient.invalidateQueries({
-        queryKey: ["agents", "detail"], // an open agent page is keyed by the name in its address, not by this id
-        predicate: (query) => query.queryKey[2] === entityId || (query.state.data as Agent | undefined)?.id === entityId,
+        queryKey: queryKeys.agents.detail(entityId),
       });
+      // An open agent page is cached under the name in its address. Its own key, so that repeats become one read.
+      for (const [queryKey, cached] of queryClient.getQueriesData<Agent>({ queryKey: ["agents", "detail"] })) {
+        if (cached?.id === entityId && queryKey[2] !== entityId) queryClient.invalidateQueries({ queryKey });
+      }
       queryClient.invalidateQueries({
         queryKey: queryKeys.heartbeats(companyId, entityId),
       });

@@ -23,7 +23,7 @@ export const agentAppearanceSchema = z.object({
 }).strict();
 export type AgentAppearance = z.infer<typeof agentAppearanceSchema>;
 /** For reading what is stored: a pack's set that this server lacks reads as cap-v1, and the palette and upload stay. */
-export const storedAgentAppearanceSchema = agentAppearanceSchema.extend({ characterVersion: agentAppearanceSchema.shape.characterVersion.catch("cap-v1") });
+export const storedAgentAppearanceSchema = agentAppearanceSchema.extend({ characterVersion: z.string().min(1).pipe(agentAppearanceSchema.shape.characterVersion.catch("cap-v1")) });
 
 export function appearanceForPalette(paletteId: AgentPaletteId): AgentAppearance {
   return { schemaVersion: 1, characterVersion: "cap-v1", paletteId };
