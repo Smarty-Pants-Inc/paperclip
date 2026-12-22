@@ -42,5 +42,7 @@
   "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
   "server/src/__tests__/new-session-reason-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-new-session-reason.fork.integration.test.ts",
-  "server/src/__tests__/pi-live-app-upgrade.fork.integration.test.ts"
+  "server/src/__tests__/pi-live-app-upgrade.fork.integration.test.ts",
+  "server/src/__tests__/moved-task-first-preparation.fork.integration.test.ts",
+  "server/src/__tests__/moved-task-first-preparation-edges.fork.integration.test.ts"
 ]
