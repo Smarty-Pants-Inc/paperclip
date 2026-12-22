@@ -390,6 +390,7 @@ import {
 } from "./run-identity.js";
 import {
   authorizeFailedChatRunRetryWake,
+  inboundChatSendersMayStart,
   isReviewedChatRun,
 } from "./durable-chat-wakeup.js";
 import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
@@ -2899,6 +2900,10 @@ export function heartbeatService(
           },
         });
         if (!attested) throw new ReviewedChatBindingDeniedError(denialReason);
+        // The claim leaves a reviewed run's senders to this setup, so the claim's own sender rule applies here.
+        if (isReviewedChatRun(issueContext?.status, context.source) && !(await inboundChatSendersMayStart(db, {
+          companyId: agent.companyId, issueId, commentIds: extractWakeCommentIds(context),
+        }))) throw new ReviewedChatBindingDeniedError("principal_denied");
         context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
       }
       const wakeCommentId = deriveCommentId(context, null);

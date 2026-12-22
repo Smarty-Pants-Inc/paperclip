@@ -18,7 +18,8 @@ import { describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.j
 
 // A chat message can wait before its run starts: for a server slot, or behind the task's running turn. The run's
 // claim asks the chat again whether each message's sender may still start work, and drops only the messages whose
-// sender may not. Real PostgreSQL, chat service, heartbeat and child processes; the slot is held by a real turn.
+// sender may not. A run on a task in review is not refused at the claim: its setup asks the same question, and fails it.
+// Real PostgreSQL, chat service, heartbeat and child processes; the slot is held by a real turn.
 describeEmbeddedPostgres("the sender of a queued chat message at the start of its run", () => {
   const h = createChatChannelHarness();
   const github = createGitHubHarness(h);
@@ -81,10 +82,15 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     };
   }
 
-  async function linkedSender(companyId: string, endpointId: string, externalId: string, userId: string) {
+  async function member(companyId: string, userId: string) {
     const now = new Date();
     await h.db.insert(authUsers).values({ id: userId, name: userId, email: `${userId}@example.com`, createdAt: now, updatedAt: now }).onConflictDoNothing();
     await h.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "operator" });
+    return now;
+  }
+
+  async function linkedSender(companyId: string, endpointId: string, externalId: string, userId: string) {
+    const now = await member(companyId, userId);
     const [principal] = await h.db.insert(chatExternalPrincipals)
       .values({ companyId, provider: "slack", providerAccountId: "T-PAPERCLIP", externalId }).returning();
     await h.db.insert(chatIdentityLinks).values({ companyId, endpointId, principalId: principal!.id, paperclipUserId: userId, status: "linked", confirmedAt: now });
@@ -100,7 +106,25 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     const say = (id: string, text: string, userId = "UBOARD") => h.deliverMessage({ callbacks: slack.callbacks, endpointId: slack.endpoint.id,
       thread, trigger: "mention", message: makeMessage({ id, text: `@maya ${text}`, userId, mentioned: true }) });
     const issueId = async () => (await h.readChatConversationsByEndpointId(slack.endpoint.id))[0]!.issueId!;
-    return { ...fixture, turn, heartbeat, slack, say, issueId, removeLink: () => slack.service.revokeLink(slack.endpoint.id, link!.principalId) };
+    const removeLink = () => slack.service.revokeLink(slack.endpoint.id, link!.principalId);
+    /** The same chat identity, confirmed again by another member of the company. */
+    const linkAnotherAccount = async () => {
+      const userId = `other-${randomUUID()}`;
+      await member(fixture.companyId, userId);
+      await removeLink();
+      const { confirmationUrl } = await slack.service.createLinkIntent(slack.endpoint.id, link!.principalId, 600, null);
+      await slack.service.confirmIdentityLink(new URL(confirmationUrl, "http://localhost").searchParams.get("token")!, userId, null);
+    };
+    return { ...fixture, turn, heartbeat, slack, say, issueId, removeLink, linkAnotherAccount };
+  }
+
+  /** A task in review: its queued chat run is not checked out, and its setup refuses instead of the claim. */
+  const toReview = (issueId: string) => h.db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+
+  async function expectRefusedBySetup(runId: string, turn: ReturnType<typeof turns>) {
+    const [run] = await h.readHeartbeatRunsById(runId);
+    expect(run).toMatchObject({ status: "failed", errorCode: "setup_failed", resultJson: { reviewedChatBinding: { denialReason: "principal_denied" } } });
+    expect(turn.executed()).not.toContain(runId);
   }
 
   it.each(["access kept", "link removed", "membership made read-only"])("a message waiting for a server slot: %s", async change => {
@@ -130,6 +154,22 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
       expect(receipt).toMatchObject({ status: "skipped", error: DENIED });
       expect(f.turn.executed()).not.toContain(queued!.id);
     }
+  }, 240_000);
+
+  it.each(["access kept", "link removed", "linked to another account"])("a message on a task in review, waiting for a server slot: %s", async change => {
+    const f = await slackChat();
+    const freeSlot = await fullServer(f.companyId, f.replacementAgentId, f.heartbeat, f.turn);
+    await f.say("500.1", "draft the notes");
+    const issueId = await f.issueId();
+    await toReview(issueId);
+    const [queued] = await runsOf(issueId);
+    expect(queued).toMatchObject({ status: "queued", startedAt: null });
+    if (change === "link removed") await f.removeLink();
+    if (change === "linked to another account") await f.linkAnotherAccount();
+    await freeSlot();
+
+    if (change === "access kept") expect(f.turn.executed()).toContain(queued!.id);
+    else await expectRefusedBySetup(queued!.id, f.turn);
   }, 240_000);
 
   // None of these ends the sender's access, so none may drop the message.
@@ -192,7 +232,10 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     expect(later.flatMap(run => extractWakeCommentIds(run.contextSnapshot))).toEqual([kept.id]);
   }, 240_000);
 
-  it.each(["access kept", "saved labels no longer enough", "link removed"])("a GitHub review request waiting for a server slot: %s", async change => {
+  it.each([
+    ["access kept", "todo"], ["saved labels no longer enough", "todo"], ["link removed", "todo"], ["person no longer selected", "todo"],
+    ["access kept", "in review"], ["person no longer selected", "in review"],
+  ])("a GitHub review request waiting for a server slot: %s, task %s", async (change, task) => {
     const f = await reviews.reviewBotFixture(), turn = turns();
     vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
     const heartbeat = await company(f, turn.adapter);
@@ -214,16 +257,19 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     const [queued] = await h.readHeartbeatRunsById((await wakes())[0]!.runId!);
     expect(queued).toMatchObject({ status: "queued", startedAt: null });
 
-    if (change === "saved labels no longer enough") {
-      const settings = await f.management.configuration(f.endpoint.id, "owner-user");
-      await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: settings.revision, configuration: { ...settings.configuration,
-        defaults: { ...settings.configuration.defaults, requiredLabels: ["ready"] } } }, "owner-user");
-    }
+    if (task === "in review") await toReview((queued!.contextSnapshot as { issueId: string }).issueId);
+
+    const { revision, configuration } = await f.management.configuration(f.endpoint.id, "owner-user");
+    const save = (changed: Partial<typeof configuration>) =>
+      f.management.saveConfiguration(f.endpoint.id, { expectedRevision: revision, configuration: { ...configuration, ...changed } }, "owner-user");
+    if (change === "saved labels no longer enough") await save({ defaults: { ...configuration.defaults, requiredLabels: ["ready"] } });
+    if (change === "person no longer selected") await save({ memberAccess: "selected", people: [] });
     if (change === "link removed") await f.service.revokeLink(f.endpoint.id, f.principal.id);
     await freeSlot();
 
     const [run] = await h.readHeartbeatRunsById(queued!.id);
-    if (change !== "link removed") expect(turn.executed()).toContain(queued!.id);
+    if (change === "access kept" || change === "saved labels no longer enough") expect(turn.executed()).toContain(queued!.id);
+    else if (task === "in review") await expectRefusedBySetup(queued!.id, turn);
     else expect(run).toMatchObject({ status: "cancelled", startedAt: null, errorCode: DENIED });
   }, 240_000);
 });

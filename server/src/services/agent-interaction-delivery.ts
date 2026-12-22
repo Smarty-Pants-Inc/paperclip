@@ -449,7 +449,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
       [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
-    // The setup of a reviewed chat run makes the same check, and fails the run.
+    // The setup of a reviewed chat run asks the same authority, and fails the run.
     const authority = current.startedAt || isReviewedChatRun(issue?.status, record(current.contextSnapshot).source)
       ? undefined : inboundChatSenderAuthority(db);
     const senderMayStart = authority && issueId

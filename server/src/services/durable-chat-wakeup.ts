@@ -97,6 +97,18 @@ export function inboundChatSenderAuthority(db: Db): InboundChatSenderAuthority |
   return inboundChatSenderAuthorities.get(db);
 }
 
+/** The same question for every message of one run, in a transaction of its own because the answer waits for row locks. */
+export async function inboundChatSendersMayStart(db: Db, input: { companyId: string; issueId: string; commentIds: string[] }): Promise<boolean> {
+  const authority = inboundChatSenderAuthority(db);
+  if (!authority) return true;
+  return db.transaction(async (tx) => {
+    for (const commentId of input.commentIds) {
+      if (!(await authority(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, commentId }))) return false;
+    }
+    return true;
+  });
+}
+
 /** A chat run on a task in review is not checked out; its setup asks the chat about every sender instead. */
 export function isReviewedChatRun(issueStatus: string | null | undefined, source: unknown): boolean {
   return issueStatus === "in_review" &&
