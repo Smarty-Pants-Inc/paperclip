@@ -42,7 +42,7 @@ const suite = process.platform === "linux" && existsSync(defaultCapabilityRunner
 suite("published idle turn after a failed transfer", () => {
   const environment = nativeRestartFixture();
 
-  it.each(["exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
+  it.each(["exact repeat", "shorter repeat", "shorter transfer only", "exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
     "changed transcript", "truncated transcript", "foreign header", "one turn behind", "local setup error",
     "generation changed after admission", "reconnected", "reconnected with other work", "reconnect count regressed"])(
     "admits only the matching predecessor: %s", async fault => {
@@ -129,7 +129,8 @@ suite("published idle turn after a failed transfer", () => {
       await put(join(stateDir, transcript), history);
       const backupRoot = join(root, "failover-backups", "current"), captureRoot = join(root, "failover-backups", "warm", "current");
       await cp(stateDir, join(captureRoot, "runner"), { recursive: true });
-      if (fault === "one turn behind") {
+      const behind = fault === "one turn behind" || fault === "shorter transfer only";
+      if (behind) {
         // A valid archive and receipt for this provider session, but for its previous turn.
         await put(join(captureRoot, "runner", transcript), previousHistory);
         await put(join(captureRoot, "runner", "codex-provider-state.json"), { ...providerState, completedProviderTurnId: randomUUID() });
@@ -206,6 +207,15 @@ suite("published idle turn after a failed transfer", () => {
             const file = operations[0].files[0];
             if (!resolve(file.sourcePath).startsWith(`${runtime}/`) ||
                 !resolve(file.targetPath).startsWith(`${root}/failover-backups/warm/.pending-`)) throw new Error("outside fixture");
+            if (fault.endsWith("repeat") || fault === "shorter transfer only") {
+              if (transfers === 1) {
+                if (fault === "shorter repeat") await put(join(stateDir, transcript), previousHistory);
+                throw new Error("Boat signed download failed");
+              }
+              await cp(stateDir, file.targetPath, { recursive: true });
+              if (fault === "shorter transfer only") await put(join(file.targetPath, transcript), previousHistory);
+              return { operations: [] };
+            }
             if (fault === "archive") await put(join(backupRoot, "runner", "extra"), "unverified");
             if (fault === "changed journal") await put(join(stateDir, "codex-provider-state.json"), { ...providerState, completedProviderTurnId: randomUUID() });
             if (liveHistory !== history) await put(join(stateDir, transcript), liveHistory);
@@ -236,6 +246,15 @@ suite("published idle turn after a failed transfer", () => {
         remoteWarmRecovery: { ...recovery!, checkpoint: fault === "provider" ? { ...checkpoint, providerSessionId: randomUUID() } : checkpoint,
           launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
           revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => { admissions++; } } });
+      if (fault.endsWith("repeat") || fault === "shorter transfer only") {
+        if (fault === "exact repeat") await expect(prepare).resolves.toHaveProperty("recoverSession");
+        else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
+        expect(transfers).toBe(2);
+        expect(admissions).toBe(fault === "exact repeat" ? 1 : 0);
+        for (const current of [backupRoot, captureRoot])
+          expect(await readFile(join(current, "runner", transcript), "utf8")).toBe(behind ? previousHistory : history);
+        return;
+      }
       if (fault === "generation changed after admission") {
         const backend = await prepare;
         const result = await backend.recoverSession!(checkpoint, { signal: new AbortController().signal });
