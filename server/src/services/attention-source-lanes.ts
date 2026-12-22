@@ -1,3 +1,4 @@
+import { loadStuckTaskGate, readStuckTaskRecords } from "./recovery/stuck-task-agents-first.js";
 import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -732,6 +733,8 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const failedLanePromise = loadFailedRunLane(options, recoveryPromise);
     const budgetIncidentsPromise = loadBudgetIncidentLane(options);
     const erroredAgentsPromise = loadErroredAgentLane(options);
+    const stuckTaskRecordsPromise = includeAllSources ? readStuckTaskRecords(readDb, companyId) : Promise.resolve(null);
+    void stuckTaskRecordsPromise.catch(() => undefined);
 
     const reviewAndInteractionPrePromise = loadReviewAndInteractionPreLane(
       options,
@@ -858,12 +861,15 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         ? countedBlockerAttention.get(issue.id)
         : issue.blockerAttention;
 
+      const stuckGate = await loadStuckTaskGate(readDb, companyId, await stuckTaskRecordsPromise,
+        includeAllSources ? blockedIssues : [], pre.suspectReviewRows);
+
       const terminalBlockerIssueIds = includeAllSources
         ? blockedIssues.flatMap((issue) => {
             const blockerAttention = blockerAttentionOf(issue);
             if (!terminalBlockerRequiresAttention(blockerAttention)) return [];
             const terminalIssueId = blockerAttention.terminalBlockerIssueId;
-            if (!terminalIssueId) return [];
+            if (!terminalIssueId || !stuckGate.personDue(issue.id, terminalIssueId)) return [];
             if (terminalIssueId === issue.id && (countsOnly || usedFastBlockedOrder)) return [];
             return [terminalIssueId];
           })
@@ -945,6 +951,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         blockedRowById,
         usedFastBlockedOrder,
         blockerAttentionOf,
+        stuckGate,
         scheduledByRun,
         survivingFailedRows,
         openBudgetIncidents,

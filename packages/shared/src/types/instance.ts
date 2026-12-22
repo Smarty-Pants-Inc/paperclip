@@ -122,6 +122,10 @@ export interface InstanceExperimentalSettings {
   /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */
   enableDecisionPrioritization: boolean;
   enableGoalsSidebarLink: boolean;
+  /** Show a person's card for a stuck task only after 30 minutes. */
+  enableStuckTaskQuietPeriod: boolean;
+  /** In that time, ask the task's agents, up the reporting chain. Needs enableStuckTaskQuietPeriod. */
+  enableAgentsFirstStuckTasks: boolean;
   enableServerInfoDebugView: boolean;
   /** Shows internal Paperclip maintainer tools and observability links. */
   enablePaperclipDeveloperMode: boolean;
