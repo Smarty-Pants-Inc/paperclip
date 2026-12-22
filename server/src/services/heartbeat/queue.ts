@@ -7652,11 +7652,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Ours: a task Retry keeps the task's session when the stopped run's own session is still the
           // saved one. Only the Retry's own fresh request is withdrawn; every later reset, selection and the provider decide.
           if (opts.taskRetryRequestId && !opts.failedRunId && personRetryQuestionSource && !personRetryQuestionSource.automatic
-              && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true
-              && await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
-                companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
-                sourceRunId: personRetryQuestionSource.sourceRunId }))
-            delete enrichedContextSnapshot.forceFreshSession;
+              && !failedChatRetry && !continuationToDeliver && opts.contextSnapshot?.forceFreshSession !== true) {
+            const { chatRetryPerson, retryKeepsSession } = await import("../native-runtime/retry-keeps-session.js");
+            const source = { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: personRetryQuestionSource.sourceRunId };
+            // Fork: in a task with an outside chat only the person who is proven to have started the failed run goes on in the conversation.
+            const chatPerson = await chatRetryPerson(tx as unknown as Db, { ...source, person: personRetryQuestionSource.userId });
+            if (chatPerson === "another") enrichedContextSnapshot.retryForAnotherPerson = true;
+            if (chatPerson === "another" || chatPerson === "unproven") logger.info({ ...source,
+              reason: chatPerson === "another" ? "failed_run_started_by_another_person" : "failed_run_starter_not_proven" },
+              "Retry in a task with a connected chat begins a new conversation");
+            if (await retryKeepsSession(tx as unknown as Db, { ...source, adapterType: agent.adapterType, chatPerson }))
+              delete enrichedContextSnapshot.forceFreshSession;
+          }
 
           // Recovery, Retry and a person's follow-up meet here under the task lock. Only
           // withdraw an implicit reset; /new and external chat isolation still win.

@@ -68,7 +68,7 @@ export const FOLDER_RESET_REASON = "the task now works in another folder";
 
 /** Why a new conversation had to begin, in one plain line for the person who reads it in the chat or task. */
 export function resetReasonForPerson(input: {
-  wake: { forceFresh: boolean; byServer: boolean; reason: unknown; workspaceSelectionChanged: boolean }; contentDeleted: boolean; reset: boolean;
+  wake: { forceFresh: boolean; byServer: boolean; reason: unknown; workspaceSelectionChanged: boolean; otherPersonRetry?: boolean }; contentDeleted: boolean; reset: boolean;
   decision: Omit<ConversationKeepDecision, "lastRun">; modelChanged: boolean;
   credentialCompatible: boolean; changedCategories: readonly string[];
 }): string | null {
@@ -79,6 +79,7 @@ export function resetReasonForPerson(input: {
   if (decision.trustReset) return TRUST_RESET_REASON;
   if (wake.reason === "issue_assigned") return "the task was assigned anew";
   if (wake.reason === "execution_approval_requested" || wake.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON) return "a review of this task began anew";
+  if (wake.otherPersonRetry) return PERSON_RESET_REASON;
   // The server asks for one too: after a saved conversation that the provider or its program refused.
   if (wake.forceFresh) return wake.byServer ? SERVER_RESET_REASON : "a new session was asked for";
   // Another person or managed account has a reason of its own (nameCredentialIdentityReset).

@@ -56,7 +56,7 @@ async function sealPack(root: string, shared: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { basename, dirname, join } = require("node:path");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
@@ -67,16 +67,33 @@ const transcript = join(home, "session.jsonl");
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
-const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
+// As the real driver keeps it: the last turn beside the session. A turn that was running died with its process.
+const turnFile = join(home, "turn.json"), stateFile = join(home, "provider.json");
+const lastTurn = () => existsSync(turnFile) ? JSON.parse(readFileSync(turnFile, "utf8")) : null;
+let running = null;
+if (existsSync(stateFile)) writeFileSync(stateFile, JSON.stringify({ ...JSON.parse(readFileSync(stateFile, "utf8")), activeTurnId: null }));
+const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", stateFile,
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript, and is both of its ids.
 let thread = lines()[0]?.id;
-createInterface({ input: child.stdout }).on("line", line => {
-  const frame = JSON.parse(line);
+// A failing turn begins and then ends with the provider's error.
+let failing = null;
+createInterface({ input: child.stdout }).on("line", line => pass(JSON.parse(line)));
+const pass = frame => {
+  const turn = frame.params?.turn?.id ?? frame.params?.turnId;
+  if (frame.method === "turn/started") { running = turn; writeFileSync(turnFile, JSON.stringify({ id: turn, status: "inProgress", items: [] })); }
+  if (frame.method === "turn/completed") { running = null; writeFileSync(turnFile, JSON.stringify({ id: turn, status: "completed", items: [] })); }
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
+  if (failing && frame.method === "item/tool/call") {
+    const message = failing;
+    failing = null;
+    pass({ method: "turn/completed", params: { threadId: frame.params.threadId, turn: { id: running, items: [], status: "failed",
+      error: { code: "provider_error", message } } } });
+    return;
+  }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
-});
+};
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (method === "thread/start") {
@@ -93,10 +110,22 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  if (method === "thread/read") {
+    let last = lastTurn();
+    if (last?.status === "inProgress" && last.id !== running) last = { ...last, status: "failed", error: { code: "provider_turn_lost_on_restore",
+      recoverable: true, message: "The previous Pi turn was lost when its process stopped." } };
+    process.stdout.write(JSON.stringify({ id, result: { thread: { id: thread, turns: last ? [last] : [] } } }) + "\\n");
+    return;
+  }
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before });
+    if (existsSync(shared + "/fail-next-turn")) {
+      const [message, ...left] = JSON.parse(readFileSync(shared + "/fail-next-turn", "utf8"));
+      if (left.length) writeFileSync(shared + "/fail-next-turn", JSON.stringify(left)); else rmSync(shared + "/fail-next-turn");
+      failing = message;
+    }
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -212,7 +241,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const pack = await sealPack(join(root, "pack"), shared);
 
   const boxes = new Map<string, Box>();
-  let loseNextSave = false;
+  let loseNextSave = false, refuseBoxes = false;
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new Error("boat_sandbox_not_found");
@@ -263,11 +292,13 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
     await writeResult();
     if (method === "environmentAcquireLease") {
+      if (refuseBoxes) throw new Error("Boat has no free box");
       const providerLeaseId = randomUUID();
       boxes.set(providerLeaseId, await startBox(join(root, `b-${providerLeaseId.slice(0, 8)}`), tls));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
+      if (refuseBoxes) throw new Error("Boat has no free box");
       return boxes.has(id) ? { providerLeaseId: id, metadata: { remoteCwd: HOME } } : { providerLeaseId: null, metadata: { expired: true } };
     }
     if (method === "environmentReleaseLease") return undefined;
@@ -321,7 +352,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     controllers.add(worker);
     const ask = channel(worker, (method, [params]) => provider(method, params));
     await ask("start", { companyId, agentId, issueId, owner, environmentId });
-    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"),
+    return { wake: () => ask("wake"), say: words => ask("say", words), sayAll: messages => ask("sayAll", messages), retry: () => ask("retry"),
+      pause: () => ask("pause"), openChat: sender => ask("openChat", sender), write: words => ask("write", words), pressRetry: by => ask("pressRetry", by),
       async kill() {
         const gone = new Promise(resolve => worker.once("exit", resolve));
         if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
@@ -330,7 +362,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, companyId, issueId, startController,
+  return { db, companyId, issueId, agentId, owner, startController,
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
     /** The Runner and its provider end, as they do when a box restarts. The box keeps its files. */
@@ -338,6 +370,10 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     async loseBox() {
       for (const [id, box] of boxes) { boxes.delete(id); await box.stop(); }
     },
+    /** The next turns begin, and each ends with one of these errors of its provider. */
+    failNextTurns: (...messages: string[]) => writeFile(join(shared, "fail-next-turn"), JSON.stringify(messages)),
+    /** The provider gives no box, new or kept, until told otherwise. */
+    refuseBoxes: (refused: boolean) => { refuseBoxes = refused; },
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn").map(({ thread, before }) => ({ thread, before })),
