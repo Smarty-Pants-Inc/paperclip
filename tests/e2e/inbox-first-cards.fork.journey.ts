@@ -54,6 +54,15 @@ test("a long Inbox opens with its first cards and draws the rest as the person s
     await expect(page).toHaveURL(/\/decisions$/);
     await expect(page.locator(`[data-attention-card="${id}"]`)).toBeInViewport({ timeout: 30_000 });
 
+    // The previous-card key, pressed first, goes to the last card of the page, and the next-card key goes on to the first.
+    await page.goto(f.route);
+    await expect(page.getByRole("link", { name: /^Inbox/ }).first()).toBeVisible({ timeout: 30_000 });
+    expect(await openInbox(page), "cards in the first frame").toBeLessThan(CARDS);
+    await page.keyboard.press("k");
+    await expect(page.locator(card).nth(CARDS - 1)).toHaveAttribute("data-keyboard-selected", "true");
+    await page.keyboard.press("j");
+    await expect(page.locator(card).first()).toHaveAttribute("data-keyboard-selected", "true");
+
     // The next-card key passes the first cards and does not wrap at them.
     await page.goto(f.route);
     await expect(page.getByRole("link", { name: /^Inbox/ }).first()).toBeVisible({ timeout: 30_000 });

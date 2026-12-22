@@ -4,6 +4,7 @@ import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { flushSync } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -464,7 +465,7 @@ export function CoordinatorNeedsYou() {
   // Going back draws as many as before, so the page has its height when the reading position is restored.
   const cardIds = useMemo(() => allGroups.flatMap(([, items]) => items.map(item => item.id)), [allGroups]);
   const navigationType = useNavigationType();
-  const { limit: cardLimit, hasMore: moreCards, sentinel: cardsEnd, loadMore: drawMoreCards } = useTaskRowBudget(cardIds, `inbox:${viewScopeKey}:${groupBy}`,
+  const { limit: cardLimit, hasMore: moreCards, sentinel: cardsEnd, loadMore: drawMoreCards, loadAll: drawRestOfCards } = useTaskRowBudget(cardIds, `inbox:${viewScopeKey}:${groupBy}`,
     // Without the observer nothing would add the later cards, so draw them all.
     { initial: typeof IntersectionObserver === "undefined" ? Infinity : CARD_BATCH, batch: CARD_BATCH, ahead: "100%", restore: navigationType === "POP" });
   // Cut in the order shown, so a later step never puts a card above one that is already on screen.
@@ -640,13 +641,14 @@ export function CoordinatorNeedsYou() {
     activeReviewTabId: reviewTabs.activeTabId,
     reducedMotion: Boolean(reducedMotion),
     resetKey: viewScopeKey,
+    drawAllCards: () => { if (moreCards) flushSync(drawRestOfCards); },
     archiveCard,
     restoreCard: closeActions.restore,
     showReview,
     closeReviewTab,
     navigate,
   });
-  // The next-card key wraps at the last drawn card, so draw more before the selection reaches it.
+  // Draw more before the next-card key reaches the last drawn card, so it does not have to wait for all of them.
   useEffect(() => {
     if (moreCards && selectedCardId && cardIds.indexOf(selectedCardId) >= cardLimit - 2) drawMoreCards();
   });
