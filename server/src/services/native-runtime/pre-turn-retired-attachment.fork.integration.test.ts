@@ -333,6 +333,14 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
       expect(after[2]!.nativeSessionId).not.toBe(t.first.nativeSessionId);
       expect(await t.opens()).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
       expect((await readFile(join(t.root, "cut-off-note"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
+      if (shape === "missing receipt with comment") {
+        const [newer] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+          eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorUserId, owner),
+          eq(issueComments.body, "Please finish checking April.")));
+        const last = (await readFile(join(t.root, "request-order"), "utf8")).trim().split("\n").at(-1)!;
+        expect(JSON.parse(last)).toEqual([`Earlier request from the user, message ${comment!.id}:`,
+          `Latest request from the user, message ${newer!.id}:`]);
+      }
       expect(await readPin()).toBeUndefined();
       return;
     }
