@@ -11,7 +11,7 @@ async function api(path, method = "GET", body) {
 }
 const run = await api(`/heartbeat-runs/${process.env.PAPERCLIP_RUN_ID}`);
 const ctx = run.contextSnapshot;
-// Answering the card posts a comment that wakes the agent too; it reports once.
+// An answer that wakes the agent again (a legacy card) must not repeat the message: it reports once.
 const earlier = await api(`/issues/${ctx.issueId}/comments?order=asc`);
 if (earlier.some((c) => c.authorAgentId && c.body.startsWith("The weekly report"))) process.exit(0);
 await api(`/issues/${ctx.issueId}/comments`, "POST", { body: "The weekly report is ready: three tasks finished, none blocked." });
