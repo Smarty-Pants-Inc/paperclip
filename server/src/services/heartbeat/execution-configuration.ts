@@ -664,7 +664,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
   await publishHeldConfiguration();
   // Fingerprinting, resolution and the dispatch fence share the same content snapshot
   // (the environment and project env were replaced from configurationRows above).
-  const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest } =
+  const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest, envNamesLeftOut } =
     await time("configuration_secrets", () => resolveExecutionRunAdapterConfig({
       db,
       managedAiCredentials: stripAiEnv,
@@ -686,6 +686,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
       secretsSvc,
       trustPreset,
     }));
+  // Fork: say which saved names this run doesn't take, never their values.
+  if (envNamesLeftOut.length > 0) {
+    await appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "warn",
+      message: `This run doesn't use ${envNamesLeftOut.join(", ")} from its project or routine. Set ${envNamesLeftOut.length === 1 ? "it" : "them"} on the agent or its environment.`,
+      payload: { code: "SCOPED_ENVIRONMENT_NAMES_LEFT_OUT", names: envNamesLeftOut } });
+  }
   const assertConfigurationCurrent = configurationFence(secretManifest);
   const assertReplacementLaunchCurrent = configurationFence(secretManifest, undefined, true);
   onFailureSecretsResolved(() => collectRunFailureSecretValues(resolvedConfig.env, secretKeys));

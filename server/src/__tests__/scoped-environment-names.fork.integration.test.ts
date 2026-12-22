@@ -8,7 +8,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { agents, authUsers, createDb, issues, projects, routineRevisions, routines, type Db } from "@paperclipai/db";
+import { agents, authUsers, createDb, environments, issues, projects, routineRevisions, routines, type Db } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { companyRoutes } from "../routes/companies.js";
@@ -289,5 +289,48 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     }
     expect((await runOther(f, ["MY_FEATURE", "ANTHROPIC_BASE_URL"])).env)
       .toEqual({ MY_FEATURE: "2", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL });
+  });
+
+  it("starts a run without the runner's own names from a project, and says so once without the value", async () => {
+    const providers = JSON.stringify({ custom: { baseUrl: "https://models.example.test" } });
+    const f = await seed({
+      projectEnv: { PAPERCLIP_PI_SUBAGENTS: "project-value", PAPERCLIP_PI_DISABLED_TOOLS: "project-tools", PAPERCLIP_PI_PROVIDERS: providers, MY_FEATURE: "1" },
+      agentEnv: { PAPERCLIP_PI_SUBAGENTS: "agent-value" },
+    });
+    const names = ["PAPERCLIP_PI_SUBAGENTS", "PAPERCLIP_PI_DISABLED_TOOLS", "PAPERCLIP_PI_PROVIDERS", "MY_FEATURE"];
+    const { runId, env } = await runOther(f, names);
+    expect(env).toEqual({ PAPERCLIP_PI_SUBAGENTS: "agent-value", PAPERCLIP_PI_PROVIDERS: providers, MY_FEATURE: "1" });
+    const told = (await heartbeat.listEvents(runId)).filter(event => event.message?.includes("PAPERCLIP_PI_DISABLED_TOOLS"));
+    expect(told).toHaveLength(1);
+    expect(told[0]!.message).toContain("PAPERCLIP_PI_SUBAGENTS");
+    expect(JSON.stringify(told)).not.toMatch(/project-value|project-tools/);
+  });
+
+  it("starts a routine's run without the runner's own names from the routine", async () => {
+    const f = await seed({ agentEnv: { PAPERCLIP_PI_SUBAGENTS: "agent-value" } });
+    const person = as(f, "person");
+    const created = await person(request(app).post(`/api/companies/${f.companyId}/routines`))
+      .send({ title: "Routine", assigneeAgentId: f.runner.id, projectId: f.project.id, env: { PAPERCLIP_PI_SUBAGENTS: "routine-value", MY_FEATURE: "1" } });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const started = await person(request(app).post(`/api/routines/${created.body.id}/run`)).send({});
+    expect(started.status, JSON.stringify(started.body)).toBeLessThan(300);
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    expect(await reported(f, ["PAPERCLIP_PI_SUBAGENTS", "MY_FEATURE"])).toEqual({ PAPERCLIP_PI_SUBAGENTS: "agent-value", MY_FEATURE: "1" });
+  });
+
+  it("keeps the environment's own value", async () => {
+    const f = await seed({ projectEnv: { PAPERCLIP_PI_SUBAGENTS: "project-value" } });
+    const [environment] = await db.insert(environments).values({ companyId: f.companyId, name: `Local ${randomUUID()}`, driver: "local",
+      status: "active", config: {}, envVars: { PAPERCLIP_PI_SUBAGENTS: "environment-value" } } as never)
+      .onConflictDoNothing().returning();
+    // An instance has one local environment; an earlier run may have made it already.
+    const [local] = environment ? [environment] : await db.update(environments)
+      .set({ envVars: { PAPERCLIP_PI_SUBAGENTS: "environment-value" } }).where(eq(environments.driver, "local")).returning();
+    try {
+      await db.update(agents).set({ defaultEnvironmentId: local!.id }).where(eq(agents.id, f.runner.id));
+      expect((await runOther(f)).env).toEqual({ PAPERCLIP_PI_SUBAGENTS: "environment-value" });
+    } finally {
+      await db.update(environments).set({ envVars: {} }).where(eq(environments.id, local!.id));
+    }
   });
 });
