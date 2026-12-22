@@ -7025,7 +7025,19 @@ registry.registerPath({
   tags: ["dashboard"],
   summary: "Get dashboard data",
   request: { params: z.object({ companyId: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  // Fork: `runs` is what is being worked on now; the other fields are not described here.
+  responses: {
+    200: r.ok(z.object({
+      runs: z.object({
+        running: z.number().int(),
+        runningOnTasks: z.number().int(),
+        agentsRunning: z.number().int(),
+        waiting: z.number().int(),
+        limit: z.number().int().nullable(),
+      }),
+    }).passthrough()),
+    401: r.unauthorized,
+  },
 });
 
 registry.registerPath({
