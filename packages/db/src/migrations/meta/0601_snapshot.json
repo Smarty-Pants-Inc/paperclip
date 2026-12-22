@@ -1,5 +1,5 @@
 {
-  "id": "7c1a8bcc-f3b2-401e-8eef-19818cbdf5e9",
+  "id": "5f6b140b-8eb4-4b5c-9327-31f31833f18e",
   "prevId": "321f8c01-6cf6-4646-8b43-a01d2004a29a",
   "version": "7",
   "dialect": "postgresql",
@@ -4454,6 +4454,34 @@
           "method": "btree",
           "with": {}
         },
+        "agent_wakeup_requests_human_assignment_idx": {
+          "name": "agent_wakeup_requests_human_assignment_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "left(coalesce(\"payload\"->>'issueId', \"payload\"->>'taskId',\n        \"payload\"->'_paperclipWakeContext'->>'issueId', \"payload\"->'_paperclipWakeContext'->>'taskId'), 36)",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"run_id\" IS NULL AND \"agent_wakeup_requests\".\"reason\" = 'issue_human_assignment' AND \"agent_wakeup_requests\".\"status\" = 'completed'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
         "agent_wakeup_requests_review_path_recovery_idempotency_uq": {
           "name": "agent_wakeup_requests_review_path_recovery_idempotency_uq",
           "columns": [
@@ -6634,43 +6662,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "decided_by_agent_id": {
-          "name": "decided_by_agent_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "decided_by_run_id": {
-          "name": "decided_by_run_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "decided_for_user_id": {
-          "name": "decided_for_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "own_click_required": {
-          "name": "own_click_required",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "recorded_for_user_id": {
-          "name": "recorded_for_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "recorded_task_state": {
-          "name": "recorded_task_state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "decided_at": {
           "name": "decided_at",
           "type": "timestamp with time zone",
@@ -6796,32 +6787,6 @@
             "id"
           ],
           "onDelete": "no action",
-          "onUpdate": "no action"
-        },
-        "approvals_decided_by_agent_id_agents_id_fk": {
-          "name": "approvals_decided_by_agent_id_agents_id_fk",
-          "tableFrom": "approvals",
-          "tableTo": "agents",
-          "columnsFrom": [
-            "decided_by_agent_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "no action",
-          "onUpdate": "no action"
-        },
-        "approvals_decided_by_run_id_heartbeat_runs_id_fk": {
-          "name": "approvals_decided_by_run_id_heartbeat_runs_id_fk",
-          "tableFrom": "approvals",
-          "tableTo": "heartbeat_runs",
-          "columnsFrom": [
-            "decided_by_run_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },
@@ -46638,12 +46603,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "sender_credential": {
-          "name": "sender_credential",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "conversation_session_generation": {
           "name": "conversation_session_generation",
           "type": "integer",
@@ -50419,37 +50378,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "resolved_for_user_id": {
-          "name": "resolved_for_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "resolution_source": {
-          "name": "resolution_source",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "own_click_required": {
-          "name": "own_click_required",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "recorded_for_user_id": {
-          "name": "recorded_for_user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "recorded_task_state": {
-          "name": "recorded_task_state",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "payload": {
           "name": "payload",
           "type": "jsonb",
@@ -52158,13 +52086,6 @@
         "status_version": {
           "name": "status_version",
           "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "owner_change_count": {
-          "name": "owner_change_count",
-          "type": "integer",
           "primaryKey": false,
           "notNull": true,
           "default": 0
@@ -78112,13 +78033,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": true
-        },
-        "primary_agent_answers_enabled": {
-          "name": "primary_agent_answers_enabled",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         },
         "created_at": {
           "name": "created_at",
