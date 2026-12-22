@@ -34,7 +34,7 @@ import type { GetObjectResult, StorageService } from "../../storage/types.js";
 import { HttpError } from "../../errors.js";
 import { assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, receiveObject, reference, unwrapNativeHarnessObjectKey,
   type NativeHarnessObjectKeyRecord, type NativeHarnessObjectReference } from "./native-harness-object.js";
-import { nativeHarnessArchiveGuard } from "./native-harness-backup-archive.js";
+import { MAX_NATIVE_HARNESS_BYTES, nativeHarnessArchiveGuard } from "./native-harness-backup-archive.js";
 import { canonicalProviderPackJson } from "./provider-pack-compatibility.js";
 
 export const NATIVE_HARNESS_SESSION_EXPORT_SCHEMA = "paperclip.native-harness-session-export.v1";
@@ -338,12 +338,12 @@ function readManifest(bytes: Buffer, ref: NativeHarnessObjectReference): Manifes
 }
 
 /** Stream the selected member to the staging file: hash, count, bound it and remember where its lines are. */
-function sessionObserver() {
+function sessionObserver(maxBytes = NATIVE_HARNESS_SESSION_EXPORT_MAX_SESSION_BYTES) {
   const hash = createHash("sha256"), head: Buffer[] = [];
   let bytes = 0, headBytes = 0, lineStart = 0, entries = 0;
   let last: { start: number; end: number } | null = null;
   const transform = new Transform({ transform(chunk: Buffer, _encoding, callback) {
-    if (bytes + chunk.length > NATIVE_HARNESS_SESSION_EXPORT_MAX_SESSION_BYTES) {
+    if (bytes + chunk.length > maxBytes) {
       callback(new NativeHarnessSessionExportError("export_session_too_large")); return;
     }
     hash.update(chunk);
@@ -372,19 +372,58 @@ function headerSessionId(head: Buffer): string {
   return header.id;
 }
 
-/** Read the same Pi member as export, without writing it anywhere. A successor must still contain
- * the complete saved prefix, even if the provider appended entries when it suspended. */
-export async function savedPiHistory(input: {
+type PiHistoryInput = {
   root: string; normalizedSessionId: string; providerSessionId: string; signal: AbortSignal;
   prefix?: { bytes: number; sha256: string };
-}) {
-  const member = join(input.root, "runner", "pi-sessions", createHash("sha256").update(input.normalizedSessionId).digest("hex"), "session.jsonl");
+};
+
+function piMember(session: string) {
+  return ["runner", "pi-sessions", createHash("sha256").update(session).digest("hex"), "session.jsonl"];
+}
+
+// A pack can store history elsewhere. Only actual absence counts, never
+// an unreadable path or a link below the backup root (even a dangling one).
+async function hasPiMember(root: string, session: string) {
+  let path = root;
+  for (const part of piMember(session)) {
+    path = join(path, part);
+    const entry = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (!entry) return false;
+    if (entry.isSymbolicLink()) return refuse("export_archive_invalid");
+  }
+  return true;
+}
+
+/** Only an idle archive may omit the stock member, and only if there was
+ * no such member to preserve. This is not proof of a previously saved turn. */
+export async function idlePiHistory(input: PiHistoryInput, priorRoots: string[] = []) {
+  if (!await hasPiMember(input.root, input.normalizedSessionId)) {
+    if (input.prefix) return refuse("export_session_missing");
+    for (const root of priorRoots) if (await hasPiMember(root, input.normalizedSessionId)) return refuse("export_session_missing");
+    return undefined;
+  }
+  return readPiHistory(input, true);
+}
+
+/** Read the same Pi member as export, without writing it anywhere. A successor must still contain
+ * the complete saved prefix, even if the provider appended entries when it suspended. */
+export function savedPiHistory(input: PiHistoryInput) {
+  return readPiHistory(input, false);
+}
+
+async function readPiHistory(input: PiHistoryInput, idle: boolean) {
+  const member = join(await realpath(input.root), ...piMember(input.normalizedSessionId));
   if (await realpath(member) !== member) return refuse("export_archive_invalid");
   const file = await open(member, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = await file.stat();
-    if (!before.isFile() || !before.size || before.size > NATIVE_HARNESS_SESSION_EXPORT_MAX_SESSION_BYTES) return refuse("export_archive_invalid");
-    const observer = sessionObserver();
+    // Fork: backup verification streams the file, not an importer payload.
+    // Bound both the initial size and the running byte count by the backup limit.
+    if (!before.isFile() || !before.size || before.size > MAX_NATIVE_HARNESS_BYTES) return refuse("export_archive_invalid");
+    const observer = sessionObserver(MAX_NATIVE_HARNESS_BYTES);
     const prefix = createHash("sha256");
     let remaining = input.prefix?.bytes ?? 0;
     await pipeline(file.createReadStream({ autoClose: false }), observer.transform, new Writable({ write(chunk, _encoding, done) {
@@ -397,8 +436,18 @@ export async function savedPiHistory(input: {
     } }), { signal: input.signal });
     const after = await file.stat();
     const { head, bytes, sha256, entries } = observer.result();
-    if (bytes !== before.size || before.size !== after.size || before.ctimeMs !== after.ctimeMs || entries < 2 ||
-        headerSessionId(head) !== input.providerSessionId || remaining || (input.prefix && prefix.digest("hex") !== input.prefix.sha256)) {
+    // The idle save has its own journal identity. A long first entry may
+    // exceed the importer's header buffer; it is still hashed in full.
+    let header = head;
+    if (idle) {
+      let start = 0;
+      while (head[start] === 10 || head[start] === 13) start++;
+      header = head.subarray(start);
+      if (bytes < HEADER_SCAN_BYTES && !header.includes(10)) header = Buffer.concat([header, Buffer.from("\n")]);
+    }
+    const readable = !idle || header.includes(10);
+    if (bytes !== before.size || before.size !== after.size || before.ctimeMs !== after.ctimeMs || entries < (idle ? 1 : 2) ||
+        (readable && headerSessionId(header) !== input.providerSessionId) || remaining || (input.prefix && prefix.digest("hex") !== input.prefix.sha256)) {
       return refuse("export_session_identity_conflict");
     }
     return { bytes, sha256 };
