@@ -2,7 +2,7 @@ import { isContextCompactionRun } from "../context-compaction.js";
 import { isNativeSessionId } from "../native-runtime/index.js";
 import { and, asc, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRuns, projectWorkspaces, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
-import type { AiConnectionBinding, AiRuntimeConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
+import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON, type AiConnectionBinding, type AiRuntimeConnectionBinding, type ConnectionInstructionsSnapshot } from "@paperclipai/shared";
 import { addUnavailableConnectionNotice, connectionInstructionsWithUnavailableNotice, verifiedLegacyNoticeOmissions, type ConnectionInstructionOmission } from "../connection-instructions.js";
 import { connectionAvailabilityReplay, connectionInventory, inventoryDigests, previousConnectionSelection } from "./connection-availability.fork.js";
 import { getServerAdapter } from "../../adapters/index.js";
@@ -25,6 +25,7 @@ import {
 import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION, isQualifiedPiSessionModel, sessionRoutingCatalog } from "./session-fingerprint-inputs.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
+import { HttpError } from "../../errors.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON, nameCredentialIdentityReset } from "./session-continuity.js";
 
@@ -41,7 +42,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & Partial<Pick<typeof heartbeatRuns.$inferSelect, "responsibleUserId">>;
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -520,6 +521,17 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       managedAiRuntime.sessionIdentity,
       managedAiRuntime.identity,
     ));
+  if (context.wakeReason === PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON && taskSession && !taskSessionCredentialCompatible) {
+    // A link-message run is the link person's run. The same person with another account or a new key starts a fresh
+    // session below, as everywhere; a session kept by another person's run is refused before any reset is computed.
+    const [kept] = taskSession.lastRunId ? await db.select({ responsibleUserId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.id, taskSession.lastRunId))) : [];
+    if (!run.responsibleUserId || kept?.responsibleUserId !== run.responsibleUserId) {
+      throw new HttpError(409, "A primary agent link message cannot resume a session kept by another person.", {
+        code: "responsible_person_mismatch",
+      });
+    }
+  }
   if (managedAiRuntime?.sharedIdentity) {
     // Every save of this run (the native publication, goal checkpoints, completion) carries the continued conversation's
     // audience record forward; an explicitly chosen source's history is unknown, so it counts as reachable.

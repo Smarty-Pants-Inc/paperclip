@@ -105,6 +105,7 @@ import { authorizeChatConversationForBoundRun, resolveExternalChatResponseWaitAu
 import { EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST } from "../native-runtime/status-arbiter.js";
 import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
   requiresExecutionReconciliation,
@@ -2798,7 +2799,8 @@ export function recoveryService(
   ) {
     if (
       issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
-      issue.originKind !== "chat_channel"
+      issue.originKind !== "chat_channel" &&
+      issue.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND
     ) {
       return false;
     }

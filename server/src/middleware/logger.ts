@@ -13,6 +13,8 @@ import {
   isPrivateToolCallHttpRequest,
   shouldSilenceHttpSuccessLog,
   isPrivatePersonTextHttpRequest,
+  isPrivatePrimaryAgentLinkHttpRequest,
+  primaryAgentLinkLogUrl,
 } from "./http-log-policy.js";
 import {
   redactSensitive,
@@ -128,6 +130,7 @@ function requestLogUrl(req: {
   if(isPrivateDotPrincipalHttpRequest(requestClassificationUrl(req)))return "/mcp/runner/oauth/cloud-principal";
   if(isPrivateMuseHttpRequest(requestClassificationUrl(req)))return "/api/muse/:protocol";
   if (isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))) return "/api/companies/:companyId/observability";
+  if (isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))) return primaryAgentLinkLogUrl(requestClassificationUrl(req));
   return isPrivateWebhook(req)
     ? privateWebhookLogUrl(requestClassificationUrl(req))
     : stripSecretBearingUrlParts(typeof req.url === "string" ? req.url : "");
@@ -165,6 +168,15 @@ function contentFreeErrorCause(error: unknown): { name: string; code?: string | 
   return { name, ...(code !== undefined ? { code } : {}), ...(frames ? { stack: frames } : {}) };
 }
 
+/** The same as an Error, for a sink that takes one: its type, code and frames under a fixed message. */
+export function contentFreeError(error: unknown): Error {
+  const cause = contentFreeErrorCause(error);
+  const bare = Object.assign(new Error("Request failed"), cause.code !== undefined ? { code: cause.code } : {});
+  bare.name = cause.name;
+  bare.stack = `${cause.name}: Request failed${cause.stack ? `\n${cause.stack}` : ""}`;
+  return bare;
+}
+
 export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
@@ -173,6 +185,10 @@ export function createHttpLogger(baseLogger: Logger) {
       req(req: Record<string, unknown> & { url?: unknown }) {
         if (isPrivateAgentObservabilityHttpRequest(typeof req.url === "string" ? req.url : undefined)) {
           return { id: req.id, method: req.method, url: "/api/companies/:companyId/observability" };
+        }
+        // A closed projection: no headers (the link statement), no params, no body copies.
+        if (isPrivatePrimaryAgentLinkHttpRequest(typeof req.url === "string" ? req.url : undefined)) {
+          return { id: req.id, method: req.method, url: primaryAgentLinkLogUrl(req.url as string) };
         }
         if(isPrivateDotPrincipalHttpRequest(typeof req.url === "string" ? req.url : undefined))return {id:req.id,method:req.method,url:"/mcp/runner/oauth/cloud-principal"};
         if(isPrivateMuseHttpRequest(typeof req.url === "string" ? req.url : undefined))return {id:req.id,method:req.method,url:"/api/muse/:protocol"};
@@ -248,6 +264,7 @@ export function createHttpLogger(baseLogger: Logger) {
       if (
         isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req))
         || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+        || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))
       ) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
       }
@@ -268,13 +285,10 @@ export function createHttpLogger(baseLogger: Logger) {
       if (isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req))) {
         return { ...value, err: { type: "Error", message: "Feedback request failed" } };
       }
-      if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))) {
+      if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+        || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))) {
         // An Error, so the logger's error serializer keeps its stack and code; its message and stack header are generic.
-        const cause = contentFreeErrorCause(_err ?? (_res as any).err);
-        const err = Object.assign(new Error("Request failed"), cause.code !== undefined ? { code: cause.code } : {});
-        err.name = cause.name;
-        err.stack = `${cause.name}: Request failed${cause.stack ? `\n${cause.stack}` : ""}`;
-        return { ...value, err };
+        return { ...value, err: contentFreeError(_err ?? (_res as any).err) };
       }
       // pino-http serializes res.err independently of customProps/errorContext.
       // Do not rely on a particular error handler having sanitized an SDK Error.
@@ -292,6 +306,7 @@ export function createHttpLogger(baseLogger: Logger) {
           return { reqBody: "[REDACTED]", ...(ctx ? { errorContext: { name: "Error" } } : {}) };
         }
         if (isPrivateWebhook(req) || isPrivateMuseHttpRequest(requestClassificationUrl(req)) || isPrivateDotPrincipalHttpRequest(requestClassificationUrl(req)) || isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req)) || isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))
+          || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))
           || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))) {
           // Omit, rather than recursively redact, the entire provider payload.
           // This applies equally before/after parsing and with/without context.
@@ -301,7 +316,8 @@ export function createHttpLogger(baseLogger: Logger) {
               ? {
                   // A server fault on a person-text route keeps its root cause (type, code, stack frames), never
                   // its message, which may quote what the person wrote.
-                  errorContext: res.statusCode >= 500 && isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+                  errorContext: res.statusCode >= 500 && (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+                    || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req)))
                     ? contentFreeErrorCause((res as any).err ?? ctx?.error)
                     : { name: "Error" },
                 }

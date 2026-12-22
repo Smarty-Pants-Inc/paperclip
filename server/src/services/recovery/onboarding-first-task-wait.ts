@@ -1,5 +1,5 @@
 import { sql, type SQLWrapper } from "drizzle-orm";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 
 function noUserActivitySql(companyId: SQLWrapper, issueId: SQLWrapper) {
   return sql`NOT EXISTS (SELECT 1 FROM issue_comments c
@@ -35,7 +35,17 @@ export function voiceConversationAwaitingCallerSql(companyId: SQLWrapper, issueI
     AND ${noUserActivitySql(companyId, issueId)}`;
 }
 
+/**
+ * The thread of a primary agent link starts with the message that makes it. On the sending side nothing is owed there; on the
+ * receiving side the message's own outbox asks for its one wake. An assignment run beside that would be a second, empty one.
+ */
+export function primaryAgentLinkThreadAwaitingPersonSql(companyId: SQLWrapper, issueId: SQLWrapper, originKind: SQLWrapper) {
+  return sql`${originKind} = ${PRIMARY_AGENT_LINK_ORIGIN_KIND}
+    AND ${noUserActivitySql(companyId, issueId)}`;
+}
+
 export function awaitingFirstUserInputSql(companyId: SQLWrapper, issueId: SQLWrapper, originKind: SQLWrapper) {
   return sql`((${onboardingFirstTaskAwaitingUserSql(companyId, issueId, originKind)})
-    OR (${voiceConversationAwaitingCallerSql(companyId, issueId, originKind)}))`;
+    OR (${voiceConversationAwaitingCallerSql(companyId, issueId, originKind)})
+    OR (${primaryAgentLinkThreadAwaitingPersonSql(companyId, issueId, originKind)}))`;
 }
