@@ -26,7 +26,8 @@ import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
-import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
+import { codexResumeTimedOut, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
+import { codexResumeTimeoutEnabled } from "./codex-resume-decision.fork.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -461,13 +462,17 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   const skipped: NonNullable<typeof barrier>[] = [];
   const untouched = new Set<string>();
   let selected = barrier;
+  let passedCodexTimeout = false;
   while (selected && skipped.length < NATIVE_RESUME_CANDIDATE_WINDOW) {
-    if (await isUntouchedControllerLeaseFailure(db, input, selected)) untouched.add(selected.id);
+    const noWork = await untouchedStartupFailure(db, input, selected);
+    if (noWork === "lease") untouched.add(selected.id);
+    else if (noWork === "codex") passedCodexTimeout = true;
     else if (!await isUnstartedInheritedFollowUp(db, input, selected)) break;
     skipped.push(selected);
     selected = await selectNativeSessionResumeBarrier(db, input, skipped.map(run => run.id));
   }
   if (!skipped.length) return selected;
+  if (passedCodexTimeout && (!selected || selected.supersededByFreshContinuation)) return barrier;
   const source = record(selected?.runnerProfileJson.sessionCheckpoint);
   const inherited = selected !== null && typeof source.sessionId === "string" && skipped.every(run => {
     if (untouched.has(run.id)) return true;
@@ -495,8 +500,8 @@ const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
  * been handed off; the checkpoint it staged (a copy of its source's, with a cursor of its own) is not work. A
  * person's Stop of it, any provider work, or an unsettled outcome is not passed over.
  */
-async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionResumeSelection,
-  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null }): Promise<boolean> {
+async function untouchedStartupFailure(db: Db, input: NativeSessionResumeSelection,
+  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null }): Promise<"lease" | "codex" | false> {
   if (run.runtimeMode !== "native" || run.status !== "failed" || run.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return false;
   const [evidence] = await db.select({
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot,
@@ -524,8 +529,30 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
     eq(nativeRunFinalizations.issueId, input.issueId),
   )).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId))).limit(1);
-  if (!evidence || !failedOnlyOnControllerLease(evidence)) return false;
+  if (!evidence) return false;
   const checkpoint = record(evidence.profile?.sessionCheckpoint);
+  // Fork: a Codex process can answer initialize and then time out opening
+  // the inherited thread. Pass over it only to the same accepted checkpoint,
+  // never use the failed writer as the source of a new run.
+  if (codexResumeTimedOut(evidence)) {
+    // Fork: like the ordinary path, never skip a controller handoff or its journal.
+    if (evidence.controllerCheckpoint || record(evidence.profile?.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1"
+        || !await codexResumeTimeoutEnabled(db)) return false;
+    const identity = record(checkpoint.identity);
+    if (checkpoint.driverKind !== "codex_app_server" || identity.sessionId !== input.normalizedSessionId ||
+        typeof checkpoint.sessionId !== "string" || !checkpoint.sessionId ||
+        typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId ||
+        evidence.failureCode !== "native_session_interrupted" || evidence.resultJson?.firstTurnDispatchCommitted === true ||
+        identity.runId !== run.id || identity.companyId !== input.companyId || identity.agentId !== input.agentId ||
+        identity.issueId !== input.issueId || evidence.personStop || evidence.sessionIdAfter !== null ||
+        evidence.committedTurn || evidence.providerWorkStarted === true || evidence.result || evidence.resultId !== null ||
+        evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null || checkpoint.activeTurnId != null ||
+        checkpoint.terminal != null || checkpoint.semanticResult != null || checkpoint.cursor != null ||
+        (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length)) return false;
+    return await readProviderAttemptOutcome(db, { runId: run.id, sinceSeq: 0 }) === "provider_not_started" &&
+      !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id) ? "codex" : false;
+  }
+  if (!failedOnlyOnControllerLease(evidence)) return false;
   if (evidence.personStop || evidence.sessionIdAfter !== null || evidence.processPid !== null || evidence.processGroupId !== null
     || evidence.processStartedAt !== null || evidence.processStart || evidence.committedTurn || evidence.controllerCheckpoint
     || evidence.result || evidence.resultId !== null || evidence.providerWorkStarted === true
@@ -535,7 +562,7 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
     || checkpoint.activeTurnId != null
     || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
   if (await readProviderAttemptOutcome(db, { runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
-  return !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id);
+  return !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id) ? "lease" : false;
 }
 
 /** Ordinary inherited followers can start a process/controller without a turn. */

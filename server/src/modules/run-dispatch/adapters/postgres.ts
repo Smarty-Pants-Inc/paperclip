@@ -1398,6 +1398,12 @@ export function createPostgresRunDispatchAdapter(
       // the caller's transaction commits, never under this run lock.
       if (expectedStatus === "running") wakeWorkspaceWaitersAfterCommit(db, run.id);
 
+      // Fork: guard the cancelled Codex successor against the assigned-work
+      // sweep in this transaction. A newer task decision is never overwritten.
+      if (savedDecision(row)?.kind === "codex") {
+        const { handOffChangedCrashProvider } = await import("../../../services/native-interruption-continuation.js");
+        await handOffChangedCrashProvider(tx, row, issueId, true);
+      }
       const restored = await restoreSavedReceipt(tx, row, now);
       if (restored) {
         await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"savedReceiptReturned":true}'::jsonb` })

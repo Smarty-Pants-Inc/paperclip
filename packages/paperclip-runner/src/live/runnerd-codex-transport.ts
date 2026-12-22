@@ -2071,6 +2071,8 @@ export interface CapabilityRunnerdProcessEvidence {
 }
 
 export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionDriver {
+  /** Fork: controller-local switch; never a Runner command or a persisted option. */
+  codexResumeTimeoutEnabled?: () => Promise<boolean>;
   observability?: import("../drivers/agent-observability.js").ProviderObservabilityLaunch;
   homeMode?: "isolated" | "preconfigured";
   provider?: "cursor_cloud" | "codex" | "opencode" | "pi_rpc" | "claude_managed" | "aws_agentcore" | "acpx";
@@ -4625,6 +4627,8 @@ export function parseAcpxTurnControlCapabilities(
 }
 
 class DurablePrpCodexTransport implements CodexAppServerTransport {
+  // Fork: the deadline and the driver's classification must agree for this attach.
+  codexResumeTimeoutRecovery = false;
   readonly #root: string;
   readonly #ownsRoot: boolean;
   readonly #queue = new NotificationQueue();
@@ -8766,12 +8770,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         newTransitionRegistration?.ready ?? registration?.ready,
       ));
     }
-    // Only a replacement executor can be restoring a cold Pi process. Share
-    // one deadline across every recovery barrier; live adoption stays at 30 s.
-    // Compute after registration readiness so remote runtime staging does not
-    // spend the cold recovery admission budget.
+    // Fork: opt in at attachment, not from saved run input. Without the switch,
+    // keep the ordinary deadline and leave the timeout unclassified.
+    this.codexResumeTimeoutRecovery = Boolean(runAttachment && (this.options.provider ?? "codex") === "codex" &&
+      this.options.resumeProviderSession?.driverSessionId.trim() && this.options.resumeProviderSession.providerSessionId?.trim() &&
+      await this.options.codexResumeTimeoutEnabled?.());
     const admissionDeadline = this.#sourceAttachmentDeadline === null
-      ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
+      ? this.#coldAdmissionDeadline(adoptedRunner === undefined, this.codexResumeTimeoutRecovery)
       : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     if (runAttachment) {
       await measureResumeStep("runner.resume.attach_command", async () => {
@@ -9504,8 +9509,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return result;
   }
 
-  #coldAdmissionDeadline(coldProcess = true): number | undefined {
-    const timeout = coldAdmissionTimeoutMs(this.options.provider, this.options.acpxAgent, coldProcess);
+  #coldAdmissionDeadline(coldProcess = true, resuming = false): number | undefined {
+    const timeout = coldAdmissionTimeoutMs(this.options.provider, this.options.acpxAgent, coldProcess, resuming);
     // Preserve the existing independent waits for other providers and live adoption.
     return timeout === 60_000 ? this.#waitNow() + timeout : undefined;
   }
@@ -11553,9 +11558,11 @@ export function resolveRunnerdCodexSkillInputs(
  * bound on loaded hosts, so they share Pi's and OpenCode's 60 s cold budget.
  * The runner's sidecar session.open bound matches.
  */
-export function coldAdmissionTimeoutMs(provider: string | undefined, agent: string | undefined, coldProcess: boolean): number {
+export function coldAdmissionTimeoutMs(provider: string | undefined, agent: string | undefined, coldProcess: boolean, resuming = false): number {
   if (!coldProcess) return 30_000;
-  return (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) ||
+  // Fork: let Runner's own 30 s Codex thread-open timeout reach the controller
+  // inside one shared cold admission. Fresh and warm Codex starts keep their bounds.
+  return (resuming && (provider ?? "codex") === "codex") || (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) ||
     provider === "opencode" || provider === "pi_rpc" ? 60_000 : 30_000;
 }
 
