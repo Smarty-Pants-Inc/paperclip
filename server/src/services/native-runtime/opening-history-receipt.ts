@@ -53,6 +53,20 @@ function unansweredMessages(history: readonly Message[], answeredBy: ExecutionCo
     && message.authorType !== "system" && !(message.authorType === "agent" && message.authorId === (answeredBy?.agentId ?? message.authorId)));
 }
 
+/**
+ * The others' messages that an opening of the whole history leaves out and that this agent has not answered: the newest
+ * follow whole in later turns, a person's first, as many as short turns can bring (owing more would bring the long form
+ * back at every wake).
+ * No later turn brings the older ones: the opening says how to read them (native-continuation.ts leftOutMessagesNote).
+ */
+export function leftOutUnanswered(continuation: Pick<ExecutionContinuationEnvelope, "messages" | "originCommentIds" | "resumeDelta" | "answeredBy">,
+  shown: readonly Message[], newestInShortTurn: (messages: Message[]) => Message[]) {
+  const shownIds = new Set(shown.map(message => message.id)), mustTell = mustTellIds(continuation);
+  const leftOut = unansweredMessages(continuation.messages, continuation.answeredBy).filter(message => !shownIds.has(message.id));
+  const follow = newestInShortTurn([...leftOut.filter(message => !isPersonMessage(message)), ...leftOut.filter(isPersonMessage)]);
+  return { follow, toRead: leftOut.filter(message => !follow.includes(message) && !mustTell.has(message.id)) };
+}
+
 /** The messages that go whole in a later turn when an opening carries them cut. */
 export function messagesOwedWhole(continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">) {
   const mustTell = mustTellIds(continuation);
@@ -66,10 +80,10 @@ export function openingHistory(input: {
   shown: readonly Message[];
   /** The left-out messages the form's omission note counts. */
   noted: number;
-  continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta" | "answeredBy">;
+  continuation: Pick<ExecutionContinuationEnvelope, "messages" | "originCommentIds" | "resumeDelta" | "answeredBy">;
   /** Whether a short turn could carry this message whole. */
   fitsShortTurn: (message: Message) => boolean;
-  /** The newest of these messages that short turns can bring whole. Owing more would bring the long form back at every wake. */
+  /** The newest of these messages that short turns can bring whole. */
   newestInShortTurn: (messages: Message[]) => Message[];
 }): OpeningHistory | null {
   const shown = new Map(input.shown.map(message => [message.id, message]));
@@ -78,9 +92,7 @@ export function openingHistory(input: {
   let leftOut = 0;
   if (input.of === "snapshot") {
     for (const { id } of unansweredMessages(input.source, input.continuation.answeredBy)) unanswered.add(id);
-    // As many of the newest as short turns can bring, a person's first.
-    const waiting = input.source.filter(message => unanswered.has(message.id) && !shown.has(message.id));
-    for (const { id } of input.newestInShortTurn([...waiting.filter(message => !isPersonMessage(message)), ...waiting.filter(isPersonMessage)])) mustTell.add(id);
+    for (const { id } of leftOutUnanswered(input.continuation, input.shown, input.newestInShortTurn).follow) mustTell.add(id);
   }
   for (const message of input.source) {
     const carried = shown.get(message.id);

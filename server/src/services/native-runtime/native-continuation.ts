@@ -2,7 +2,7 @@ import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePa
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, CUT_TURN_MESSAGES_NOTE, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { isPersonMessage, messagesOwedWhole } from "./opening-history-receipt.js";
+import { isPersonMessage, leftOutUnanswered, messagesOwedWhole } from "./opening-history-receipt.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
@@ -17,8 +17,10 @@ type DeltaMessage = NonNullable<ExecutionContinuationEnvelope["resumeDelta"]>["m
 
 // Fork: the size of a turn's events as the runner command carries them. It adds up over the parts of the events.
 const commandBytes = (events: string) => Buffer.byteLength(JSON.stringify(JSON.stringify(events)), "utf8");
-/** Room for everything but the message itself in a short turn that carries one long message. */
-const SHORT_TURN_RESERVE_BYTES = 16_000;
+/** Room for what a short turn always holds beside one long message. */
+const SHORT_TURN_RESERVE_BYTES = 2_000;
+/** Room for more: a message that leaves less comes whole in a turn that brings nothing else of size. */
+const SHORT_TURN_COMPANY_BYTES = 16_000;
 /** Fork: whether a short turn can carry this message whole. */
 export const fitsShortTurn = (message: DeltaMessage) =>
   commandBytes(JSON.stringify(message)) <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES - SHORT_TURN_RESERVE_BYTES;
@@ -42,10 +44,27 @@ export function newestInShortTurn(messages: DeltaMessage[]): DeltaMessage[] {
   let cuts = 0, largest = 0;
   const tooOld = messages.findLastIndex((message) => {
     cuts += commandBytes(JSON.stringify(cutMessage(message, DELTA_CUT_MAX_CHARS[1], "")));
-    if (fitsShortTurn(message)) largest = Math.max(largest, commandBytes(JSON.stringify(message)));
+    const whole = commandBytes(JSON.stringify(message));
+    if (whole <= NATIVE_CONTINUATION_PROMPT_MAX_BYTES - SHORT_TURN_COMPANY_BYTES) largest = Math.max(largest, whole);
     return cuts > NATIVE_CONTINUATION_PROMPT_MAX_BYTES / 2 || cuts + largest > NATIVE_CONTINUATION_PROMPT_MAX_BYTES - 4_000;
   });
   return messages.slice(tooOld + 1);
+}
+
+/** At most this many messages in one page of the call below. */
+const LEFT_OUT_PAGE = 20;
+/** Fork: what an opening says of the others' messages it leaves out when no later turn brings them: how many there are,
+ * and the call that reads them, oldest first. Null when every one of them follows whole. */
+export function leftOutMessagesNote(continuation: ExecutionContinuationEnvelope, shown: DeltaMessage[]): string | null {
+  const { follow, toRead } = leftOutUnanswered(continuation, shown, newestInShortTurn);
+  if (!toRead.length) return null;
+  const at = (id: string) => continuation.messages.findIndex((message) => message.id === id);
+  const first = at(toRead[0]!.id), last = toRead.at(-1)!.id, count = at(last) - first + 1, many = toRead.length > 1;
+  return `${toRead.length} of the older messages omitted here ${many ? "are" : "is"} from a person or another agent, and you have not answered ${many ? "them" : "it"}. No later turn brings ${
+    many ? "them" : "it"}. Read ${many ? "them, oldest first," : "it"} with call_api, operationId "GET /api/issues/{id}/comments", pathParams ${
+    JSON.stringify({ id: continuation.issueId })} and query ${JSON.stringify({ order: "asc", ...(first > 0 ? { after: continuation.messages[first - 1]!.id } : {}),
+    limit: Math.min(count, LEFT_OUT_PAGE) })}${count > LEFT_OUT_PAGE ? `. For the next page, set "after" to the last id you got, until you have message ${last}` : ""}.${
+    follow.length ? ` ${follow.length} more that you have not answered ${follow.length > 1 ? "follow" : "follows"} whole in your next turns.` : ""}`;
 }
 
 /**

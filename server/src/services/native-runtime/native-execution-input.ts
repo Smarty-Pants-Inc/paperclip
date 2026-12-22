@@ -1,7 +1,7 @@
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
-import { buildNativeContinuationPrompt, fitsShortTurn, newestInShortTurn } from "./native-continuation.js";
+import { buildNativeContinuationPrompt, fitsShortTurn, leftOutMessagesNote, newestInShortTurn } from "./native-continuation.js";
 import { openingHistory, openingHistoryReceipt, type OpeningHistory, type OpeningHistoryReceipt } from "./opening-history-receipt.js";
 import { nativeSha256 } from "./canonical.js";
 import type {
@@ -262,6 +262,11 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
         RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES
           - runnerCommandBytes(interactionResponses)),
       onBound: (continuation: ExecutionContinuationEnvelope) => { renderedContinuation = continuation; },
+      // Fork: only the whole history leaves out messages that no later turn brings.
+      leftOutNote: (bounded: ExecutionContinuationEnvelope): string | null => {
+        const source = bounded.coverage?.omitted?.messages ? normalizePaperclipWakePayload(wakePayload)?.executionContinuation : null;
+        return source ? leftOutMessagesNote(source, bounded.messages) : null;
+      },
     },
   };
   const externalChatContract = isPaperclipExternalChatContractTurn(wakePayload);
@@ -309,6 +314,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       boundContinuationForRunnerTurn: {
         ...promptOptions.boundContinuationForRunnerTurn,
         onBound: (value) => { resumedContinuation = value; },
+        leftOutNote: undefined,
         keptConversation: true,
       },
     }));

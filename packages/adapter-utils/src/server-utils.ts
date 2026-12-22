@@ -20,6 +20,8 @@ export { boundInteractionResponsesForRunnerTurn, continuationMessageRevisions, r
 export type RunnerTurnContinuationBound = {
   maxBytes: number;
   onBound?: (continuation: ExecutionContinuationEnvelope) => void;
+  /** Fork: what the prompt adds about the messages that this bounded history leaves out. */
+  leftOutNote?: (continuation: ExecutionContinuationEnvelope) => string | null;
   /** Fork: this prompt goes to a kept conversation, so it says what an earlier turn did with a message it carries again. */
   keptConversation?: boolean;
 };
@@ -2797,6 +2799,7 @@ function renderPaperclipWakePromptBody(
       ? boundExecutionContinuationForPrompt(selected, typeof runnerBound === "object" ? runnerBound : {})
       : selected;
     if (typeof runnerBound === "object") runnerBound.onBound?.(continuation);
+    const leftOutNote = typeof runnerBound === "object" ? runnerBound.leftOutNote?.(continuation) : null;
     renderedContinuationMessages = continuation.messages ?? null;
     const omitted = continuation.coverage?.omitted;
     lines.push("", "## Current request and continuation context",
@@ -2807,6 +2810,7 @@ function renderPaperclipWakePromptBody(
           ? "History is shown through the coverage cursor. Prefer source messages over summaries."
           : "History is complete through the coverage cursor. Prefer source messages over summaries.",
       ...(omitted ? [continuationPromptOmissionNote(omitted)] : []),
+      ...(leftOutNote ? [leftOutNote] : []),
       "humanResponses contains server-verified user answers and decisions; apply each only to its question or approval scope.");
     const earlierRead = normalized.comments.filter((comment) => comment.readByEarlierTurn && comment.id
       && continuation.messages.some((message) => message.id === comment.id && !message.deleted)).map((comment) => comment.id);

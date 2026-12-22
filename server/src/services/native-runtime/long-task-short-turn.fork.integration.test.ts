@@ -14,6 +14,7 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { issueRoutes } from "../../routes/issues.js";
 import { contextCompactionService } from "../context-compaction.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { heartbeatService } from "../heartbeat.js";
@@ -175,6 +176,7 @@ child.on('exit', code => process.exit(code ?? 0));
       next();
     });
     app.use("/api", agentRoutes(db));
+    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
     app.use(errorHandler);
     // Plain HTTP: supertest never finishes an answer of 500 KB on some Node versions, and a run's row is larger.
     const server = app.listen(0, "127.0.0.1");
@@ -186,6 +188,21 @@ child.on('exit', code => process.exit(code ?? 0));
     };
     const stop = async (runId: string) => (await http(`/api/heartbeat-runs/${runId}/cancel`, { method: "POST",
       headers: { "content-type": "application/json" }, body: "{}" })).status;
+    /** Reads with the call that a turn names, page after page as it says, and returns what the call returns. */
+    async function readAsTold(turn: Turn) {
+      const prompt = String(json(json(JSON.parse(turn.text.split("\n")[0]!)).task).prompt);
+      const told = /operationId "GET (\/api\/issues\/\{id\}\/comments)", pathParams (\{.*?\}) and query (\{.*?\})(?:.*? until you have message ([0-9a-f-]{36}))?/.exec(prompt);
+      if (!told) return [];
+      const [, path, params, first, last] = told, query = JSON.parse(first!), read: Array<{ id: string; body: string }> = [];
+      do {
+        const { status, body } = await http(`${path!.replace("{id}", JSON.parse(params!).id)}?${new URLSearchParams(query)}`);
+        expect(status).toBe(200);
+        expect(body.length, "a page is not empty").toBeGreaterThan(0);
+        read.push(...body);
+        query.after = body.at(-1).id;
+      } while (last && !read.some(({ id }) => id === last));
+      return read;
+    }
     const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
       .orderBy(asc(heartbeatRuns.createdAt));
     async function turns(): Promise<Turn[]> {
@@ -235,7 +252,7 @@ child.on('exit', code => process.exit(code ?? 0));
     /** The server that recorded this run's opening knew no more than what the opening carried whole. */
     const asOlderServer = (runId: string) => db.update(heartbeatRuns).set({
       runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'nativeOpeningHistory'` }).where(eq(heartbeatRuns.id, runId));
-    return { db, heartbeat, companyId, agentId, issueId, avery, blake, helper, old, gates, stop, runs, turns, drain, say, wake, send, ids, asOlderServer,
+    return { db, heartbeat, companyId, agentId, issueId, avery, blake, helper, old, gates, stop, runs, turns, drain, say, wake, send, ids, asOlderServer, readAsTold,
       refuseNextResume: () => writeFile(refuseResume, ""), crashNextResume: () => writeFile(crashOnResume, ""),
       failTurns: (on: boolean) => on ? writeFile(failTurns, "") : rm(failTurns), keepDirectory };
   }
@@ -436,6 +453,32 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
   }, 300_000);
 
+  // More than the next turns bring. Each message comes whole in a turn, or the opening names the call that reads it.
+  realProcessIt("leaves none of a person's 60 long messages as a number only", async () => {
+    const t = await task({ history: 6 });
+    const all: Array<typeof issueComments.$inferSelect> = [];
+    for (let index = 0; index < 60; index += 1) all.push(await t.say(`Note ${index}: ${"n".repeat(13_000)} END OF NOTE ${index}.`));
+    const first = await t.send("Please check all sixty.");
+    const told = await t.readAsTold(first.turn), waiting = new Map(all.map(comment => [comment.id, comment]));
+    const readable = told.filter(({ id, body }) => waiting.get(id)?.body === body).map(({ id }) => id);
+    expect(told.map(({ id }) => id), "the call reads the oldest, in order, and nothing else").toEqual(all.slice(0, told.length).map(({ id }) => id));
+    for (const [id, { body }] of waiting) if (readable.includes(id) || first.turn.text.includes(body)) waiting.delete(id);
+    let turns = 0;
+    for (let before = waiting.size + 1; waiting.size && waiting.size < before; turns += 1) {
+      before = waiting.size;
+      await wakeWithoutMessage(t);
+      const turn = (await t.turns()).at(-1)!;
+      expect(turn).toMatchObject({ compact: true, thread: first.turn.thread });
+      expect(Buffer.byteLength(turn.text), "the size of one turn").toBeLessThan(256_000);
+      for (const message of turn.messages) if (message.body === waiting.get(message.id)?.body) waiting.delete(message.id);
+    }
+    process.stderr.write(`[60 long messages] the call reads ${readable.length}; the others came in ${turns} turns after the first\n`);
+    expect([...waiting.values()].map(({ body }) => body.slice(0, 8)), "never whole, and no call named").toEqual([]);
+    expect(readable.length).toBeGreaterThan(0);
+    const last = await t.send("Anything missing?");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
   // No agent ever wrote on this task. More than a short turn can hold is not owed: the long form would come at every wake.
   realProcessIt("does not return to the long form on a task whose long history is all a person's", async () => {
     const t = await task();
@@ -449,6 +492,9 @@ child.on('exit', code => process.exit(code ?? 0));
     process.stderr.write(`[a person's history] left out ${missed.length}, followed ${came.length}, in ${Buffer.byteLength(sent[1]!.turn.text)} bytes\n`);
     expect(came.length).toBeGreaterThan(50);
     expect(came).toEqual(missed.slice(-came.length));
+    // The older ones: the opening names the call, page after page. The last page can go on a little.
+    const older = t.old.slice(0, t.old.indexOf(came[0]!));
+    expect((await t.readAsTold(sent[0]!.turn)).map(({ id }) => id).slice(0, older.length)).toEqual(older);
     expect(t.ids(sent[2]!.turn)).toEqual([sent[2]!.comment.id]);
   }, 300_000);
 
@@ -556,6 +602,20 @@ child.on('exit', code => process.exit(code ?? 0));
     // It comes after its correction now, and says so. No other message does, in any turn.
     const fourth = await t.send("And June.");
     expect([second, third, fourth].map(({ turn }) => notes(turn.messages))).toEqual([[], [[total.id, SHORTENED_BEFORE_LATER]], []]);
+  }, 300_000);
+
+  // Alone it fits in a short turn, but only just: not beside its correction.
+  realProcessIt("carries a paste whole that fills a short turn, after it was cut beside its correction", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const paste = await t.say(`START OF PASTE ${"p".repeat(250_000)} END OF PASTE`);
+    const second = await t.send(`Correction to my paste: ${"c".repeat(10_000)}`);
+    expect(second.turn.messages.map(({ id, bodyTruncated }) => [id, bodyTruncated ?? false])).toEqual([[paste.id, true], [second.comment.id, false]]);
+    expect(second.turn.text).toContain("1 earlier message is shortened here; it follows whole.");
+    const third = await t.send("And May.");
+    expect(third.turn.messages).toEqual([paste, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    const fourth = await t.send("And June.");
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
   }, 300_000);
 
   realProcessIt("says nothing of an earlier cut beside a message that was edited since: it is new", async () => {
