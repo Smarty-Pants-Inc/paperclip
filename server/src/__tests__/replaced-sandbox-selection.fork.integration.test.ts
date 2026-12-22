@@ -12,12 +12,12 @@ import { createPluginWorkerManager } from "../services/plugin-worker-manager.js"
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { prepareSandboxStopAndRetain } from "../services/sandbox-stop-and-retain.js";
+import { prepareSandboxStopAndRetain, prepareSupersededWarmSandboxStop } from "../services/sandbox-stop-and-retain.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { buildNativeHarnessBackupManifest } from "../services/native-runtime/native-session-executor.js";
 import { createNativeHarnessBackupStamp, nativeHarnessStateBase } from "../services/native-runtime/native-harness-backup-stamp.js";
 import { REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA } from "../services/native-runtime/predecessor-retirement.js";
-import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 
 describeEmbeddedPostgres("messages after sandbox replacement", () => {
   const fixture = nativeRestartFixture();
@@ -43,7 +43,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
   });
   afterAll(async () => { await manager.stopAll(); });
 
-  realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy", "rollback", "stale metadata", "active owner"] as const)("next message: %s", async mode => {
+  realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy", "rollback", "stale metadata", "active owner", "claimed stop", "failed", "expired", "other task"] as const)("next message: %s", async mode => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const db = createDb(fixture.current.temporary.connectionString);
     const svc = environmentService(db);
@@ -140,17 +140,59 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
         } finally { await db.execute(sql`drop trigger refuse_marker on environment_leases; drop function refuse_marker()`); }
         return;
       }
-      living = await next();
+      const cleaner: { claim?: Awaited<ReturnType<typeof runtime.claimPredecessorStopOnly>> } = {};
+      if (mode === "claimed stop" || mode === "failed" || mode === "expired" || mode === "other task") {
+        // Pause after the provider returned its id but before lease attachment.
+        const lock = Math.floor(Math.random() * 2 ** 30);
+        await db.execute(sql.raw(`create function hold_creation() returns trigger language plpgsql as $$begin
+          perform pg_advisory_xact_lock(${lock}); return new; end$$;
+          create trigger hold_creation before update on sandbox_creation_operations for each row
+          when (new.company_id = '${companyId}' and new.execution_workspace_id = '${workspaceId}'
+            and new.metadata ? 'creationProviderLeaseId') execute function hold_creation()`));
+        let pending!: Promise<EnvironmentLease>;
+        try {
+          await db.transaction(async tx => {
+            const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid, pg_advisory_xact_lock(${lock})`);
+            pending = next();
+            await waitForCondition("provider has made the replacement", async () => Boolean((await tx.execute(sql`
+              select 1 from pg_stat_activity where datname = current_database() and ${holder!.pid} = any(pg_blocking_pids(pid))`))[0]));
+            if (mode === "claimed stop") {
+              expect(await prepareSupersededWarmSandboxStop(db, await row(old.id), {})).toBeTruthy();
+              cleaner.claim = await runtime.claimPredecessorStopOnly({ companyId, leaseId: old.id, heartbeatRunId: old.heartbeatRunId! });
+              expect(cleaner.claim).toBeTruthy();
+            } else if (mode === "other task") {
+              const [other] = await db.insert(issues).values({ companyId, title: "Other task" }).returning();
+              await db.update(environmentLeases).set({ issueId: other!.id }).where(scope(old.id));
+            } else await svc.releaseLease(old.id, mode, { cleanupStatus: "success" });
+          });
+          if (mode === "other task") {
+            await expect(pending).rejects.toThrow("ownership changed during replacement");
+            expect((await row(old.id)).metadata?.reusableSandboxKeptAfterReplacement).toBeUndefined();
+            return;
+          }
+          living = await pending;
+        } finally { await db.execute(sql`drop trigger hold_creation on sandbox_creation_operations; drop function hold_creation()`); }
+      } else living = await next();
       expect(living.providerLeaseId).not.toBe(old.providerLeaseId);
       expect(living.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "replacement", reason: "resume_failed" });
       const retired = await row(old.id);
-      expect(retired.status).toBe("pending_cleanup");
+      expect(retired.status).toBe(mode === "failed" || mode === "expired" ? mode : "pending_cleanup");
       if (mode !== "unmarked legacy") expect.soft(retired.metadata?.reusableSandboxKeptAfterReplacement).toMatchObject({
         runId: living.heartbeatRunId, replacementLeaseId: living.id, disposition: "retire" });
+      if (mode === "failed" || mode === "expired") {
+        expect(retired.cleanupStatus).toBe("success");
+        return;
+      }
       thread = await start(living);
       await finish(living);
       await svc.releaseLease(living.id, "retained");
-      await heartbeat.sweepPendingCleanupLeases();
+      const { claim } = cleaner;
+      if (claim) {
+        expect(retired.metadata).toMatchObject({ pendingCleanupInFlight: true, pendingCleanupAttemptId: claim.attemptId });
+        expect(retired.lastUsedAt).toEqual(claim.snapshot.lastUsedAt);
+        expect(await runtime.confirmClaimedStopOnly(claim, { deadlineAt: performance.now() + 10_000,
+          signal: AbortSignal.timeout(10_000) })).toBe(true);
+      } else await heartbeat.sweepPendingCleanupLeases();
       if (mode === "destroy") {
         expect(await row(old.id)).toMatchObject({ status: "expired", cleanupStatus: "success" });
         return;
