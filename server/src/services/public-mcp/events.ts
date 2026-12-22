@@ -469,14 +469,16 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     let nextDeadline: number | null = null;
     let requestedIds: Set<string> | null = null;
     let scan: (Scan & { generation: number; failures: number }) | null = null;
-    // Fork: hints can come from another server process, also an older one. One line per value, for the last hundred.
+    // Fork: hints can come from another server process, also an older one. One line per value, for the last hundred. The
+    // value itself is text from a caller, so the line has only the kind of the hint and how many were ignored so far.
     const unreadable = new Set<string>();
+    let ignored = 0;
     const readable = (hint: string) => {
       if (isReadableEventHint(hint)) return true;
       if (!unreadable.has(hint)) {
         if (unreadable.size >= 100) unreadable.clear();
         unreadable.add(hint);
-        logger.warn({ queue, hint: hint.slice(0, 100) }, "Ignored an event hint whose id is not a uuid");
+        logger.warn({ queue, kind: hint.slice(0, hint.indexOf(":")), count: ++ignored }, "Ignored an event hint whose id is not a uuid");
       }
       return false;
     };

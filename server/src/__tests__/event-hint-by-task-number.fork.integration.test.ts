@@ -137,6 +137,19 @@ describe.skipIf(!support.supported)("event hints with an id of the wrong form", 
     expect(f.lines()).toHaveLength(1);
   }, 60_000);
 
+  it("logs the kind and the count of bad ids, never what the caller sent", async () => {
+    const f = await subscribedTask();
+    const logged = vi.spyOn(logger, "warn");
+    for (const word of ["marked-word", "second-marked-word"]) {
+      await db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, `task:${word}`));
+      await f.read();
+    }
+    expect(f.lines()).toHaveLength(2);
+    expect(JSON.stringify(logged.mock.calls)).not.toContain("marked-word");
+    expect(logged.mock.calls.map(([fields]) => fields)).toEqual([{ queue: DELIVERY_QUEUES.mcpEvents, kind: "task", count: 1 },
+      { queue: DELIVERY_QUEUES.mcpEvents, kind: "task", count: 2 }]);
+  }, 60_000);
+
   it("gives up a scan that failed five times in a row, and scans everything instead", async () => {
     const f = await subscribedTask();
     // PostgreSQL refuses this text in any query, and nothing before the query can tell.
