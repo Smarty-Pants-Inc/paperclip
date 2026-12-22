@@ -65,7 +65,24 @@ export function supersedingReviewWakeSql(issueId: SQL, lock = false) {
   // witnesses for older servers, but keep later pushes in the live snapshot.
   // Fork: a repeated old head and a steer without an acknowledgement can
   // still dispatch. Include them in the batch but never use them to start it.
-  const candidates = sql`select wake.id, newer.created_at, wake.requested_at <= source.finished_at as witness,
+  const candidates = reviewWakeCandidates(issueId, lock, sql`wake.requested_by_actor_type = 'user'
+      and source.status = 'cancelled' and source.error_code = 'github_review_superseded'
+      and source.runtime_mode = 'native' and source.native_issue_id = ${issueId}::uuid
+      and source.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared'
+      and source.result_json->'cancellation' @> '{"expected":true,"source":"control_plane","initiator":{"type":"system"}}'::jsonb`);
+  return sql`select id, siblings from (
+      select candidates.*, count(*) filter (where witness) over () as choices,
+        jsonb_agg(jsonb_build_object('id', id, 'head', head, 'independent', independent)) filter (where live)
+          over (order by created_at, id rows between unbounded preceding and unbounded following) as siblings
+      from (${candidates}) candidates
+    ) reviews where witness and live and independent and case when source.result_json ? 'supersedingReviewWakeId'
+      then id::text = source.result_json->>'supersedingReviewWakeId' else choices = 1 end`;
+}
+
+// Fork: before first dispatch and after a running Stop, the same durable inbound
+// receipts establish the task, requester, conversation generation and pull.
+export function reviewWakeCandidates(issueId: SQL, lock: boolean, sourceCondition: SQL) {
+  return sql`select wake.id, newer.created_at, wake.requested_at <= source.finished_at as witness,
       newer.normalized_event#>>'{githubAutomatic,context,headSha}' as head,
       not (wake.payload ? 'githubSteering') and newer.normalized_event#>>'{githubAutomatic,context,headSha}'
         <> prior.normalized_event#>>'{githubAutomatic,context,headSha}' as independent,
@@ -80,12 +97,9 @@ export function supersedingReviewWakeSql(issueId: SQL, lock = false) {
       and newer.conversation_id = conversation.id and newer.endpoint_id = conversation.endpoint_id
     join ${chatDeliveries} prior on prior.company_id = wake.company_id and prior.id = original.delivery_id
       and prior.conversation_id = conversation.id and prior.endpoint_id = conversation.endpoint_id
-    where source.status = 'cancelled' and source.error_code = 'github_review_superseded'
-      and source.runtime_mode = 'native' and source.native_issue_id = ${issueId}::uuid
-      and source.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared'
-      and source.result_json->'cancellation' @> '{"expected":true,"source":"control_plane","initiator":{"type":"system"}}'::jsonb
+    where ${sourceCondition}
       and original.id = source.wakeup_request_id and original.kind = 'inbound_wakeup' and original.status = 'processed'
-      and wake.company_id = source.company_id and wake.agent_id = source.agent_id and wake.requested_by_actor_type = 'user'
+      and wake.company_id = source.company_id and wake.agent_id = source.agent_id
       and wake.requested_by_actor_id = replacement.payload->>'requestedByActorId'
       and wake.payload->>'issueId' = ${issueId}::text
       and replacement.kind = 'inbound_wakeup'
@@ -98,13 +112,6 @@ export function supersedingReviewWakeSql(issueId: SQL, lock = false) {
       and newer.normalized_event#>>'{githubAutomatic,context,repositoryId}' = prior.normalized_event#>>'{githubAutomatic,context,repositoryId}'
       and newer.normalized_event#>>'{githubAutomatic,context,pullNumber}' = prior.normalized_event#>>'{githubAutomatic,context,pullNumber}'
     ${lock ? sql`order by wake.id for update of wake` : sql``}`;
-  return sql`select id, siblings from (
-      select candidates.*, count(*) filter (where witness) over () as choices,
-        jsonb_agg(jsonb_build_object('id', id, 'head', head, 'independent', independent)) filter (where live)
-          over (order by created_at, id rows between unbounded preceding and unbounded following) as siblings
-      from (${candidates}) candidates
-    ) reviews where witness and live and independent and case when source.result_json ? 'supersedingReviewWakeId'
-      then id::text = source.result_json->>'supersedingReviewWakeId' else choices = 1 end`;
 }
 
 export function interruptionEligibility(input: { now: Date; companyId: SQL; issueId: SQL; sourceRunId: SQL; heldReview?: boolean }) {

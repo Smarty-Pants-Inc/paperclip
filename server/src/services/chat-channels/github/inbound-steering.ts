@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import {
-  agents, agentWakeupRequests, chatActions, chatEndpoints, chatGitHubReviews, heartbeatRuns,
+  agents, agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatGitHubReviews, heartbeatRuns,
   issueAttachments, issueComments, issues, runIdentityContexts, type Db,
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -39,6 +39,13 @@ export async function githubInboundWakeAdmission(db: Db,
     .select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, issue.executionRunId), eq(heartbeatRuns.companyId, issue.companyId),
       eq(heartbeatRuns.runtimeMode, "legacy"),
+      // Fork: a queued automatic review still has the legacy default. Keep
+      // its follow-ups independent until claim can compare the saved heads.
+      sql`not (${heartbeatRuns.status} = 'queued' and ${heartbeatRuns.startedAt} is null and exists (
+        select 1 from ${chatActions} original join ${chatDeliveries} delivery
+          on delivery.company_id = original.company_id and delivery.id = original.delivery_id
+        where original.company_id = ${heartbeatRuns.companyId} and original.id = ${heartbeatRuns.wakeupRequestId}
+          and original.kind = 'inbound_wakeup' and delivery.normalized_event ? 'githubAutomatic'))`,
     )).for("no key update").then(rows => rows[0]));
   const allowRunCoalescing = await legacyRun(db) && !(await hasSteeringReceipt(db, issue));
   return {

@@ -1,8 +1,9 @@
 // Fork: a superseded review may release only an independent, still-current request.
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, companies, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatGitHubReviews, companies, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
-import { supersedingReviewWakeSql } from "./fresh-continuation-eligibility.js";
+import { reviewWakeCandidates, supersedingReviewWakeSql } from "./fresh-continuation-eligibility.js";
 import { readDeferredReviewHead } from "./durable-chat-wakeup.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 
@@ -14,7 +15,7 @@ type Batch = {
 
 export type HeldReviewObservation = { batch: Batch; head: string | null };
 class HeadRequired extends Error {
-  constructor(readonly batch: Batch) { super("The held review needs the current pull request head"); }
+  constructor(readonly batch: Batch, readonly queued = false) { super("The review needs the current pull request head"); }
 }
 
 // Only read the provider once the hold is otherwise ready. Drop the locks
@@ -22,7 +23,16 @@ class HeadRequired extends Error {
 export async function withHeldReviewHead<T>(db: Db, companyId: string, decide: (observed?: HeldReviewObservation) => Promise<T>) {
   try { return await decide(); } catch (error) {
     if (!(error instanceof HeadRequired)) throw error;
-    const head = await readDeferredReviewHead(db, companyId, error.batch.id);
+    let head: string | null;
+    try {
+      head = await readDeferredReviewHead(db, companyId, error.batch.id);
+    } catch (cause) {
+      if (!error.queued) throw cause;
+      // Fork: a refusal for B is not a permanent claim rejection for A.
+      // Without a confirmed replacement leave the decision to the review tools.
+      logger.warn({ requestId: error.batch.id }, "Could not confirm the replacement GitHub review before dispatch");
+      head = null;
+    }
     return decide({ batch: error.batch, head });
   }
 }
@@ -40,6 +50,56 @@ export async function lockHeldReview(tx: Db, scope: Scope, observed?: HeldReview
   if (bound < 0) return null;
   const selected = batch.siblings.slice(bound).find(wake => wake.independent && wake.head === observed.head);
   return selected ? { id: selected.id, siblings: batch.siblings.map(wake => wake.id) } : null;
+}
+
+// Fork: the caller owns the task, original wake and unstarted run. A manual
+// mention has no automatic pull identity; never infer it from a PR thread.
+// Reuse Stop's live-head read outside the locks, then lock the receipts again.
+export async function queuedReviewReplacement(tx: Db,
+  scope: Scope & { issueId: string; agentId: string; wakeId: string; commentId: string },
+  now: Date, observed?: HeldReviewObservation) {
+  const candidates = reviewWakeCandidates(sql`task.id`, true, sql`
+      source.status = 'queued' and source.started_at is null and source.wakeup_request_id = ${scope.wakeId}
+      and original.payload->>'commentId' = ${scope.commentId} and prior.state = 'processed'
+      and wake.requested_by_actor_type in ('user', 'system')
+      and wake.requested_by_actor_type = replacement.payload->>'requestedByActorType'
+      and not (prior.normalized_event ? 'githubManual') and not (newer.normalized_event ? 'githubManual')
+      and not (wake.payload ? 'githubSteering') and wake.run_id is null and wake.status = 'deferred_issue_execution'`);
+  const rows = await tx.execute<Batch["siblings"][number]>(sql`
+    select candidate.id, candidate.head, candidate.independent from ${heartbeatRuns} source
+    join ${issues} task on task.company_id = source.company_id and task.execution_run_id = source.id
+      and task.assignee_agent_id = source.agent_id and task.id = ${scope.issueId}
+    cross join lateral (${candidates}) candidate
+    where source.company_id = ${scope.companyId} and source.id = ${scope.runId} and source.agent_id = ${scope.agentId}
+      and candidate.live and candidate.independent is not null
+    order by candidate.created_at desc, candidate.id desc`);
+  if (!rows.length) return null;
+  const newer = rows.find(row => row.independent);
+  let selected: string | null = null;
+  if (newer) {
+    const batch = { id: newer.id, siblings: [...rows] };
+    if (!observed) throw new HeadRequired(batch, true);
+    // A withdrawal or another push during the read invalidates that decision.
+    if (JSON.stringify(batch) !== JSON.stringify(observed.batch)) return "changed";
+    selected = rows.find(row => row.independent && row.head === observed.head)?.id ?? null;
+    if (!selected) return null;
+  }
+  // Repeated deliveries of the same head need only the original run. For a
+  // replacement, leave exactly its receipt for ordinary inbound authorization.
+  const siblings = rows.map(row => row.id);
+  await separateReviewComments(tx, scope, { id: selected ?? scope.wakeId, siblings }, now);
+  const skipped = siblings.filter(id => id !== selected);
+  if (skipped.length) await tx.update(agentWakeupRequests)
+    .set({ status: "skipped", error: "github_review_superseded", finishedAt: now, updatedAt: now })
+    .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
+      inArray(agentWakeupRequests.id, skipped), eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+  if (selected) skipped.push(scope.wakeId);
+  await tx.update(chatGitHubReviews).set({ state: "superseded", updatedAt: now })
+    .where(and(eq(chatGitHubReviews.companyId, scope.companyId), eq(chatGitHubReviews.issueId, scope.issueId),
+      eq(chatGitHubReviews.state, "queued"), isNull(chatGitHubReviews.assessment),
+      inArray(chatGitHubReviews.deliveryId, tx.select({ id: sql<string>`${chatActions.deliveryId}::text` }).from(chatActions)
+        .where(and(eq(chatActions.companyId, scope.companyId), inArray(chatActions.id, skipped))))));
+  return selected;
 }
 
 // A board message may have joined the deferred review. Its separate coalesced
