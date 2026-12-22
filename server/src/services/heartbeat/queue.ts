@@ -3519,29 +3519,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
         continue;
       }
-      // Fork: a question answer has no comment ID. A receipt parked while
-      // saving must re-enter person admission, not wait for a commit that
-      // a newer run has made impossible. Never overtake another person.
-      if (wake.requestedByActorType === "user" && wake.requestedByActorId && wake.payload?.mutation === "interaction"
-          && wake.idempotencyKey === `question-response:${wake.payload.interactionId}`
-          && ["finalizing_saved_result", "workspace_repair_required"].includes(String(parseObject(wake.payload.executionWait).reason))
-          && await (await import("../superseded-preserved-result.fork.js")).hasOvertakenResultHold(db, wake.companyId, issueIdStr, wake.agentId)) {
-        const [first] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-          eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.agentId, wake.agentId),
-          eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-          eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueIdStr}`,
-          sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`))
-          .orderBy(...wakeDispatchOrder).limit(1);
-        if (first?.id === wake.id) await enqueueWakeup(wake.agentId, {
-          source: wake.source as WakeupOptions["source"], triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
-          reason: "issue_commented", payload: wake.payload, contextSnapshot: parseObject(wake.payload[DEFERRED_WAKE_CONTEXT_KEY]),
-          requestedByActorType: "user", requestedByActorId: wake.requestedByActorId, queuedCommentRequestId: wake.id,
-          idempotencyKey: wake.idempotencyKey, allowRunCoalescing: false,
-        }, wake.id, wake.payload.interactionOrigin).catch(err => {
-          if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
-        });
-        continue;
-      }
+      // Fork: a parked answer can outlive the result it waited for.
+      if (wake.payload?.mutation === "interaction" && await (await import("../superseded-preserved-result.fork.js"))
+        .resumeEarlierSavedAnswer(db, issueIdStr, wake, enqueueWakeup)) continue;
       const releaseSource = `${latest.companyId}:${issueIdStr}:${latest.id}:${latest.sourceVersion}`;
       if (latest.runtimeMode === "native" && releasedNativeSources.has(releaseSource)) continue;
       if (latest.runtimeMode === "legacy") {

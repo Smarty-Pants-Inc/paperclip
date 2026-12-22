@@ -1,11 +1,17 @@
 // Fork: a saved answer behind a newer turn is history, not work to replay.
-import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import {
-  chatConversations, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueAccessGrants,
+  agentWakeupRequests, chatConversations, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueAccessGrants,
   issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, type Db,
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { redactNativeResultText } from "../redaction.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
+import { readObject } from "../lib/objects.js";
+import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
+import type { createHeartbeatQueue } from "./heartbeat/queue.js";
+import type { WakeupOptions } from "./heartbeat/run-preparation.js";
+import { readQueuedInteractionResponse } from "./queued-interaction-response.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { newerResultAttempt } from "./preserved-result-finalization.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -21,8 +27,8 @@ type Source = Pick<typeof heartbeatRuns.$inferSelect,
 
 // Discovery only. A different workspace wait keeps its ordinary resumer.
 // The locked admission must still retire an actual saved result.
-export async function hasOvertakenResultHold(db: Db, companyId: string, issueId: string, agentId: string) {
-  const candidates = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(issueRecoveryActions)
+async function hasOvertakenResultHold(db: Db, companyId: string, issueId: string, agentId: string) {
+  const [oldest] = await db.select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt }).from(issueRecoveryActions)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`))))
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.issueId, issueId),
@@ -31,9 +37,47 @@ export async function hasOvertakenResultHold(db: Db, companyId: string, issueId:
     .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       sql`${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable','native_workspace_sync_out_retry_exhausted')`,
       sql`${issueRecoveryActions.evidence}->'explicitUserContinuation' is null`,
-      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'`));
-  for (const row of candidates) if (await newerResultAttempt(db, companyId, issueId, row)) return true;
-  return false;
+      sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'complete'`))
+    .orderBy(asc(heartbeatRuns.createdAt)).limit(1);
+  return Boolean(oldest && await newerResultAttempt(db, companyId, issueId, oldest));
+}
+
+type Wake = typeof agentWakeupRequests.$inferSelect;
+function waitingAnswer(wake: Wake) {
+  const wait = readObject(wake.payload?.executionWait);
+  return wake.payload?.mutation === "interaction" && wake.payload.interactionStatus === "answered"
+    && wake.idempotencyKey === `question-response:${wake.payload.interactionId}`
+    && (wait?.reason === "finalizing_saved_result" || wait?.reason === "workspace_repair_required");
+}
+
+// Answers have no comment id. Both deferred delivery and Retry use the
+// oldest person's receipt. A later Retry by the same person is retired by
+// ordinary admission; never combine the input or authority of two people.
+export async function resumeEarlierSavedAnswer(db: Db, issueId: string, trigger: Wake,
+  enqueueWakeup: ReturnType<typeof createHeartbeatQueue>["enqueueWakeup"]) {
+  if (trigger.requestedByActorType !== "user" || !trigger.requestedByActorId ||
+      (trigger.reason !== "task_retry" && !waitingAnswer(trigger))) return false;
+  const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
+  const { companyId, agentId } = trigger;
+  const [first] = await db.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`))
+    .orderBy(...wakeDispatchOrder).limit(1);
+  if (!first || !waitingAnswer(first) || first.requestedByActorId !== trigger.requestedByActorId || first.payload?.queuedCommentInterrupt
+      || (trigger.reason !== "task_retry" && trigger.id !== first.id) || !await hasOvertakenResultHold(db, companyId, issueId, agentId)) return false;
+  const answer = await readQueuedInteractionResponse(db, companyId, issueId, first.payload);
+  if (answer?.source.interactionKind !== "ask_user_questions" || answer.toolActionOutcome || answer.comment.authorUserId !== first.requestedByActorId) return false;
+  await enqueueWakeup(agentId, {
+    source: first.source as WakeupOptions["source"], triggerDetail: first.triggerDetail as WakeupOptions["triggerDetail"],
+    reason: "issue_commented", payload: first.payload ?? undefined, contextSnapshot: readObject(first.payload?.[DEFERRED_WAKE_CONTEXT_KEY]) ?? {},
+    requestedByActorType: "user", requestedByActorId: first.requestedByActorId, queuedCommentRequestId: first.id,
+    idempotencyKey: first.idempotencyKey ?? undefined, allowRunCoalescing: false,
+  }, first.id, first.payload?.interactionOrigin).catch(err => {
+    if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
+  });
+  return true;
 }
 
 // The caller locks the task, action, coordinator and source. This proves

@@ -181,12 +181,12 @@ describe("continuing a chat after its saved result was overtaken", () => {
       else await heartbeat.wakeup(agentId, { ...request, payload, contextSnapshot });
       return id;
     }
-    async function answer() {
+    async function answer(resolver: string = userId) {
       const cards = issueThreadInteractionService(db), issue = { id: issueId, companyId };
       const card = await cards.create(issue, { kind: "ask_user_questions", continuationPolicy: "wake_assignee", sourceRunId: a,
         payload: { version: 1, questions: [{ id: "tree", prompt: "Which tree?", selectionMode: "single", required: true,
           options: [{ id: "cedar", label: "Cedar" }, { id: "pine", label: "Pine" }] }] } }, { agentId, runId: a });
-      await cards.answerQuestions(issue, card.id, { answers: [{ questionId: "tree", optionIds: ["cedar"] }] }, { userId });
+      await cards.answerQuestions(issue, card.id, { answers: [{ questionId: "tree", optionIds: ["cedar"] }] }, { userId: resolver });
       const service = questionResponseDeliveryService(db, { heartbeat });
       await service.deliver(card.id);
       await service.deliver(card.id);
@@ -299,6 +299,14 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(run.contextSnapshot?.wakeCommentIds).toEqual([first]);
     const remaining = (await f.wakes()).filter(w => w.status === "deferred_issue_execution");
     expect(remaining).toMatchObject([{ payload: { commentId: second } }]);
+    const releaseFirst = await complete(f, run.id, status);
+    expect((await releaseFirst()).outcome.kind).toBe("promoted");
+    await releaseFirst();
+    expect(await f.successors()).toMatchObject([{ wakeupRequestId: remaining[0]!.id, responsibleUserId: f.userId,
+      contextSnapshot: { wakeCommentIds: [second] } }]);
+  });
+
+  async function complete(f: Awaited<ReturnType<typeof seed>>, runId: string, status: string) {
     // Exercise the production completion drain, not the periodic recovery pass.
     const prep = createHeartbeatRunPreparation(db), state = createHeartbeatRunState(db);
     const release = createReleaseIssueExecution({
@@ -320,14 +328,63 @@ describe("continuing a chat after its saved result was overtaken", () => {
       },
     });
     await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: f.issueId, nativePhase: "committed",
-      startedAt: new Date(), finishedAt: new Date(), status }).where(eq(heartbeatRuns.id, run.id));
-    await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: run.id, phase: "committed" });
-    await db.update(issues).set({ status: "in_progress", executionRunId: run.id }).where(eq(issues.id, f.issueId));
-    const releaseFirst = () => release({ companyId: f.companyId, runId: run.id, now: new Date() });
-    expect((await releaseFirst()).outcome.kind).toBe("promoted");
-    await releaseFirst();
-    expect(await f.successors()).toMatchObject([{ wakeupRequestId: remaining[0]!.id, responsibleUserId: f.userId,
-      contextSnapshot: { wakeCommentIds: [second] } }]);
+      startedAt: new Date(), finishedAt: new Date(), status }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId, phase: "committed" });
+    await db.update(issues).set({ status: "in_progress", executionRunId: runId }).where(eq(issues.id, f.issueId));
+    return () => release({ companyId: f.companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+  }
+
+  it.each(["success", "setup failure"])("takes the earlier answer before the person's two Retry presses: %s", async outcome => {
+    const f = await seed({ missing: true, busy: true, shared: true });
+    // Ordinary questions from before the interrupted turn are historical.
+    const earlier = await f.comment("The original request after the older questions");
+    await db.update(issueComments).set({ createdAt: new Date(Date.now() - 59.5 * 60_000) }).where(eq(issueComments.id, earlier));
+    const answer = await f.answer();
+    await f.retry(); await f.retry();
+    expect(await f.successors()).toHaveLength(0);
+    expect((await f.wakes()).map(w => w.status)).toEqual(["deferred_issue_execution", "deferred_issue_execution", "coalesced"]);
+    await db.update(workspaceOperations).set({ status: "succeeded" }).where(eq(workspaceOperations.id, f.source.operationId));
+    // The old writer used the same wait label on both receipts before the save was verified.
+    await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000),
+      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait,reason}', '"finalizing_saved_result"'::jsonb)`
+    }).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+    await f.sweep();
+    const next = await expectOne(f);
+    expect(next.contextSnapshot).toMatchObject({ interactionId: answer, interactionStatus: "answered" });
+    if (outcome === "setup failure") {
+      await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "native", nativeIssueId: f.issueId,
+        executionStage: "preparing", errorCode: "setup_failed", startedAt: new Date(), finishedAt: new Date(),
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, next.id));
+      await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: next.id,
+        phase: "terminal_failure", failureCode: "setup_failed" });
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issueId));
+      const again = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: f.userId,
+        actorSource: "session", idempotencyKey: randomUUID(), observedRunId: next.id });
+      expect(again.accepted).toBe(true);
+      expect((await f.wakes()).find(w => w.id === again.requestId)?.payload?.taskRetry).toMatchObject({ sourceRunId: next.id });
+      return;
+    }
+    const release = await complete(f, next.id, "succeeded");
+    await release(); await f.sweep();
+    expect(await f.successors()).toHaveLength(0);
+    expect((await f.wakes()).filter(w => w.status === "deferred_issue_execution")).toHaveLength(0);
+  });
+
+  it("does not fold another person's earlier answer into Retry", async () => {
+    const f = await seed({ task: true, missing: true });
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "Another member", email: `${other}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: other, membershipRole: "member", status: "active" });
+    const answer = await f.answer(other);
+    await f.retry();
+    expect(await f.successors()).toHaveLength(0);
+    await db.update(workspaceOperations).set({ status: "succeeded" }).where(eq(workspaceOperations.id, f.source.operationId));
+    await f.sweep();
+    const next = await expectOne(f);
+    expect(next.contextSnapshot?.wakeReason).toBe("task_retry");
+    expect(next.contextSnapshot?.interactionId).not.toBe(answer);
+    expect((await f.wakes()).find(w => w.payload?.interactionId === answer)).toMatchObject({
+      requestedByActorId: other, runId: null, status: "deferred_issue_execution" });
   });
 
   it.each(["answer", "Retry"])("releases a parked %s after its missing receipt arrives", async kind => {
