@@ -401,7 +401,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, heartbeat, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, runs, drain, wake, say, model,
+  return { db, heartbeat, pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, runs, drain, wake, say, model,
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,

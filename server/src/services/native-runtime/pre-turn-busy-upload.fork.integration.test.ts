@@ -6,8 +6,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { issueRoutes } from "../../routes/issues.js";
+import { errorHandler } from "../../middleware/index.js";
+import { createStorageService } from "../../storage/service.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -156,6 +162,80 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     }
     await expectSameConversation(first);
   }, 180_000);
+
+  boxIt.each(["upload without input", "upload and comment", "upload and Retry", "upload without a copy and comment",
+    "upload without a copy and without input", "sign-in and comment", "sign-in and Retry"] as const)(
+    "file recovery runs first during the wait: %s", async shape => {
+    const first = await firstTurn();
+    const box = [...t.boxes.keys()][0];
+    let refused = false;
+    if (shape.startsWith("upload")) t.provider.refuse = ({ direction, to }) =>
+      direction === "in" && to.includes("/sessions/") && !refused && (refused = true);
+    else t.provider.answers = () => false;
+    await t.say(WORDS, { refreshTools: true });
+    const failed = (await t.drain())[1]!;
+    expect(failed.status).toBe("failed");
+    expect(await t.heard(WORDS)).toBe(0);
+    t.provider.answers = () => true;
+    const unavailable = shape.includes("without a copy");
+    if (unavailable) await t.db.update(nativeHarnessBackups).set({ status: "superseded" })
+      .where(eq(nativeHarnessBackups.issueId, t.issueId));
+    const more = "Check the next month too.";
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] };
+      next();
+    });
+    const storage = createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http")));
+    app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
+    app.use(errorHandler);
+    const retry = shape.endsWith("Retry");
+    if (!shape.endsWith("without input")) {
+      const res = await request(app).post(`/api/issues/${t.issueId}/${retry ? "retry" : "comments"}`)
+        .send(retry ? { observedRunId: failed.id, idempotencyKey: randomUUID() } : { body: more });
+      expect(res.status, res.body.error).toBeLessThan(300);
+      await expect.poll(async () => (await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId)))
+        .some(w => retry ? w.reason === "task_retry" : w.payload?.commentId === res.body.id)).toBe(true);
+    }
+    await t.drain();
+    const { environmentRuntimeService } = await import("../environment-runtime.js");
+    const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
+    const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    // Let the file worker run on each side of the interruption's hand-off.
+    for (const minute of [2, 5, 12, 32]) {
+      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(sql`${nativeRunFinalizations.runId} = ${failed.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+      await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
+      const now = new Date(Date.now() + minute * 60_000);
+      await settleUnrecoverableExecutions(t.db, now);
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      await t.db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 120_000) })
+        .where(sql`${agentWakeupRequests.agentId} = ${t.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+      await t.heartbeat.reconcileStrandedAssignedIssues();
+      await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+      await t.heartbeat.promoteDueScheduledRetries(now);
+      const runs = await t.drain();
+      if (runs.length > 2) break;
+    }
+    if (unavailable) {
+      const last = (await t.runs()).at(-1)!;
+      expect(last.status, last.error ?? "no replacement").toBe("succeeded");
+      expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
+      expect(await t.heard(WORDS)).toBe(1);
+      const notices = await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
+        and ${issueComments.metadata}->>'sourceRunId' = ${last.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`);
+      expect(notices.map(n => n.body)).toEqual([expect.stringContaining("last turn couldn't be saved")]);
+    } else await expectSameConversation(first);
+    expect(t.boxes.has(box!)).toBe(true);
+    expect(t.boxes.size).toBe(shape.startsWith("upload") ? 2 : 1);
+    expect(await t.answerCount()).toBe(2);
+    if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
+  }, 300_000);
 
   function wordPath(run: Awaited<ReturnType<typeof firstTurn>>) {
     const path = run.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };

@@ -51,7 +51,7 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
-import { readFreshWorkspaceReadiness, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, retiredOpeningLostCopy, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -3690,11 +3690,12 @@ export function heartbeatService(
         sourceWorkspaceConfig,
       } = workspaceSelection;
       let nativeChatExpectedCwd = selectedNativeChatExpectedCwd;
-      // Fork: re-prepare only after acquisition proved the bounded handoff.
-      // Never copy the old session into a replacement without its last turn.
-      if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId &&
-          preparedWorkspace.activeEnvironmentLease && await replacedUnsavedWriter(db, preparedWorkspace.activeEnvironmentLease.lease,
-            agent.id, parseObject(context.preTurnRetrySession))) {
+      // Fork: re-prepare only after acquisition proved the bounded handoff
+      // or a stopped opening has neither its box nor its writer's copy.
+      const acquired = preparedWorkspace.activeEnvironmentLease?.lease;
+      if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired &&
+          (await replacedUnsavedWriter(db, acquired, agent.id, parseObject(context.preTurnRetrySession)) ||
+           await retiredOpeningLostCopy(db, run, acquired, parseObject(context.preTurnRetrySession), context.previousRunId))) {
         delete context.preTurnRetrySession;
         context.forceFreshSession = true;
         context.unsavedOwnerHandoffRunId = run.id;
