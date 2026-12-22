@@ -159,6 +159,8 @@ const RUNNER_BOOTSTRAP_TICKET_TTL_MS = 60_000;
 // Fork: the ticket of a Runner launched now. Its controller may have to wait 120 s to reach it (runner-prp-outbound).
 const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
+/** Fork: the wait for the run.attach that reopens a saved Codex conversation on a cold Runner, as long as Pi's. */
+const CODEX_COLD_REOPEN_TIMEOUT_MS = 60_000;
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
 // Bounds the one in-place restart after a runner settles an earlier attempt's suspend.
 const CARRIED_SUSPEND_RESTART_GRACE_MS = 30_000;
@@ -9006,10 +9008,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const admissionDeadline = this.#sourceAttachmentDeadline === null
       ? this.#coldAdmissionDeadline(adoptedRunner === undefined)
       : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
+    // Fork: a cold Codex reopens its conversation inside run.attach, and the Runner itself waits 30 s for each answer. The
+    // plain 30 s wait ended first, so the Runner's own report never came. Only the command that reopens gets the longer wait.
+    const attachDeadline = admissionDeadline ?? (provider === "codex" && adoptedRunner === undefined
+      ? this.#waitNow() + CODEX_COLD_REOPEN_TIMEOUT_MS : undefined);
     if (runAttachment) {
       await measureResumeStep("runner.resume.attach_command", async () => {
         try {
-          await this.#waitCommand("run.attach", runAttachment.commandId, admissionDeadline, true);
+          await this.#waitCommand("run.attach", runAttachment.commandId, attachDeadline, true);
         } catch (error) {
           // A restart can cut off this run's own attachment after the runner
           // journaled it. The restored runner settles it as
@@ -9020,7 +9026,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           if (!reattachment) throw error;
           const retry = core.queueCommand("run.attach", reattachment, undefined, true);
           freshlyQueuedRunAttachId = retry.commandId;
-          await this.#waitCommand("run.attach", retry.commandId, admissionDeadline, true);
+          await this.#waitCommand("run.attach", retry.commandId, attachDeadline, true);
         }
       });
     }
