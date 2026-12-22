@@ -171,6 +171,7 @@ export class PaperclipRunnerSemanticAuthority {
                   workMode: context.issue.workMode, parentId: context.issue.parentId,
                   projectId: context.issue.projectId, goalId: context.issue.goalId,
                   executionRunId: context.issue.executionRunId,
+                  visibility: context.issue.visibility, originKind: context.issue.originKind,
                 },
                 run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
             });
