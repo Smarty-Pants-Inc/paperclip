@@ -67,12 +67,12 @@ export function withoutSenderCredential<T extends object>(comment: T): T {
 }
 
 const MAY_ANSWER: ReadonlySet<string> = new Set<MessageCredential>([
-  "session", "cloud_tenant", "cloud_support", "local_implicit", "board_key",
+  "session", "cloud_tenant", "local_implicit", "board_key",
 ]);
 
 /**
- * Whether the sign-in that sent the message could itself answer the person's cards and approvals. An assistant
- * connection has no tool for it, and a limited board key is refused by the answer routes.
+ * Whether this sign-in can speak for the person. A support login is not the person, an assistant connection
+ * cannot answer cards or approvals, and the answer routes refuse a limited board key.
  */
 export function credentialMayAnswer(credential: string | null | undefined): boolean {
   return Boolean(credential && MAY_ANSWER.has(credential));

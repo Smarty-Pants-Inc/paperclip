@@ -40,7 +40,7 @@ import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "../routes/public-mcp.js";
 import { createMcpApiDispatch, createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
 import { createPublicMcpOAuth } from "../services/public-mcp/oauth.js";
-import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", () => {
   const ctx = useEmbeddedPostgres("owner-message-credential-");
@@ -239,6 +239,41 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     expect(await tries(w, byKey.asSP)).toEqual(answered);
     await byKey.end();
     expect(await marks(w)).toEqual(["session", "board_key"]);
+  }, 120_000);
+
+  /** Send a comment as the board actor the server identified; the route, not the fixture, marks the message. */
+  async function boardMessage(w: World, source: "cloud_tenant" | "local_implicit", supportSession = false) {
+    const actor = { type: "board" as const, source, supportSession, userId: w.P, companyIds: [w.companyId],
+      memberships: [{ companyId: w.companyId, membershipRole: "owner", status: "active" }], isInstanceAdmin: false };
+    const board = routeApp(ctx.db, actor, primaryConversationWriteGate as never, issueRoutes as never);
+    await ok(request(board).post(`/api/issues/${w.chat}/comments`)
+      .send({ body: "Please answer what waits for me.", clientRequestId: randomUUID() }));
+    return turn(w);
+  }
+
+  it("a support login starts the turn but cannot authorize card or approval answers or an Inbox read", async () => {
+    const w = await world();
+    const started = await boardMessage(w, "cloud_tenant", true);
+    try {
+      expect(await marks(w)).toEqual(["cloud_support"]);
+      expect(await tries(w, started.asSP)).toEqual({ ...LIMITED, inbox: 403 });
+      const x = await asks(w);
+      const refusal = await started.asSP("post", `/issues/${x.task}/interactions/${x.card}/accept`).send({});
+      expect(refusal.body.error).toContain("support login");
+    } finally {
+      await started.end();
+    }
+  }, 120_000);
+
+  it.each(["cloud_tenant", "local_implicit"] as const)("the person's own %s message still counts", async source => {
+    const w = await world();
+    const started = await boardMessage(w, source);
+    try {
+      expect(await marks(w)).toEqual([source]);
+      expect(await tries(w, started.asSP)).toEqual(answered);
+    } finally {
+      await started.end();
+    }
   }, 120_000);
 
   it("a message from an assistant the person connected starts a turn, but gives the agent nothing of theirs", async () => {

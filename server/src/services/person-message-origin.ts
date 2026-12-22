@@ -24,7 +24,7 @@ import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-autho
  * or a server-linked retry of that run carried the same accepted identity.
  *
  * Added here:
- * - every message was sent by a sign-in that could itself give the person's answer, by the mark the server saved on it
+ * - every message came from the person's own sign-in with authority to answer, by the mark the server saved on it
  *   (message-credential.ts); a message with no mark does not count;
  * - nothing else joined the run: every other wake request with this run's id is the same person's own chat message
  *   in the same chat, written by them;
@@ -56,8 +56,9 @@ const ORIGIN_MESSAGES: Record<PersonMessageOriginCode, string> = {
     + "continuation, an assignment, another agent's comment, or a task that is not their chat).",
   origin_mixed: "The person's message was joined in this run by input the person did not write.",
   origin_limited_credential:
-    "A connected assistant or a board key with limited rights wrote a message in this turn, not the person, so this turn "
-    + "cannot answer for them. Finish the turn, and ask the person to write in this chat after it, or to answer on the card.",
+    "A connected assistant or a board key with limited rights wrote a message in this turn, not the person, "
+    + "or someone used a support login. This turn cannot answer for the person. Finish the turn, and ask the person "
+    + "to write in this chat after it, or to answer on the card.",
   origin_steered:
     "A message arrived while this turn was running, so this turn cannot answer for the person. Finish the turn, and ask "
     + "the person to write again after it, or to answer on the card. An answer sent during this turn does not help.",
