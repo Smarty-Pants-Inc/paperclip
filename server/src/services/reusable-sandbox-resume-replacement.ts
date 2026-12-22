@@ -1,10 +1,11 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { type EnvironmentRetryScope, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
-import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
@@ -196,13 +197,33 @@ export async function reusableSandboxReplacementPlan(input: {
   if (!snapshot) return null;
 
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
-  if ((input.adapterType === "paperclip_runner" || scope?.adapterType === "paperclip_runner")
-    && !await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
-      stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId })) {
+  if (input.adapterType !== "paperclip_runner" && scope?.adapterType !== "paperclip_runner") return "retire";
+  const verified = await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
+    stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId });
+  // Fork: a committed task result does not save a warm Pi thread. A previous
+  // turn's stamp can survive the handoff. Resume this box to finish the save
+  // unless the current publication belongs to the very writer being retired.
+  if (input.unretiredOwnerRunId) {
+    const [owner] = await db.select({ session: heartbeatRuns.nativeSessionId, runner: heartbeatRuns.runnerInstanceId,
+      issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, input.unretiredOwnerRunId),
+      eq(heartbeatRuns.driverKind, "pi_rpc"), sql`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'providerSessionId' is not null`));
+    if (owner) {
+      const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId);
+      if (!verified || !stamp || stamp.normalizedSessionId !== owner.session || stamp.runnerInstanceId !== owner.runner ||
+          !owner.issueId || owner.issueId !== lease.issueId) return null;
+      const [publication] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+        eq(nativeHarnessBackups.companyId, lease.companyId), eq(nativeHarnessBackups.issueId, owner.issueId),
+        eq(nativeHarnessBackups.runId, input.unretiredOwnerRunId), eq(nativeHarnessBackups.status, "current"),
+        eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.manifestSha256, stamp.manifestSha256)));
+      if (!publication) return null;
+    }
+  }
+  if (!verified) {
     if (input.providerCannotStart === true) return "keep";
     // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the
     // backup can never appear and every attempt resumed this sandbox into the same failure (#22613). When that owner's
-    // result is committed, its last turn is saved; the sandbox is KEPT (never destroyed, so its Runner state stays for
+    // result is committed and no Pi checkpoint needs this box, the sandbox is KEPT (never destroyed, so its Runner state stays for
     // collection) and the run starts on a fresh one restored from the committed workspace snapshot.
     if (input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) return "keep";
     return null;

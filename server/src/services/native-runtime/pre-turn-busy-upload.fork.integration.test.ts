@@ -17,13 +17,14 @@ const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn", () => {
+  const idleRetryMs = warmIdleCloseRetryTiming.retryMs;
+  let t: Task;
+  // The server runs teardown hooks in order. Close the warm owner while its database is still open.
+  afterEach(async () => { warmIdleCloseRetryTiming.retryMs = idleRetryMs; await t?.close(); });
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  const idleRetryMs = warmIdleCloseRetryTiming.retryMs;
-  let t: Task;
   beforeEach(async () => { if (boxSupported) t = await refusingSandboxTask(fixture); });
-  afterEach(async () => { warmIdleCloseRetryTiming.retryMs = idleRetryMs; await t?.close(); });
 
   /** One finished turn, its session held warm and its conversation saved. */
   async function firstTurn() {
@@ -152,8 +153,19 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const refused = (await t.runs())[2]!;
     expect(refused).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
       resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+    if (times > 1) {
+      // The early orphan sweep must not stop the owner's only copy. Let the
+      // recorded release retry become due without waiting out its backoff.
+      await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+      const due = await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
+        '{releaseDeferral,retryAt}', to_jsonb(now() - interval '1 second'))` })
+        .where(sql`${environmentLeases.heartbeatRunId} = ${refused.id} and ${environmentLeases.status} = 'active'
+          and ${environmentLeases.metadata} ? 'warmCloseOwed' and ${environmentLeases.metadata} ? 'releaseDeferral'`)
+        .returning({ id: environmentLeases.id });
+      expect(due).toHaveLength(1);
+    }
     await expect.poll(async () => (await pass()).id !== refused.id && (await t.runs()).at(-1)!.status, { timeout: 30_000, interval: 500 })
-      .toBe("succeeded").catch(() => undefined); // told in full below
+      .toBe("succeeded");
     expect(t.boxes.has(box!), "the box with the unsaved turn is still there").toBe(true);
     await expectSameConversation(first, [0, 1, 2]);
   }, 180_000);
