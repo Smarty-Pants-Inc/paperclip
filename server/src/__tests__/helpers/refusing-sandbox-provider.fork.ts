@@ -224,7 +224,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
-    answers: () => boolean } = { refuse: () => false, answers: () => true };
+    answers: () => boolean;
+    resume?: () => "expired" | "refused" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -298,6 +299,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentResumeLease") {
       boxOf(id);
+      const unavailable = provider.resume?.();
+      if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
+      if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       return { providerLeaseId: id, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentReleaseLease") return undefined;

@@ -121,10 +121,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 180_000);
 
-  boxIt.each([
-    ["refused at once", 1, 0], ["refused at once", 2, 0], ["refused at once", 6, 0],
-    ["held for twenty seconds and then refused", 1, UNREACHABLE_MS], ["held for twenty seconds and then refused", 2, UNREACHABLE_MS],
-  ])("keeps a newest turn that was never saved when the download that puts its session away is %s, %i time(s)", async (_how, times, heldMs) => {
+  async function unsavedWarmTurn() {
     const first = await firstTurn();
     // The second turn is the conversation's newest, and its save is refused: only its own box holds it.
     const isSave = ({ direction, to }: { direction: string; to: string }) => direction === "out" && to.includes("/failover-backups/");
@@ -138,9 +135,38 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       .where(eq(nativeHarnessBackups.issueId, t.issueId));
     expect(await saves(), "only the first turn is saved").toEqual([{ runId: first.id, status: "current" }]);
     const [box] = t.boxes.keys();
-
     // The server's periodic pass comes before the idle owner tries to save again, as it may at any refusal.
     warmIdleCloseRetryTiming.retryMs = 10 * 60_000;
+    return { first, second, box, isSave };
+  }
+
+  boxIt.each(["expired", "refused"] as const)("does not replace a marked box using an older save when resume is %s", async mode => {
+    const { box, second } = await unsavedWarmTurn();
+    await t.say(WORDS, { refreshTools: true });
+    const refused = (await t.drain())[2]!;
+    expect(refused).toMatchObject({ status: "failed", resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+    // Even after the bounded warm hold, the stopped disk is the only copy.
+    const since = new Date(Date.now() - WARM_CLOSE_HOLD_MS).toISOString();
+    const [marked] = await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
+      '{warmCloseOwed,since}', to_jsonb(${since}::text))` }).where(eq(environmentLeases.heartbeatRunId, refused.id)).returning();
+    expect(marked?.metadata?.replaceBeforeReuse).toMatchObject({ predecessorRunId: second.id });
+    expect(marked?.metadata?.nativeHarnessBackup).toBeDefined();
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    let calls = 0;
+    t.provider.resume = () => { calls++; return mode; };
+    await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60 * 60_000));
+    await t.drain();
+    expect(calls).toBeGreaterThan(0);
+    expect([...t.boxes.keys()]).toEqual([box]);
+    expect(await t.heard(WORDS)).toBe(0);
+  }, 120_000);
+
+  boxIt.each([
+    ["refused at once", 1, 0], ["refused at once", 2, 0], ["refused at once", 6, 0],
+    ["held for twenty seconds and then refused", 1, UNREACHABLE_MS], ["held for twenty seconds and then refused", 2, UNREACHABLE_MS],
+  ])("keeps a newest turn that was never saved when the download that puts its session away is %s, %i time(s)", async (_how, times, heldMs) => {
+    const { first, box, isSave } = await unsavedWarmTurn();
     let refusals = 0;
     t.provider.refuse = async transfer => {
       if (!isSave(transfer) || ++refusals > times) return false;
