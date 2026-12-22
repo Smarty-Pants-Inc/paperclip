@@ -144,4 +144,25 @@ suite("a board re-block stops a pending fresh continuation", () => {
     expect(continuation[0]).toMatchObject({ status: "succeeded" });
     expect(await task(seed.issueId)).toMatchObject({ status: "in_progress", unblockDescriptor: null });
   }, 60_000);
+
+  it("a board-held recovery action refuses the continuation stamp that released it", async () => {
+    const seed = await seedUnfinishedRun();
+    await releaseFreshContinuation(seed);
+    await deliverQueuedContinuation();
+    // The action is handed to the board (for example a provider-switch hold) while the
+    // task still carries the exact status decision the continuation stamp recorded.
+    await db.update(issueRecoveryActions).set({ ownerType: "board", status: "active", outcome: null, resolvedAt: null })
+      .where(eq(issueRecoveryActions.id, seed.actionId));
+    const worker = heartbeatService(db);
+    resetProcessRunAdmissionForTests();
+    try {
+      await worker.resumeQueuedRunsForAgent(companyId, agentId);
+      await worker.drainActiveRunExecutions();
+    } finally {
+      closeProcessRunAdmission();
+    }
+    expect(await task(seed.issueId)).toMatchObject({ status: "todo", unblockDescriptor: null });
+    const attempts = (await runsOf(seed.issueId)).filter(run => run.id !== seed.runId);
+    expect(attempts.filter(run => run.status !== "cancelled")).toEqual([]);
+  }, 60_000);
 });

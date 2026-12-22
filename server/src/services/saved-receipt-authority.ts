@@ -125,7 +125,20 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     const pressed = parseObject(run.resultJson.personStop).requestedAt;
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
   }
-  if (decision.kind === "continuation") return task.status !== "blocked";
+  if (decision.kind === "continuation") {
+    if (task.status === "blocked") return false;
+    if (decision.recoveryActionId) {
+      // A board-owned (provider-switch or other) hold on the action that released
+      // this continuation supersedes its status-decision stamp. The stamp alone
+      // must not let the run continue past a hold that now owns the task.
+      const [hold] = await tx.select({ status: issueRecoveryActions.status, ownerType: issueRecoveryActions.ownerType,
+        delivery: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationDelivery'` })
+        .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, task.companyId),
+          sql`${issueRecoveryActions.id}::text = ${decision.recoveryActionId}`)).limit(1);
+      if (hold && (hold.ownerType === "board" || ["active", "escalated"].includes(hold.status) || hold.delivery === "invalidated")) return false;
+    }
+    return true;
+  }
   if (decision.kind === "dependency") {
     const { listIssueDependencyReadinessMap } = await import("./issues.js");
     return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
