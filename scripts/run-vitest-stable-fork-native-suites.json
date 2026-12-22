@@ -27,6 +27,8 @@
   "server/src/__tests__/policy-refusal-comment.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-session.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-authority-epoch-archive.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-same-epoch-archive.fork.integration.test.ts",
   "server/src/services/native-runtime/native-failed-first-run-session-continuity.fork.integration.test.ts",
   "server/src/services/native-runtime/native-retired-runner-reattach.integration.test.ts",
   "server/src/services/native-runtime/remote-runner-monitor-reconnect.fork.integration.test.ts",
