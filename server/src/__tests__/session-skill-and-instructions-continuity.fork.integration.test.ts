@@ -48,6 +48,14 @@ import {
 } from "../services/heartbeat/workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
+// These cases hold the rule from before conversation-keep-rule.fork.ts and its exact-match comparisons, which its switch gives back.
+const keepRuleSwitch = vi.hoisted(() => {
+  const name = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE", before = process.env[name];
+  process.env[name] = "off";
+  return { name, before };
+});
+afterAll(() => { if (keepRuleSwitch.before === undefined) delete process.env[keepRuleSwitch.name]; else process.env[keepRuleSwitch.name] = keepRuleSwitch.before; });
+
 const postgresSupport = await getEmbeddedPostgresTestSupport();
 const describePostgres = postgresSupport.supported ? describe : describe.skip;
 if (!postgresSupport.supported) {

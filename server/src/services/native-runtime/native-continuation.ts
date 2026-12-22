@@ -98,7 +98,11 @@ export function buildNativeContinuationPrompt(input: {
   // only this turn's connection notices, never the standing instructions.
   const connectionNotices = asString(parseObject(rawWake.connectionInstructions).text, "").trim();
   const held = rawWake.tasksHeldByOtherRuns;
+  // Fork: what changed in the settings since the session's last turn, said once. It never costs the compact turn: the
+  // full framing would give the session its whole history, messages it has already answered among them.
+  const settingsChangeNotice = asString(rawWake.settingsChangeNotice, "").trim();
   const events = {
+    ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
     ...(typeof held === "string" ? { tasksHeldByOtherRuns: { state: "active", advisory: held } }
