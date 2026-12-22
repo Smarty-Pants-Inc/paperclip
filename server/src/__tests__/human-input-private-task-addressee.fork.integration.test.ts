@@ -207,6 +207,34 @@ describe.skipIf(!support.supported)("a card an agent addresses to a person", () 
     expect(await g.reads(g.stranger, task.id)).toBe(404);
   });
 
+  it.each([["private", "tool"], ["private", "route"], ["ordinary", "tool"], ["ordinary", "route"]] as const)(
+    "an instance admin who belongs to another company only can't be named (%s task, by the %s), since they could never answer", async (kind, way) => {
+      const g = await garden();
+      const other = await garden();
+      const task = kind === "private" ? (await g.privateTask("task")).task : await g.newTask({});
+      const ask = await g.work(task.id);
+      const membership = and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, g.stranger));
+      const before = await g.grants();
+      for (const leaves of ["was never a member", "left"] as const) {
+        const mine = and(membership, eq(companyMemberships.companyId, g.companyId));
+        if (leaves === "left") await g.db.insert(companyMemberships).values({ companyId: g.companyId, principalType: "user", principalId: g.stranger, membershipRole: "owner", status: "archived" });
+        else await g.db.delete(companyMemberships).where(mine);
+        expect((await g.db.select().from(companyMemberships).where(and(membership, eq(companyMemberships.companyId, other.companyId))))).toHaveLength(1);
+        await g.db.insert(instanceUserRoles).values({ userId: g.stranger, role: "instance_admin" });
+        try {
+          expect(await g.reads(g.stranger, task.id), "their own page").toBe(404);
+          const { card, refusal } = await ask(way, g.stranger, "questions", `plant-${leaves}`);
+          expect(card, leaves).toBeUndefined();
+          expect(refusal).toContain("interaction_addressee_user_unavailable");
+          expect(refusal).toContain("not an active member of this company");
+        } finally {
+          await g.db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, g.stranger));
+        }
+      }
+      expect(await g.cards(task.id)).toEqual([]);
+      expect(await g.grants()).toEqual(before);
+    });
+
   it("the same call works once the owner shares the task, and is refused again after the share is taken back", async () => {
     const g = await garden();
     const { task } = await g.privateTask("task");

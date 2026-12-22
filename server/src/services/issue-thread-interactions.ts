@@ -53,6 +53,7 @@ import {
   channels,
   chatVoiceSessions,
   authUsers,
+  companyMemberships, // Fork: an addressee is a member here.
   companySecretProposals,
   companies,
   documents,
@@ -1087,8 +1088,20 @@ async function assertAgentNamedAddresseeAllowed(
   userId: string,
 ) {
   await assertInteractionAddresseeUserAvailable(tx, issue, issueRow, userId);
+  const actor = interactionAddresseeActor(userId);
+  // Every page and answer route lets a signed-in person into their own companies only, an instance admin too, while the
+  // decisions here allow an instance admin everywhere. A card for one from another company could never be answered.
+  if (actor.source !== "local_implicit") {
+    const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, issue.companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
+    if (!member) {
+      throw unprocessable("The person in addresseeUserId is not an active member of this company, so they could never answer. No card was made.",
+        { code: "interaction_addressee_user_unavailable" });
+    }
+  }
   const read = await authorizationService(tx).decide({
-    actor: interactionAddresseeActor(userId),
+    actor,
     action: "issue:read",
     resource: { type: "issue", companyId: issue.companyId, issueId: issue.id },
   });
