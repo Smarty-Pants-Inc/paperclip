@@ -15,7 +15,7 @@ import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.j
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -1718,10 +1718,18 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
       // A park can still cancel a removal before or after retry promotion.
       // Keep incoming work on its own deliverable receipt instead.
-      if ((current.status === "scheduled_retry" || current.status === "queued") &&
-          (savedDecision(current) ||
-            (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed"))) return null;
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
+      if (current.status === "scheduled_retry" || current.status === "queued") {
+        if (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed") return null;
+        const decision = savedDecision(current);
+        if (decision) {
+          // Fork: a message can join a queued restart, not replace its authority.
+          // Session preparation still checks all authors before opening a thread.
+          if (current.status !== "queued" || decision.kind !== "continuation" || !commentIds.length ||
+              !await savedRunCurrent(tx, current, "claim")) return null;
+          input.mergedContextSnapshot.freshContinuationDecision = decision;
+        }
+      }
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
       // wake is saved behind the run instead.
