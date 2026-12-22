@@ -95,7 +95,14 @@ async function startReader(userId: string, env: Record<string, string>) {
   const { apiUrl } = await answer(api) as { apiUrl: string };
   api.send({ signIn: userId });
   const { cookie } = await answer(api) as { cookie: string };
-  return { apiUrl, cookie };
+  return { apiUrl, cookie, close: () => stopReader(api) };
+}
+
+async function stopReader(api: ChildProcess) {
+  if (api.exitCode !== null || api.signalCode !== null) return;
+  const exited = once(api, "exit");
+  api.send("close");
+  await exited;
 }
 
 beforeAll(async () => {
@@ -105,15 +112,10 @@ beforeAll(async () => {
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner" });
   reader = await startReader(person, {});
   otherReader = await startReader(randomUUID(), off);
-}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+}, 3 * EMBEDDED_POSTGRES_TEST_TIMEOUT_MS); // One startup budget each for PostgreSQL and the two API processes.
 
 afterAll(async () => {
-  for (const api of readers) {
-    if (api.exitCode !== null || api.signalCode !== null) continue;
-    const exited = once(api, "exit");
-    api.send("close");
-    await exited;
-  }
+  for (const api of readers) await stopReader(api);
   await db?.$client.end({ timeout: 0 });
   await database?.cleanup();
   await door.close();
@@ -387,6 +389,79 @@ async function closedRun() {
 const runEvents = (runId: string) => db.select().from(heartbeatRunEvents)
   .where(eq(heartbeatRunEvents.runId, runId)).orderBy(heartbeatRunEvents.seq);
 const reopenings = async (runId: string) => (await runEvents(runId)).filter(row => row.payload?.reason === "native_log_reopened");
+
+/** The earlier head format did not store a source cursor. The records and the seal are identical. */
+async function withoutCursor() {
+  const run = await closedRun();
+  const { key } = objects.publications(run.runId).at(-1)!;
+  const url = `${objects.endpoint}/${BUCKET}/${key}`;
+  const head = await (await fetch(url)).json() as Record<string, unknown>;
+  expect(head.sourceCursor).toBeGreaterThan(0);
+  delete head.sourceCursor;
+  expect((await fetch(url, { method: "PUT", body: JSON.stringify(head) })).ok).toBe(true);
+  return run;
+}
+
+it("checks a whole log without a cursor only once, even across readers and a restart", async () => {
+  const { runId } = await withoutCursor();
+  // Warm one process with a non-final page before the other process verifies the old log.
+  const { apiUrl, cookie } = reader;
+  const page = await fetch(`${apiUrl}/api/heartbeat-runs/${runId}/log?offset=0&limitBytes=64`, { headers: { cookie, origin: apiUrl } });
+  expect((await page.json() as { nextOffset?: number }).nextOffset).toBeGreaterThan(0);
+  const peer = await startReader(randomUUID(), {});
+  const first = await ended(runId, peer);
+  await peer.close();
+  expect(first.events).toEqual([1]);
+  const writes = objects.writes(runId), rows = await runEvents(runId);
+  const fresh = await startReader(randomUUID(), {});
+  try {
+    for (const api of [reader, fresh, reader]) expect((await ended(runId, api)).content).toBe(first.content);
+  } finally { await fresh.close(); }
+  expect(await reopenings(runId)).toHaveLength(1);
+  expect(objects.writes(runId)).toBe(writes);
+  expect(await runEvents(runId)).toEqual(rows);
+}, 120_000 + 2 * EMBEDDED_POSTGRES_TEST_TIMEOUT_MS); // Includes two cold API starts.
+
+it.each([false, true])("restores the digest after verifying an unchanged log without a cursor (first read refused: %s)", async denied => {
+  const { runId, closed, isSegment } = await withoutCursor();
+  if (denied) {
+    const refusal = door.refuse({ method: "GET", matches: isSegment, once: true });
+    expect((await ended(runId)).row.logBytes).toBeNull();
+    expect(refusal.count).toBe(1);
+  }
+  const verified = await ended(runId);
+  expect(whole("succeeded", verified)).toEqual(closed);
+  expect(verified.row).toEqual(closed);
+  expect(await reopenings(runId)).toHaveLength(1);
+}, 120_000);
+
+it("adds a late event on the next read of a verified log without a cursor and then makes no writes", async () => {
+  const { runId, controller, closed } = await withoutCursor();
+  const first = await ended(runId);
+  await controller.emit(text("late after verification"));
+  const log = await ended(runId);
+  expect(log.events).toEqual([1, 2]);
+  expect(log.content.startsWith(first.content)).toBe(true);
+  expect(log.row).toMatchObject({ logBytes: log.bytes, logSha256: null });
+  const writes = objects.writes(runId), rows = await runEvents(runId);
+  expect(await ended(runId)).toEqual(log);
+  expect(objects.writes(runId)).toBe(writes);
+  expect(await runEvents(runId)).toEqual(rows);
+  expect((await reopenings(runId)).map(row => row.payload?.oldLogSha256)).toEqual([closed.logSha256, closed.logSha256]);
+}, 120_000);
+
+it("completes an already short log without a cursor in one reopening", async () => {
+  const { runId, controller, closed } = await withoutCursor();
+  await controller.emit(text("missing before the first read"));
+  const log = await ended(runId);
+  expect(log.events).toEqual([1, 2]);
+  expect(createHash("sha256").update(Buffer.from(log.content).subarray(0, closed.logBytes!)).digest("hex")).toBe(closed.logSha256);
+  expect(log.row).toMatchObject({ logBytes: log.bytes, logSha256: null });
+  const writes = objects.writes(runId);
+  expect(await ended(runId)).toEqual(log);
+  expect(objects.writes(runId)).toBe(writes);
+  expect(await reopenings(runId)).toHaveLength(1);
+}, 120_000);
 
 it("keeps a good digest when the store reports a missing head once", async () => {
   const { runId, closed } = await closedRun();

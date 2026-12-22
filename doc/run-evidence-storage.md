@@ -189,8 +189,12 @@ reaches the end of a closed native log compares the source cursor in the log's h
 with the run's newest exportable row. Only a closed head at the recorded size with
 an earlier cursor can reopen the log. A missing or mismatched head leaves the size
 and digest intact. The transaction that clears them records the old seal and the
-comparison in a lifecycle event. Recovery adds the missing events at the end and
-records the new size without a digest. No stored byte or existing event row changes.
+comparison in a lifecycle event. Recovery adds missing events at the end and
+records the new size without a digest. An older head can lack a cursor even when
+the log is whole. If verification adds no bytes, recovery restores the old digest.
+The restored seal and reopening event together cover that source row across
+restarts. A newer source row still triggers comparison on the next end read.
+No stored byte or existing event row changes.
 Before any event rows are removed, every log must have been compared with its rows.
 
 Closed-log comparison is on by default. To stop it without a new build, set

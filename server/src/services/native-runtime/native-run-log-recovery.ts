@@ -54,6 +54,25 @@ async function lastRepair(db: Db, companyId: string, runId: string) {
   return { seq: event?.seq, deferred, ms, paused: !!event && ms > 0 && event.at.getTime() + ms > Date.now() };
 }
 
+/**
+ * An old head can still have cursor zero after a successful comparison. The reopening event precedes
+ * that comparison, so it proves nothing on its own. Use it only with a verified, reclosed prefix at
+ * the same byte count and source row. A failed attempt leaves the size null, even across restarts.
+ * Undefined means no matching receipt; null is a matching seal that never had a digest.
+ */
+async function reopenedDigest(db: Db, companyId: string, agentId: string, runId: string, bytes: number, through: number) {
+  const [receipt] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.agentId, agentId), eq(heartbeatRunEvents.runId, runId),
+    gt(heartbeatRunEvents.seq, through), isNull(heartbeatRunEvents.sourceEventId),
+    eq(heartbeatRunEvents.eventType, "lifecycle"), eq(heartbeatRunEvents.stream, "system"),
+    sql`${heartbeatRunEvents.payload}->>'reason' = ${REOPENED}`,
+  )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  const seal = receipt?.payload;
+  if (seal?.oldLogBytes !== bytes || seal.newestSourceSeq !== through) return undefined;
+  const digest = seal.oldLogSha256;
+  return digest === null || typeof digest === "string" ? digest : undefined;
+}
+
 type RepairState = Awaited<ReturnType<typeof lastRepair>>;
 class RecoverySuperseded extends Error {}
 
@@ -133,6 +152,7 @@ async function sizeAfterComparison(db: Db, store: RunLogStore, logRef: string, l
   if (!run) return logBytes;
   // Another read was first.
   if (run.logBytes !== logBytes) return run.logBytes;
+  if (await reopenedDigest(db, companyId, agentId, runId, logBytes, newest.seq) === run.logSha256) return logBytes;
   // The run's excerpts can be a reference into the closed log, which only its recorded size makes readable. The row gets the text.
   const excerpts = await readArchivedRunLogExcerpts(run, { signal, store });
   const reopened = await db.transaction(async transaction => {
@@ -149,6 +169,8 @@ async function sizeAfterComparison(db: Db, store: RunLogStore, logRef: string, l
     if (!locked) return false;
     const [latest] = await newestSource(tx);
     if (!latest || latest.seq <= lastLogged) return false;
+    // Another reader may have reopened and restored the very same seal before we took the lock.
+    if (await reopenedDigest(tx, companyId, agentId, runId, logBytes, latest.seq) === run.logSha256) return false;
     await appendHeartbeatRunEvent(tx, {
       companyId, agentId, runId, eventType: "lifecycle", stream: "system", level: "info",
       message: "Reopened a short native run log",
@@ -324,12 +346,17 @@ export async function recoverSettledNativeRunLog(
         failure ??= new Error("native_run_log_recovery_incomplete");
       }
       if (!failure && summary.bytes !== null) {
+        // The journal only appends. Restore the old digest only if verification added no bytes,
+        // including when a different reader finished an earlier failed attempt.
+        const oldDigest = summary.bytes === handle.initialBytes && lastSourceCursor > 0
+          ? await reopenedDigest(db, companyId, binding[2]!, runId, summary.bytes, lastSourceCursor)
+          : undefined;
         signal.throwIfAborted();
         const updated = await db
           .update(heartbeatRuns)
           .set({
             logBytes: summary.bytes,
-            logSha256: summary.sha256,
+            logSha256: oldDigest ?? summary.sha256,
             lastOutputSeq: sequence,
             lastOutputBytes: summary.bytes,
           })
