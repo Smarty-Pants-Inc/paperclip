@@ -50,6 +50,9 @@ export interface RunnerExecutionDriver {
   ) => Promise<{
     connectUrl?: string;
     connection?: RunnerProcessConnection;
+    /** Fork: how long this route waits for a Runner launched now, in ms. The Runner's launch ticket outlives it.
+     * Omission means RUNNER_STARTUP_WAIT_MS. A route that waits longer must name its wait. */
+    startupWaitMs?: number;
     /** Optional read-only prefetch of the next ingress endpoint before activate(). */
     prefetchEndpoint?: () => void;
     activate?: () => Promise<void> | void;
