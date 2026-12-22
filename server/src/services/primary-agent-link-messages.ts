@@ -622,6 +622,9 @@ export function sendPrimaryAgentLinkMessage(...args: Parameters<typeof sendMessa
   return withoutContent(() => sendMessage(...args));
 }
 
+/** What the masker of stored texts does not know: a PEM block with a private key, and keys that begin with pcp_. */
+const MORE_KEY_SHAPES = /-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----|\bpcp_(?:[a-z]+_)*[A-Za-z0-9_-]{24,}/;
+
 async function sendMessage(
   db: Db,
   actor: PrimaryAgentLinkMessageActor,
@@ -682,10 +685,11 @@ async function sendMessage(
     // registry can't be read, nothing goes.
     const registered = (await registeredSecretValuesForRuns(tx, actor.companyId, [actor.runId!])).get(actor.runId!) ?? [];
     const held = redactionForms(registered.filter((value) => value.length >= MIN_SECRET_OUTPUT_VALUE_LENGTH)).find((form) => input.body.includes(form));
-    const masked = held ? input.body : redactSensitiveText(input.body);
-    if (held || masked !== input.body) {
-      let at = held ? input.body.indexOf(held) : 0;
-      while (!held && at < input.body.length && input.body[at] === masked[at]) at += 1;
+    const shaped = held ? -1 : input.body.search(MORE_KEY_SHAPES);
+    const masked = held || shaped >= 0 ? input.body : redactSensitiveText(input.body);
+    if (held || shaped >= 0 || masked !== input.body) {
+      let at = held ? input.body.indexOf(held) : Math.max(0, shaped);
+      while (!held && shaped < 0 && at < input.body.length && input.body[at] === masked[at]) at += 1;
       throw refuse(422, CODES.messageHoldsSecret, `This message holds a key or a password, or something that reads like one, at character ${at + 1}. Write it without that.`);
     }
 

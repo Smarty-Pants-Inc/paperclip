@@ -246,9 +246,12 @@ that person, with a standard credential.
   delivered once. The same call tries it at once, at most 50 times for one message; each
   try leaves one audit row. After that the call only says where the message stands.
 - A text that holds a whole value registered as secret for the run that writes it, or
-  something that has the shape of a key or a password, is refused with
-  `422 message_holds_secret`. Nothing is saved, nothing leaves, and the answer names the
-  place, not the value. A secret told in plain words is not found; the prompt forbids it.
+  one of many kinds of keys by its shape, is refused with `422 message_holds_secret`.
+  Nothing is saved, nothing leaves, and the answer names the place, not the value. Known
+  shapes are a PEM block with a private key, keys that begin with `pcp_`, the common keys
+  of GitHub, OpenAI, Slack, Stripe and Google, the id of an AWS key, signed tokens and an
+  address with a password in it. Keys of other shapes are not found, nor is a password
+  told in words or as `password: …`; the prompt forbids them.
 - **What a message's state says.** `delivered`: the other server has it. `cancelled` and
   `refused`: it does not have it and will not get it. `not_confirmed` with the reason
   `may_have_arrived`: it left this server and no answer came.

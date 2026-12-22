@@ -1255,13 +1255,14 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 120_000);
 
   it("refuses a text with a key the run was given, or one by its shape: nothing is saved here, nothing leaves, and the answer names only the place", async () => {
-    const p = await linkedPerson("vera"), given = `postgres-made-up-${randomUUID()}`, shaped = ["gh", "p_", randomBytes(18).toString("hex")].join("");
+    const p = await linkedPerson("vera"), given = `postgres-made-up-${randomUUID()}`, hex = randomBytes(24).toString("hex");
+    const shapes = [["gh", "p_", hex.slice(0, 36)], ["pcp", "_", hex], ["pcp", "_board_", hex], ["-----BEGIN ", "PRIVATE", " KEY-----\n", hex]].map((parts) => parts.join(""));
     const runId = p.run.headers["x-paperclip-run-id"] as string;
     await createRunOutputSecretStore(s1.db).registerAll(w.a1, runId, [given, "short"]);
     let calls = 0;
     s2.beforeAnswer(async () => { calls += 1; return false; });
     try {
-      for (const value of [given, shaped]) {
+      for (const value of [given, ...shapes]) {
         const refused = await send(s1, p.run, p.link1, { body: `${"A long text. ".repeat(1_400)}Use ${value} for it.`, idempotencyKey: "with-key" });
         expect([refused.status, refused.body.code, JSON.stringify(refused.body).includes(value)]).toEqual([422, "message_holds_secret", false]);
         expect(refused.body.error).toContain("at character 18205.");
