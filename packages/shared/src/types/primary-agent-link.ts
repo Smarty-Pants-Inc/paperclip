@@ -51,7 +51,7 @@ export const PRIMARY_AGENT_LINK_PEER_REFUSALS = ["stopped", "paused"] as const;
 export type PrimaryAgentLinkPeerRefusal = (typeof PRIMARY_AGENT_LINK_PEER_REFUSALS)[number];
 
 /** What one server may send the other. `message` is registered by the messaging layer. */
-export const PRIMARY_AGENT_LINK_EXCHANGE_KINDS = ["hello", "stop", "message"] as const;
+export const PRIMARY_AGENT_LINK_EXCHANGE_KINDS = ["hello", "stop", "message", "account_link"] as const;
 export type PrimaryAgentLinkExchangeKind = (typeof PRIMARY_AGENT_LINK_EXCHANGE_KINDS)[number];
 
 export const PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES = [
@@ -96,9 +96,13 @@ export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   checkedAtRequired: "checked_at_required",
   // The person's own routes.
   signedInPersonRequired: "signed_in_person_required",
+  claimRequired: "claim_required",
   // The exchange between servers.
   assertionInvalid: "assertion_invalid",
   noLink: "no_link",
+  claimInvalid: "claim_invalid",
+  claimExpired: "claim_expired",
+  claimReplayed: "claim_replayed",
   stopped: "stopped",
   paused: "paused",
   messageIdConflict: "message_id_conflict",
@@ -219,6 +223,10 @@ export interface PrimaryAgentLink {
   reissueReason: string | null;
   threadIssueId: string | null;
   madeBy: string | null;
+  /** How this half was made: an instance admin's admin route, or the signed-in person's own account link. */
+  madeByKind: "admin" | "person";
+  /** The account-link row that ties both halves of a person-made link, or null for an admin-made half. */
+  accountLinkId: string | null;
   madeAt: string;
   updatedAt: string;
 }
@@ -274,6 +282,13 @@ export interface MakePrimaryAgentLinkResult {
   remade: boolean;
 }
 
+export interface MakeOwnAccountLinkResult {
+  /** The person's own view of both halves (the initiating company's first, the other company's second). */
+  links: PrimaryAgentLinkForPerson[];
+  created: boolean;
+  remade: boolean;
+}
+
 export interface PrimaryAgentLinkAuditEvent {
   id: string;
   companyId: string;
@@ -312,6 +327,9 @@ export interface PrimaryAgentLinkExchangeEnvelope {
   body?: string;
   /** For `stop`: the coarse reason the sender's half refuses now. */
   refusal?: PrimaryAgentLinkPeerRefusal;
+  /** For `account_link`: the single-use token minted on the peer by the signed-in person. */
+  claimId?: string;
+  claimToken?: string;
 }
 
 /** The claims of a signed link statement. */

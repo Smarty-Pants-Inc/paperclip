@@ -1,4 +1,4 @@
-import type { PrimaryAgentLinkForPerson, PrimaryAgentPreference, UpdatePrimaryAgent } from "@paperclipai/shared";
+import type { PrimaryAgentLinkForPerson, PrimaryAgentPreference, UpdatePrimaryAgent, UpdatePrimaryAgentListing } from "@paperclipai/shared";
 import { api } from "./client";
 
 /** conversationIssueId: the owner's one conversation with the agent when the viewer may read it (read only for them), else null. */
@@ -18,4 +18,7 @@ export const primaryAgentApi = {
     api.post<{ links: PrimaryAgentLinkForPerson[] }>(`/companies/${companyId}/primary-agent-links/me/${encodeURIComponent(linkId)}/stop`, {}),
   restartMyLink: (companyId: string, linkId: string) =>
     api.post<{ links: PrimaryAgentLinkForPerson[] }>(`/companies/${companyId}/primary-agent-links/me/${encodeURIComponent(linkId)}/restart`, {}),
+  /** The signed-in person shows or hides their own main agent in other people's SMARTIES list. */
+  setListing: (companyId: string, body: UpdatePrimaryAgentListing) =>
+    api.put<PrimaryAgentPreference>(`/companies/${companyId}/primary-agent/me/listing`, body),
 };

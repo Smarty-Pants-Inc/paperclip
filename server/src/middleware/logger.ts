@@ -168,6 +168,15 @@ function contentFreeErrorCause(error: unknown): { name: string; code?: string | 
   return { name, ...(code !== undefined ? { code } : {}), ...(frames ? { stack: frames } : {}) };
 }
 
+/** The same as an Error, for a sink that takes one: its type, code and frames under a fixed message. */
+export function contentFreeError(error: unknown): Error {
+  const cause = contentFreeErrorCause(error);
+  const bare = Object.assign(new Error("Request failed"), cause.code !== undefined ? { code: cause.code } : {});
+  bare.name = cause.name;
+  bare.stack = `${cause.name}: Request failed${cause.stack ? `\n${cause.stack}` : ""}`;
+  return bare;
+}
+
 export function createHttpLogger(baseLogger: Logger) {
   return pinoHttp({
     logger: baseLogger,
@@ -255,6 +264,7 @@ export function createHttpLogger(baseLogger: Logger) {
       if (
         isSecretSensitiveHttpRequest(req.method, requestClassificationUrl(req))
         || isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+        || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))
       ) {
         return `${req.method} ${requestLogUrl(req)} ${res.statusCode} — request failed`;
       }
@@ -275,13 +285,10 @@ export function createHttpLogger(baseLogger: Logger) {
       if (isPrivateAgentCommentaryHttpRequest(requestClassificationUrl(req))) {
         return { ...value, err: { type: "Error", message: "Feedback request failed" } };
       }
-      if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))) {
+      if (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+        || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req))) {
         // An Error, so the logger's error serializer keeps its stack and code; its message and stack header are generic.
-        const cause = contentFreeErrorCause(_err ?? (_res as any).err);
-        const err = Object.assign(new Error("Request failed"), cause.code !== undefined ? { code: cause.code } : {});
-        err.name = cause.name;
-        err.stack = `${cause.name}: Request failed${cause.stack ? `\n${cause.stack}` : ""}`;
-        return { ...value, err };
+        return { ...value, err: contentFreeError(_err ?? (_res as any).err) };
       }
       // pino-http serializes res.err independently of customProps/errorContext.
       // Do not rely on a particular error handler having sanitized an SDK Error.
@@ -309,7 +316,8 @@ export function createHttpLogger(baseLogger: Logger) {
               ? {
                   // A server fault on a person-text route keeps its root cause (type, code, stack frames), never
                   // its message, which may quote what the person wrote.
-                  errorContext: res.statusCode >= 500 && isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+                  errorContext: res.statusCode >= 500 && (isPrivatePersonTextHttpRequest(req.method, requestClassificationUrl(req))
+                    || isPrivatePrimaryAgentLinkHttpRequest(requestClassificationUrl(req)))
                     ? contentFreeErrorCause((res as any).err ?? ctx?.error)
                     : { name: "Error" },
                 }

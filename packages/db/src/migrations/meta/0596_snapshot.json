@@ -1,5 +1,5 @@
 {
-  "id": "a8b068cf-12a2-43ac-93ae-40f68ec0fa63",
+  "id": "a2f38d51-0161-4d93-9cb8-a65265cff7d7",
   "prevId": "f8c2a31e-0279-4357-8f0f-2af6755834cd",
   "version": "7",
   "dialect": "postgresql",
@@ -19770,13 +19770,6 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
-        },
-        "primary_agents_cross_company_enabled": {
-          "name": "primary_agents_cross_company_enabled",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
         },
         "created_at": {
           "name": "created_at",
@@ -77982,6 +77975,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "primary_agent_listed": {
+          "name": "primary_agent_listed",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
         },
         "created_at": {
           "name": "created_at",

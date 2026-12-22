@@ -4,26 +4,29 @@ import { createRequire } from "node:module";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
+import { createServer } from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, agentTaskSessions, agentWakeupRequests, authUsers, closeCheckpointDb, companies, companyMemberships, createDb, environmentLeases,
-  environments, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
+  environments, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
   projects, projectWorkspaces, runIdentityContexts, workspaceOperations } from "@paperclipai/db";
 import { buildProjectMentionHref, type Environment, type EnvironmentLease } from "@paperclipai/shared";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { admitOnlyLiveRunCalls, withLiveRunCallAdmission } from "../http/live-run-call-admission.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { toExecutionWorkspace } from "./execution-workspaces.js";
 import { heartbeatService } from "./heartbeat.js";
+import { createPluginWorkerManager } from "./plugin-worker-manager.js";
 import { assignedWorkSweep } from "./recovery/assigned-work-sweep.js";
 import { deliverReconciledExecutions } from "./execution-recovery-resolution.js";
 import { readFreshWorkspaceReadiness, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
@@ -116,6 +119,7 @@ describe("first save of a new repository workspace", () => {
     database = await startEmbeddedPostgresTestDatabase("initial-save-");
     db = createDb(database.connectionString);
     vi.stubEnv("DATABASE_URL", database.connectionString);
+    vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
   }, 120_000);
   beforeEach(async () => { source = await origins(await fs.mkdtemp(path.join(directory, "origins-"))); });
@@ -529,20 +533,39 @@ describe("first save of a new repository workspace", () => {
   }, 120_000);
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
-    "authorized addition", "authorized tag", "deleted addition", "retry missing", "swept missing", "swept located"] as const)(
+    "authorized addition", "authorized tag", "deleted addition", "deleted addition without runtime", "addition moves pin",
+    "addition offline", "addition missing ref", "addition worker stopped", "addition provider draining", "addition provider disk full",
+    "addition upload blocked", "addition upload blocked moves pin",
+    "retry missing", "swept missing", "swept located"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
     const { input, companyId, issueId, agentId, environmentId, read, uploading, release } = await fresh(true, configured);
     const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
     const nested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source.repositories![0]!.relativePath;
+    const missingBranch = scenario === "deleted addition" || scenario === "deleted addition without runtime";
+    const providerFailure = scenario === "addition worker stopped" || scenario === "addition provider draining"
+      || scenario === "addition provider disk full";
+    const recordFailure = scenario === "addition offline" || scenario === "addition missing ref" || providerFailure;
+    const blockedUpload = scenario === "addition upload blocked" || scenario === "addition upload blocked moves pin";
+    const adding = scenario === "authorized addition" || scenario === "authorized tag" || missingBranch || blockedUpload
+      || scenario === "addition moves pin" || recordFailure;
     const provisionCommand = scenario === "provision fast-forward" || scenario === "swept located" ? "git merge --ff-only origin/main"
       : scenario === "nested branch switch" ? `cd '${nested}' && (git diff --quiet HEAD origin/main || git switch -c moved)`
+      : adding ? 'for dir in . .paperclip-repositories/*; do printf provisioned >> "$dir/prepared.txt"; done'
       : "printf provisioned > prepared.txt";
-    const ready = await prepareRemoteWorkspace({ ...input, provisionCommand });
+    const runtimeProvisionCommand = scenario === "addition moves pin" || scenario === "addition upload blocked moves pin"
+      ? "printf setup >> setup.txt && git merge --ff-only origin/main"
+      : scenario === "authorized addition" || scenario === "deleted addition" || blockedUpload
+        ? 'for dir in . .paperclip-repositories/*; do printf setup >> "$dir/setup.txt"; done' : undefined;
+    const ready = await prepareRemoteWorkspace({ ...input, provisionCommand, runtimeProvisionCommand });
     const repositories = readRemoteWorkspaceAuthority(ready.workspace.metadata)!.source.repositories!;
     const checkouts = (root: string) => [root, ...repositories.map(repo => path.join(root, repo.relativePath))];
     const heads = (root: string) => Promise.all(checkouts(root).map(repo => git(repo, "rev-parse", "HEAD")));
     const branches = (root: string) => Promise.all(checkouts(root).map(repo => git(repo, "rev-parse", "--abbrev-ref", "HEAD")));
+    // Ordinary fresh setup sees every configured checkout, not just the primary.
+    if (adding) for (const dir of checkouts(ready.remoteRoot)) {
+      expect(await fs.readFile(path.join(dir, "prepared.txt"), "utf8")).toBe("provisioned");
+    }
     const before = await heads(ready.remoteRoot), originalBranches = await branches(ready.remoteRoot);
     if (configured) expect(originalBranches).toEqual(["task-branch", "main", "main"]);
     const boundary = saveRemoteWorkspace({ ...input, workspace: ready.workspace, assertOwned: async () => {} });
@@ -554,7 +577,8 @@ describe("first save of a new repository workspace", () => {
       const receipt = initialRecipe(await read())!;
       expect(receipt.repositories.map(repo => repo.commit)).toEqual(before);
       expect(receipt.repositories.map(repo => repo.repositoryId)).toEqual([input.workspace.projectWorkspaceId, ...repositories.map(r => r.id)]);
-      expect(receipt.provisions).toEqual([{ index: 0, digest: expect.stringMatching(/^[a-f0-9]{64}$/), exitCode: 0 }]);
+      expect(receipt.provisions).toEqual([provisionCommand, runtimeProvisionCommand].filter(Boolean).map((_, index) =>
+        ({ index, digest: expect.stringMatching(/^[a-f0-9]{64}$/), exitCode: 0 })));
       expect(receipt).toMatchObject({ seedId: null, sealedAt: expect.any(String) });
       await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
       const abandon = (rollback = false) => db.transaction(async tx => {
@@ -592,9 +616,16 @@ describe("first save of a new repository workspace", () => {
     const binding = { companyId, issueId, agentId, projectId: input.workspace.projectId,
       projectWorkspaceId: input.workspace.projectWorkspaceId };
     let requested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source;
-    const adding = scenario === "authorized addition" || scenario === "authorized tag" || scenario === "deleted addition";
     if (adding) {
-      if (scenario === "deleted addition") await git(source.paths[3]!, "branch", "requested");
+      if (scenario === "addition offline") {
+        // Only the newly authorized checkout is unreachable. Use a closed loopback port.
+        const listener = net.createServer().listen(0, "127.0.0.1");
+        await once(listener, "listening");
+        source.urls[3] = `git://127.0.0.1:${(listener.address() as net.AddressInfo).port}/private-checkout`;
+        listener.close();
+        await once(listener, "close");
+      }
+      if (missingBranch) await git(source.paths[3]!, "branch", "requested");
       if (scenario === "authorized tag") {
         // A newly requested tag can be outside the origin's branches. It is not an original pin.
         await git(source.paths[3]!, "tag", "release");
@@ -603,7 +634,7 @@ describe("first save of a new repository workspace", () => {
       const [project] = await db.insert(projects).values({ companyId, name: "Later" }).returning();
       await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Later",
         sourceType: "git_repo", repoUrl: source.urls[3]!, defaultRef: scenario === "authorized tag" ? "release"
-          : scenario === "deleted addition" ? "requested" : "main" });
+          : missingBranch ? "requested" : scenario === "addition missing ref" ? "private-missing-ref" : "main" });
       await db.insert(issueComments).values({ companyId, issueId, authorUserId: "board",
         body: `Also use [@Later](${buildProjectMentionHref(project!.id)}).` });
       const resolved = await resolveRemoteWorkspaceSource(db, { ...binding, runId, responsibleUserId: null,
@@ -616,22 +647,140 @@ describe("first save of a new repository workspace", () => {
       const [original, ...rest] = requested.repositories!;
       for (const invalid of [rest, [{ ...original!, repoUrl: source.urls[3]! }, ...rest],
         [{ ...original!, id: randomUUID() }, ...rest], [{ ...original!, relativePath: rest[1]!.relativePath }, ...rest]]) {
-        expect(() => pinnedInitialSource(recipe, { ...requested, repositories: invalid }, [provisionCommand],
+        expect(() => pinnedInitialSource(recipe, { ...requested, repositories: invalid }, [provisionCommand, runtimeProvisionCommand],
           input.workspace.projectWorkspaceId)).toThrow("remote_workspace_initial_source_unavailable");
       }
     }
     const workspace = await reserveRemoteWorkspace({ db, storage: input.storage, ...binding, environmentId, runId,
       existingWorkspaceId: input.workspace.id, source: requested });
     const beforeRestore = await identitySnapshot(companyId, issueId);
-    const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
-    if (scenario === "deleted addition") {
+    const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand, runtimeProvisionCommand });
+    if (recordFailure) {
+      // Let a real local heartbeat execute the recovery during workspace realization.
+      // Its setup catch owns the terminal run, event, and bounded retry writes.
+      const userId = randomUUID();
+      await db.insert(authUsers).values({ id: userId, name: "Board", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
+      await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
+      const [env] = await db.select().from(environments).where(eq(environments.driver, "local"));
+      const [agent] = await db.insert(agents).values({ companyId, name: "Local preparation", status: "idle", defaultEnvironmentId: env!.id,
+        adapterType: "process", adapterConfig: { command: "false", cwd: directory } }).returning();
+      const [task] = await db.insert(issues).values({ companyId, assigneeAgentId: agent!.id, responsibleUserId: userId,
+        title: "Check the additional checkout", status: "in_progress" }).returning();
+      if (providerFailure) {
+        // The SDK worker probes the new checkout successfully. Before it can
+        // clone, stop the worker, drain its host or refuse a write on the worker.
+        const server = createServer();
+        server.on("request", withLiveRunCallAdmission(server, (_req, res) => res.end()));
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        onTestFinished(() => server[Symbol.asyncDispose]());
+        const admissionPort = (server.address() as net.AddressInfo).port;
+        const manager = createPluginWorkerManager(), pluginId = randomUUID();
+        onTestFinished(() => manager.stopAll());
+        const entry = "directory-lease.fork.mjs";
+        const worker = await manager.startWorker(pluginId, {
+          entrypointPath: path.join(import.meta.dirname, "../__tests__/fixtures", entry),
+          manifest: { id: `test.${pluginId}`, version: "1.0.0", apiVersion: 1, displayName: "Directory lease",
+            author: "Paperclip", description: "Directory lease", categories: ["automation"], capabilities: ["environment.drivers.register"],
+            entrypoints: { worker: entry } },
+          config: {}, execArgv: ["--import", import.meta.resolve("tsx")], hostHandlers: {},
+          instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" }, apiVersion: 1,
+        });
+        const [environment] = await db.select().from(environments).where(eq(environments.id, environmentId));
+        const provider = environmentRuntimeService(db, { pluginWorkerManager: manager });
+        const runner = (target as Extract<AdapterExecutionTarget, { transport: "sandbox" }>).runner!;
+        const execute = runner.execute;
+        const addition = requested.repositories!.at(-1)!;
+        let diskFull = false;
+        runner.execute = async command => {
+          if (!command.args?.some(arg => arg.endsWith(`/${addition.relativePath}`))) return execute(command);
+          const result = await provider.execute({ ...command, environment: environment! as Environment, lease: { ...lease,
+            metadata: { sandboxProviderPlugin: true, pluginId, provider: "directory-lease", admissionPort, diskFull, remoteCwd: command.cwd } } });
+          expect(JSON.parse(result.stdout)).toMatchObject({ cloneRequired: true });
+          if (scenario === "addition worker stopped") await worker.stop();
+          else if (scenario === "addition provider draining") admitOnlyLiveRunCalls(server);
+          else diskFull = true;
+          return { ...result, signal: result.signal ?? null, pid: null, startedAt: null };
+        };
+      }
+      const local = environmentRuntimeService(db).getDriver("local")!;
+      const runtime = environmentRuntimeService(db, { drivers: [{ ...local, async realizeWorkspace(request) {
+        await recover();
+        return local.realizeWorkspace!(request);
+      } }] });
+      const heartbeat = heartbeatService(db, { environmentRuntime: runtime });
+      const wake = await heartbeat.wakeup(agent!.id, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+        payload: { issueId: task!.id }, contextSnapshot: { issueId: task!.id, taskId: task!.id } });
+      await heartbeat.drainActiveRunExecutions();
+      const [failed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+      const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, wake!.id));
+      expect(failed?.error).toContain("Additional repository pending");
+      expect(events.filter(event => event.eventType === "error").map(event => event.message)).toContain(failed!.error);
+      const persisted = JSON.stringify([failed!.error, failed!.resultJson, events]);
+      expect(persisted).not.toContain(path.basename(requested.repositories!.at(-1)!.relativePath));
+      expect(persisted).not.toMatch(/private-checkout|private-missing-ref|\.paperclip-repositories|git:\/\/|fatal:|Connection refused|pathspec/i);
+      const code = scenario === "addition worker stopped" ? "plugin_worker_unavailable"
+        : scenario === "addition provider disk full" ? "sandbox_disk_full"
+        : scenario === "addition provider draining" ? "environment_provider_unavailable"
+        : scenario === "addition offline" ? "provider_transport_failed" : "setup_failed";
+      expect.soft(failed?.errorCode).toBe(code);
+      if (scenario === "addition provider draining") {
+        expect.soft(failed?.resultJson?.providerFailure).toMatchObject({ httpStatus: 503, retryability: "transient" });
+        expect(persisted).not.toContain("Request failed with status code");
+      }
+      if (scenario === "addition provider disk full") expect(persisted).not.toMatch(/ENOSPC|no space left on device|\/dev\/full/i);
+      const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, wake!.id));
+      const manual = code === "setup_failed" || code === "sandbox_disk_full";
+      expect(retries.map(row => row.status)).toEqual(manual ? [] : ["scheduled_retry"]);
+      return;
+    }
+    if (scenario === "addition moves pin") {
+      await expect(recover()).rejects.toThrow("remote_workspace_initial_source_unavailable");
+      const originalOnly = await read();
+      const authority = readRemoteWorkspaceAuthority(originalOnly.metadata)!;
+      const checkpoint = authority.snapshotId;
+      expect(checkpoint).toEqual(expect.any(String));
+      // A resumed preparation sees the completed journal entries. It must still
+      // refuse the moved checkout without repeating either setup command.
+      await expect(prepareRemoteWorkspace({ db, storage: input.storage, workspace: originalOnly, runId, lease, target,
+        provisionCommand, runtimeProvisionCommand })).rejects.toThrow("remote_workspace_initial_source_unavailable");
+      const root = authority.location!.remoteCwd;
+      expect(await fs.readFile(path.join(root, "prepared.txt"), "utf8")).toBe("provisioned");
+      expect(await fs.readFile(path.join(root, "setup.txt"), "utf8")).toBe("setup");
+      await expect(saveRemoteWorkspace({ db, storage: input.storage, workspace: originalOnly, runId, target, lease,
+        assertOwned: async () => {} })).rejects.toThrow("remote_workspace_initial_source_unavailable");
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(checkpoint);
+      const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+      expect(notes.filter(n => n.authorType === "system" && n.body.includes("provisioning moved"))).toHaveLength(1);
+      return;
+    }
+    if (missingBranch || blockedUpload) {
       const extra = requested.repositories!.at(-1)!;
-      await git(source.paths[3]!, "branch", "-d", "requested");
-      const outcome = await recover().then(() => "ready", (error: Error) => error.message);
+      if (blockedUpload) {
+        // Block the real object write after project setup, before the originals
+        // have any committed parent. Only the recovery save can publish them.
+        const root = path.join(directory, companyId);
+        await fs.rename(root, `${root}-store`);
+        await fs.writeFile(root, "not a directory");
+        try { await expect(recover()).rejects.toMatchObject({ code: "ENOTDIR" }); }
+        finally {
+          await fs.rename(root, `${root}-blocker`);
+          await fs.rename(`${root}-store`, root);
+        }
+        const failed = await read();
+        expect(readRemoteWorkspaceAuthority(failed.metadata)?.snapshotId).toBeNull();
+        // The fallback in workspace-recovery has no preparation flags.
+        await saveRemoteWorkspace({ db, storage: input.storage, workspace: failed, runId, target, lease, assertOwned: async () => {} });
+      } else {
+        await git(source.paths[3]!, "branch", "-d", "requested");
+        const outcome = await recover().then(() => "ready", (error: Error) => error.message);
+        expect.soft(outcome).toContain("Additional repository pending");
+        expect.soft(outcome).not.toContain(path.basename(extra.relativePath));
+      }
       const preserved = await read();
       const state = readRemoteWorkspaceAuthority(preserved.metadata)!;
       expect(state.snapshotId).toEqual(expect.any(String));
-      expect(outcome).toContain(`repository pending: ${extra.relativePath}`);
       expect(state.source.repositories).toContainEqual(extra);
       expect(preserved.metadata?.remoteWorkspaceSnapshotRepositories).toMatchObject({
         snapshotId: state.snapshotId, repositories });
@@ -640,18 +789,20 @@ describe("first save of a new repository workspace", () => {
         expect(await heads(saved.root)).toEqual(before);
         expect(await branches(saved.root)).toEqual(originalBranches);
         await expect(fs.stat(path.join(saved.root, extra.relativePath))).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await fs.readFile(path.join(saved.root, "prepared.txt"), "utf8")).toBe("provisioned");
+        await expect(fs.stat(path.join(saved.root, "setup.txt"))).rejects.toMatchObject({ code: "ENOENT" });
       } finally { await saved.cleanup(); }
       const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
-      expect(notes.filter(n => n.authorType === "system" && n.body.includes("pending"))).toHaveLength(1);
+      expect(notes.filter(n => n.authorType === "system" && n.body.includes("pending"))).toHaveLength(missingBranch ? 1 : 0);
       expect(await identitySnapshot(companyId, issueId)).toEqual(beforeRestore);
-      // End the failed attempt without a turn, then repair only the new ref and use a different worker.
-      const settled = await saveRemoteWorkspace({ db, storage: input.storage, workspace: preserved, runId, target, lease,
-        assertOwned: async () => {} });
+      // End the failed attempt without a turn, then use a different worker.
+      const settled = blockedUpload ? state : await saveRemoteWorkspace({ db, storage: input.storage, workspace: preserved,
+        runId, target, lease, assertOwned: async () => {} });
       await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
         executionWorkspaceId: workspace.id, metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
           { providerLeaseId: lease.providerLeaseId!, state: "stopped" }) } }).where(eq(environmentLeases.id, lease.id));
-      await git(source.paths[3]!, "branch", "requested");
+      if (missingBranch) await git(source.paths[3]!, "branch", "requested");
       const retry = randomUUID();
       const request = await requestTaskRetry({ db, companyId, issueId, actorId: "board", observedRunId: runId,
         idempotencyKey: randomUUID() });
@@ -666,13 +817,40 @@ describe("first save of a new repository workspace", () => {
         existingWorkspaceId: workspace.id, source: requested });
       expect(readRemoteWorkspaceAuthority(reserved.metadata)?.snapshotId).toBe(settled.snapshotId);
       const nextLease = retryLease! as EnvironmentLease;
-      const next = await prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry, lease: nextLease,
-        target: sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease), provisionCommand });
+      const retryTarget = sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease);
+      const preparing = prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry, lease: nextLease,
+        target: retryTarget, provisionCommand, runtimeProvisionCommand });
+      if (scenario === "addition upload blocked moves pin") {
+        await expect(preparing.then(() => "ready")).rejects.toThrow("remote_workspace_initial_source_unavailable");
+        expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(settled.snapshotId);
+        return;
+      }
+      const next = await preparing;
       expect(await heads(next.remoteRoot)).toEqual(before);
-      expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(await git(source.paths[3]!, "rev-parse", "requested"));
+      expect(await fs.readFile(path.join(next.remoteRoot, "prepared.txt"), "utf8")).toBe("provisioned");
+      if (runtimeProvisionCommand) for (const dir of [...checkouts(next.remoteRoot), path.join(next.remoteRoot, extra.relativePath)]) {
+        expect(await fs.readFile(path.join(dir, "setup.txt"), "utf8")).toBe("setup");
+      }
+      const addedHead = await git(source.paths[3]!, "rev-parse", missingBranch ? "requested" : "main");
+      expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(addedHead);
+      // The next writer must publish the completed checkout, not just prepare it on disk.
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(next.reference.snapshotId);
+      const retried = await createSavedWorkspaceLoader(db, input.storage)({ companyId, workspaceId: workspace.id,
+        snapshotId: next.reference.snapshotId! });
+      try {
+        expect(next.reference.snapshotId).not.toBe(settled.snapshotId);
+        expect(await heads(retried.root)).toEqual(before);
+        expect(await git(path.join(retried.root, extra.relativePath), "rev-parse", "HEAD")).toBe(addedHead);
+        if (runtimeProvisionCommand) for (const dir of [...checkouts(retried.root), path.join(retried.root, extra.relativePath)]) {
+          expect(await fs.readFile(path.join(dir, "setup.txt"), "utf8")).toBe("setup");
+        }
+      } finally { await retried.cleanup(); }
       expect(await initialSaveDispatch(db, next.workspace, retry, "native", async () => {
         throw new Error("the replacement already saved its originals");
       })).toBeNull();
+      // Once the new writer has published setup, the turn may change its own branches and save.
+      await saveTurnCommits(next.remoteRoot, { db, storage: input.storage, workspace: next.workspace, runId: retry,
+        lease: nextLease, target: retryTarget, assertOwned: async () => {} });
       return;
     }
     const restore = recover();
@@ -692,7 +870,20 @@ describe("first save of a new repository workspace", () => {
         if (adding) {
           const added = requested.repositories!.at(-1)!;
           const head = await git(source.paths[3]!, "rev-parse", added.ref!);
-          for (const root of [remoteRoot, saved.root]) expect(await git(path.join(root, added.relativePath), "rev-parse", "HEAD")).toBe(head);
+          for (const root of [remoteRoot, saved.root]) {
+            const addition = path.join(root, added.relativePath);
+            expect(await git(addition, "rev-parse", "HEAD")).toBe(head);
+            // Project setup belongs to the originals' checkpoint. A snapshot retry won't run it again.
+            for (const checkout of checkouts(root)) {
+              expect(await fs.readFile(path.join(checkout, "prepared.txt"), "utf8")).toBe("provisioned");
+            }
+            await expect(fs.stat(path.join(addition, "prepared.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+            if (runtimeProvisionCommand) {
+              for (const checkout of [...checkouts(root), addition]) {
+                expect(await fs.readFile(path.join(checkout, "setup.txt"), "utf8")).toBe("setup");
+              }
+            }
+          }
         }
       } finally { await saved.cleanup(); }
       expect(await initialSaveDispatch(db, restored, runId, "native", async () => {

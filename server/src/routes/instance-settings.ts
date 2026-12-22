@@ -4,6 +4,7 @@ import { trackIdleWork } from "../services/task-admission.js";
 import { Router, type Request, type RequestHandler } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import {
+  type InstanceExperimentalSettingsWithManaged,
   patchInstanceSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
   patchInstanceGeneralSettingsSchema,
@@ -91,12 +92,20 @@ function publishActivitiesBestEffort(publications: ActivityPublication[], action
   }
 }
 
+function canManageInstanceSettings(req: Request) {
+  return req.actor.type === "board" && (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin);
+}
+
 function assertCanManageInstanceSettings(req: Request) {
   assertBoard(req);
-  if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) {
-    return;
-  }
-  throw forbidden("Instance admin access required");
+  if (!canManageInstanceSettings(req)) throw forbidden("Instance admin access required");
+}
+
+// The operator's list spans companies. Never send it to members or copy it to company activity.
+function visibleExperimental(settings: InstanceExperimentalSettingsWithManaged, req?: Request) {
+  if (req && canManageInstanceSettings(req)) return settings;
+  const { principalAgentIds: _privateIds, ...visible } = settings;
+  return visible;
 }
 
 function assertCanManageExperimentalSettings(req: Request) {
@@ -149,7 +158,8 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
-    res.json(await svc.get());
+    const settings = await svc.get();
+    res.json({ ...settings, experimental: visibleExperimental(settings.experimental, req) });
   });
 
   router.patch(
@@ -268,7 +278,7 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings/experimental", async (req, res) => {
     assertBoardOrgAccess(req);
-    res.json(await svc.getExperimental());
+    res.json(visibleExperimental(await svc.getExperimental(), req));
   });
 
   router.patch(
@@ -287,6 +297,7 @@ export function instanceSettingsRoutes(
           });
         }
       }
+      if ("principalAgentIds" in req.body) assertCanManageInstanceSettings(req);
       // Hiding the whole Experimental page floors every toggle; otherwise
       // only individually hidden keys are floored.
       const hidden = getHiddenSettings();
@@ -312,13 +323,13 @@ export function instanceSettingsRoutes(
             entityType: "instance_settings",
             entityId: updated.id,
             details: {
-              experimental: updated.experimental,
+              experimental: visibleExperimental(updated.experimental),
               changedKeys: Object.keys(req.body).sort(),
             },
           }),
         ),
       );
-      res.json(updated.experimental);
+      res.json(visibleExperimental(updated.experimental, req));
     },
   );
 

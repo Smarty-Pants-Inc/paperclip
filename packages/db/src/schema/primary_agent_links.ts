@@ -3,8 +3,10 @@ import { check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uu
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { issues } from "./issues.js";
+import { primaryAgentAccountLinks } from "./primary_agent_account_links.js";
 
 export type PrimaryAgentLinkEndedReason = "membership_ended" | "primary_agent_replaced";
+export type PrimaryAgentLinkMadeByKind = "admin" | "person";
 export type PrimaryAgentLinkPeerRefusal = "stopped" | "paused";
 
 /**
@@ -28,6 +30,8 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   checkedAt: timestamp("checked_at", { withTimezone: true }).notNull(),
   localIssuer: text("local_issuer").notNull(),
   madeByUserId: text("made_by_user_id"),
+  madeByKind: text("made_by_kind").$type<PrimaryAgentLinkMadeByKind>().notNull().default("admin"),
+  accountLinkId: uuid("account_link_id").references(() => primaryAgentAccountLinks.id, { onDelete: "set null" }),
   madeAt: timestamp("made_at", { withTimezone: true }).notNull().defaultNow(),
   personStoppedAt: timestamp("person_stopped_at", { withTimezone: true }),
   adminStoppedAt: timestamp("admin_stopped_at", { withTimezone: true }),
@@ -83,6 +87,10 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   peerRefusalCheck: check(
     "primary_agent_links_peer_refusal_check",
     sql`${table.peerRefusal} is null or ${table.peerRefusal} in ('stopped', 'paused')`,
+  ),
+  madeByKindCheck: check(
+    "primary_agent_links_made_by_kind_check",
+    sql`${table.madeByKind} in ('admin', 'person')`,
   ),
 }));
 

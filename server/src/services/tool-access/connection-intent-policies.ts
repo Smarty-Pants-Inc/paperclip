@@ -9,6 +9,13 @@ import {
 } from "@paperclipai/db";
 import type { ToolAccessMutationDb } from "./types.js";
 
+/**
+ * The policy types a connection-intent grant writes: an approval policy for an
+ * ask-first tool and, for a low-trust agent on a company-wide install, a named
+ * allow for each other granted tool. Both live and die with the grant.
+ */
+export const CONNECTION_INTENT_POLICY_TYPES = ["require_approval", "allow"] as const;
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -104,7 +111,7 @@ export async function lockConnectionIntentPolicies(
     .from(toolPolicies)
     .where(and(
       eq(toolPolicies.companyId, companyId),
-      eq(toolPolicies.policyType, "require_approval"),
+      inArray(toolPolicies.policyType, CONNECTION_INTENT_POLICY_TYPES),
       sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
       sql`${toolPolicies.config}->>'connectionId' = ${connectionId}`,
       ...(agentId ? [sql`${toolPolicies.config}->>'agentId' = ${agentId}`] : []),
@@ -124,7 +131,7 @@ export async function deleteConnectionIntentPolicies(
 ) {
   const conditions = [
     eq(toolPolicies.companyId, input.companyId),
-    eq(toolPolicies.policyType, "require_approval"),
+    inArray(toolPolicies.policyType, CONNECTION_INTENT_POLICY_TYPES),
     sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
     sql`${toolPolicies.config}->>'connectionId' = ${input.connectionId}`,
   ];
@@ -186,7 +193,7 @@ export async function syncConnectionIntentPoliciesForProfile(
     .from(toolPolicies)
     .where(and(
       eq(toolPolicies.companyId, companyId),
-      eq(toolPolicies.policyType, "require_approval"),
+      inArray(toolPolicies.policyType, CONNECTION_INTENT_POLICY_TYPES),
       sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
       sql`${toolPolicies.config}->>'connectionId' = ${intentScope.connectionId}`,
       sql`${toolPolicies.config}->>'agentId' = ${intentScope.agentId}`,
@@ -244,7 +251,7 @@ export async function cleanupConnectionIntentPolicyAfterEntryDelete(
 }
 
 /**
- * Deletes connection_intent require_approval policies for a connection that no
+ * Deletes connection_intent policies (approval and named allow) for a connection that no
  * longer have an active, agent-bound connection-intent profile that can permit
  * that catalog entry. Issues no writes when no policies are orphaned.
  */

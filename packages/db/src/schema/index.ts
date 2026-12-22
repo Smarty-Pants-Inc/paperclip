@@ -293,8 +293,10 @@ export {
   primaryAgentLinkSeenStatements,
   type PrimaryAgentLinkSigningKeyStatus,
   type PrimaryAgentLinkEndedReason,
+  type PrimaryAgentLinkMadeByKind,
   type PrimaryAgentLinkPeerRefusal,
 } from "./primary_agent_links.js";
+export { primaryAgentAccountLinks } from "./primary_agent_account_links.js";
 
 export { chatVoiceReports } from "./chat_voice_reports.js";
 

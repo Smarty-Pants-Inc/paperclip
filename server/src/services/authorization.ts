@@ -668,7 +668,7 @@ function issuePrivacyPrincipal(actor: AuthorizationActor) {
   return null;
 }
 
-type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string;
+type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string | SQL;
 type PrivacyPrincipalSpec = { type: "user" | "agent"; id: PrivacyPrincipalIdValue };
 type SingleActorPrivacyShape = "none" | "user" | "agent:0" | "agent:1" | "agent:2";
 
@@ -1310,6 +1310,14 @@ function primaryAgentControlTarget(action: AuthorizationAction, resource: Author
 
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
   return (await issueListReadAccess(db, actor)).readCondition;
+}
+
+/** Check a candidate member in the current query. Never borrow the viewer's
+ * instance-admin or local session privileges for a different recipient. */
+export function memberIssueReadSqlCondition(userId: SQL): SQL<boolean> {
+  const personal = dashboardConversationCondition({ type: "board", userId });
+  if (issuePrivacyMode() !== "enforce") return personal;
+  return sql<boolean>`(${personal} and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userId })})`;
 }
 
 /** The predicate and the key used to share its results must come from the same read. */
@@ -4386,7 +4394,10 @@ export async function approvalReadSqlCondition(
   actor: AuthorizationActor,
   precomputedReadCondition?: SQL<boolean>,
 ): Promise<SQL<boolean>> {
-  const readable = precomputedReadCondition ?? await issueReadSqlCondition(db, actor);
+  return approvalReadConditionForIssues(precomputedReadCondition ?? await issueReadSqlCondition(db, actor));
+}
+
+export function approvalReadConditionForIssues(readable: SQL<boolean>): SQL<boolean> {
   return sql<boolean>`not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (

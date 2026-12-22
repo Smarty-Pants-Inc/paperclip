@@ -7,11 +7,12 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, instanceUserRoles,
+  agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, instanceSettings, instanceUserRoles,
   userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -211,7 +212,14 @@ type Answer = { status: number; body: any };
     if (home) await rm(home, { recursive: true, force: true });
   }, 120_000);
 
-  it("is off until an instance admin turns the guard on: no link can be made before", async () => {
+  it("the guard is on by default with no admin switch, and an explicit false turns it off and refuses makes", async () => {
+    const views = [
+      await call(one, "GET", "/api/instance/settings/experimental", asSession(ids.admin1)),
+      await call(two, "GET", "/api/instance/settings/experimental", asSession(ids.admin2)),
+    ];
+    expect(views.map((res) => [res.status, res.body?.enablePrimaryAgentLinks])).toEqual([[200, true], [200, true]]);
+    const turnedOff = await setGuard(one, ids.admin1, false);
+    expect([turnedOff.status, turnedOff.body?.enablePrimaryAgentLinks]).toEqual([200, false]);
     const before = await make(one, ids.admin1, ids.acorn, adaLink("one"));
     expect({ status: before.status, code: before.body?.code }).toEqual({ status: 422, code: "links_disabled" });
     const turnedOn = [await setGuard(one, ids.admin1, true), await setGuard(two, ids.admin2, true)];
@@ -421,6 +429,56 @@ type Answer = { status: number; body: any };
     expect((await setGuard(two, ids.admin2, true)).status).toBe(200);
     expect([(await halfOf(one, ids.admin1, ids.acorn, ids.cy)).state, (await halfOf(two, ids.admin2, ids.bluebird, ids.cy2)).state]).toEqual(["open", "open"]);
   }, 120_000);
+
+  it("a saved off survives an older build's save, a damaged neighbour and a save in the same moment", async () => {
+    const seen = async () => [
+      (await call(one, "GET", "/api/instance/settings/general", asSession(ids.admin1))).body?.primaryAgentLinksStopped ?? false,
+      (await call(one, "GET", "/api/instance/settings/experimental", asSession(ids.admin1))).body?.enablePrimaryAgentLinks,
+    ];
+    const damaged = async (general: unknown, experimental: unknown) => {
+      await one.db.update(instanceSettings).set({ general: general as Record<string, unknown>, experimental: experimental as Record<string, unknown> });
+      invalidateInstanceSettingsCache();
+    };
+    const [before] = await one.db.select().from(instanceSettings);
+    try {
+      expect((await setGeneral(one, ids.admin1, { primaryAgentLinksStopped: true })).status).toBe(200);
+      expect((await setGuard(one, ids.admin1, false)).status).toBe(200);
+      expect(await seen()).toEqual([true, false]);
+      // The build before the links writes both texts whole, with the keys it knows.
+      await damaged({ censorUsernameInLogs: true }, { enableEnvironments: true });
+      expect(await seen()).toEqual([true, false]);
+      await damaged({ backupRetention: "made-up damage" }, { enableDecisions: "made-up damage" });
+      expect(await seen()).toEqual([true, false]);
+      await damaged(before!.general, before!.experimental);
+      expect((await setGuard(one, ids.admin1, true)).status).toBe(200);
+      for (let round = 0; round < 20; round += 1) {
+        expect((await setGeneral(one, ids.admin1, { primaryAgentLinksStopped: false })).status).toBe(200);
+        const both = await Promise.all([
+          setGeneral(one, ids.admin1, { censorUsernameInLogs: round % 2 === 0 }), setGeneral(one, ids.admin1, { primaryAgentLinksStopped: true }),
+        ]);
+        expect([both.map((res) => res.status), (await seen())[0]]).toEqual([[200, 200], true]);
+      }
+    } finally {
+      await damaged(before!.general, before!.experimental);
+      await setGeneral(one, ids.admin1, { primaryAgentLinksStopped: false });
+      await setGuard(one, ids.admin1, true);
+    }
+  }, 120_000);
+
+  it("a Stop in the same moment as the company setting or a re-issue is always kept", async () => {
+    const cy = await halfOf(one, ids.admin1, ids.acorn, ids.cy);
+    const me = `${links(ids.acorn)}/me/${cy.id}`;
+    const setting = (enabled: boolean) => call(one, "PUT", `/api/companies/${ids.acorn}/primary-agents-cross-company`, asSession(ids.olivia), { enabled });
+    for (let round = 0; round < 20; round += 1) {
+      const both = await Promise.all([
+        call(one, "POST", `${me}/stop`, asSession(ids.cy), {}),
+        round % 2 ? setting(round % 4 === 1) : call(one, "POST", `${links(ids.acorn)}/${cy.id}/reissue`, asSession(ids.admin1), {}),
+      ]);
+      expect([both.map((res) => res.status), (await halfOf(one, ids.admin1, ids.acorn, ids.cy)).stoppedBy]).toEqual([[200, 200], "person"]);
+      expect((await call(one, "POST", `${me}/restart`, asSession(ids.cy), {})).status).toBe(200);
+    }
+    expect((await setting(true)).status).toBe(200);
+  }, 180_000);
 
   it("a short Off and On whose notice was missed still leaves the other half holding the old generation until its next call", async () => {
     const before = await halfOf(two, ids.admin2, ids.bluebird, ids.cy2);

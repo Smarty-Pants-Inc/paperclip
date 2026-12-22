@@ -8,20 +8,32 @@ message that same person's primary agent in another company. The two companies
 can be on one server or on two. Each company keeps its own **half** of the link,
 and each half governs both directions at its own end.
 
-Only an instance admin makes a link. The person stops and restarts their own
-link. An instance admin may stop any one link. Three switches pause links while
-they are set, and are never written onto a link:
+A signed-in person links their own accounts in two companies on one server in
+one call (`POST /api/companies/{companyId}/primary-agent-account-links`): both
+halves are checked and written in one transaction and confirmed by the
+automatic `hello`. Across two servers they make a one-time code on one of them
+(`POST .../primary-agent-account-links/claims`, valid for ten minutes) and give it
+to the same call on the other. The other server says `hello` before it answers: once
+that has arrived the link stands, even when the answer is lost. When neither
+arrives, or when a link has ended because the person's primary agent changed or their membership came back,
+they make a new code and call again: a half that exists stays as it is, an ended
+one opens again, and a stop is never lifted. An instance admin may still make, stop, restart and re-issue
+an administrative link. The person stops and restarts their own link. An
+instance admin may stop any one link. Three switches pause links while they are
+set, and are never written onto a link:
 
 - the company's own setting (`PUT /api/companies/{companyId}/primary-agents-cross-company`), on by default;
 - the server's kill switch, `primaryAgentLinksStopped` in `PATCH /api/instance/settings/general`;
 - the instance guard, `enablePrimaryAgentLinks` in `PATCH /api/instance/settings/experimental`.
 
-The guard is off by default, and a missing or invalid value reads as off. While
-it is off, no link can be made or remade, every half is paused, the exchange
-refuses every call, and the link key sets are not served. Only an instance admin
-changes the guard or the kill switch, signed in. A Cloud experimental-settings
-manager cannot change the guard, and an assistant connection cannot change
-either.
+The guard is on by default. An explicit `enablePrimaryAgentLinks: false` still
+turns it off: while it is off, no link can be made or remade, every half is
+paused, the exchange refuses every call, and the link key sets are not served.
+Both are kept apart from the other settings, so neither a damaged setting nor an
+older version of the server that saves the settings can turn links on again.
+Only an instance admin changes the guard or the kill switch. A Cloud
+experimental-settings manager cannot change the guard, and an assistant
+connection cannot change either.
 
 ## What is trusted, and what is not
 
@@ -37,9 +49,10 @@ passes only public facts: an address, a company id and a user id.
   key set from the address the instance admin recorded on its own half, never from
   the statement.
 - **What a verified statement proves:** which company of which server sent the
-  call, and for which of that company's people, as mapped on both servers by an
-  instance admin. Every local identity, target and label comes from the receiving
-  server's own half.
+  call, and for which of that company's people. A one-server person link maps
+  the person's own local account in both companies; an administrative link maps
+  them as recorded on both servers by an instance admin. Every local identity,
+  target and label comes from the receiving server's own half.
 - **What it does not prove:** which agent or run on the other server asked, or
   that the other server checked its own person, membership, setting or primary
   agent. A dishonest or compromised linked company can call as any of **its
@@ -102,8 +115,10 @@ at the same moment can both fetch, and dropping the cached sets resets it. A
 planned rotation publishes the next key 24 hours before it signs, so receivers see
 no gap. After an **emergency rotation**, a receiver can keep trusting the retired
 key from its cache for up to five minutes. An admin's stop of a half, or turning
-the kill switch on, drops the cached key sets at once. A key set that cannot be
-read refuses that call, but never marks a half "needs re-issue".
+the kill switch on, drops the cached key sets at once. A key set past its five
+minutes is not trusted until it is read again. While it cannot be read, calls are
+refused with `503 server_error`, the address is asked at most once every ten
+seconds, and no half is marked "needs re-issue".
 
 ## Stop history
 
@@ -172,8 +187,12 @@ Refusals: `409 peer_conflict` (with the existing `link`); `422 links_disabled`,
 ## The person's routes
 
 These take the person signed in (a session, or the local board), for their own
-links only. Agents and API keys are refused with `403 signed_in_person_required`.
-Another person's link answers `404`.
+links only. Agents, API keys and Cloud support logins are refused with
+`403 signed_in_person_required`. Another person's link answers `404`, and a
+person who is no longer an active member of the company sees no link there and
+can neither stop nor restart one. When the other account is already linked with
+someone else here, the person's own make answers `409 peer_conflict` with
+`link: null`.
 
 | Method | Path | Answers |
 |--------|------|---------|
@@ -190,14 +209,17 @@ Another person's link answers `404`.
 
 Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 stopped`,
 `paused`, `stale_generation` or `statement_replayed`, `413 body_too_large`,
-`422 envelope_invalid`, `429 statement_limit`. No company name is ever sent. The person's label for the
+`422 envelope_invalid`, `429 statement_limit`, and `503 server_error` while the
+sender's key set cannot be read: a set older than five minutes is not trusted until
+it is read again. The sender tries again later, and nothing is marked for re-issue. No company name is ever sent. The person's label for the
 other company comes only from the admin's make call.
 
 ## Logs and audit
 
 The exchange, the admin routes and the person's routes are private in HTTP logs.
-The logs record only the method, a fixed route name and the status: never headers
-(the statement), bodies or error text. The link audit holds ids, results, reasons
+The logs record only the method, a fixed route name and the status, and for a
+server fault its type, code and stack frames: never headers (the statement),
+bodies or error text. The link audit holds ids, results, reasons
 and generations, never message text, a key or a statement. Each message has one
 settlement per link and direction. Link activity is the person's own: it is
 hidden from company feeds, and the company event bus carries only an

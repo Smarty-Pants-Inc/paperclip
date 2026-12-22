@@ -21,6 +21,32 @@ export const makePrimaryAgentLinkSchema = z.object({
 }).strict();
 export type MakePrimaryAgentLink = z.infer<typeof makePrimaryAgentLinkSchema>;
 
+/**
+ * A signed-in person links their own accounts in two companies on one server, or across two servers with a
+ * claim token minted on the peer. The actor is the person; no admin-supplied user id or evidence date is taken.
+ * `peer.server` may be omitted (or equal this server's own origin) for the one-server path.
+ */
+export const makeOwnAccountLinkSchema = z.object({
+  peer: z.object({
+    server: peerServerSchema.optional(),
+    companyId: z.string().uuid(),
+    userId: z.string().trim().min(1).max(256),
+    companyName: z.string().trim().max(200).optional().nullable(),
+  }).strict(),
+  claimToken: z.string().trim().min(1).max(4096).optional(),
+}).strict();
+export type MakeOwnAccountLink = z.infer<typeof makeOwnAccountLinkSchema>;
+
+/** The person signed in on the peer mints a single-use claim bound to their account, company and the other origin. */
+export const createAccountLinkClaimSchema = z.object({
+  peer: z.object({
+    server: peerServerSchema,
+    companyId: z.string().uuid(),
+    userId: z.string().trim().min(1).max(256),
+  }).strict(),
+}).strict();
+export type CreateAccountLinkClaim = z.infer<typeof createAccountLinkClaimSchema>;
+
 export const listPrimaryAgentLinksQuerySchema = z.object({
   userId: z.string().trim().min(1).max(256).optional(),
 }).strict();
@@ -54,5 +80,7 @@ export const primaryAgentLinkExchangeEnvelopeSchema = z.object({
   inReplyToMessageId: z.string().uuid().optional().nullable(),
   body: z.string().max(PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS).optional(),
   refusal: z.enum(PRIMARY_AGENT_LINK_PEER_REFUSALS).optional(),
+  claimId: z.string().uuid().optional(),
+  claimToken: z.string().trim().min(1).max(256).optional(),
 }).strict();
 export type PrimaryAgentLinkExchangeEnvelopeInput = z.infer<typeof primaryAgentLinkExchangeEnvelopeSchema>;
