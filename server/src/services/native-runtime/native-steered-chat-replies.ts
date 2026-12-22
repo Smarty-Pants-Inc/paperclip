@@ -90,6 +90,7 @@ export async function readSteeredChatReplies(tx: Db, input: {
       and boundary.id = ${input.boundaryId})` : undefined,
   )).for("share");
   const person = new Set(people.map(({ id }) => id));
+  const personOpened = openIds.length > 0 && openIds.every(id => person.has(id));
   const replies = [];
   const seen = new Set<string>();
   let answeredSteer = false, openingAnswered = false;
@@ -111,10 +112,10 @@ export async function readSteeredChatReplies(tx: Db, input: {
     let questionCommentIds: string[];
     if (answers.length) {
       if (!answers.every(id => isCommentId(id) && person.has(id) && (applied.get(id) ?? Infinity) < row.seq)) return null;
-      // A steer whose delivered copy asked for one answer with the turn's sole opening (combinedOpeningId) shares
-      // the first final that names it with that opening, as in steered-reply-coverage.ts.
-      const opening: string[] = !openingAnswered && firstTurn?.id === input.turnId && openIds.length === 1 && person.has(openIds[0]!) &&
-        acks.some(ack => answers.includes(ack.id) && ack.combinedOpeningId === openIds[0]) ? [openIds[0]!] : [];
+      // A steer whose delivered copy asked for one answer with the turn's opening (combinedOpeningId) shares the first
+      // final that names it with every opening message, as in steered-reply-coverage.ts.
+      const opening: string[] = !openingAnswered && personOpened && firstTurn?.id === input.turnId && acks.some(ack =>
+        answers.includes(ack.id) && ack.combinedOpeningId !== null && ack.combinedOpeningId === context.wakeCommentId) ? openIds : [];
       questionCommentIds = [...new Set([...opening, ...answers as string[]])];
       openingAnswered ||= opening.length > 0;
       answeredSteer = true;
@@ -124,7 +125,7 @@ export async function readSteeredChatReplies(tx: Db, input: {
       questionCommentIds = continuing;
     } else {
       // ACK can precede the opening answer. The actual user item, not the ACK, changes attribution.
-      if (firstTurn?.id !== input.turnId || openIds.length !== 1 || !person.has(openIds[0]) || row.seq >= nextInputSeq) return null;
+      if (firstTurn?.id !== input.turnId || !personOpened || row.seq >= nextInputSeq) return null;
       questionCommentIds = openIds;
       openingAnswered = true;
     }

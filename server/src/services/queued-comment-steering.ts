@@ -211,7 +211,10 @@ export async function steeredOpeningInstruction(executor: Pick<Db, "select">, in
   const many = earlier.length > 1;
   return {
     text: `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`,
-    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : undefined,
+    // Names the opening this message is answered with: a sole opening by its own id; several, all the person's, by the
+    // run's wake message, which stands for them all.
+    combinedOpeningId: opening.length === 1 ? earlier[0]!.id
+      : earlier.length === opening.length && opening.includes(context.wakeCommentId as string) ? context.wakeCommentId as string : undefined,
   };
 }
 
