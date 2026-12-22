@@ -2357,7 +2357,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // A failed startup leaves the saved session alone unless this wake asked to reset it.
           // A refused exact resume never opened a turn. Re-publishing the pointer
           // from preparation would undo a concurrent Reset Sessions or a new writer.
-          const sessionUntouched = ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
+          // Fork: a system replacement that failed before native selection
+          // cannot publish either an empty pointer or the prior writer's id.
+          const recovery = parseObject(livenessRun.resultJson?.executionRecovery);
+          const unpublishedReplacement = agent.adapterType === "paperclip_runner" && taskSession && !goalCheckpointSession.current
+            && livenessRun.contextSnapshot?.source === "execution.reconciled" && livenessRun.contextSnapshot.forceFreshSession === true
+            && livenessRun.runtimeMode === "legacy" && !livenessRun.nativeSessionId && !livenessRun.sessionIdAfter
+            && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
+          const sessionUntouched = unpublishedReplacement || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false));
