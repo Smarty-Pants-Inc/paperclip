@@ -5561,6 +5561,13 @@ export function heartbeatService(
   };
   const dispatchAllowed = (canRun: () => boolean) => () => canRun() && readTaskDrain(new Date()) === null;
 
+  // `stateOnly` reads a few small columns, for a caller that only checks whose run it is and its state.
+  function getRunForCaller(runId: string, opts: { stateOnly: true }): ReturnType<typeof getRunCleanupState>;
+  function getRunForCaller(...args: Parameters<typeof getRun>): ReturnType<typeof getRun>;
+  function getRunForCaller(runId: string, opts?: { stateOnly: true } | Parameters<typeof getRun>[1]) {
+    return opts && "stateOnly" in opts ? getRunCleanupState(runId) : getRun(runId, opts);
+  }
+
   return {
     recoverLegacyAccountingReceipt,
     stopInvocationsForAgents,
@@ -5584,7 +5591,7 @@ export function heartbeatService(
     },
     list: listRuns,
 
-    getRun,
+    getRun: getRunForCaller,
 
     decorateActiveRunStatus: decorateHeartbeatRunRuntimeStatus,
     recordRuntimeProgress: recordCurrentHeartbeatRunRuntimeProgress,
