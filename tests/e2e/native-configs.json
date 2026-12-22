@@ -28,6 +28,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-invite-binds-primary.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-pinned-navigation.config.ts",
       "mode": "strict"
     },
@@ -36,6 +40,10 @@
       "mode": "report",
       "native": true,
       "reason": "new: it passes on its head and fails on its base in a local run, and has not run in the native CI job yet"
+    },
+    {
+      "config": "playwright-reasoning-display.config.ts",
+      "mode": "strict"
     },
     {
       "config": "playwright-composer-stop.config.ts",
