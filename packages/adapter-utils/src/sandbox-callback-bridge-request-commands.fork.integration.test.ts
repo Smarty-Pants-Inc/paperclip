@@ -1,7 +1,8 @@
 // Fork-only guards (Smarty-Pants-Inc/paperclip). Upstream's sandbox-callback-bridge.test.ts stays byte for byte.
 //
 // Guards: a request on the file bridge costs two commands in the sandbox, the poll that brings it and the one that writes
-// its response and removes it. Each command is a call to the sandbox provider, which limits how often one address may call.
+// its response and removes it; one that changes something costs a third, the read right before it is sent. Each command is
+// a call to the sandbox provider, which limits how often one address may call.
 //
 // The whole file bridge runs: the real factory, worker, gateway process, shell commands and queue files, with a real HTTP
 // server as the API. Only the provider is missing: the runner starts each command on this machine.
@@ -50,17 +51,18 @@ function purpose(script: string, stdout: string) {
   return "other";
 }
 
-async function startBridge(options: { answer?: (body: string) => Promise<void> } = {}) {
+async function startBridge(options: { answer?: (body: string) => Promise<void>; afterPoll?: (requests: string) => Promise<void> } = {}) {
   vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_POLL_INTERVAL_MS", undefined);
   vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS", undefined);
   const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-commands-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
-  const bodies: string[] = [];
+  const bodies: string[] = [], asked: string[] = [];
   const api = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk as Buffer);
     const body = Buffer.concat(chunks).toString("utf8");
     bodies.push(body);
+    asked.push(`${request.method} ${request.url}`);
     await options.answer?.(body);
     response.writeHead(200, { "content-type": "application/json" });
     response.end(JSON.stringify({ got: body.length, last: body.slice(-20) }));
@@ -76,6 +78,7 @@ async function startBridge(options: { answer?: (body: string) => Promise<void> }
       runner: { execute: async (input) => {
         const result = await run(input.command, input.args ?? [], input);
         commands.push(purpose(input.args?.at(-1) ?? "", result.stdout));
+        if (commands.at(-1) === "poll") await options.afterPoll?.(path.join(bridge.env.PAPERCLIP_BRIDGE_QUEUE_DIR!, "requests"));
         return result;
       } } },
   }))!;
@@ -86,18 +89,48 @@ async function startBridge(options: { answer?: (body: string) => Promise<void> }
       headers: { authorization: `Bearer ${bridge.env.PAPERCLIP_API_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ text }) });
     return { status: response.status, body: await response.json() as { got: number; last: string } };
   };
+  const get = async (word: string) => {
+    const response = await fetch(`${bridge.env.PAPERCLIP_API_URL}/api/issues/${word}`, { headers: { authorization: `Bearer ${bridge.env.PAPERCLIP_API_KEY}` } });
+    return response.status;
+  };
   const spent = () => commands.filter((command) => command !== "empty poll" && command !== "other");
-  return { post, bodies, commands, spent, requests, queued: () => readdirSync(requests).filter((name) => name.endsWith(".json")) };
+  return { post, get, asked, bodies, commands, spent, requests, queued: () => readdirSync(requests).filter((name) => name.endsWith(".json")) };
 }
 
 describe("what a request on the file bridge costs in commands", () => {
-  it("one after the other: a poll and a write each, and the queue is empty after each", async () => {
+  it("one after the other: a read costs a poll and a write, and the queue is empty after each", async () => {
+    const bridge = await startBridge();
+    for (const word of ["one", "two", "three"]) expect(await bridge.get(word)).toBe(200);
+    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(bridge.asked).toEqual(["one", "two", "three"].map((word) => `GET /api/issues/${word}`));
+    expect(bridge.spent()).toEqual(["poll", "write", "poll", "write", "poll", "write"]);
+  }, 60_000);
+
+  it("a request that writes is not sent when its file is gone right after the poll that brought it", async () => {
+    const { readFile } = await import("node:fs/promises");
+    // The gateway removes the file of a caller it has told to try again; the test does it in its place, at the worst moment.
+    const bridge = await startBridge({ afterPoll: async (requests) => {
+      for (const name of readdirSync(requests)) {
+        const file = path.join(requests, name);
+        if (name.endsWith(".json") && (await readFile(file, "utf8")).includes("told to try again")) await rm(file);
+      }
+    } });
+    const gone = new AbortController();
+    const first = bridge.post("told to try again", gone.signal).catch(() => "gone");
+    expect(await until(() => bridge.commands.includes("read"))).toBe(true);
+    expect((await bridge.post("the next one")).status).toBe(200);
+    gone.abort();
+    expect(await first).toBe("gone");
+    expect(bridge.bodies.map((body) => (JSON.parse(body) as { text: string }).text)).toEqual(["the next one"]);
+  }, 60_000);
+
+  it("one after the other: a write is read once more, by one command, and the queue is empty after each", async () => {
     const bridge = await startBridge();
     const words = ["first", "zwölf Äpfel 🍏", "third\nwith a line and a tab\t."];
     for (const text of words) expect((await bridge.post(text)).status).toBe(200);
     expect(await until(() => bridge.queued().length === 0)).toBe(true);
     expect(bridge.bodies.map((body) => (JSON.parse(body) as { text: string }).text)).toEqual(words);
-    expect(bridge.spent()).toEqual(words.flatMap(() => ["poll", "write"]));
+    expect(bridge.spent()).toEqual(words.flatMap(() => ["poll", "read", "write"]));
   }, 60_000);
 
   it("a large request is still read by itself, and arrives whole", async () => {
@@ -165,6 +198,23 @@ describe("what a request on the file bridge costs in commands", () => {
     const listed = await client.listJsonFilesWithText!(queue);
     expect(listed).toEqual([{ name: "a.json", text: "x".repeat(16 * 1024) }, { name: "b.json", text: "{\"text\":\"ä\\n\"}\n" }, { name: "c.json" }, { name: "d.json" }]);
     expect(listed.map(({ name }) => name)).toEqual(await client.listJsonFiles(queue));
+  });
+
+  it.each(["sh", "bash"])("a %s that traces its commands doesn't print a request on stderr", async (shell) => {
+    if (!existsSync(`/bin/${shell}`)) return;
+    const { createCommandManagedSandboxCallbackBridgeQueueClient } = await import("./sandbox-callback-bridge.js");
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-trace-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const queue = path.join(root, "requests"), text = "{\"body\":\"a person's words\"}";
+    await mkdir(queue);
+    await writeFile(path.join(queue, "a.json"), text);
+    let stderr = "";
+    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: root, shellCommand: shell as "sh" | "bash",
+      runner: { execute: async (input) => { const result = await run(input.command, ["-x", ...(input.args ?? [])], input); stderr += result.stderr; return result; } } });
+    expect(await client.listJsonFilesWithText!(queue)).toEqual([{ name: "a.json", text }]);
+    expect(stderr).toContain("set +x");
+    expect(stderr).not.toContain(Buffer.from(text).toString("base64").slice(0, 12));
   });
 
   it.each([["timed out", { exitCode: null, timedOut: true }], ["failed", { exitCode: 1, timedOut: false }]] as const)(

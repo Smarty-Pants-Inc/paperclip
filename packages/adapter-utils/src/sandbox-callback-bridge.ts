@@ -33,12 +33,22 @@ const DEFAULT_BRIDGE_POLL_INTERVAL_MS = 100;
 const EXPECTED_REQUEST_SHORT_POLL_MAX_MS = 3_000;
 const DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS = 30_000;
 // Fork: a poll brings request files up to this size along, at most this many, and the worker uses them only while the
-// poll is fresh: the gateway deletes the file of a caller that gave up, and an older copy would hide that.
+// poll is fresh, and only for a request that changes nothing. The gateway deletes the file of a caller that gave up or was
+// told to try again, and another worker may have taken it: a request that writes is read again right before it is sent.
 const BRIDGE_LISTED_REQUEST_MAX_BYTES = 16 * 1024;
 const BRIDGE_LISTED_REQUEST_MAX_COUNT = 8;
 const BRIDGE_LISTED_REQUEST_FRESH_MS = 1_000;
 const MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_BRIDGE_STOP_TIMEOUT_MS = 2_000;
+/** Fork: a request that may be sent from a copy although its caller is gone by now. Anything unreadable is not. */
+function requestChangesNothing(text: string): boolean {
+  try {
+    const method: unknown = JSON.parse(text)?.method;
+    return typeof method === "string" && /^(?:GET|HEAD)$/i.test(method.trim());
+  } catch {
+    return false;
+  }
+}
 const DEFAULT_BRIDGE_MAX_QUEUE_DEPTH = 64;
 // A `BridgeBodyReservation` owner (`http2-bridge-server.ts`) now bounds the
 // process-wide total of live request and response body bytes at
@@ -746,6 +756,7 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
     // Fork: one command for the names and the small files' text. A text line starts with a tab and follows its name.
     listJsonFilesWithText: async (remotePath) => {
       const result = await runShell(input.runner, input.remoteCwd, [
+        "set +x", // A box whose shell traces its commands would print the requests on stderr.
         `if [ -d ${shellQuote(remotePath)} ]; then`,
         "  taken=0",
         `  for file in ${shellQuote(remotePath)}/*.json; do`,
@@ -1202,7 +1213,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
       }
       let raw: string;
       try {
-        raw = listedText ?? await input.client.readTextFile(requestPath, readLimit); // Fork: the poll brought it.
+        // Fork: a request that writes is read again, so one whose file is gone by now is not sent.
+        raw = listedText !== undefined && requestChangesNothing(listedText) ? listedText : await input.client.readTextFile(requestPath, readLimit);
       } catch (error) {
         // The gateway deletes a request file when its caller stops waiting
         // (client-side timeout cleanup). A read that fails because the file is
