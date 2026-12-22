@@ -198,28 +198,9 @@ export async function reusableSandboxReplacementPlan(input: {
 
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
   if (input.adapterType !== "paperclip_runner" && scope?.adapterType !== "paperclip_runner") return "retire";
-  const verified = await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
-    stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId });
-  // Fork: a committed task result does not save a warm Pi thread. A previous
-  // turn's stamp can survive the handoff. Resume this box to finish the save
-  // unless the current publication belongs to the very writer being retired.
-  if (input.unretiredOwnerRunId) {
-    const [owner] = await db.select({ session: heartbeatRuns.nativeSessionId, runner: heartbeatRuns.runnerInstanceId,
-      issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, input.unretiredOwnerRunId),
-      eq(heartbeatRuns.driverKind, "pi_rpc"), sql`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'providerSessionId' is not null`));
-    if (owner) {
-      const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId);
-      if (!verified || !stamp || stamp.normalizedSessionId !== owner.session || stamp.runnerInstanceId !== owner.runner ||
-          !owner.issueId || owner.issueId !== lease.issueId) return null;
-      const [publication] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
-        eq(nativeHarnessBackups.companyId, lease.companyId), eq(nativeHarnessBackups.issueId, owner.issueId),
-        eq(nativeHarnessBackups.runId, input.unretiredOwnerRunId), eq(nativeHarnessBackups.status, "current"),
-        eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.manifestSha256, stamp.manifestSha256)));
-      if (!publication) return null;
-    }
-  }
-  if (!verified) {
+  const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId);
+  if (backup === "unsaved_owner") return null;
+  if (backup === "unavailable") {
     if (input.providerCannotStart === true) return "keep";
     // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the
     // backup can never appear and every attempt resumed this sandbox into the same failure (#22613). When that owner's
@@ -230,6 +211,31 @@ export async function reusableSandboxReplacementPlan(input: {
   }
 
   return "retire";
+}
+
+// Fork: a committed result is not the warm Pi thread's save. An earlier
+// turn's valid stamp can survive handoff. Both replacement and destruction
+// need a current publication from the writer whose retirement failed.
+export async function reusableSandboxBackupState(db: Db, lease: EnvironmentLease, ownerId?: string | null) {
+  const verified = lease.providerLeaseId && await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
+    stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId });
+  if (ownerId) {
+    const [owner] = await db.select({ session: heartbeatRuns.nativeSessionId, runner: heartbeatRuns.runnerInstanceId,
+      issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.id, ownerId),
+      eq(heartbeatRuns.driverKind, "pi_rpc"), sql`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'providerSessionId' is not null`));
+    if (owner) {
+      const stamp = lease.providerLeaseId && readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId);
+      if (!verified || !stamp || stamp.normalizedSessionId !== owner.session || stamp.runnerInstanceId !== owner.runner ||
+          !owner.issueId || owner.issueId !== lease.issueId) return "unsaved_owner";
+      const [publication] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+        eq(nativeHarnessBackups.companyId, lease.companyId), eq(nativeHarnessBackups.issueId, owner.issueId),
+        eq(nativeHarnessBackups.runId, ownerId), eq(nativeHarnessBackups.status, "current"),
+        eq(nativeHarnessBackups.scopeDigest, stamp.sessionScopeSha256), eq(nativeHarnessBackups.manifestSha256, stamp.manifestSha256)));
+      if (!publication) return "unsaved_owner";
+    }
+  }
+  return verified ? "current" : "unavailable";
 }
 
 async function committedNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
