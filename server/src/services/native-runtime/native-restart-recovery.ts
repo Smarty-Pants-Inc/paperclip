@@ -2773,6 +2773,20 @@ export async function claimNativeRestartRecoveries(input: {
       const generation = row.coordinator.controllerGeneration + 1;
       const leaseOwner = `${controller.bootId}:${generation}:${randomUUID()}`;
       const retiredRunner = claimKind === "reattach_remote_runner" ? runnerRetirement : null;
+      // Fork: an earlier server may have archived the inherited Pi conversation
+      // before its replacement Runner failed to sign in. Explain an already
+      // admitted bootstrap; this read grants no recovery or replacement right.
+      const [archived] = claimKind === "bootstrap_incomplete" && failedRemoteRetry && reboundSessionOnly
+        && row.run.driverKind === "pi_rpc" && checkpointRecord.driverKind === "pi_rpc"
+        && settledFailure?.originalFailureCode === "runner_ingress_startup_failed"
+        && settledFailure.providerEventsExist === false && remoteBootstrapProof === "bootstrap_incomplete"
+        ? await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.companyId, row.run.companyId), eq(heartbeatRunEvents.agentId, row.run.agentId),
+          eq(heartbeatRunEvents.runId, row.run.id), eq(heartbeatRunEvents.eventType, "run.performance.span"),
+          sql`${heartbeatRunEvents.payload} @> '{"schema":"paperclip.run-performance-span.v1","span":"provider.session.archive_before_replacement","outcome":"ok"}'::jsonb`,
+        )).limit(1) : [];
+      const conversationResetReason = archived
+        ? "The previous run attempt archived the saved conversation before the Runner could sign in." : undefined;
       const event = historyEntry({
         now,
         restartKind: input.restartKind,
@@ -2827,6 +2841,7 @@ export async function claimNativeRestartRecoveries(input: {
             : {}),
           recoveryHistory: appendBoundedRecoveryHistory({
             ...event, progressWatermarkSeq, progressAttempt, noProgressRestarts: restartCredit.noProgressRestarts,
+            ...(conversationResetReason ? { conversationResetReason } : {}),
             interruptionStartedAt,
             ...(retiredRunner ? { retiredRunnerCommandId: retiredRunner.commandId } : {}),
             ...(attemptKeptForProgress ? { attemptKeptForProgress } : {}),
@@ -2886,6 +2901,13 @@ export async function claimNativeRestartRecoveries(input: {
           errorCode: null,
           nativePhase: "observed",
           nativePhaseUpdatedAt: now,
+          // Fork: preserve an existing reason. Only session.started publishes the notice.
+          ...(conversationResetReason && !profile.sessionContinuity ? {
+            runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionContinuity}', ${JSON.stringify({
+              freshWithPriorConversation: true, reason: conversationResetReason, previousNativeSessionId: row.run.nativeSessionId,
+              previousProviderSessionId: checkpointRecord.providerSessionId,
+            })}::jsonb)`,
+          } : {}),
           ...(claimKind === "reattach_existing_runner" ||
           claimKind === "reattach_remote_runner"
             ? {}

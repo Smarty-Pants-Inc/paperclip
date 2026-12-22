@@ -10,6 +10,7 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { instanceSettingsService } from "../../services/instance-settings.js";
 import { attentionService } from "../../services/attention.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { closeWarmNativeSessionsForEnvironment, idleWarmNativeSessionOwners } from "../../services/native-runtime/native-session-executor.js";
@@ -20,13 +21,14 @@ import { models } from "@paperclipai/adapter-codex-local";
 // and runner-provider-launch.ts:255-262 is the process boundary. Its frames follow the Pi driver's responses:
 // startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
+type Fault = "exit" | "timeout" | "policy" | "ingress" | "missing";
 type DuringCrash = "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
 type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
 export function piConversationFixture(externalRunner?: ExternalRunner) {
   const fixture = nativeRestartFixture();
-  async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false) {
+  async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false, firstFault?: Fault) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -119,12 +121,24 @@ child.on('exit', code => process.exit(code ?? 0));
       const [workspace] = await db.insert(executionWorkspaces).values({ companyId, projectId: project.id, sourceIssueId: issueId,
         mode: "isolated_workspace", strategyType: "project_primary", name: "Task directory", status: "active", cwd, providerType: "local_fs" }).returning();
       await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issueId));
+    } else if (firstFault === "ingress") {
+      // Fork: the replacement box receives the same task-owned workspace, not a new task.
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+      const cwd = join(root, "task");
+      await mkdir(cwd);
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: issueId,
+        mode: "isolated_workspace", strategyType: "isolated_workspace", name: "Task files", status: "active", cwd,
+        providerType: "local_fs", providerRef: cwd }).returning();
+      await db.update(issues).set({ executionWorkspaceId: workspace!.id, executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "project_primary" } } }).where(eq(issues.id, issueId));
     }
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     const runnersByStateRoot = new Map<string, { runId: string; bundle: ReturnType<typeof createRunnerdCodexTransport> }>();
+    let originalRunId: string | undefined;
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
+      originalRunId ??= runId;
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contract = execution.completionContract.contract;
       const environmentLeaseId = execution.binding.executionWorkspaceId!;
@@ -135,9 +149,11 @@ child.on('exit', code => process.exit(code ?? 0));
           criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
         evidence: [], verification: [], artifacts: [], attentionRequests: review
           ? [{ kind: "review", ownerClass: "human", summary: "Owner: approve the March report for publication." }] : [] }));
-      const stateDirectory = join(root, execution.session.normalizedSessionId!);
       const external = await externalRunner?.({ execution, db, root });
       return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
+        // Fork: a replacement starts in an empty directory. Never let it resume from the original by accident.
+        const stateDirectory = join(root, runId !== originalRunId && (firstFault === "ingress" || firstFault === "missing") &&
+          (!recovery?.persistedSession || firstFault === "missing") ? `empty-${runId}-${transports.length}` : execution.session.normalizedSessionId!);
         // A restarted controller for the same run adopts the live Runner its
         // detached predecessor left on the shared state root. Launching a
         // second runnerd over the same runner-state.json races its journal.
@@ -264,8 +280,8 @@ child.on('exit', code => process.exit(code ?? 0));
 
 export function piCrashFixture(externalRunner?: ExternalRunner) {
   const open = piConversationFixture(externalRunner);
-  return async (firstFault: "exit" | "timeout" | "policy" = "exit", duringCrash?: DuringCrash) => {
-    const t = await open(duringCrash);
+  return async (firstFault: Fault = "exit", duringCrash?: DuringCrash) => {
+    const t = await open(duringCrash, false, false, firstFault);
     const { db, heartbeat, companyId, agentId, issueId, owner, first, holds, drain, mode, wake } = t;
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
@@ -277,7 +293,7 @@ export function piCrashFixture(externalRunner?: ExternalRunner) {
       expect(crashed).toMatchObject({ status: "failed", resultJson: { finalizationReasonCode: "provider_policy_refusal",
         providerFailure: { providerCode: "provider_policy_refusal" } } });
       await writeFile(mode, "ok");
-    } else {
+    } else if (firstFault !== "ingress" && firstFault !== "missing") {
       expect(crashed?.errorCode, crashed?.error ?? "resume").toBe("native_provider_process_crashed");
       expect(crashed!.error).toContain("run.attach");
       expect(crashed!.error).toContain("thread/resume");
