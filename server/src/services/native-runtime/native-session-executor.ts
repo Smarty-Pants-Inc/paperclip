@@ -26657,14 +26657,17 @@ async function createRunnerdBackendWithinSessionClaim(
                     // shorter history. Require both prior prefixes, and compare
                     // the full transfer with the box even if publication lagged.
                     const current = resolve(harnessBackupRoot(root), "current");
-                    const privateCopy = resolve(backupRoot, "current");
+                    // A crash between the two publication renames can leave
+                    // the only whole copy in either backup's previous slot.
+                    const priorRoots = [resolve(backupRoot, "current"), resolve(backupRoot, "previous"),
+                      resolve(harnessBackupRoot(root), "previous")];
                     const prior = lostDownload && await lstat(current).catch((error: NodeJS.ErrnoException) => {
                       if (error.code !== "ENOENT") throw error;
                       return null;
                     }) ? await savedPiHistory({ ...historyInput, root: current }) : undefined;
                     const prefix = lostDownload
-                      ? await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: prior }, [privateCopy])
-                      : await idlePiHistory({ ...historyInput, root: pendingRoot }, [privateCopy, current]);
+                      ? await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: prior }, priorRoots)
+                      : await idlePiHistory({ ...historyInput, root: pendingRoot }, [...priorRoots, current]);
                     if (lostDownload && (!prefix || !verified.runnerBytes || !verified.providerBytes ||
                         !await checkLive(activeRemoteRunner, remoteStateDirectory, { sessionHash: idleHash(normalizedSessionId),
                           history: prefix.sha256, runner: idleHash(verified.runnerBytes), provider: idleHash(verified.providerBytes) }))) {

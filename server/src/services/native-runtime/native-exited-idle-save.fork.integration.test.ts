@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, cp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
@@ -44,6 +44,8 @@ suite("published idle turn after a failed transfer", () => {
 
   it.each(["ready long foreign", "ready long matching", "ready short", "ready rewrite", "ready append",
     "ready private newer", "ready published newer",
+    "rotation private", "rotation published", "rotation private repeat", "rotation published repeat",
+    "rotation older", "rotation older repeat", "rotation foreign current", "rotation foreign previous",
     "exact repeat", "shorter repeat", "shorter transfer only", "shorter private repeat", "older private repeat",
     "exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
     "changed transcript", "truncated transcript", "foreign header", "one turn behind", "local setup error",
@@ -134,7 +136,8 @@ suite("published idle turn after a failed transfer", () => {
       await put(join(stateDir, transcript), history);
       const backupRoot = join(root, "failover-backups", "current"), captureRoot = join(root, "failover-backups", "warm", "current");
       await cp(stateDir, join(captureRoot, "runner"), { recursive: true });
-      const publishedBehind = fault === "one turn behind" || fault === "shorter transfer only" || fault === "shorter private repeat"
+      const rotation = fault.startsWith("rotation ");
+      const publishedBehind = fault.startsWith("rotation private") || fault === "one turn behind" || fault === "shorter transfer only" || fault === "shorter private repeat"
         || fault === "ready append" || fault === "ready private newer";
       if (publishedBehind) {
         // A valid archive and receipt for this provider session, but for its previous turn.
@@ -151,6 +154,20 @@ suite("published idle turn after a failed transfer", () => {
       // Either root can be one turn ahead of the other.
       if (fault === "ready private newer" || fault === "shorter private repeat") await put(join(captureRoot, "runner", transcript), history);
       if (fault === "ready published newer" || fault === "older private repeat") await put(join(captureRoot, "runner", transcript), previousHistory);
+      // A cut between the two renames leaves the only complete copy in previous.
+      const rotating = fault.startsWith("rotation published") ? backupRoot : captureRoot;
+      const previous = join(dirname(rotating), "previous");
+      const foreign = history.replace(thread, randomUUID());
+      if (rotation) {
+        if (fault.startsWith("rotation older")) {
+          await cp(rotating, previous, { recursive: true });
+          await put(join(previous, "runner", transcript), previousHistory);
+        } else {
+          if (rotating === backupRoot) await put(join(captureRoot, "runner", transcript), previousHistory);
+          await put(join(rotating, "runner", transcript), fault.includes("foreign") ? foreign : history);
+          if (fault !== "rotation foreign current") await rename(rotating, previous);
+        }
+      }
       if (fault.startsWith("reconnect")) {
         await put(join(stateDir, "runner-state.json"), { ...idle, reconnectCount: fault === "reconnect count regressed" ? 0 : 2,
           diagnostics: [...idle.diagnostics, "connection closed"],
@@ -216,6 +233,12 @@ suite("published idle turn after a failed transfer", () => {
             const file = operations[0].files[0];
             if (!resolve(file.sourcePath).startsWith(`${runtime}/`) ||
                 !resolve(file.targetPath).startsWith(`${root}/failover-backups/warm/.pending-`)) throw new Error("outside fixture");
+            if (rotation) {
+              if (transfers === 1 && fault.endsWith("repeat")) throw new Error("Boat signed download failed");
+              if (!fault.includes("older") && !fault.includes("foreign")) await put(join(stateDir, transcript), previousHistory);
+              await cp(stateDir, file.targetPath, { recursive: true });
+              return { operations: [] };
+            }
             if (fault.endsWith("repeat") || fault === "shorter transfer only") {
               if (transfers === 1) {
                 if (fault === "shorter repeat" || fault === "shorter private repeat") await put(join(stateDir, transcript), previousHistory);
@@ -262,6 +285,16 @@ suite("published idle turn after a failed transfer", () => {
         remoteWarmRecovery: { ...recovery!, checkpoint: fault === "provider" ? { ...checkpoint, providerSessionId: randomUUID() } : checkpoint,
           launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
           revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => { admissions++; } } });
+      if (rotation) {
+        const keep = fault.startsWith("rotation older");
+        if (keep) await expect(prepare).resolves.toHaveProperty("recoverSession");
+        else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
+        expect(transfers).toBe(fault.endsWith("repeat") ? 2 : 1);
+        expect(admissions).toBe(keep ? 1 : 0);
+        const retained = keep || fault === "rotation foreign current" ? rotating : previous;
+        expect(await readFile(join(retained, "runner", transcript), "utf8")).toBe(fault.includes("foreign") ? foreign : history);
+        return;
+      }
       if (fault.endsWith("repeat") || fault === "shorter transfer only") {
         const keep = fault === "exact repeat" || fault === "older private repeat";
         if (keep) await expect(prepare).resolves.toHaveProperty("recoverSession");
