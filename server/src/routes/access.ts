@@ -3900,6 +3900,23 @@ export function accessRoutes(
       ) {
         throw notFound("Invite not found");
       }
+      if (canReplayHumanInviteAccept && existingJoinRequestForInvite?.requestingUserId) {
+        // Fork: a used invite finishes a join. A person whose access an admin ended comes back only with a new invite.
+        const endedMembership = await db
+          .select({ status: companyMemberships.status })
+          .from(companyMemberships)
+          .where(
+            and(
+              eq(companyMemberships.companyId, companyId),
+              eq(companyMemberships.principalType, "user"),
+              eq(companyMemberships.principalId, existingJoinRequestForInvite.requestingUserId),
+            ),
+          )
+          .then((rows) => rows.find((row) => row.status === "archived" || row.status === "suspended"));
+        if (endedMembership) {
+          throw conflict("Your access to this company has ended. Ask an admin for a new invite.");
+        }
+      }
       const replayJoinRequestId = inviteAlreadyAccepted
         ? existingJoinRequestForInvite?.id ?? null
         : null;
