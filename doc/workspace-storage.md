@@ -504,7 +504,12 @@ dependencies; unsupported entries fail the save.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
-Unreferenced superseded versions receive a seven-day grace. Before cleanup a
+Unreferenced superseded versions receive a seven-day grace.
+`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS` sets a shorter one,
+in whole hours from 24 to 168, only for a save that a newer save replaces. That
+deadline is written when the newer save commits, and an existing deadline is not
+rewritten. Versions the cleanup pass schedules itself, and unfinished uploads,
+keep seven days. The grace never replaces the checks below. Before cleanup a
 published save needs a readable committed descendant in the same workspace
 or an explicit owner retirement receipt. Deleting a workspace, losing its
 pointer or retiring an unfinished upload is not such a receipt. Unproven
@@ -520,7 +525,7 @@ without changing rows or touching storage), or `off` (default, no retention work
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
 comma-separated list of company UUIDs to skip, including pending deletion
 retries. Omit the variable for no exclusions. Blank or invalid values for
-either setting stop startup. If a UUID matches no company, the controller
+any of these settings stop startup. If a UUID matches no company, the controller
 logs `snapshot_retention_unknown_company` with `unknownCompanyCount` and
 starts without retention for any company. Check the mode, exclusions and
 `matchedCompanyCount` on every controller after restart. An old process

@@ -29,6 +29,8 @@ export interface FileEncryptRequest {
   source: string;
   /** Created here, owner-only: `prefix`, then the ciphertext, then the 16-byte tag. */
   target: string;
+  /** Leave the tag out of `target` and return it as `authTag`, for a format that keeps it elsewhere. */
+  detachTag?: boolean;
   prefix: Uint8Array;
   key: Uint8Array;
   iv: Uint8Array;
@@ -38,6 +40,8 @@ export interface FileEncryption {
   plaintextSha256: string; plaintextBytes: number;
   /** Digest and size of everything written to `target`. */
   sha256: string; byteSize: number;
+  /** Present when `detachTag` was requested. */
+  authTag?: Uint8Array;
 }
 
 export interface FileDecryptRequest {
@@ -151,8 +155,10 @@ function fileCryptoWorker(require: NodeJS.Require): void {
           await writeAll(target, store(bytes(job.prefix)));
           const plaintextBytes = await pump(input, undefined, Infinity, cancel, target, part => { plaintext.update(part); return store(cipher.update(part)); });
           await writeAll(target, store(cipher.final()));
-          await writeAll(target, store(cipher.getAuthTag()));
-          return { plaintextSha256: plaintext.digest("hex"), plaintextBytes, sha256: stored.digest("hex"), byteSize };
+          const authTag = new Uint8Array(cipher.getAuthTag());
+          if (!job.detachTag) await writeAll(target, store(authTag));
+          return { plaintextSha256: plaintext.digest("hex"), plaintextBytes, sha256: stored.digest("hex"), byteSize,
+            ...(job.detachTag ? { authTag } : {}) };
         }
         const decipher = crypto.createDecipheriv("aes-256-gcm", key, bytes(job.iv));
         decipher.setAAD(bytes(job.aad)); decipher.setAuthTag(bytes(job.authTag));
