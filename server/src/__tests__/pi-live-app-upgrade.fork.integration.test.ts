@@ -8,13 +8,15 @@ import { createRemoteMcpToolFixture, createToolGatewayDbHarness, describeToolGat
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { buildNativeRuntimeContext, resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
-import { matchesRemoteWarmExecution } from "../services/native-runtime/native-session-executor.js";
+import { matchesRemoteWarmExecution, nativeControllerMigrationDescriptor, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { canonicalNativeRuntimeContextDigest, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, describeRunnerdNativeSessionBackend, type NativeRuntimeContextSnapshot } from "../vendor/paperclip-runner/index.js";
 import { toolAccessService } from "../services/tool-access.js";
 // Built by 8b07c495 buildNativeRuntimeContext for the agent below. The
 // machine-local rootPath is replaced; it is not part of the aggregate.
 import savedContext from "./fixtures/pi-v8-context.fork.json" with { type: "json" };
+// Written by the updated buildNativeRuntimeContext, with only the local root replaced as above.
+import liveContext from "./fixtures/pi-live-app-context.fork.json" with { type: "json" };
 
 const agentId = "20000000-0000-4000-8000-000000000002";
 const prior = savedContext as NativeRuntimeContextSnapshot;
@@ -63,10 +65,24 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     };
     const refresh = (await describeRunnerdNativeSessionBackend(execution(runId, current, true))).capabilities.toolRefreshOnResume === true;
     expect(refresh).toBe(true);
-    function compare(options: { from?: NativeRuntimeContextSnapshot; to?: NativeRuntimeContextSnapshot; pi?: boolean; refresh?: boolean; tool?: string; thread?: string } = {}) {
+    function compare(options: { from?: NativeRuntimeContextSnapshot; to?: NativeRuntimeContextSnapshot; pi?: boolean; refresh?: boolean; tool?: string; thread?: string;
+      selection?: { model: string; level: "high" | "xhigh" } } = {}) {
       const old = execution(savedId, options.from ?? prior, options.pi ?? true);
       const next = execution(runId, options.to ?? current, options.pi ?? true);
-      const authority = { toolRefreshOnResume: options.refresh ?? refresh, piLegacyMcpDigest: legacy.digest };
+      if (options.selection) {
+        old.provider = { kind: "pi_rpc", model: "paperclip/test-model", piRpcThinkingLevel: "high" };
+        next.provider = { kind: "pi_rpc", model: options.selection.model, piRpcThinkingLevel: options.selection.level };
+        expect(nativeControllerMigrationDescriptor(old, remoteV20).configDigest)
+          .not.toBe(nativeControllerMigrationDescriptor(next, remoteV20).configDigest);
+        if (old.provider.model !== next.provider.model) {
+          // A changed model must also prove the retained pack's exact predecessor.
+          expect.soft(piPackPredecessorMatches(old, next, savedId, refresh, undefined, false, false, { piLegacyMcpDigest: prior.mcp.digest })).toBe(true);
+          expect(piPackPredecessorMatches(old, next, savedId, refresh)).toBe(false);
+        }
+      }
+      // Selection binds the comparison to the saved assignment, not the next run's grants.
+      const authority = { toolRefreshOnResume: options.refresh ?? refresh,
+        piLegacyMcpDigest: (options.from ?? prior).mcp.assignmentSetId.startsWith("sha256:") ? prior.mcp.digest : undefined };
       const previousRun = { id: savedId, companyId, agentId, nativeSessionId: sessionId, runnerProfileJson: {
         nativeExecutionInput: old, nativeToolContractFingerprint: options.tool ?? remoteV20,
         sessionCheckpoint: { backendKind: "runner", driverKind: old.session.driverKind, sessionId: options.thread ?? "kept", providerSessionId: options.thread ?? "kept",
@@ -80,6 +96,19 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     return { compare, current, savedId, runId, sessionId };
   }
 
+  it("reads the new writer's live checkpoint without changing the original live digest", async () => {
+    const { current, compare } = await prepare();
+    const written = liveContext as NativeRuntimeContextSnapshot;
+    const expected = "fae90c96463a63b1c7a4dd8560cf7b9398c40f3304521cfb2e610784b4cbc3a4";
+    for (const context of [current, written]) {
+      expect(context.aggregateDigest).toBe(expected);
+      expect(canonicalNativeRuntimeContextDigest(context)).toBe(expected);
+    }
+    expect(compare({ from: written }).checkpoint?.sessionId).toBe("kept");
+    expect(compare({ from: written, pi: false }).checkpoint?.sessionId).toBe("kept");
+    expect(compare({ pi: false }).checkpoint).toBeNull();
+  });
+
   it("selects the old Pi checkpoint and verifies its warm predecessor under the same tool set", async () => {
     const { compare } = await prepare();
     const result = compare();
@@ -87,16 +116,32 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     expect(result.warm).toBe(true);
   });
 
-  realProcessIt("cold Pi rotation sends current declarations on thread/resume before the next turn", async () => {
+  it("keeps the thread of a checkpoint that has the present prompt and still the assigned tools", async () => {
+    const { compare, current } = await prepare();
+    const parts = { ...prior, prompt: current.prompt };
+    const saved = { ...parts, aggregateDigest: canonicalNativeRuntimeContextDigest(parts) } as NativeRuntimeContextSnapshot;
+    expect(saved.prompt.revision).toBe("paperclip-execution.v9");
+    const result = compare({ from: saved });
+    expect.soft(result.checkpoint?.sessionId).toBe("kept");
+    expect(result.warm).toBe(true);
+    const later = { ...parts, prompt: { ...current.prompt, revision: "paperclip-execution.v10" } };
+    expect(compare({ from: { ...later, aggregateDigest: canonicalNativeRuntimeContextDigest(later) } as NativeRuntimeContextSnapshot }).checkpoint).toBeNull();
+  });
+
+  realProcessIt.each(["declarations", "level", "model", "model and level"])(
+    "cold Pi rotation sends current declarations on thread/resume before the next turn: %s", async change => {
     const { compare, current, savedId, runId, sessionId } = await prepare();
-    const root = join(home.home, "rotation"), log = join(root, "requests"), proxy = join(root, "pi-proxy");
+    const root = join(home.home, `rotation-${runId}`), log = join(root, "requests"), proxy = join(root, "pi-proxy");
+    const model = change.includes("model") ? "paperclip/second-model" : "paperclip/test-model";
+    const level = change.includes("level") ? "xhigh" : "high";
     await mkdir(root);
     const args = [fakeCodexAppServer, "--state-file", join(root, "provider"), "--request-log", log, "--durable-turn-ids"];
     await writeFile(proxy, `#!/bin/sh\nexec ${args.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(" ")}\n`, { mode: 0o700 });
     const tool = (name: string) => ({ name, description: name, inputSchema: { type: "object" } });
     const open = (id: string, runtimeContext: NativeRuntimeContextSnapshot, resume = false) => createRunnerdCodexTransport({
       provider: "pi_rpc", stateDirectory: root, runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer,
-      codexArgs: args.slice(1), piProxyPath: proxy, piRpcModel: "paperclip/test-model", runtimeContext,
+      codexArgs: args.slice(1), piProxyPath: proxy, piRpcModel: resume ? model : "paperclip/test-model", runtimeContext,
+      ...(change !== "declarations" ? { piRpcThinkingLevel: resume ? level : "high" } : {}),
       prpIdentity: { runnerInstanceId: "runner", environmentLeaseId: "lease", normalizedSessionId: sessionId,
         runId: id, turnId: `turn-${id}`, itemId: `item-${id}` }, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
       ...(resume ? { resumeDynamicTools: [tool("call_api")] } : {}),
@@ -119,7 +164,9 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
         dynamicTools: [tool("resolve_review")] })).thread as { id: string };
       await turn(first);
       await first.transport.close();
-      const { checkpoint } = compare({ thread: thread.id });
+      const { checkpoint, warm } = compare({ thread: thread.id,
+        ...(change !== "declarations" ? { selection: { model, level } } : {}) });
+      expect.soft(warm).toBe(true);
       expect(checkpoint?.sessionId).toBe(thread.id);
       second = open(runId, current, true);
       await second.transport.request("thread/read", { threadId: checkpoint!.sessionId });
@@ -128,6 +175,12 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
         .filter(frame => ["thread/start", "thread/resume", "turn/start"].includes(frame.method));
       expect(frames.map(frame => frame.method)).toEqual(["thread/start", "turn/start", "thread/resume", "turn/start"]);
       expect(frames[2].params.threadId).toBe(thread.id);
+      if (change !== "declarations") {
+        expect(second.evidence().runnerPid).not.toBe(first.evidence().runnerPid);
+        // Runner names the model on thread/resume, then the level on turn/start.
+        expect(frames[2].params.model).toBe(model);
+        expect(frames[3].params).toMatchObject({ threadId: thread.id, effort: level });
+      }
       const names = (i: number) => frames[i].params.dynamicTools.map((t: { name: string }) => t.name);
       expect(names(0)).toContain("resolve_review");
       expect(names(2)).toContain("call_api");
@@ -140,8 +193,11 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     }
   }, 90_000);
 
-  it("rejects a real app assignment change", async () => {
-    expect((await prepare(true)).compare()).toEqual({ checkpoint: null, warm: false });
+  it("permits an assignment change only with refresh, including for the warm predecessor", async () => {
+    // The selection cases also check the granted declarations and refusal on revocation.
+    const { compare } = await prepare(true);
+    expect(compare()).toMatchObject({ checkpoint: { sessionId: "kept" }, warm: true });
+    expect(compare({ refresh: false })).toEqual({ checkpoint: null, warm: false });
   });
 
   it("does not relax the direction, provider, tool contract, legacy shape or refresh requirement", async () => {
@@ -154,6 +210,11 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     const malformed = { ...prior, mcp: { ...prior.mcp, assignmentSetId: "other" } };
     malformed.aggregateDigest = canonicalNativeRuntimeContextDigest(malformed);
     expect(compare({ from: malformed })).toEqual(denied);
+    const wrongRun = { ...prior, mcp: { ...prior.mcp, bindingId: `native-mcp:${randomUUID()}` } };
+    expect(compare({ from: wrongRun })).toEqual(denied);
+    const wrongDigest = { ...prior, mcp: { ...prior.mcp, digest: "a".repeat(64) } };
+    wrongDigest.aggregateDigest = canonicalNativeRuntimeContextDigest(wrongDigest);
+    expect(compare({ from: wrongDigest })).toEqual(denied);
     expect(compare({ from: current }).checkpoint?.sessionId).toBe("kept");
   });
 });

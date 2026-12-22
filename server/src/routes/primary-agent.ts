@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { agents, companies, issues, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { primaryAgentMessageSchema, updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -12,7 +12,7 @@ import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
 import { sendPrimaryAgentMessage } from "../services/primary-agent-messages.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { LOCAL_BOARD_USER_ID, listPrimaryAgents, primaryAgentService } from "../services/primary-agent.js";
-import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, hasCompanyAccess, isProfileLockedBoardKey } from "./authz.js";
 
 /** Sign-up saves the email as the display name when none is given: never show that, or an address-like name. */
 function displayNameOrNull(name: string | null, email: string | null): string | null {
@@ -106,10 +106,35 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
         resource: { type: "agent", companyId, agentId: row.agentId } });
       if (!decision.allowed) continue;
       visible.push({ userId: row.userId, userName: displayNameOrNull(row.userName, row.userEmail), agentId: row.agentId,
-        // An agent addresses a person's primary agent by the person (POST .../messages): it is never given a chat's id.
-        conversationIssueId: callerAgentId ? null : await readableConversationId(req, companyId, row.agentId, row.userId) });
+        // The person's chat with that agent, for whoever may read it: a primary agent reads there what the other one works on.
+        conversationIssueId: await readableConversationId(req, companyId, row.agentId, row.userId) });
     }
     res.json(visible);
+  });
+  // The agents the operator marks as principals' agents (experimental.principalAgentIds), limited to this company's
+  // agents the actor may read, or null while the mark is unset. The sidebar uses this board-only list to filter
+  // chat pins and Recents for company members, including those who are not instance admins.
+  router.get("/companies/:companyId/principal-agents", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (isProfileLockedBoardKey(req)) {
+      throw forbidden("Profile-locked board API keys cannot list principals' agents", { code: "scope_denied" });
+    }
+    const listed = (await instanceSettingsService(db).getExperimental()).principalAgentIds;
+    if (!listed) {
+      res.json({ agentIds: null });
+      return;
+    }
+    const rows = await db.select({ id: agents.id }).from(agents)
+      .where(and(eq(agents.companyId, companyId), inArray(agents.id, listed)));
+    const agentIds: string[] = [];
+    for (const row of rows) {
+      const decision = await access.decide({ actor: req.actor, action: "agent:read",
+        resource: { type: "agent", companyId, agentId: row.id } });
+      if (decision.allowed) agentIds.push(row.id);
+    }
+    res.json({ agentIds });
   });
   // A primary agent writes to another person's primary agent, named by the person (POST .../primary-agents/:userId/messages).
   // The server finds that agent and its chat with its person; the answer names neither, so a person's choice to leave

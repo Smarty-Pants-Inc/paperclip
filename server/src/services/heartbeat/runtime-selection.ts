@@ -1,7 +1,6 @@
 import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
-import { resolveNativeRuntimeMcpSnapshot } from "../native-runtime/runtime-context.js";
-import { isNativeSessionId, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -1367,14 +1366,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // A legacy retry can still name the prior session after preparation reset it.
       // That id cannot authorize a combined prompt refresh, whatever caused the reset.
       const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;
-      // Fork: only the first saved Pi turn across the discovery upgrade
-      // needs the current assignments computed in the old representation.
+      // Fork: bind the comparison to the selected checkpoint, not today's grants.
+      // Pi refreshes declarations on resume; the gateway checks access on each call.
       const savedExecution = parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput) as unknown as NativeExecutionInput;
       if (toolRefreshOnResume && !vetoPiPromptComposition && taskResumeSessionId && taskResumeSessionId === requestedNativeSessionId &&
           nativeRuntimeResolution.profile.backend === "pi_rpc" && liveAppContext(nativeRuntimeContext) &&
-          "runtimeContext" in savedExecution && savedExecution.runtimeContext?.prompt?.revision === "paperclip-execution.v8" &&
+          "runtimeContext" in savedExecution && ASSIGNED_TOOL_PROMPT_REVISIONS.has(savedExecution.runtimeContext?.prompt?.revision) &&
           savedExecution.runtimeContext.mcp?.assignmentSetId?.startsWith("sha256:")) {
-        piLegacyMcpDigest = (await resolveNativeRuntimeMcpSnapshot({ db, agent, runId: run.id })).digest;
+        piLegacyMcpDigest = savedExecution.runtimeContext.mcp.digest;
       }
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         piLegacyMcpDigest, vetoPiPromptComposition,

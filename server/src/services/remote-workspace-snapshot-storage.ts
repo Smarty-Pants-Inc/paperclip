@@ -11,7 +11,7 @@ import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
+import { companyMemberships, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
@@ -99,6 +99,52 @@ export async function beginWorkspaceSnapshot(db: Db, input: {
 export async function getWorkspaceSnapshot(db: Db, input: { companyId: string; workspaceId: string; snapshotId: string }) {
   const [row] = await db.select().from(executionWorkspaceSnapshots).where(scope(input));
   return row && ["uploaded", "committed", "superseded"].includes(row.status) ? reference(row) : null;
+}
+
+/** Only an explicit owner decision retires a published save. The automatic
+ * retiredSave operation concerns a failed capture, not the archive it names. */
+export async function retireWorkspaceSnapshot(db: Db, input: {
+  companyId: string; workspaceId: string; snapshotId: string; actorId: string;
+}) {
+  const { persistActivity, publishActivity } = await import("./activity-log.js");
+  const publication = await db.transaction(async tx => {
+    const [owner] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, input.companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, input.actorId), eq(companyMemberships.status, "active"),
+      eq(companyMemberships.membershipRole, "owner"))).for("share");
+    if (!owner || !input.actorId.trim()) failure("retirement_not_authorized");
+    const [row] = await tx.select().from(executionWorkspaceSnapshots).where(scope(input)).for("update");
+    if (!row || !["committed", "superseded"].includes(row.status)) failure("not_published");
+    const receipt = await persistActivity(tx as unknown as Db, {
+      companyId: row.companyId, actorType: "user", actorId: input.actorId,
+      action: "workspace.snapshot_retired", entityType: "execution_workspace_snapshot", entityId: row.id,
+      details: { workspaceId: row.executionWorkspaceId, snapshotId: row.id },
+    });
+    await tx.update(executionWorkspaceSnapshots).set({
+      metadata: { ...row.metadata, retirementActivityId: receipt.activity!.id },
+    }).where(scope(input));
+    await notifyRemoteWorkspaceSnapshots(tx, `workspace:${row.executionWorkspaceId}`);
+    return receipt.publication;
+  });
+  publishActivity(publication);
+}
+
+/** Never use a cached restore to prove that the replacement still exists.
+ * The normal download verifies size, ciphertext digest, authentication and
+ * the bound plaintext digest before its scratch files are discarded. */
+export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow,
+  role: "candidate" | "successor", signal?: AbortSignal) {
+  if (row.format !== FORMAT) failure("format_invalid");
+  const ref = reference(row);
+  await verifyStoredSize(storage, ref, signal);
+  const wrapped = await snapshotKey(ref);
+  if (role === "candidate") return;
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-retention-"));
+  try {
+    await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: path.join(scratch, "archive"), signal });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 export async function findUnchangedWorkspaceSnapshot(input: {
