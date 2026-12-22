@@ -1,8 +1,7 @@
-import { and, asc, desc, eq, inArray, lt, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { activityLog, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { issueCommentMetadataSchema, type IssueCommentMetadata } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
-import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, type ActivityPublication } from "../activity-log.js";
 import { keyValueRow, runLinkRow } from "../recovery/notice-format.js";
@@ -20,6 +19,8 @@ export async function writeFreshSessionMarker(tx: Transaction, input: {
   run: typeof heartbeatRuns.$inferSelect;
   mayInsert: boolean;
   upgradeBase?: boolean;
+  /** Receipt time of the run's real session.started event. */
+  startedAt: Date;
 }): Promise<ActivityPublication | null> {
   const { issue, run } = input;
   const freshContinuity = parseObject(parseObject(run.runnerProfileJson).sessionContinuity);
@@ -41,32 +42,13 @@ export async function writeFreshSessionMarker(tx: Transaction, input: {
     const workspaceContinuity: NonNullable<IssueCommentMetadata["workspaceContinuity"]> =
       continuity.success && continuity.data ? continuity.data
         : { mode: "unknown", sourceRunId: null, contentOrigin: "unknown" };
-    const wakeIds = [...new Set([...queuedCommentIdsFromRunContext(context),
-      ...[context.wakeCommentId, context.commentId].filter((id): id is string => typeof id === "string" && id.length > 0)])];
-    const [wake] = wakeIds.length ? await tx.select({ createdAt: issueComments.createdAt }).from(issueComments)
-      .where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-        inArray(issueComments.id, wakeIds)))
-      .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1) : [];
-    let markerAt = run.createdAt;
-    if (wake) {
-      const [previous] = await tx.select({ createdAt: issueComments.createdAt }).from(issueComments)
-        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issueComments.createdByRunId))
-        .where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-          eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, run.agentId),
-          eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.runtimeMode, "native"),
-          lt(heartbeatRuns.createdAt, run.createdAt)))
-        .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
-      // Strict millisecond gaps avoid depending on the thread's UUID tie-breaker.
-      markerAt = new Date(Math.max(wake.createdAt.getTime() - 1,
-        previous ? previous.createdAt.getTime() + 1 : -Infinity));
-    }
     const [comment] = await insertIssueComment(tx, {
       companyId: issue.companyId, issueId: issue.id, authorType: "system",
       authorAgentId: null, authorUserId: null, createdByRunId: null,
       conversationSessionGeneration: issue.conversationSessionGeneration,
       body: NATIVE_FRESH_SESSION_MARKER,
       presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
-      metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections }, createdAt: markerAt,
+      metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections }, createdAt: input.startedAt,
     });
     markerId = comment!.id;
     publication = (await persistActivity(tx as unknown as Db, {

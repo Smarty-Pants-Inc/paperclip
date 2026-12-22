@@ -228,10 +228,12 @@ export async function persistFreshSessionSelection(db: Db, input: {
       || issue.assigneeAgentId !== run.agentId
       || (issue.conversationAgentId && (issue.conversationAgentId !== run.agentId
         || parseObject(run.contextSnapshot).conversationSessionGeneration !== issue.conversationSessionGeneration))) return;
-    const [started] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.agentId, run.agentId),
-      eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "session.started"))).limit(1);
-    if (started) publication = await writeFreshSessionMarker(tx, { issue, run, mayInsert: true, upgradeBase: true });
+    const [started] = await tx.select({ id: heartbeatRunEvents.id, createdAt: heartbeatRunEvents.createdAt })
+      .from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.agentId, run.agentId),
+        eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "session.started"))).limit(1);
+    if (started) publication = await writeFreshSessionMarker(tx, { issue, run, mayInsert: true, upgradeBase: true,
+      startedAt: started.createdAt });
   });
   if (publication) publishActivity(publication);
   if (noticeDropped) logger.warn({ runId: input.runId, issueId: input.issueId,
