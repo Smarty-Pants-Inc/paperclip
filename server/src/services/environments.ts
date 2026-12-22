@@ -15,7 +15,7 @@ import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
+import { cleanupLastUsedAt, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1589,6 +1589,9 @@ export function environmentService(db: Db) {
        * reusable owners for one sandbox.
        */
       replacesReusableLeaseId?: string | null;
+      // Fork: different allocation, same task. Fence the unresumable predecessor
+      // before the new lease becomes visible (including creation attachment).
+      markReplacedSandbox?: (tx: Db, replacementLeaseId: string) => Promise<boolean>;
       /**
        * Reactivate the exact lease row already owned by this heartbeat run.
        * Native same-run recovery re-enters environment startup after the
@@ -1690,6 +1693,7 @@ export function environmentService(db: Db) {
                   .where(
                     and(
                       eq(environmentLeases.id, input.replacesReusableLeaseId),
+                      reusableSandboxNotKeptAfterReplacementSql(),
                       eq(environmentLeases.companyId, input.companyId),
                       eq(environmentLeases.environmentId, input.environmentId),
                       sql`${environmentLeases.provider} is not distinct from ${input.provider ?? null}`,
@@ -1751,6 +1755,7 @@ export function environmentService(db: Db) {
                   .where(
                     and(
                       eq(environmentLeases.id, input.reusesReusableLeaseId),
+                      reusableSandboxNotKeptAfterReplacementSql(),
                       eq(environmentLeases.companyId, input.companyId),
                       eq(environmentLeases.environmentId, input.environmentId),
                       input.executionWorkspaceId
@@ -1793,7 +1798,11 @@ export function environmentService(db: Db) {
             })
           : db.transaction(async tx => {
               await prepareLeaseWrite(tx, lockAllocation);
-              return tx.insert(environmentLeases).values(values).returning().then(rows => rows[0] ?? null);
+              const [inserted] = await tx.insert(environmentLeases).values(values).returning();
+              if (inserted && input.markReplacedSandbox && !await input.markReplacedSandbox(tx as unknown as Db, inserted.id)) {
+                throw conflict("Reusable sandbox lease ownership changed during replacement.");
+              }
+              return inserted ?? null;
             }));
       if (!row) {
         throw new Error("Failed to acquire environment lease");
@@ -1876,7 +1885,7 @@ export function environmentService(db: Db) {
         .set({
           status,
           releasedAt: status === "retained" ? null : now,
-          lastUsedAt: now,
+          lastUsedAt: cleanupLastUsedAt(now),
           updatedAt: now,
           ...(options?.failureReason !== undefined ? { failureReason: options.failureReason } : {}),
           ...(options?.cleanupStatus !== undefined ? { cleanupStatus: options.cleanupStatus } : {}),

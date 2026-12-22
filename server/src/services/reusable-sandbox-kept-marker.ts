@@ -9,6 +9,13 @@ export function reusableSandboxKeptAfterReplacement(lease: Pick<EnvironmentLease
   return typeof marker === "object" && marker !== null && !Array.isArray(marker);
 }
 
+// Fork: cleanup is not task use. Read the marker on the row being written,
+// not a possibly older copy selected before the replacement committed.
+export function cleanupLastUsedAt(now: Date) {
+  return sql`case when ${reusableSandboxNotKeptAfterReplacementSql()} then ${now.toISOString()}::timestamptz
+    else ${environmentLeases.lastUsedAt} end`;
+}
+
 export function reusableSandboxNotKeptAfterReplacementSql() {
   return sql`not coalesce(${environmentLeases.metadata} ? ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, false)`;
 }

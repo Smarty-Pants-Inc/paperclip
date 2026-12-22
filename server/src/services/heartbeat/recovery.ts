@@ -1,3 +1,4 @@
+import { cleanupLastUsedAt } from "../reusable-sandbox-kept-marker.js";
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
 import { ACTIVE_RUN_STALE_THRESHOLD_MS, RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../run-activity-clock.js";
@@ -1682,7 +1683,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000,
             pendingCleanupController: { ...controller, attemptId, countedAttempt: true },
           })}::jsonb`,
-        lastUsedAt: now,
+        lastUsedAt: cleanupLastUsedAt(now),
         updatedAt: now,
       })
       .where(

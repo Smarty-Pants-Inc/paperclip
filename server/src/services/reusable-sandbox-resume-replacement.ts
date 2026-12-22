@@ -9,7 +9,7 @@ import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-ha
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
-import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY, reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -148,10 +148,8 @@ export async function reusableSandboxLeaseIsIdle(input: {
  * Anything else (unsaved work, a live owner, a legacy workspace with no saved
  * version, an access refusal) keeps the strict preserve-and-retry behavior.
  *
- * This only reads. The caller creates and records the replacement first, then
- * calls `retireReplacedReusableSandboxLease` or `keepReplacedReusableSandboxLease`,
- * so a failed creation or a restart in between leaves the preserved lease
- * eligible for the next attempt.
+ * This only reads. The caller marks the predecessor in the transaction
+ * recording the replacement, so a failed creation leaves it eligible.
  */
 export async function reusableSandboxReplacementPlan(input: {
   db: Db;
@@ -231,10 +229,15 @@ export async function retireReplacedReusableSandboxLease(input: {
   lease: EnvironmentLease;
   companyId: string;
   heartbeatRunId: string;
+  replacementLeaseId: string;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
   const now = new Date();
+  // Fork: even a destroy can become a stop-only release. Never resume this predecessor.
+  const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
+    runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(), disposition: "retire",
+  } };
   const held = abandonedWorkspaceFilesHeldOnLeaseRowSql();
   const [claimed] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
     status: sql`case when ${held} then 'retained' else 'pending_cleanup' end`,
@@ -243,13 +246,14 @@ export async function retireReplacedReusableSandboxLease(input: {
     releasedAt: now,
     lastUsedAt: now,
     updatedAt: now,
-    metadata: sql`case when ${held} then coalesce(${environmentLeases.metadata}, '{}'::jsonb)
-      || ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_PARKED_KEY]: { parkedAt: now.toISOString() } })}::jsonb
-      else ${environmentLeases.metadata} end`,
+    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(marker)}::jsonb
+      || case when ${held} then ${JSON.stringify({ [ABANDONED_WORKSPACE_FILES_PARKED_KEY]: { parkedAt: now.toISOString() } })}::jsonb
+      else '{}'::jsonb end`,
   }).where(and(
     eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, input.companyId),
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),
+    reusableSandboxNotKeptAfterReplacementSql(),
     inArray(environmentLeases.status, ["released", "retained"]),
     sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
     sql`NOT EXISTS (
@@ -282,7 +286,9 @@ export async function keepReplacedReusableSandboxLease(input: {
     eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, input.companyId),
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+    reusableSandboxNotKeptAfterReplacementSql(),
     inArray(environmentLeases.status, ["released", "retained"]),
+    sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
     sql`NOT EXISTS (
       SELECT 1 FROM ${heartbeatRuns}
       WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
