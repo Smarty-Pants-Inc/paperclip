@@ -74,17 +74,35 @@ export async function readRecoverableRunLog(
         );
       },
     );
-  return store.read(handle, { priority: "interactive", ...options });
+  return store.read(handle, { priority: "interactive", ...options,
+    ...(known?.logBytes == null ? {} : { recordedBytes: known.logBytes }) });
+}
+
+export const usernameRedaction = (db: Db) => async (): Promise<CurrentUserRedactionOptions> => ({
+  enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
+});
+
+export async function settledRunRedaction(db: Db, companyId: string, agentId: string, runId: string,
+  getRedactionOptions: () => Promise<CurrentUserRedactionOptions>) {
+  const [redaction, identityRedactor, secrets] = await Promise.all([
+    getRedactionOptions(),
+    agentIdentityService(db).createExistingLogRedactor(companyId, agentId),
+    createRunSecretRedactionRegistry(db).redactionValuesForRun(companyId, runId),
+  ]);
+  for (const value of secrets)
+    identityRedactor.values.push(...createAgentIdentityRedactor(value).values);
+  identityRedactor.values.sort((left, right) => right.length - left.length);
+  return { redaction, identityRedactor };
 }
 
 export async function recoverSettledNativeRunLog(
   db: Db,
   store: RunLogStore,
   logRef: string,
-  getRedactionOptions: () => Promise<CurrentUserRedactionOptions> = async () => ({
-    enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
-  }),
+  getRedactionOptions: () => Promise<CurrentUserRedactionOptions> = usernameRedaction(db),
   requestSignal?: AbortSignal,
+  // Fork: a repair by an operator is not bound to a page's wait, and records the whole log's digest.
+  { lifetimeMs = 30_000, computeDigest = false }: { lifetimeMs?: number; computeDigest?: boolean } = {},
 ) {
   requestSignal?.throwIfAborted();
   const binding = /^([a-f0-9-]+)\/([a-f0-9-]+)\/([a-f0-9-]+)$/.exec(logRef);
@@ -97,7 +115,7 @@ export async function recoverSettledNativeRunLog(
   const existing = pending.get(logRef);
   if (existing) return awaitRecovery(existing, requestSignal);
   const controller = new AbortController();
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(lifetimeMs)]);
   const finishWork = beginIdleTrackedWork();
   const runId = binding[3]!,
     companyId = binding[1]!;
@@ -122,14 +140,7 @@ export async function recoverSettledNativeRunLog(
     const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eligible());
     signal.throwIfAborted();
     if (!run) return;
-    const [redaction, identityRedactor, secrets] = await Promise.all([
-      getRedactionOptions(),
-      agentIdentityService(db).createExistingLogRedactor(companyId, binding[2]!),
-      createRunSecretRedactionRegistry(db).redactionValuesForRun(companyId, runId),
-    ]);
-    for (const value of secrets)
-      identityRedactor.values.push(...createAgentIdentityRedactor(value).values);
-    identityRedactor.values.sort((left, right) => right.length - left.length);
+    const { redaction, identityRedactor } = await settledRunRedaction(db, companyId, binding[2]!, runId, getRedactionOptions);
     attachRunOutputRedactor(runId, identityRedactor);
     const handle = await store.begin({
       companyId,
@@ -192,7 +203,7 @@ export async function recoverSettledNativeRunLog(
     } catch (error) {
       failure ??= error;
     } finally {
-      const summary = await store.finalize(handle, { computeDigest: false });
+      const summary = await store.finalize(handle, { computeDigest });
       if (summary.bytes === null) failure ??= new Error("native_run_log_recovery_incomplete");
       if (!failure && summary.bytes !== null) {
         signal.throwIfAborted();

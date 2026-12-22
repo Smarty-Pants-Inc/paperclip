@@ -36,6 +36,8 @@ export interface RunLogReadOptions {
   signal?: AbortSignal;
   priority?: ObjectJournalIOPriority;
   requireSealedBytes?: number;
+  /** Fork: the closed log's size in the run's row. A cached head that ends before it is older than a repair, and is read again. */
+  recordedBytes?: number;
 }
 
 export interface RunLogReadResult {
@@ -113,6 +115,8 @@ export interface RunLogStore {
   finalize(handle: RunLogHandle, options?: {
     computeDigest?: boolean;
     excerpts?: { stdoutExcerpt: string; stderrExcerpt: string };
+    /** Fork: publish what was admitted and give the writer up, but do not close the log: it lacks events. The summary is unknown. */
+    leaveOpen?: boolean;
   }): Promise<RunLogFinalizeSummary>;
   read(handle: RunLogHandle, opts?: RunLogReadOptions): Promise<RunLogReadResult>;
   remove?(handle: RunLogHandle, signal?: AbortSignal): Promise<void>;

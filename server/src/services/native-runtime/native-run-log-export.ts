@@ -218,12 +218,19 @@ export function createNativeRunLogCoverageVerifier(
     }
     if (envelope?.type !== "paperclip.prp.event") return;
     let event: PrpEvent;
-    try {
-      const parsed = validatePrpEvent(envelope.event);
-      if (!parsed.ok) throw unproven();
-      event = parsed.event;
-    } catch {
-      throw unproven();
+    if (options?.redactChunks) {
+      // Fork: redaction can lengthen a string past the event schema's limit, so a saved record need not pass the schema. The
+      // comparison below, of the complete record with its redacted source event, is the proof.
+      if (!envelope.event || typeof envelope.event !== "object" || Array.isArray(envelope.event)) throw unproven();
+      event = envelope.event as PrpEvent;
+    } else {
+      try {
+        const parsed = validatePrpEvent(envelope.event);
+        if (!parsed.ok) throw unproven();
+        event = parsed.event;
+      } catch {
+        throw unproven();
+      }
     }
     expected ??= await next();
     if (

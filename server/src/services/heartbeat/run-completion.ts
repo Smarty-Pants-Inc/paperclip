@@ -181,6 +181,7 @@ interface RunCompletionOutput {
   outputProgressState: { pending: { bytes: number } | null };
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
   settleDeferredLogRecovery?: () => Promise<void>;
+  completeNativeLog?: () => Promise<boolean>;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
@@ -839,14 +840,18 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     let sealedExcerpts: Pick<RunCompletionOutput, "stdoutExcerpt" | "stderrExcerpt"> | undefined;
     if (handle) {
       await output.settleDeferredLogRecovery?.();
+      // Fork: a log that lacks committed events is not closed.
+      const whole = await output.completeNativeLog?.() ?? true;
       if (outcome === "succeeded" && handle.store === "s3_segments" && handle.logRef === canonicalLogRef &&
           handle.attemptId && output.excerptAttemptId === handle.attemptId && runLogExcerptsInS3Enabled()) {
         sealedExcerpts = { stdoutExcerpt: output.stdoutExcerpt, stderrExcerpt: output.stderrExcerpt };
       }
       const excerpts = sealedExcerpts;
-      logSummary = await measureRunPhase("completion.output", () => excerpts
-        ? runLogStore.finalize(handle, { excerpts })
-        : runLogStore.finalize(handle));
+      logSummary = await measureRunPhase("completion.output", () => !whole
+        ? runLogStore.finalize(handle, { leaveOpen: true })
+        : excerpts
+          ? runLogStore.finalize(handle, { excerpts })
+          : runLogStore.finalize(handle));
     }
     const finalLogBytes = logSummary?.bytes;
     if (outputProgressState.pending && typeof finalLogBytes === "number") {
@@ -2061,7 +2066,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     if (handle) {
       try {
         await output.settleDeferredLogRecovery?.();
-        logSummary = await measureRunPhase("completion.output", () => runLogStore.finalize(handle));
+        const whole = await output.completeNativeLog?.() ?? true;
+        logSummary = await measureRunPhase("completion.output", () => whole
+          ? runLogStore.finalize(handle)
+          : runLogStore.finalize(handle, { leaveOpen: true }));
       } catch (finalizeErr) {
         logger.warn(
           { err: finalizeErr, runId },
