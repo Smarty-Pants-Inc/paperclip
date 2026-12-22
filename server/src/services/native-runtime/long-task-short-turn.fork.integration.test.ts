@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
+import { agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
   issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
@@ -15,8 +15,11 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { contextCompactionService } from "../context-compaction.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { heartbeatService } from "../heartbeat.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { requestTaskRetry } from "../task-retry.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Shown = { id: string; authorType: string; body: string; bodyTruncated?: boolean };
@@ -38,6 +41,7 @@ describeEmbeddedPostgres("a long task's kept conversation is told only what is n
     const agentId = randomUUID(), helper = randomUUID(), issueId = randomUUID(), avery = randomUUID(), blake = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "provider-proxy"), report = join(root, "reply.json");
     const turnLog = join(root, "turns"), refuseResume = join(root, "refuse-resume");
+    const crashOnResume = join(root, "crash-on-resume"), failTurns = join(root, "fail-turns");
     await mkdir(root);
     await writeFile(turnLog, "");
     await writeFile(proxy, `#!${process.execPath}
@@ -51,6 +55,8 @@ const requests = new Map();
 // The fake app server gives every new thread the same id. A real provider does not: number them.
 const count = ${JSON.stringify(join(root, "threads"))};
 const threads = () => existsSync(count) ? Number(readFileSync(count, 'utf8')) : 0;
+// The provider dies: the Runner sees its process end.
+const die = flag => { rmSync(flag); child.kill('SIGKILL'); process.exit(1); };
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line.split('codex-thread-1').join('kept-thread-'+threads()));
   const request = requests.get(frame.id);
@@ -64,12 +70,14 @@ createInterface({input:child.stdout}).on('line', line => {
     }
     if (method === 'turn/start') frame.result = { turn: { id: frame.result.turn.id, status: 'inProgress' } };
   }
+  if (frame.method === 'turn/completed' && existsSync(${JSON.stringify(failTurns)})) frame.params.turn.status = 'failed';
   process.stdout.write(JSON.stringify(frame)+'\\n');
 });
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'thread/start') writeFileSync(count, String(threads() + 1));
+  if (method === 'thread/resume' && existsSync(${JSON.stringify(crashOnResume)})) die(${JSON.stringify(crashOnResume)});
   // The provider no longer has the saved thread.
   if (method === 'thread/resume' && existsSync(${JSON.stringify(refuseResume)})) {
     rmSync(${JSON.stringify(refuseResume)});
@@ -196,12 +204,23 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(after).toHaveLength(before + 1);
       return { comment, run, turn: after.at(-1)! };
     }
+    /** The task's files stay in one directory that a later run can use again. */
+    async function keepDirectory() {
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+      const cwd = join(root, "files");
+      await mkdir(cwd);
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: issueId, mode: "isolated_workspace",
+        strategyType: "isolated_workspace", name: "Task files", status: "active", cwd, providerType: "local_fs", providerRef: cwd }).returning();
+      await db.update(issues).set({ executionWorkspaceId: workspace!.id, executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "project_primary" } } }).where(eq(issues.id, issueId));
+    }
     const ids = (turn: Turn) => turn.messages.map(message => message.id);
     /** The server that recorded this run's opening knew no more than what the opening carried whole. */
     const asOlderServer = (runId: string) => db.update(heartbeatRuns).set({
       runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'nativeOpeningHistory'` }).where(eq(heartbeatRuns.id, runId));
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, helper, old, gates, stop, runs, turns, drain, say, wake, send, ids, asOlderServer,
-      refuseNextResume: () => writeFile(refuseResume, "") };
+      refuseNextResume: () => writeFile(refuseResume, ""), crashNextResume: () => writeFile(crashOnResume, ""),
+      failTurns: (on: boolean) => on ? writeFile(failTurns, "") : rm(failTurns), keepDirectory };
   }
 
   /** A turn's messages without the page's own "New session" line, which a new conversation's start posts. */
@@ -307,6 +326,30 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(whole(third.turn)).toEqual([big[0]!.id, big[1]!.id, third.comment.id]);
     expect(t.ids(third.turn)).toEqual(whole(third.turn));
     expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+    // The turn says how many it shortened, and only then.
+    expect(second.turn.text).toContain("2 earlier messages are shortened here; they follow whole.");
+    expect(third.turn.text).not.toContain("shortened here");
+  }, 300_000);
+
+  // The third message, which wakes the agent, corrects the second. The three are over the limit together.
+  realProcessIt("shows a correction after the message it corrects, also when that one is cut", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const rates = await t.say(`Rates: ${"r".repeat(20_000)} END OF RATES`);
+    const total = await t.say(`START OF TOTALS The total is 41. ${"t".repeat(200_000)} END OF TOTALS`);
+    const second = await t.send(`Correction to my totals: the total is 42, not 41. ${"c".repeat(60_000)} END OF CORRECTION`);
+    expect(second.turn.compact).toBe(true);
+    const [first, cut, correction] = second.turn.messages;
+    expect(second.turn.messages, "in the order of writing").toHaveLength(3);
+    expect(first).toMatchObject({ id: rates.id, body: rates.body });
+    expect(cut).toMatchObject({ id: total.id, bodyTruncated: true });
+    expect(correction).toMatchObject({ id: second.comment.id, body: second.comment.body });
+    expect(cut!.body).toContain("The total is 41.");
+    expect(cut!.body).toContain(`"GET /api/issues/{id}/comments/{commentId}"`);
+    expect(cut!.body).toContain(total.id);
+    expect(second.turn.text).toContain("1 earlier message is shortened here; it follows whole.");
+    const third = await t.send("And May.");
+    expect(third.turn.messages).toEqual([total, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
   }, 300_000);
 
   realProcessIt("does not repeat a message that joined a starting run's first turn whole, and carries whole one it cut", async () => {
@@ -401,6 +444,71 @@ child.on('exit', code => process.exit(code ?? 0));
     const fourth = await t.send("And July.");
     expect(fourth.turn.thread).toBe(third.turn.thread);
     expect(said(fourth.turn)).toEqual([long.comment, fourth.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+  }, 300_000);
+
+  /** Ten messages of a person, too long for one long opening, that a turn no message started then carries whole. */
+  async function notesBeforeTurn(t: Awaited<ReturnType<typeof task>>) {
+    const notes = [];
+    for (let index = 0; index < 10; index += 1) notes.push(await t.say(`Note ${index}: ${"n".repeat(12_000)} END OF NOTE ${index}`));
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      requestedByActorType: "system", payload: { issueId: t.issueId },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, source: "issue.continuation", wakeReason: "issue_continuation_needed" } });
+    await t.drain();
+    return notes;
+  }
+  const wholeIn = (turns: Turn[], notes: Array<{ id: string }>) =>
+    notes.filter((_note, index) => turns.some(turn => turn.text.includes(`END OF NOTE ${index}`))).map(note => note.id);
+
+  // The turn began and did not end well, and a restart's recovery keeps the conversation: nothing shows that its saved
+  // state holds what the turn carried.
+  realProcessIt("sends again what a cut turn carried, when a restart keeps the conversation", async () => {
+    const t = await task();
+    await t.keepDirectory();
+    const first = await t.send("Please check April.");
+    await t.failTurns(true);
+    const before = (await t.turns()).length;
+    const notes = await notesBeforeTurn(t);
+    await t.failTurns(false);
+    const cut = (await t.turns()).slice(before), run = (await t.runs()).at(-1)!;
+    expect(run.status).toBe("failed");
+    expect(wholeIn(cut.slice(0, 1), notes), "the cut turn carried them").toEqual(notes.map(note => note.id));
+    // One machine can't lose a remote controller: only the failure's class is set, as in the restart recovery suite.
+    await t.db.update(heartbeatRuns).set({ errorCode: "native_session_interrupted", error: "runner_remote_process_identity_unavailable" })
+      .where(eq(heartbeatRuns.id, run.id));
+    const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.avery, actorSource: "session",
+      initiatedBy: "restart_recovery", observedRunId: run.id, idempotencyKey: `native-restart:${run.id}` });
+    expect(retry.accepted).toBe(true);
+    await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
+    await t.drain();
+    await t.send("And May.");
+    const after = (await t.turns()).slice(before + cut.length);
+    expect(after.map(turn => turn.thread), "one kept conversation").toEqual([first.turn.thread, first.turn.thread]);
+    expect(wholeIn(after, notes)).toEqual(notes.map(note => note.id));
+    const last = await t.send("And June.");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  // The provider died when the Runner resumed it, before any turn. The recovery keeps the conversation.
+  realProcessIt("sends what a run was to carry whose provider crashed before its turn, when the crash keeps the conversation", async () => {
+    const t = await task({ provider: "pi_rpc" });
+    const first = await t.send("Please check April.");
+    await t.crashNextResume();
+    const before = (await t.turns()).length;
+    const notes = await notesBeforeTurn(t);
+    const run = (await t.runs()).at(-1)!;
+    expect(run).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+    expect(await t.turns()).toHaveLength(before);
+    expect(Object.keys(json(json(run.runnerProfileJson).nativeDeliveredContinuationMessages)), "its saved receipt")
+      .toEqual(expect.arrayContaining(notes.map(note => note.id)));
+    await settleUnrecoverableExecutions(t.db, new Date());
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await t.drain();
+    await t.send("And May.");
+    const after = (await t.turns()).slice(before);
+    expect(after.map(turn => turn.thread), "one kept conversation").toEqual(after.map(() => first.turn.thread));
+    expect(wholeIn(after, notes)).toEqual(notes.map(note => note.id));
+    const last = await t.send("And June.");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
   }, 300_000);
 
   realProcessIt("recognises an unchanged message whose saved copy is masked, and stores no text in the receipt", async () => {
