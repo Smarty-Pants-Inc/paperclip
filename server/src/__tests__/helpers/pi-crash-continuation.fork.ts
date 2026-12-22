@@ -10,6 +10,8 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { deliverConversationComments } from "../../services/agent-conversations.js";
+import { issueService } from "../../services/issues.js";
 import { attentionService } from "../../services/attention.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { contextCompactionService, contextCompactionSupport } from "../../services/context-compaction.js";
@@ -22,7 +24,9 @@ import { models } from "@paperclipai/adapter-codex-local";
 export function piCrashFixture() {
   const fixture = nativeRestartFixture();
   async function task(firstFault: "exit" | "timeout" | "policy" | "cut" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat",
-    beforeCut?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string; runId: string }) => Promise<void>) {
+    beforeCut?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string; runId: string }) => Promise<void>,
+    messageStatus?: "blocked" | "in_review" | "todo") {
+    const chatStatus = duringCrash === "chat" ? messageStatus : undefined;
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -45,6 +49,15 @@ createInterface({input:child.stdout}).on('line', line => {
   // Pi's proxy emits a cancelled turn without an error after the final history
   // seal succeeds but a refused boundary already aborted the turn.
   if (cut && frame.method === 'turn/completed') {
+    if (${Boolean(chatStatus)}) {
+      // One Pi built-in read, emitted in pi-proxy-events' builtinToolCall shape.
+      const file = ${JSON.stringify(join(root, "ledger"))};
+      const params = { threadId: frame.params.threadId, turnId: frame.params.turn.id, itemId: 'ledger-read' };
+      const item = { id: params.itemId, type: 'builtinToolCall', tool: 'read', name: 'read', input: {path: file} };
+      process.stdout.write(JSON.stringify({method:'item/started', params: {...params,item:{...item,status:'inProgress'}}})+'\\n');
+      const output = readFileSync(file, 'utf8');
+      process.stdout.write(JSON.stringify({method:'item/completed', params: {...params,item:{...item,status:'completed',output}}})+'\\n');
+    }
     frame.params.turn = { id: frame.params.turn.id, status: 'cancelled' };
   }
   // Pi reports the refusal on the failed turn, not on thread/resume.
@@ -68,6 +81,7 @@ createInterface({input:child.stdout}).on('line', line => {
 });
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
+  if (${Boolean(chatStatus)} && method === 'turn/start') appendFileSync(${JSON.stringify(join(root, "deliveries"))}, (JSON.stringify(params).includes('Check the blue ledger.') ? 'message' : 'other')+'\\n');
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'turn/start') appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
   if (method === 'thread/start' || method === 'thread/resume') {
@@ -217,7 +231,20 @@ child.on('exit', code => process.exit(code ?? 0));
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
-    const [, crashed] = compaction ? await drain() : await wake();
+    if (messageStatus) {
+      const service = issueService(db);
+      await writeFile(join(root, "ledger"), "April");
+      const issue = await service.update(issueId, { actorUserId: owner, status: messageStatus,
+        ...(messageStatus === "blocked" ? { unblockDescriptor: { owner: { userId: owner }, action: "Wait for April." } } : {}) });
+      const comment = await service.addComment(issueId, "Check the blue ledger.", { userId: owner },
+        { authorType: "user", clientRequestId: randomUUID() });
+      if (chatStatus) expect(await deliverConversationComments(db, issue!, heartbeat.wakeup)).toBe("delivered");
+      else await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system",
+        reason: messageStatus === "in_review" ? "issue_commented" : "execution_changes_requested",
+        requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment.id, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment" } });
+    }
+    const [, crashed] = compaction || messageStatus ? await drain() : await wake();
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
     if (firstFault === "cut") {

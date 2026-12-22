@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRuns, issueComments, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -47,6 +47,56 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     expect(await board(t)).toEqual(["native_continuation_requires_reconciliation"]);
     expect(await t.status()).toBe("blocked");
     expect(await t.runs()).toHaveLength(2);
+  }, 120_000);
+
+  realProcessIt.each(["blocked", "in_review"] as const)("a typed chat message cut after its first tool on %s", async status => {
+    const t = await task("cut", "chat", undefined, status);
+    await decision(t);
+    expect(t.crashed.resultJson?.issueStatusAfter).toBe("in_progress");
+    expect(t.crashed.contextSnapshot?.wakeCommentId).toEqual(expect.any(String));
+    const reads = await t.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, t.companyId), eq(heartbeatRunEvents.runId, t.crashed.id),
+      eq(heartbeatRunEvents.eventType, "tool.execution.completed")));
+    expect(reads).toHaveLength(1);
+    const [pointer] = await t.db.select({ last: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+      eq(agentTaskSessions.companyId, t.companyId), eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)));
+    expect.soft(pointer?.last).toBe(t.crashed.id);
+    await exact(t);
+    expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\nother\n");
+    expect(await t.status()).toBe("in_review");
+  }, 120_000);
+
+  realProcessIt("a second cut in chat leaves one visible hold", async () => {
+    const t = await task("cut", "chat", undefined, "in_review");
+    const runs = await t.recover("cut");
+    await pass(t);
+    expect(runs[2]?.status).toBe("cancelled");
+    expect(await t.runs()).toHaveLength(3);
+    expect(await board(t)).toHaveLength(1);
+    expect((await t.cards()).map(c => c.sourceKind)).toContain("recovery_action");
+  }, 120_000);
+
+  realProcessIt.each(["blocked", "in_review", "todo"] as const)("an ordinary cut begun and ended on %s never goes silent", async status => {
+    const t = await task("cut", undefined, undefined, status);
+    await decision(t);
+    expect(t.crashed.resultJson?.issueStatusAfter).toBe(status);
+    expect((await t.runs()).map(r => r.contextSnapshot?.wakeReason)).toHaveLength(2);
+    expect(await board(t)).toHaveLength(1);
+    expect((await t.cards()).map(c => c.sourceKind)).toContain("recovery_action");
+  }, 120_000);
+
+  realProcessIt("an older cancellation without statusVersionAfter stays visible", async () => {
+    const t = await task("cut", undefined, async ({ db }) => {
+      // Replay the older controller's terminal shape at the persistence boundary.
+      await db.execute(sql`create function omit_cut_version() returns trigger language plpgsql as $$begin
+        new.result_json := new.result_json - 'statusVersionAfter'; return new; end$$`);
+      await db.execute(sql`create trigger omit_cut_version before update of result_json on heartbeat_runs
+        for each row when (new.result_json->>'finalizationReasonCode' = 'cancellation_run_only') execute function omit_cut_version()`);
+    });
+    await decision(t);
+    expect(t.crashed.resultJson).not.toHaveProperty("statusVersionAfter");
+    expect(await board(t)).toHaveLength(1);
+    expect((await t.cards()).map(c => c.sourceKind)).toContain("recovery_action");
   }, 120_000);
 
   realProcessIt("a committed run-only decision leaves the system one continuation on the same thread", async () => {
