@@ -637,10 +637,10 @@ export function projectRoutes(db: Db) {
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
     const project = body.env === undefined
-      ? await svc.update(id, body)
+      ? await projectService(db, { companyId: existing.companyId }).update(id, body)
       : await db.transaction(async (tx) => {
         const targetDb = tx as unknown as Db;
-        const updated = await projectService(targetDb).update(id, body);
+        const updated = await projectService(targetDb, { companyId: existing.companyId }).update(id, body);
         if (!updated) return null;
         await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },

@@ -2,7 +2,8 @@ import type { Request } from "express";
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { assertNamedPrivacy } from "./new-private-root.js";
+import { loadRunSourceIssue } from "./issue-creation-source.js";
+import { assertNamedPrivacy, newPrivateRootsDisabled } from "./new-private-root.js";
 import { channels, issueComments } from "@paperclipai/db";
 import {
   canonicalizeJsonSchema,
@@ -315,6 +316,7 @@ export async function resolveStructuredIssueCreateFields(
     visibility?: string;
     parentId?: string | null;
     projectId?: string | null;
+    runId?: string | null;
     kvLabels: Record<string, unknown> | undefined;
     resultSchemaRef: string | null | undefined;
     schemaBlocks: readonly SchemaBlock[] | undefined;
@@ -350,8 +352,10 @@ export async function resolveStructuredIssueCreateFields(
   const channelPublications: ActivityPublication[] = [];
   const prepared = input.rawChannel != null
     ? await prepareCanonicalChannelForWrite(db, req, companyId, input.rawChannel) : null;
-  if (prepared && !prepared.existingChannel && !prepared.hasPrivateAncestor && input.visibility === "private") {
-    await assertNamedPrivacy(db, companyId, input);
+  if (prepared && !prepared.existingChannel && !prepared.hasPrivateAncestor && input.visibility === "private" && newPrivateRootsDisabled()) {
+    // Decide as the task's own create will: by the named parent, or by the creating run's task when none is named.
+    const parentId = input.parentId ?? (await loadRunSourceIssue(db, companyId, input.runId))?.id;
+    await assertNamedPrivacy(db, companyId, { parentId, projectId: input.projectId });
   }
   const resolvedChannel = await prepared?.materialize({ publications: channelPublications });
 

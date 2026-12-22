@@ -8,7 +8,7 @@ import { and, eq, sql, type SQL } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, channels, companyMemberships, createDb, instanceUserRoles,
-  issuePlanDecompositions, issues, projectAccessMembers,
+  issuePlanDecompositions, issues, projectAccessMembers, projects as projectRows,
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
@@ -17,7 +17,8 @@ import {
 } from "./helpers/private-work-switch.js";
 
 type Reply = Awaited<ReturnType<Api>>;
-type Draft = { title: string; status: string; visibility?: string; projectId?: string; assigneeAgentId?: string; channel?: string };
+type Draft = { title: string; status: string; visibility?: string; projectId?: string; assigneeAgentId?: string; channel?: string;
+  blockedByIssueIds?: string[]; executionPolicy?: object };
 type Plan = { endpoint: string; revisionId: string; id: string; children: Draft[] };
 const privateMark = { visibility: "private" };
 const publish = { visibility: "open" };
@@ -60,6 +61,16 @@ describe("private work across concurrent requests and restarts", () => {
   const projects: Record<string, string> = {};
   const tasks: Record<string, string> = {};
   const partial: Record<string, Plan> = {};
+  const followUps: Record<string, string> = {};
+  const reviewBy = (id: string) => ({ stages: [{ id, type: "review", participants: [{ type: "user", userId: owner.id }] }] });
+  // One more change next to the marks left out, for a plan with its first child made. `unrelated` is refused already.
+  const planChanges: Record<string, (first: Draft, last: Draft, ids: { made: string; elsewhere: string }) => Draft[]> = {
+    waiting: (first, last, { made }) => [first, { ...last, blockedByIssueIds: [made] }],
+    unrelated: (first, last, { elsewhere }) => [first, { ...last, blockedByIssueIds: [elsewhere] }],
+    dependency: (first, last, { elsewhere }) => [{ ...first, blockedByIssueIds: [elsewhere] }, last],
+    status: (first, last) => [{ ...first, status: "todo" }, last],
+    stage: (first, last) => [{ ...first, executionPolicy: reviewBy(randomUUID()) }, last],
+  };
   const api: Api = (...args) => server.api(owner.cookie, ...args);
   const companyPath = () => `/companies/${company}`;
   const row = (table: "issues" | "projects" | "channels", id: string) => sql`select id from ${sql.identifier(table)} where company_id = ${company} and id = ${id} for update`;
@@ -128,21 +139,44 @@ describe("private work across concurrent requests and restarts", () => {
     privateTask = tasks.logs!;
     for (const path of ["source", "opening", "ancestor"]) await create("channels", { path, ...privateMark });
 
-    // Let the product make a real watchdog review issue, the source whose follow-ups it serializes.
-    const watched = await task("Check the release", { status: "done" });
-    ok(await api("PUT", `/issues/${watched}/watchdog`, { agentId: agent }));
-    const watchdog = async () => (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, company),
-      eq(issues.originKind, "task_watchdog"), eq(issues.originId, watched))))[0]?.id;
-    for (const key of ["correction", "failure", "session", "agent", "outside", "original", "finished", "watchdog"]) {
-      const drafts: Draft[] = [1, 2].map(n => ({ title: `${key} part ${n}`, status: "backlog", ...privateMark }));
+    // Let the product make real watchdog review issues, the sources whose follow-ups it serializes.
+    const watched: Record<string, string> = {};
+    for (const key of ["watchdog", "chain", "after", "single"]) {
+      watched[key] = await task(`Check the release (${key})`, { status: "done" });
+      ok(await api("PUT", `/issues/${watched[key]}/watchdog`, { agentId: agent }));
+    }
+    const watchdog = async (key: string) => (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, company),
+      eq(issues.originKind, "task_watchdog"), eq(issues.originId, watched[key]!))))[0]?.id;
+    const source = async (key: string) => {
+      await untilDatabase("watchdog issue", async () => Boolean(await watchdog(key)), 60_000);
+      const id = (await watchdog(key))!;
+      // An open follow-up of the watchdog's task: the server makes the plan's first child wait for it.
+      if (key === "after" || key === "single") {
+        followUps[key] = ok(await api("POST", `/issues/${id}/children`, { title: `Earlier ${key}`, status: "todo" }), 201).id;
+      }
+      return id;
+    };
+    for (const key of ["correction", "failure", "session", "agent", "outside", "original", "finished", "handover", ...Object.keys(planChanges), "foreign",
+      "watchdog", "chain", "after"]) {
+      const status = key === "chain" || key === "after" ? "todo" : "backlog";
+      const drafts: Draft[] = [1, 2].map(n => ({ title: `${key} part ${n}`, status, ...privateMark }));
       if (key === "failure") drafts.push({ title: "Final part", status: "backlog", ...privateMark, assigneeAgentId: other });
-      if (key === "watchdog") await untilDatabase("watchdog issue", async () => Boolean(await watchdog()), 60_000);
-      const p = await plan(`Prepare ${key}`, drafts, key === "watchdog" ? await watchdog() : undefined);
-      const first = await send(p, drafts, key === "agent" ? agentSend : api);
+      if (key === "handover") Object.assign(drafts[1]!, { status: "in_progress", assigneeAgentId: messenger,
+        executionPolicy: { monitor: { nextCheckAt: "2040-01-01T00:00:00.000Z" } } });
+      if (key === "stage") drafts[0]!.executionPolicy = reviewBy(randomUUID());
+      const p = await plan(`Prepare ${key}`, drafts, watched[key] ? await source(key) : undefined);
+      const first = await send(p, drafts, key === "agent" || key === "handover" ? agentSend : api);
       ok(first, 422);
       expect((await claim(p))?.childIssueIds, `${key}: ${JSON.stringify(first.body)}`).toHaveLength(1);
       partial[key] = p;
     }
+    // A plan of one child is half made when that child fails: it is claimed, and has none.
+    await withFailures(db, async failure => {
+      const p = await plan("Prepare single", [{ title: failure, status: "todo", ...privateMark }], await source("single"));
+      ok(await send(p), 500);
+      expect((await claim(p))?.childIssueIds).toEqual([]);
+      partial.single = p;
+    });
     await server.stop();
     server = await startServerProcess(database.connectionString, home, port, "tasks.privacy");
   }, 4 * STARTUP_DEADLINE_MS);
@@ -347,7 +381,7 @@ describe("private work across concurrent requests and restarts", () => {
     const outside = partial.outside!;
     expect([403, 404]).toContain((await send(outside, unmarked(outside), stranger)).status);
     expect(await childrenOf(outside)).toHaveLength(1);
-    for (const [key, by] of [["session", session], ["agent", agentSend], ["watchdog", api]] as const) {
+    for (const [key, by] of [["session", session], ["agent", agentSend], ["handover", api], ["watchdog", api]] as const) {
       const p = partial[key]!;
       const result = await send(p, unmarked(p), by);
       expect.soft(result.status, `${key}: ${JSON.stringify(result.body)}`).toBe(200);
@@ -356,6 +390,83 @@ describe("private work across concurrent requests and restarts", () => {
         expect((await read(last)).blockedBy).toContainEqual(expect.objectContaining({ id: first }));
       }
     }
+  }, 60_000);
+
+  it("N25 refuses a correction of a half plan that changes a dependency, a status or a review stage", async () => {
+    const elsewhere = await task("Unrelated work");
+    for (const [key, change] of Object.entries(planChanges)) {
+      const p = partial[key]!;
+      const before = (await claim(p))!;
+      const [first, last] = unmarked(p);
+      const changed = await send(p, change(first!, last!, { made: before.childIssueIds[0]!, elsewhere }));
+      const made = await childrenOf(p);
+      console.info("Changed plan", key, changed.status, "children:", made.length);
+      expect.soft(changed.status, key).toBe(409);
+      expect.soft(await claim(p), key).toEqual(before);
+      expect.soft(made, key).toHaveLength(1);
+      // Without the change, the same plan still finishes.
+      const finished = await send(p, unmarked(p));
+      expect.soft(finished.status, `${key}: ${JSON.stringify(finished.body)}`).toBe(200);
+      expect.soft(finished.body.childIssueIds?.[0], key).toBe(before.childIssueIds[0]);
+    }
+  }, 60_000);
+
+  it("N26 corrects a chained plan by what its caller sent, not by the server's chain", async () => {
+    const p = partial.chain!;
+    const before = (await claim(p))!;
+    const [made] = before.childIssueIds;
+    const [first, last] = unmarked(p);
+    // The chain already makes the last child wait for the first, but its caller had not asked for that.
+    const changed = await send(p, [first!, { ...last!, blockedByIssueIds: [made!] }]);
+    console.info("Changed chained plan:", changed.status);
+    expect.soft(changed.status).toBe(409);
+    expect.soft(await claim(p)).toEqual(before);
+    for (const key of ["chain", "after", "single"]) {
+      const chained = partial[key]!;
+      // The follow-up that the first child waits for is finished by now in one plan, and still open in the other.
+      if (key === "after") ok(await api("PATCH", `/issues/${followUps.after}`, { status: "done" }), 200);
+      const result = await send(chained, unmarked(chained));
+      console.info("Corrected chained plan:", key, result.status);
+      expect.soft(result.status, `${key}: ${JSON.stringify(result.body)}`).toBe(200);
+      if (result.status !== 200) continue;
+      const ids = result.body.childIssueIds as string[];
+      expect.soft(ids).toHaveLength(chained.children.length);
+      const waits = async (id: string) => (await read(id)).blockedBy.map((item: { id: string }) => item.id);
+      if (key === "chain") expect.soft(ids[0]).toBe(made);
+      if (key === "single") expect.soft(await waits(ids[0]!)).toEqual([followUps.single]);
+      else expect.soft(await waits(ids[1]!), key).toEqual([ids[0]]);
+    }
+  }, 60_000);
+
+  it("N27 refuses another company's project edit and plan correction, and changes no row", async () => {
+    // Not made by the author: a claim holds its sender's companies, so a later case could not send the same request again.
+    const { id: elsewhere } = ok(await server.api(editor.cookie, "POST", "/companies", { name: "Another newsroom" }), 201);
+    const stranger = await signUp(server, "stranger");
+    await db.insert(companyMemberships).values({ companyId: elsewhere, principalType: "user", principalId: stranger.id, status: "active", membershipRole: "owner" });
+    const theirs: Api = (...args) => server.api(stranger.cookie, ...args);
+    ok(await theirs("POST", `/companies/${elsewhere}/projects`, { name: "Their project" }), 201);
+    const p = partial.foreign!;
+    const rows = async () => ({
+      projects: await db.select().from(projectRows).where(eq(projectRows.companyId, company)).orderBy(projectRows.id),
+      claim: await claim(p), children: await childrenOf(p),
+    });
+    const before = await rows();
+    for (const id of [closed, open]) {
+      for (const edit of [{ ...privateMark, description: "Taken over" }, { ...publish, name: "Taken over" }]) {
+        const result = await theirs("PATCH", `/projects/${id}`, edit);
+        console.info("Another company's project edit", JSON.stringify(edit), result.status);
+        expect.soft([403, 404]).toContain(result.status);
+      }
+    }
+    for (const children of [p.children, unmarked(p)]) {
+      const result = await send(p, children, theirs);
+      console.info("Another company's plan correction", result.status);
+      expect.soft([403, 404]).toContain(result.status);
+    }
+    expect(await rows()).toEqual(before);
+    // The same two requests work for the company's own editor and author.
+    ok(await api("PATCH", `/projects/${closed}`, { ...privateMark, description: "Our own words" }), 200);
+    ok(await send(p, unmarked(p)), 200);
   }, 60_000);
 
   // The agent waits on a local HTTP response so the session is opened against a live run.

@@ -21,30 +21,43 @@ import {
 // The real server runs as its own process in authenticated mode, first without the key, then restarted on the same database.
 // The last restart takes the key out again. See the companion file for concurrent writes.
 
-// The command a process agent runs: in its own run, it asks the server for a private task with the run's key and
-// reports the server's answer to the test.
+// The command a process agent runs: in its own run, it asks the server for the task it is sent for, with the run's key,
+// and reports the server's answer to the test. A run that no case waits for asks for nothing.
 const ERRAND = `(async () => {
+  const task = await (await fetch(process.env.ERRAND_SINK)).json();
+  if (!task) return;
   const created = await fetch(process.env.PAPERCLIP_API_URL + "/api/companies/" + process.env.PAPERCLIP_COMPANY_ID + "/issues", {
     method: "POST", headers: { authorization: "Bearer " + process.env.PAPERCLIP_API_KEY, "content-type": "application/json" },
-    body: JSON.stringify({ title: "Errand " + process.env.PAPERCLIP_RUN_ID, visibility: "private" }) });
+    body: JSON.stringify({ title: "Errand " + process.env.PAPERCLIP_RUN_ID, ...task }) });
   await fetch(process.env.ERRAND_SINK, { method: "POST", body: JSON.stringify({ runId: process.env.PAPERCLIP_RUN_ID, status: created.status, body: await created.text() }) });
 })();`;
 
-/** Where the agent's run reports; the test waits on that request, not on a clock. */
+/** Where each agent's run gets its errand, by path, and reports; the test waits on that request, not on a clock. */
 function errandSink() {
-  const waiting: Array<(answer: { runId: string; status: number; body: Record<string, any> }) => void> = [];
+  type Answer = { runId: string; status: number; body: Record<string, any> };
+  const errands: Array<{ path: string; task: object; sent?: true; report: (answer: Answer) => void }> = [];
   const server = createHttpServer(async (req, res) => {
+    if (req.method === "GET") {
+      const errand = errands.find((entry) => entry.path === req.url && !entry.sent);
+      if (errand) errand.sent = true;
+      return res.end(JSON.stringify(errand?.task ?? null));
+    }
     let text = "";
     for await (const chunk of req) text += chunk;
     res.writeHead(204).end();
     const answer = JSON.parse(text) as { runId: string; status: number; body: string };
     let body: Record<string, any> = {};
     try { body = JSON.parse(answer.body); } catch { body = { text: answer.body }; }
-    waiting.shift()?.({ runId: answer.runId, status: answer.status, body });
+    const index = errands.findIndex((entry) => entry.path === req.url && entry.sent);
+    errands.splice(index, 1)[0]!.report({ runId: answer.runId, status: answer.status, body });
   });
   return {
     server,
-    next: () => new Promise<{ runId: string; status: number; body: Record<string, any> }>((resolve) => { waiting.push(resolve); }),
+    next: (task: object = { visibility: "private" }, path = "/") =>
+      new Promise<Answer>((report) => { errands.push({ path, task, report }); }),
+    /** The configuration of an agent that runs the errands of `path`. */
+    agentConfig: (path = "/") => ({ command: process.execPath, args: ["-e", ERRAND],
+      env: { ERRAND_SINK: `http://127.0.0.1:${(server.address() as AddressInfo).port}${path}` } }),
   };
 }
 
@@ -144,8 +157,7 @@ describe("the operator's tasks.privacy key, on the running server", () => {
     standing.agentId = agent!.id;
     await new Promise<void>((resolve) => sink.server.listen(0, "127.0.0.1", resolve));
     const [errandAgent] = await db.insert(agents).values({ companyId, name: "Errand runner", role: "general", adapterType: "process",
-      adapterConfig: { command: process.execPath, args: ["-e", ERRAND],
-        env: { ERRAND_SINK: `http://127.0.0.1:${(sink.server.address() as AddressInfo).port}/` } }, runtimeConfig: {} }).returning();
+      adapterConfig: sink.agentConfig(), runtimeConfig: {} }).returning();
     standing.errandAgentId = errandAgent!.id;
 
     // Without the key, as today: each kind of private thing is made.
@@ -846,6 +858,57 @@ describe("the operator's tasks.privacy key, on the running server", () => {
     expect(scheduled).toMatchObject({ channelId: standing.channelId, visibility: "private", originKind: "scheduled_post" });
     for (const id of [scheduled!.id, result.body.id]) expect((await as("cy")("GET", `/issues/${id}`)).status).toBe(404);
     expect(await db.select().from(projects).where(eq(projects.companyId, companyId))).toHaveLength(before);
+  }, 120_000);
+
+  it("N24 decides a marked task in a new channel by the parent it names, else by its run's own chat or task", async () => {
+    const c = companyPath();
+    const mark = { visibility: "private" };
+    /** One agent's errand, in the run that `start` gives it: its answer, and the channel and task it left. */
+    const errandOf = async (name: string, task: { visibility?: string; parentId?: string | null; channel?: string }, start: (agentId: string) => Promise<unknown>) => {
+      const path = `/${name.replaceAll(" ", "-")}`;
+      const [agent] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.name, name)));
+      const id = agent?.id ?? (await db.insert(agents).values({ companyId, name, role: "general", adapterType: "process",
+        adapterConfig: sink.agentConfig(path), runtimeConfig: {} }).returning())[0]!.id;
+      const answer = sink.next(task, path);
+      await start(id);
+      const { runId, status, body } = await answer;
+      const listed = await ada("GET", `${c}/channels`);
+      const made = Boolean(task.channel) && JSON.stringify(listed.body).includes(`"path":"${task.channel}"`);
+      console.info("Errand", name, JSON.stringify(task), status, body.visibility ?? body.code, "channel made:", made);
+      return { status, body, made, tasks: await count(`Errand ${runId}`) };
+    };
+    const left = { made: false, tasks: 0 };
+
+    let chatId = "";
+    const inChat = async (agentId: string) => {
+      chatId ||= (await post(`${c}/chats/${agentId}/onboarding`, {})).id;
+      expect((await ada("GET", `/issues/${chatId}`)).body.visibility).toBe("private");
+      await post(`/issues/${chatId}/comments`, { body: "Please file this errand.", clientRequestId: randomUUID() });
+    };
+    for (const task of [{ ...mark, channel: "chat-marked" }, { channel: "chat-unmarked" }, mark]) {
+      const result = await errandOf("Chat clerk", task, inChat);
+      expect.soft(result.status, `${JSON.stringify(task)}: ${JSON.stringify(result.body)}`).toBe(201);
+      expect.soft(result).toMatchObject({ body: { visibility: "private" }, made: "channel" in task, tasks: 1 });
+      if (result.status === 201) expect((await as("cy")("GET", `/issues/${result.body.id}`)).status).toBe(404);
+    }
+
+    // A person's comment starts the run: a run may ask for private work only at a person's own word.
+    const onTask = (parentId: string) => async (assigneeAgentId: string) => {
+      const task = await post(`/issues/${parentId}/children`, { title: "Run an errand", status: "backlog", assigneeAgentId });
+      await post(`/issues/${task.id}/comments`, { body: "Please run this errand.", clientRequestId: randomUUID() });
+    };
+    // An explicit null names no parent, so the run's own task decides. Left out, that task becomes the parent.
+    const inherited = await errandOf("Private clerk", { ...mark, parentId: null, channel: "private-run" }, onTask(standing.privateTask.id));
+    expect.soft(inherited.status, JSON.stringify(inherited.body)).toBe(201);
+    expect.soft(inherited).toMatchObject({ body: { visibility: "private" }, made: true, tasks: 1 });
+    for (const [name, task, parentId] of [
+      ["Private clerk with an open parent", { parentId: standing.openTaskId, channel: "open-parent" }, standing.privateTask.id],
+      ["Open clerk", { channel: "open-run" }, standing.openTaskId],
+      ["Open clerk without a parent", { parentId: null, channel: "open-run-alone" }, standing.openTaskId],
+    ] as const) {
+      const refused = await errandOf(name, { ...mark, ...task }, onTask(parentId));
+      expect.soft(refused, name).toMatchObject({ status: 403, body: { code: REFUSED.code }, ...left });
+    }
   }, 120_000);
 
   it("N23 removes only the failed request body without the key; private writes still work", async () => {

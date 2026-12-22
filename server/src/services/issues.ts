@@ -105,7 +105,7 @@ import {
   assertValidCreatedFromIssueId,
   createdFromIssueCondition,
 } from "./issue-creation-origin.js";
-import { loadRunBoundIssue } from "./issue-creation-source.js";
+import { loadRunSourceIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import type { IssueParentAdjustment } from "@paperclipai/shared";
@@ -2266,6 +2266,8 @@ type AcceptedPlanDecompositionInput = {
   inOneTransaction?: true;
   acceptedPlanRevisionId: string;
   children: IssueChildCreateInput[];
+  /** The same children as the caller sent them, before the server chained them or gave their review stages ids. */
+  askedChildren?: Pick<IssueChildCreateInput, "status" | "blockedByIssueIds" | "executionPolicy">[];
   actorAgentId?: string | null;
   actorUserId?: string | null;
   actorRunId?: string | null;
@@ -2549,26 +2551,46 @@ function normalizeIssuePlanDecompositionChildIds(value: unknown): string[] {
 /**
  * With tasks.privacy set, a half-made plan is finished by the same plan, with or without the private marks on children
  * not made yet, from any session or run whose caller may do so. Returns the claim's drafts as this request leaves them,
- * or null when the request differs in anything else or adds a mark. A child already made keeps its draft.
+ * or null when it adds a mark or changes anything else its caller sent. A child already made keeps its draft.
  */
-function resumedPlanDrafts(claim: IssuePlanDecompositionRow, children: IssueChildCreateInput[]): IssueChildCreateInput[] | null {
-  if (claim.status !== "in_flight") return null;
+function resumedPlanDrafts(claim: IssuePlanDecompositionRow, data: AcceptedPlanDecompositionInput): IssueChildCreateInput[] | null {
+  const { children, askedChildren = children } = data;
   const drafts = claim.requestedChildren as unknown as IssueChildCreateInput[];
-  const sent = JSON.parse(JSON.stringify(children)) as IssueChildCreateInput[]; // the shape the claim was saved in
+  if (claim.status !== "in_flight" || children.length !== drafts.length) return null;
   const madeIds = normalizeIssuePlanDecompositionChildIds(claim.childIssueIds);
-  const planIds = new Set([...madeIds, ...drafts.map(child => child.id), ...sent.map(child => child.id)]);
-  // What was asked, without what the server adds for who asks, when, and in which order it chains the children.
-  const asked = (child: IssueChildCreateInput, index: number) => ({
+  // In the shape the claim was saved in, but before the server chained the children.
+  const sent = JSON.parse(JSON.stringify(children.map((child, i) =>
+    ({ ...child, status: askedChildren[i]!.status, blockedByIssueIds: askedChildren[i]!.blockedByIssueIds })))) as IssueChildCreateInput[];
+  // The claim holds a watchdog task's children as chained: blocked, each waiting for the one before it, the first for an
+  // open follow-up. Its caller could not know a draft's id, so that id shows the chain. Take the chain off to compare what
+  // was asked. The status it replaced was never saved.
+  const waitsFor = (child: IssueChildCreateInput, id: string | null | undefined) => Boolean(id && child.blockedByIssueIds?.includes(id));
+  const followUpId = drafts[0]!.blockedByIssueIds?.at(-1);
+  const firstIsChained = drafts[1] ? waitsFor(drafts[1], drafts[0]!.id)
+    : waitsFor(children[0]!, followUpId) && !waitsFor(sent[0]!, followUpId);
+  const saved = drafts.map((draft, i) => {
+    const link = i > 0 ? drafts[i - 1]!.id : firstIsChained ? followUpId : null;
+    if (draft.status !== "blocked" || !waitsFor(draft, link)) return draft;
+    const askedForIt = i === 0 && waitsFor(sent[0]!, link);
+    return { ...draft, status: sent[i]!.status,
+      blockedByIssueIds: draft.blockedByIssueIds!.filter((id) => id !== link || askedForIt) };
+  });
+  const sentStageIds = new Set<unknown>();
+  JSON.stringify(askedChildren.map((child) => child.executionPolicy), (key, value) => {
+    if (key === "id") sentStageIds.add(value);
+    return value;
+  });
+  // What was asked, without what the server adds for who asks and when.
+  const asked = (child: IssueChildCreateInput) => ({
     ...child, visibility: null, workspaceSelectionActor: null, actorRunId: null, actorResponsibleUserId: null,
-    trustExplicitResponsibleUserId: null, sourceTrust: null,
+    trustExplicitResponsibleUserId: null, sourceTrust: null, blockedByIssueIds: child.blockedByIssueIds ?? [],
     executionPolicy: JSON.stringify(normalizeAcceptedPlanDecompositionFingerprintValue(child.executionPolicy ?? null),
-      (key, value) => key === "id" ? undefined : value), // stage and participant ids are generated
-    ...(index < madeIds.length ? { status: null, blockedByIssueIds: null }
-      : { blockedByIssueIds: (child.blockedByIssueIds ?? []).filter((id) => !planIds.has(id)) }),
+      // The server generates an id that was not sent, and fills in who scheduled a monitor.
+      (key, value) => key === "scheduledBy" || (key === "id" && !sentStageIds.has(value)) ? undefined : value),
   }) as unknown as IssueChildCreateInput;
   const print = (list: IssueChildCreateInput[]) => createAcceptedPlanDecompositionRequestFingerprint(
     { acceptedPlanRevisionId: claim.acceptedPlanRevisionId, children: list.map(asked) });
-  if (sent.length !== drafts.length || print(drafts) !== print(sent) ||
+  if (print(saved) !== print(sent) ||
     sent.some((child, i) => child.visibility === "private" && drafts[i]!.visibility !== "private")) return null;
   // A chained child waits for the child that was really made, not for this request's id of it.
   const realId = new Map(children.map((child, i) => [child.id, madeIds[i]]));
@@ -11906,7 +11928,7 @@ export function issueService(db: Db) {
       const initialClaim = await db.transaction(async (tx) => {
         const lock = data.inOneTransaction ? sql`for no key update` : sql`for update`;
         await tx.execute(
-          sql`select ${issues.id} from ${issues} where ${issues.id} = ${sourceIssue.id} ${lock}`,
+          sql`select ${issues.id} from ${issues} where ${issues.id} = ${sourceIssue.id} and ${issues.companyId} = ${sourceIssue.companyId} ${lock}`,
         );
 
         const belongsToPlanDocument = await tx
@@ -11993,7 +12015,7 @@ export function issueService(db: Db) {
         }
 
         if (existing.requestFingerprint !== requestFingerprint &&
-          !(data.inOneTransaction && resumedPlanDrafts(existing, data.children))) {
+          !(data.inOneTransaction && resumedPlanDrafts(existing, data))) {
           throw conflict(
             "Accepted-plan decomposition already exists for this revision with a different child set",
           );
@@ -12006,23 +12028,24 @@ export function issueService(db: Db) {
       const newlyCreatedIssues: Array<typeof issues.$inferSelect> = [];
 
       while (true) {
+        const ownClaim = and(eq(issuePlanDecompositions.id, currentClaim.id), eq(issuePlanDecompositions.companyId, sourceIssue.companyId));
         const step = await db.transaction(async (tx) => {
           await tx.execute(
             sql`select ${issuePlanDecompositions.id}
                 from ${issuePlanDecompositions}
-                where ${issuePlanDecompositions.id} = ${currentClaim.id}
+                where ${ownClaim}
                 for update`,
           );
 
           const claim = await tx
             .select()
             .from(issuePlanDecompositions)
-            .where(eq(issuePlanDecompositions.id, currentClaim.id))
+            .where(ownClaim)
             .then((rows) => rows[0] ?? null);
           if (!claim)
             throw notFound("Accepted-plan decomposition claim not found");
           const resumed = data.inOneTransaction && claim.requestFingerprint !== requestFingerprint
-            ? resumedPlanDrafts(claim, data.children) : null;
+            ? resumedPlanDrafts(claim, data) : null;
           if (claim.requestFingerprint !== requestFingerprint && !resumed) {
             throw conflict(
               "Accepted-plan decomposition already exists for this revision with a different child set",
@@ -12067,7 +12090,7 @@ export function issueService(db: Db) {
                 ...ownerPatch,
                 updatedAt: completedAt,
               })
-              .where(eq(issuePlanDecompositions.id, claim.id))
+              .where(ownClaim)
               .returning();
             if (!completed)
               throw new Error(
@@ -12120,7 +12143,7 @@ export function issueService(db: Db) {
               ...ownerPatch,
               updatedAt: now,
             })
-            .where(eq(issuePlanDecompositions.id, claim.id))
+            .where(ownClaim)
             .returning();
           if (!updatedClaim)
             throw new Error(
@@ -12822,20 +12845,11 @@ export function issueService(db: Db) {
           userId: issueData.createdByUserId, agentId: issueData.createdByAgentId,
         }) : null;
         // The task the creating run was bound to, when a run created this task.
-        let runSourceIssueId: string | null = null;
-        let runSourceIssueIsConversation = false;
-        const sourceRunId = issueData.originRunId ?? actorRunId;
-        if (sourceRunId && isUuidLike(sourceRunId)) {
-          const [sourceRun] = await tx.select().from(heartbeatRuns)
-            .where(and(eq(heartbeatRuns.id, sourceRunId), eq(heartbeatRuns.companyId, companyId)));
-          // Same binding rules as creation-source reads: native identity, issue
-          // scope, then legacy task context (including identifiers), company-scoped.
-          if (sourceRun) {
-            const runBoundIssue = await loadRunBoundIssue(tx as unknown as Db, sourceRun);
-            runSourceIssueId = runBoundIssue?.id ?? null;
-            runSourceIssueIsConversation = Boolean(runBoundIssue?.conversationAgentId);
-          }
-        }
+        // Same binding rules as creation-source reads: native identity, issue
+        // scope, then legacy task context (including identifiers), company-scoped.
+        const runSourceIssue = await loadRunSourceIssue(tx as unknown as Db, companyId, issueData.originRunId ?? actorRunId);
+        const runSourceIssueId = runSourceIssue?.id ?? null;
+        const runSourceIssueIsConversation = Boolean(runSourceIssue?.conversationAgentId);
         // Privacy follows structure: the requested parent (even when placed
         // beside it), the chat that handed this off, or the run's task.
         let privacyParentIssueId = requestedParentId ?? handoffSource?.id ?? runSourceIssueId;
