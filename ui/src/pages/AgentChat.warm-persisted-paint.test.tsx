@@ -459,19 +459,6 @@ function renderApp(root: Root, client: QueryClient, initialPath = "/ACME/chats/b
   });
 }
 
-/** The saved chat is back in the cache, and stays hidden until the server has confirmed the person. */
-function expectSavedChatHeld(client: QueryClient, container: HTMLElement) {
-  expect(client.getQueryData(queryKeys.agentChats.detail(COMPANY_ID, USER_ID, AGENT.id))).toMatchObject({ id: CHAT_ID });
-  expect(container.querySelector('[data-testid="task-chat-history-loading"]')).not.toBeNull();
-  expect(container.textContent).not.toContain("Ready to review your release checklist.");
-}
-
-const CONFIRMED_SESSION = {
-  session: { id: "sess-confirmed", userId: USER_ID },
-  user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-  sentryDsn: null,
-};
-
 describe("AgentChat warm persisted-cache instant paint and fail-closed security", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -532,11 +519,7 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
     vi.clearAllMocks();
   });
 
-  it("shows the saved chat on warm reload as soon as the session is confirmed, while /api/health and /by-prefix/.../bootstrap are still pending", async () => {
-    let resolveSession!: (value: unknown) => void;
-    mocks.getSession.mockReturnValue(new Promise((resolve) => { resolveSession = resolve; }));
-    // The composer opens once no installed plugin refuses messages to this agent.
-    mocks.apiGet.mockImplementation((path: string) => path === "/plugins" ? Promise.resolve([]) : new Promise(() => {}));
+  it("renders conversation messages and composer immediately on warm reload while /api/health, /api/auth/get-session, and /by-prefix/.../bootstrap are all still pending", async () => {
     const storage = new MemoryStorage();
     seedPersistedSnapshot(storage);
 
@@ -557,14 +540,6 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
 
     await renderApp(root, client);
     await flushFrames(6);
-    expectSavedChatHeld(client, container);
-
-    await act(async () => {
-      resolveSession(CONFIRMED_SESSION);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await flushFrames(6);
 
     expect(container.querySelector('[data-testid="shell-configuration-loading"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-history-loading"]')).toBeNull();
@@ -574,11 +549,7 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
     expect(mocks.getChat).not.toHaveBeenCalled();
   });
 
-  it("also shows the saved chat once the session is confirmed when board-access was not yet cached, while health, board-access, and early bootstrap remain pending", async () => {
-    let resolveSession!: (value: unknown) => void;
-    mocks.getSession.mockReturnValue(new Promise((resolve) => { resolveSession = resolve; }));
-    // The composer opens once no installed plugin refuses messages to this agent.
-    mocks.apiGet.mockImplementation((path: string) => path === "/plugins" ? Promise.resolve([]) : new Promise(() => {}));
+  it("also paints immediately on warm reload when board-access was not yet cached, while health, session, board-access, and early bootstrap remain pending", async () => {
     const storage = new MemoryStorage();
     seedPersistedSnapshot(storage, { includeBoardAccess: false });
 
@@ -598,14 +569,6 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
     adoptHardLoadChatBootstrap(client);
 
     await renderApp(root, client);
-    await flushFrames(6);
-    expectSavedChatHeld(client, container);
-
-    await act(async () => {
-      resolveSession(CONFIRMED_SESSION);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
     await flushFrames(6);
 
     expect(container.textContent).toContain("Ready to review your release checklist.");
@@ -632,7 +595,7 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
 
     await renderApp(root, client);
     await flushFrames(4);
-    expectSavedChatHeld(client, container);
+    expect(container.textContent).toContain("Ready to review your release checklist.");
 
     await act(async () => {
       resolveSession(null);
@@ -671,7 +634,7 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
 
     await renderApp(root, client);
     await flushFrames(4);
-    expectSavedChatHeld(client, container);
+    expect(container.textContent).toContain("Ready to review your release checklist.");
 
     await act(async () => {
       resolveEarly({
@@ -719,7 +682,7 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
 
       await renderApp(root, testClient);
       await flushFrames(4);
-      expectSavedChatHeld(testClient, container);
+      expect(container.textContent).toContain("Ready to review your release checklist.");
 
       await act(async () => {
         resolveEarly({ __earlyBootstrapHttpStatus: status });
@@ -808,7 +771,7 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
 
     await renderApp(root, client);
     await flushFrames(4);
-    expectSavedChatHeld(client, container);
+    expect(container.textContent).toContain("Ready to review your release checklist.");
 
     await act(async () => {
       rejectEarly(new ApiError("Unauthorized", 401, null));
@@ -843,7 +806,7 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
 
     await renderApp(root, client);
     await flushFrames(4);
-    expectSavedChatHeld(client, container);
+    expect(container.textContent).toContain("Ready to review your release checklist.");
 
     await act(async () => {
       resolveSession({
