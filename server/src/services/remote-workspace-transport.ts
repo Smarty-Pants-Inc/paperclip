@@ -11,6 +11,7 @@ import { findTransientEnvironmentRpcUnavailableError } from "./environment-provi
 import { isSandboxProviderDiskFullError } from "./native-runtime/native-sandbox-disk-full.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
+import { remoteWorkspaceManifestDigest } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -415,7 +416,7 @@ const writeCaptureCache=async(root,fingerprint,receipt,archive)=>{const dir=awai
   await fs.rm(path.join(dir,'record.json'),{force:true});const handle=await fs.open(archive,'r');let manifestBytes;
   try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||head.subarray(0,6).toString()!=='PCWS1\n')throw Error('invalid');
    const size=head.readUInt32BE(6);if(size>67108864)throw Error('too_large');const body=Buffer.alloc(size);if((await handle.read(body,0,size,10)).bytesRead!==size)throw Error('truncated');
-   if(crypto.createHash('sha256').update(body).digest('hex')!==receipt.manifestDigest)throw Error('invalid');
+   const parsed=JSON.parse(body.toString('utf8'));delete parsed.excludedEntries;if(crypto.createHash('sha256').update(JSON.stringify(parsed)).digest('hex')!==receipt.manifestDigest)throw Error('invalid');
    const temp=path.join(dir,'manifest.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,Buffer.concat([head,body]),{mode:0o600,flag:'wx'});
    await fs.rename(temp,path.join(dir,'manifest.pcws'));manifestBytes=10+size;}finally{await handle.close();}
   const temp=path.join(dir,'record.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,JSON.stringify({schema:'paperclip.workspace-capture-cache.v1',
@@ -722,7 +723,7 @@ export function readInitialWorkspaceSeed(value: unknown): InitialWorkspaceSeed {
   const manifestSize = bytes.readUInt32BE(6);
   if (10 + manifestSize > size) throw new Error("remote_workspace_initial_seed_invalid");
   const manifest = bytes.subarray(10, 10 + manifestSize);
-  if (createHash("sha256").update(manifest).digest("hex") !== seed.manifestDigest) throw new Error("remote_workspace_initial_seed_invalid");
+  if (remoteWorkspaceManifestDigest(manifest) !== seed.manifestDigest) throw new Error("remote_workspace_initial_seed_invalid");
   const parsed = JSON.parse(manifest.toString()) as { schema?: unknown; entries?: Array<{ type?: unknown; path?: unknown }> };
   if (parsed.schema !== "paperclip.remote-workspace-archive.v1" || !Array.isArray(parsed.entries) || parsed.entries.length !== 1
     || parsed.entries[0]?.type !== "file" || parsed.entries[0]?.path !== ".gitignore") throw new Error("remote_workspace_initial_seed_invalid");
@@ -1230,7 +1231,7 @@ async function downloadVerifiedManifest(target: RemoteWorkspaceTarget, operation
       copied.byteSize);
     const bytes = await readFile(archivePath);
     if (bytes.length !== copied.byteSize || bytes.subarray(0, 6).toString() !== "PCWS1\n" || bytes.readUInt32BE(6) !== bytes.length - 10
-      || createHash("sha256").update(bytes.subarray(10)).digest("hex") !== manifestDigest) {
+      || remoteWorkspaceManifestDigest(bytes.subarray(10)) !== manifestDigest) {
       throw new Error("remote_workspace_manifest_capture_invalid");
     }
     return { archivePath, cleanup: () => rm(root, { recursive: true, force: true }) };

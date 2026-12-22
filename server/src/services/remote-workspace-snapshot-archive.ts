@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 
 /**
@@ -6,8 +7,10 @@ import { Worker } from "node:worker_threads";
  * retried once under the new one (workspace-recovery-capture-policy).
  * 2: absolute or escaping symlinks are dropped and recorded instead of refusing the save.
  * 3: named pipes are excluded and recorded like sockets.
+ * 4: git-ignored build output directories beside a build manifest are excluded
+ *    and recorded with their byte size in the manifest.
  */
-export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 3;
+export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 4;
 
 /**
  * A portable, streaming workspace archive. This function is intentionally
@@ -517,10 +520,74 @@ export async function workspaceArchive(input: {
   };
   const directories: string[] = [];
   const excludedPaths = new Set<string>();
+  const excludedByteSizes = new Map<string, number>();
+  const measuredExcludedPaths = new Set<string>();
+  const buildOutputDirNames = new Set(["dist", "build", "target", ".turbo", ".next", "__pycache__", ".pytest_cache", ".gradle"]);
+  const buildManifestNames = new Set(["package.json", "Cargo.toml", "pyproject.toml", "pom.xml"]);
   for (const relative of input.exclude ?? []) {
     if (!safeRelative(relative)) fail("unsupported_filename");
     excludedPaths.add(relative);
   }
+  type FileStat = { isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean; size: number | bigint };
+  const measurePathBytes = async (target: string, known?: FileStat): Promise<number> => {
+    const entry = known ?? await fs.lstat(target).catch(() => null);
+    if (!entry) return 0;
+    if (entry.isFile()) return Number(entry.size);
+    if (!entry.isDirectory() || entry.isSymbolicLink()) return 0;
+    let bytes = 0;
+    const pending = [target];
+    while (pending.length) {
+      const current = pending.pop()!;
+      const names = await fs.readdir(current).catch(() => null);
+      if (!names) continue;
+      for (const name of names) {
+        const child = path.join(current, name);
+        const stat = await fs.lstat(child).catch(() => null);
+        if (!stat || stat.isSymbolicLink()) continue;
+        if (stat.isFile()) bytes += Number(stat.size);
+        else if (stat.isDirectory()) pending.push(child);
+      }
+    }
+    return bytes;
+  };
+  const recordExcluded = async (relative: string, source: string, known?: FileStat) => {
+    excludedPaths.add(relative);
+    if (input.kind !== "capture" || measuredExcludedPaths.has(relative)) return;
+    measuredExcludedPaths.add(relative);
+    excludedByteSizes.set(relative, await measurePathBytes(source, known));
+  };
+  const hasBuildManifest = async (directory: string, names: string[]) => {
+    for (const name of names) {
+      if (!buildManifestNames.has(name) && !name.startsWith("build.gradle")) continue;
+      const stat = await fs.lstat(path.join(directory, name)).catch(() => null);
+      if (stat?.isFile() && !stat.isSymbolicLink()) return true;
+    }
+    return false;
+  };
+  const containsNestedRepository = async (target: string): Promise<boolean> => {
+    const pending = [target];
+    while (pending.length) {
+      const current = pending.pop()!;
+      const names = await fs.readdir(current).catch(() => null);
+      if (!names) continue;
+      for (const name of names) {
+        const child = path.join(current, name);
+        const stat = await fs.lstat(child).catch(() => null);
+        if (!stat || stat.isSymbolicLink()) continue;
+        if (name === ".git" && (stat.isFile() || stat.isDirectory())) return true;
+        if (stat.isDirectory()) pending.push(child);
+      }
+    }
+    return false;
+  };
+  const gitIgnored = async (directory: string, name: string) => git(directory, ["check-ignore", "--quiet", "--", name]).then(
+    () => true,
+    (error: { code?: unknown; killed?: unknown; signal?: unknown }) => {
+      // Exit 1 means not ignored; exit 128 means not inside a Git work tree.
+      if (error?.killed !== true && !error.signal && (error?.code === 1 || error?.code === 128)) return false;
+      throw error;
+    },
+  );
   const excluded = (next: string) => input.exclude?.some(item => next === item || next.startsWith(`${item}/`))
     || next === ".paperclip-runtime" || next.startsWith(".paperclip-runtime/");
   const walk = async (root: string, skipGit = false, statOnly = false) => {
@@ -559,10 +626,10 @@ export async function workspaceArchive(input: {
         checkWalk();
         const next = relative ? `${relative}/${name}` : name;
         if (!safeRelative(next)) fail("unsupported_filename");
-        if (excluded(next)) {
-          excludedPaths.add(next); continue;
-        }
         const source = path.join(root, next);
+        if (excluded(next)) {
+          await recordExcluded(next, source); continue;
+        }
         const stat = await fs.lstat(source);
         if (skipGit && name === ".git") { if (stat.isSymbolicLink()) fail("unsafe_git_link"); directories.push(relative); continue; }
         if (stat.isDirectory()) {
@@ -574,13 +641,22 @@ export async function workspaceArchive(input: {
           if (marker?.isFile() && !marker.isSymbolicLink()) {
             // A failing Git read cannot establish that data is untracked.
             const tracked = inRepository ? await git(directory, ["ls-files", "-z", "--", name]) : "";
-            if (!tracked) { excludedPaths.add(next); continue; }
+            if (!tracked) { await recordExcluded(next, source, stat); continue; }
+          }
+          // Regenerable build outputs are excluded only when every condition
+          // holds: inside a Git work tree, untracked and git-ignored, a known
+          // output directory name, and a regular build manifest beside it.
+          // Never apply this rule inside .git metadata.
+          if (!relative.split("/").includes(".git") && buildOutputDirNames.has(name)
+            && await hasBuildManifest(directory, names) && await gitIgnored(directory, name)
+            && !await containsNestedRepository(source)) {
+            await recordExcluded(next, source, stat); continue;
           }
         }
         if (stat.isSocket() || stat.isFIFO()) {
           // Runtime IPC endpoints have no portable file contents. Record the
           // exclusion without removing the endpoint or dropping adjacent work.
-          excludedPaths.add(next); continue;
+          await recordExcluded(next, source, stat); continue;
         }
         if (stat.isDirectory()) {
           entries.push({ path: next, type: "directory", mode: stat.mode & 0o777 });
@@ -591,7 +667,7 @@ export async function workspaceArchive(input: {
           // browser profile's socket in /tmp, a sandbox cache, a `..` escape)
           // has no portable meaning: record its path as excluded and keep saving.
           const link = await fs.readlink(source);
-          if (!safeLink(next, link)) { excludedPaths.add(next); continue; }
+          if (!safeLink(next, link)) { await recordExcluded(next, source, stat); continue; }
           entries.push({ path: next, type: "symlink", target: link });
         } else if (stat.isFile()) {
           const entry: Entry = { path: next, type: "file" };
@@ -620,7 +696,10 @@ export async function workspaceArchive(input: {
       await Promise.all(pending);
     }
   };
-  const manifestHash = (manifest: { schema: string; entries: Entry[] }) => crypto.createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
+  const manifestHash = (manifest: { schema: string; entries: Entry[]; excludedEntries?: unknown }) => {
+    const { excludedEntries: _excludedEntries, ...digestManifest } = manifest;
+    return crypto.createHash("sha256").update(JSON.stringify(digestManifest)).digest("hex");
+  };
   if (input.kind === "check") {
     // Capture's walk (names, entry types, Git links and roots), then each
     // repository's settings, unfinished Git operation and object store, in
@@ -779,7 +858,11 @@ export async function workspaceArchive(input: {
       const entries = [...before, ...(await walk(tree, false, true)).filter(entry => !originals.has(entry.path))]
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
       const manifest = { schema, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [...excludedPaths].sort(), entries };
-      let body = Buffer.from(JSON.stringify(manifest));
+      // The saved manifest also lists each excluded path with its byte size, in the order of `excluded`, before `entries`.
+      const { entries: manifestEntries, ...manifestHead } = manifest;
+      const sizedManifest = { ...manifestHead, excludedEntries: manifestHead.excluded.map(excludedPath =>
+        ({ path: excludedPath, byteSize: excludedByteSizes.get(excludedPath) ?? 0 })), entries: manifestEntries };
+      let body = Buffer.from(JSON.stringify(sizedManifest));
       if (body.length > 64 * 1024 * 1024) fail("manifest_too_large");
       const length = Buffer.alloc(4); length.writeUInt32BE(body.length);
       const output = await fs.open(input.archivePath, "wx", 0o600);
@@ -843,7 +926,7 @@ export async function workspaceArchive(input: {
           }
         }
         await flushWrite();
-        body = Buffer.from(JSON.stringify(manifest));
+        body = Buffer.from(JSON.stringify(sizedManifest));
         if (body.length !== length.readUInt32BE(0)) failChanged("manifest_write", "size", ".");
         await writeAllBytes(body, body.length, magic.length + 4);
       } finally {
@@ -865,7 +948,7 @@ export async function workspaceArchive(input: {
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       const content = await hashFile(input.archivePath);
       completed = true;
-      return { schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length };
+      return { schema, manifestDigest: manifestHash(sizedManifest), ...content, entries: entries.length };
     } finally {
       if (archiveCreated && !completed) await fs.rm(input.archivePath, { force: true });
       await fs.rm(scratch, { recursive: true, force: true });
@@ -1068,6 +1151,18 @@ export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePat
   return runArchiveWorker({ ...input, kind: "capture" });
 }
 
+/** The digest of an archive manifest, excluding informational exclusion sizes. */
+export function remoteWorkspaceManifestDigest(manifestBytes: Uint8Array | string): string | null {
+  try {
+    const parsed = JSON.parse(typeof manifestBytes === "string" ? manifestBytes : Buffer.from(manifestBytes).toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const { excludedEntries: _excludedEntries, ...digestManifest } = parsed as Record<string, unknown>;
+    return createHash("sha256").update(JSON.stringify(digestManifest)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
 export async function readRemoteWorkspaceArchiveDirectories(archivePath: string, expectedManifestDigest: string) {
   const fs = await import("node:fs/promises");
   const crypto = await import("node:crypto");
@@ -1081,7 +1176,7 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
     if (size > 64 * 1024 * 1024) throw new Error("remote_workspace_archive_manifest_too_large");
     const bytes = Buffer.alloc(size);
     if ((await archive.read(bytes, 0, size, 10)).bytesRead !== size) throw new Error("remote_workspace_archive_truncated");
-    if (crypto.createHash("sha256").update(bytes).digest("hex") !== expectedManifestDigest) {
+    if (remoteWorkspaceManifestDigest(bytes) !== expectedManifestDigest) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
     const manifest = JSON.parse(bytes.toString()) as { schema: string; entries: Array<{ type: string; path: string }> };
