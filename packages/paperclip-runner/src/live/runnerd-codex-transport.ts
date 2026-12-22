@@ -6749,6 +6749,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // was lost (killed or crashed), not stopped or broken by this close.
     let runnerLost = false;
     let runnerRetained = false;
+    // Fork: after a write whose outcome is unknown, this controller can journal no stop, drain or suspend. The close then
+    // still stops the Runner as its owner, finishes the trace and refuses the session. It writes no new checkpoint: the
+    // last good one stays until a new controller has loaded the journal again.
+    const journalLost = () => this.#core?.journalCommitIndeterminate() === true;
     const remoteRunnerRetainable = this.#retainUnsettledRemoteRunner
       && this.options.recoveryPurpose !== "stop_cleanup"
       && (this.options.runnerProcessLauncher !== undefined || adoptedRunner !== undefined);
@@ -6792,7 +6796,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           try {
             return await this.#stopProviderBeforeSuspend(preparationDeadline);
           } catch (error) {
-            if (!preStartupConnectedFailure) throw error;
+            if (!preStartupConnectedFailure && !journalLost()) throw error;
             return false;
           }
         };
@@ -6894,8 +6898,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           runnerGone: () => this.#runnerGoneWhileClosing(),
         });
       } catch (error) {
-        if (!preStartupConnectedFailure) throw error;
-        this.#diagnostic(`runner suspension failed after pre-startup transport failure: ${String(error)}`);
+        if (!preStartupConnectedFailure && !journalLost()) throw error;
+        this.#diagnostic(journalLost() ? "runner suspension could not be journaled; stopping the runner without a new checkpoint"
+          : `runner suspension failed after pre-startup transport failure: ${String(error)}`);
       } finally {
         stopObservingExit();
         timings.suspendMs = Date.now() - suspendStartedAt;
@@ -7095,7 +7100,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       this.#publish();
     };
-    const checkpoint = adoptedRunner && !this.#adoptedRunnerAuthenticated
+    const checkpoint = (adoptedRunner && !this.#adoptedRunnerAuthenticated) || journalLost()
       ? null
       : this.#controlPlaneCheckpoint;
     const release = this.#controlPlaneRelease;

@@ -3079,6 +3079,11 @@ class DurableCoreStore {
     }
   }
 
+  /** Fork: a write failed and it is unknown which state the file holds; only a reload can tell. */
+  get commitIndeterminate(): boolean {
+    return this.#writeIndeterminate;
+  }
+
   assertWritable(): void {
     if (this.#writeIndeterminate)
       throw new Error(
@@ -4431,6 +4436,11 @@ export class DurablePrpControlPlane {
       calls.push({ commandId, event, semantic: semantic as Record<string, unknown> & { callId: string; operationId: string } });
     }
     return calls;
+  }
+
+  /** Fork: this controller can journal nothing more, not even the suspend that a close needs. */
+  journalCommitIndeterminate(): boolean {
+    return this.#store.commitIndeterminate;
   }
 
   /** Fork: true when the only thing between this run and settled tool results is calls a closed turn left unanswered. */
