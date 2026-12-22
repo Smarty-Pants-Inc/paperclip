@@ -4,7 +4,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, initializeImportedAgentConfigurationInTransaction, scheduleAgentLifecycle } from "./agent-lifecycle.js";
-import { agentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
+import { storedAgentAppearanceSchema, agentHarnessType, paperclipRunnerProfileForHarness, agentRunner, type AgentRunnerChoice } from "@paperclipai/shared";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { isModelPolicyConfigured } from "./model-policy.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -3108,7 +3108,7 @@ function readAgentSkillRefs(frontmatter: Record<string, unknown>) {
 
 /** Uploaded avatars belong to one company/agent; portable packages retain the preset fallback. */
 function portableAgentAppearance(value: unknown, warnings: string[], slug: string) {
-  const appearance = agentAppearanceSchema.parse(value);
+  const appearance = storedAgentAppearanceSchema.parse(value);
   if (appearance.customAvatarAssetId) {
     delete appearance.customAvatarAssetId;
     warnings.push(`Agent ${slug} uploaded avatar was omitted because image assets are instance-local. Upload it again after import.`);
