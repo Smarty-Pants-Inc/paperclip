@@ -5,11 +5,11 @@ import { once } from "node:events";
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { WebSocketServer } from "ws";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions,
+import { agentWakeupRequests, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations } from "@paperclipai/db";
-import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { next, type Task } from "../../__tests__/helpers/pre-turn-retry-fixture.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
@@ -147,6 +147,81 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
   const open = piConversationFixture();
   beforeEach(() => { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex")); });
   afterEach(() => { vi.unstubAllEnvs(); });
+  realProcessIt("an accepted message is not sent again after the Runner's connection died", async () => {
+    const t = await open(undefined, true);
+    const { companyId, agentId, db, issueId, owner } = t;
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
+      body: "Check the violet ledger" }).returning();
+    await writeFile(t.mode, "accepted-then-failed");
+    // A local turn failure also schedules a status repair. Lock the source receipt until
+    // that local-only intent is superseded by the remote failure, before any dispatch.
+    const code = "native_provider_terminal_failed";
+    let classified: Promise<void> | undefined;
+    t.edits.afterResume = async () => {
+      delete t.edits.afterResume;
+      let locked!: () => void;
+      const ready = new Promise<void>(resolve => { locked = resolve; });
+      classified = db.transaction(async tx => {
+        const [wake] = await tx.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+          sql`${agentWakeupRequests.payload}->>'commentId' = ${comment!.id}`)).for("no key update");
+        const runId = wake!.runId!;
+        expect(runId).toBeTruthy();
+        locked();
+        const statusIntent = and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+          eq(agentWakeupRequests.reason, "issue_status_changed"), eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+          sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeStatusRetry,sourceRunId}' = ${runId}`);
+        await waitForCondition("local status retry reserved", async () => {
+          const [intent] = await tx.select().from(agentWakeupRequests).where(statusIntent).for("update");
+          if (!intent) return false;
+          expect(intent).toMatchObject({ runId: null, status: "queued" });
+          return true;
+        });
+        // The heartbeat cannot finish until the local decision is disposed of.
+        // Project the remote terminal on its coordinator while both receipts are locked.
+        await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: code, recoveryState: "blocked",
+          failureDetail: { originalFailureCode: "notification_transport_failed", recoveryMode: "exact_checkpoint_resume",
+            providerSessionEstablished: true, providerEventsExist: true, recoverable: false, recoveryOwner: { kind: "board" } } })
+          .where(eq(nativeRunFinalizations.runId, runId));
+        const repair = await tx.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date() })
+          .where(and(statusIntent, isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
+        expect(repair).toHaveLength(1);
+      });
+      await Promise.race([ready, classified]);
+    };
+    const requested = await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    const turns = await t.drain();
+    await classified;
+    const lost = turns.at(-1)!;
+    expect(lost.id).toBe(requested!.id);
+    expect(lost).toMatchObject({ status: "failed", nativeSessionId: t.first.nativeSessionId,
+      resultJson: { firstTurnDispatchCommitted: true } });
+    await db.update(heartbeatRuns).set({ errorCode: code, error: "Notification transport failed closed: runner_process_termination_unconfirmed" })
+      .where(eq(heartbeatRuns.id, lost.id));
+    const events = await db.select({ kind: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, lost.id)));
+    expect(events.map(event => event.kind)).toContain("turn.accepted");
+    const deliveries = async () => (await readFile(join(t.root, "deliveries"), "utf8")).trim().split("\n");
+    expect(await deliveries()).toEqual(["0", "1"]);
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+    const [environment] = await db.insert(environments).values({ name: `sandbox-${lost.id}`, driver: "sandbox" }).returning();
+    const lease = { id: randomUUID(), companyId, heartbeatRunId: lost.id, provider: "sandbox", providerLeaseId: randomUUID() };
+    await db.insert(environmentLeases).values({ ...lease, issueId, environmentId: environment!.id, status: "expired",
+      releasedAt: new Date(), cleanupStatus: "success", metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
+        { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
+    if (!(await t.holds()).length) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
+      kind: "active_run_watchdog", status: "active", cause: code, ownerType: "board", returnOwnerAgentId: agentId,
+      fingerprint: lost.id, nextAction: "Waiting for recovery", evidence: { runId: lost.id, originalFailureCode: "notification_transport_failed" } });
+    await writeFile(t.mode, "ok");
+    const continued = (await next(t, lost.id, "system")).at(-1)!;
+    expect.soft(continued.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect.soft(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+    expect.soft(continued.status, continued.error ?? "continued").toBe("succeeded");
+    expect(await deliveries()).toEqual(["0", "1", "0"]);
+  }, 90_000);
+
   realProcessIt.each([[false, false], [true, false], [true, true]] as const)("continues from the saved writer after quarantine, with a message: %s, marker missing: %s", async (message, missingMarker) => {
     const task = await open(undefined, true);
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(task.root, "controller"));
