@@ -62,7 +62,7 @@ import { eq, is, sql } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
-import { forbidden } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
@@ -740,16 +740,16 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         const rows = await tx
           .update(instanceSettings)
           .set({
-            // Fork: a concurrent unrelated edit must not restore a stale rollout choice.
-            experimental: Object.hasOwn(patch, "enableCodexResumeTimeoutRecovery") ? { ...nextExperimental }
-              : sql`(${JSON.stringify(nextExperimental)}::jsonb - 'enableCodexResumeTimeoutRecovery') ||
-                  case when ${instanceSettings.experimental}->'enableCodexResumeTimeoutRecovery' = 'true'::jsonb
-                    then '{"enableCodexResumeTimeoutRecovery":true}'::jsonb else '{}'::jsonb end`,
+            experimental: { ...nextExperimental },
             updatedAt: now,
           })
-          .where(eq(instanceSettings.id, current.id))
+          // Fork: an unrelated edit must not restore a stale rollout choice.
+          .where(sql`${instanceSettings.id} = ${current.id} and
+            ((${instanceSettings.experimental}->'enableCodexResumeTimeoutRecovery' = 'true'::jsonb) is true)
+              = ${current.experimental.enableCodexResumeTimeoutRecovery === true}`)
           .returning();
-        const row = rows[0] ?? current;
+        const row = rows[0];
+        if (!row) throw conflict("The Codex recovery setting changed. Refresh settings and try again.");
         const settings = toInstanceSettings(row, projectExperimental(row.experimental));
         if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
           currentView.enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
