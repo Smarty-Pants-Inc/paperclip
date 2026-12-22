@@ -43,7 +43,7 @@ vi.mock("../../vendor/paperclip-runner/index.js", async original => {
 import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork, reserveWarmNativeInstructionDirectory } from "./native-session-executor.js";
 import { deferNativeControllerRecovery, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import { liveWarmSessionOwnerRetryAt, warmSessionOpenedSinceClose } from "./native-restart-recovery.js";
+import { liveWarmSessionOwnerRetryAt } from "./native-restart-recovery.js";
 import { logger } from "../../middleware/logger.js";
 
 // The hand-over of an idle warm session between controllers. The session's next run is claimed by another controller,
@@ -159,8 +159,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
             : value !== null && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, relabel(entry)]))
             : value;
           return liveWarmSessionOwnerRetryAt({ owner: { ...row, controllerBootId: other, failureDetail: relabel(row.failureDetail) },
-            finishedAt: ownerFinishedAt, idleTimeoutMs,
-            openedSinceClose: () => warmSessionOpenedSinceClose(fixture.db, row, successorRunId) });
+            finishedAt: ownerFinishedAt, idleTimeoutMs });
         },
         // The other controller's own write when its start meets this live warm owner (native-session-executor.ts,
         // NativeControllerRecoveryWaitingError): the run waits, naming this owner's run and controller.

@@ -1737,7 +1737,7 @@ async function recordClosedWarmOwnersAsked(db: Db, owners: readonly { companyId:
     if (!closedBy || closedBy.at < run.startedAt) continue;
     if ([...warmNativeSessions.values()].some(held => warmConversationKey(held) === key
       && (!held.sandboxLeaseDb || databaseWorkScopeKey(held.sandboxLeaseDb) === scope))) continue;
-    // The session may open again while this is written, or later: whoever reads the record checks that (warmSessionOpenedSinceClose).
+    // The session may open again while this is written, or later: whoever reads the record checks that (liveWarmConversationOwner).
     await recordWarmSessionOwnerClosed(db, { companyId, runId, controllerBootId: currentControllerBootId(), closedBy });
   }
 }
