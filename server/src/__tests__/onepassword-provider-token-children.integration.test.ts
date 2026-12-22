@@ -12,7 +12,8 @@
  * before `startServer` runs. So the server finds this test's own `getconf` and `git` first in its PATH: each notes
  * whether it got the token, then runs the real command. The server runs twice, with the token in its environment and in
  * its `.env` file. Then the server and each maintenance program are loaded the same way from the runtime bundle, made
- * by the image's own bundler: it orders modules differently than the source does. Nothing in the server is replaced.
+ * by the image's own bundler: it orders modules differently than the source does. Each load must come to its expected
+ * end, so that a broken one can't pass for a clean one. Nothing in the server is replaced.
  */
 import { execFileSync, fork, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -307,14 +308,28 @@ describe("the 1Password provider's token and the server's runtime bundle", () =>
     for (const directory of [home, bundle]) if (directory) await rm(directory, { recursive: true, force: true });
   });
 
-  it.each(["server", "agent-files", "ephemeral-migration", "native-harness-prestage", "online-workspace-migration"])(
-    "%s starts no process with it while it loads", async (entry) => {
+  // How each entry's load ends without its own settings. Loading `server` starts no server, and the online migration does
+  // nothing until it is asked. Each other program refuses at once, with its own message: it touches no database and no
+  // storage. Any other end means that the load broke, and that what it would have started was never seen.
+  it.each([
+    { entry: "server", refusal: null },
+    { entry: "agent-files", refusal: "DATABASE_URL must explicitly select the database" },
+    { entry: "ephemeral-migration", refusal: "Explicit maintenance mode is required" },
+    { entry: "native-harness-prestage", refusal: "Explicit harness pre-copy mode is required" },
+    { entry: "online-workspace-migration", refusal: null },
+  ])(
+    "$entry starts no process with it while it loads, and loads to its expected end", async ({ entry, refusal }) => {
       const watched = await watchedCommands(path.join(home, entry));
-      // Loading `server` starts no server. Without its own settings, each maintenance program stops once it has loaded:
-      // it touches no database and no storage.
+      const url = pathToFileURL(path.join(bundle, `${entry}.mjs`)).href;
       const result = spawnSync(process.execPath, [
-        "--import", TSX_LOADER, "--input-type=module", "-e",
-        `await import(${JSON.stringify(pathToFileURL(path.join(bundle, `${entry}.mjs`)).href)}).catch(() => {}); process.exit(0);`,
+        "--import", TSX_LOADER, "--input-type=module", "-e", [
+          "let end = 'loaded';",
+          `try { await import(${JSON.stringify(url)}); } catch (error) {`,
+          // Only fixed words leave the child, with an unexpected error's class and code: never its text.
+          `  end = error?.message === ${JSON.stringify(refusal)} ? 'refused as expected' : 'broke: ' + error?.name + ' ' + error?.code;`,
+          "}",
+          "process.stdout.write('\\nend of load: ' + end + '\\n', () => process.exit(0));",
+        ].join("\n"),
       ], {
         cwd: REPO_ROOT, encoding: "utf8", timeout: 120_000,
         env: {
@@ -323,6 +338,8 @@ describe("the 1Password provider's token and the server's runtime bundle", () =>
         },
       });
       expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.match(/^end of load: .*$/gm), result.stderr)
+        .toEqual([`end of load: ${refusal === null ? "loaded" : "refused as expected"}`]);
       const calls = await watched.calls();
       if (process.platform === "linux") expect(calls, result.stderr).toContain("getconf GNU_LIBC_VERSION clean");
       expect(calls, result.stderr).toContain("git describe clean");
