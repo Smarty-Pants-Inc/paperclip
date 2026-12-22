@@ -291,6 +291,41 @@ test("agent-only saved chat clears and never shows saved text after server-side 
       identityGate.open();
       restGate.open();
     }
+
+    // Another person signs in on this browser while A's records are still saved, and the session answers
+    // before every other read: A's chat shows in no frame, and A's records go.
+    const otherContext = await browser.newContext({ storageState, serviceWorkers: "block" });
+    contexts.push(otherContext);
+    await otherContext.clearCookies();
+    await signUp(otherContext.request, "User B");
+    const other = await otherContext.newPage();
+    const otherFrames: Frame[] = [];
+    const otherRest = gate();
+    await other.route("**/api/**", async route => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname !== "/api/health" && pathname !== "/api/auth/get-session") await otherRest.pending;
+      return route.continue();
+    });
+    await installFrameSampler(other, [text], otherFrames);
+    try {
+      const answer = other.waitForResponse(response => new URL(response.url()).pathname === "/api/auth/get-session", { timeout: 30_000 });
+      await other.goto(url, { waitUntil: "commit" });
+      const answered = await answer;
+      expect(answered.status()).toBe(200);
+      expect((await answered.json()).user.id).not.toBe(userId);
+      await expect.configure({ soft: true }).poll(async () => {
+        const audit = await storageAudit(other, { userId, text, chatId: chat.id, identifier: chat.identifier });
+        return { userKeyCount: audit.userKeys.length, textRecordCount: audit.textRecords.length };
+      }, { timeout: 8_000, message: "the first person's records cleared by another person's session" }).toEqual({ userKeyCount: 0, textRecordCount: 0 });
+      await expect.poll(() => otherFrames.length, { timeout: 30_000 }).toBeGreaterThan(60);
+      const shown = otherFrames.filter(frame => frame.exposed.length > 0).length;
+      console.log("agent-chat-signout-saved", JSON.stringify({
+        utc: new Date().toISOString(), scenario: "other-person-session-first", frames: otherFrames.length, exposedFrames: shown,
+      }));
+      expect.soft(shown, "the first person's saved text shown to another person").toBe(0);
+    } finally {
+      otherRest.open();
+    }
   } finally {
     for (const context of contexts) await context.close().catch(() => {});
     await stop();
