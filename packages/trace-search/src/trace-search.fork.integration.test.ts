@@ -405,6 +405,43 @@ describe("registered values check", () => {
     for (const reason of baseReasons) counts[reason ?? "null"] = (counts[reason ?? "null"] ?? 0) + 1;
     expect(counts).toEqual({ registered_secret_value: 100, registered_secret_value_edge: 300, null: 1600 });
   });
+
+  it("gives the same refusals as the base check for a value cut, escaped, inside, below 8 characters or non-ASCII", () => {
+    let state = 26586;
+    const rand = () => { state = (state * 1664525 + 1013904223) % 4294967296; return state / 4294967296; };
+    const int = (n: number) => Math.floor(rand() * n);
+    const from = (alphabet: string, length: number) => Array.from({ length }, () => alphabet[int(alphabet.length)]).join("");
+    const secret = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-.:";
+    const prose = "the cat sat on a mat, and it said: {\"path\": \"/tmp/x\"}\n";
+    const values = Array.from({ length: 160 }, (_, i) => from(secret, i % 10 === 0 ? 8 : 9 + int(i % 7 === 0 ? 300 : 60)));
+    values.push("https://gateway.example.test:8443/v1", "emoji\u{1F600}value\u{1F600}pairs\nand newline", "\ud83dlone surrogate");
+    const escaped = (value: string) => JSON.stringify(value).slice(1, -1);
+    const forms = [...new Set(values.flatMap(v => [v, escaped(v), escaped(escaped(v))]))];
+    const companyId = "11111111-1111-4111-8111-111111111111", runId = "22222222-2222-4222-8222-222222222222";
+    const oneTimeKeyHex = from("0123456789abcdef", 64);
+    const registered = parseRegisteredExport(buildRegisteredExport({ companyId, runIds: [runId], forms, oneTimeKeyHex }), oneTimeKeyHex, { companyId });
+    const passage = { company_id: companyId, run_id: runId };
+    const seen = new Set<string>();
+    for (let i = 0; i < 480; i++) {
+      const form = forms[int(forms.length)]!, text = from(prose, 20 + int(300)), at = int(text.length);
+      const cut = 8 + int(Math.max(1, form.length - 8));
+      const field = [
+        text.slice(0, at) + form + text.slice(at),                                // whole
+        text + form.slice(0, cut),                                                // cut at the end
+        form.slice(form.length - cut) + text,                                     // cut at the start
+        `[seq ${i}] tool_result\n${form.slice(form.length - cut)}${text}`,        // cut at the start of the body
+        form.slice(int(5), Math.max(9, form.length - int(5))),                    // inside
+        text + form.slice(0, 7),                                                  // below the 8-character floor
+        text + (int(2) ? "\ud83d" : "\ufffd") + form.slice(0, cut),               // a lone surrogate before the cut
+        text,                                                                     // clean
+      ][i % 8]!;
+      const fields = [field, `${runId}#${i}`, "tool_result"];
+      const base = baseRegisteredValueRefusal(registered, passage, fields);
+      expect(registeredValueRefusal(registered, passage, fields), `case ${i}`).toBe(base);
+      seen.add(String(base));
+    }
+    expect([...seen].sort()).toEqual(["null", "registered_secret_value", "registered_secret_value_edge", "registered_secret_value_inside"]);
+  }, 120_000);
 });
 
 /** The base registered-values check, kept here as the identity reference for the faster implementation. */

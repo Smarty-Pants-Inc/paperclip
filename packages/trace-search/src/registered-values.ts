@@ -135,23 +135,14 @@ export function parseRegisteredExport(fileText: string, keyHex: string, expect: 
     forms: lengths(c.forms), prefixes: lengths(c.prefixes), suffixes: lengths(c.suffixes), anyGrams: new Set(c.any_grams as string[]) };
 }
 
-type KeyedHasher = {
-  /** HMAC-SHA256 of a UTF-8 string under the form key. */
-  hmac: (s: string) => string;
-  /** HMAC-SHA256 of an 8-character string, memoized for repeated windows across passages. */
-  hmac8: (s: string) => string;
-};
-
-const HASH8_CACHE_LIMIT = 65536;
 const SCRATCH_BYTES = 4096;
-const keyedHashers = new WeakMap<Buffer, KeyedHasher>();
 
 /**
  * A reusable HMAC-SHA256 keyed state: the ipad/opad blocks are built once and every digest uses two
  * one-shot SHA-256 calls (inner over ipad || message, outer over opad || inner digest) with reused buffers,
  * instead of building a keyed Hmac object for every window.
  */
-function makeKeyedHasher(formKey: Buffer): KeyedHasher {
+function keyedHash(formKey: Buffer): (s: string) => string {
   const key = formKey.length > 64 ? createHash("sha256").update(formKey).digest() : formKey;
   const ipad = Buffer.alloc(64, 0x36);
   const opad = Buffer.alloc(64, 0x5c);
@@ -162,7 +153,7 @@ function makeKeyedHasher(formKey: Buffer): KeyedHasher {
   const outerScratch = Buffer.alloc(64 + 32);
   opad.copy(outerScratch, 0);
   const outerView = outerScratch.subarray(0, 64 + 32);
-  const hmac = (s: string): string => {
+  return (s: string): string => {
     let input: Buffer | undefined;
     // ASCII is common and maps one code unit to one byte: write it straight into the inner block.
     if (s.length <= SCRATCH_BYTES) {
@@ -187,67 +178,69 @@ function makeKeyedHasher(formKey: Buffer): KeyedHasher {
     outerScratch.write(inner, 64, 32, "binary");
     return hashOneShot("sha256", outerView, "hex") as string;
   };
-  const cache8 = new Map<string, string>();
-  const hmac8 = (s: string): string => {
-    const cached = cache8.get(s);
-    if (cached !== undefined) return cached;
-    const value = hmac(s);
-    if (cache8.size < HASH8_CACHE_LIMIT) cache8.set(s, value);
-    return value;
-  };
-  return { hmac, hmac8 };
 }
 
-function keyedHasher(formKey: Buffer): KeyedHasher {
-  let hasher = keyedHashers.get(formKey);
-  if (!hasher) { hasher = makeKeyedHasher(formKey); keyedHashers.set(formKey, hasher); }
-  return hasher;
-}
+/** What an 8-character window can be part of. Windows that match nothing share one object. */
+type Window = { lens?: number[]; end: boolean; any: boolean };
+const NO_MATCH: Window = { end: false, any: false };
+const WINDOWS_MAX = 1_000_000;
+const checkers = new WeakMap<Buffer, { hash: (s: string) => string; windows: Map<string, Window> }>();
 
 /**
  * Why a passage may not be stored, by name only (never the text or a digest), or null. Company-wide: a value
  * registered for ANY run of the company. Every string field is checked: a whole form anywhere, a form cut at the end,
  * a form cut at the start (of the field, and of its body after a "[seq …]" header line), and a field (or body) lying
  * wholly inside a form.
+ *
+ * The answer is that of digesting every candidate, computed only where a match is possible: each 8-character window
+ * is digested once (memoized per export: trace text repeats them), and
+ * - a form cut at the end of the field starts with a form's first 8 characters, and that form is longer than the cut;
+ * - a form cut at the start ends with a form's last 8 characters.
  */
 export function registeredValueRefusal(reg: RegisteredExport, passage: { company_id: string; run_id: string }, fields: readonly string[]): string | null {
   if (passage.company_id !== reg.companyId) return "registered_forms_company_mismatch";
   if (!reg.runs.has(passage.run_id)) return "registered_forms_missing_run";
   if (!reg.forms.size) return null;
-  const { hmac: h, hmac8 } = keyedHasher(reg.formKey);
-  for (const field of fields) {
-    if (field.length < MIN) continue;
-    for (let i = 0; i + MIN <= field.length; i++) {
-      const gram = hmac8(field.slice(i, i + MIN));
-      const lens = reg.startGrams.get(gram);
-      if (lens) for (const n of lens) if (i + n <= field.length && reg.forms.get(n)?.has(n === MIN ? gram : h(field.slice(i, i + n)))) return "registered_secret_value";
+  let checker = checkers.get(reg.formKey);
+  if (!checker) checkers.set(reg.formKey, checker = { hash: keyedHash(reg.formKey), windows: new Map() });
+  const { hash: h, windows: memo } = checker;
+  const ends = reg.suffixes.get(MIN);  // the last 8 characters of every form longer than 8
+  const window = (s: string): Window => {
+    let w = memo.get(s);
+    if (w === undefined) {
+      const g = h(s), lens = reg.startGrams.get(g), end = ends?.has(g) ?? false, any = reg.anyGrams.has(g);
+      w = lens || end || any ? { lens, end, any } : NO_MATCH;
+      if (memo.size >= WINDOWS_MAX) memo.clear();
+      memo.set(s, w);
     }
-    // A prefix of a form (cut at the end of the field) must start with that form's registered first 8 characters.
-    for (const [n, set] of reg.prefixes) {
-      if (n > field.length) continue;
-      const start = field.length - n;
-      const firstGram = hmac8(field.slice(start, start + MIN));
-      const lens = reg.startGrams.get(firstGram);
-      if (!lens || !lens.some(length => length > n)) continue;
-      if (set.has(n === MIN ? firstGram : h(field.slice(start)))) return "registered_secret_value_edge";
+    return w;
+  };
+  for (const field of fields) {
+    const length = field.length, windows: Window[] = [];
+    // A whole form: its first 8 characters are a window here.
+    for (let i = 0; i + MIN <= length; i++) {
+      const w = window(field.slice(i, i + MIN));
+      windows.push(w);
+      if (w.lens) for (const n of w.lens) {
+        if (n === MIN || (i + n <= length && reg.forms.get(n)?.has(h(field.slice(i, i + n))))) return "registered_secret_value";
+      }
+    }
+    // Cut at the end: from a start window to the field's end, shorter than a form that starts so.
+    for (let i = 0; i < windows.length; i++) {
+      const lens = windows[i]!.lens, n = length - i;
+      if (!lens || !lens.some(whole => whole > n)) continue;
+      if (n === MIN || reg.prefixes.get(n)?.has(h(field.slice(i)))) return "registered_secret_value_edge";
     }
     const starts = [0];
     if (field.startsWith("[seq ") && field.includes("\n")) starts.push(field.indexOf("\n") + 1);
-    const endGrams = reg.suffixes.get(MIN);
     for (const s of starts) {
-      if (field.length - s < MIN) continue;
-      // A suffix of a form (cut at the start of the field or body) must end with a registered form suffix of 8 characters.
-      for (const [n, set] of reg.suffixes) {
-        if (s + n > field.length) continue;
-        if (n === MIN) {
-          if (set.has(hmac8(field.slice(s, s + MIN)))) return "registered_secret_value_edge";
-          continue;
-        }
-        if (endGrams && !endGrams.has(hmac8(field.slice(s + n - MIN, s + n)))) continue;
-        if (set.has(h(field.slice(s, s + n)))) return "registered_secret_value_edge";
+      // Cut at the start: from the start to an end window.
+      for (let i = s; i < windows.length; i++) {
+        if (!windows[i]!.end) continue;
+        const n = i + MIN - s;
+        if (n === MIN || reg.suffixes.get(n)?.has(h(field.slice(s, s + n)))) return "registered_secret_value_edge";
       }
-      const part = field.slice(s);
-      if (part.length >= MIN && reg.anyGrams.has(hmac8(part.slice(0, MIN))) && reg.anyGrams.has(hmac8(part.slice(-MIN)))) return "registered_secret_value_inside";
+      if (length - s >= MIN && windows[s]!.any && windows[length - MIN]!.any) return "registered_secret_value_inside";
     }
   }
   return null;
