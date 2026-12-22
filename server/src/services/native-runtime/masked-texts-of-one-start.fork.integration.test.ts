@@ -62,4 +62,31 @@ describeEmbeddedPostgres("a start masks each text of its task once (fork)", () =
     const all = JSON.stringify([second.run.contextSnapshot, second.run.runnerProfileJson, second.turn.text]);
     expect([all.includes(environment), all.includes(late)]).toEqual([false, false]);
   }, 300_000);
+
+  // The table is this process's memory. It ends with its start: when the runtime is selected, and when the start fails or
+  // is stopped before that.
+  realProcessIt.each(["succeeded", "failed", "cancelled"] as const)("leaves nothing in a start's table once the start is over: %s", async ending => {
+    const t = await longTaskConversation(fixture, { history: 60, bytes: 900, runs: 3, actionsPerRun: 2 });
+    await createRunSecretRedactionRegistry(t.db).register(t.companyId, t.earlierRuns[0]!, `pw-${randomUUID()}`);
+    const tables: Array<{ texts: Map<string, string> }> = [], held: number[] = [], set = WeakMap.prototype.set;
+    t.hooks.beforeSelection = async runId => {
+      held.push(tables.at(-1)?.texts.size ?? 0);
+      if (ending === "cancelled") await t.heartbeat.cancelRun(runId);
+      if (ending === "failed") throw new Error("the start fails here");
+    };
+    const comment = await t.say("Please check April.");
+    await t.wake(comment.id);
+    WeakMap.prototype.set = function (this: WeakMap<object, unknown>, key: object, value: any) {
+      if (value && typeof value === "object" && value.texts instanceof Map && "maxBytes" in value) tables.push(value);
+      return set.call(this, key, value);
+    } as typeof set;
+    try {
+      await t.heartbeat.resumeQueuedRuns();
+      await t.heartbeat.drainActiveRunExecutions();
+    } finally { WeakMap.prototype.set = set; }
+    expect((await t.runs()).find(run => run.contextSnapshot?.wakeCommentId === comment.id)!.status).toBe(ending);
+    expect(held.length).toBeGreaterThan(0);
+    expect(held.every(size => size > 60), `texts held in the middle of the start: ${held}`).toBe(true);
+    expect(tables.map(table => table.texts.size)).toEqual(tables.map(() => 0));
+  }, 300_000);
 });
