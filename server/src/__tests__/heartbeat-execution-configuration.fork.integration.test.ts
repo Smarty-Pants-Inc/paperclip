@@ -164,19 +164,28 @@ describePostgres("heartbeat execution configuration through adapter dispatch (fo
 
   /**
    * Postgres refuses this issue's run notice once the run is stored as failed for a missing Pi provider:
-   * the notice insert fails after the run's terminal write. Returns the function that removes the refusal.
+   * the notice insert fails after the run's terminal write. `refused` counts those inserts in a sequence, because
+   * a sequence keeps its value when the refused insert is rolled back; `allow` removes the refusal.
    */
   async function refuseNoticeAfterTerminalCommit(issueId: string) {
     const name = `refuse_notice_${issueId.replaceAll("-", "_")}`;
+    await db.execute(sql.raw(`create sequence ${name}_count`));
     await db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$ begin
       if new.issue_id = '${issueId}' and exists (select 1 from heartbeat_runs r where r.id = new.created_by_run_id
         and r.status = 'failed' and r.error_code = 'pi_model_provider_required')
-      then raise exception 'injected addComment failure after terminal commit'; end if;
+      then perform nextval('${name}_count'); raise exception 'injected addComment failure after terminal commit'; end if;
       return new; end $$`));
     await db.execute(sql.raw(`create trigger ${name} before insert on issue_comments for each row execute function ${name}()`));
-    return async () => {
-      await db.execute(sql.raw(`drop trigger ${name} on issue_comments`));
-      await db.execute(sql.raw(`drop function ${name}()`));
+    return {
+      refused: async () => {
+        const [row] = await db.execute(sql.raw(`select case when is_called then last_value else 0 end as count from ${name}_count`));
+        return Number(row!.count);
+      },
+      allow: async () => {
+        await db.execute(sql.raw(`drop trigger ${name} on issue_comments`));
+        await db.execute(sql.raw(`drop function ${name}()`));
+        await db.execute(sql.raw(`drop sequence ${name}_count`));
+      },
     };
   }
 
@@ -190,8 +199,12 @@ describePostgres("heartbeat execution configuration through adapter dispatch (fo
       conversationUserId: f.userId, conversationState: "active",
       assigneeAdapterOverrides: { adapterConfig: { model: "gpt-6.2-sol" } },
     }).where(eq(issues.id, f.issueId));
-    const allowNotices = await refuseNoticeAfterTerminalCommit(f.issueId);
-    const { finished } = await execute(f).finally(allowNotices);
+    const notices = await refuseNoticeAfterTerminalCommit(f.issueId);
+    const { finished, refused } = await execute(f)
+      .then(async ({ finished }) => ({ finished, refused: await notices.refused() }))
+      .finally(notices.allow);
+    // The turn itself tried to write its notice and was refused; without this the repair below would prove nothing.
+    expect(refused).toBeGreaterThan(0);
     expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].status).toBe("idle");
     expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0])
       .toMatchObject({ status: "in_review", conversationState: "waiting", executionRunId: null, checkoutRunId: null });

@@ -78,9 +78,6 @@ describeEmbeddedPostgres("heartbeat run privacy routes (fork)", { concurrent: fa
   }, 120_000);
 
   afterEach(async () => {
-    await db.delete(toolInvocations);
-    await db.delete(toolConnections);
-    await db.delete(toolApplications);
     await db.delete(activityLog);
     await db.delete(heartbeatRunEvents);
     await db.delete(issueComments);
