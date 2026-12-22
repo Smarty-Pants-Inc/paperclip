@@ -8,6 +8,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
+import { FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
 import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 const WORDS = "Check April too.";
@@ -49,7 +50,14 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
 
   /** The server's own periodic work, with every wait it recorded already over. */
   async function pass() {
-    const last = (await t.runs()).at(-1)!, later = new Date(Date.now() + 60 * 60_000);
+    const last = (await t.runs()).at(-1)!;
+    // A pass can observe a save still running and set the next check relative
+    // to its supplied clock. Advance to that deadline, not the previous pass.
+    const checks = (await t.holds()).map(h => {
+      const check = h.evidence.freshContinuationCheck as { nextCheckAt?: number; firstPendingAt?: number } | undefined;
+      return Math.max(check?.nextCheckAt ?? 0, (check?.firstPendingAt ?? 0) + FRESH_CONTINUATION_SAVED_WORK_BOUND_MS);
+    });
+    const later = new Date(Math.max(Date.now() + 60 * 60_000, ...checks) + 1);
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
       .where(sql`${nativeRunFinalizations.runId} = ${last.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });

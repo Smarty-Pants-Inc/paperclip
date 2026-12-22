@@ -7,7 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { WebSocketServer } from "ws";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agentWakeupRequests, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
+import { agentTaskSessions, agentWakeupRequests, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
@@ -25,6 +25,7 @@ import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNat
 import { insertMigratedNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_RUNNER_RETIREMENT_SCHEMA } from "./native-runner-retirement.js";
 import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
+import { preTurnFailure } from "./pre-turn-session.js";
 
 // Save the actual completed Runner and the external test peer's durable thread.
 // The only copy the next launch can use is the one published by the writer.
@@ -228,6 +229,31 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     const restore = await saveConversation(task);
     const failed = await refuseFollower(task, message, missingMarker);
     await restore();
+    const { db, companyId, issueId, agentId } = task;
+    const source = { companyId, issueId, agentId, runId: failed };
+    for (const contrary of ["still running", "another incarnation", "unconfirmed lease", "turn started", "different writer"]) {
+      const rollback = new Error("read-only control");
+      await expect(db.transaction(async tx => {
+        if (contrary === "still running" || contrary === "another incarnation") {
+          await tx.update(nativeRunFinalizations).set({ runnerRetirement: contrary === "still running"
+            ? sql`${nativeRunFinalizations.runnerRetirement} - 'stoppedAt'`
+            : sql`jsonb_set(${nativeRunFinalizations.runnerRetirement}, '{stopEvidence,nonce}', '"different"'::jsonb)`
+          }).where(eq(nativeRunFinalizations.runId, failed));
+        } else if (contrary === "unconfirmed lease") {
+          await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
+            .where(eq(environmentLeases.heartbeatRunId, failed));
+        } else if (contrary === "turn started") {
+          await tx.update(heartbeatRuns).set({ resultJson: { firstTurnDispatchCommitted: true } }).where(eq(heartbeatRuns.id, failed));
+        } else {
+          await tx.update(agentTaskSessions).set({ sessionParamsJson: { sessionId: randomUUID() } }).where(eq(agentTaskSessions.taskKey, issueId));
+        }
+        expect(await preTurnFailure(tx, source), contrary).toBeNull();
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
+    // A previous controller could write the failed follower's ID without a
+    // new provider session. Its exact, separate parent must still be verified.
+    if (missingMarker) await db.update(agentTaskSessions).set({ lastRunId: failed }).where(eq(agentTaskSessions.taskKey, issueId));
     const [, , continued] = await next(task, failed, "system");
     expect.soft(await task.opens()).toEqual(["thread/start:-", task.resume]);
     expect.soft(continued?.contextSnapshot?.forceFreshSession).not.toBe(true);

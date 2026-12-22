@@ -172,6 +172,24 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
     eq(statusDecisionEffects.decisionId, coordinator.decisionId), inArray(statusDecisionEffects.deliveryState, ["pending", "failed"]))).limit(1) : [];
   if (effect) return refuse("side_effect_pending");
   if (await uncertainExternalAction(db, run)) return refuse("external_action_uncertain");
+  // Fork: do not quarantine or abandon a stopped, undelivered attachment
+  // ahead of its own interruption hold. Its continuation rechecks the
+  // journal, pointer and unchanged files together under the task lock.
+  if (run.status === "failed" && (run.errorCode === "native_continuation_requires_reconciliation" ||
+      (run.errorCode === "native_session_interrupted" && run.contextSnapshot?.preTurnRetrySession != null))) {
+    const [sibling] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      ne(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.cause, run.errorCode),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`)).limit(1);
+    if (sibling) {
+      const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
+      const proof = await preTurnFailure(db, { companyId: run.companyId, issueId: issue.id, runId: run.id });
+      if (proof && "retiredLeases" in proof && proof.retiredLeases.some(l => l.id === reference.leaseId && l.providerLeaseId === reference.providerLeaseId)) {
+        return refuse("interruption_owns_retired_attach");
+      }
+    }
+  }
   return { kind: "eligible" as const, issue, coordinator, run, action, system, reference, workspace, authority };
 }
 
