@@ -4299,6 +4299,14 @@ function savePluginRunnerCheckpoint(root: string, state: Record<string, unknown>
   renameSync(temporary, path);
 }
 
+/** Fork: names a shut-out in the run's own log, as the execution driver does for its own ingress. */
+function refusedDialLog(onLog: ((stream: "stdout" | "stderr", chunk: string) => Promise<void>) | undefined): Parameters<typeof createPluginRunnerTaskOwner>[0]["onDialRefused"] {
+  return ({ httpStatus, refusals, redialInMs }) => {
+    void onLog?.("stderr", `[paperclip-runner] transport mode=plugin_task dial_refused http_status=${
+      httpStatus ?? "none"} refusals=${refusals} redial_in_ms=${redialInMs ?? "none"}\n`);
+  };
+}
+
 async function logPostTerminalEvents(root: string, onLog: ((stream: "stdout" | "stderr", chunk: string) => Promise<void> | void) | undefined) {
   let summary: string | null = null;
   try {
@@ -17438,6 +17446,7 @@ async function executePaperclipNativeSessionAttempt(
           },
           onDispatched: input.onTaskDispatched,
           mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
+          onDialRefused: refusedDialLog(input.onLog),
         });
       }
       const connectorAssignments = input.execution.provider.kind !== "muse"
@@ -22103,6 +22112,25 @@ const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
 
 export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT = remoteRunnerChildLaunchScript();
 
+// Fork: the end of the launch command, run in the sandbox beside the Runner it just started. It returns once that Runner
+// listens on its --listen-port, so the server's first dial finds a listener: a sandbox provider's edge can count every dial
+// to a closed port and then shut this server out of all its sandboxes for a minute. The identity file must name this launch
+// first, because the child removes a stale Runner before writing it. It ends early when the Runner has exited, and at once
+// where the port table or the clock can't be read. It never fails the launch, and gives up after 2 to 3 s by the sandbox's
+// own clock, however slow the sandbox is: the command's own limit is 20 s, and a launch fence holds locks while it runs.
+const RUNNER_LISTEN_WAIT_MS = 2_000;
+const REMOTE_RUNNER_LISTEN_WAIT_SCRIPT =
+  '; child=$!; listen_port=; previous=; for argument in "$@"; do if test "$previous" = --listen-port; then listen_port=$argument; fi; previous=$argument; done; ' +
+  'case "$listen_port" in ""|*[!0-9]*) exit 0 ;; esac; port_hex=$(printf "%04X" "$listen_port"); ends=; ' +
+  'while test -r /proc/net/tcp && test -r /proc/uptime; do ' +
+  'seen=; if test -f "$identity_path"; then IFS= read -r seen < "$identity_path" || :; fi; ' +
+  'if test "$seen" = "$identity_nonce" && grep -Eqs "^ *[0-9]+: [0-9A-F]+:$port_hex [0-9A-F]+:[0-9A-F]+ 0A " /proc/net/tcp /proc/net/tcp6; then exit 0; fi; ' +
+  'state=; if test -r "/proc/$child/stat"; then IFS= read -r state < "/proc/$child/stat" || :; fi; case "$state" in ""|*") Z "*) exit 0 ;; esac; ' +
+  'now=; read -r now rest < /proc/uptime || :; now=${now%%.*}; case "$now" in ""|*[!0-9]*) exit 0 ;; esac; ' +
+  `test -n "$ends" || ends=$((now + ${RUNNER_LISTEN_WAIT_MS / 1_000 + 1})); ` +
+  'if test "$now" -ge "$ends"; then echo "[paperclip-runner] launch listen_wait=expired" >&2; exit 0; fi; ' +
+  'sleep 0.02 || exit 0; done; exit 0';
+
 const REMOTE_RUNNER_FAILED_IDENTITY_CLEANUP_SCRIPT =
   'set -eu; identity_path=$1; expected_nonce=$2; expected_runner_id=$3; marker_wait=0; while { test ! -f "$identity_path" || test -L "$identity_path"; } && test "$marker_wait" -lt 50; do marker_wait=$((marker_wait + 1)); sleep 0.1; done; test -f "$identity_path" && test ! -L "$identity_path" || exit 3; { IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path"; test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test -n "$started_at" || exit 4; case "$pid" in ""|*[!0-9]*) exit 4 ;; esac; test "$pid" -gt 0 || exit 4; if kill -0 "$pid" 2>/dev/null; then if test -r "/proc/$pid/cmdline"; then command_line=$(tr "\\000" "\\n" < "/proc/$pid/cmdline"); printf "%s\\n" "$command_line" | grep -Fqx -- "--runner-id" || exit 4; printf "%s\\n" "$command_line" | grep -Fqx -- "$expected_runner_id" || exit 4; fi; signal_target=$pid; if command -v ps >/dev/null 2>&1; then session_id=$(ps -o sid= -p "$pid" 2>/dev/null | tr -d " ") || true; if test "$session_id" = "$pid"; then signal_target="-$pid"; fi; fi; kill -TERM -- "$signal_target" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true; term_wait=0; while kill -0 "$pid" 2>/dev/null && test "$term_wait" -lt 50; do term_wait=$((term_wait + 1)); sleep 0.1; done; if kill -0 "$pid" 2>/dev/null; then kill -KILL -- "$signal_target" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; kill_wait=0; while kill -0 "$pid" 2>/dev/null && test "$kill_wait" -lt 50; do kill_wait=$((kill_wait + 1)); sleep 0.1; done; fi; kill -0 "$pid" 2>/dev/null && exit 5; fi; test -f "$identity_path" && test ! -L "$identity_path" || exit 4; { IFS= read -r final_nonce; IFS= read -r final_pid; IFS= read -r final_started_at; IFS= read -r final_runner_id; } < "$identity_path"; test "$final_nonce" = "$nonce" && test "$final_pid" = "$pid" && test "$final_started_at" = "$started_at" && test "$final_runner_id" = "$runner_id" || exit 4; rm -f -- "$identity_path"';
 
@@ -22948,7 +22976,9 @@ export function createRemoteRunnerProcessLauncher(input: {
       if (pendingSignal) return cancelledBeforeDispatch();
       const fence = input.idleTurnFence?.();
       const attachFence = fence ? undefined : input.retiredAttachFence?.();
-      if (!fence && !attachFence) input.onRunnerProcessSpawned?.();
+      // Fork: a Runner that listens is dialled when its launch command returns, not when it is sent (see dispatchRunner).
+      const listens = spec.args.includes("--listen-port");
+      if (!fence && !attachFence && !listens) input.onRunnerProcessSpawned?.();
       if (pendingSignal) return cancelledBeforeDispatch();
       const identityNonce = randomUUID();
       const remoteArgs = [...spec.args];
@@ -22972,14 +23002,19 @@ export function createRemoteRunnerProcessLauncher(input: {
       // fence holds the claim's coordinator, publication and run locks that Stop and lease renewal need.
       const dispatchRunner = async (cut?: IdleTurnCut | RetiredAttachCut) => {
         if (pendingSignal) return false;
-        if (cut) input.onRunnerProcessSpawned?.();
+        if (cut && !listens) input.onRunnerProcessSpawned?.();
         if (pendingSignal) return false;
         launchDispatched = true;
+        // Fork: some providers answer only when the background process ends, so an answer that is late is not waited for.
+        let mayDial = listens;
+        const allowDial = () => { if (mayDial) { mayDial = false; input.onRunnerProcessSpawned?.(); } };
+        const dialTimer = listens ? setTimeout(allowDial, RUNNER_LISTEN_WAIT_MS) : undefined;
         const launchResult = await runner.execute({
           command: "sh",
           args: [
             "-c",
-            'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi',
+            'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi' +
+              (listens ? REMOTE_RUNNER_LISTEN_WAIT_SCRIPT : ""),
             "paperclip-runner-launch",
             input.processIdentityPath,
             identityNonce,
@@ -22997,7 +23032,7 @@ export function createRemoteRunnerProcessLauncher(input: {
         }).catch((error: unknown) => {
           if (isPluginRpcTimeout(error)) return null;
           throw error;
-        });
+        }).finally(() => { clearTimeout(dialTimer); allowDial(); });
         if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
           throw new Error(
             launchResult.timedOut
@@ -24381,6 +24416,7 @@ async function createRunnerdBackendWithinSessionClaim(
         });
       }, onDispatched: input.onTaskDispatched,
       mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
+      onDialRefused: refusedDialLog(input.onLog),
     };
     if (input.remoteWarmRecovery?.releasedSource && description.releaseResumeVersion !== 1) throw new Error("Plugin Runner release/resume unavailable");
     if (input.execution.session.lifecyclePolicy.mode === "warm" && (!credentials.accountIdentity || description.warmTaskVersion !== 1)) throw new Error("Plugin warm task capability or account unavailable");

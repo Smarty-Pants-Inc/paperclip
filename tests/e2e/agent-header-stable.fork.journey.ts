@@ -76,7 +76,7 @@ async function watchHeader(page: Page, agent: { id: string; name: string }, mode
       const button = header?.querySelector(`button[aria-label="${assignment}"]`);
       const keptSelection = dialog?.isConnected && dialog.getAttribute("data-state") === "open"
         && select?.isConnected && value && select.value === value;
-      const stable = location.href === url && title?.textContent === name && fixed === (mode === "fixed")
+      const stable = location.href === url && title?.textContent === name && fixed === (mode !== "editable")
         && (mode === "admin" ? button && keptSelection : !button);
       const state = `fixed=${fixed} assign=${!!button} selected=${!!keptSelection} stable=${!!stable}`;
       if (previous !== state) changes.push(`frame ${frames}: ${state}`);
