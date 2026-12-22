@@ -63,7 +63,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
   afterAll(async () => { state.storage = null; await rm(root, { recursive: true, force: true }); });
 
   async function idleOwnerWithWaitingSuccessor(label: string, idleTimeoutMs: number,
-    turnEnd: "stays_warm" | "agent_files_unsaved" | "turn_failed" | "turn_failed_after_success" | "turn_cancelled" | "close_unproven" | "second_attempt" | "stop_refused"
+    turnEnd: "stays_warm" | "turn_failed_after_success" | "turn_cancelled" | "close_unproven" | "second_attempt" | "stop_refused"
       | "stop_refused_after_rejected_transport" | "second_attempt_left_unclosed" | "closed_before_it_started" | "crash_stopped" = "stays_warm") {
     const fixture = await environment.seedRun(label);
     const { companyId, agentId } = environment.current;
@@ -119,7 +119,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         sessionId: execution.session.normalizedSessionId }, backendKind: "mock", sourceInstanceId: fixture.native.runnerInstanceId });
       const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT,
         completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: execution.completionContract.contract.revision } };
-      const terminal = turnEnd.startsWith("turn_failed")
+      const terminal = turnEnd === "turn_failed_after_success"
         ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed" as const, runTerminalState: "failed" as const }
         : turnEnd === "turn_cancelled"
           ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "cancelled" as const, runTerminalState: "cancelled" as const }
@@ -146,7 +146,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
           : command.args?.[2] === "paperclip-runner-port-holders"
             ? { exitCode: 0, timedOut: false, stdout: `END\t0\t${createHash("sha256").digest("hex")}\n`, stderr: "" }
             : { exitCode: 1, timedOut: false, stdout: "", stderr: "" }, syncIn: async () => {} } } as never,
-      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => turnEnd !== "agent_files_unsaved" && turnEnd !== "closed_before_it_started" && turnEnd !== "crash_stopped" && !turnEnd.startsWith("stop_refused"), collectStopped: async () => {}, hasChanges: async () => false },
+      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => turnEnd !== "closed_before_it_started" && turnEnd !== "crash_stopped" && !turnEnd.startsWith("stop_refused"), collectStopped: async () => {}, hasChanges: async () => false },
     });
     if (turnEnd.startsWith("second_attempt")) {
       const [unstarted] = await fixture.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
@@ -280,9 +280,11 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
   }, 45_000);
 
   // Fork: a session also closes at the end of its own turn: its agent files could not be saved while it was warm, or the
-  // turn failed or was cancelled (a missed save of the conversation cancels it, without anybody's Stop). The close comes before the run's settlement, which clears the field a close is recorded in, so the
-  // waiting run found a live owner and no close, and waited out the idle timeout or its own ten minutes.
-  it.each(["agent_files_unsaved", "turn_failed", "turn_failed_after_success", "turn_cancelled"] as const)(
+  // turn failed or was cancelled (a missed save of the conversation cancels it, without anybody's Stop). The close comes
+  // before the run's settlement, which clears the field a close is recorded in, so the waiting run found a live owner and no
+  // close, and waited out the idle timeout or its own ten minutes. The receipt is the fixture's here: these two cases are
+  // about whose close the waiting run gets. native-warm-handover-capture proves the receipt itself, with a real Runner.
+  it.each(["turn_failed_after_success", "turn_cancelled"] as const)(
     "tells another controller's waiting run that a session is closed when it closed at the end of its turn (%s)", async turnEnd => {
     const owner = await idleOwnerWithWaitingSuccessor(`WARM-TURN-END-${turnEnd}`, 3_600_000, turnEnd);
     const { waiting } = owner;

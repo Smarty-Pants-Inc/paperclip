@@ -1,12 +1,16 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import type { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
 import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 import { defaultCapabilityRunnerdBinary, expectTurnStarted, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 
 // The receipt of a close (onCloseSettled) lets another controller take the conversation up at once, so it may only be given
-// when the Runner suspended and the settled checkpoint is saved. Real Runner, real PRP socket; the provider is a fixture.
+// when the Runner suspended, the settled checkpoint is saved and the Runner is gone. Real Runner, real PRP socket; the provider
+// is a fixture.
 const closes = {
   "after a completed turn": { provider: [], receipts: 1 },
   "after a failed turn": { provider: ["--fail-turn-immediately"], receipts: 1 },
@@ -14,18 +18,21 @@ const closes = {
   "after a checkpoint that was never saved": { provider: [], receipts: 0 },
   "after the Runner was lost in its turn": { provider: ["--linger-after-turn-start"], receipts: 0 },
   "after a Runner that stopped answering, whose stop was refused": { provider: [], receipts: 0 },
+  "that keeps the state in the caller's directory, without checkpoints": { provider: [], receipts: 1 },
+  "that keeps the state only in its own temporary directory, which it removes": { provider: [], receipts: 0 },
 } as const;
 const refusedStop: keyof typeof closes = "after a Runner that stopped answering, whose stop was refused";
 
 it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeof closes)[])("gives a close its receipt only with a suspended Runner and a saved checkpoint: %s", async close => {
+  const checkpoints = !close.startsWith("that keeps the state");
   const root = await mkdtemp(join(tmpdir(), "runner-close-receipt-"));
   const steps: string[] = [];
   let refusedSaves = close === "after a checkpoint that was saved only the second time" ? 1
     : close === "after a checkpoint that was never saved" ? Number.POSITIVE_INFINITY : 0;
   const bundle = createCapabilityRunnerdCodexTransport({
     runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex, codexArgs: fakeCodexArgs(root, ...closes[close].provider),
-    stateDirectory: root, closeGraceMs: 1_000,
-    controlPlaneRegistration: async authority => {
+    stateDirectory: close === "that keeps the state only in its own temporary directory, which it removes" ? undefined : root, closeGraceMs: 1_000,
+    controlPlaneRegistration: !checkpoints ? undefined : async authority => {
       await authority.start();
       return {
         release: async () => {},
@@ -72,7 +79,7 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
       else expect(second).toBe("closed");
     } else expect(first).toBe("closed");
     expect(receipts()).toBe(closes[close].receipts);
-    if (receipts()) expect(steps.indexOf("saved settled")).toBeLessThan(steps.indexOf("receipt"));
+    if (receipts() && checkpoints) expect(steps.slice(0, steps.indexOf("receipt"))).toContain("saved settled");
     else expect(steps).not.toContain("saved settled");
     // What a crash stop reports as well, and why it is no receipt.
     if (close === "after the Runner was lost in its turn") expect(steps).toContain("timings");
@@ -84,3 +91,68 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
     await rm(root, { recursive: true, force: true });
   }
 }, 45_000);
+
+// A controller that took a Runner over has no handle to wait on. It can only probe, and its stop signal can fail to arrive.
+const takenOver = { "that ended": 1, "that still lives": 0, "that cannot be probed any more": 0 } as const;
+
+it.skipIf(process.platform === "win32").each(Object.keys(takenOver) as (keyof typeof takenOver)[])("gives the close of a Runner taken over from another controller its receipt only when it is gone: %s", async end => {
+  const root = await mkdtemp(join(tmpdir(), "runner-adopted-receipt-"));
+  let authority: DurablePrpControlPlane | null = null;
+  const server = createServer();
+  server.on("upgrade", (request, socket, head) => {
+    if (authority) authority.handleUpgrade(request, socket, "/runner", head);
+    else socket.destroy();
+  });
+  await new Promise<void>(listening => server.listen(0, "127.0.0.1", listening));
+  const steps: string[] = [];
+  let pid = 0, takenOverBy: DurablePrpControlPlane | null = null, suspended = false;
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const options = {
+    runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex, codexArgs: fakeCodexArgs(root),
+    stateDirectory: root, closeGraceMs: 1_000, prpIdentity: { runnerInstanceId: "runner-taken-over", environmentLeaseId: "lease-taken-over",
+      runId: "run-taken-over", normalizedSessionId: "session-taken-over", turnId: "turn-taken-over", itemId: "item-taken-over" },
+    lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
+    controlPlaneRegistration: async (next: DurablePrpControlPlane) => {
+      authority = next;
+      if (pid) {
+        takenOverBy = next;
+        // The suspension is durable here, and the Runner has not yet ended.
+        next.onRunnerExitCommitted(() => { suspended = true; if (end === "that still lives") process.kill(pid, "SIGSTOP"); });
+      }
+      return { connectUrl: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/runner`,
+        release: async () => { if (authority === next) authority = null; },
+        checkpoint: async (settlement: "settled" | "unsettled") => { steps.push(`saved ${settlement}`); } };
+    },
+  };
+  const first = createCapabilityRunnerdCodexTransport(options);
+  let adopted: ReturnType<typeof createCapabilityRunnerdCodexTransport> | null = null;
+  try {
+    const { thread } = await first.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [] }) as { thread: { id: string; sessionId: string } };
+    const startedAt = first.transport.processInfo!().startedAt;
+    await first.detachControllerForRestart();
+    pid = first.evidence().runnerPid!;
+    expect(alive()).toBe(true);
+    adopted = createCapabilityRunnerdCodexTransport({ ...options, resumeDynamicTools: [],
+      resumeProviderSession: { driverSessionId: thread.id, providerSessionId: thread.sessionId },
+      runnerProcessLauncher: () => { throw new Error("duplicate runner spawn attempted"); },
+      adoptExistingRunner: { pid, processGroupId: pid, startedAt, signal: () => false, isAlive: () => {
+        if (suspended && end === "that cannot be probed any more") throw new Error("fixture: probe unavailable");
+        return alive();
+      } },
+      onCloseSettled: () => { steps.push("receipt"); } });
+    await adopted.transport.request("thread/read", {});
+    expect(takenOverBy).not.toBeNull();
+    steps.length = 0;
+    await adopted.transport.close();
+    expect(suspended).toBe(true);
+    expect(JSON.parse(await readFile(join(root, "runner", "runner-state.json"), "utf8")).lifecycle).toBe("suspended");
+    expect(steps).toEqual(takenOver[end] ? ["saved settled", "receipt"] : ["saved settled"]);
+    if (end === "that still lives") expect(alive()).toBe(true);
+  } finally {
+    await adopted?.transport.close().catch(() => {});
+    if (pid) { try { process.kill(pid, "SIGCONT"); process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+    server.closeAllConnections();
+    await new Promise<void>(closed => server.close(() => closed()));
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
