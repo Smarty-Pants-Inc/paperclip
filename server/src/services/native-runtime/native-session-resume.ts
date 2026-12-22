@@ -417,6 +417,7 @@ export { NATIVE_SESSION_PROVIDER_EVENT_TYPES };
 export async function nativeSessionProviderEvidence(
   db: Pick<Db, "select">,
   runIds: string[],
+  companyId?: string,
 ): Promise<Set<string>> {
   if (!runIds.length) return new Set();
   const rows = await db
@@ -424,6 +425,8 @@ export async function nativeSessionProviderEvidence(
     .from(heartbeatRunEvents)
     .where(
       and(
+        // Fork: keep session selection inside the requesting company.
+        companyId === undefined ? undefined : eq(heartbeatRunEvents.companyId, companyId),
         inArray(heartbeatRunEvents.runId, runIds),
         inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
       ),
@@ -552,8 +555,8 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
     || record(evidence.profile?.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1"
     || checkpoint.activeTurnId != null
     || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
-  if (await readProviderAttemptOutcome(db, { runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
-  return !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id);
+  if (await readProviderAttemptOutcome(db, { companyId: input.companyId, runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
+  return !(await nativeSessionProviderEvidence(db, [run.id], input.companyId)).has(run.id);
 }
 
 /** Ordinary inherited followers can start a process/controller without a turn. */
@@ -662,7 +665,7 @@ export async function nativeRunHasNoProviderWork(db: Db,
       PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence.failureCode ?? "") &&
       (evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null ||
         await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: runId }))) return false;
-  return !(await nativeSessionProviderEvidence(db, [runId])).has(runId);
+  return !(await nativeSessionProviderEvidence(db, [runId], input.companyId)).has(runId);
 }
 
 async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
@@ -707,6 +710,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       exists(db.select({ runId: heartbeatRunEvents.runId })
         .from(heartbeatRunEvents)
         .where(and(
+          eq(heartbeatRunEvents.companyId, input.companyId),
           eq(heartbeatRunEvents.runId, candidates.id),
           inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
         ))),
@@ -819,7 +823,7 @@ export async function prepareNativeSessionBootstrapPersistence(
   },
 ) {
   const hasProviderEvents = (
-    await nativeSessionProviderEvidence(db, [input.run.id])
+    await nativeSessionProviderEvidence(db, [input.run.id], input.execution.binding.companyId)
   ).has(input.run.id);
   const profile = record(input.run.runnerProfileJson);
   if (
