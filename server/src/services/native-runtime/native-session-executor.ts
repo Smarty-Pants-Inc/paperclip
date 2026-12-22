@@ -108,7 +108,7 @@ import {
   type WorkspaceStorageRetryCode,
 } from "../workspace-provider-failure.js";
 import { assertAttachedPortableTask, readyPortableTaskSource, unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
-import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
+import { environmentTaskOperationSchema, environmentTaskResultSchema, readEnvironmentSyncErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
   createPluginRunnerTaskOwner,
@@ -230,7 +230,7 @@ import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatComma
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
-import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
+import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
@@ -1692,8 +1692,8 @@ async function retireWarmPredecessor(
   reason: string,
   options?: Parameters<typeof closeWarmNativeSession>[3] & {
     otherSandboxTarget?: AdapterExecutionTarget | null;
-    /** Fork: the waiting run tells its person that the last turn is still being saved, and when that is over. */
-    onSaveOwed?: (owed: boolean) => void;
+    /** Fork: the run that waits for this retirement: every road to it says who waits. */
+    waiting?: RunWaitingForSave;
   },
 ): Promise<WarmRetirementOutcome> {
   // A retirement the controller times is named by its caller. The others, such as the one taken while the next run
@@ -1707,8 +1707,8 @@ async function retireWarmPredecessorSteps(
   reason: string,
   options?: Parameters<typeof closeWarmNativeSession>[3] & {
     otherSandboxTarget?: AdapterExecutionTarget | null;
-    /** Fork: the waiting run tells its person that the last turn is still being saved, and when that is over. */
-    onSaveOwed?: (owed: boolean) => void;
+    /** Fork: the run that waits for this retirement: every road to it says who waits. */
+    waiting?: RunWaitingForSave;
   },
 ): Promise<WarmRetirementOutcome> {
   // Chaos cell SR1U: a sandbox owner whose stop stays unconfirmed even when
@@ -1725,18 +1725,32 @@ async function retireWarmPredecessorSteps(
     throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId,
       new Error("warm Runner stop unconfirmed (injected test fault)"));
   }
-  const { otherSandboxTarget, onSaveOwed, ...closeOptions } = options ?? {};
+  const { otherSandboxTarget, waiting, ...closeOptions } = options ?? {};
+  const stop = waiting ? predecessorWaitStop(waiting.runId) : undefined;
   const closeArg = Object.keys(closeOptions).length > 0 ? closeOptions : undefined;
   const directoryWaitDeadline = Date.now() + warmRetirementDirectoryWait.timeoutMs;
-  let saveRepeats = 0, saveOwedSince: number | undefined;
+  // The wait is bounded as a whole from here, with the time that the attempts themselves take.
+  const since = Date.now();
+  let saveRepeats = 0;
   let lastRejection: unknown;
   for (;;) {
     try {
-      await closeWarmNativeSession(entry, reason, "predecessor_retirement", closeArg);
+      const closing = closeWarmNativeSession(entry, reason, "predecessor_retirement", closeArg);
+      // The first attempt takes the time it needs, as before this rule. A repeat ends with the wait.
+      const bound = saveRepeats > 0 ? AbortSignal.timeout(Math.max(1, since + warmRetirementSaveWait.limitMs - Date.now())) : undefined;
+      if (await stoppedBefore(closing, bound && stop ? AbortSignal.any([bound, stop]) : bound ?? stop)) {
+        finishRetirementInBackground(entry, closing);
+        if (stop?.aborted) {
+          await endPredecessorWait(entry, waiting, "stopped");
+          throw new PredecessorWaitStoppedError(stop.reason);
+        }
+        throw lastRejection;
+      }
       await recordProvenWarmOwnerClose(entry);
-      if (saveRepeats > 0) onSaveOwed?.(false);
+      if (saveRepeats > 0) await sayPredecessorSave(waiting, "restored");
       return "retired";
     } catch (error) {
+      if (error instanceof PredecessorWaitStoppedError) throw error.reason;
       if (error instanceof AgentDirectoryOperationBusyError) {
         if (Date.now() + warmRetirementDirectoryWait.pollMs <= directoryWaitDeadline) {
           await new Promise(resolve => setTimeout(resolve, warmRetirementDirectoryWait.pollMs));
@@ -1745,6 +1759,7 @@ async function retireWarmPredecessorSteps(
         await entry.instructionWorkingCopy?.retirementFailed?.().catch(receiptError => {
           logger.warn({ err: receiptError, runId: entry.runId }, "could not keep the predecessor's agent files for later collection");
         });
+        await endPredecessorWait(entry, waiting, "not_closed");
         throw new NativePredecessorRetirementDirectoryBusyError(entry.runId, error);
       }
       // Fork: the Runner is stopped and only the save of its conversation did not get through (a stalled or refused transfer).
@@ -1753,14 +1768,19 @@ async function retireWarmPredecessorSteps(
       // A close that cannot be attempted again returns the very same rejection; waiting would change nothing.
       const rejection = error instanceof AggregateError ? error.errors[0] : error;
       const owed = rejection === lastRejection ? null
-        : predecessorSaveStillOwed(rejection, { repeats: saveRepeats, since: saveOwedSince ??= Date.now() });
+        : predecessorSaveStillOwed(rejection, { repeats: saveRepeats, since });
       lastRejection = rejection;
       if (owed) {
         saveRepeats++;
         logger.warn({ ...boundedErrorFields(error), runId: entry.runId, providerLeaseId: entry.providerLeaseId ?? null, repeat: saveRepeats, waitMs: owed.waitMs },
           "the previous turn's conversation is not saved yet; repeating the save before the next turn starts");
-        if (saveRepeats === 1) onSaveOwed?.(true);
-        await new Promise(resolve => setTimeout(resolve, owed.waitMs));
+        if (saveRepeats === 1) await sayPredecessorSave(waiting, "saving_last_turn");
+        if (await stoppedBefore(new Promise<void>(resolve => setTimeout(resolve, owed.waitMs)), stop)) {
+          // The conversation stays: its owner is kept, and saves it as after a failed idle close, without this run.
+          keepSavingWithoutRun(entry);
+          await endPredecessorWait(entry, waiting, "stopped");
+          throw stop!.reason;
+        }
         continue;
       }
       entry.retirementUnproven = true;
@@ -1771,16 +1791,91 @@ async function retireWarmPredecessorSteps(
         );
         return "forgotten";
       }
+      if (saveRepeats > 0) await sayPredecessorSave(waiting, "save_not_finished");
+      await endPredecessorWait(entry, waiting, providerStateSaveMayPassLater(rejection) ? "not_saved" : "not_closed");
       throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId ?? null, error);
     }
   }
 }
 
+type RunWaitingForSave = { db?: Db; companyId: string; agentId: string; runId: string; /** The conversation it waits for is not its own. */ quiet?: boolean };
+
+const PREDECESSOR_SAVE_STATES = {
+  saving_last_turn: "Saving the last turn of this conversation did not get through yet. This turn starts once it is saved.",
+  restored: "The last turn of this conversation is saved.",
+  save_not_finished: "The last turn of this conversation could not be saved in time.",
+} as const;
+
+/** Fork: the chat shows this event's state as its status line. A page that does not know a state draws nothing. */
+async function sayPredecessorSave(waiting: RunWaitingForSave | undefined, state: keyof typeof PREDECESSOR_SAVE_STATES): Promise<void> {
+  if (!waiting?.db || waiting.quiet) return;
+  await appendHeartbeatRunEvent(waiting.db, { companyId: waiting.companyId, runId: waiting.runId, agentId: waiting.agentId,
+    eventType: "native.runner_connection", stream: "system", level: state === "restored" ? "info" : "warn",
+    message: PREDECESSOR_SAVE_STATES[state], payload: { state } }).catch(() => undefined);
+}
+
+/** Fork: this run ends here, before it asked for any Runner. The person's next message reads this event as proof that the run
+ * has nothing whose stop would have to be proven (native-local-process-stop.ts). A failed write leaves the task held, the safe side. */
+async function endPredecessorWait(entry: WarmNativeSession, waiting: RunWaitingForSave | undefined, outcome: "stopped" | "not_saved" | "not_closed"): Promise<void> {
+  if (!waiting?.db) return;
+  await appendHeartbeatRunEvent(waiting.db, { companyId: waiting.companyId, runId: waiting.runId, agentId: waiting.agentId,
+    eventType: PREDECESSOR_WAIT_ENDED, stream: "system", level: "warn",
+    message: "This run ended while it waited for the turn before it; it started no runner.",
+    payload: { outcome, predecessorRunId: entry.runId } }).catch(error => {
+    logger.warn({ ...boundedErrorFields(error), runId: waiting.runId }, "could not record that a run only waited for its predecessor");
+  });
+}
+
+class PredecessorWaitStoppedError extends Error {
+  constructor(readonly reason: unknown) { super("the run that waited for its predecessor's save was stopped"); }
+}
+
+/** Fork: the Stop of a run that waits for its predecessor, while its files are prepared or while its session starts. */
+function predecessorWaitStop(runId: string): AbortSignal | undefined {
+  const signals = [runPreparationSignal(runId), nativeSessionStartups.get(runId)?.providerPackSourceAbort.signal].filter(signal => signal !== undefined);
+  return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+}
+
+/** True when the signal came first. Failures of the work itself pass through. */
+async function stoppedBefore(work: Promise<void>, stop: AbortSignal | undefined): Promise<boolean> {
+  if (!stop) { await work; return false; }
+  let onStop!: () => void;
+  const stopped = new Promise<true>(resolve => { onStop = () => resolve(true); });
+  if (stop.aborted) onStop(); else stop.addEventListener("abort", onStop, { once: true });
+  try { return await Promise.race([work.then(() => false as const), stopped]); }
+  finally { stop.removeEventListener("abort", onStop); }
+}
+
+function warmScopeOf(entry: WarmNativeSession): string | undefined {
+  return [...warmNativeSessions].find(([, candidate]) => candidate === entry)?.[0];
+}
+
+function keepSavingWithoutRun(entry: WarmNativeSession): void {
+  const scope = warmScopeOf(entry);
+  if (scope !== undefined && !entry.released) armWarmNativeSessionIdleTimer(scope, entry, warmIdleCloseRetryTiming.backoffStartMs, "close_retry");
+}
+
+/** The stopped run leaves a save that is under way to itself. Whoever comes next waits for it, as for an idle close. */
+function finishRetirementInBackground(entry: WarmNativeSession, closing: Promise<void>): void {
+  const scope = warmScopeOf(entry);
+  if (scope === undefined) { void closing.catch(() => undefined); return; }
+  const settled: Promise<void> = closing.then(async () => {
+    forgetWarmNativeSession(scope, entry);
+    await recordProvenWarmOwnerClose(entry);
+  }, error => {
+    logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "the previous turn's conversation was not saved after its waiting run was stopped");
+    keepSavingWithoutRun(entry);
+  }).finally(() => {
+    if (closingWarmNativeSessions.get(scope) === settled) closingWarmNativeSessions.delete(scope);
+  });
+  closingWarmNativeSessions.set(scope, settled);
+}
+
 export const warmRetirementDirectoryWait = { timeoutMs: 300_000, pollMs: 1_000 };
 
 /** Fork: how long a start waits for the save of its predecessor: three repeats, or what the refusal itself asks for, and never
- * more than a minute in all. A longer wait belongs between two runs, not inside a start. */
-export const warmRetirementSaveWait = { delaysMs: [5_000, 15_000, 30_000] as readonly number[], askedLimitMs: 30_000, limitMs: 60_000 };
+ * more than 90 seconds in all, the attempts included. A longer wait belongs between two runs, not inside a start. */
+export const warmRetirementSaveWait = { delaysMs: [5_000, 15_000, 30_000] as readonly number[], askedLimitMs: 30_000, limitMs: 90_000 };
 
 /**
  * Fork: the one place that says the predecessor's save is still owed, and how long to wait before it is repeated, instead of
@@ -1789,35 +1884,56 @@ export const warmRetirementSaveWait = { delaysMs: [5_000, 15_000, 30_000] as rea
 export function predecessorSaveStillOwed(error: unknown, input: { repeats: number; since: number; now?: number; random?: () => number }): { waitMs: number } | null {
   const step = warmRetirementSaveWait.delaysMs[input.repeats];
   if (step === undefined || !providerStateSaveMayPassLater(error)) return null;
-  const asked = (error as { retryAfterMs?: unknown }).retryAfterMs;
+  const asked = askedWaitMs(error);
   // Up to a fifth more, so that starts refused together do not come back together.
   const spread = 1 + (input.random ?? Math.random)() / 5;
-  const waitMs = typeof asked === "number" && asked > 0
+  const waitMs = asked !== undefined
     ? asked <= warmRetirementSaveWait.askedLimitMs ? Math.ceil(asked * spread) : Infinity
     : Math.round(step * spread);
   return (input.now ?? Date.now()) + waitMs - input.since <= warmRetirementSaveWait.limitMs ? { waitMs } : null;
 }
 
 const failedProviderStateSaves = new WeakSet<Error>();
-const PROVIDER_STATE_TRANSFER_FAILURE = /^(?:runner_remote_checkpoint_(?:failed|snapshot_failed)|native_harness_storage_(?:download_stalled|upload_stalled|persist_deadline_exceeded))\b/;
+const PROVIDER_STATE_TRANSFER_FAILURE = /^(?:runner_remote_checkpoint_(?:failed|snapshot_failed)|runner_remote_provider_state_unavailable: sync_out_timeout|native_harness_storage_(?:download_stalled|upload_stalled|persist_deadline_exceeded))\b/;
 
 /** Fork: the final save of a settled conversation failed before anything was stored. Only a failed transfer can pass later:
- * every other named refusal (an incomplete, changed, unsafe or too large state, a lost owner) stays what it is. */
+ * every other named refusal (an incomplete, changed, unsafe or too large state, a lost owner) stays what it is.
+ * The first file of a save is refused under the harness's own name (`provider_state_unreadable`), so the failure behind that
+ * name decides. A sandbox plug-in's refusal is known by the diagnostic it carries, or by having none of our names: its
+ * message says nothing on purpose (Boat's: "Boat signed download failed: the transfer was refused"). */
 export function noteFailedProviderStateSave(error: unknown): void {
-  if (error instanceof Error && (isTransientRemoteCheckpointReadFailure(error) || PROVIDER_STATE_TRANSFER_FAILURE.test(error.message)
-    || !/^(?:runner|native)_/.test(error.message))) failedProviderStateSaves.add(error);
+  if (!(error instanceof Error)) return;
+  const failure = providerStateReadTransportFailures.has(error) ? providerStateReadTransportFailures.get(error) : error;
+  if (!(failure instanceof Error)) return;
+  const carried = failureChain(failure).map(readEnvironmentSyncErrorDiagnostic).find(diagnostic => diagnostic !== undefined);
+  if (carried?.transferFailureKind === "unsafe_archive" || carried?.transferFailureKind === "download_missing") return;
+  if (carried?.httpStatus !== undefined || carried?.transferFailureKind === "download_failed" || isTransientRemoteCheckpointReadFailure(failure)
+    || PROVIDER_STATE_TRANSFER_FAILURE.test(failure.message) || !/^(?:runner|native)_/.test(failure.message)) failedProviderStateSaves.add(error);
+}
+
+/** The error, what it collects, what caused it and the read behind `provider_state_unreadable`, bounded. */
+function failureChain(error: unknown): Error[] {
+  const found: Error[] = [], pending: unknown[] = [error];
+  for (let seen = 0; pending.length > 0 && seen < 32; seen++) {
+    const current = pending.shift();
+    if (!(current instanceof Error) || found.includes(current)) continue;
+    found.push(current);
+    if (current instanceof AggregateError) pending.push(...current.errors);
+    pending.push(current.cause, providerStateReadTransportFailures.get(current));
+  }
+  return found;
 }
 
 export function providerStateSaveMayPassLater(error: unknown): boolean {
-  const pending: unknown[] = [error];
-  for (let seen = 0; pending.length > 0 && seen < 16; seen++) {
-    const current = pending.shift();
-    if (!(current instanceof Error)) continue;
-    if (failedProviderStateSaves.has(current)) return true;
-    if (current instanceof AggregateError) pending.push(...current.errors);
-    pending.push(current.cause);
-  }
-  return false;
+  return failureChain(error).some(failure => failedProviderStateSaves.has(failure));
+}
+
+/** What a refusal asks for: on the error itself, or in the diagnostic a sandbox plug-in's transfer error carries. The longest counts. */
+function askedWaitMs(error: unknown): number | undefined {
+  const asked = failureChain(error).flatMap(failure => [(failure as { retryAfterMs?: unknown }).retryAfterMs,
+    readEnvironmentSyncErrorDiagnostic(failure) && record(record((failure as { data?: unknown }).data).diagnostic).retryAfterMs])
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+  return asked.length > 0 ? Math.max(...asked) : undefined;
 }
 
 export const postTurnInstructionDirectoryWait = {
@@ -2143,6 +2259,7 @@ async function waitForWarmNativeSessionSettled(scope: string, preparingRunId?: s
 /** Reserve the existing physical copy before heartbeat composes AGENT_HOME and
  * task guidance. The final execution/configuration fence still owns admission. */
 export async function claimWarmNativeInstructionCopy(input: {
+  db?: Db;
   observabilityCompatibilityKey?: string;
   priorExecution: NativeExecutionInput;
   companyId: string;
@@ -2177,7 +2294,7 @@ export async function claimWarmNativeInstructionCopy(input: {
     if (warmNativeSessions.get(scope) !== entry) return;
     entry.closeOnReleaseReason = reason;
     try {
-      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target });
+      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target, waiting: input });
       forgetWarmNativeSession(scope, entry);
     } finally { entry.busy = false; }
   };
@@ -2216,6 +2333,7 @@ function instructionTargetIdentity(target?: AdapterExecutionTarget | null): stri
 /** Reserve the actual live owner before handing its directory to another run.
  * A persisted conversation alone is not proof that a working tree is reusable. */
 export async function reserveWarmNativeInstructionDirectory(input: {
+  db?: Db;
   companyId: string; agentId: string; previousRunId: string; runId: string; target?: AdapterExecutionTarget | null;
   observabilityCompatibilityKey?: string;
   canReuse: () => Promise<boolean>;
@@ -2242,7 +2360,7 @@ export async function reserveWarmNativeInstructionDirectory(input: {
   const retire = async (reason: string) => {
     entry.closeOnReleaseReason = reason;
     try {
-      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target });
+      await retireWarmPredecessor(entry, reason, { otherSandboxTarget: input.target, waiting: input });
       forgetWarmNativeSession(id, entry);
     } finally {
       // Failed containment remains registered and cannot be adopted. The next
@@ -4021,6 +4139,7 @@ async function retireSupersededWarmNativeSessions(
     db?: Db;
     companyId?: string;
     timeController?: ReturnType<typeof createRunPreparationTiming>;
+    waiting?: RunWaitingForSave;
   },
 ): Promise<void> {
   const measure = <T>(phase: Parameters<ReturnType<typeof createRunPreparationTiming>>[0], work: () => Promise<T>) =>
@@ -4084,6 +4203,7 @@ async function retireSupersededWarmNativeSessions(
       try {
         await retireWarmPredecessor(entry, entry.closeOnReleaseReason, {
           discardUnsettledSession: logicalOwner && entry.normalizedSessionId !== nextSessionId,
+          ...(options?.waiting ? { waiting: { ...options.waiting, quiet: !logicalOwner } } : {}),
           ...(ownReservation ? { preserveInstructionsForRunId: runId } : {}),
           ...(logicalOwner ? { otherSandboxTarget: target } : {}),
           ...(options?.timeController ? { timeController: options.timeController } : {}),
@@ -14521,7 +14641,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
     executingNativeOwnerScopes.set(ownerScope, ownerToken);
     if (!input.useRunnerd) await retireSupersededWarmNativeSessions(
       ownerScope, nativeSessionScopeKey(input.execution), nativeSessionKey(input.execution), runId,
-      undefined, input.runnerExecutionTarget,
+      undefined, input.runnerExecutionTarget, { waiting: { db: input.db, ...input.execution.binding } },
     );
     if ((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") && isCloudManagedInstance()
         && (!input.useRunnerd || input.runnerExecutionTarget?.kind !== "remote"
@@ -15117,6 +15237,7 @@ async function executePaperclipNativeSessionAttempt(
   const retirementSpan = "native.controller.warm_predecessor_retire";
   const timeRetirement = createScopedControllerTiming("task.provider_session");
   const retirementOptions = (road: "environment_runs_per_turn" | "configuration_changed") => ({
+    waiting: { db: input.db, ...input.execution.binding },
     time: createScopedControllerTiming(retirementSpan),
     onClosed: (timings: Readonly<Record<string, number>>) => {
       void appendHeartbeatRunEvent(input.db, {
@@ -15124,16 +15245,6 @@ async function executePaperclipNativeSessionAttempt(
         eventType: "native.warm_predecessor_closed", stream: "system", level: "info",
         message: "The conversation's previous warm Runner was closed before this run started.",
         payload: { road, closeTimingsMs: timings },
-      }).catch(() => undefined);
-    },
-    // Fork: the chat shows this event's state as its status line. A page that does not know the state draws nothing.
-    onSaveOwed: (owed: boolean) => {
-      void appendHeartbeatRunEvent(input.db, {
-        companyId: input.execution.binding.companyId, runId: input.execution.binding.runId, agentId: input.execution.binding.agentId,
-        eventType: "native.runner_connection", stream: "system", level: owed ? "warn" : "info",
-        message: owed ? "Saving the last turn of this conversation did not get through yet. This turn starts once it is saved."
-          : "The last turn of this conversation is saved.",
-        payload: { state: owed ? "saving_last_turn" : "restored" },
       }).catch(() => undefined);
     },
   });
@@ -15970,7 +16081,7 @@ async function executePaperclipNativeSessionAttempt(
       ingress ? { db: input.db, claim: { ...input.execution.binding, ingress, leaseOwner,
         controllerBootId: controller.bootId, controllerGeneration } } : undefined,
       input.runnerExecutionTarget,
-      { db: input.db, companyId: input.execution.binding.companyId, timeController },
+      { db: input.db, companyId: input.execution.binding.companyId, timeController, waiting: { db: input.db, ...input.execution.binding } },
     );
     claimedStartupContext?.assertOpen();
     if (prepareAfterClaim) {
@@ -25278,6 +25389,8 @@ async function createRunnerdBackendWithinSessionClaim(
     runnerState: Record<string, unknown> | null;
     providerSessionIdentity: Record<string, unknown> | null;
     incompleteReason: "unavailable" | "not_suspended" | "provider_unopened" | null;
+    /** Fork: the box did not answer in time. That says nothing about the state it holds. */
+    readTimedOut?: boolean;
     notSuspendedRunId?: string | null;
     runnerBytes?: string;
     providerBytes?: string;
@@ -25361,6 +25474,7 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerState: null,
         providerSessionIdentity: null,
         incompleteReason: "unavailable",
+        ...(inspected.timedOut ? { readTimedOut: true } : {}), // Fork
       };
     }
     const warmBytes = accept !== "suspended" ? inspected.stdout.trim().split("\n") : undefined;
@@ -26556,6 +26670,7 @@ async function createRunnerdBackendWithinSessionClaim(
         "stderr",
         `[paperclip-runner] remote checkpoint ${incompleteFailure ? "failed" : "skipped"}: exact suspended harness state unavailable (process=${settlement} reason=${checkpointable.incompleteReason})\n`,
       );
+      if (incompleteFailure && "readTimedOut" in checkpointable && checkpointable.readTimedOut) failedProviderStateSaves.add(incompleteFailure); // Fork
       if (incompleteFailure) throw incompleteFailure;
       return false;
     }

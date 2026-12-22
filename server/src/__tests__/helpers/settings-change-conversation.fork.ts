@@ -10,18 +10,20 @@ import { agents, agentTaskSessions, authUsers, companies, companyMemberships, co
   companySkillTestRuns, companySkillVersions, createDb,
   heartbeatRuns, issues, principalPermissionGrants, projects, toolApplications, toolCatalogEntries, toolConnections } from "@paperclipai/db";
 import type { NativeRunIdentity, NativeSession, PrpEvent } from "@paperclipai/paperclip-runner";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agentInstructionRevisionService } from "../../services/agent-instruction-revisions.js";
 import { agentInstructionsService } from "../../services/agent-instructions.js";
 import { agentService } from "../../services/agents.js";
 import { companySkillService } from "../../services/company-skills.js";
 import { heartbeatService, type HeartbeatServiceOptions } from "../../services/heartbeat.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
-import { closeIdleWarmNativeSessionsForRestart, noteFailedProviderStateSave } from "../../services/native-runtime/native-session-executor.js";
+import { closeIdleWarmNativeSessionsForRestart, noteFailedProviderStateSave, readRemoteRunnerProviderState, remoteProviderStateUnreadable } from "../../services/native-runtime/native-session-executor.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import { liveAppsForExecution } from "../../services/native-runtime/live-assigned-mcp-tools.js";
 import { toolAccessService } from "../../services/tool-access.js";
 import { createRemoteMcpToolFixture, createTestToolGatewayService } from "./tool-gateway-service-harness.js";
 import { secretService } from "../../services/secrets.js";
+import { issueService } from "../../services/issues.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 import { nativeRestartFixture } from "./native-restart-fixture.js";
 import { getRecoveryPostgresSupport } from "./recovery-postgres-fixture.js";
@@ -41,7 +43,7 @@ export function settingsChangeFixture() {
   /** One provider program per open or recover; a turn on a held session runs in the program that is still up. */
   function provider(db: ReturnType<typeof createDb>, envKey: string) {
     const turns: Turn[] = [], programs: Program[] = [];
-    const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number } = {};
+    const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void> } = { closes: 0 };
     let execution!: Execution;
     const factory: NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = (current, context) => {
       execution = current;
@@ -94,9 +96,15 @@ export function settingsChangeFixture() {
             cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] }),
           close: async () => {
             if (program.closed) return;
+            gate.closes++;
+            await gate.duringSave?.();
             if (gate.failedSaves) {
               gate.failedSaves--;
-              const error = new Error("Download failed with status 522");
+              // The first file of the save, read by the code of the real one, refused in the words of the sandbox's own plug-in.
+              const error = gate.archiveOnly ? new Error("Download failed with status 522") : await readRemoteRunnerProviderState({
+                runner: { execute: async () => { throw new Error("unexpected command"); }, syncOut: async () => {
+                  throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Boat signed download failed: the transfer was refused" });
+                } }, stateDirectory: "/state", execution: current }).then(() => { throw new Error("the refused read passed"); }, remoteProviderStateUnreadable);
               noteFailedProviderStateSave(error); // as the real save does
               throw error;
             }
@@ -177,9 +185,28 @@ export function settingsChangeFixture() {
         contextSnapshot: { issueId, taskId: issueId, ...wake } });
       await heartbeat.resumeQueuedRuns();
       await heartbeat.drainActiveRunExecutions();
-      const row = (await runs())[before]!;
+      return ended((await runs())[before]!);
+    };
+    const ended = (row: typeof heartbeatRuns.$inferSelect) => {
       const session = (row.resultJson?.configFreshness as { session?: Record<string, unknown> } | undefined)?.session;
       return { row, session, turn: fake.turns.find(turn => turn.runId === row.id) ?? null };
+    };
+    /** A person's message on the task, sent as the board sends it (routes/issues.ts), and the run it gets, if any. */
+    const message = async (text: string, userId = owner) => {
+      const before = (await runs()).length;
+      const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+      const reopenedFrom = ["done", "blocked"].includes(task!.status) ? task!.status : null;
+      if (reopenedFrom) await issueService(db).update(issueId, { status: "todo" });
+      const reason = reopenedFrom ? "issue_reopened_via_comment" : "issue_commented";
+      const comment = await issueService(db).addComment(issueId, text, { userId }, { clientRequestId: randomUUID(), authorType: "user" });
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason,
+        payload: { issueId, commentId: comment.id, reopenedFrom, mutation: "comment" }, requestedByActorType: "user", requestedByActorId: userId,
+        contextSnapshot: { issueId, taskId: issueId, commentId: comment.id, wakeCommentId: comment.id, 
+          source: reopenedFrom ? "issue.comment.reopen" : "issue.comment", wakeReason: reason, reopenedFrom } });
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      const row = (await runs())[before];
+      return row ? ended(row) : null;
     };
     const rotate = async (secretId = secret.id) => { const value = `next-value-${randomUUID()}`; await secrets.rotate(secretId, { value }); return value; };
     const bindings = () => db.select().from(companySecretBindings).where(eq(companySecretBindings.targetId, agentId));
@@ -222,7 +249,7 @@ export function settingsChangeFixture() {
       const disconnect = () => access.archiveConnection(connection.id, companyId);
       return { connection, guide, addTool, dropTool, changeSchema, disconnect };
     };
-    return { db, companyId, agentId, issueId, projectId, secrets, secret, first, createSecret, skills, skill, saveSettings, ref, run, runs, rotate,
+    return { db, companyId, agentId, issueId, projectId, secrets, secret, first, createSecret, skills, skill, saveSettings, ref, run, message, runs, rotate,
       bindings, pointer, editInstructions, connectApp, heartbeat, owner, envKey, turns: fake.turns, programs: fake.programs, gate: fake.gate };
   }
   /** The connected apps' actions this run's program is offered, by the driver's own listing, with each one's schema. */

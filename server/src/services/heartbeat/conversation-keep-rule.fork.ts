@@ -60,6 +60,8 @@ export function conversationKeepRuleIsOn() { return ruleIsOn; }
 export const PERSON_RESET_REASON = "another person works on this task now";
 export const TRUST_RESET_REASON = "the agent's trust level changed";
 export const PROVIDER_RESET_REASON = "the agent now uses another AI provider";
+/** The server began it, after a saved conversation that could not go on. session-continuity.ts names the cause where it knows one. */
+export const SERVER_RESET_REASON = "the saved conversation could not be continued";
 export const FOLDER_RESET_REASON = "the task now works in another folder";
 
 /** Why a new conversation had to begin, in one plain line for the person who reads it in the chat or task. */
@@ -76,7 +78,7 @@ export function resetReasonForPerson(input: {
   if (wake.reason === "issue_assigned") return "the task was assigned anew";
   if (wake.reason === "execution_approval_requested" || wake.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON) return "a review of this task began anew";
   // The server asks for one too: after a saved conversation that the provider or its program refused.
-  if (wake.forceFresh) return wake.byServer ? "the saved conversation could not be continued" : "a new session was asked for";
+  if (wake.forceFresh) return wake.byServer ? SERVER_RESET_REASON : "a new session was asked for";
   // Another person or managed account has a reason of its own (nameCredentialIdentityReset).
   if (!input.credentialCompatible) return null;
   if (!decision.samePerson) return PERSON_RESET_REASON;

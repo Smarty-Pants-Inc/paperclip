@@ -4,12 +4,13 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, authUsers, companyMemberships, companySecretVersions, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
+import { agents, agentTaskSessions, authUsers, companyMemberships, companySecrets, companySecretVersions, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
 import { agentService } from "../services/agents.js";
 import { environmentService } from "../services/environments.js";
 import { buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
+import { settleStartupStop } from "../services/person-stop-before-turn.js";
 import { liveAppsForExecution } from "../services/native-runtime/live-assigned-mcp-tools.js";
 import { warmIdleCloseRetryTiming, warmRetirementSaveWait } from "../services/native-runtime/native-session-executor.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -164,6 +165,21 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(answers).toEqual([expect.stringMatching(/Search again/), expect.stringMatching(/Search again/)]);
   }, 120_000);
 
+  it.each([false, true])("the model alone is saved for an agent with a secret: the same conversation, though its bindings are new rows (warm: %s)", async warm => {
+    const t = await seed({ warm, model: "gateway/claude-haiku-4-5" });
+    const first = await t.run();
+    expectStarted(first, t.first);
+    const bound = (await t.bindings()).map(row => row.id);
+    // The page and the API save the whole configuration, the secret's reference with it, and the rows of its bindings are new.
+    await t.saveSettings({ model: "gateway/claude-opus-5-5" });
+    expect((await t.bindings()).map(row => row.id)).not.toEqual(bound);
+    const second = await t.run();
+    expectSameConversation(first, second, t.first);
+    expect(second.turn!.program.launch.provider).toMatchObject({ kind: "pi_rpc", model: "gateway/claude-opus-5-5" });
+    expect(second.session?.changedCategories).toEqual(expect.arrayContaining(["adapterConfig", "secrets"]));
+    expect(second.session).toMatchObject({ reset: false, resetReasons: [] });
+  }, 120_000);
+
   it.each([false, true])("another model, another effort, both, another provider's model on the same route, and back: one conversation, each turn on the model chosen (warm: %s)", async warm => {
     const t = await seed({ warm, bindAgent: false });
     const steps = [["claude-haiku-4-5", "low"], ["claude-opus-5-5", "low"], ["claude-opus-5-5", "high"], ["gpt-6.1-sol", "medium"], ["claude-haiku-4-5", "low"]] as const;
@@ -201,9 +217,10 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(first.turn!.program.closed).toBe(true);
   }, 120_000);
 
-  it.each(["a changed setting", "no change at all, after its idle close failed"])("the next turn waits until the conversation of the one before is saved: %s", async after => {
-    const t = await seed({ warm: true });
-    const idle = after !== "a changed setting";
+  it.each(["a changed setting", "a changed setting, and only the archive refused", "a changed setting of an agent with files of its own", "no change at all, after its idle close failed"])("the next turn waits until the conversation of the one before is saved: %s", async after => {
+    const t = await seed({ warm: true, instructions: after.includes("files of its own") });
+    const idle = after.startsWith("no change");
+    t.gate.archiveOnly = after.includes("only the archive");
     const delays = warmRetirementSaveWait.delaysMs, retryMs = warmIdleCloseRetryTiming.retryMs;
     warmRetirementSaveWait.delaysMs = [5, 10, 20];
     warmIdleCloseRetryTiming.retryMs = 60_000; // the idle close's own repeats are not what this case is about
@@ -223,6 +240,89 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       const events = await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, second.row.id), eq(heartbeatRunEvents.eventType, "native.runner_connection"))).orderBy(heartbeatRunEvents.seq);
       expect(events.map(event => event.payload?.state)).toEqual(["saving_last_turn", "restored"]);
     } finally { warmRetirementSaveWait.delaysMs = delays; warmIdleCloseRetryTiming.retryMs = retryMs; }
+  }, 120_000);
+
+  it.each(["while it waits to repeat the save", "while a save hangs"])("a Stop %s ends the run at once, and the conversation stays", async when => {
+    const t = await seed({ warm: true });
+    const first = await t.run();
+    expectStarted(first, t.first);
+    const delays = warmRetirementSaveWait.delaysMs;
+    warmRetirementSaveWait.delaysMs = [40_000];
+    const hanging = Promise.withResolvers<void>();
+    try {
+      await t.saveSettings({ idleTimeoutMs: 200_000 });
+      if (when === "while a save hangs") t.gate.duringSave = () => hanging.promise; else t.gate.failedSaves = 1;
+      const before = t.gate.closes;
+      const waiting = t.run();
+      await expect.poll(() => t.gate.closes - before, { timeout: 30_000 }).toBe(1);
+      const [, run] = await t.runs();
+      const asked = performance.now();
+      // As the board's Stop does (routes/agents.ts).
+      await settleStartupStop(t.db, run!, { pressedAt: new Date().toISOString(), userId: t.owner }, undefined, true);
+      await t.heartbeat.cancelRun(run!.id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: t.owner } });
+      const stopped = await waiting;
+      expect(performance.now() - asked, "ends with the Stop, not with the wait").toBeLessThan(10_000);
+      expect(stopped.row.status, JSON.stringify([stopped.row.error, stopped.row.errorCode])).toBe("cancelled");
+      expect(stopped.turn).toBeNull();
+      expect(t.gate.closes - before, "this run does not ask for the save again").toBe(1);
+      t.gate.duringSave = undefined;
+      hanging.resolve();
+      const next = await t.message("Please go on.");
+      expect(next, "the next message gets its run").not.toBeNull();
+      expectSameConversation(first, next!, t.first);
+      expect(first.turn!.program.closed).toBe(true);
+    } finally { hanging.resolve(); warmRetirementSaveWait.delaysMs = delays; }
+  }, 120_000);
+
+  it.each(["the save works again", "the save fails once more, then works"])("after a save refused to the end the next message gets its run, which tries the save again: %s", async when => {
+    const t = await seed({ warm: true });
+    const first = await t.run();
+    expectStarted(first, t.first);
+    const delays = warmRetirementSaveWait.delaysMs;
+    warmRetirementSaveWait.delaysMs = [5, 5, 5];
+    try {
+      await t.saveSettings({ idleTimeoutMs: 200_000 });
+      t.gate.failedSaves = 1_000;
+      for (const text of when === "the save works again" ? ["One."] : ["One.", "Two."]) {
+        const before = t.gate.closes;
+        const waited = await t.message(text);
+        expect(waited?.row.status, `${text} gets its run`).toBe("failed");
+        expect(waited!.turn).toBeNull();
+        expect(t.gate.closes - before, "one attempt and three repeats").toBeGreaterThanOrEqual(4);
+        const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, waited!.row.id)).orderBy(heartbeatRunEvents.seq);
+        expect(events.filter(event => event.eventType === "native.runner_connection").map(event => event.payload?.state)).toEqual(["saving_last_turn", "save_not_finished"]);
+        expect(events.find(event => event.eventType === "native.predecessor_wait_ended")?.payload).toMatchObject({ outcome: "not_saved", predecessorRunId: first.row.id });
+      }
+      t.gate.failedSaves = 0;
+      const next = await t.message("Please go on.");
+      expect(next, "the next message gets its run").not.toBeNull();
+      expectSameConversation(first, next!, t.first);
+    } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; }
+  }, 120_000);
+
+  it.each<[string, boolean, (t: Seeded, runId: string) => Promise<unknown>]>([
+    ["had asked for a runner: held as before", false, (t, runId) => t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId, agentId: t.agentId, seq: 100_000,
+      eventType: "native.process_start_requested", stream: "system", level: "info", message: "requested" })],
+    ["had a box and gave it back: the next message gets its run", true, (t, runId) => t.db.update(environmentLeases).set({ provider: "boat", providerLeaseId: "box-1",
+      status: "released", releasedAt: new Date(), cleanupStatus: "success" }).where(eq(environmentLeases.heartbeatRunId, runId))],
+    ["has a box that is still being cleaned: held as before", false, (t, runId) => t.db.update(environmentLeases).set({ provider: "boat", providerLeaseId: "box-1",
+      status: "pending_cleanup", releasedAt: new Date(), cleanupStatus: "pending" }).where(eq(environmentLeases.heartbeatRunId, runId))],
+  ])("a run that waited in vain and %s", async (_name, starts, change) => {
+    const t = await seed({ warm: true });
+    const first = await t.run();
+    expectStarted(first, t.first);
+    const delays = warmRetirementSaveWait.delaysMs;
+    warmRetirementSaveWait.delaysMs = [5, 5, 5];
+    try {
+      await t.saveSettings({ idleTimeoutMs: 200_000 });
+      t.gate.failedSaves = 1_000;
+      const waited = await t.message("One.");
+      expect(waited?.row.status).toBe("failed");
+      await change(t, waited!.row.id);
+      t.gate.failedSaves = 0;
+      const next = await t.message("Please go on.");
+      if (starts) expectSameConversation(first, next!, t.first); else expect(next).toBeNull();
+    } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; }
   }, 120_000);
 
   it("a settings save that points to another version ends the held turn; the next turn has that version's value", async () => {
@@ -423,6 +523,9 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     "a checkpoint that cannot be proven": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ runnerProfileJson:
       sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,identity,agentId}', to_jsonb(${randomUUID()}::text))` }).where(eq(heartbeatRuns.id, first.row.id)); },
       reason: "the saved conversation could not be verified" },
+    "a last turn that was never saved": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ runnerProfileJson:
+      sql`${heartbeatRuns.runnerProfileJson} || '{"nativeProviderStateUnsaved": {"code": "native_provider_state_incompatible", "reason": "harness_backup_not_saved"}}'::jsonb` }).where(eq(heartbeatRuns.id, first.row.id)); },
+      reason: "Your last turn could not be saved, so this answer comes in a new conversation." },
   };
   it.each(Object.entries(endings))("%s begins a new conversation, and the person reads why", async (_name, ending) => {
     const t = await seed(ending.options);
@@ -434,6 +537,9 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     // The line is written beside the run's start, not by it.
     await expect.poll(() => plainReason(t, second.row.id), { timeout: 10_000 }).toBe(ending.reason);
     expect(toldAbout(second)).toBeNull();
+    // The agent is told the same, and only then.
+    const told = JSON.stringify(second.turn!.message).includes("the last turn of the one before could not be saved");
+    expect(told).toBe(ending.reason?.startsWith("Your last turn could not be saved") === true);
   }, 120_000);
 
   it("a chat keeps its conversation across a secret's new version, and /new begins another", async () => {
@@ -498,16 +604,32 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(third.row.nativeSessionId).not.toBe(first.row.nativeSessionId);
   }, 180_000);
 
-  it("the value of a secret that was taken out of the settings stays masked", async () => {
+  it.each<[string, (t: Seeded) => Promise<string | null>]>([
+    ["taken out of the settings", async t => { await t.saveSettings({ env: {} }); return null; }],
+    ["exchanged for another under the same name", async t => {
+      const value = `value-of-another-secret-${randomUUID()}`;
+      const other = await t.secrets.create(t.companyId, { name: `Other ${randomUUID()}`, provider: "local_encrypted", value });
+      await t.saveSettings({ env: { [ENV_KEY]: t.ref(other.id) } });
+      return value;
+    }],
+    ["taken out and then deleted", async t => { await t.saveSettings({ env: {} }); await t.secrets.remove(t.secret.id); return null; }],
+    ["taken out, and linked to an external store", async t => {
+      // Such a version records a hash of its reference, not of its value.
+      await t.saveSettings({ env: {} });
+      await t.db.update(companySecrets).set({ managedMode: "external_reference" }).where(eq(companySecrets.id, t.secret.id));
+      await t.db.update(companySecretVersions).set({ valueSha256: "0".repeat(64) }).where(eq(companySecretVersions.secretId, t.secret.id));
+      return null;
+    }],
+  ])("the value of a secret that was %s stays masked in every later turn", async (_name, change) => {
     const t = await seed();
     const first = await t.run();
     expectStarted(first, t.first);
-    await t.saveSettings({ env: {} });
+    const value = await change(t);
     t.gate.says = `The file holds ${t.first}.`;
     let previous = first;
-    for (let turn = 0; turn < 2; turn++) {
+    for (let turn = 0; turn < 3; turn++) {
       const next = await t.run();
-      expectSameConversation(previous, next, null);
+      expectSameConversation(previous, next, value);
       const stored = await storedText(t, next);
       expect(stored).toContain("The file holds");
       expect(stored.includes(t.first), `masked in turn ${turn + 2}`).toBe(false);

@@ -3,7 +3,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeToolContractFingerprintForTarget, nativeWorkspaceDiffers, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
-import { noteFailedProviderStateSave, predecessorSaveStillOwed, providerStateSaveMayPassLater, warmRetirementSaveWait } from "./native-session-executor.js";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { noteFailedProviderStateSave, predecessorSaveStillOwed, providerStateSaveMayPassLater, remoteProviderStateUnreadable, warmRetirementSaveWait } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 // Fork test. The keep rule (heartbeat/conversation-keep-rule.fork.ts) lets the native layer take a change of settings for the saved
@@ -91,16 +92,47 @@ describe("a failed save of a settled conversation", () => {
     expect(providerStateSaveMayPassLater(new Error("Download failed with status 522"))).toBe(false); // not the save's own failure
   });
 
-  it("is still owed for a minute at most inside a start, after 5, 15 and 30 seconds or what the refusal asks for", () => {
+  it("is still owed for 90 seconds at most inside a start, the attempts included, after 5, 15 and 30 seconds or what the refusal asks for", () => {
     const failed = (retryAfterMs?: number) => { const error = Object.assign(new Error("Download failed with status 522"), { retryAfterMs }); noteFailedProviderStateSave(error); return error; };
     const at = (repeats: number, elapsed: number, asked?: number, random = 0) => predecessorSaveStillOwed(failed(asked), { repeats, since: 1_000, now: 1_000 + elapsed, random: () => random })?.waitMs ?? null;
-    expect(warmRetirementSaveWait).toEqual({ delaysMs: [5_000, 15_000, 30_000], askedLimitMs: 30_000, limitMs: 60_000 });
+    expect(warmRetirementSaveWait).toEqual({ delaysMs: [5_000, 15_000, 30_000], askedLimitMs: 30_000, limitMs: 90_000 });
     expect([at(0, 0), at(1, 5_000), at(2, 20_000), at(3, 50_000)]).toEqual([5_000, 15_000, 30_000, null]);
     // With the whole spread the three still fit; the time the attempts themselves take counts too.
     expect([at(0, 0, undefined, 1), at(1, 6_000, undefined, 1), at(2, 24_000, undefined, 1)]).toEqual([6_000, 18_000, 36_000]);
-    expect(at(2, 31_000)).toBeNull();
+    // A transfer that needs 20 seconds to fail: three attempts, and no fourth.
+    expect([at(0, 20_000), at(1, 45_000), at(2, 80_000)]).toEqual([5_000, 15_000, null]);
     // What the refusal asks for, up to 30 seconds. Never sooner; a longer wait is not one for a start.
     expect([at(0, 0, 20_000), at(0, 0, 30_000), at(0, 0, 30_001)]).toEqual([20_000, 30_000, null]);
     expect(predecessorSaveStillOwed(new Error("runner_harness_state_mismatch: checkpoint_identity_incomplete"), { repeats: 0, since: 0, now: 0 })).toBeNull();
+  });
+
+  it("the first file of a save refused under the harness's own name: the failure behind the name decides", () => {
+    const mayPass = (behind: Error) => { const error = remoteProviderStateUnreadable(behind); noteFailedProviderStateSave(error);
+      return providerStateSaveMayPassLater(new Error("close failed", { cause: error })); };
+    const plugin = (message: string, diagnostic?: Record<string, unknown>) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message,
+      ...(diagnostic ? { data: { schema: "paperclip/environment-sync-error/v1", diagnostic: { errorCode: "unknown", ...diagnostic } } } : {}) });
+    expect(remoteProviderStateUnreadable(new Error()).message).toBe("runner_harness_state_mismatch: provider_state_unreadable");
+    expect(mayPass(plugin("Boat signed download failed: the transfer was refused"))).toBe(true);
+    expect(mayPass(plugin("Copy failed", { httpStatus: 522 }))).toBe(true);
+    expect(mayPass(plugin("Copy failed", { transferStep: "file_download", transferFailureKind: "download_failed" }))).toBe(true);
+    expect(mayPass(new Error("runner_remote_provider_state_unavailable: sync_out_timeout"))).toBe(true);
+    // The file came and is no good, or is not there: no repeat changes that.
+    expect(mayPass(new SyntaxError("runner_remote_provider_state_unavailable: invalid_json"))).toBe(false);
+    expect(mayPass(new Error("runner_remote_provider_state_unavailable: file_exceeds_16_mib"))).toBe(false);
+    expect(mayPass(plugin("Copy failed", { transferFailureKind: "download_missing" }))).toBe(false);
+    expect(mayPass(plugin("Copy failed", { transferFailureKind: "unsafe_archive" }))).toBe(false);
+  });
+
+  it("hears what a refused transfer asks for, however deep the sandbox plug-in's error lies", () => {
+    const refused = (retryAfterMs: number) => {
+      const call = Object.assign(new Error("Provider refused the download"), { code: -32000, data: { schema: "paperclip/environment-sync-error/v1",
+        diagnostic: { errorCode: "unknown", httpStatus: 429, retryAfterMs } } });
+      const save = new Error("Copying the session's files failed", { cause: call });
+      noteFailedProviderStateSave(save);
+      return new AggregateError([new Error("close failed", { cause: save }), new Error("receipt")]);
+    };
+    const wait = (asked: number) => predecessorSaveStillOwed(refused(asked), { repeats: 0, since: 0, now: 0, random: () => 0 });
+    expect(wait(20_000)).toEqual({ waitMs: 20_000 });
+    expect(wait(60_000)).toBeNull(); // asking again after 5 seconds could shut the server out for longer
   });
 });
