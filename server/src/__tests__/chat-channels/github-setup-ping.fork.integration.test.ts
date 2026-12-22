@@ -15,7 +15,7 @@ import { incomingWakeWorkQuery } from "../../services/idle-incoming-wake.js";
 import { createChatChannelHarness } from "./harness.js";
 import { boardActor, describeEmbeddedPostgres, routesApp } from "./providers.js";
 
-type Scenario = "late ping" | "failed list" | "refused redelivery";
+type Scenario = "late ping" | "failed list" | "refused redelivery" | "existing App";
 
 describeEmbeddedPostgres("GitHub App setup ping", () => {
   const h = createChatChannelHarness();
@@ -31,11 +31,18 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
     };
     const secret = randomUUID();
     const guid = randomUUID();
+    const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" });
     const delivery = {
       id: 42, guid, event: "ping", action: null, installation_id: null, repository_id: null,
       delivered_at: new Date().toISOString(), duration: 0.1, redelivery: false,
       status: "Invalid HTTP Response: 401", status_code: 401,
     };
+    let visible = scenario !== "existing App";
+    function listPing(status: 200 | 401) {
+      visible = true;
+      delivery.status_code = status;
+      delivery.status = status === 200 ? "OK" : "Invalid HTTP Response: 401";
+    }
     const calls: string[] = [];
     const attempts: number[] = [];
     let installed = false;
@@ -53,7 +60,7 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
         case "POST /app-manifests/registration/conversions":
           return reply(201, {
             ...app, webhook_secret: secret, client_id: randomUUID(), client_secret: randomUUID(),
-            pem: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }),
+            pem: privateKey,
           });
         case "GET /app":
           return reply(200, app);
@@ -73,7 +80,7 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
             listedAt = Date.now();
             if (scenario === "failed list") return reply(503, {});
           }
-          return reply(200, scenario === "late ping" && Date.now() - listedAt < 3_000 ? [] : [delivery]);
+          return reply(200, !visible || (scenario === "late ping" && Date.now() - listedAt < 3_000) ? [] : [delivery]);
         case "POST /app/hook/deliveries/42/attempts":
           attempts.push(Date.now());
           if (scenario === "refused redelivery" && attempts.length === 1) return reply(422, {});
@@ -105,10 +112,9 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
     const { service, api } = openTab();
     const endpoint = await service.create(companyId, { provider: "github", assignedAgentId }, "owner-user");
     const path = `/api/chat-endpoints/${endpoint.id}`;
-    const { body: { registration } } = await api.post(`${path}/github/registration`)
-      .send({ name: "Review", ownerType: "personal" }).expect(200);
-    const state = new URL(registration.registrationUrl).searchParams.get("state")!;
-    const webhook = new URL(registration.manifest.hook_attributes.url).pathname;
+    const save = () => api.post(`${path}/github/app`)
+      .send({ appId: String(id), privateKey, webhookSecret: secret }).expect(200);
+    let webhook = `/api/chat-webhooks/${endpoint.publicId}/github`;
     const ingress = express().use("/api/chat-webhooks", chatWebhookBodyParser).use(chatWebhookRoutes(service));
     const payload = JSON.stringify({ zen: "Keep it logically awesome." });
     function ping(signed: boolean) {
@@ -116,13 +122,19 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
       if (signed) post.set("x-hub-signature-256", "sha256=" + createHmac("sha256", secret).update(payload).digest("hex"));
       return post.send(payload);
     }
-    await ping(true).expect(401);
-    const redirect = await service.githubWizard.directCallback(state, "registration", boardActor(companyId));
-    expect(redirect).toContain(`/apps/${app.slug}/installations/new`);
-    expect(listedAt).toBeGreaterThan(0);
-    expect(accepted).toBe(false);
+    if (scenario !== "existing App") {
+      const { body: { registration } } = await api.post(`${path}/github/registration`)
+        .send({ name: "Review", ownerType: "personal" }).expect(200);
+      const state = new URL(registration.registrationUrl).searchParams.get("state")!;
+      webhook = new URL(registration.manifest.hook_attributes.url).pathname;
+      await ping(true).expect(401);
+      const redirect = await service.githubWizard.directCallback(state, "registration", boardActor(companyId));
+      expect(redirect).toContain(`/apps/${app.slug}/installations/new`);
+      expect(listedAt).toBeGreaterThan(0);
+      expect(accepted).toBe(false);
+      await ping(false).expect(401);
+    }
     installed = true;
-    await ping(false).expect(401);
     const advance = (tab = api, status = 200) => tab.post(`${path}/github/setup`).expect(status);
     const read = async () => (await api.get(path).expect(200)).body.setup.webhookVerifiedAt;
     expect(await read()).toBeFalsy();
@@ -131,7 +143,8 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
       SELECT EXISTS (${incomingWakeWorkQuery("chat_endpoints")}
         AND endpoint.company_id = ${companyId}::uuid AND endpoint.id = ${endpoint.id}::uuid) AS blocked
     `))[0].blocked;
-    return { endpoint, calls, attempts, ping, read, advance, openTab, remove, blocksIdle, holdNextList, accepted: () => accepted };
+    return { endpoint, calls, attempts, ping, read, advance, openTab, remove, blocksIdle, holdNextList,
+      save, listPing, accepted: () => accepted };
   }
 
   it.each(["late ping", "failed list", "refused redelivery"] as const)(
@@ -155,6 +168,81 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
     },
     60_000,
   );
+
+  it("replays the only 200 ping when connecting an existing App", async () => {
+    const flow = await register("existing App");
+    flow.listPing(200); // The previous endpoint accepted it; this one has not.
+    await flow.save();
+    expect(flow.attempts).toHaveLength(1);
+    expect(await flow.read()).toBeFalsy();
+    await flow.ping(false).expect(401);
+    await flow.ping(true).expect(200);
+    expect(await flow.read()).toEqual(expect.any(String));
+  });
+
+  it("reserves a 200 ping for an existing App save even during a poll cooldown", async () => {
+    const flow = await register("existing App");
+    await flow.save(); // Empty history at registration.
+    flow.listPing(200);
+    const lists = () => flow.calls.filter(call => call === "GET /app/hook/deliveries?per_page=100").length;
+    expect(lists()).toBe(1);
+    for await (const _ of setInterval(5_000)) {
+      expect((await flow.advance()).body.state).toBe("verify");
+      if (lists() > 1) break;
+    }
+    expect(flow.attempts).toHaveLength(0);
+    await flow.save();
+    expect(flow.attempts).toHaveLength(1);
+    await flow.ping(true).expect(200);
+    expect(await flow.read()).toEqual(expect.any(String));
+  }, 60_000);
+
+  it("lets an existing App save supersede an open list without two tabs replaying twice", async () => {
+    const flow = await register("existing App");
+    await flow.save();
+    expect((await flow.advance()).body.state).toBe("verify");
+    flow.listPing(401);
+    const second = flow.openTab();
+    const listing = flow.holdNextList();
+    for await (const _ of setInterval(5_000)) {
+      const poll = flow.advance().then(res => res.body.state as string);
+      const first = await Promise.race([listing, poll]);
+      if (typeof first === "string") {
+        expect(first).toBe("verify");
+        continue;
+      }
+      let sentBeforeRelease;
+      try {
+        expect((await flow.advance(second.api)).body.state).toBe("verify");
+        await flow.save();
+        sentBeforeRelease = flow.attempts.length;
+      } finally {
+        first();
+      }
+      expect(await poll).toBe("verify");
+      expect(sentBeforeRelease).toBe(1);
+      await flow.save(); // A sent request, unlike a list, still owns the cooldown.
+      expect(flow.attempts).toHaveLength(1);
+      break;
+    }
+  }, 60_000);
+
+  it("keeps the existing App replay when setup advances during the delivery list", async () => {
+    const flow = await register("existing App");
+    flow.listPing(401);
+    const listing = flow.holdNextList();
+    const save = flow.save().then(res => res.status);
+    const release = await listing;
+    try {
+      await h.db.update(chatEndpoints).set({ status: "verifying" }).where(and(
+        eq(chatEndpoints.companyId, flow.endpoint.companyId), eq(chatEndpoints.id, flow.endpoint.id),
+      ));
+    } finally {
+      release();
+    }
+    expect(await save).toBe(200);
+    expect(flow.attempts).toHaveLength(1);
+  });
 
   it("does not contact GitHub for Cloud, active, paused, archived or verified setups", async () => {
     const flow = await register("late ping");
