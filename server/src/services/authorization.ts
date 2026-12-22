@@ -1,4 +1,4 @@
-import { dashboardConversationCondition, dashboardConversationReadable, ownerRuleCoversTask, ownerRuleCoversTaskCondition } from "./responsibility-privacy.js";
+import { withRunLinkThread, dashboardConversationCondition, dashboardConversationReadable, ownerRuleCoversTask, ownerRuleCoversTaskCondition } from "./responsibility-privacy.js";
 import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import {
   readCachedActiveMembership,
@@ -85,6 +85,8 @@ export type AuthorizationActor =
     onBehalfOfMemberships?: Array<{ companyId: string; membershipRole?: string | null; status?: string }>;
     isInstanceAdmin?: boolean;
     ignoreInstanceAdmin?: boolean;
+    /** Fork: who really asks, when an agent reads a person's inbox as that person. It only narrows: a link thread needs both to be its readers. */
+    inboxDelegate?: AuthorizationActor;
     /** A destructive request must pass the original privacy checks without owner-primary reach. */
     ignoreOwnerPrimary?: boolean;
     agentId?: string | null;
@@ -92,6 +94,12 @@ export type AuthorizationActor =
     keyId?: string | null;
     keyScope?: AgentApiKeyScope | null;
     runId?: string | null;
+    /**
+     * Fork: for a call of an agent, the link thread its run works on, or null when that run works on something else or there is none.
+     * A link thread opens to its agent only in a run on that very thread: what a run reads stands in its own record, which every
+     * reader of the run's task may open. Left out, the stored run (`runId`) is asked; without a run the thread stays closed.
+     */
+    linkThreadId?: string | null;
     onBehalfOfUserId?: string | null;
     /** A Paperclip support session in a customer's workspace. */
     supportSession?: boolean;
@@ -817,7 +825,8 @@ function issuePrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalS
       select 1 from ${projects} pp
       where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
     )), false)`;
-  return sql<boolean>`coalesce(${channelPrivacyGate} and (${openUnrestricted} or ${directImplicit} or exists (
+  // Fork: a person's link thread is closed by its kind. A lost mark, a grant or a shared project or parent opens it to nobody else.
+  return sql<boolean>`coalesce(${channelPrivacyGate} and (${ownerRuleCoversTaskCondition} or ${directImplicit}) and (${openUnrestricted} or ${directImplicit} or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
@@ -4199,9 +4208,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (intersectedDecision.allowed && readActor?.ownerPrimary === true) {
       const task = input.action === "issue:read" && input.resource.type === "issue" ? input.resource : null;
       if (!task?.issueId || (task.originKind !== undefined && ownerRuleCoversTask(task))) return intersectedDecision;
-      // The caller named no kind: the stored task says it, and only a task of this company. Without one the ordinary checks decide.
-      const stored = task.originKind === undefined ? await loadIssue(task.issueId) : null;
-      if (stored?.companyId === task.companyId && ownerRuleCoversTask(stored)) return intersectedDecision;
+      // The caller named no kind: the stored task of this company says it. Without one the ordinary checks decide.
+      const retained = readSnapshot?.issues.get(task.issueId);
+      const [stored] = task.originKind !== undefined ? [] : retained?.companyId === task.companyId ? [retained]
+        : await db.select({ originKind: issues.originKind }).from(issues)
+          .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.issueId))).limit(1);
+      if (stored && ownerRuleCoversTask(stored)) return intersectedDecision;
     }
     if (
       input.action === "project:read"
@@ -4282,7 +4294,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                 .from(issues)
                 .where(and(eq(issues.id, resource.issueId!), eq(issues.companyId, resource.companyId)))
                 .then((rows) => rows[0] ?? null);
-        if (dashboardIssue && !dashboardConversationReadable(input.actor, dashboardIssue)) {
+        if (dashboardIssue && !dashboardConversationReadable(await withRunLinkThread(db, input.actor, dashboardIssue), { ...dashboardIssue, id: resource.issueId })) {
           return deny({
             action: input.action,
             reason: "deny_dashboard_conversation_private",
@@ -4308,7 +4320,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         .from(issues)
         .where(and(eq(issues.id, resource.issueId!), eq(issues.companyId, resource.companyId)))
         .then((rows) => rows[0] ?? null);
-      if (issue && !dashboardConversationReadable(input.actor, issue)) {
+      if (issue && !dashboardConversationReadable(await withRunLinkThread(db, input.actor, issue), issue)) {
         return deny({
           action: input.action,
           reason: "deny_dashboard_conversation_private",
