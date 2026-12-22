@@ -2737,6 +2737,19 @@ function syncParentDirectory(path: string): void {
   }
 }
 
+/** Fork: errors of private writes that certainly left the old file in place. */
+const unappliedPrivateWrites = new WeakSet<object>();
+
+/** Fork: whether the staged file is still there. A rename that took effect would have moved it. */
+function stagedFileRemains(temporary: string, staged: { dev: number; ino: number }): boolean {
+  try {
+    const found = lstatSync(temporary);
+    return found.dev === staged.dev && found.ino === staged.ino;
+  } catch {
+    return false;
+  }
+}
+
 export function atomicPrivateWrite(path: string, contents: string): void {
   const temporary = resolve(
     dirname(path),
@@ -2744,6 +2757,8 @@ export function atomicPrivateWrite(path: string, contents: string): void {
   );
   let descriptor: number | null = null;
   let created = false;
+  let staged: { dev: number; ino: number } | null = null;
+  let unapplied = true;
   try {
     descriptor = openSync(
       temporary,
@@ -2755,14 +2770,21 @@ export function atomicPrivateWrite(path: string, contents: string): void {
     );
     created = true;
     if (process.platform !== "win32") fchmodSync(descriptor, 0o600);
-    verifyPrivateRegularFile(fstatSync(descriptor), temporary);
+    const metadata = fstatSync(descriptor);
+    verifyPrivateRegularFile(metadata, temporary);
+    staged = { dev: metadata.dev, ino: metadata.ino };
     writeFileSync(descriptor, contents, "utf8");
     fsyncSync(descriptor);
     closeSync(descriptor);
     descriptor = null;
+    unapplied = false;
     renameSync(temporary, path);
     created = false;
     syncParentDirectory(path);
+  } catch (error) {
+    if (typeof error === "object" && error !== null
+      && (unapplied || (created && staged !== null && stagedFileRemains(temporary, staged)))) unappliedPrivateWrites.add(error);
+    throw error;
   } finally {
     if (descriptor !== null) closeSync(descriptor);
     if (created) {
@@ -2971,7 +2993,11 @@ class DurableCoreStore {
     this.onChange?.();
   }
 
-  save(options?: { eventsUnchanged?: boolean; commandsUnchanged?: boolean; headerUnchanged?: boolean }): void {
+  /**
+   * Fork: `undo` takes the caller's edit of the state back when the write certainly left the old file in place. File
+   * and state then still agree, so the store stays writable. Any other failure leaves it unknown which one is saved.
+   */
+  save(options?: { eventsUnchanged?: boolean; commandsUnchanged?: boolean; headerUnchanged?: boolean; undo?: () => void }): void {
     this.assertWritable();
     ++this.#writeRevision;
     try {
@@ -2999,7 +3025,12 @@ class DurableCoreStore {
       this.revision += 1;
       this.onChange?.();
     } catch (error) {
-      this.#writeIndeterminate = true;
+      if (options?.undo && typeof error === "object" && error !== null && unappliedPrivateWrites.has(error)) {
+        options.undo();
+        this.#invalidateCommittedEventIndex();
+      } else {
+        this.#writeIndeterminate = true;
+      }
       throw error;
     }
   }
@@ -4412,6 +4443,7 @@ export class DurablePrpControlPlane {
    * run attaches (`expire_closed_turn_calls`); a close that retires the Runner never gets there. The callback is not
    * stopped or repeated, and its late answer is dropped. A write that fails takes the path of any other result that
    * could not be saved: that call and the ones after it stay unsettled, and the close goes on to refuse the Runner.
+   * It is taken back when the old file is certainly still there, because the close has a suspend to journal next.
    * Returns how many calls it settled.
    */
   settleUnansweredClosedTurnCalls(): number {
@@ -4427,7 +4459,7 @@ export class DurablePrpControlPlane {
           correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
             turnId: identity.turnId, itemId: event.itemId ?? identity.itemId },
           inputDigest: canonicalDigest(semantic.input), result: outcome.result, isError: true,
-        }, commandId, true);
+        }, commandId, true, true);
       } catch (error) {
         this.#recordSemanticResultFailure(semantic, "persist_result", error);
         break;
@@ -4910,11 +4942,28 @@ export class DurablePrpControlPlane {
     return this.queueCommand("turn.stop", {}).commandId;
   }
 
+  /** Fork: puts back everything that queueing one command can change in the saved state. */
+  #commandJournalUndo(): () => void {
+    const state = this.#store.state;
+    const before = { ...state };
+    const commands = [...state.commands];
+    const committedEvents = [...state.committedEvents];
+    const commandDeliveryCounts = { ...state.commandDeliveryCounts };
+    const stagedTargetCheckpointPublished = this.#stagedTargetCheckpointPublished;
+    return () => {
+      for (const key of Object.keys(state)) if (!(key in before)) delete (state as unknown as Record<string, unknown>)[key];
+      Object.assign(state, before, { commands, committedEvents, commandDeliveryCounts });
+      this.#stagedTargetCheckpointPublished = stagedTargetCheckpointPublished;
+    };
+  }
+
   queueCommand(
     type: string,
     payload: Record<string, unknown> = {},
     commandId?: string,
     deliverImmediately = false,
+    /** Fork: when the write certainly did not happen, drop this command and keep the journal usable. */
+    undoUnsaved = false,
   ): DurableRecoveryCoreCommand {
     this.#store.assertWritable();
     const authorityRunId = this.#authorityRunId();
@@ -5062,6 +5111,7 @@ export class DurablePrpControlPlane {
         : maxCommands;
     let evictedEvents = false;
     let mutatedHeader = false;
+    const undo = undoUnsaved ? this.#commandJournalUndo() : undefined;
     if (journalLength >= commandLimit) {
       const plan = commandEvictionPlan(this.#store.state, commandLimit - 1);
       if (plan === null) {
@@ -5099,7 +5149,7 @@ export class DurablePrpControlPlane {
       this.#stagedTargetCheckpointPublished = null;
       mutatedHeader = true;
     }
-    this.#store.save({ eventsUnchanged: !evictedEvents, headerUnchanged: !mutatedHeader });
+    this.#store.save({ eventsUnchanged: !evictedEvents, headerUnchanged: !mutatedHeader, ...(undo ? { undo } : {}) });
     let sent = false;
     if (deliverImmediately) {
       for (const connection of this.#connections) {
