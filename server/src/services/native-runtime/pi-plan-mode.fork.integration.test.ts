@@ -32,7 +32,11 @@ describeEmbeddedPostgres("a Plan-mode task on a native Pi agent", () => {
     /** A person sets the task to Plan while the agent works. */
     planChosenMeanwhile?: boolean;
     /** Whose the review card is by the time the report reads it. */
-    cardOf?: "another company" | "another task" };
+    cardOf?: "another company" | "another task";
+    /** A report the agent makes first, once its plan is saved. */
+    first?: (result: PrpStructuredRunResult) => Partial<PrpStructuredRunResult>;
+    /** The task is in its approval stage, and this agent is the one who decides it, when it makes that first report. */
+    approver?: boolean };
 
   /** The database as a report finds it when the review card it asked for turns out to be someone else's. */
   async function withCardOf(db: ReturnType<typeof createDb>, whose: NonNullable<Task["cardOf"]>, companyId: string) {
@@ -97,6 +101,8 @@ child.on('exit', code => process.exit(code ?? 0));
       workMode, assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
 
     const answers: string[] = [];
+    /** What the first report was told, and how many cards the task had then. */
+    let first: { answer: string; cards: number } | undefined;
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
       const { runId } = execution.binding, contract = execution.completionContract.contract;
@@ -111,6 +117,14 @@ child.on('exit', code => process.exit(code ?? 0));
         if (input.savedInTurn === turn) {
           await documentService(db).upsertIssueDocument({ issueId, key: "plan", title: "Plan", format: "markdown", body: PLAN,
             baseRevisionId: undefined, createdByAgentId: agentId, createdByRunId: runId });
+          if (input.first) {
+            if (input.approver) await db.update(issues).set({ executionState: { status: "pending", currentStageType: "approval",
+              currentParticipant: { type: "agent", agentId } } }).where(eq(issues.id, issueId));
+            const said = result as unknown as PrpStructuredRunResult;
+            const answer = await nativeCompletionFeedback(db, runId, { ...said, ...input.first(said) }).catch((error: Error) => `Refused: ${error.message}`);
+            first = { answer, cards: (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId))).length };
+            if (input.approver) await db.update(issues).set({ executionState: null }).where(eq(issues.id, issueId));
+          }
           if (!input.unreported) answers.push(await nativeCompletionFeedback(input.cardOf ? await withCardOf(db, input.cardOf, companyId) : db,
             runId, result as unknown as PrpStructuredRunResult));
           if (input.cardOf) await db.update(issueThreadInteractions).set({ companyId, issueId }).where(eq(issueThreadInteractions.sourceRunId, runId));
@@ -148,7 +162,7 @@ child.on('exit', code => process.exit(code ?? 0));
       .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, "plan")));
     const cards = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-    return { answers, status: task!.status, plans, runs, decisions,
+    return { answers, first, status: task!.status, plans, runs, decisions,
       ends: runs.map(run => ({ status: run.status, error: run.error })),
       modes: runs.map(run => (run.runnerProfileJson as { nativeExecutionInput?: { executionMode?: string } }).nativeExecutionInput?.executionMode),
       turns: (await readFile(turns, "utf8")).split("\n").filter(Boolean),
@@ -193,6 +207,36 @@ child.on('exit', code => process.exit(code ?? 0));
   }
 
   const WAITS = { reportedWorkDisposition: "yielded", continuation: { kind: "response_wake", summary: "Waiting for the review", idempotencyKey: "review" } };
+  const ORDINARY = "Refused: The done report includes unfinished work, failed verification, or an outstanding decision.";
+  for (const [what, refusal, first] of [
+    ["done with a check that failed", ORDINARY, () => ({ verification: [{ commandOrCheck: "Read the plan again", status: "failed" }] })],
+    ["done with its objective not met", ORDINARY, result => ({ completionClaim: { ...result.completionClaim, objectiveSatisfied: false } })],
+    ["done with a criterion not met", ORDINARY, result => ({ completionClaim: { ...result.completionClaim,
+      criteria: result.completionClaim.criteria.map(criterion => ({ ...criterion, status: "not_satisfied" })) } })],
+    ["done with work left that it needs", ORDINARY, result => ({ completionClaim: { ...result.completionClaim,
+      remainingWork: [{ description: "The second step is not planned yet", blocksCompletion: true }] } })],
+    ["a wait for a monitor", "Refused: A task in Plan mode can't wait for a monitor", () => ({ reportedWorkDisposition: "yielded",
+      continuation: { kind: "monitor", summary: "Look again tomorrow", idempotencyKey: "tomorrow" } })],
+  ] as [string, string, NonNullable<Task["first"]>][]) {
+    realProcessIt(`refuses ${what}, also with the plan saved, and asks for no review by it; the corrected report is accepted`, async () => {
+      const task = await planRun({ title: "Create the file welcome.txt with one friendly line", savedInTurn: 1, first, report: DONE });
+      expect(task.first).toEqual({ answer: expect.stringContaining(refusal), cards: 0 });
+      expect(task.answers).toEqual([expect.stringContaining("Paperclip asks the user to approve it")]);
+      expect(task.status).toBe("in_review");
+    }, 120_000);
+  }
+
+  realProcessIt("does not take a saved plan for the decision of the agent whose approval the task waits for", async () => {
+    const task = await planRun({ title: "Think about April", savedInTurn: 1, approver: true, first: () => ({}), report: DONE });
+    expect(task.first).toEqual({ answer: expect.stringContaining("Refused: You are the active approval participant on this task."), cards: 0 });
+  }, 120_000);
+
+  realProcessIt("accepts a wait for the answer to the review of the plan it saved", async () => {
+    const { answers, status } = await planRun({ title: "Create the file welcome.txt with one friendly line", savedInTurn: 1, report: WAITS });
+    expect(answers).toEqual([expect.stringContaining("Paperclip asks the user to approve it")]);
+    expect(status).toBe("in_review");
+  }, 120_000);
+
 
   // The report of the first row was always answered like this. The others were taken as the task's completion.
   for (const [name, provider, report] of [["waits for a review", "pi_rpc", WAITS], ["says it's done", "pi_rpc", DONE],

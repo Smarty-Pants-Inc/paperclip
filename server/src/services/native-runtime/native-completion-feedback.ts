@@ -92,6 +92,8 @@ async function savedDocumentLinks(db: Db, run: typeof heartbeatRuns.$inferSelect
  * report. Every report about a plan was refused: `done` for want of the file the task asks for, which isn't made yet,
  * `needs_review` for want of a named reviewer. The saved plan is this run's result, so its review card opens here and
  * the report is accepted. A blocker keeps its own path.
+ * It is asked only once the report agrees with itself and claims no wait or decision that isn't there: a saved plan stands
+ * in for the file and the named reviewer, not for those.
  */
 async function planReviewFeedback(db: Db, input: { run: typeof heartbeatRuns.$inferSelect;
   issue: typeof issues.$inferSelect; result: PrpStructuredRunResult }): Promise<string | null> {
@@ -192,11 +194,13 @@ export async function nativeCompletionFeedback(
     }
 
   }
-  const planReview = await planReviewFeedback(db, { run, issue, result });
-  if (planReview) return planReview;
   if (result.reportedWorkDisposition === "yielded" && result.continuation?.kind === "monitor") {
     if (issue.workMode !== "standard" || issue.executionRunId !== run.id ||
         !eligibleIssueMonitorWait(issue, run.agentId)) {
+      // Fork: a task in Plan mode can't have a monitor.
+      if (issue.workMode === "planning" && !isConversation(issue)) {
+        throw new Error('A task in Plan mode can\'t wait for a monitor: its result is the plan. Save the plan in the task\'s Plan document (key "plan") if it isn\'t saved yet, then report needs_review. Paperclip asks the user to approve it, and the task goes on from the answer.');
+      }
       throw new Error("A monitor wait requires a persisted, eligible monitor on this task. Call set_task_monitor for the current task, confirm its schedule, then report yielded with continuation.kind monitor.");
     }
   }
@@ -279,6 +283,9 @@ export async function nativeCompletionFeedback(
   if (issue.executionRunId && issue.executionRunId !== runId) {
     return "Report accepted; a newer run owns the task. Do not claim this report changed its status.";
   }
+  // Fork: after the checks of the report itself, before those of the finished work, which a plan is not.
+  const planReview = await planReviewFeedback(db, { run, issue, result });
+  if (planReview) return planReview;
   if (result.reportedWorkDisposition === "done" && !await onboardingFirstTaskCompletionAllowed(db, {
     companyId: run.companyId, issueId: issue.id, runId,
   })) {
