@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { inSavedOrder, runOpenedWith, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
@@ -20,7 +20,7 @@ const ANSWERED_CARD = sql`(card.kind = 'ask_user_questions' and card.status = 'a
  * - the card is this run's, made by this agent through `request_human_input`, and its receipt names the tool call
  *   (`callId`); the run has that call's `dynamicToolCall` `item.started` event;
  * - the card is in the run's own chat;
- * - the input is the run's opening; or it is a steered message whose entry into the turn (its `userMessage`
+ * - the input is the run's wake message, or, while the card waits, any message that opened the run; or it is a steered message whose entry into the turn (its `userMessage`
  *   `item.started`, keyed to its acknowledgement) has a lower seq than that tool call: the model read it before it asked.
  *   An answered card takes up only the message it is bound to (`source_comment_id`); a card that still waits holds every
  *   such message, so no run starts for one before the card is answered or closed.
@@ -40,6 +40,7 @@ export function ownCardTakingUpSql(input: { companyId: SQL; runId: SQL; commentI
       -- Only a card in the run's own chat.
       and card.issue_id::text = coalesce(own.native_issue_id::text, own.issue_id::text, own.context_snapshot->>'issueId')
       and (${input.commentId} = own.context_snapshot->>'wakeCommentId'
+        or (card.status = 'pending' and ${runOpenedWith(input.commentId, sql`own`)})
         or ((card.status = 'pending' or card.source_comment_id::text = ${input.commentId}) and exists (select 1 from heartbeat_run_events entered
           where entered.company_id = own.company_id and entered.run_id = own.id and entered.event_type = 'item.started'
             and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
@@ -389,10 +390,9 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     const done: string[] = [];
     let held = false;
     // The opening wake was consumed by this run, not cancelled by the steer. Retain its history and
-    // create one normal deferred request for the still-owed opening under the same run lock.
-    // While the turn's own card still waits (ownCardTakingUpSql), the opening waits on it instead: no run starts before the
-    // person answers, the answer's wake carries the turn on, and the opening comes back once if that card closes unanswered
-    // (restoreHeldOnClosedCards).
+    // create one normal deferred request for the still-owed openings under the same run lock.
+    // While the turn's own card still waits (ownCardTakingUpSql), they wait on it instead: no run starts before the person
+    // answers, the answer's wake carries the turn on, and they come back once if that card closes unanswered (restoreHeldOnClosedCards).
     const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
     const returned: string[] = [];
     for (const commentId of opening?.commentIds ?? []) {
