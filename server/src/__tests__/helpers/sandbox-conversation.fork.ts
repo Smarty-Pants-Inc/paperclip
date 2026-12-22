@@ -271,11 +271,12 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       return boxes.has(id) ? { providerLeaseId: id, metadata: { remoteCwd: HOME } } : { providerLeaseId: null, metadata: { expired: true } };
     }
     if (method === "environmentReleaseLease") return undefined;
+    // As the real provider answers: a box that is gone is "destroyed", also when it is asked to stop.
     if (method === "environmentStopLease") {
-      boxOf(id).halt();
-      return { state: "stopped", providerLeaseId: id };
+      boxes.get(id)?.halt();
+      return { state: boxes.has(id) ? "stopped" : "destroyed", providerLeaseId: id };
     }
-    if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
+    if (method === "environmentInspectLease") return { state: boxes.has(id) ? "active" : "destroyed", providerLeaseId: id };
     if (method === "environmentDestroyLease") {
       await boxes.get(id)?.stop();
       boxes.delete(id);
