@@ -2,11 +2,12 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
-import { createServer, request as httpRequest } from "node:http";
+import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
+import express from "express";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { agentInstructionWorkingCopies, agents, authUsers, companyMemberships, companySkills, companySkillSources, companySkillVersions, createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots,
   heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, projectAccessMembers, projects, projectSkillSources,
@@ -17,6 +18,8 @@ import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/i
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { invokeRunCallHandler, withLiveRunCallAdmission } from "../../http/live-run-call-admission.js";
 import { requestIsPerson, runWithAttribution } from "../../lib/request-attribution.js";
+import { errorHandler } from "../../middleware/error-handler.js";
+import { decisionRoutes } from "../../routes/decisions.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { resolveManagedInstructionsRoot } from "../agent-instructions.js";
@@ -82,11 +85,11 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
 
     // The other side: a second client, so that nothing it does is part of the call.
     const outside = createDb(temporary.connectionString);
-    const works = new Map<string, () => Promise<unknown>>();
+    const works = new Map<string, (request: IncomingMessage, response: ServerResponse) => Promise<unknown>>();
     const server = createServer();
     server.on("request", withLiveRunCallAdmission(server, (request, response) => {
-      void Promise.resolve(invokeRunCallHandler(request, works.get(request.url!)!))
-        .then(() => response.writeHead(200).end("done"), (error: Error) => {
+      void Promise.resolve(invokeRunCallHandler(request, () => works.get(request.url!)!(request, response)))
+        .then(() => { if (!response.headersSent) response.writeHead(200).end("done"); }, (error: Error) => {
           let cause = error; while (cause.cause instanceof Error) cause = cause.cause;
           response.writeHead(500).end(cause.message);
         });
@@ -95,12 +98,13 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     closing.push(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
     const token = createLocalAgentJwt(agentId, companyId, "paperclip_runner", runId);
     /** One server call of the run; resolves with what it was answered. */
-    const call = (work: () => Promise<unknown>) => new Promise<string>((resolve, reject) => {
-      const path = `/${works.size}`;
-      works.set(path, async () => { await work(); });
-      httpRequest({ port: (server.address() as AddressInfo).port, host: "127.0.0.1", path, headers: { authorization: `Bearer ${token}` } },
+    const call = (work: (request: IncomingMessage, response: ServerResponse) => Promise<unknown>, post?: { path: string; body: unknown }) => new Promise<string>((resolve, reject) => {
+      const path = post?.path ?? `/${works.size}`;
+      works.set(path, async (request, response) => { await work(request, response); });
+      httpRequest({ port: (server.address() as AddressInfo).port, host: "127.0.0.1", path, method: post ? "POST" : "GET",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" } },
         response => { let body = ""; response.setEncoding("utf8").on("data", part => { body += part; }).on("end", () => resolve(body)); })
-        .on("error", reject).end();
+        .on("error", reject).end(post && JSON.stringify(post.body));
     });
     /** Whether another session gets the row with the lock that a renewal, a save or a stop takes. */
     const rowIs = () => outside.transaction(async tx => {
@@ -447,4 +451,58 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     more.resolve();
     expect(await answer).toBe("done");
   }, 120_000);
+
+  /** Holds back every reader of one table, until it's let go. */
+  async function holdTable(run: Run, table: string) {
+    const letGo = deferred(), held = deferred();
+    const done = run.outside.transaction(async tx => {
+      await tx.execute(sql`lock table ${sql.identifier(table)} in access exclusive mode`);
+      held.resolve();
+      await letGo.promise;
+    });
+    closing.push(async () => { letGo.resolve(); await done; });
+    await Promise.race([held.promise, done]);
+    return { letGo: async () => { letGo.resolve(); await done; },
+      /** A statement of the call waits for the table; its transaction is as open as it would be in a long read. */
+      waitedFor: (answer: Promise<string>) => Promise.race([
+        waitForCondition(`a reader of ${table}`, async () => (await run.outside.execute(sql`select 1 from pg_locks
+          where relation = ${table}::regclass and not granted`)).length > 0),
+        answer.then(text => { throw new Error(`the call ended first: ${text}`); })]) };
+  }
+
+  it("renews the lease while the call loads the attention list for an archive proposal", async () => {
+    const run = await liveRun(), { companyId, agentId } = fixture.current, table = await holdTable(run, "approvals");
+    const app = express();
+    app.use(express.json());
+    app.use((request, _response, next) => {
+      request.actor = { type: "agent", companyId, agentId, runId: run.runId, source: "agent_jwt" };
+      next();
+    });
+    app.use(decisionRoutes(run.db, { wakeOriginAgent: async () => null }));
+    app.use(errorHandler);
+    const answer = run.call((request, response) => new Promise(resolve => { response.once("close", resolve); app(request, response); }),
+      { path: `/companies/${companyId}/decision-archive-proposals`, body: { items: [{ sourceKind: "approval", sourceId: randomUUID(), reason: "Old" }] } });
+    await table.waitedFor(answer);
+    const row = await run.rowIs(), moved = await run.renewed();
+    await table.letGo();
+    // The whole list was read: the proposed item isn't on it.
+    expect(JSON.parse(await answer)).toMatchObject({ error: "Every archive proposal item must be on the current aging shelf" });
+    expect({ row, renewed: moved > 0 }).toEqual({ row: "free", renewed: true });
+  }, 60_000);
+
+  it("refuses a read-only transaction of a call whose run was taken over", async () => {
+    const run = await liveRun(), taken = deferred(), begun = deferred();
+    closing.push(async () => taken.resolve());
+    let read = 0;
+    const answer = run.call(async () => {
+      begun.resolve();
+      await taken.promise;
+      await run.db.transaction(async tx => { read = (await tx.select({ id: agents.id }).from(agents)).length; }, { accessMode: "read only" });
+    });
+    await Promise.race([begun.promise, answer]);
+    await run.endLease();
+    expect(await run.takeOver()).toMatchObject({ controllerGeneration: 2 });
+    taken.resolve();
+    expect({ answer: await answer, read }).toEqual({ answer: "native_run_call_lease_lost", read: 0 });
+  }, 60_000);
 });
