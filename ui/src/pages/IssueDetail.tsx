@@ -117,7 +117,7 @@ import {
 } from "@/hooks/useSharedPolling";
 import { api, ApiError } from "../api/client";
 import { pluginsApi } from "../api/plugins";
-import { issuesApi, type QueuedInterruptWitness } from "../api/issues";
+import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "../api/issues";
 import { classifySendFailure } from "../lib/pending-send";
 import { startConfirmedIssueTextRead, useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "../hooks/useTaskCancellation";
@@ -3067,18 +3067,53 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ],
   );
 
+  // The server names every held message in delivery order; the entries are only its next group, and are newer than the
+  // names after a move. An entry it does not name is being taken by a starting reply, so it comes first. Read from the
+  // server's queue itself: the page's own queue is gone while a message is delivered.
+  const serverQueueOrder = useMemo(() => {
+    if (!conversationMode) return [];
+    const next = [...(authoritativeQueuedCommentQueue?.entries ?? [])].sort((a, b) => a.position - b.position).map(entry => entry.comment.id);
+    const named = authoritativeQueuedCommentQueue?.waitingCommentIds ?? [];
+    const moved = next.filter(id => named.includes(id));
+    let place = 0;
+    return [...next.filter(id => !named.includes(id)), ...named.map(id => moved.includes(id) ? moved[place++]! : id)];
+  }, [authoritativeQueuedCommentQueue, conversationMode]);
   const interruptQueuedComments = useCallback(
     async (runId: string | null, expected?: QueuedInterruptWitness) => {
-      const queuedComments = effectiveQueuedCommentQueue?.targetRunId === runId
+      const queuedComments = (effectiveQueuedCommentQueue?.targetRunId === runId
         ? effectiveQueuedCommentQueue.entries.map((entry) => entry.comment)
         : commentsWithRunMeta.filter(
             (comment) => comment.queueState === "queued" && comment.queueTargetRunId === runId,
-          );
+          ))
+        // A chat sends the one message pressed; the others keep waiting, and go on saying so.
+        .filter((comment) => !conversationMode || !expected || comment.id === expected.target.commentId);
       const ids = queuedComments.map((comment) => comment.id);
       const anchorAt = new Date().toISOString();
       setClassicQueuedDeliveryError(null);
       try {
-        const updatedQueue = expected ? await onInterruptQueued(runId, expected) : await onInterruptQueued(runId);
+        // The stopped run's end changes the queue's revision under the button, so read the queue as it is now. Send
+        // only if the pressed message is still next, with the words on the page, and no reply has started. A later
+        // change moves the revision again and the server refuses it.
+        let witness = expected;
+        if (conversationMode && expected && runId === null) {
+          const pressed = expected.target.commentId;
+          const current = await issuesApi.getQueuedComments(issueId);
+          const next = current.entries[0];
+          witness = next?.comment.id === pressed ? queuedInterruptWitness(current, pressed) : undefined;
+          const shown = next?.source ? next.comment.body : commentsForThread.find(comment => comment.id === pressed)?.body;
+          if (!witness || current.state !== "deferred" || current.targetRunId ||
+            witness.target.revision !== expected.target.revision || next!.comment.body !== shown) {
+            storeQueuedCommentQueue(current);
+            // The activity is what takes a message deleted elsewhere off the page.
+            await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) }),
+              invalidateIssueActivity(queryClient, [issueQueryRef, issueId])]);
+            // A message no longer waiting has no line left to say so on.
+            if (!current.entries.some(entry => entry.comment.id === pressed))
+              pushToast({ title: "Send now did nothing", body: "That message is no longer waiting.", tone: "error" });
+            throw new ApiError("The waiting message changed.", 409, { code: "queued_comment_revision_conflict" });
+          }
+        }
+        const updatedQueue = witness ? await onInterruptQueued(runId, witness) : await onInterruptQueued(runId);
         setConsumedQueuedCommentIds((current) => new Set([...current, ...ids]));
         setLocalInterruptPlacements((current) => {
           const next = new Map(current);
@@ -3121,6 +3156,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       storeQueuedCommentQueue,
       refreshQueueAfterConflict,
       classicTaskInterfaceEnabled,
+      conversationMode,
+      commentsForThread,
+      issueId,
+      issueQueryRef,
+      queryClient,
+      pushToast,
     ],
   );
 
@@ -3442,6 +3483,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             hiddenThreadCommentIds={hiddenThreadCommentIds}
             hiddenQueuedCommentIds={hiddenQueuedCommentIds}
             waitingCommentIds={waitingCommentIds}
+            serverQueueOrder={serverQueueOrder}
             onRetainedSubmissionChange={setRetainedSubmissionId}
             onRestoreReady={onRestoreReady}
             onEditQueuedComment={editQueuedComment}

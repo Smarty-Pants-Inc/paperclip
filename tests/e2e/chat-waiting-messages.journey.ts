@@ -27,7 +27,7 @@ const C = "Then check the dates.";
 
 interface Comment { id: string; body: string; authorAgentId: string | null }
 interface Queue {
-  state: string | null; queueId: string | null; entries: Array<{ comment: Comment }>; executionWait?: { reason: string; message: string } | null;
+  state: string | null; queueId: string | null; revision: string; entries: Array<{ comment: Comment }>; executionWait?: { reason: string; message: string } | null;
 }
 
 /** The signed-in person of this throwaway server: signed up once, made instance admin by the bootstrap invite. */
@@ -270,6 +270,8 @@ async function send(page: Page, info: TestInfo, key: string, text: string, optio
     await expect(page.getByText("plan.txt").last()).toBeVisible();
   }
   await composer(page).fill(text);
+  // Enter does nothing while the file is still uploading.
+  if (options.file) await expect(page.getByTestId("task-chat-composer-send")).toBeEnabled();
   if (options.queue) {
     await page.getByTestId("task-chat-composer-send-menu").click();
     await page.getByTestId("task-chat-composer-send-mode-queue").or(page.getByTestId("task-chat-send-mode-queue")).click();
@@ -594,10 +596,18 @@ test("a saved card answer waits on its own bubble, with no row above the compose
   const actions = await page.getByRole("menuitem").allInnerTexts();
   fs.writeFileSync(info.outputPath("actions.json"), JSON.stringify(actions));
   expect(actions.join(" | ")).toMatch(/Interrupt and send now/);
-  await page.keyboard.press("Escape");
+  // What it does, on the base's tray button too: the server refuses a targeted Interrupt for a saved card answer. The
+  // reply goes on, the answer keeps waiting, and the next reply reads it.
+  const interrupted = page.waitForResponse("**/queued-comments/interrupt");
+  await page.getByRole("menuitem", { name: "Interrupt and send now" }).click();
+  expect((await interrupted).status()).toBe(409);
+  expect((await queued(request, id)).entries.length, "the answer still waits").toBe(1);
+  expect(turnsDone(), "the reply goes on").toBe(0);
+  await expect(page.getByText(/Waiting for .+’s next turn/).first()).toBeVisible();
   await finishTurn(page);
   await expect.poll(turnsHeld, { timeout: 60_000 }).toBe(2);
   await finishAll(page, request, id);
+  expect((await queued(request, id)).entries, "nothing still waits").toEqual([]);
   await expect(page.getByText(/Waiting for .+’s next turn/)).toHaveCount(0);
   await shot(page, info, "2-answered");
   expect((await readFrames(page)).frames.some(frame => frame.trayRows > 0), "no tray row in any frame").toBe(false);
@@ -641,4 +651,293 @@ test("a task page keeps its tray @once", async ({ page, request }, info) => {
   await expect(page.getByTestId("task-chat-queued-messages").getByText(A)).toHaveCount(0);
   await shot(page, info, "2-task-paused");
   fs.writeFileSync(info.outputPath("paused-message.txt"), await bubble(page, A).innerText());
+});
+
+/** A local server has no hosted computer, so the page never gets the receipt that a stopped run's computer ended: give it. */
+const computerEnded = (page: Page) => page.route(/\/api\/heartbeat-runs\/[^/]+$/, async (route) => {
+  const response = await route.fetch();
+  const run = await response.json();
+  if (run.status === "cancelled" && run.resultJson?.executionCancellation) run.resultJson.executionCancellation.state = "acknowledged";
+  await route.fulfill({ response, json: run });
+});
+const lineSendNow = (page: Page, text: string) => bubble(page, text).getByRole("button", { name: "Send now", exact: true });
+const sendNowInMenu = async (page: Page, text: string) => {
+  await bubble(page, text).getByRole("button", { name: "Message actions" }).click();
+  const offered = await page.getByRole("menuitem", { name: "Send now" }).count();
+  await page.keyboard.press("Escape");
+  return offered;
+};
+/** Two messages sent with Queue while a reply works, then Stop, until the page can deliver them. */
+async function stopWithTwoWaiting(page: Page, request: APIRequestContext, info: TestInfo) {
+  const chat = await openChat(page, request, info);
+  const id = await startReply(page, request, info, chat);
+  await send(page, info, "A", A, { queue: true });
+  await serverHas(request, id, A);
+  await send(page, info, "B", B, { queue: true });
+  await serverHas(request, id, B);
+  await computerEnded(page);
+  await page.getByRole("button", { name: "Stop", exact: true }).first().click();
+  await expect(page.getByText(/^Stopped after/).first()).toBeVisible({ timeout: 30_000 });
+  // The menu offers the delivery once the page has that receipt, on a build with or without the button on the line.
+  await expect.poll(() => sendNowInMenu(page, A), { timeout: 60_000 }).toBe(1);
+  return id;
+}
+
+test("after Stop nothing is said to be on its way, and Send now on the next message works at the first press", async ({ page, request }, info) => {
+  const id = await stopWithTwoWaiting(page, request, info);
+  await expect.soft(page.getByText("Message on its way")).toHaveCount(0);
+  await expect.soft(page.getByTestId("task-chat-composer-stop")).toHaveCount(0);
+  await expect.soft(page.getByTestId("task-chat-composer-send")).toBeVisible();
+  await expect.soft(lineSendNow(page, A), "the next message offers Send now on its line").toBeVisible();
+  await expect.soft(lineSendNow(page, B)).toHaveCount(0);
+  await shot(page, info, "1-stopped");
+  const turns = turnsHeld();
+  if (await lineSendNow(page, A).count()) await lineSendNow(page, A).click();
+  else await chooseInMenu(page, A, "Send now");
+  const failure = bubble(page, A).getByRole("alert");
+  await expect.poll(async () => turnsHeld() > turns || await failure.count() > 0, { timeout: 60_000 }).toBe(true);
+  await shot(page, info, "2-first-press");
+  await expect(failure, "the first press does not fail").toHaveCount(0);
+  expect(turnsHeld(), "the first press sends").toBe(turns + 1);
+  await expect.poll(async () => (await queued(request, id)).entries.map(entry => entry.comment.body), { timeout: 30_000 }).toEqual([B]);
+  await say(page, "Note: reading the one sent now.");
+  await expect(bubble(page, B)).toContainText("Queued");
+  await expect(lineSendNow(page, B)).toHaveCount(0);
+  await shot(page, info, "3-sent");
+  await finishAll(page, request, id);
+  await everyFrame(page, info, ["first", "A", "B"]);
+  const order = await finalOrder(page);
+  before(order, "A", "Answer 2");
+  before(order, "Answer 2", "B");
+});
+
+test("Send now sends nothing when the message was edited or deleted elsewhere, or a reply has started @once", async ({ page, request }, info) => {
+  // This page can miss what happens elsewhere: once `deaf`, its live connection brings it nothing.
+  let deaf = false;
+  await page.routeWebSocket(/\/events\/ws/, socket => {
+    const server = socket.connectToServer();
+    server.onMessage(message => { if (!deaf) socket.send(message); });
+  });
+  const id = await stopWithTwoWaiting(page, request, info);
+  const turns = turnsHeld();
+  const failure = (text: string) => bubble(page, text).getByRole("alert");
+  const bodies = async () => (await queued(request, id)).entries.map(entry => entry.comment.body);
+  const waiting = async () => (await queued(request, id)).entries[0]!.comment;
+
+  deaf = true;
+  let queue = await queued(request, id);
+  const edited = `${A} And the names.`;
+  await json(await request.patch(`/api/issues/${id}/queued-comments/${(await waiting()).id}`,
+    { data: { body: edited, queueId: queue.queueId, revision: queue.revision } }));
+  await expect(bubble(page, A)).not.toContainText("And the names.");
+  await lineSendNow(page, A).click();
+  await expect(failure(A)).toContainText("The queue changed in another session.");
+  await expect(bubble(page, A)).toContainText("And the names.");
+  expect(turnsHeld()).toBe(turns);
+  expect(await bodies()).toEqual([edited, B]);
+  await shot(page, info, "1-edited-elsewhere");
+
+  deaf = false;
+  await page.reload();
+  await expect(lineSendNow(page, A)).toBeVisible({ timeout: 60_000 });
+  deaf = true;
+  queue = await queued(request, id);
+  await json(await request.delete(`/api/issues/${id}/queued-comments/${(await waiting()).id}`,
+    { data: { queueId: queue.queueId, revision: queue.revision } }));
+  await lineSendNow(page, A).click();
+  await expect(page.getByText("Send now did nothing").first()).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator("[data-thread-anchor]").filter({ hasText: A })).toHaveCount(0);
+  expect(turnsHeld(), "the one behind it is not sent").toBe(turns);
+  expect(await bodies()).toEqual([B]);
+  await shot(page, info, "2-deleted-elsewhere");
+
+  deaf = false;
+  await page.reload();
+  await expect(lineSendNow(page, B)).toBeVisible({ timeout: 60_000 });
+  deaf = true;
+  queue = await queued(request, id);
+  await json(await request.post(`/api/issues/${id}/queued-comments/interrupt`,
+    { data: { queueId: queue.queueId, revision: queue.revision, targetRunId: null } }));
+  await expect.poll(turnsHeld, { timeout: 60_000 }).toBe(turns + 1);
+  await lineSendNow(page, B).click();
+  await expect(page.getByText("Send now did nothing").first()).toBeVisible({ timeout: 30_000 });
+  await expect(lineSendNow(page, B)).toHaveCount(0);
+  await shot(page, info, "3-reply-started");
+  deaf = false;
+  await page.reload();
+  await finishAll(page, request, id);
+  expect(turnsHeld(), "one press elsewhere, one reply").toBe(turns + 1);
+});
+
+// Delete removes a stored message, so it is checked against the server's own records. The same cases run on a build
+// that still has the tray, where the control is the row's trash.
+/** The control that deletes this waiting message, or null when the page offers none. */
+async function deleteControl(page: Page, text: string) {
+  const menu = bubble(page, text).getByRole("button", { name: "Message actions" });
+  if (await menu.count()) {
+    await menu.click();
+    return page.getByRole("menuitem", { name: "Delete" });
+  }
+  const trash = page.locator('[data-testid^="task-chat-queued-message-"]').filter({ hasText: text })
+    .locator('[data-testid^="task-chat-queued-discard-"]');
+  return await trash.count() ? trash : null;
+}
+/** Tries to delete the message as a person would, and says what the page offered. */
+async function tryDelete(page: Page, text: string) {
+  const control = await deleteControl(page, text);
+  if (!control) return "none offered";
+  const state = await control.isDisabled() ? "disabled" : "enabled";
+  // Force only past a disabled control: an open menu may still be moving into place.
+  await control.click({ force: state === "disabled" });
+  await page.keyboard.press("Escape");
+  // Whatever the press started has been sent once the page has painted again.
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  return state;
+}
+/** Every delete the page asks the server for. */
+function deletesAsked(page: Page) {
+  const asked: string[] = [];
+  page.on("request", sent => { if (sent.method() === "DELETE" && /\/(queued-)?comments\//.test(sent.url())) asked.push(new URL(sent.url()).pathname); });
+  return asked;
+}
+/** The person's messages the server still stores. */
+const stored = async (request: APIRequestContext, issueId: string) => (await comments(request, issueId) as Array<Comment & { deletedAt?: string | null }>)
+  .filter(comment => !comment.authorAgentId && !comment.deletedAt).map(comment => comment.body)
+  .filter(body => [A, B, C].includes(body)).sort();
+const liveRunId = async (request: APIRequestContext, issueId: string) =>
+  (await json(await request.get(`/api/issues/${issueId}/live-runs`)) as Array<{ id: string }>)[0]!.id;
+const runRecord = async (request: APIRequestContext, runId: string) => {
+  const response = await request.get(`/api/heartbeat-runs/${runId}`);
+  return response.ok() ? `stored, ${(await response.json()).status}` : `missing (${response.status()})`;
+};
+const proof = (name: string, facts: Record<string, unknown>) => console.log(`PROOF ${name}: ${JSON.stringify(facts)}`);
+async function withWaiting(page: Page, request: APIRequestContext, info: TestInfo, texts: Array<[string, string]>) {
+  const chat = await openChat(page, request, info);
+  const id = await startReply(page, request, info, chat);
+  for (const [key, text] of texts) {
+    await send(page, info, key, text, { queue: true });
+    await serverHas(request, id, text);
+  }
+  return { id, run: await liveRunId(request, id) };
+}
+
+test("Delete while a Stop is pending deletes nothing @once", async ({ page, request }, info) => {
+  const { id, run } = await withWaiting(page, request, info, [["A", A], ["B", B]]);
+  const asked = deletesAsked(page);
+  let release!: () => void;
+  const held = new Promise<void>(done => { release = done; });
+  await page.route("**/api/heartbeat-runs/*/cancel", async route => { await held; await route.continue(); });
+  const stopAsked = page.waitForRequest("**/api/heartbeat-runs/*/cancel");
+  await page.getByRole("button", { name: "Stop", exact: true }).first().click();
+  await stopAsked;
+  const offered = await tryDelete(page, A);
+  await shot(page, info, "stop-pending");
+  const facts = { offered, deletesAsked: asked.length, stored: await stored(request, id), run: await runRecord(request, run) };
+  release();
+  await expect(page.getByText(/^Stopped after/).first()).toBeVisible({ timeout: 30_000 });
+  const after = { stored: await stored(request, id), run: await runRecord(request, run) };
+  proof("stop pending", { ...facts, afterStop: after });
+  expect.soft(facts.deletesAsked, "no delete is asked").toBe(0);
+  expect.soft(after.stored).toEqual([A, B].sort());
+  expect(after.run).toMatch(/^stored, /);
+});
+
+test("Delete in a paused chat deletes nothing @once", async ({ page, request }, info) => {
+  const { id, run } = await withWaiting(page, request, info, [["A", A], ["B", B]]);
+  const asked = deletesAsked(page);
+  // The page learns of the pause before it has read the queue again: it still holds the waiting messages.
+  await page.route("**/api/issues/*/queued-comments", route => route.request().method() === "GET" ? undefined : route.continue());
+  await json(await request.post(`/api/issues/${id}/tree-holds`, { data: { mode: "pause" } }));
+  await expect(page.getByText("Task is paused.").first()).toBeVisible({ timeout: 60_000 });
+  await expect.poll(async () => (await json(await request.get(`/api/issues/${id}/live-runs`)) as unknown[]).length, { timeout: 60_000 }).toBe(0);
+  const offered = await tryDelete(page, A);
+  await shot(page, info, "paused");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await page.reload();
+  await expect(page.getByText("Task is paused.").first()).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(A).first()).toBeVisible({ timeout: 30_000 });
+  const afterReload = await tryDelete(page, A);
+  const facts = { offered, afterReload, deletesAsked: asked.length, stored: await stored(request, id), run: await runRecord(request, run) };
+  proof("paused", facts);
+  expect.soft(facts.deletesAsked, "no delete is asked").toBe(0);
+  expect.soft(facts.stored).toEqual([A, B].sort());
+  expect(facts.run).toMatch(/^stored, /);
+});
+
+test("of two deletes used at once one is made and the other is refused @once", async ({ page, request }, info) => {
+  const { id, run } = await withWaiting(page, request, info, [["A", A], ["B", B], ["C", C]]);
+  const asked = deletesAsked(page);
+  let release!: () => void;
+  const held = new Promise<void>(done => { release = done; });
+  await page.route("**/api/issues/*/queued-comments/*", async route => {
+    if (route.request().method() === "DELETE") await held;
+    await route.continue();
+  });
+  const first = await tryDelete(page, B);
+  const second = await tryDelete(page, A);
+  await shot(page, info, "two-at-once");
+  const sent = asked.length;
+  release();
+  await expect.poll(() => stored(request, id), { timeout: 30_000 }).not.toContain(B);
+  const facts = { first, second, deletesAsked: sent, stored: await stored(request, id), run: await runRecord(request, run) };
+  proof("two at once", facts);
+  expect.soft(facts.deletesAsked, "one delete is asked").toBe(1);
+  expect.soft(facts.stored).toEqual([A, C].sort());
+  expect(facts.run).toMatch(/^stored, /);
+});
+
+test("Delete removes only the message chosen @once", async ({ page, request }, info) => {
+  const { id, run } = await withWaiting(page, request, info, [["A", A], ["B", B], ["C", C]]);
+  const before = await stored(request, id);
+  const asked = deletesAsked(page);
+  const offered = await tryDelete(page, B);
+  await expect.poll(() => stored(request, id), { timeout: 30_000 }).not.toContain(B);
+  const facts = { offered, deletesAsked: asked.length, before, stored: await stored(request, id), run: await runRecord(request, run) };
+  proof("normal delete", facts);
+  expect.soft(facts.deletesAsked).toBe(1);
+  expect.soft(facts.stored).toEqual([A, C].sort());
+  expect(facts.run).toMatch(/^stored, /);
+});
+
+/** The given messages as the page draws them, from the top. */
+const drawnOrder = (page: Page, texts: string[]) => page.evaluate(all => all.map(text => ({ text, top: [...document.querySelectorAll("[data-thread-anchor]")]
+  .find(row => row.textContent?.includes(text))?.getBoundingClientRect().top ?? Infinity })).sort((left, right) => left.top - right.top)
+  .map(row => row.text), texts);
+
+test("only the next message can interrupt, and the others keep waiting in their order while it goes @once", async ({ page, request }, info) => {
+  // A chat whose provider offers no steering: the page is told so on each queue read. The press itself is real.
+  await page.route("**/api/issues/*/queued-comments", async route => {
+    if (route.request().method() !== "GET") return route.continue();
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), steeringDisposition: "unsupported" } });
+  });
+  const { id } = await withWaiting(page, request, info, [["A", A], ["B", B], ["C", C]]);
+  // The order is changed elsewhere to the reverse of the sending order.
+  const queue = await queued(request, id);
+  await json(await request.put(`/api/issues/${id}/queued-comments/order`, { data: { queueId: queue.queueId, revision: queue.revision,
+    orderedCommentIds: queue.entries.map(entry => entry.comment.id).reverse() } }));
+  await page.reload();
+  await expect.poll(() => drawnOrder(page, [A, B, C]), { timeout: 60_000 }).toEqual([C, B, A]);
+  const offers: number[] = [];
+  for (const text of [C, B, A]) {
+    await bubble(page, text).getByRole("button", { name: "Message actions" }).click();
+    offers.push(await page.getByRole("menuitem", { name: "Interrupt and send now" }).count());
+    await page.keyboard.press("Escape");
+  }
+  expect.soft(offers, "only the next message offers Interrupt and send now").toEqual([1, 0, 0]);
+  const answered = page.waitForResponse("**/queued-comments/interrupt");
+  await chooseInMenu(page, C, "Interrupt and send now");
+  expect((await answered).status()).toBe(200);
+  const waits = async (when: string) => {
+    await expect.soft(bubble(page, B), `${when}: the second still waits`).toContainText(/Queued|Waiting for agent/);
+    await expect.soft(bubble(page, A), `${when}: the third still waits`).toContainText(/Queued|Waiting for agent/);
+    await expect.configure({ soft: true }).poll(() => drawnOrder(page, [A, B, C]), { message: `${when}: the order stays` }).toEqual([C, B, A]);
+  };
+  await waits("while it goes");
+  await shot(page, info, "1-handover");
+  console.log(`HANDOVER ${JSON.stringify(await queued(request, id).then(q => ({ state: q.state, wait: q.executionWait?.reason, next: q.entries.map(entry => entry.comment.body), turns: turnsHeld() })))}`);
+  await page.reload();
+  await expect(bubble(page, A)).toBeVisible({ timeout: 60_000 });
+  await waits("after a reload");
+  await shot(page, info, "2-reloaded");
 });

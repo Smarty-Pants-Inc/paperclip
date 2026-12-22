@@ -71,7 +71,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 
 import { HELD_BY_RECOVERY_REASONS, isRequestHeld, retryInstructionText, statusSentences, unshownStatusText, useTaskChatStatus } from "./TaskChatStatusContext";
-import type { TaskChatQueuedMessageState } from "./queued-message-state";
+import type { TaskChatQueueControls, TaskChatQueuedMessageState } from "./queued-message-state";
 
 type QueueAction = "steer" | "interrupt" | "discard" | null;
 
@@ -244,6 +244,8 @@ export interface TaskChatQueuedMessagesProps {
   conversationMode?: boolean;
   /** In a chat, what the session's own message shows for an entry it draws instead of this strip. */
   onMessageStates?: (states: ReadonlyMap<string, TaskChatQueuedMessageState>) => void;
+  /** In a chat, the queue's actions for those messages; null when the strip leaves the page. */
+  onControls?: (controls: TaskChatQueueControls | null) => void;
   /** A generic deferred-wake reason alone does not establish recovery. */
   executionRecoveryPending?: boolean;
   /** The thread binds the hold to its latest request, not an older queued input. */
@@ -567,6 +569,7 @@ export function TaskChatQueuedMessages(props: TaskChatQueuedMessagesProps) {
       key="pending"
       queue={props.queue.pendingQueue}
       onMessageStates={undefined}
+      onControls={undefined}
       onInterrupt={undefined}
       autoSteerDelayMs={null}
     /> : null}
@@ -577,6 +580,7 @@ function TaskChatQueuedMessageQueue({
   stopPending,
   conversationMode,
   onMessageStates,
+  onControls,
   executionRecoveryPending = true,
   heldRequest = true,
   queue,
@@ -632,6 +636,8 @@ function TaskChatQueuedMessageQueue({
     action: Exclude<QueueAction, null>;
   } | null>(null);
   const [reordering, setReordering] = useState(false);
+  // Set at once, so no second change starts before the first one is on the page.
+  const changing = useRef(false);
   const [announcement, setAnnouncement] = useState("");
   const [visibleError, setVisibleError] = useState<VisibleQueueError | null>(null);
   // One failed attempt per message revision, never a single last-error slot.
@@ -812,11 +818,17 @@ function TaskChatQueuedMessageQueue({
     action: Exclude<QueueAction, null>,
     automatic = false,
     expectedKey?: string,
+    // Asked on a message the session draws: the caller says there why it failed.
+    fromSession = false,
   ) {
-    const actionQueue = latestQueue.current;
+    let actionQueue = latestQueue.current;
+    // A message still waiting for the server's receipt can only be discarded, from the queue that holds it.
+    if (action === "discard" && actionQueue.pendingQueue?.entries.some(entry => entry.comment.id === commentId))
+      actionQueue = actionQueue.pendingQueue;
     const actionEntry = actionQueue.entries.find(entry => entry.comment.id === commentId);
     const attemptKey = actionEntry ? queuedMessageAutoSteerKey(actionEntry) : null;
     if (
+      changing.current ||
       pending ||
       reordering ||
       stopPending ||
@@ -826,10 +838,11 @@ function TaskChatQueuedMessageQueue({
     ) {
       return;
     }
-    const deliveredIds = action === "interrupt"
+    const deliveredIds = action === "interrupt" && !fromSession
       ? entries.map((entry) => entry.comment.id)
       : [];
     // Pending is not delivered. Keep deliberate waits until the response.
+    changing.current = true;
     setPending({ commentId, action });
     setVisibleError(null); setDeferredStatus(null);
     setAnnouncement(
@@ -889,6 +902,7 @@ function TaskChatQueuedMessageQueue({
         ));
       }
       setAnnouncement("");
+      if (fromSession) throw error;
       const code = queueActionErrorCode(error);
       if (action === "steer" && code === "queued_comment_order_mismatch") {
         // The thread may own this bubble, but the queue still explains its ordering hold.
@@ -925,9 +939,45 @@ function TaskChatQueuedMessageQueue({
         });
       }
     } finally {
+      changing.current = false;
       setPending(null);
     }
   }
+
+  async function moveFromSession(orderedCommentIds: string[]) {
+    const actionQueue = latestQueue.current;
+    if (changing.current || pending || reordering || stopPending || !actionQueue.queueId) return;
+    changing.current = true;
+    setReordering(true);
+    setVisibleError(null);
+    const moved = new Set(orderedCommentIds);
+    let place = 0;
+    try {
+      await onReorder(actionQueue.entries.map(entry => moved.has(entry.comment.id)
+        ? orderedCommentIds[place++]! : entry.comment.id), actionQueue.revision);
+    } finally {
+      changing.current = false;
+      setReordering(false);
+    }
+  }
+
+  const sessionActions = useRef({ runRowAction, moveFromSession, edit: (_commentId: string) => {} });
+  sessionActions.current = { runRowAction, moveFromSession,
+    edit: commentId => { if (!changing.current && !stopPending) onEdit(commentId); } };
+  const blocked = Boolean(pending || reordering || stopPending);
+  useLayoutEffect(() => {
+    const run = (commentId: string, action: Exclude<QueueAction, null>) =>
+      sessionActions.current.runRowAction(commentId, action, false, undefined, true);
+    onControls?.({
+      blocked,
+      steer: commentId => run(commentId, "steer"),
+      interrupt: commentId => run(commentId, "interrupt"),
+      discard: commentId => run(commentId, "discard"),
+      move: order => sessionActions.current.moveFromSession(order),
+      edit: commentId => sessionActions.current.edit(commentId),
+    });
+  }, [blocked, onControls]);
+  useLayoutEffect(() => () => onControls?.(null), [onControls]);
 
   // Explain a server hold once for the whole strip, including receipt-backed waits.
   const held = isRequestHeld(queue);
