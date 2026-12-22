@@ -1,3 +1,4 @@
+import { readSetupWait } from "./setup-wait.fork.js";
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
@@ -1941,6 +1942,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
           const sourceIssue = getRecoveryIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
+          // Fork: a task that waits for a computer goes on by itself. It needs a person only once Paperclip stops trying.
+          const setupWait = readSetupWait(recovery.evidence);
+          if (setupWait && !setupWait.stoppedAt) continue;
           const isChat = sourceIssue.conversationAgentId != null;
           const chatPersonActionable = isChat
             && isPersonActionableChatRecovery(recovery.cause, recovery.evidence);
