@@ -323,6 +323,8 @@ export {
 } from "./environment-driver-traits.js";
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
+import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
+import { replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -3843,6 +3845,8 @@ function createSandboxEnvironmentDriver(
     lease: EnvironmentLease;
     failureReason: string;
     ownedCleanupAttemptId?: string;
+    /** Fork: this call is made by whileReplacedSandboxUnused. */
+    unused?: true;
   }): Promise<EnvironmentLease | null> {
     // Fork: another server can mark the box after the caller read it. Its marker counts, not only the caller's copy.
     const [stored] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
@@ -3862,8 +3866,11 @@ function createSandboxEnvironmentDriver(
           else false end`,
         sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attempt}`,
         sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
-        sql`not (${environmentLeases.metadata} ? 'sandboxStopAndRetain')`));
+        sql`not (${environmentLeases.metadata} ? 'sandboxStopAndRetain')`,
+        sql`not ${replacedSandboxInUseSql()}`));
       if (!owned) return null;
+      // Fork: another lease or the box's own run can begin to use it even now. Ask under the lock that a new lease takes.
+      if (!input.unused) return (await whileReplacedSandboxUnused(db, input.lease, () => destroyReusableSandboxLease({ ...input, unused: true })))?.result ?? null;
     }
     if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
     if (await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
@@ -4790,7 +4797,8 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   // Decide on the current row: a warm close just before this destroy may have stamped a backup.
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
-  if (!row || !(await warmSessionBackupOwed(db, row))) return false;
+  // Fork: a replaced sandbox is kept, stopped, also when its last save is older than its last turn.
+  if (!row || !(await warmSessionBackupOwed(db, row) || await replacedSandboxUnsaved(db, row))) return false;
   // The stop is written only while the run holding the lease is not live again,
   // in the same statement, as the destroy claim checks it.
   const runNotLive = sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
@@ -5536,6 +5544,13 @@ export function environmentRuntimeService(
         throw new Error(
           `Environment driver "${driver.driver}" does not support orphan sandbox teardown.`,
         );
+      }
+      // Fork: a replaced sandbox is not stopped under its own run, when that goes on in it, nor under a new lease.
+      const stop = input.lease.metadata?.sandboxStopAndRetain as { priorStop?: unknown } | undefined;
+      if (stop && !stop.priorStop && !hasNativeWorkspaceExportResume(input.lease) && reusableSandboxRetired(input.lease)) {
+        const stopped = await whileReplacedSandboxUnused(db, input.lease, () => driver.retryPendingSandboxTeardown!(input));
+        if (!stopped) throw new Error("Replaced sandbox is in use again; it is not stopped now.");
+        return stopped.result;
       }
       return await driver.retryPendingSandboxTeardown(input);
     },

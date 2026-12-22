@@ -1,6 +1,6 @@
 // Fork: a late cleanup receipt must not make a replaced allocation the task's next sandbox.
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, expect } from "vitest";
@@ -48,7 +48,8 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
   afterAll(async () => { await manager.stopAll(); });
 
   realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy", "rollback", "stale metadata", "active owner", "claimed stop", "prior keep", "failed", "expired", "other task",
-    "held files", "owner ends", "keep during cleanup"] as const)("next message: %s", async mode => {
+    "held files", "owner ends", "keep during cleanup", "turn after save", "turn after the run's end", "no save", "lease taken, saved", "lease taken, unsaved", "run back, saved", "run back, unsaved",
+    "two servers", "in use at the last moment, saved", "in use at the last moment, unsaved"] as const)("next message: %s", async mode => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const db = createDb(fixture.current.temporary.connectionString);
     const svc = environmentService(db);
@@ -71,7 +72,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
         contextSnapshot: { issueId, wakeReason: "issue_commented" } });
       const { lease } = await runtime.acquireRunLease({ companyId, agentId, issueId, heartbeatRunId: runId,
         environment: environment as unknown as Environment, adapterType: "paperclip_runner",
-        warmRunnerIdleTimeoutMs: ["destroy", "held files", "owner ends", "keep during cleanup"].includes(mode) ? undefined : 60_000,
+        warmRunnerIdleTimeoutMs: ["destroy", "held files", "owner ends", "keep during cleanup", "no save"].includes(mode) ? undefined : 60_000,
         persistedExecutionWorkspace: { id: workspaceId, mode: "isolated_workspace" } });
       return lease;
     };
@@ -118,7 +119,16 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
       await mkdir(join(backupRoot, "runner"), { recursive: true });
       await mkdir(join(backupRoot, "codex-home"), { recursive: true });
       await writeFile(join(backupRoot, "runner", "runner-state.json"), "{}");
-      const completedAt = new Date(Date.now() - 60_000).toISOString();
+      // A replaced box is destroyed only when its session was saved after the last turn. Then nothing is lost with it.
+      const saved = ["destroy", "held files", "owner ends", "keep during cleanup", "failed", "lease taken, saved", "run back, saved", "two servers", "in use at the last moment, saved"].includes(mode);
+      if (mode === "turn after save") {
+        // The session was saved while its run went on. The run's next turn is only in the box.
+        await db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
+      }
+      // Its last turn is in the run's events, but the run's end was saved earlier.
+      if (mode === "turn after the run's end") await db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 180_000), finishedAt: new Date(Date.now() - 120_000) })
+        .where(eq(heartbeatRuns.id, old.heartbeatRunId!));
+      const completedAt = new Date(Date.now() + (saved ? 1_000 : -60_000)).toISOString();
       const backup = buildNativeHarnessBackupManifest({ backupRoot, runnerInstanceId, completedAt,
         sourceProviderLeaseId: old.providerLeaseId!, providerSessionIdentity: { providerSessionId: "earlier", providerBackendSessionId: "prior" },
         execution: { binding: { companyId, agentId, runId: old.heartbeatRunId, issueId, executionWorkspaceId: workspaceId },
@@ -265,10 +275,108 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
           const listed = async () => (await db.select({ id: environmentLeases.id }).from(environmentLeases)
             .where(and(scope(old.id), releasableRetainedOrphanCondition()))).length;
           expect(await listed()).toBe(1);
+          // Without a save from after its run's end it stays, stopped.
+          const unsaved = await row(old.id);
+          await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{nativeHarnessBackup,completedAt}',
+            ${JSON.stringify(new Date(Date.now() - 60_000).toISOString())}::jsonb)` }).where(scope(old.id));
+          expect(await listed()).toBe(0);
+          await db.update(environmentLeases).set({ metadata: unsaved.metadata }).where(scope(old.id));
           await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata}
             #- '{reusableSandboxKeptAfterReplacement,disposition}'` }).where(scope(old.id));
           expect(await listed()).toBe(0);
         }
+        return;
+      }
+      const box = async () => {
+        const { state, destroyCalls } = JSON.parse(await readFile(join(runtimeRoot, `${old.providerLeaseId}.json`), "utf8")) as Record<string, unknown>;
+        return { state, destroyCalls };
+      };
+      if (mode.startsWith("turn after") || mode === "no save") {
+        for (let sweep = 0; sweep < 3; sweep += 1) await heartbeat.sweepPendingCleanupLeases();
+        // Stopped, with its disk: a stop can be taken back. It does not run on, and it is not tried for ever.
+        expect(await box()).toEqual({ state: "stopped", destroyCalls: 0 });
+        expect(await row(old.id)).toMatchObject({ status: "released", cleanupStatus: "success",
+          metadata: { remoteExecutionTermination: { state: "stopped" }, reusableSandboxKeptAfterReplacement: { disposition: "retire" } } });
+        expect((await row(living.id)).status).toBe("active");
+        return;
+      }
+      if (mode === "two servers") {
+        const second = heartbeatService(createDb(fixture.current.temporary.connectionString), { environmentRuntime: runtime, pluginWorkerManager: manager });
+        await Promise.all([heartbeat.sweepPendingCleanupLeases(), second.sweepPendingCleanupLeases()]);
+        expect(await box()).toEqual({ state: "destroyed", destroyCalls: 1 });
+        expect(await row(old.id)).toMatchObject({ status: "expired", cleanupStatus: "success" });
+        return;
+      }
+      if (mode.startsWith("in use at the last moment")) {
+        // The use begins after the cleanup claimed the box and looked: only the question right before the provider call is left.
+        const unsaved = mode.endsWith("unsaved"), attemptId = randomUUID(), runScope = eq(heartbeatRuns.id, old.heartbeatRunId!);
+        if (unsaved) await heartbeat.sweepPendingCleanupLeases();
+        await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ pendingCleanupAttemptId: attemptId,
+          pendingCleanupInFlight: true, pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` }).where(scope(old.id));
+        // The database ends a transaction that is idle for a second. The provider call below takes longer.
+        const database = sql.identifier(new URL(fixture.current.temporary.connectionString).pathname.slice(1));
+        await db.execute(sql`alter database ${database} set idle_in_transaction_session_timeout = '1s'`);
+        const limited = environmentRuntimeService(createDb(fixture.current.temporary.connectionString), { pluginWorkerManager: manager });
+        const takeDown = async () => {
+          const lease = (await svc.getLeaseById(old.id))!, place = environment as unknown as Environment;
+          return unsaved ? limited.retryPendingSandboxTeardown({ environment: place, lease })
+            : limited.destroyRunLease({ environment: place, lease, ownedCleanupAttemptId: attemptId });
+        };
+        await db.update(heartbeatRuns).set({ status: "running" }).where(runScope);
+        if (unsaved) await expect(takeDown()).rejects.toThrow("in use again");
+        else expect(await takeDown()).toBeNull();
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(runScope);
+        const other = await svc.acquireLease({ companyId, environmentId, executionWorkspaceId: workspaceId, issueId, heartbeatRunId: living.heartbeatRunId,
+          leasePolicy: "reuse_by_environment", provider: driverKey, providerLeaseId: old.providerLeaseId, metadata: { agentId } });
+        if (unsaved) await expect(takeDown()).rejects.toThrow("in use again");
+        else expect(await takeDown()).toBeNull();
+        expect(await box()).toEqual({ state: "active", destroyCalls: 0 });
+        await svc.releaseLease(other.id, "released", { cleanupStatus: "success" });
+        // The provider call takes its time. A new lease of the box that comes in the middle waits until it is over.
+        const hold = join(runtimeRoot, `${old.providerLeaseId}.hold`);
+        await writeFile(hold, "");
+        const down = takeDown();
+        await waitForCondition("the provider is taking the box down", async () => (await box()).state === "going down");
+        const late = svc.acquireLease({ companyId, environmentId, executionWorkspaceId: workspaceId, issueId, heartbeatRunId: living.heartbeatRunId,
+          leasePolicy: "reuse_by_environment", provider: driverKey, providerLeaseId: old.providerLeaseId, metadata: { agentId } });
+        await waitForCondition("the new lease still waits after the database's limit", async () => Boolean((await db.execute(sql`select 1 from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock' and query like '%pg_advisory_xact_lock%'
+            and query_start < clock_timestamp() - interval '1500 milliseconds'`))[0]));
+        await db.execute(sql`alter database ${database} reset idle_in_transaction_session_timeout`);
+        expect(await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(eq(environmentLeases.providerLeaseId, old.providerLeaseId!),
+          eq(environmentLeases.status, "active")))).toEqual([]);
+        await rm(hold);
+        expect(await down).toMatchObject(unsaved ? { state: "stopped" } : { status: "expired" });
+        await late;
+        expect(await box()).toEqual(unsaved ? { state: "stopped", destroyCalls: 0 } : { state: "destroyed", destroyCalls: 1 });
+        return;
+      }
+      if (mode.startsWith("lease taken") || mode.startsWith("run back")) {
+        // The box waits for its cleanup. Before that runs, another lease takes the same box, or the box's own run goes on.
+        const down = mode.endsWith(" saved") ? { state: "destroyed", destroyCalls: 1 } : { state: "stopped", destroyCalls: 0 };
+        if (mode.endsWith("unsaved")) {
+          // The stop is already decided and only has to be sent.
+          await heartbeat.sweepPendingCleanupLeases();
+          expect((await row(old.id)).metadata).toHaveProperty("sandboxStopAndRetain");
+        }
+        let release: () => Promise<unknown>;
+        if (mode.startsWith("lease taken")) {
+          const runId = randomUUID();
+          await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, invocationSource: "automation", status: "running", startedAt: new Date() });
+          const other = await svc.acquireLease({ companyId, environmentId, executionWorkspaceId: workspaceId, issueId, heartbeatRunId: runId,
+            leasePolicy: "reuse_by_environment", provider: driverKey, providerLeaseId: old.providerLeaseId, metadata: { agentId } });
+          release = () => svc.releaseLease(other.id, "released", { cleanupStatus: "success" });
+        } else {
+          await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
+          release = () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(Date.now() - 1_000) }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
+        }
+        for (let sweep = 0; sweep < 3; sweep += 1) await heartbeat.sweepPendingCleanupLeases();
+        expect(await box(), "the box that is in use").toEqual({ state: "active", destroyCalls: 0 });
+        // Its use ends, and nothing else will take it down.
+        await release();
+        for (let sweep = 0; sweep < 3; sweep += 1) await heartbeat.sweepPendingCleanupLeases();
+        expect(await box(), "the box that nobody uses any more").toEqual(down);
+        expect((await row(living.id)).status).toBe("active");
         return;
       }
       thread = await start(living);
