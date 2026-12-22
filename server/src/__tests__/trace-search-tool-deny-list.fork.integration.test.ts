@@ -307,9 +307,13 @@ function createLocalS3() {
   return { server, objects, requests, stall };
 }
 
-/** Local STS HTTP edge: answers AssumeRole with made-up temporary query-role credentials. */
+/**
+ * Local STS HTTP edge: answers AssumeRole with made-up temporary query-role credentials.
+ * `stall.at` makes it take the request and say nothing, or send half its answer and then nothing.
+ */
 function createLocalSts() {
   const assumeRoles: Array<{ roleArn: string; roleSessionName: string }> = [];
+  const stall = { at: null as "answer" | "body" | null, open: 0, started: 0 };
   const server = createServer(async (request, response) => {
     const raw = await readBody(request);
     const form = new URLSearchParams(raw.toString("utf8"));
@@ -318,6 +322,16 @@ function createLocalSts() {
     if (request.method !== "POST" || form.get("Action") !== "AssumeRole" || !roleArn || !roleSessionName) {
       response.writeHead(400, { "content-type": "text/xml" });
       response.end("<ErrorResponse><Error><Code>InvalidParameterValue</Code><Message>bad request</Message></Error></ErrorResponse>");
+      return;
+    }
+    if (stall.at) {
+      stall.started += 1;
+      stall.open += 1;
+      response.on("close", () => { stall.open -= 1; });
+      if (stall.at === "body") {
+        response.writeHead(200, { "content-type": "text/xml", "content-length": "4096" });
+        response.write("<AssumeRoleResponse><AssumeRoleResult>");
+      }
       return;
     }
     assumeRoles.push({ roleArn, roleSessionName });
@@ -331,7 +345,7 @@ function createLocalSts() {
       + `<ResponseMetadata><RequestId>1</RequestId></ResponseMetadata></AssumeRoleResponse>`,
     );
   });
-  return { server, assumeRoles };
+  return { server, assumeRoles, stall };
 }
 
 describe("search_traces honors the company deny list and fails closed", () => {
@@ -499,6 +513,7 @@ describe("search_traces honors the company deny list and fails closed", () => {
     vectorStore.clear();
     vectorStore.queries.length = 0;
     objectStore.stall.on = false;
+    sts.stall.at = null;
     generalRequests.length = 0;
     objectStore.requests.length = 0;
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", QUERY_ROLE_ARN);
@@ -691,4 +706,31 @@ describe("search_traces honors the company deny list and fails closed", () => {
     objectStore.stall.on = false;
     expect((await search({ limit: 1 })).results?.map(hit => hit.entry_id)).toEqual([`${runs.unlisted}#2`]);
   }, 60_000);
+
+  // A role this process has not assumed yet, so the search has to ask for it first.
+  for (const [at, says] of [["answer", "never answers"], ["body", "stops half way through its answer"]] as const) {
+    it(`refuses when the role request ${says}, lets go of the connection, and asks again for the next search`, async () => {
+      await seed([listedPassage(), unlistedPassage()]);
+      await writeDenyObject(denyList([runs.listed]));
+      vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", `${QUERY_ROLE_ARN}-cold-${at}`);
+      sts.stall.at = at;
+      sts.stall.started = 0;
+      objectStore.requests.length = 0;
+      const started = Date.now();
+      const result = await search();
+      const ms = Date.now() - started;
+      expect.soft(result).toEqual({ outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." });
+      expect.soft(ms, "the refusal does not wait for the role").toBeLessThan(11_000);
+      expect.soft(sts.stall.started, "the role was asked for").toBeGreaterThan(0);
+      expect.soft(objectStore.requests, "no list read without the role").toEqual([]);
+      expect.soft(vectorStore.queries, "no search without the role").toEqual([]);
+      const closed = await expect.poll(() => sts.stall.open, { timeout: 3_000 }).toBe(0).then(() => true, () => false);
+      // The endpoint answers again: the next search does not wait on the old request.
+      sts.stall.at = null;
+      const again = await search({ limit: 1 });
+      console.log("stalled role", JSON.stringify({ at, ms, asked: sts.stall.started, open: sts.stall.open, result, again }));
+      expect.soft(closed, "its connection is closed").toBe(true);
+      expect(again.results?.map(hit => hit.entry_id)).toEqual([`${runs.unlisted}#2`]);
+    }, 60_000);
+  }
 });
