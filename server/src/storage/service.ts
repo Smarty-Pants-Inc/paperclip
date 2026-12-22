@@ -151,7 +151,8 @@ export function createStorageService(provider: StorageProvider): StorageService 
 
     async headObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
-      return cancellable(options?.signal, () => provider.headObject({ objectKey, signal: options?.signal }));
+      return cancellable(options?.signal, () => provider.headObject({ objectKey, signal: options?.signal,
+        ...(options?.singleAttempt ? { singleAttempt: true } : {}) }));
     },
 
     async deleteObject(companyId: string, objectKey: string, options) {
