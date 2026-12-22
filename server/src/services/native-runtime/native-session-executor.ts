@@ -1921,7 +1921,10 @@ function currentHandoverCapture(scope: string) {
   return capture;
 }
 
-function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession): void {
+/** Fork: how long a failed idle save waits until it is tried again, while the same idle Runner keeps its sandbox. */
+export const WARM_CHECKPOINT_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 300_000];
+
+function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession, retries = 0): void {
   const checkpoint = entry.checkpointWarm;
   if (!checkpoint) return;
   const runId = entry.runId;
@@ -1931,13 +1934,20 @@ function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession): voi
     && !entry.released && !executingRunnerdSessionScopes.has(scope);
   // Release runs inside execution; its existing settlement event marks the
   // first safe capture opportunity, without a poll or an admission wait.
+  let saved = false;
   const saving = Promise.resolve(warmNativeCheckpoints.get(scope)).then(() => settled).then(async () => {
-    if (isIdle()) await checkpoint(runId, isIdle);
+    if (isIdle()) saved = await checkpoint(runId, isIdle);
   }).catch(error => {
     logger.warn({ err: error, runId }, "warm runner checkpoint skipped");
   }).finally(() => {
     if (warmNativeCheckpoints.get(scope) === saving) warmNativeCheckpoints.delete(scope);
     if (entry.checkpointInFlight === saving) delete entry.checkpointInFlight;
+    // Fork: until this save succeeds the finished turn exists in the sandbox alone, for as long as the Runner stays idle.
+    // One refused download must not leave it so. A new turn, a close or a hand-over ends the row: it saves by itself.
+    const delay = WARM_CHECKPOINT_RETRY_DELAYS_MS[retries];
+    if (saved || delay === undefined || !isIdle()) return;
+    logger.info({ runId, attempt: retries + 1, delayMs: delay }, "warm runner checkpoint will be tried again");
+    setTimeout(() => { if (isIdle()) startWarmNativeCheckpoint(scope, entry, retries + 1); }, delay).unref();
   });
   warmNativeCheckpoints.set(scope, saving);
   entry.checkpointInFlight = saving;
