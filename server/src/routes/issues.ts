@@ -6081,6 +6081,16 @@ export function issueRoutes(
     );
   }
 
+  /** Fork: whether this agent already saved a comment on this task under its own request id. */
+  async function agentCommentAlreadySaved(req: Request, issue: { id: string; companyId: string }, clientRequestId?: string) {
+    if (req.actor.type !== "agent" || !req.actor.agentId || !clientRequestId) return false;
+    const saved = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+      eq(issueComments.authorAgentId, req.actor.agentId), eq(issueComments.clientRequestId, clientRequestId),
+    ));
+    return saved.length > 0;
+  }
+
   async function assertAgentIssueCommentAllowed(
     req: Request,
     res: Response,
@@ -15884,6 +15894,16 @@ export function issueRoutes(
         { allowVisibleIssueWrite: true },
       );
       if (!issueMutationAccess) return;
+      // Fork: a repeat of an agent's own keyed comment is answered with the first one. What that comment asked for
+      // (reopen, resume, a wake) was done then and is not done again.
+      let agentCommentRepeated = Boolean(req.body.comment)
+        && await agentCommentAlreadySaved(req, existing, req.body.commentClientRequestId);
+      if (agentCommentRepeated) {
+        delete req.body.reopen;
+        delete req.body.resume;
+      }
+      const agentRequest = req.actor.type === "agent" && req.body.commentClientRequestId
+        ? { agentRequest: { onRepeat: () => { agentCommentRepeated = true; } } } : {};
       if (req.body.comment && !(await assertBoardCommentNotPaused(req, res, existing))) return;
       const issueMutationAuthorizationReason =
         req.actor.type === "agent"
@@ -17367,7 +17387,8 @@ export function issueRoutes(
                   rawCommentSchemaBlocks !== undefined
                     ? { schemaBlocks: validatedPatchCommentSchemaBlocks }
                     : {}),
-                  clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
+                  clientRequestId: commentClientRequestId,
+                  ...agentRequest,
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
                   sourceTrust: transactionalCommentSourceTrust,
@@ -17639,6 +17660,7 @@ export function issueRoutes(
       }
       const reopened =
         commentBody &&
+        !agentCommentRepeated &&
         effectiveMoveToTodoRequested &&
         (isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers)) &&
         previous.status !== undefined &&
@@ -18026,7 +18048,8 @@ export function issueRoutes(
             rawCommentSchemaBlocks !== undefined
               ? { schemaBlocks: validatedPatchCommentSchemaBlocks }
               : {}),
-            clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
+            clientRequestId: commentClientRequestId,
+            ...agentRequest,
             mirrorToSlack: actor.actorType === "user",
             sourceTrust: await sourceTrustForActorWrite(issue, actor),
           },
@@ -18043,7 +18066,7 @@ export function issueRoutes(
           : await addCommentAndReceipt(db);
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
-        goalCommentSteered = await steerAutomaticGoalComment(issue, actor, comment);
+        goalCommentSteered = !agentCommentRepeated && await steerAutomaticGoalComment(issue, actor, comment);
         const commentReferenceSummaryAfter =
           await issueReferencesSvc.listIssueReferenceSummary(issue.id);
         const commentReferenceDiff =
@@ -18120,7 +18143,7 @@ export function issueRoutes(
           },
         });
 
-        const expiredInteractions = await issueThreadInteractionService(
+        const expiredInteractions = agentCommentRepeated ? [] : await issueThreadInteractionService(
           db,
         ).expireRequestConfirmationsSupersededByComment(issue, comment, {
           agentId: actor.agentId,
@@ -18381,6 +18404,7 @@ export function issueRoutes(
           if (
             assigneeId &&
             !assigneeChanged &&
+            !agentCommentRepeated &&
             !goalCommentSteered &&
             !claudeCodeBlocksCommentWake &&
             shouldWakeAssigneeForComment &&
@@ -21481,40 +21505,53 @@ export function issueRoutes(
         })
       )
         return;
-      if (req.actor.type === "board" && req.actor.userId && req.body.clientRequestId) {
-        const [accepted] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-          eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-          eq(issueComments.authorUserId, req.actor.userId), eq(issueComments.clientRequestId, req.body.clientRequestId),
-        ));
+      // Fork: an agent's repeat ends here too, before the reopen, interrupt and wake that its first request did.
+      let agentCommentRepeated = false;
+      const agentRequest = req.actor.type === "agent" && req.body.clientRequestId
+        ? { agentRequest: { onRepeat: () => { agentCommentRepeated = true; } } } : {};
+      const requestAuthor = req.actor.type === "agent"
+        ? req.actor.agentId ? { agentId: req.actor.agentId, runId: req.actor.runId,
+          onBehalfOfUserId: authenticatedActorResponsibleUserId(req) } : null
+        : req.actor.userId ? { userId: req.actor.userId } : null;
+      // Answers with the saved comment once its references and activity are written.
+      const answerRepeat = async (receipt: Awaited<ReturnType<typeof svc.addComment>>) => {
+        await completeIssueCommentReceipt(db, issueReferencesSvc, {
+          companyId: issue.companyId, issueId: issue.id, commentId: receipt.id,
+          activity: diff => ({
+            companyId: issue.companyId,
+            ...(requestAuthor?.agentId ? { actorType: "agent" as const, actorId: requestAuthor.agentId, agentId: requestAuthor.agentId }
+              : { actorType: "user" as const, actorId: requestAuthor!.userId! }),
+            runId: receipt.createdByRunId,
+            responsibleUserIdOverride: receipt.onBehalfOfUserId ?? requestAuthor?.userId ?? null,
+            action: "issue.comment_added", entityType: "issue", entityId: issue.id,
+            details: {
+              commentId: receipt.id, bodySnippet: receipt.body.slice(0, 120),
+              identifier: issue.identifier, issueTitle: issue.title,
+              authorizationReason: commentAuthorizationReason, source: "comment_receipt_recovery",
+              ...summarizeIssueReferenceActivityDetails({
+                addedReferencedIssues: diff.addedReferencedIssues.map(summarizeIssueRelationForActivity),
+                removedReferencedIssues: diff.removedReferencedIssues.map(summarizeIssueRelationForActivity),
+                currentReferencedIssues: diff.currentReferencedIssues.map(summarizeIssueRelationForActivity),
+              }),
+            },
+          }),
+        });
+        await externalObjectsSvc.syncCommentSafely(receipt.id);
+        // A resent /swarm request answers with the same marker as its first send.
+        const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [receipt]);
+        res.status(201).json(marked);
+      };
+      if (requestAuthor && req.body.clientRequestId) {
+        const accepted = requestAuthor.agentId ? await agentCommentAlreadySaved(req, issue, req.body.clientRequestId)
+          : (await db.select({ id: issueComments.id }).from(issueComments).where(and(
+            eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+            eq(issueComments.authorUserId, requestAuthor.userId!), eq(issueComments.clientRequestId, req.body.clientRequestId),
+          ))).length > 0;
         if (accepted) {
-          const receipt = await svc.addComment(issue.id, req.body.body, { userId: req.actor.userId }, {
+          await answerRepeat(await svc.addComment(issue.id, req.body.body, requestAuthor, {
             clientRequestId: req.body.clientRequestId, attachmentIds: req.body.attachmentIds,
-            authorType: "user",
-          });
-          const userId = req.actor.userId;
-          await completeIssueCommentReceipt(db, issueReferencesSvc, {
-            companyId: issue.companyId, issueId: issue.id, commentId: receipt.id,
-            activity: diff => ({
-              companyId: issue.companyId, actorType: "user", actorId: userId,
-              runId: receipt.createdByRunId,
-              responsibleUserIdOverride: receipt.onBehalfOfUserId ?? userId,
-              action: "issue.comment_added", entityType: "issue", entityId: issue.id,
-              details: {
-                commentId: receipt.id, bodySnippet: receipt.body.slice(0, 120),
-                identifier: issue.identifier, issueTitle: issue.title,
-                authorizationReason: commentAuthorizationReason, source: "comment_receipt_recovery",
-                ...summarizeIssueReferenceActivityDetails({
-                  addedReferencedIssues: diff.addedReferencedIssues.map(summarizeIssueRelationForActivity),
-                  removedReferencedIssues: diff.removedReferencedIssues.map(summarizeIssueRelationForActivity),
-                  currentReferencedIssues: diff.currentReferencedIssues.map(summarizeIssueRelationForActivity),
-                }),
-              },
-            }),
-          });
-          await externalObjectsSvc.syncCommentSafely(receipt.id);
-          // A resent /swarm request answers with the same marker as its first send.
-          const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [receipt]);
-          res.status(201).json(marked);
+            authorType: requestAuthor.agentId ? "agent" : "user", ...agentRequest,
+          }));
           return;
         }
       }
@@ -21881,13 +21918,14 @@ export function issueRoutes(
           req.body.schemaBlocks !== undefined
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
-          clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          clientRequestId: req.body.clientRequestId,
+          ...agentRequest,
           mirrorToSlack: actor.actorType === "user",
           sourceTrust,
         };
         let txResult: {
           comment: Awaited<ReturnType<typeof svc.addComment>>;
-          issue: NonNullable<Awaited<ReturnType<typeof svc.update>>>;
+          issue: typeof currentIssue;
         };
         const postCommitActivityPublications: ActivityPublication[] = [];
         const postCommitIssueActions: IssuePostCommitAction[] = [];
@@ -21908,6 +21946,8 @@ export function issueRoutes(
               },
               tx,
             );
+            // Fork: the other copy of this request has made this approval.
+            if (agentCommentRepeated) return { comment: insertedComment, issue: currentIssue };
             // The swarm request commits with its comment or not at all.
             if (swarmRequested && actor.actorType === "user") {
               await recordAntigravitySwarmRequest(tx as unknown as Db, {
@@ -22007,7 +22047,8 @@ export function issueRoutes(
           req.body.schemaBlocks !== undefined
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
-          clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          clientRequestId: req.body.clientRequestId,
+          ...agentRequest,
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
@@ -22042,6 +22083,11 @@ export function issueRoutes(
           return saved;
         }) : await add();
       }
+      // Fork: another copy of this request was saved while this one was on its way.
+      if (agentCommentRepeated) {
+        await answerRepeat(comment);
+        return;
+      }
 
       if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
         await db.transaction(tx => enqueueFastResponse(tx as unknown as Db, { companyId: currentIssue.companyId, issueId: currentIssue.id, agentId: currentIssue.assigneeAgentId,
@@ -22049,7 +22095,7 @@ export function issueRoutes(
           .catch(() => logger.warn({ issueId: currentIssue.id }, "fast response admission unavailable"));
       }
 
-      const keyedComment = req.actor.type === "board" && Boolean(req.actor.userId && req.body.clientRequestId);
+      const keyedComment = Boolean(req.body.clientRequestId) && (req.actor.type === "agent" || Boolean(req.actor.userId));
       const buildCommentActivity = (commentReferenceDiff: ReturnType<typeof issueReferencesSvc.diffIssueReferenceSummary>) => ({
         companyId: currentIssue.companyId,
         actorType: actor.actorType,

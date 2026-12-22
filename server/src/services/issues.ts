@@ -14276,6 +14276,9 @@ export function issueService(db: Db) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        /** Fork: clientRequestId is the agent's own, sent with its request, so one id is one comment, as for a person.
+         * Server-made keys (`native-final:` and others) come without this and keep their own rules. */
+        agentRequest?: { onRepeat: () => void };
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
@@ -14337,7 +14340,8 @@ export function issueService(db: Db) {
         .where(eq(issues.id, issueId));
       // Caller-owned transactions (including chat and review comments) must
       // serialize with question creation before inserting the human comment.
-      const issue = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
+      const authorKeyed = Boolean(options?.clientRequestId && (actor.userId || (actor.agentId && options.agentRequest)));
+      const issue = await (actor.userId || authorKeyed || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
         .then((rows: Array<{
           companyId: string;
           projectId: string | null;
@@ -14369,11 +14373,22 @@ export function issueService(db: Db) {
         })
         : body;
       const redactedBody = redactCurrentUserText(linkedBody, currentUserRedactionOptions);
-      if (actor.userId && options?.clientRequestId) {
+      if (authorKeyed) {
         const [existing] = await dbOrTx.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
-          eq(issueComments.authorUserId, actor.userId), eq(issueComments.clientRequestId, options.clientRequestId)));
+          actor.userId ? eq(issueComments.authorUserId, actor.userId) : eq(issueComments.authorAgentId, actor.agentId!),
+          eq(issueComments.clientRequestId, options!.clientRequestId!)));
         if (existing) {
           if (existing.body !== redactedBody) throw conflict("Message request ID was already used for different content");
+          if (options?.agentRequest) {
+            // The files are part of the request too: a repeat never answers for a file that the comment does not hold.
+            const held = await dbOrTx.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
+              eq(issueAttachments.companyId, issue.companyId), eq(issueAttachments.issueCommentId, existing.id)));
+            const heldIds = new Set(held.map((row: { id: string }) => row.id)), sentIds = new Set(options.attachmentIds ?? []);
+            if (heldIds.size !== sentIds.size || [...sentIds].some(id => !heldIds.has(id))) {
+              throw conflict("Message request ID was already used for different content");
+            }
+            options.agentRequest.onRepeat();
+          }
           return existing;
         }
       }
@@ -14559,7 +14574,7 @@ export function issueService(db: Db) {
             : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
-      if (createdByRunId && !options?.proactiveChatMessage && !(actor.userId && options?.clientRequestId)) {
+      if (createdByRunId && !options?.proactiveChatMessage && !authorKeyed) {
         const existing = await dbOrTx
           .select()
           .from(issueComments)
