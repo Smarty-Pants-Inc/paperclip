@@ -19,3 +19,32 @@ export function currentSameRunResumeClaim(coordinator: {
   }
   return null;
 }
+
+/**
+ * What the current same-run claim carried from the wait it consumed: the run's recovery mode, whether a provider
+ * session was established, and the warm owner it waited on with the time it started waiting. An exit of that attempt
+ * before provider work (a failed preparation handed back, a busy agent directory) writes these back, so the next
+ * claim waits on the same owner on the same clock.
+ */
+export function sameRunClaimOwnerWait(coordinator: Parameters<typeof currentSameRunResumeClaim>[0]): {
+  recoveryMode?: string; providerSessionEstablished?: boolean; waitingForOwner?: Record<string, unknown>;
+} {
+  const claim = currentSameRunResumeClaim(coordinator);
+  const evidence = claim?.evidence !== null && typeof claim?.evidence === "object" ? claim.evidence as Record<string, unknown> : {};
+  const waitingForOwner = evidence.waitingForOwner !== null && typeof evidence.waitingForOwner === "object"
+    && !Array.isArray(evidence.waitingForOwner) ? evidence.waitingForOwner as Record<string, unknown> : undefined;
+  return {
+    ...(typeof evidence.recoveryMode === "string" ? { recoveryMode: evidence.recoveryMode } : {}),
+    ...(typeof evidence.providerSessionEstablished === "boolean" ? { providerSessionEstablished: evidence.providerSessionEstablished } : {}),
+    ...(waitingForOwner ? { waitingForOwner } : {}),
+  };
+}
+
+/** A due time never past the owner wait's bound: `since + boundMs` when the run waits on an owner since a known time. */
+export function dueWithinOwnerWaitBound(due: Date, waitingForOwner: Record<string, unknown> | undefined, boundMs: number): Date {
+  const since = typeof waitingForOwner?.since === "string" ? Date.parse(waitingForOwner.since) : Number.NaN;
+  return Number.isFinite(since) ? new Date(Math.min(due.getTime(), since + boundMs)) : due;
+}
+
+/** Set on a deferral written by a same-run claim's attempt: the same-run dispatcher keeps the run (bounded). */
+export const FROM_SAME_RUN_CLAIM_KEY = "fromSameRunClaim" as const;

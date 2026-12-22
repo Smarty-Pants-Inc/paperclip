@@ -1,95 +1,134 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, assets, companies, createDb, heartbeatRuns, runnerApiResponseReservations } from "@paperclipai/db";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { executeRunnerApi, type RunnerApiIo } from "./runner-api-client.js";
-import { markRunnerApiCaptureEvictions, runnerApiCaptureNamespace, runnerApiCaptureRetained, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
-import { canActorReadAssetContent, isRunnerApiResponseAsset } from "../asset-content-access.js";
+import { assets, heartbeatRuns, issues, projects, runnerApiResponseReservations } from "@paperclipai/db";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
+import type { ToolGatewayService } from "../tool-gateway.js";
+import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
+import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { CAPTURE_EVICTION_MIN_AGE_MS, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
+import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
+import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 
-// A saved response to a request that CHANGES something, and an app tool's result, record an action that already happened: the capture retention never evicts them to make room.
-// A saved GET read is still evicted. Real PostgreSQL for the eviction and the access test; the producer cases check what the client asks the storage to do.
-const context = { companyId: "company-a", issueId: "issue-a", runId: "run-a", workMode: "standard" };
-const big = Buffer.alloc(40_000, "x");
-const ioWith = (saveResponse: RunnerApiIo["saveResponse"]): RunnerApiIo => ({
-  apiUrl: "http://127.0.0.1:3100", token: "private-agent-token",
-  fetch: (async () => new Response(big, { headers: { "content-type": "text/plain" } })) as unknown as typeof fetch,
-  readFile: async () => { throw new Error("not an upload"); }, saveResponse,
-  reserveResponseCapture: async () => async () => {},
+// test-budget:allow-standalone-db: Exercise actual HTTP response capture and quota admission in the same company.
+let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
+beforeAll(async () => { server = await startRunnerApiTestServer(); }, 60_000);
+afterAll(async () => { await server?.close(); });
+beforeEach(() => { vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID()); });
+afterEach(() => vi.unstubAllEnvs());
+
+it("stores a mutation's response under keep and an ordinary read outside it", async () => {
+  const { authority, companyId, projectId } = await server.fixture();
+  const description = "x".repeat(32 * 1024);
+  await server.db.update(projects).set({ description }).where(eq(projects.id, projectId));
+  const write = await authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+    operationId: "POST /api/companies/{companyId}/projects", body: { name: "Large result", description },
+  } });
+  const read = await authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+    operationId: "GET /api/projects/{id}", pathParams: { id: projectId },
+  } });
+  const captures = await server.db.select().from(assets).where(eq(assets.companyId, companyId));
+  const keepPrefix = `${companyId}/runner-api/keep/`;
+  const kept = captures.find(row => row.objectKey.startsWith(keepPrefix));
+  const ordinary = captures.find(row => row.objectKey.startsWith(`${companyId}/runner-api/`) && !row.objectKey.startsWith(keepPrefix));
+  expect(kept).toBeDefined();
+  expect(ordinary).toBeDefined();
+  expect(write).toMatchObject({ ok: true, artifact: { artifactId: kept!.id } });
+  expect(read).toMatchObject({ ok: true, artifact: { artifactId: ordinary!.id } });
 });
 
-describe("which saved responses the producer marks as retained", () => {
-  it("a mutation's large response is saved with retain; a GET read is not", async () => {
-    const saved = vi.fn<RunnerApiIo["saveResponse"]>(async () => ({ artifactId: "saved", byteSize: big.length }));
-    await executeRunnerApi({ operationId: "GET /api/companies/{companyId}/projects", pathParams: { companyId: "company-a" } } as never, context, ioWith(saved));
-    expect(saved).toHaveBeenCalledTimes(1);
-    expect(saved.mock.calls[0]![2]).toBeUndefined();
-    const savedMutation = vi.fn<RunnerApiIo["saveResponse"]>(async () => ({ artifactId: "saved", byteSize: big.length }));
-    await executeRunnerApi({ operationId: "POST /api/companies/{companyId}/projects", pathParams: { companyId: "company-a" }, body: { name: "x" } } as never, context, ioWith(savedMutation));
-    expect(savedMutation).toHaveBeenCalledTimes(1);
-    expect(savedMutation.mock.calls[0]![2]).toEqual({ retain: true });
-  });
-
-  it("an app tool's saved result is always retained; a call_api response only when the client says so", () => {
-    expect(runnerApiCaptureRetained("runner.assigned_tool")).toBe(true);
-    expect(runnerApiCaptureRetained("runner.assigned_tool", { retain: false })).toBe(true);
-    expect(runnerApiCaptureRetained("runner.call_api")).toBe(false);
-    expect(runnerApiCaptureRetained("runner.call_api", { retain: true })).toBe(true);
-  });
-
-  it("a retained capture lives under keep/ inside the same namespace (a case's too); a plain one keeps the old key", () => {
-    expect(runnerApiCaptureNamespace({})).toBe("runner-api");
-    expect(runnerApiCaptureNamespace({ retain: true })).toBe("runner-api/keep");
-    expect(runnerApiCaptureNamespace({ caseId: "c1" })).toBe("cases/c1/runner-api");
-    expect(runnerApiCaptureNamespace({ retain: true, caseId: "c1" })).toBe("cases/c1/runner-api/keep");
-  });
+it("protects existing keep objects even after their run ends, but still charges them to the company", async () => {
+  const { authority, companyId, agentId, projectId } = await server.fixture();
+  const runId = randomUUID();
+  await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", finishedAt: new Date() });
+  const save = async (namespace: string, ageDays: number) => {
+    const stored = await server.storage.putFile({ companyId, namespace, originalFilename: "response.json",
+      contentType: "application/json", body: Buffer.from("{}") });
+    const [asset] = await server.db.insert(assets).values({ ...stored, companyId, createdByAgentId: agentId,
+      createdAt: new Date(Date.now() - ageDays * 86_400_000) }).returning();
+    await server.db.insert(runnerApiResponseReservations).values({ companyId, runId, assetId: asset.id, reservedBytes: asset.byteSize });
+    return asset;
+  };
+  const kept = await save("runner-api/keep", 2);
+  const read = await save("runner-api", 1);
+  await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, projectId));
+  vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
+  expect(await authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+    operationId: "GET /api/projects/{id}", pathParams: { id: projectId },
+  } })).toMatchObject({ ok: false, error: "api_response_company_storage_limit" });
+  expect((await server.storage.headObject(companyId, kept.objectKey)).exists).toBe(true);
+  expect((await server.storage.headObject(companyId, read.objectKey)).exists).toBe(false);
+  expect(await runnerApiCaptureUsageBytes(server.db, companyId)).toBe(kept.byteSize);
 });
 
-const support = await getEmbeddedPostgresTestSupport();
-(support.supported ? describe : describe.skip)("the capture eviction on a full company", () => {
-  let db: ReturnType<typeof createDb>;
-  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
-  beforeAll(async () => { temporary = await startEmbeddedPostgresTestDatabase("capture-keep-"); db = createDb(temporary.connectionString); }, 120_000);
-  afterAll(async () => { await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
+it("keeps an assigned-tool result capture older than an hour when retention runs past the company cap", async () => {
+  const fixture = await server.fixture();
+  const original = { content: "x".repeat(RUNNER_TOOL_RESULT_MAX_BYTES + 1024) };
+  const assignedMcpTools = await createAssignedMcpTools({
+    gatewayPublicId: "fixture",
+    bearerToken: "fixture",
+    gateway: {
+      listToolsForNamedGateway: async () => [{
+        name: "app:write",
+        displayName: "Write",
+        description: "Fixture action",
+        parametersSchema: { type: "object" },
+        pluginId: "fixture",
+        providerType: "mcp_remote_http",
+        risk: "write",
+      }],
+      executeTool: async () => ({ status: "completed", result: original }),
+    } as unknown as ToolGatewayService,
+  });
+  const capturing = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, assignedMcpTools });
+  const toolResult = await capturing.execute({
+    tool: assignedMcpTools.definitions()[0]!.name as string,
+    callId: randomUUID(),
+    arguments: {},
+  }) as { artifact?: { artifactId?: string } };
+  expect(toolResult).toMatchObject({ artifact: { artifactId: expect.any(String) } });
+  const keepId = toolResult.artifact!.artifactId!;
 
-  /** One finished run's captures: each is an asset (created 2 h ago, well past the minimum age) tied to the run through its reservation. */
-  async function company(keys: Array<{ namespace: string; bytes: number }>) {
-    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Captures", issuePrefix: `K${companyId.slice(0, 7)}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", adapterType: "paperclip_runner", status: "active" });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native", finishedAt: new Date() });
-    const created = new Date(Date.now() - 2 * 3_600_000);
-    const rows = [];
-    for (const key of keys) {
-      const [asset] = await db.insert(assets).values({ companyId, provider: "local_disk", objectKey: `${companyId}/${key.namespace}/2026/12/${randomUUID()}.json`, contentType: "application/json",
-        byteSize: key.bytes, sha256: randomUUID().replace(/-/g, ""), createdAt: created }).returning();
-      await db.insert(runnerApiResponseReservations).values({ companyId, runId, assetId: asset!.id, reservedBytes: key.bytes });
-      rows.push(asset!);
-    }
-    return { companyId, rows };
-  }
+  await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, fixture.projectId));
+  const controlResult = await capturing.execute({
+    tool: "call_api",
+    callId: randomUUID(),
+    arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
+  }) as { ok?: boolean; artifact?: { artifactId?: string } };
+  expect(controlResult).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String) } });
+  const controlId = controlResult.artifact!.artifactId!;
 
-  it("evicts a saved GET read to make room, and never a mutation's retained response, whatever its age", async () => {
-    const f = await company([{ namespace: "runner-api/keep", bytes: 1_000 }, { namespace: "runner-api", bytes: 1_000 }]);
-    expect(await runnerApiCaptureUsageBytes(db, f.companyId)).toBe(2_000);
-    await db.transaction(async tx => { await markRunnerApiCaptureEvictions(tx as never, f.companyId, 1_500); });
-    const left = await db.select({ id: assets.id }).from(assets).where(eq(assets.companyId, f.companyId));
-    expect(left.map(row => row.id)).toEqual([f.rows[0]!.id]);
-  }, 60_000);
+  const [keepAsset] = await server.db.select().from(assets).where(eq(assets.id, keepId));
+  const [controlAsset] = await server.db.select().from(assets).where(eq(assets.id, controlId));
+  expect(keepAsset.objectKey).toContain(`${fixture.companyId}/runner-api/keep/`);
+  expect(controlAsset.objectKey).toMatch(new RegExp(`^${fixture.companyId}/runner-api/`));
+  expect(controlAsset.objectKey).not.toContain("/runner-api/keep/");
 
-  it("with only retained captures left, nothing is evicted and the usage still counts them", async () => {
-    const f = await company([{ namespace: "runner-api/keep", bytes: 1_000 }, { namespace: "cases/c1/runner-api/keep", bytes: 1_000 }]);
-    const result = await db.transaction(async tx => markRunnerApiCaptureEvictions(tx as never, f.companyId, 1_500));
-    expect(result.pendingBytes).toBe(0);
-    expect((await db.select({ id: assets.id }).from(assets).where(eq(assets.companyId, f.companyId))).length).toBe(2);
-    expect(await runnerApiCaptureUsageBytes(db, f.companyId)).toBe(2_000);
-  }, 60_000);
+  const now = Date.now();
+  await server.db.update(assets).set({ createdAt: new Date(now - (CAPTURE_EVICTION_MIN_AGE_MS + 60 * 60_000)) })
+    .where(eq(assets.id, keepId));
+  await server.db.update(assets).set({ createdAt: new Date(now - (CAPTURE_EVICTION_MIN_AGE_MS + 30 * 60_000)) })
+    .where(eq(assets.id, controlId));
+  await server.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(now) })
+    .where(eq(heartbeatRuns.id, fixture.runId));
 
-  it("access is unchanged: a retained capture is a runner-API response asset, and without its reservation it fails closed like a plain one", async () => {
-    const f = await company([{ namespace: "runner-api/keep", bytes: 10 }, { namespace: "runner-api", bytes: 10 }]);
-    for (const asset of f.rows) expect(await isRunnerApiResponseAsset(db, asset)).toBe(true);
-    await db.delete(runnerApiResponseReservations).where(eq(runnerApiResponseReservations.companyId, f.companyId));
-    const actor = { type: "agent", agentId: randomUUID(), companyId: f.companyId, source: "agent_key" } as never;
-    for (const asset of f.rows) expect(await canActorReadAssetContent(db, actor, asset)).toBe(false);
-  }, 60_000);
+  const nextRunId = randomUUID();
+  await server.db.insert(heartbeatRuns).values({ id: nextRunId, companyId: fixture.companyId, agentId: fixture.agentId,
+    status: "running", runtimeMode: "native", nativeIssueId: fixture.issueId, invocationSource: "assignment",
+    triggerDetail: "system", contextSnapshot: { issueId: fixture.issueId } });
+  await server.db.update(issues).set({ executionRunId: nextRunId }).where(eq(issues.id, fixture.issueId));
+  const admission = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, runId: nextRunId });
+
+  vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
+  const admissionResult = await admission.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+    operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId },
+  } });
+
+  expect((await server.storage.headObject(fixture.companyId, keepAsset.objectKey)).exists).toBe(true);
+  expect(await server.db.select().from(assets).where(eq(assets.id, keepId))).toHaveLength(1);
+  expect(await server.db.select().from(runnerApiResponseReservations)
+    .where(eq(runnerApiResponseReservations.assetId, keepId))).toHaveLength(1);
+  expect(await server.db.select().from(assets).where(eq(assets.id, controlId))).toEqual([]);
+  expect((await server.storage.headObject(fixture.companyId, controlAsset.objectKey)).exists).toBe(false);
+  expect(admissionResult).toMatchObject({ ok: false, error: "api_response_company_storage_limit" });
 });

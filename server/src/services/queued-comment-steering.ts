@@ -1,12 +1,164 @@
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueAttachments, issueComments, issues, type Db } from "@paperclipai/db";
-import { reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
-import { NativeSessionSteeringError, steerNativeSession } from "./native-runtime/native-session-executor.js";
+import { heartbeatRuns, issueAttachments, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { providerInputRedactor } from "./provider-input-redaction.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
-import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
+import { reconcileSteeredIdentity, storedSteeringAcknowledgement, type RunIdentityContext } from "./run-identity.js";
+import {
+  getNativeSessionSteeringState,
+  NativeSessionSteeringError,
+  steerNativeSession,
+} from "./native-runtime/native-session-executor.js";
+import { peerIpcConfigured, sendToPeer, type PeerIpcService } from "./peer-ipc.js";
+
+const PEER_RUN_CONTROL_TOPIC = "run-control";
+const PEER_STEER_PROBE_TIMEOUT_MS = 500;
+
+type PeerSteerDeliveryResult = {
+  delivered?: boolean;
+  steeredTurnId?: string;
+  steeringDisposition?: "available" | "unsupported" | "temporarily_unavailable";
+  ignoredReason?: string;
+};
 
 export function steeringDeliveryIsUncertain(error: unknown, attempted: boolean): boolean {
   return attempted && (!(error instanceof NativeSessionSteeringError) || error.code === "steering_timeout");
+}
+
+function readNonEmptyBootId(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+async function resolveRemoteSteeringOwnerBootId(
+  executor: Pick<Db, "select">,
+  companyId: string,
+  runId: string,
+  localBootId: string,
+): Promise<{ status: string; ownerBootId: string } | null> {
+  const [run] = await executor
+    .select({
+      id: heartbeatRuns.id,
+      companyId: heartbeatRuns.companyId,
+      status: heartbeatRuns.status,
+      runtimeMode: heartbeatRuns.runtimeMode,
+      controllerBootId: heartbeatRuns.controllerBootId,
+      controllerProcess: heartbeatRuns.controllerProcess,
+    })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)))
+    .limit(1);
+
+  if (!run) return null;
+
+  let ownerBootId = readNonEmptyBootId(run.controllerBootId);
+  if (!ownerBootId && run.controllerProcess && typeof run.controllerProcess === "object") {
+    ownerBootId = readNonEmptyBootId((run.controllerProcess as Record<string, unknown>).bootId);
+  }
+  if (!ownerBootId && run.runtimeMode === "native") {
+    const [coordinator] = await executor
+      .select({ controllerBootId: nativeRunFinalizations.controllerBootId })
+      .from(nativeRunFinalizations)
+      .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)))
+      .limit(1);
+    ownerBootId = readNonEmptyBootId(coordinator?.controllerBootId);
+  }
+
+  if (!ownerBootId || ownerBootId === localBootId) return null;
+  return { status: run.status, ownerBootId };
+}
+
+/**
+ * Maps peer steering failures to `NativeSessionSteeringError` while preserving
+ * delivery uncertainty: only definite pre-delivery / local-unattached outcomes
+ * map to `steering_temporarily_unavailable`. Transport failures after a request
+ * may have reached the peer (`network_error`, `http_error`, `timeout`) remain
+ * uncertain (`steering_timeout`) so callers preserve the pending identity until
+ * the saved acknowledgement settles it.
+ */
+function toPeerSteeringError(
+  reason: string | undefined,
+  httpMeta?: { status?: number; errorCode?: string },
+): NativeSessionSteeringError {
+  if (reason === "http_error") {
+    const status = httpMeta?.status;
+    // Definite pre-handler rejections (4xx such as 401/404/413/429 nonce_cache_full,
+    // or 503 peer_ipc_unconfigured) never invoked the steering handler, so callers
+    // can safely release the reserved identity instead of stranding steering.
+    const definitePreHandlerRejection =
+      (typeof status === "number" && status >= 400 && status < 500) ||
+      (status === 503 && httpMeta?.errorCode === "peer_ipc_unconfigured");
+    if (definitePreHandlerRejection) {
+      return new NativeSessionSteeringError("steering_temporarily_unavailable", "The owning peer rejected the steering request before delivery.");
+    }
+    return new NativeSessionSteeringError("steering_timeout", "Steering delivery to the owning peer had an uncertain outcome.");
+  }
+  switch (reason) {
+    case "steering_unsupported":
+      return new NativeSessionSteeringError("steering_unsupported", "This provider does not support same-turn steering.");
+    case "steering_stale_turn":
+    case "run_not_running":
+      return new NativeSessionSteeringError("steering_stale_turn", "The target turn is no longer active.");
+    case "steering_rejected":
+      return new NativeSessionSteeringError("steering_rejected", "The provider rejected the steering message.");
+    case "peer_not_found":
+    case "missing_secret":
+    case "invalid_internal_url":
+    case "self":
+    case "payload_too_large":
+    case "invalid_topic":
+    case "steering_temporarily_unavailable":
+      return new NativeSessionSteeringError("steering_temporarily_unavailable", "The active native session is not attached.");
+    case "steering_timeout":
+    case "timeout":
+    case "network_error":
+    default:
+      return new NativeSessionSteeringError("steering_timeout", "Steering delivery to the owning peer had an uncertain outcome.");
+  }
+}
+
+export async function getSteerableSessionDisposition(
+  db: Db,
+  input: {
+    executor?: Pick<Db, "select">;
+    companyId: string;
+    runId: string;
+    peerIpc?: PeerIpcService;
+    localBootId?: string;
+  },
+): Promise<"available" | "unsupported" | "temporarily_unavailable"> {
+  const local = await getNativeSessionSteeringState(input.runId)
+    .then((state) => state.disposition)
+    .catch(() => "temporarily_unavailable" as const);
+  if (local !== "temporarily_unavailable") return local;
+
+  const peerEnabled = input.peerIpc ? input.peerIpc.isConfigured() : peerIpcConfigured();
+  if (!peerEnabled) return local;
+
+  const localBootId = input.localBootId ?? input.peerIpc?.localBootId ?? currentControllerBootId();
+  const remoteOwner = await resolveRemoteSteeringOwnerBootId(
+    input.executor ?? db,
+    input.companyId,
+    input.runId,
+    localBootId,
+  ).catch(() => null);
+  if (!remoteOwner || remoteOwner.status !== "running") return local;
+
+  const send = input.peerIpc
+    ? input.peerIpc.sendToPeer.bind(input.peerIpc)
+    : sendToPeer;
+  const probe = await send<PeerSteerDeliveryResult>(
+    db,
+    remoteOwner.ownerBootId,
+    PEER_RUN_CONTROL_TOPIC,
+    { action: "steer-probe", runId: input.runId, companyId: input.companyId },
+    { timeoutMs: PEER_STEER_PROBE_TIMEOUT_MS },
+  );
+  if (!probe.ok) return local;
+  const disposition = probe.result?.steeringDisposition;
+  if (disposition === "available" || disposition === "unsupported" || disposition === "temporarily_unavailable") {
+    return disposition;
+  }
+  return local;
 }
 
 /**
@@ -21,6 +173,12 @@ export function steeringDeliveryIsUncertain(error: unknown, attempted: boolean):
 export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
   companyId: string; runId: string; messageId: string;
 }): Promise<string | null> {
+  return (await steeredOpeningInstruction(executor, input))?.text ?? null;
+}
+
+export async function steeredOpeningInstruction(executor: Pick<Db, "select">, input: {
+  companyId: string; runId: string; messageId: string;
+}) {
   const [run] = await executor.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
   const context = (run?.context ?? {}) as Record<string, unknown>;
@@ -31,67 +189,51 @@ export async function steeredOpeningNote(executor: Pick<Db, "select">, input: {
     ...(readFirstTurnQueuedInputReceipt({ id: input.runId, contextSnapshot: context })?.commentIds ?? []),
   ].filter((id): id is string => typeof id === "string" && id.length > 0 && id !== input.messageId))];
   if (!opening.length) return null;
-  const [issue] = await executor.select({ conversationAgentId: issues.conversationAgentId, agentId: issues.assigneeAgentId })
+  const [issue] = await executor.select({ conversationAgentId: issues.conversationAgentId })
     .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)));
   if (!issue?.conversationAgentId) return null;
   const [replied] = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), isNull(issueComments.deletedAt),
     eq(issueComments.authorAgentId, issue.conversationAgentId),
     or(eq(issueComments.createdByRunId, input.runId), eq(issueComments.derivedCreatedByRunId, input.runId)),
-    sql`btrim(${issueComments.body}) <> ''`)).limit(1);
+    sql`btrim(${issueComments.body}) <> ''`,
+    // A progress note (the report_progress receipt names it) is a status line, not a reply to the opening.
+    sql`not exists (select 1 from ${heartbeatRuns} progress_run
+      cross join lateral jsonb_each(case when jsonb_typeof(progress_run.result_json->'semanticToolReceipts') = 'object'
+        then progress_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) receipt
+      where progress_run.id = ${input.runId} and progress_run.company_id = ${input.companyId}
+        and receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = ${issueComments.id}::text)`)).limit(1);
   if (replied) return null;
   const earlier = await executor.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, opening),
     isNull(issueComments.deletedAt), isNull(issueComments.authorAgentId)));
   if (!earlier.length) return null;
   const many = earlier.length > 1;
-  return `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`;
+  return {
+    text: `\n\n[Paperclip note, not from the person: this turn was opened by ${many ? `${earlier.length} earlier messages` : "an earlier message"} you have not replied to yet. Answer ${many ? "them" : "it"} too, in the same reply, together with the message above.]`,
+    combinedOpeningId: opening.length === 1 ? earlier[0]!.id : undefined,
+  };
 }
 
-/**
- * Ours: the copy of a message that is steered into a live turn, masked with every value registered for the run's issue
- * and for the run itself, in BOTH registries (paperclipSecretRedactions, and paperclipOutputSecretRedactions: the run's
- * resolved environment secrets), as one set, longest first. The stored message, its digest and its receipts keep the
- * person's words. A follow-up with files is not steered: steering carries only text, and its files reach the run only
- * through the normal wake's file handoff. Either refusal is certain (nothing was sent), so the caller keeps the message
- * on its normal queued path; a registry that is missing, malformed or cannot be decrypted refuses the same way.
- */
-async function steerableCopy(db: Db, executor: Pick<Db, "select">, input: {
+/** Steering is text only. Keep the wake for the normal file handoff, or if either registry cannot be read. */
+async function steerableCopy(executor: Pick<Db, "select">, input: {
   companyId: string; runId: string; messageId: string; message: string;
 }): Promise<string> {
-  const unavailable = () => new NativeSessionSteeringError("steering_temporarily_unavailable",
-    "Your message stays queued for this turn's next chance or the next turn.");
-  let masked: unknown;
   try {
-    const [withFile] = await executor.select({ id: issueAttachments.id }).from(issueAttachments)
-      .where(and(eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueCommentId, input.messageId))).limit(1);
-    if (withFile) {
+    const [file] = await executor.select({ id: issueAttachments.id }).from(issueAttachments).where(and(
+      eq(issueAttachments.companyId, input.companyId), eq(issueAttachments.issueCommentId, input.messageId),
+    )).limit(1);
+    if (file) {
       throw new NativeSessionSteeringError("steering_unsupported", "A message with files is sent with the next turn, not into this one.");
     }
-    const [run] = await executor.select({ contextSnapshot: heartbeatRuns.contextSnapshot, nativeIssueId: heartbeatRuns.nativeIssueId,
-      issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-    if (!run) throw unavailable();
-    const context = (run.contextSnapshot ?? {}) as Record<string, unknown>;
-    const issueId = typeof context.issueId === "string" ? context.issueId
-      : typeof context.taskId === "string" ? context.taskId : run.nativeIssueId ?? run.issueId ?? null;
-    // The issue's runs as the issue redaction reads them (run-secret-redaction.ts valuesForIssue), and the live run.
-    const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, input.companyId),
-      or(eq(heartbeatRuns.issueId, issueId), sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-        sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
-    )) : [];
-    // Both registries of every one of those runs; a malformed registry fails the read (it is never treated as empty).
-    const byRun = await registeredSecretValuesForRuns(db, input.companyId, [input.runId, ...issueRuns.map(row => row.id)]);
-    const values = [...new Set([...byRun.values()].flat())].sort((left, right) => right.length - left.length);
-    masked = redactRegisteredSecretValues(input.message, values);
+    // Use the caller's transaction for every read, including the issue and live run registries.
+    const mask = await providerInputRedactor(executor as Db, { companyId: input.companyId, runId: input.runId });
+    return mask(input.message);
   } catch (error) {
     if (error instanceof NativeSessionSteeringError) throw error;
-    // Never send an unmasked copy: the message stays queued and is retried or delivered with the next turn.
-    throw unavailable();
+    throw new NativeSessionSteeringError("steering_temporarily_unavailable",
+      "Your message stays queued for this turn's next chance or the next turn.");
   }
-  if (typeof masked !== "string") throw unavailable();
-  return masked;
 }
 
 export async function deliverSteeredMessage(db: Db, input: {
@@ -103,17 +245,78 @@ export async function deliverSteeredMessage(db: Db, input: {
   identity: RunIdentityContext | null;
   expectedTurnId?: string;
   onAcknowledged?: () => Promise<void>;
-}) {
-  const stored = await storedSteeringAcknowledgement(input.executor ?? db, input.identity ?? {
+  peerIpc?: PeerIpcService;
+  localBootId?: string;
+  openingInstruction?: Awaited<ReturnType<typeof steeredOpeningInstruction>>;
+}): Promise<{ turnId: string; combinedOpeningId?: string; afterEventSeq?: number }> {
+  const existing = await storedSteeringAcknowledgement(input.executor ?? db, input.identity ?? {
     companyId: input.companyId, runId: input.runId, messageId: input.messageId,
   }, input.expectedTurnId);
-  if (stored) return stored;
-  const message = await steerableCopy(db, input.executor ?? db, input);
-  // The note is a delivery detail: the stored comment, the command's digest and the receipts keep the person's words.
-  const note = await steeredOpeningNote(input.executor ?? db, input).catch(() => null);
-  return await steerNativeSession({
-    runId: input.runId, correlationId: input.messageId, message: note ? message + note : message,
-    expectedTurnId: input.expectedTurnId,
-    onAcknowledged: input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined),
-  });
+  if (existing) return existing;
+
+  // Only the delivered copy changes. The stored comment, digests and receipts keep the person's words.
+  const copy = await steerableCopy(input.executor ?? db, input);
+  const note = input.openingInstruction === undefined
+    ? await steeredOpeningInstruction(input.executor ?? db, input).catch(() => null) : input.openingInstruction;
+  const message = note ? copy + note.text : copy;
+  const attribution = note?.combinedOpeningId ? { combinedOpeningId: note.combinedOpeningId } : {};
+
+  const onAcknowledged = input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined);
+  try {
+    const result = await steerNativeSession({
+      runId: input.runId,
+      correlationId: input.messageId,
+      message,
+      expectedTurnId: input.expectedTurnId,
+      onAcknowledged,
+    });
+    return { ...result, ...attribution };
+  } catch (error) {
+    const peerEnabled = input.peerIpc ? input.peerIpc.isConfigured() : peerIpcConfigured();
+    if (
+      !(error instanceof NativeSessionSteeringError) ||
+      error.code !== "steering_temporarily_unavailable" ||
+      !peerEnabled
+    ) {
+      throw error;
+    }
+
+    const localBootId = input.localBootId ?? input.peerIpc?.localBootId ?? currentControllerBootId();
+    const remoteOwner = await resolveRemoteSteeringOwnerBootId(
+      input.executor ?? db,
+      input.companyId,
+      input.runId,
+      localBootId,
+    );
+    if (!remoteOwner) {
+      throw error;
+    }
+    if (remoteOwner.status !== "running") {
+      throw toPeerSteeringError("run_not_running");
+    }
+
+    const send = input.peerIpc
+      ? input.peerIpc.sendToPeer.bind(input.peerIpc)
+      : sendToPeer;
+    const sent = await send<PeerSteerDeliveryResult>(
+      db,
+      remoteOwner.ownerBootId,
+      PEER_RUN_CONTROL_TOPIC,
+      {
+        action: "steer",
+        runId: input.runId,
+        companyId: input.companyId,
+        messageId: input.messageId,
+        message,
+      },
+    );
+    if (!sent.ok) {
+      throw toPeerSteeringError(sent.reason, { status: sent.status, errorCode: sent.errorCode });
+    }
+    if (sent.result?.delivered && sent.result.steeredTurnId) {
+      if (onAcknowledged) void Promise.resolve().then(onAcknowledged).catch(() => undefined);
+      return { turnId: sent.result.steeredTurnId, ...attribution };
+    }
+    throw toPeerSteeringError(sent.result?.ignoredReason);
+  }
 }

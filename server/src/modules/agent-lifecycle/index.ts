@@ -26,9 +26,9 @@ export type { LifecycleDriver, LifecycleAgent, LifecycleFailure } from "./applic
 const wakes = new WeakMap<Db, () => void>();
 
 const workers = new WeakMap<Db, ReturnType<typeof createLifecycleWorker>>();
-export function configureAgentLifecycle(db: Db, effects: LifecycleEffects, driver: LifecycleDriver, canRun = () => true) {
+export function configureAgentLifecycle(db: Db, effects: LifecycleEffects, driver: LifecycleDriver, canRun = () => true, onSettled?: () => void) {
   assertRootDatabase(db);
-  const worker = createLifecycleWorker(createLifecycleStore(db, effects), driver, effects.reportFailure, canRun);
+  const worker = createLifecycleWorker(createLifecycleStore(db, effects), driver, effects.reportFailure, canRun, onSettled);
   workers.set(db, worker);
   return worker;
 }
@@ -98,6 +98,7 @@ export async function createHeadlessAgentInTransaction(
       createdByUserId: input.createdByUserId,
     })
     .returning();
+  await effects.initializeHeadless(tx, inserted!);
   await effects.recordCreation(tx, input.companyId, inserted!.id);
   return inserted!;
 }
@@ -177,9 +178,22 @@ export function createAgentLifecycle(db: Db, effects: LifecycleEffects) {
   };
 }
 
+/** The server's delivery registration of the agent lifecycle queue. Its pass starts agents' work without waiting
+ * for it, so one agent's slow step does not hold every other agent's lifecycle work. */
+export function agentLifecycleDeliveryTask(lifecycle: Pick<ReturnType<typeof startAgentLifecycle>, "dispatch" | "hasPending" | "nextRunAt">) {
+  return {
+    retryMs: 1_000,
+    run: () => lifecycle.dispatch(),
+    hasPending: () => lifecycle.hasPending(),
+    nextRunAt: () => lifecycle.nextRunAt(),
+  };
+}
+
 export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: LifecycleDriver, canRun: () => boolean) {
-  const worker = configureAgentLifecycle(db, effects, driver, canRun);
+  // Work a dispatch started wakes the coordinator when it ends, to pick up what is due next.
+  const worker = configureAgentLifecycle(db, effects, driver, canRun, () => wakes.get(db)?.());
   let running: Promise<void> | undefined;
+  let dispatching: Promise<void> | undefined;
   let stopped = false;
   let nextDeadline: number | null = null;
   const recoveryStartedAt = new Date();
@@ -243,11 +257,22 @@ export function startAgentLifecycle(db: Db, effects: LifecycleEffects, driver: L
         await worker.sweep();
       })().finally(() => { running = undefined; });
     },
+    /** The coordinator's pass: as `sweep`, but it starts the due agents' work and does not wait for it. */
+    dispatch() {
+      if (stopped || !canRun()) return Promise.resolve();
+      return dispatching ??= (async () => {
+        try { await projectCompanyHolds(db, effects); }
+        catch (error) { effects.reportFailure({ stage: "policy_scan" }, error); throw error; }
+        try { await recoverPage(); }
+        catch (error) { effects.reportFailure({ stage: "scan" }, error); throw error; }
+        await worker.dispatch();
+      })().finally(() => { dispatching = undefined; });
+    },
     async stop() {
       stopped = true;
       wakes.delete(db);
       workers.delete(db);
-      try { await running; } finally { await worker.stop(); }
+      try { await running; await dispatching; } finally { await worker.stop(); }
     },
   };
 }

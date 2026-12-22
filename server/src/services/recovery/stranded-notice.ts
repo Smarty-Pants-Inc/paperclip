@@ -1,9 +1,11 @@
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
+import { isAssignmentRefusal } from "../project-access-denial.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import { SSH_WORKSPACE_PATH_NEXT_ACTION, SSH_WORKSPACE_PATH_UNAVAILABLE } from "../ssh-workspace-path-reason.js";
 import {
   workspaceProviderFailureMessage,
   type WorkspaceProviderFailureSummary,
@@ -57,6 +59,7 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_CAUSE: Record<string, string> = {
   workspace_validation_failed: "Workspace validation failed",
   configuration_incomplete: "Configuration incomplete",
   execution_review_participant_recovery: "Review recovery stalled",
+  context_window_exhausted: "Context window full — session reset",
 };
 
 // Titles keyed by the source run's classified error code. The raw failure text
@@ -68,6 +71,7 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   provider_quota: "Error: usage limit reached",
   claude_auth_required: "Error: not logged in to Claude",
   acpx_auth_required: "Error: agent login required",
+  context_window_exhausted: "Context window full — session reset",
 };
 
 /** Public failure copy is classified, never a provider's diagnostic or URL. */
@@ -107,16 +111,26 @@ const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so 
 const AUTOMATIC_RETRY_SENTENCE = "Paperclip tries again automatically.";
 const MANUAL_RETRY_SENTENCE = "Press Retry to start it again.";
 
-const TEMPORARY_SETUP_CODES = new Set(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed"]);
+const TEMPORARY_SETUP_CODES = new Set(["remote_workspace_prepare_timeout", "reusable_sandbox_resume_failed",
+  "plugin_runner_task_cleanup_pending",
+  "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable"]);
 
 const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string }> = {
   workspace_git_scan_timeout: { title: "Workspace scan timed out", nextAction: "Reading the task's files took too long, so no agent work started. Press Retry to start it again." },
   remote_workspace_prepare_timeout: { title: "Workspace setup timed out", nextAction: TEMPORARY_SETUP_NEXT_ACTION },
+  workspace_repository_busy: { title: "Task files were in use", nextAction: "Paperclip could not use the task's Git repository in time, so no agent work started. "
+    + "Paperclip tries again automatically." },
+  workspace_repository_not_writable: { title: "Task files could not be prepared", nextAction: "The server could not write the task's Git repository, so no agent work started. "
+    + "Paperclip tries again automatically." },
+  managed_project_auth_check_unavailable: { title: "Environment check did not finish", nextAction: "Paperclip could not reach the environment "
+    + "to check its project authentication settings, so no agent work started. Paperclip tries again automatically." },
   remote_workspace_restore_failed: { title: "Saved workspace could not be restored", nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION },
   plugin_worker_unavailable: { title: "Environment plugin was not running", nextAction: "The plugin that starts this agent's sandbox was not running, so no agent work started. Press Retry once it is running again." },
+  plugin_runner_task_cleanup_pending: { title: "Previous sandbox cleanup was still finishing", nextAction: "The previous sandbox for this task was still finishing cleanup, so no agent work started. Paperclip tries again automatically." },
   workspace_storage_pending: { title: "Project storage was still being prepared", nextAction: "The project's workspace storage was not ready yet, so no agent work started. Press Retry once the project's storage is ready." },
   workspace_storage_incomplete: { title: "Workspace storage operation did not finish", nextAction: "Preparing the task's workspace storage did not finish, so no agent work started. Press Retry to try the same workspace again." },
   workspace_runtime_updating: { title: "Agent computer was still updating", nextAction: "The agent computer was applying an update and did not accept new work, so no agent work started. Paperclip waited up to an hour for the update. Press Retry once the computer has finished updating." },
+  workspace_runtime_unavailable: { title: "Agent computer was not ready", nextAction: "The selected runtime was not ready yet, so no agent work started. Press Retry once it is ready." },
   environment_provider_unavailable: { title: "Environment provider was temporarily unavailable", nextAction: "Paperclip kept retrying automatically for 30 minutes, but the provider was still unavailable. No agent work started. Retry the task once the provider is available." },
   reusable_sandbox_resume_failed: { title: "Saved sandbox could not be resumed", nextAction: "The sandbox service did not start the saved sandbox in time. "
     + "The saved sandbox and its files were kept, and no agent work started. Paperclip tries again automatically." },
@@ -212,12 +226,6 @@ export function sandboxProviderPluginRemedy(pluginStatus: string): string {
   }
 }
 
-/**
- * Seed for a `configuration_incomplete` escalation. `configurationIncomplete`
- * is the structured payload the failed run recorded in `resultJson`; the body
- * names the specific gap for the reasons this notice knows, and falls back to
- * the secret/env-binding wording (the original and most common reason).
- */
 export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
   "dot_subscription_expired",
   "dot_pairing_required",
@@ -225,59 +233,134 @@ export const DOT_CONFIGURATION_INCOMPLETE_REASONS = new Set([
   "dot_config_invalid",
 ]);
 
-/** Describe disabled or dangling company secret refs, even when no affected setting can be named safely. */
+const PERSONAL_SECRET_REPAIRS = {
+  value: {
+    explanation: "The responsible user has not supplied an active personal secret value",
+    action: "The responsible user must add or update their values under Secrets → My secrets",
+  },
+  responsibleUser: {
+    explanation: "No responsible user is set for these personal secret settings",
+    action: "Set the task's responsible user so Paperclip can resolve their personal secrets",
+  },
+  definition: {
+    explanation: "The personal-secret definition is unavailable",
+    action: "Restore or activate the personal-secret definition in Secrets",
+  },
+  declaration: {
+    explanation: "The personal-secret binding is not declared",
+    action: "Repair the personal-secret declaration in the listed settings",
+  },
+  unknown: {
+    explanation: "Personal secrets could not be resolved",
+    action: "Check the run details and repair the personal-secret setup",
+  },
+};
+
+function personalSecretRepairKind(errorCode: unknown): keyof typeof PERSONAL_SECRET_REPAIRS {
+  switch (errorCode) {
+    case "user_secret_missing": case "secret_inactive": return "value";
+    case "responsible_user_missing": return "responsibleUser";
+    case "user_secret_definition_missing": case "user_secret_definition_inactive": return "definition";
+    case "binding_missing": return "declaration";
+    default: return "unknown";
+  }
+}
+
+function describeSecretSettings(settings: Set<string>): string {
+  const names = [...settings].slice(0, 5).join(", ");
+  return names + (settings.size > 5 ? ` and ${settings.size - 5} more` : "");
+}
+
+/** Describe disabled or dangling company secret refs and personal-secret gaps, even when no affected company setting can be named safely. */
 export function describeUnavailableCompanySecret(configuration: unknown) {
   if (!configuration || typeof configuration !== "object" ||
       !("reason" in configuration) || configuration.reason !== "secret_binding_missing" ||
       !("missingBindings" in configuration) || !Array.isArray(configuration.missingBindings)) return null;
 
   const settings = new Set<string>();
+  const personalSettings = new Map<keyof typeof PERSONAL_SECRET_REPAIRS, Set<string>>();
   let hasAdapterSetting = false;
   let hasOtherMissingBindings = false;
   let hasUnlistedSettings = false;
   let hasDisabled = false;
   let hasDangling = false;
   for (const binding of configuration.missingBindings) {
-    const disabled = binding?.errorCode === "secret_inactive";
-    if (binding?.bindingType !== "secret_ref" || (!disabled && binding.secretName !== null)) {
+    if (!["secret_ref", "user_secret_ref"].includes(binding?.bindingType)) {
       hasOtherMissingBindings = true;
+      continue;
+    }
+    const disabled = binding.bindingType === "secret_ref" && binding.errorCode === "secret_inactive";
+    const scope = binding.consumerType;
+    if (typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey) ||
+        !["agent", "project", "environment", "routine"].includes(scope)) {
+      // A disabled company secret is still named as the cause when its setting cannot be listed safely.
+      if (disabled) {
+        hasDisabled = true;
+        hasUnlistedSettings = true;
+      } else {
+        hasOtherMissingBindings = true;
+      }
+      continue;
+    }
+    const adapterSetting = scope === "agent" && binding.configPath === binding.envKey;
+    const setting = `${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`;
+    if (binding.bindingType === "user_secret_ref") {
+      const kind = personalSecretRepairKind(binding.errorCode);
+      const group = personalSettings.get(kind) ?? new Set<string>();
+      group.add(setting);
+      personalSettings.set(kind, group);
       continue;
     }
     hasDisabled ||= disabled;
     hasDangling ||= !disabled;
-    const scope = binding.consumerType;
-    if (!["agent", "project", "environment", "routine"].includes(scope) ||
-        typeof binding.envKey !== "string" || binding.envKey.length > 128 || !ENV_VAR_NAME_RE.test(binding.envKey)) {
-      hasUnlistedSettings = true;
-      continue;
-    }
-    const adapterSetting = scope === "agent" && binding.configPath === binding.envKey;
     hasAdapterSetting ||= adapterSetting;
-    settings.add(`${binding.envKey} (${adapterSetting ? "agent adapter configuration" : `${scope} environment variables`})`);
+    settings.add(setting);
   }
-  if (!hasDisabled && !hasDangling) return null;
-  const names = [...settings].slice(0, 5).join(", ");
-  const more = settings.size > 5 ? ` and ${settings.size - 5} more` : "";
-  const setting = hasAdapterSetting ? "setting" : "environment variable";
+  if (!hasDisabled && !hasDangling && !personalSettings.size) return null;
+  const explanations: string[] = [];
+  const actions: string[] = [];
+  if (hasDisabled || hasDangling) {
+    const cause = !hasDisabled ? "an unavailable secret" : hasDangling ? "a disabled or unavailable secret" : "a disabled secret";
+    const repair = !hasDisabled ? "Remove" : hasDangling ? "Enable any disabled secret in Secrets, or remove" : "Enable the secret in Secrets, or remove";
+    if (settings.size) {
+      const names = describeSecretSettings(settings);
+      const setting = hasAdapterSetting ? "setting" : "environment variable";
+      explanations.push(`These settings reference ${cause}: ${names}.${hasUnlistedSettings ? " Some affected settings are not listed." : ""}`);
+      actions.push(hasUnlistedSettings
+        ? `${repair} the affected bindings or bind those settings to active secrets, including ${names}.`
+        : `${repair} the affected ${setting} or replace its secret in the listed settings for ${names}.`);
+    } else {
+      explanations.push(`One or more settings reference ${cause}.`);
+      actions.push(`${repair} the affected bindings or bind those settings to active secrets.`);
+    }
+  }
+  for (const [kind, group] of personalSettings) {
+    const names = describeSecretSettings(group), repair = PERSONAL_SECRET_REPAIRS[kind];
+    explanations.push(`${repair.explanation}: ${names}.`);
+    actions.push(`${repair.action} for ${names}.`);
+  }
   const otherMissing = hasOtherMissingBindings ? " The run also reported other missing secret bindings." : "";
   const otherRepairs = hasOtherMissingBindings ? " Fix the other missing bindings shown in the run details." : "";
-  const cause = !hasDisabled ? "an unavailable secret" : hasDangling ? "a disabled or unavailable secret" : "a disabled secret";
-  const repair = !hasDisabled ? "Remove" : hasDangling ? "Enable any disabled secret in Secrets, or remove" : "Enable the secret in Secrets, or remove";
-  const affectedSettings = names
-    ? `these settings reference ${cause} — ${names}${more}.${hasUnlistedSettings ? " Some affected settings are not listed." : ""}`
-    : `one or more settings reference ${cause}.`;
-  const repairTarget = hasUnlistedSettings
-    ? "the affected bindings or bind those settings to active secrets"
-    : `the affected ${setting} or replace its secret in the listed settings`;
   return {
-    body: `The agent could not start because ${affectedSettings}${otherMissing}`,
-    nextAction: `${repair} ${repairTarget}.${otherRepairs} Then press Retry.`,
+    body: `The agent could not start. ${explanations.join(" ")}${otherMissing}`,
+    nextAction: `${actions.join(" ")}${otherRepairs} Then press Retry.`,
   };
 }
 
 export function buildConfigurationIncompleteRecoveryNoticeSeed(
   configurationIncomplete?: Record<string, unknown> | null,
-): StrandedRecoveryNoticeSeed {
+): StrandedRecoveryNoticeSeed & { nextAction: string } {
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "skill_unavailable" ||
+      readNonEmptyStringField(configurationIncomplete, "reason") === "skill_access_changed") {
+    const slug = readNonEmptyStringField(configurationIncomplete, "skillKey")?.split("/").at(-1);
+    const skill = slug && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(slug) ? `the /${slug} skill` : "a required skill";
+    return {
+      title: "Skill unavailable",
+      body: `Paperclip could not prepare ${skill}, so the agent did not start.`,
+      nextAction: "Check the skill in Skills. Restore its saved version or update the task's skill reference, then press Retry. The run details contain the preparation error.",
+      tone: "danger",
+    };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "project_git_authorization_required") {
     return { title: "Choose GitHub access", tone: "danger",
       body: "Paperclip needs permission to prepare this project's private repositories. Choose a connection in the GitHub authorization card on this task.",
@@ -366,6 +449,14 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       tone: "danger",
     };
   }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === SSH_WORKSPACE_PATH_UNAVAILABLE) {
+    return {
+      title: "SSH workspace folder unavailable",
+      body: "The agent did not start because the SSH user cannot create or open the remote workspace path set for this agent's SSH environment.",
+      nextAction: SSH_WORKSPACE_PATH_NEXT_ACTION,
+      tone: "danger",
+    };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "dot_subscription_expired") {
     return {
       title: "Dot event subscription expired",
@@ -408,6 +499,7 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
         `plugin is \`ready\` again. Moving it to \`blocked\` so an operator can ${sandboxProviderPluginRemedy(pluginStatus)} ` +
         "before resuming.",
       title: "Configuration incomplete",
+      nextAction: `The plugin that starts this agent's sandbox is not running. To fix it, ${sandboxProviderPluginRemedy(pluginStatus)}, then press Retry.`,
       tone: "danger",
     };
   }
@@ -446,15 +538,20 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
     return { ...unavailableSecret, title: "Configuration incomplete", tone: "danger" };
   }
   return {
-    body:
-      "The agent did not start because a secret it needs is not set. " +
-      "Add the secret in the agent's settings, then press Retry.",
+    body: "The agent did not start because its configuration is incomplete.",
+    nextAction: "Check the run details and correct the reported settings, then press Retry.",
     title: "Configuration incomplete",
     tone: "danger",
   };
 }
 
-export function buildExecutionReviewParticipantRecoveryNoticeSeed(): StrandedRecoveryNoticeSeed {
+export function buildExecutionReviewParticipantRecoveryNoticeSeed(workspaceWait = false): StrandedRecoveryNoticeSeed {
+  if (workspaceWait) return {
+    title: "Shared workspace unavailable",
+    body: "The review could not start because the shared workspace was busy and automatic retries ran out.",
+    nextAction: "Free the shared workspace or choose a separate workspace for this task. Then press Retry.",
+    tone: "danger",
+  };
   return {
     body:
       "The reviewer for this task did not finish the review, even after Paperclip asked again. " +
@@ -564,7 +661,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     presentation: systemNoticePresentation({ tone: seed?.tone ?? "danger", title }),
     metadata: {
       version: 1,
-      recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
+      recoveryResponsibility: (isAssignmentRefusal(input.recoveryCause) && !input.recoveryOwner) ||
+        input.recoveryCause === "configuration_incomplete" ||
         ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,

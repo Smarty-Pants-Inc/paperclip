@@ -32,6 +32,7 @@ import type {
   ReplayControlPlaneEventsInput,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  nativeRunnerCheckpointError,
   normalizePrpResultSignals,
   validatePrpEvent,
   validatePrpStructuredRunResult,
@@ -46,6 +47,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { nativeSha256 } from "./canonical.js";
 import { redactRunnerApiEvent, redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
+import { assertNoRetiredCaseHandoffResult } from "./native-session-resume.js";
 import { createNativeControllerRecovery, NATIVE_CONTROLLER_RECOVERY_MAX_BYTES, type NativeControllerCompatibility } from "./native-controller-recovery.js";
 import { eligibleNativeTaskSessionPublication, publishNativeTaskSessionInTransaction, NATIVE_TASK_SESSION_PUBLICATION_KEY,
   type NativeTaskSessionPublicationContext, type NativeTaskSessionPublicationIssue } from "./native-task-session-publication.js";
@@ -112,6 +114,44 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/**
+ * A model-made question id is model output, not protocol vocabulary. Its `id` key would otherwise be left
+ * as a typed protocol field by the output redactor, so mask the registered secret values inside it at the
+ * checkpoint copy only; the live request and provider session keep the provider-restored id.
+ */
+function maskQuestionIds(container: unknown, mask: (value: string) => string): unknown {
+  if (!container || typeof container !== "object" || Array.isArray(container)) return container;
+  const questions = (container as Record<string, unknown>).questions;
+  if (!Array.isArray(questions)) return container;
+  let changed = false;
+  const masked = questions.map((question) => {
+    if (!question || typeof question !== "object" || Array.isArray(question)) return question;
+    const entry = question as Record<string, unknown>;
+    if (typeof entry.id !== "string") return question;
+    const id = mask(entry.id);
+    if (id === entry.id) return question;
+    changed = true;
+    return { ...entry, id };
+  });
+  return changed ? { ...(container as Record<string, unknown>), questions: masked } : container;
+}
+
+function maskCheckpointQuestionIds(snapshot: PersistedNativeSession, mask: (value: string) => string): PersistedNativeSession {
+  const pending = snapshot.pendingRuntimeRequests;
+  if (!Array.isArray(pending) || pending.length === 0) return snapshot;
+  let changed = false;
+  const maskedPending = pending.map((request) => {
+    if (!request || typeof request !== "object" || Array.isArray(request)) return request;
+    const entry = request as unknown as Record<string, unknown>;
+    const input = maskQuestionIds(entry.input, mask);
+    const details = maskQuestionIds(entry.details, mask);
+    if (input === entry.input && details === entry.details) return request;
+    changed = true;
+    return { ...entry, input, details } as unknown as typeof request;
+  });
+  return changed ? { ...snapshot, pendingRuntimeRequests: maskedPending } : snapshot;
+}
+
 const reasoningEffortLabels: ReadonlySet<unknown> = new Set(REASONING_EFFORT_LABELS);
 
 /**
@@ -148,9 +188,8 @@ function assertTerminal(value: unknown): asserts value is PrpTerminalState {
   }
 }
 
-/** The coordinator no longer names this checkpoint owner's boot and generation. */
 const STEERING_RETRY_WINDOW_MS = 2_000;
-const steeringRetries = new Map<Db, ReturnType<typeof createKeyedTrailingThrottle>>();
+const steeringRetries = new WeakMap<Db, ReturnType<typeof createKeyedTrailingThrottle>>();
 /** One throttled retry per issue (at most one per STEERING_RETRY_WINDOW_MS, the last call always runs). */
 export function retryQueuedSteeringAtToolBoundary(db: Db, binding: { companyId: string; issueId: string; agentId: string }) {
   let retry = steeringRetries.get(db);
@@ -165,7 +204,10 @@ export function retryQueuedSteeringAtToolBoundary(db: Db, binding: { companyId: 
   retry(`${binding.companyId}|${binding.issueId}|${binding.agentId}`);
 }
 
+/** The coordinator no longer names this checkpoint owner's boot and generation. */
 class CheckpointOwnerTakenError extends Error {
+  // The same code as upstream's nativeRunnerCheckpointError, so its ownership-loss checks read it.
+  readonly code = "native_runner_checkpoint_owner_lost" as const;
   constructor() { super("native_runner_checkpoint_owner_lost"); }
 }
 
@@ -190,6 +232,8 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #onOwnerLost?: () => void;
   readonly #deferredEventObservers = new Map<string, Promise<void>>();
   #deferredObserverFailure: { error: unknown } | null = null;
+  #eventPersistenceTail: Promise<void> = Promise.resolve();
+  #pendingEventPersistenceCount = 0;
   /**
    * Text deltas commit in batches. A caller may start the next append before
    * a delta's receipt settles; the receipt settles after its batch commits.
@@ -267,31 +311,49 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     options?.signal.throwIfAborted();
   }
 
+  async #waitWhilePending(
+    hasPending: () => boolean,
+    nextBatch: () => Promise<unknown>,
+    abortMessage: string,
+    options?: { signal?: AbortSignal; onStep?: () => void },
+  ): Promise<void> {
+    options?.onStep?.();
+    if (!hasPending()) return;
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    let removeAbort = () => {};
+    const aborted = new Promise<never>((_resolve, reject) => {
+      if (!signal) return;
+      const abort = () => reject(signal.reason ?? new Error(abortMessage));
+      signal.addEventListener("abort", abort, { once: true });
+      removeAbort = () => signal.removeEventListener("abort", abort);
+      if (signal.aborted) abort();
+    });
+    void aborted.catch(() => {});
+    try {
+      while (hasPending()) {
+        await Promise.race([nextBatch(), aborted]);
+        options?.onStep?.();
+      }
+    } finally {
+      removeAbort();
+    }
+    options?.onStep?.();
+  }
+
   async #settleDeferredObservers(options?: { signal: AbortSignal }): Promise<void> {
     const assertActive = () => {
       this.#assertActive(options);
       if (this.#deferredObserverFailure) throw this.#deferredObserverFailure.error;
     };
-    assertActive();
-    if (this.#deferredEventObservers.size === 0) return;
-    const signal = options?.signal;
-    let removeAbort = () => {};
-    const aborted = new Promise<never>((_resolve, reject) => {
-      if (!signal) return;
-      const abort = () => reject(signal.reason ?? new Error("native event observation aborted"));
-      signal.addEventListener("abort", abort, { once: true });
-      removeAbort = () => signal.removeEventListener("abort", abort);
-      if (signal.aborted) abort();
-    });
-    try {
-      // Aborting a checkpoint revokes its writes, not already-owned accounting
-      // or output observation. Each retained promise remains observed below.
-      while (this.#deferredEventObservers.size > 0) {
-        await Promise.race([Promise.all([...this.#deferredEventObservers.values()]), aborted]);
-        assertActive();
-      }
-    } finally { removeAbort(); }
-    assertActive();
+    // Aborting a checkpoint revokes its writes, not already-owned accounting
+    // or output observation. Each retained promise remains observed below.
+    await this.#waitWhilePending(
+      () => this.#deferredEventObservers.size > 0,
+      () => Promise.all([...this.#deferredEventObservers.values()]),
+      "native event observation aborted",
+      { signal: options?.signal, onStep: assertActive },
+    );
   }
 
   #matchesPersistedBinding(run: Pick<typeof heartbeatRuns.$inferSelect,
@@ -366,7 +428,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
-    snapshot = redactRunnerApiPayloads(this.#identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot)));
+    snapshot = this.#identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot));
+    snapshot = maskCheckpointQuestionIds(snapshot, (value) => this.#identityRedactor.redact(value));
+    snapshot = redactRunnerApiPayloads(snapshot);
     const identity = snapshot.identity;
     if (
       identity.companyId !== this.#binding.companyId
@@ -457,6 +521,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       const profile: Record<string, unknown> = {
           ...record(run.runnerProfileJson),
           sessionCheckpoint: structuredClone(snapshot) as unknown as Record<string, unknown>,
+          // The ACP driver publishes its identity only after verifying the session's
+          // effective model. This is a selection, not a response-origin Pi report.
+          ...(run.runnerProfileJson?.quotaAttribution && snapshot.providerIdentity?.kind === "acpx"
+            && snapshot.providerIdentity.effectiveModel ? { quotaAttribution: {
+              ...record(run.runnerProfileJson.quotaAttribution),
+              model: { name: snapshot.providerIdentity.effectiveModel, source: "selected (ACP, verified)" },
+            } } : {}),
           ...(recovery ? { nativeControllerRecovery: createNativeControllerRecovery(snapshot, recovery.compatibility,
             header ? { runId: this.#binding.runId, runnerInstanceId: header.runnerInstanceId,
               normalizedSessionId: header.normalizedSessionId } : null) } : {}),
@@ -722,6 +793,31 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     };
   }
 
+  #enqueueEventPersistence(event: PrpEvent, startedAtMs: number, endedAtMs: number): void {
+    const observer = this.#onEventPersistence;
+    if (!observer) return;
+    this.#pendingEventPersistenceCount += 1;
+    const next = this.#eventPersistenceTail.then(async () => {
+      try {
+        await observer(event, startedAtMs, endedAtMs);
+      } catch {
+      } finally {
+        this.#pendingEventPersistenceCount -= 1;
+      }
+    });
+    this.#eventPersistenceTail = next;
+    void next;
+  }
+
+  async flushEventPersistenceObservers(options?: { signal?: AbortSignal }): Promise<void> {
+    await this.#waitWhilePending(
+      () => this.#pendingEventPersistenceCount > 0,
+      () => this.#eventPersistenceTail,
+      "native event persistence observation aborted",
+      { signal: options?.signal, onStep: () => options?.signal?.throwIfAborted() },
+    );
+  }
+
   async #observePersistedEvent(
     event: PrpEvent,
     persisted: AppendHeartbeatRunEventResult,
@@ -729,7 +825,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     persistenceEndedAt: number,
     committedAtMs: number,
   ): Promise<void> {
-    try { await this.#onEventPersistence?.(event, persistenceStartedAt, persistenceEndedAt); } catch {}
+    this.#enqueueEventPersistence(event, persistenceStartedAt, persistenceEndedAt);
     // A reader can fetch the run or remove a restored comment as soon as we publish.
     // Commit the Stop handback first, outside the append's run-row lock. A replay or
     // late clear_queue still needs the same click-time check, even after finalization.
@@ -934,11 +1030,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
+    if (this.#pendingEventPersistenceCount > 0) await this.flushEventPersistenceObservers(options);
     value = redactRunnerApiPayloads(this.#identityRedactor.redact(value, undefined, protectedResultExemptions(["result"], (value as { result?: unknown }).result)));
     if (!isCompleteInput(value)) throw new Error("native_structured_result_required");
     // Capture compatibility diagnostics before canonical validation removes
     // legacy/non-actionable attention payloads. They are operator evidence,
     // not part of the authoritative semantic result.
+    assertNoRetiredCaseHandoffResult(value.result);
     const normalizationDiagnostics = normalizePrpResultSignals(value.result);
     const validated = validatePrpStructuredRunResult(value.result);
     if (!validated.ok) throw new Error(`native_result_schema_invalid:${validated.issues[0]?.message ?? "unknown"}`);

@@ -17,6 +17,7 @@ import type {
   PlanReviewInteractionTargetContext,
 } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
+import { providerExcerpt, type ProviderExcerptInput } from "./provider-input-redaction.js";
 
 export const PLAN_REVIEW_CONTEXT_LIMITS = {
   maxThreads: 20,
@@ -26,7 +27,7 @@ export const PLAN_REVIEW_CONTEXT_LIMITS = {
   maxAnchorTextChars: 500,
 } as const;
 
-type BuildPlanReviewContextInput = {
+type BuildPlanReviewContextInput = ProviderExcerptInput & {
   db: Db;
   companyId: string;
   issueId: string;
@@ -42,9 +43,9 @@ function nonEmptyString(value: unknown) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-function truncateText(value: string, maxChars: number) {
-  if (value.length <= maxChars) return { text: value, truncated: false };
-  return { text: value.slice(0, maxChars), truncated: true };
+function anchorExcerpts(input: ProviderExcerptInput, thread: { selectedText: string; prefixText: string; suffixText: string }) {
+  const cut = (text: string) => providerExcerpt(input, text, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+  return { selectedText: cut(thread.selectedText), prefixText: cut(thread.prefixText), suffixText: cut(thread.suffixText) };
 }
 
 function authorFrom(row: {
@@ -260,9 +261,7 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
   let includedCommentCount = 0;
   let truncated = openThreadCount > threadRows.length;
   const threads = threadRows.map((thread) => {
-    const selectedText = truncateText(thread.selectedText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-    const prefixText = truncateText(thread.prefixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-    const suffixText = truncateText(thread.suffixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+    const { selectedText, prefixText, suffixText } = anchorExcerpts(input, thread);
     if (selectedText.truncated || prefixText.truncated || suffixText.truncated) truncated = true;
 
     const threadComments = commentsByThread.get(thread.id) ?? [];
@@ -273,11 +272,11 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
         break;
       }
       const allowedChars = Math.min(PLAN_REVIEW_CONTEXT_LIMITS.maxBodyChars, remainingBodyChars);
-      const body = truncateText(comment.body, allowedChars);
+      const body = providerExcerpt(input, comment.body, allowedChars);
       if (body.truncated) truncated = true;
       remainingBodyChars -= body.text.length;
       includedCommentCount += 1;
-      comments.push({
+      const entry = {
         id: comment.id,
         threadId: comment.threadId,
         body: body.text,
@@ -285,13 +284,15 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
         author: authorFrom(comment),
         createdAt: comment.createdAt.toISOString(),
         updatedAt: comment.updatedAt.toISOString(),
-      });
+      };
+      body.bind(entry, "body");
+      comments.push(entry);
     }
 
     const commentsTruncated = comments.length < threadComments.length;
     if (commentsTruncated) truncated = true;
 
-    return {
+    const entry = {
       id: thread.id,
       documentKey: thread.documentKey,
       documentId: thread.documentId,
@@ -313,6 +314,10 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
       createdAt: thread.createdAt.toISOString(),
       updatedAt: thread.updatedAt.toISOString(),
     };
+    selectedText.bind(entry, "selectedText");
+    prefixText.bind(entry, "prefixText");
+    suffixText.bind(entry, "suffixText");
+    return entry;
   });
 
   const omittedCommentCount = Math.max(0, commentCount - includedCommentCount);
@@ -470,9 +475,7 @@ export async function buildDocumentReviewContext(
     let documentIncludedComments = 0;
     let documentTruncated = openThreadCount > threadRows.length;
     const threads = threadRows.map((thread) => {
-      const selectedText = truncateText(thread.selectedText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-      const prefixText = truncateText(thread.prefixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-      const suffixText = truncateText(thread.suffixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+      const { selectedText, prefixText, suffixText } = anchorExcerpts(input, thread);
       if (selectedText.truncated || prefixText.truncated || suffixText.truncated) documentTruncated = true;
       const sourceComments = commentsByThread.get(thread.id) ?? [];
       const comments = [];
@@ -481,8 +484,8 @@ export async function buildDocumentReviewContext(
           documentTruncated = true;
           break;
         }
-        const body = truncateText(
-          comment.body,
+        const body = providerExcerpt(
+          input, comment.body,
           Math.min(PLAN_REVIEW_CONTEXT_LIMITS.maxBodyChars, remainingBodyChars),
         );
         if (body.truncated) documentTruncated = true;
@@ -490,7 +493,7 @@ export async function buildDocumentReviewContext(
         remainingComments -= 1;
         documentIncludedComments += 1;
         includedComments += 1;
-        comments.push({
+        const entry = {
           id: comment.id,
           threadId: comment.threadId,
           body: body.text,
@@ -498,11 +501,13 @@ export async function buildDocumentReviewContext(
           author: authorFrom(comment),
           createdAt: comment.createdAt.toISOString(),
           updatedAt: comment.updatedAt.toISOString(),
-        });
+        };
+        body.bind(entry, "body");
+        comments.push(entry);
       }
       const commentsTruncated = comments.length < sourceComments.length;
       if (commentsTruncated) documentTruncated = true;
-      return {
+      const entry = {
         id: thread.id,
         documentKey: thread.documentKey,
         documentId: thread.documentId,
@@ -524,6 +529,10 @@ export async function buildDocumentReviewContext(
         createdAt: thread.createdAt.toISOString(),
         updatedAt: thread.updatedAt.toISOString(),
       };
+      selectedText.bind(entry, "selectedText");
+      prefixText.bind(entry, "prefixText");
+      suffixText.bind(entry, "suffixText");
+      return entry;
     });
 
     remainingThreads -= threads.length;

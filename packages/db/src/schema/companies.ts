@@ -1,4 +1,4 @@
-import type { AgentIdentityPolicy, InteractionResolverGovernance } from "@paperclipai/shared";
+import type { AgentIdentityPolicy, AiBillingPolicy, InteractionResolverGovernance } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import { check, numeric, pgTable, uuid, text, integer, timestamp, boolean, jsonb, uniqueIndex } from "drizzle-orm/pg-core";
 
@@ -12,6 +12,9 @@ export const companies = pgTable(
     pauseReason: text("pause_reason"),
     pausedAt: timestamp("paused_at", { withTimezone: true }),
     lastResumedAt: timestamp("last_resumed_at", { withTimezone: true }),
+    stopReason: text("stop_reason"),
+    stoppedAt: timestamp("stopped_at", { withTimezone: true }),
+    aiBillingPolicy: text("ai_billing_policy").$type<AiBillingPolicy>().notNull().default("allow_paid"),
     issuePrefix: text("issue_prefix").notNull().default("PAP"),
     issueCounter: integer("issue_counter").notNull().default(0),
     budgetMonthlyCents: integer("budget_monthly_cents").notNull().default(0),
@@ -52,6 +55,10 @@ export const companies = pgTable(
     agentIdentityPolicyCheck: check(
       "companies_agent_identity_policy_check",
       sql`${table.agentIdentityPolicy} is null or ${table.agentIdentityPolicy} in ('open_local_profiles', 'delegated_profiles', 'strict_agent_keys')`,
+    ),
+    aiBillingPolicyCheck: check(
+      "companies_ai_billing_policy_check",
+      sql`${table.aiBillingPolicy} in ('allow_paid', 'subscription_only')`,
     ),
   }),
 );

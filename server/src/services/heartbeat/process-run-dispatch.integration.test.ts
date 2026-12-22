@@ -23,19 +23,22 @@ describe("warm follow-up placement", () => {
         PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: "1", HEARTBEAT_SCHEDULER_ENABLED: "true" },
     });
     children.push(child);
-    function request(message: object | string) {
-      return new Promise<Claim>((resolve, reject) => {
+    function request<T = Claim>(message: object | string) {
+      return new Promise<T>((resolve, reject) => {
         const exit = () => reject(new Error("controller exited before its response"));
         child.once("exit", exit);
-        child.once("message", (reply: Claim & { error?: string }) => {
+        child.once("message", (reply: T & { error?: string }) => {
           child.off("exit", exit);
           if (reply.error) reject(new Error(reply.error)); else resolve(reply);
         });
         child.send(message);
       });
     }
-    const { bootId, pid, hostHash, processStartedAt } = await request(database.connectionString);
-    return { bootId, pid, hostHash, processStartedAt, request };
+    const { bootId, pid, hostHash, processStartedAt } = await request<Claim>(database.connectionString);
+    return { bootId, pid, hostHash, processStartedAt, request,
+      async setCanDispatch(canDispatch: boolean) {
+        await request<{ bootId: string; canDispatch: boolean }>({ canDispatch });
+      } };
   }
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("warm-claim-");
@@ -119,9 +122,14 @@ describe("warm follow-up placement", () => {
     "closing", "stopped", "gone", "draining"])("places the follow-up: %s", async mode => {
     const f = await followUp(mode);
     try {
-      if (mode === "draining" || mode === "gone" || mode === "closing" || mode === "stopped") {
-        const state = mode === "closing" ? { fencedByEpoch: 1 } : mode === "stopped" ? { stoppedAt: new Date() }
-          : { dispatchLeaseExpiresAt: mode === "draining" ? null : new Date(0) };
+      if (mode === "draining" || mode === "gone") {
+        await owner.setCanDispatch(false);
+        // Draining stops the owner's renewal, so the lease can now be written without a race: 'gone' keeps
+        // an expired lease, as an owner that stopped renewing has, and 'draining' keeps the cleared one.
+        if (mode === "gone") await db.update(controllerInstances).set({ dispatchLeaseExpiresAt: new Date(0) })
+          .where(eq(controllerInstances.bootId, owner.bootId));
+      } else if (mode === "closing" || mode === "stopped") {
+        const state = mode === "closing" ? { fencedByEpoch: 1 } : { stoppedAt: new Date() };
         await db.update(controllerInstances).set(state).where(eq(controllerInstances.bootId, owner.bootId));
       }
       const first = await peer.request(f);
@@ -136,7 +144,9 @@ describe("warm follow-up placement", () => {
       }
     } finally {
       for (const id of [f.runId, f.busy]) await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
-      await db.update(controllerInstances).set({ stoppedAt: null, fencedByEpoch: null, dispatchLeaseExpiresAt: new Date(Date.now() + 20_000) })
+      if (mode === "draining" || mode === "gone") await owner.setCanDispatch(true);
+      await db.update(controllerInstances).set({ stoppedAt: null, fencedByEpoch: null,
+        ...(mode === "draining" || mode === "gone" ? {} : { dispatchLeaseExpiresAt: new Date(Date.now() + 20_000) }) })
         .where(eq(controllerInstances.bootId, owner.bootId));
     }
   });

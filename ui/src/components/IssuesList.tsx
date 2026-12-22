@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { QueryErrorState } from "./QueryView";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
@@ -13,7 +14,8 @@ import { startTransition, useDeferredValue, useEffect, useMemo, useState, useCal
 import type { ReactNode } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVisibilityRefetchInterval } from "@/lib/polling";
-import { accessApi } from "../api/access";
+import { companyLabelsQuery } from "../lib/company-labels-query";
+import { companyUserDirectoryQueryOptions } from "../lib/companyUserDirectoryQuery";
 import { describeError } from "../api/errors";
 import { useDialogActions } from "../context/DialogContext";
 import { useCompany } from "../context/CompanyContext";
@@ -104,7 +106,7 @@ import { buildIssueTree, countDescendants } from "../lib/issue-tree";
 import { getInboxKeyboardSelectionIndex } from "../lib/inbox";
 import { hasBlockingShortcutDialog, isKeyboardShortcutTextInputTarget } from "../lib/keyboardShortcuts";
 import { buildSubIssueDefaultsForViewer } from "../lib/subIssueDefaults";
-import { statusBadge } from "../lib/status-colors";
+import { progressSegmentClasses, statusBadge } from "../lib/status-colors";
 import { isSuccessfulRunHandoffRequired } from "../lib/successful-run-handoff";
 import {
   loadTaskCollectionPreferences,
@@ -354,7 +356,7 @@ function IssueDateSeparator({ label }: { label: string }) {
     >
       <span className="h-px min-w-0 flex-1 bg-border/80" aria-hidden="true" data-date-group-rule="" />
       <span
-        className="shrink-0 text-(length:--text-nano) font-medium uppercase tracking-wider text-muted-foreground/70"
+        className={`shrink-0 text-(length:--text-nano) font-medium uppercase tracking-wider ${uiStyle("text-muted-foreground/70", "text-muted-foreground")}`}
         data-date-group-label=""
       >
         {label}
@@ -817,11 +819,7 @@ function StreamlinedIssuesList({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
-  const { data: companyMembers } = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId!),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
+  const { data: companyMembers } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId));
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
@@ -1112,8 +1110,7 @@ function StreamlinedIssuesList({
     const map = new Map<string, string>();
     for (const project of projects ?? []) {
       const defaultWorkspaceId =
-        project.executionWorkspacePolicy?.defaultProjectWorkspaceId
-        ?? project.primaryWorkspace?.id
+        project.primaryWorkspace?.id
         ?? null;
       if (defaultWorkspaceId) map.set(project.id, defaultWorkspaceId);
     }
@@ -1282,11 +1279,20 @@ function StreamlinedIssuesList({
     selectedCompanyId,
     issueIdsForExternalObjectSummaries,
   );
+  const { data: labels } = useQuery({
+    ...companyLabelsQuery(selectedCompanyId!),
+    enabled: !!selectedCompanyId,
+  });
+  const labelCatalogById = useMemo(
+    () => new Map((labels ?? []).map((label) => [label.id, label])),
+    [labels],
+  );
   const issueFilterContext = useMemo(() => ({
     ...issueFilterWorkspaceContext,
     externalObjectSummaryByIssueId,
     externalObjectSummariesReady: externalObjectSummariesReady && !externalObjectSummariesLoading,
-  }), [externalObjectSummariesLoading, externalObjectSummariesReady, externalObjectSummaryByIssueId, issueFilterWorkspaceContext]);
+    labelCatalogById,
+  }), [externalObjectSummariesLoading, externalObjectSummariesReady, externalObjectSummaryByIssueId, issueFilterWorkspaceContext, labelCatalogById]);
   const externalObjectFilterLoading = hasExternalObjectStatusFilters
     && externalObjectSummariesLoading
     && !externalObjectSummariesReady;
@@ -1374,12 +1380,6 @@ function StreamlinedIssuesList({
     };
   }, [checklistAffordanceEnabled, filtered, issueById, viewState.nestingEnabled]);
 
-  const { data: labels } = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
-  });
-
   const activeFilterCount = countActiveIssueFilters(viewState, enableAgentCreatedVisibilityFilter);
   const boardHighVolume = viewState.viewMode === "board" && filtered.length > KANBAN_BOARD_HIGH_VOLUME_THRESHOLD;
   const boardCompactCards =
@@ -1406,9 +1406,12 @@ function StreamlinedIssuesList({
   );
   // Rows the hierarchy adds (a matched task's parents and children) can reference workspaces no page row does.
   // Read just those, so such a row shows its workspace name and filter button.
-  const pageWorkspaceIds = new Set(referencedExecutionWorkspaceIds);
-  const hierarchyOnlyWorkspaceIds = collectReferencedExecutionWorkspaceIds(hierarchyEnabled ? hierarchy.issues : EMPTY_ISSUE_LIST)
-    .filter((id) => !pageWorkspaceIds.has(id));
+  let hierarchyOnlyWorkspaceIds: string[] = [];
+  if (hierarchyEnabled && isolatedWorkspacesEnabled && hierarchy.issues.length > 0) {
+    const pageWorkspaceIds = new Set(referencedExecutionWorkspaceIds);
+    hierarchyOnlyWorkspaceIds = collectReferencedExecutionWorkspaceIds(hierarchy.issues)
+      .filter((id) => !pageWorkspaceIds.has(id));
+  }
   const hierarchyOnlyWorkspaceIdsKey = hierarchyOnlyWorkspaceIds.join(",");
   const hierarchyWorkspaceLookupEnabled =
     !!selectedCompanyId && isolatedWorkspacesEnabled && hierarchyOnlyWorkspaceIds.length > 0;
@@ -2099,7 +2102,7 @@ function StreamlinedIssuesList({
             agents={agents}
             creators={creatorOptions}
             projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
-            labels={labels?.map((label) => ({ id: label.id, name: label.name, color: label.color }))}
+            labels={labels}
             currentUserId={currentUserId}
             enableExternalObjectFilters={externalObjectsEnabled}
             enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter}
@@ -2375,7 +2378,7 @@ function StreamlinedIssuesList({
                         target.scrollIntoView({ behavior: "smooth", block: "nearest" });
                         target.focus?.();
                       }}
-                      className="inline-flex items-center rounded-full border border-amber-400/45 bg-amber-50/60 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-amber-700 hover:bg-amber-100/80 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300"
+                      className={`inline-flex items-center rounded-full border ${uiStyle("border-amber-400/45 bg-amber-50/60 px-1.5 py-0.5 text-(length:--text-nano) font-medium text-amber-700 hover:bg-amber-100/80 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300", "border-warning/30 bg-warning-surface px-1.5 py-0.5 text-(length:--text-nano) font-medium text-warning hover:bg-warning/15")}`}
                       title={firstVisibleBlockerTitle}
                       aria-label={firstVisibleBlockerTitle}
                     >
@@ -2432,14 +2435,14 @@ function StreamlinedIssuesList({
                                   Paused
                                 </Badge>
                               ) : (
-                                <Badge variant="outline" className="ml-1.5 border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) text-amber-700 dark:text-amber-300">
+                                <Badge variant="outline" className={uiStyle("ml-1.5 border-amber-500/40 bg-amber-500/10 px-1.5 text-(length:--text-nano) text-amber-700 dark:text-amber-300", "ml-1.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) text-warning")}>
                                   {issueBadge}
                                 </Badge>
                               )
                             ) : null}
                             {isSuccessfulRunHandoffRequired(issue) ? (
                               <Badge variant="outline"
-                                className="ml-1.5 border-amber-400/45 bg-amber-50/60 px-1.5 text-(length:--text-nano) text-amber-700 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300"
+                                className={uiStyle("ml-1.5 border-amber-400/45 bg-amber-50/60 px-1.5 text-(length:--text-nano) text-amber-700 dark:border-amber-300/35 dark:bg-amber-400/10 dark:text-amber-300", "ml-1.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) text-warning")}
                                 aria-label="Needs next step"
                                 title="This task needs a next step"
                               >
@@ -2502,6 +2505,8 @@ function StreamlinedIssuesList({
                               <button
                                 type="button"
                                 data-slot="icon-button"
+                                aria-label={uiRefresh ? (`${isExpanded ? "Collapse" : "Expand"} ${issue.title}`) : undefined}
+                                aria-expanded={uiRefresh ? isExpanded : undefined}
                                 className="relative z-10 hidden w-4 shrink-0 items-center justify-center sm:inline-flex"
                                 onClick={toggleCollapse}
                               >

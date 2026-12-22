@@ -82,7 +82,7 @@ export function registerGitHubTerminalResponseWork(
       .innerJoin(issues, and(eq(issues.id, chatConversations.issueId), eq(issues.companyId, chatActions.companyId)))
       .leftJoin(chatEndpointResources, and(eq(chatEndpointResources.id, chatConversations.resourceId), eq(chatEndpointResources.companyId, chatActions.companyId)))
       .leftJoinLateral(latestIssueRun, sql`true`)
-      .where(and(eq(chatActions.kind, "github_response_comment"), eq(chatActions.status, "processed"),
+      .where(and(sql`${chatActions.kind} = 'github_response_comment'`, sql`${chatActions.status} = 'processed'`,
         isNotNull(chatActions.deliveryId), isNotNull(chatEndpoints.assignedAgentId),
         sql`(coalesce(${chatActions.result}->>'final', 'false') <> 'true' or (
           -- A status notice settled the request before its latest run of it started,

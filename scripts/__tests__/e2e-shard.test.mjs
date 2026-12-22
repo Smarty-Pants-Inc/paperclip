@@ -35,7 +35,7 @@ const routingWorkflow = path.join(repoRoot, ".github", "workflows", "ci-routing.
 const ciTaskMatrixPath = path.join(repoRoot, ".github", "ci-task-matrix.json");
 const SHARD_COUNT = JSON.parse(readFileSync(ciTaskMatrixPath, "utf8")).e2e_shards.length;
 const TARGET_AWS_SHARD_COUNT = 16;
-const TARGET_HOSTED_SHARD_COUNT = 4;
+const TARGET_HOSTED_SHARD_COUNT = 5;
 
 function runShard(args, ciPlan = "") {
   const result = spawnSync(process.execPath, [script, ...args], {
@@ -108,14 +108,14 @@ function runStackScope(stack, prBaseRef) {
   }
 }
 
-function runAggregate(block, fullCi, overrides = {}) {
+function runAggregate(block, fullCi, overrides = {}, eventName = "pull_request") {
   const code = block.split("          node --input-type=module <<'NODE'\n")[1].split("\n          NODE")[0]
     .split("\n").map((line) => line.slice(10)).join("\n");
   const names = /needs: \[([^\]]+)\]/.exec(block)[1].split(", ");
   const results = Object.fromEntries(names.map((name) => [name, { result: overrides[name]
     ?? (name === "gate" || name === "policy" || fullCi ? "success" : "skipped") }]));
   return spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", env: {
-    ...process.env, FULL_CI: String(fullCi), CI_PLAN: "", CI_RESULTS: JSON.stringify(results),
+    ...process.env, GITHUB_EVENT_NAME: eventName, FULL_CI: String(fullCi), CI_PLAN: "", CI_RESULTS: JSON.stringify(results),
   } });
 }
 
@@ -434,6 +434,10 @@ test("the trusted PR workflow keeps a stable aggregate check named e2e over the 
   );
   assert.equal(runAggregate(aggregate, true).status, 0);
   assert.equal(runAggregate(aggregate, false).status, 0);
+  assert.equal(runAggregate(aggregate, true, {}, "merge_group").status, 0);
+  const incompleteMergeGroup = runAggregate(aggregate, false, {}, "merge_group");
+  assert.notEqual(incompleteMergeGroup.status, 0);
+  assert.match(incompleteMergeGroup.stderr, /Merge-group runs require full_ci=true scope/);
   for (const result of ["failure", "cancelled", "skipped"]) {
     assert.notEqual(runAggregate(aggregate, true, { e2e_shards: result }).status, 0);
   }

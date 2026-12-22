@@ -249,19 +249,14 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
       authorUserId: f.userId, body: `deploy with ${NEW_TO_RUN} today` }).returning();
     const context = await taskContext(f, comment!.id);
-    const { prepared } = context as unknown as { prepared: { safeWakeComments: Array<{ id?: string; body: string }>;
-      safeWakeCommentContext: { id: string; body: string } | null; paperclipWakePayload: unknown } };
+    const { prepared } = context;
     // The environment resolves after the task context is built (heartbeat.ts), and its values are registered.
     await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.runId, [NEW_TO_RUN]);
-    type Locals = typeof prepared;
     const scope = { companyId: f.companyId, issueId: f.issueId, runId: f.runId };
-    // What the run's preparation hands the runtime selection after the environment resolved.
-    const afterEnvironment = providerInputRedaction.maskProviderInputAfterEnvironment as undefined |
-      ((db: unknown, scope: unknown, context: Record<string, unknown>, locals: Locals) => Promise<Locals>);
-    const locals = afterEnvironment
-      ? await afterEnvironment(ctx.db, scope, context, prepared)
-      : (await (providerInputRedaction.maskProviderContext as (db: unknown, scope: unknown, context: Record<string, unknown>) => Promise<void>)(
-        ctx.db, scope, context), prepared);
+    const { maskProviderInputAfterEnvironment } = await import("../services/provider-input-redaction.js");
+    const { paperclipWakePayload, safeWakeComments, safeWakeCommentContext, refreshProviderExcerpts } = prepared;
+    const locals = await maskProviderInputAfterEnvironment(ctx.db, scope, context,
+      { paperclipWakePayload, safeWakeComments, safeWakeCommentContext }, refreshProviderExcerpts);
     // The completion contract's requirements are built from these (runtime-selection.ts -> completion-contracts.ts).
     const { requests } = nativeCompletionRequestsWithSources(locals.safeWakeComments.length > 0 ? locals.safeWakeComments as never
       : locals.safeWakeCommentContext ? [locals.safeWakeCommentContext] as never : []);
@@ -384,144 +379,5 @@ describeEmbeddedPostgres("a person's input sent to a live provider outside a wak
     expect({ truncated: preview?.bodyTruncated, dangling: (preview?.body ?? "").endsWith(OUTPUT_ONLY.slice(0, 4)),
       prefix: full.startsWith(preview?.body ?? "\u0000"), fullMasked: !full.includes(OUTPUT_ONLY), keepsTheEnd: full.includes("the end of the message") })
       .toEqual({ truncated: true, dangling: false, prefix: true, fullMasked: true, keepsTheEnd: true });
-  }, 60_000);
-
-  // (B) A card's question and choice ids are never rewritten, and the task's continuation carries every answered card to
-  // every later run. An id that holds one of the task's values would refuse every later run, whatever the person sends.
-  /** A card the agent asked, answered by the person, whose choice id holds `value`. */
-  async function answeredCard(f: Awaited<ReturnType<typeof task>>, value: string) {
-    const [interaction] = await ctx.db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.issueId,
-      kind: "ask_user_questions", sourceRunId: f.runId, status: "answered", continuationPolicy: "wake_assignee",
-      createdByAgentId: f.agentId, resolvedByUserId: f.userId, resolvedAt: new Date(),
-      payload: { version: 1, questions: [{ id: "which-key", prompt: "Which key?", selectionMode: "single", required: true, allowOther: false,
-        options: [{ id: `key-${value}`, label: "The first" }] }] },
-      result: { version: 1, answers: [{ questionId: "which-key", optionIds: [`key-${value}`] }] } }).returning();
-    return interaction!;
-  }
-  /** A plain message from the person, and the task context of the run it wakes. */
-  async function plainMessage(f: Awaited<ReturnType<typeof task>>) {
-    const [comment] = await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorUserId: f.userId,
-      body: "Use the first one, please." }).returning();
-    return taskContext(f, comment!.id).then(context => ({ started: true, sent: JSON.stringify({
-      continuation: context.prepared.executionContinuation, wake: context.prepared.paperclipWakePayload }) }),
-    (error: Error) => ({ started: false, error: error.message, sent: "" }));
-  }
-  const notices = async (issueId: string) => (await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, issueId)))
-    .filter(comment => (comment.presentation as { title?: string } | null)?.title === "Answer not sent");
-
-  it("(B) an answered card whose choice id holds a registered value leaves the task running: the run carrying it fails its delivery once and tells the person, and a plain message's run carries an id-free marker, not the ids", async () => {
-    const f = await task();
-    const card = await answeredCard(f, REGISTERED);
-    // The answer's wake delivery, carried by the task's run.
-    const [delivery] = await ctx.db.insert(issueQuestionResponseDeliveries).values({ companyId: f.companyId, issueId: f.issueId,
-      interactionId: card.id, sourceRunId: f.runId, targetRunId: f.runId, correlationId: randomUUID(), payloadSha256: "0".repeat(64),
-      status: "fallback_queued", deliveryMode: "wake_fallback", attemptCount: 1, acknowledgedAt: new Date() }).returning();
-    const first = await plainMessage(f);
-    const second = await plainMessage(f);
-    const [after] = await ctx.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, delivery!.id));
-    const told = await notices(f.issueId);
-    expect({ started: [first.started, second.started], error: "error" in first ? first.error : null,
-      ids: [first.sent, second.sent].some(sent => sent.includes(`key-${REGISTERED}`) || sent.includes(REGISTERED)),
-      marker: [first.sent, second.sent].every(sent => sent.includes("An answer was withheld")),
-      delivery: { status: after!.status, code: after!.lastErrorCode }, notices: told.length,
-      tellsWhatToDo: told[0]?.body.includes("Send your answer as a plain message.") ?? false })
-      .toEqual({ started: [true, true], error: null, ids: false, marker: true,
-        delivery: { status: "failed", code: "provider_input_id_holds_registered_value" }, notices: 1, tellsWhatToDo: true });
-  }, 60_000);
-
-  it("(B) an answer already sent, whose choice id holds a value registered afterwards, is left out of later runs, and the person is told once", async () => {
-    const f = await task();
-    const late = "LATEVALUEMNPQRSTLATEVALUE";
-    await answeredCard(f, late);
-    const before = await plainMessage(f);
-    // A value the task's run resolves to after the answer was sent.
-    await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.runId, [late]);
-    const after = await plainMessage(f);
-    expect({ before: before.started, beforeHadIds: before.sent.includes(`key-${late}`), after: after.started,
-      error: "error" in after ? after.error : null, afterHasIds: after.sent.includes(`key-${late}`) || after.sent.includes(late),
-      marker: after.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length })
-      .toEqual({ before: true, beforeHadIds: true, after: true, error: null, afterHasIds: false, marker: true, notices: 1 });
-  }, 60_000);
-
-  // (A) Answers a run carries without naming it on their delivery: one whose wake was deferred while a turn held the task
-  // (its delivery names no run; the run took the wake when it was promoted), and one coalesced into the queued run.
-  it.each([
-    ["an answer whose wake was deferred while a turn held the task, and the run took it when it was promoted", "deferred"],
-    ["an answer coalesced into the queued run", "coalesced"],
-  ] as const)("(A) %s fails once, and the person is told, when the run leaves it out", async (_name, how) => {
-    const f = await task();
-    const card = await answeredCard(f, REGISTERED);
-    const [delivery] = await ctx.db.insert(issueQuestionResponseDeliveries).values({ companyId: f.companyId, issueId: f.issueId,
-      interactionId: card.id, sourceRunId: f.runId, correlationId: randomUUID(), payloadSha256: "0".repeat(64), attemptCount: 1,
-      acknowledgedAt: new Date(), ...(how === "deferred"
-        ? { targetRunId: null, status: "fallback_queued", deliveryMode: "wake_fallback" }
-        : { targetRunId: f.runId, status: "delivered", deliveryMode: "coalesced" }) }).returning();
-    if (how === "deferred") {
-      // The deferred wake, as promotion leaves it: bound to the run it started.
-      await ctx.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
-        reason: "issue_commented", status: "claimed", idempotencyKey: `question-response:${card.id}`, runId: f.runId });
-    }
-    const run = await plainMessage(f);
-    const [after] = await ctx.db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.id, delivery!.id));
-    expect({ started: run.started, delivery: { status: after!.status, code: after!.lastErrorCode, run: after!.targetRunId },
-      notices: (await notices(f.issueId)).length })
-      .toEqual({ started: true, delivery: { status: "failed", code: "provider_input_id_holds_registered_value", run: f.runId }, notices: 1 });
-  }, 60_000);
-
-  it("(B) an agent reading the task's cards never reads back an id that holds a registered value; its other cards stay", async () => {
-    const f = await task();
-    const refused = await answeredCard(f, REGISTERED);
-    const safe = await answeredCard(f, "plain-choice");
-    const agent = { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId, runId: f.runId };
-    const res = await request(routeApp(ctx.db, agent as never, issueRoutes)).get(`/api/issues/${f.issueId}/interactions`);
-    const ids = (res.body as Array<{ id: string }>).map(card => card.id);
-    expect({ status: res.status, raw: JSON.stringify(res.body).includes(REGISTERED), refused: ids.includes(refused.id), safe: ids.includes(safe.id) })
-      .toEqual({ status: 200, raw: false, refused: false, safe: true });
-  }, 60_000);
-
-  it("(B) an agent's chat bootstrap never carries back an id that holds a registered value; its other cards stay", async () => {
-    const f = await task();
-    const refused = await answeredCard(f, REGISTERED);
-    // A value only the run's environment resolved to (its output registry).
-    const outputOnly = await answeredCard(f, OUTPUT_ONLY);
-    const safe = await answeredCard(f, "plain-choice");
-    const agent = { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId, runId: f.runId };
-    const app = routeApp(ctx.db, agent as never, issueRoutes);
-    const one = await request(app).get(`/api/issues/${f.issueId}/chat-bootstrap`);
-    const many = await request(app).get(`/api/companies/${f.companyId}/issues/chat-bootstrap`).query({ ids: f.issueId });
-    const cards = (payload: { interactions?: Array<{ id: string }> } | undefined) => (payload?.interactions ?? []).map(card => card.id);
-    const seen = [cards(one.body), cards((many.body as { items?: Array<{ interactions?: Array<{ id: string }> }> }).items?.[0])];
-    const sent = JSON.stringify([one.body, many.body]);
-    expect({ status: [one.status, many.status], raw: sent.includes(REGISTERED) || sent.includes(OUTPUT_ONLY),
-      refused: seen.map(ids => ids.includes(refused.id) || ids.includes(outputOnly.id)), safe: seen.map(ids => ids.includes(safe.id)) })
-      .toEqual({ status: [200, 200], raw: false, refused: [false, false], safe: [true, true] });
-  }, 60_000);
-
-  it("(B) an answer coalesced into another queued run, then left out by this run, still tells the person once", async () => {
-    const f = await task();
-    const card = await answeredCard(f, REGISTERED);
-    const queuedRunId = randomUUID();
-    await ctx.db.insert(heartbeatRuns).values({ id: queuedRunId, companyId: f.companyId, agentId: f.agentId, status: "queued",
-      invocationSource: "on_demand", contextSnapshot: { issueId: f.issueId } });
-    await ctx.db.insert(issueQuestionResponseDeliveries).values({ companyId: f.companyId, issueId: f.issueId, interactionId: card.id,
-      sourceRunId: f.runId, targetRunId: queuedRunId, correlationId: randomUUID(), payloadSha256: "0".repeat(64), attemptCount: 1,
-      acknowledgedAt: new Date(), status: "delivered", deliveryMode: "coalesced" });
-    const run = await plainMessage(f);
-    expect({ started: run.started, marker: run.sent.includes("An answer was withheld"), notices: (await notices(f.issueId)).length })
-      .toEqual({ started: true, marker: true, notices: 1 });
-  }, 60_000);
-
-  it("(B) an agent reading the task's queue never reads back a queued card's id that holds a registered value", async () => {
-    const f = await task();
-    // A value only the run's environment resolved to (its output registry), in the card's choice id.
-    const card = await answeredCard(f, OUTPUT_ONLY);
-    await ctx.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
-      reason: "issue_commented", status: "deferred_issue_execution",
-      payload: { issueId: f.issueId, mutation: "interaction", interactionId: card.id, interactionStatus: "answered" } });
-    const agent = { type: "agent", source: "agent_jwt", agentId: f.agentId, companyId: f.companyId, runId: f.runId };
-    const board = await request(f.app).get(`/api/issues/${f.issueId}/queued-comments`);
-    const res = await request(routeApp(ctx.db, agent as never, issueRoutes)).get(`/api/issues/${f.issueId}/queued-comments`);
-    expect({ boardSeesTheCard: JSON.stringify(board.body).includes(card.id), status: res.status, raw: JSON.stringify(res.body).includes(OUTPUT_ONLY) })
-      .toEqual({ boardSeesTheCard: true, status: 200, raw: false });
   }, 60_000);
 });

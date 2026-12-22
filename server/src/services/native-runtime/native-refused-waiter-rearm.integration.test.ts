@@ -65,9 +65,7 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
 
   it.each([
     { waited: "2 min", waitedMs: 2 * 60_000, refusal: "the task is blocked", status: "blocked", executionRunIsWaiter: true },
-    { waited: "past 10 min", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, refusal: "the task is blocked", status: "blocked", executionRunIsWaiter: true },
     { waited: "2 min", waitedMs: 2 * 60_000, refusal: "another run holds the execution lock", status: "in_progress", executionRunIsWaiter: false },
-    { waited: "past 10 min", waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000, refusal: "another run holds the execution lock", status: "in_progress", executionRunIsWaiter: false },
   ])("is looked at again 30 seconds after a refusal, not dropped ($refusal, waited $waited), and is left as it is", async refusal => {
     const seeded = await waiter({ status: refusal.status, waitedMs: refusal.waitedMs, executionRunIsWaiter: refusal.executionRunIsWaiter });
     const otherRunId = randomUUID();
@@ -85,6 +83,31 @@ describe("a waiter for a warm owner whose resume claim is refused", () => {
     expect(run.status).toBe("running");
     expect(coordinator).toMatchObject({ phase: "retryable_failure", failureCode: NATIVE_RETAINED_OWNER_WAIT, leaseOwner: null });
     expect(issue.executionRunId).toBe(refusal.executionRunIsWaiter ? seeded.runId : otherRunId);
+    expect(run.runnerProfileJson?.sessionCheckpoint).toEqual(checkpoint);
+  }, 30_000);
+
+  // Past the bound a refused waiter is no longer left as it is (these two rows asserted that before): it ends as a
+  // claimed waiter ends at the bound, before any provider turn, with the session kept and its own lock released.
+  it.each([
+    { refusal: "the task is blocked", status: "blocked", executionRunIsWaiter: true },
+    { refusal: "another run holds the execution lock", status: "in_progress", executionRunIsWaiter: false },
+  ])("ends at the bound when refused past it ($refusal), keeping the session", async refusal => {
+    const seeded = await waiter({ status: refusal.status, waitedMs: WARM_OWNER_HANDOVER_TIMEOUT_MS + 60_000,
+      executionRunIsWaiter: refusal.executionRunIsWaiter });
+    const otherRunId = randomUUID();
+    if (!refusal.executionRunIsWaiter) {
+      await db.insert(heartbeatRuns).values({ id: otherRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "scheduled_retry",
+        runtimeMode: "native", nativeIssueId: seeded.issueId, issueId: seeded.issueId, contextSnapshot: { issueId: seeded.issueId }, invocationSource: "on_demand" });
+      await db.update(issues).set({ executionRunId: otherRunId }).where(eq(issues.id, seeded.issueId));
+    }
+    expect(await recheck(seeded.runId)).toEqual([]);
+    const { run, coordinator, issue } = await read(seeded.runId, seeded.issueId);
+    expect({ status: run.status, errorCode: run.errorCode, nativePhase: run.nativePhase }).toEqual({ status: "failed",
+      errorCode: "native_warm_owner_handover_timeout", nativePhase: "terminal_failure" });
+    expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_warm_owner_handover_timeout",
+      leaseOwner: null, nextAttemptAt: null });
+    // Its own lock is released; another run's lock is left to that run.
+    expect(issue.executionRunId).toBe(refusal.executionRunIsWaiter ? null : otherRunId);
     expect(run.runnerProfileJson?.sessionCheckpoint).toEqual(checkpoint);
   }, 30_000);
 

@@ -1,3 +1,4 @@
+import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
@@ -10,12 +11,11 @@ import { TASK_RETRY_HELD_CODE, taskRetryHoldMessage, treeHoldPlacers, visibleTas
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
-import { agents, agentWakeupRequests, approvals, chatActions, companies, environmentLeases, heartbeatRuns, issueApprovals, issueRecoveryActions,
-  issues, issueThreadInteractions, issueTreeHoldMembers, issueTreeHolds, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
-import { unionAll } from "drizzle-orm/pg-core";
+import { agents, agentWakeupRequests, chatActions, companies, environmentLeases, heartbeatRuns, issueRecoveryActions,
+  issues, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
 import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { captureTaskInterruptionFailure } from "../sentry.js";
-import { isAiAuthenticationBlocked } from "./ai-auth-failure.js";
+import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { isConversationAdapter } from "./conversation-continuation.js";
 import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
@@ -25,6 +25,7 @@ import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recove
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
+import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
@@ -36,12 +37,19 @@ import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import {
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
+  describeNativeRunConfigurationLimit,
+  isNativeRunPayloadTooLarge,
+} from "./native-runtime/native-run-payload-too-large.js";
 import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-cancellation.js";
 import {
+  GITHUB_REVIEW_REQUESTER_MISMATCH,
+  GITHUB_REVIEW_SOURCE_UNAVAILABLE,
   heldRetryOffersRetry,
   isSuppressedDispositionRepairRun,
 } from "./task-retry-eligibility.js";
-import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
+import { AI_CONNECTION_BUSY_RETRY_REASON, AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   RUNTIME_UPDATE_WAIT_RETRY_REASON, WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 import type {
   IssueListInterruptionSubphase,
@@ -49,20 +57,24 @@ import type {
   ObservedSubphaseRunner,
 } from "./issue-list-timing.js";
 import {
+  loadActiveInterruptionContextAndGates,
+  loadAdmissionWaits,
+  loadInterruptWaits,
+  loadPersonRequestedRunIds,
+  loadWaitingOnOpenSubtasks,
+} from "./task-interruption-context-loader.js";
+import {
   boundedJsonString,
   clearUnheldDecisionWaits,
   deriveRecoveryActionViews,
   filterAdmittedNativeResumes,
-  loadAdmissionWaits,
-  loadAgentBlockerHandoffRunIds,
+  hasUnfinishedRepairedAiRecovery,
   loadBatchedRecoveryActions,
   loadDeniedProjectAccess,
-  loadInterruptWaits,
   loadLatestInterruptionRuns,
-  loadPersonRequestedRunIds,
+  loadRepairedAiAuthRunKeys,
   loadRetryDependencyMap,
   loadWaitingOnBlockers,
-  loadWaitingOnOpenSubtasks,
   type RetryDependencies,
 } from "./task-interruption-loaders.js";
 
@@ -70,7 +82,7 @@ import {
 // attempt. Their dispatcher re-checks the resource, so the run can stay
 // scheduled past its retry time. Retry cannot free the resource either.
 const resourceWaitRetryReasons = new Set<string>([WORKSPACE_BUSY_RETRY_REASON, AI_CONNECTION_BUSY_RETRY_REASON,
-  AI_CONNECTION_POOL_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON,
+  AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON,
   AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNTIME_UPDATE_WAIT_RETRY_REASON]);
 
 // A due same-run resume dispatches within seconds; past this, offer Retry.
@@ -103,12 +115,21 @@ function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status
     && (run.processPid !== null || run.processGroupId !== null) && detail?.recoveryMode === "exact_checkpoint_resume";
 }
 
-type ProjectionIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "projectId">
-  & Partial<Pick<typeof issues.$inferSelect, "conversationAgentId">>;
+type ProjectionIssue = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" | "projectId"> &
+  Partial<Pick<typeof issues.$inferSelect, "unblockDescriptor" | "conversationAgentId">>;
 type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
-  "id" | "status" | "scheduledRetryAt" | "errorCode" | "livenessState" | "resultJson"> &
-  Partial<Pick<typeof heartbeatRuns.$inferSelect, "agentId" | "error" | "companyId" | "nativeIssueId" | "runtimeMode" | "startedAt"
-    | "scheduledRetryReason" | "createdAt" | "finishedAt" | "processPid" | "processGroupId">> & {
+  "id" | "status" | "scheduledRetryAt" | "errorCode" | "livenessState" | "resultJson"> & {
+  agentId?: string | null;
+  error?: string | null;
+  companyId?: string | null;
+  nativeIssueId?: string | null;
+  runtimeMode?: string;
+  startedAt?: Date | null;
+  scheduledRetryReason?: string | null;
+  createdAt?: Date | null;
+  finishedAt?: Date | null;
+  processPid?: number | null;
+  processGroupId?: number | null;
   failedStage?: string | null;
   previousSessionUnconfirmed?: boolean;
   environmentProviderWaitName?: string | null;
@@ -191,6 +212,10 @@ type ProjectionState = {
   /** Latest failed attempt in this input's current session, even if a later
    * successful resource-only attempt still left the person unanswered. */
   failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "failedStage" | "previousSessionUnconfirmed"> | null;
+  aiAuthenticationRepaired?: boolean;
+  restoreHoldCandidate?: boolean;
+  hasUnreconciledExecutionHold?: boolean;
+  settledDeliveryLeftTaskBlocked?: boolean;
 };
 
 // A task read reports the change that made a task fail, not every later read of
@@ -278,6 +303,8 @@ const retryWaitMessages: Record<string, string> = {
   // fresh attempt under the clicker's access, so Retry stays available.
   retry_authority_denied: "Retry could not start with the requesting user's access. Press Retry to start it with yours.",
   previous_execution_unverified: "Retry can't continue because Paperclip can't confirm that the previous attempt stopped before it started work. Your message is saved.",
+  github_review_requester_mismatch: GITHUB_REVIEW_REQUESTER_MISMATCH,
+  github_review_source_unavailable: GITHUB_REVIEW_SOURCE_UNAVAILABLE,
   // An edited saved message can never be replayed; only new input continues.
   retry_source_changed: "Retry cannot continue because its saved message changed. Send a new message to continue from saved work.",
 };
@@ -304,12 +331,17 @@ const admissionWaitMessages: Record<string, string> = {
   [UNPRICED_USAGE_WAIT]: "Waiting because recorded usage has no price. Check Costs, or allow unpriced usage in the budget policy.",
 };
 
+const SAVED_COMMITS_NOT_RESTORED_MESSAGE = "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save.";
+
 /** Recognize old persisted failures without displaying arbitrary run error text. */
 function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | null | undefined {
   const historical = run?.errorCode === "setup_failed" && run.error === "Project is outside this low-trust boundary.";
   if (!run || run.status !== "failed" || run.agentId !== issue.assigneeAgentId
       || (run.errorCode !== PROJECT_ACCESS_DENIED && !historical)) return undefined;
   const detail = run.resultJson?.projectAccessDenied;
+  if (detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project") {
+    return undefined;
+  }
   return detail && typeof detail === "object" && "projectId" in detail && typeof detail.projectId === "string"
     ? detail.projectId : null;
 }
@@ -348,6 +380,9 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
       canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait && !input.paused,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
+  if (presentation?.canRetry && input.run?.errorCode === "low_trust_boundary_mismatch" && input.run.agentId === issue.assigneeAgentId &&
+      (!input.projectAccessAllowed || !input.workspaceSelectionAvailable))
+    presentation = { ...presentation, canRetry: false };
   if (presentation?.canRetry && input.run?.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED && input.cleanupSettling)
     presentation = { ...presentation, canRetry: false };
   // An unchanged retry cannot make the same known input smaller. Carry a
@@ -408,24 +443,32 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     run.agentId === issue.assigneeAgentId &&
     noBlockingWaitForAcceptedCard,
   );
+  if (run.status === "cancelled" && run.errorCode === CAP_START_REFUSED && issue.status === "blocked" &&
+      run.agentId === issue.assigneeAgentId && !hasOwnRetryWait)
+    return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" };
   if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry && !livePiStoppedAcceptedCard)
     return issue.status === "blocked" && input.agentBlockerNeedsPerson
       ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;
-  const providerFailure = run.status === "failed" || run.status === "scheduled_retry"
+  const aiAuthRepaired = Boolean(input.aiAuthenticationRepaired && run.status === "failed" && isAiAuthenticationRepairable(run));
+  const providerFailure = !aiAuthRepaired && (run.status === "failed" || run.status === "scheduled_retry")
     ? readProviderFailure(run.resultJson?.providerFailure) : null;
   if (providerFailure) base.providerFailure = providerFailure;
   if (["failed", "scheduled_retry"].includes(run.status) && run.errorCode === "workspace_validation_failed"
       && typeof run.error === "string" && run.error.trim()) base.workspaceFailure = { message: run.error };
-  if (run.status === "failed" && run.errorCode === "configuration_incomplete") {
+  if (run.status === "failed" && run.resultJson?.savedCommitsNotRestored === true) base.workspaceFailure = { message: SAVED_COMMITS_NOT_RESTORED_MESSAGE };
+  if (!aiAuthRepaired && run.status === "failed" && run.errorCode === "configuration_incomplete") {
     const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
     if (unavailable) base.runtimeSecretFailure = unavailable;
+  }
+  if (run.status === "failed" && (run.errorCode === NATIVE_RUN_PAYLOAD_TOO_LARGE || isNativeRunPayloadTooLarge(run.error))) {
+    base.configurationLimitFailure = describeNativeRunConfigurationLimit(run.error);
   }
   // A scheduled retry carries its setup_failed predecessor's cause; it has no error code of its own.
   const setupFailure = run.status === "failed" && run.errorCode === "setup_failed" ? readSetupCommandFailure(run.resultJson, run.error)
     : run.status === "scheduled_retry" ? readSetupCommandFailure(run.resultJson, null) : null;
   if (setupFailure) base.setupFailure = setupFailure;
   const userAction = !issue.assigneeAgentId ? "assign_agent" : input.approval || run.errorCode === "native_provider_approval_required" ? "approval"
-    : isAiAuthenticationBlocked(run) ? "reconnect"
+    : !aiAuthRepaired && isAiAuthenticationBlocked(run) ? "reconnect"
       : run.errorCode === "native_provider_model_rejected" ? "choose_model"
       : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
@@ -537,11 +580,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       return { ...base, state: "working", canRetry: true, retryAction: "move_forward" };
     return { ...base, state: "working", canRetry: false };
   }
-  if (input.freshContinuation?.state === "scheduled" && input.freshContinuation.nextCheckAt > now
-      && !(input.question && input.freshContinuation.backoff))
+  if (input.freshContinuation?.state === "scheduled" && input.freshContinuation.nextCheckAt > now)
     return { ...base, state: "retry_scheduled", nextRetryAt: new Date(input.freshContinuation.nextCheckAt).toISOString(), canRetry: false,
       ...(input.freshContinuation.backoff ? { retryScheduledReason: "hourly_backoff" } : {}) };
-  if (input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
+  if (!aiAuthRepaired && input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
       && now - Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
   if (run.status === "failed" && NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause))
@@ -607,7 +649,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "working" };
   if (recoveryRunning) return { ...base, state: "working", ...(recoveryStep ? { recoveryStep } : {}) };
   const providerRecoveryAt = run.providerRecoveryAt?.getTime();
-  if (providerRecoveryAt !== undefined && run.status === "failed" && !input.recoveryHandedToPerson && system?.state !== "exhausted"
+  if (!aiAuthRepaired && providerRecoveryAt !== undefined && run.status === "failed" && !input.recoveryHandedToPerson && system?.state !== "exhausted"
       && now - Math.max(providerRecoveryAt, run.finishedAt?.getTime() ?? 0, action?.updatedAt.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
     return { ...base, state: "working", ...(recoveryStep ? { recoveryStep } : {}) };
   const dependencies = input.retryDependencies;
@@ -644,28 +686,35 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   }
   if (run.status === "failed" && isProviderQuotaActionRequired(run, new Date(now)))
     return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "provider_billing", canRetry: true };
+  if (!aiAuthRepaired && run.status === "failed" && isAiAuthenticationActionRequired(run))
+    return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "reconnect", canRetry: true };
   // A /swarm the swarm route refused for a reason the person must change (the
   // model, a planning run, extra tool servers): Retry would meet the same
   // refusal, so the plain message says what to do and no Retry is offered.
   if (run.status === "failed" && run.errorCode === ANTIGRAVITY_SWARM_UNAVAILABLE
       && providerFailure?.provider === "antigravity" && providerFailure.retryability === "requires_action")
     return { ...base, state: "failed", canRetry: false };
-  if (
-    run.status === "failed" &&
-    run.agentId === issue.assigneeAgentId &&
-    (run.errorCode === "missing_low_trust_boundary_scope" ||
-      (run.errorCode === "setup_failed" && run.error === MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL))
-  ) {
+  if (run.status === "failed" && run.agentId === issue.assigneeAgentId
+      && (run.errorCode === "missing_low_trust_boundary_scope"
+        || (run.errorCode === "setup_failed" && run.error === MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL))) {
     return {
-      ...base,
-      state: "failed",
-      canRetry: true,
+      ...base, state: "failed", canRetry: true,
       retryWait: {
         reason: "missing_low_trust_boundary_scope",
         message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings, then retry.",
       },
     };
   }
+  if (aiAuthRepaired && !hasUnfinishedRepairedAiRecovery({
+    runResultJson: run.resultJson,
+    systemState: system?.state,
+    restoreHoldCandidate: input.restoreHoldCandidate,
+    hasUnreconciledExecutionHold: input.hasUnreconciledExecutionHold,
+    settledDeliveryLeftTaskBlocked:
+      Boolean(input.settledDeliveryLeftTaskBlocked)
+      || (issue.status === "blocked" && Boolean(issue.unblockDescriptor)),
+    actionEvidence: action?.evidence,
+  })) return base;
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
 }
 
@@ -691,9 +740,10 @@ async function quarantineCleanupSettling(db: Db, companyId: string,
 async function loadInterruptionWave2(params: {
   db: Db;
   companyId: string;
-  recoveryIssueIds: readonly string[];
-  recoveryRunIds: readonly string[];
-  unfinishedRunIds: readonly string[];
+  recoveryRunPairs: ReadonlyArray<{ issueId: string; runId: string }>;
+  restoreHoldIssueIds: readonly string[];
+  unfinishedPairs: ReadonlyArray<{ issueId: string; runId: string }>;
+  queuedContinuationPairs: ReadonlyArray<{ issueId: string; runId: string }>;
   startingIssueIdsWithoutRun: readonly string[];
   admissionReasonSql: SQL<string | null>;
   resumeCandidates: Array<{ id: string; nativeResumeAt: Date | null }>;
@@ -701,7 +751,6 @@ async function loadInterruptionWave2(params: {
   wakeIssue: SQL<string>;
   queuedInterruptRequestedAt: SQL<string | null>;
   queuedContinuationIds: readonly string[];
-  blockedSucceededEntries: ReadonlyArray<{ issueId: string; runId: string }>;
   decisionWaits: Array<{
     id: string;
     issueId: string;
@@ -719,16 +768,32 @@ async function loadInterruptionWave2(params: {
     run: Pick<typeof heartbeatRuns.$inferSelect,
       "id" | "companyId" | "runtimeMode" | "status" | "finishedAt" | "processPid" | "processGroupId">;
   }>;
+  aiAuthFailedCandidates: ReadonlyArray<{ issueId: string; runId: string }>;
+  claudeVersionCandidates: ReadonlyArray<{
+    issueId: string;
+    run: {
+      status: string;
+      errorCode: string | null;
+      error: string | null;
+      resultJson: unknown;
+      agentId: string | null;
+      claudeExecutionPolicy: unknown;
+    };
+  }>;
 }) {
   const { db, companyId } = params;
-  const recoveryRowsPromise = params.recoveryIssueIds.length
-    ? loadBatchedRecoveryActions(db, companyId, {
-        issueIds: params.recoveryIssueIds,
-        runIds: params.recoveryRunIds,
-        unfinishedRunIds: params.unfinishedRunIds,
-        queuedContinuationIds: params.queuedContinuationIds,
-      })
-    : Promise.resolve([]);
+  const recoveryRowsPromise =
+    params.recoveryRunPairs.length
+    || params.restoreHoldIssueIds.length
+    || params.unfinishedPairs.length
+    || params.queuedContinuationPairs.length
+      ? loadBatchedRecoveryActions(db, companyId, {
+          runPairs: params.recoveryRunPairs,
+          restoreHoldIssueIds: params.restoreHoldIssueIds,
+          unfinishedPairs: params.unfinishedPairs,
+          queuedContinuationPairs: params.queuedContinuationPairs,
+        })
+      : Promise.resolve([]);
   const admissionWaitsPromise = loadAdmissionWaits(
     db,
     companyId,
@@ -736,9 +801,6 @@ async function loadInterruptionWave2(params: {
     params.wakeIssue,
     params.admissionReasonSql,
   );
-  // Advertise a pending resume only when the scheduler would admit it, using
-  // its own check, so the task never hides Retry behind a deferred candidate
-  // and never offers Retry beside a resume that will run. Rare rows only.
   const resumeAdmissionPromise = filterAdmittedNativeResumes({
     db,
     companyId,
@@ -753,7 +815,6 @@ async function loadInterruptionWave2(params: {
     params.queuedInterruptRequestedAt,
   );
   const personRequestedRunIdsPromise = loadPersonRequestedRunIds(db, companyId, params.queuedContinuationIds);
-  const agentBlockerHandoffRunIdsPromise = loadAgentBlockerHandoffRunIds(db, companyId, params.blockedSucceededEntries);
   const decisionWaitsPromise = clearUnheldDecisionWaits(db, companyId, params.decisionWaits);
   const retryDependencyMapPromise = loadRetryDependencyMap(db, companyId, params.retryIssueIds);
   const waitingOnBlockersPromise = loadWaitingOnBlockers(db, companyId, params.settledIssueIds);
@@ -763,6 +824,10 @@ async function loadInterruptionWave2(params: {
   const launchRefusalsPromise = params.launchWaits.length
     ? unidentifiedLocalLaunchRefusals(db, params.launchWaits.map(entry => entry.run))
     : Promise.resolve(new Map<string, { code: string; message: string } | "already_stopped" | null>());
+  const repairedAiAuthRunKeysPromise = loadRepairedAiAuthRunKeys(db, companyId, params.aiAuthFailedCandidates);
+  const claudeVersionBlocksPromise = params.claudeVersionCandidates.length
+    ? claudeCodeRetryBlocks(db, companyId, params.claudeVersionCandidates)
+    : Promise.resolve(new Map<string, string>());
 
   await Promise.all([
     recoveryRowsPromise,
@@ -770,7 +835,6 @@ async function loadInterruptionWave2(params: {
     resumeAdmissionPromise,
     interruptWaitsPromise,
     personRequestedRunIdsPromise,
-    agentBlockerHandoffRunIdsPromise,
     decisionWaitsPromise,
     retryDependencyMapPromise,
     waitingOnBlockersPromise,
@@ -778,6 +842,8 @@ async function loadInterruptionWave2(params: {
     deniedAccessPromise,
     cleanupSettlingPromise,
     launchRefusalsPromise,
+    repairedAiAuthRunKeysPromise,
+    claudeVersionBlocksPromise,
   ]);
 
   const { requirements, currentAccess } = await deniedAccessPromise;
@@ -786,7 +852,6 @@ async function loadInterruptionWave2(params: {
     admissionWaits: await admissionWaitsPromise,
     interruptWaits: await interruptWaitsPromise,
     personRequestedRunIds: await personRequestedRunIdsPromise,
-    agentBlockerHandoffRunIds: await agentBlockerHandoffRunIdsPromise,
     retryDependencyMap: await retryDependencyMapPromise,
     waitingOnBlockers: await waitingOnBlockersPromise,
     waitingOnOpenSubtasks: await waitingOnOpenSubtasksPromise,
@@ -794,6 +859,8 @@ async function loadInterruptionWave2(params: {
     currentAccess,
     cleanupSettling: await cleanupSettlingPromise,
     launchRefusals: await launchRefusalsPromise,
+    repairedAiAuth: await repairedAiAuthRunKeysPromise,
+    claudeVersionBlocks: await claudeVersionBlocksPromise,
   };
 }
 
@@ -806,6 +873,123 @@ function pauseInputs(agent: ProjectionState["agent"], company: ProjectionState["
     company: company?.status === "paused" ? { ...company, status: "active" } : company, paused: false };
 }
 
+type FailureDisclosure = {
+  issueId: string;
+  id: string;
+  providerFailureRunId: string;
+  setupFailureRunId: string;
+  providerFailure: TaskInterruptionPresentation["providerFailure"];
+  workspaceFailure: TaskInterruptionPresentation["workspaceFailure"];
+  setupFailure: TaskInterruptionPresentation["setupFailure"];
+};
+
+type RedactionOutcome =
+  | {
+      ok: true;
+      redacted: Array<{
+        providerFailure?: TaskInterruptionPresentation["providerFailure"];
+        workspaceFailure?: TaskInterruptionPresentation["workspaceFailure"];
+        setupFailure?: TaskInterruptionPresentation["setupFailure"];
+      }>;
+      settings: { censorUsernameInLogs: boolean };
+    }
+  | { ok: false };
+
+function applyRedactedFailureDisclosures(
+  result: Map<string, TaskInterruptionPresentation | null>,
+  disclosures: readonly FailureDisclosure[],
+  redactionOutcome: RedactionOutcome | null,
+) {
+  if (!redactionOutcome || !disclosures.length) return;
+  if (!redactionOutcome.ok) {
+    for (const { issueId } of disclosures) {
+      const presentation = result.get(issueId);
+      if (!presentation) continue;
+      delete presentation.providerFailure;
+      delete presentation.workspaceFailure;
+      delete presentation.setupFailure;
+    }
+    return;
+  }
+  const { redacted, settings } = redactionOutcome;
+  const safe = disclosures.map((_, index) => ({
+    providerFailure: redacted[3 * index]?.providerFailure,
+    workspaceFailure: redacted[3 * index + 1]?.workspaceFailure,
+    setupFailure: redacted[3 * index + 2]?.setupFailure,
+  }));
+  const safeMessage = (value: unknown) => typeof value === "string"
+    ? [...redactCurrentUserText(value, { enabled: settings.censorUsernameInLogs })].slice(0, 4000).join("") : "";
+  disclosures.forEach(({ issueId }, index) => {
+    const presentation = result.get(issueId);
+    if (!presentation) return;
+    if (presentation.providerFailure) {
+      const value = safe[index]?.providerFailure;
+      const failure = readProviderFailure({ ...value, message: safeMessage(value?.message) });
+      if (failure) presentation.providerFailure = failure;
+      else delete presentation.providerFailure;
+    }
+    if (presentation.workspaceFailure) {
+      const message = safeMessage(safe[index]?.workspaceFailure?.message);
+      if (message.trim()) presentation.workspaceFailure = { message };
+      else delete presentation.workspaceFailure;
+    }
+    if (presentation.setupFailure) {
+      const value = safe[index]?.setupFailure;
+      const whole = (text: unknown) => typeof text === "string"
+        ? redactCurrentUserText(text, { enabled: settings.censorUsernameInLogs }) : "";
+      const command = whole(value?.command), message = whole(value?.message);
+      const failure = value && command.trim() && message.trim()
+        ? boundSetupCommandFailure({ ...value, command, output: value.output == null ? null : whole(value.output) || null, message })
+        : null;
+      if (failure) presentation.setupFailure = failure;
+      else delete presentation.setupFailure;
+    }
+  });
+}
+
+async function emitTaskInterruptionFailures(params: {
+  db: Db;
+  companyId: string;
+  activeIssues: readonly ProjectionIssue[];
+  result: ReadonlyMap<string, TaskInterruptionPresentation | null>;
+  runMap: ReadonlyMap<string, ProjectionRun>;
+  actionMap: ReadonlyMap<string, Pick<typeof issueRecoveryActions.$inferSelect, "updatedAt" | "evidence">>;
+  waitMap: ReadonlyMap<string, ProjectionWait>;
+  retryWaitMap: ReadonlyMap<string, ProjectionWait>;
+  agentMap: ReadonlyMap<string, { adapterType: string }>;
+  now: number;
+  liftPause?: boolean;
+}) {
+  const { db, companyId, activeIssues, result, runMap, actionMap, waitMap, retryWaitMap, agentMap, now } = params;
+  // A read-only report of what a pause hides reports no failure.
+  if (params.liftPause) return;
+  const sentryFailures = activeIssues.flatMap(issue => {
+    const presentation = result.get(issue.id);
+    const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
+      retryWait: retryWaitMap.get(issue.id) };
+    const run = facts.run;
+    const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
+    const changedAt = taskInterruptionChangedAt(facts);
+    if (presentation?.responsibility === "system" && presentation.state === "failed" && run && run.agentId && runStatus
+        && presentation.retryWait?.reason !== STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON
+        && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
+      return [{ issueId: issue.id, run, runStatus, intentId: presentation.intentId }];
+    }
+    return [];
+  });
+  if (!sentryFailures.length) return;
+  const missingAgentIds = [...new Set(sentryFailures.flatMap(({ run }) =>
+    run.agentId && !agentMap.has(run.agentId) ? [run.agentId] : []))];
+  const extraAdapters = missingAgentIds.length
+    ? new Map((await db.select({ id: agents.id, adapterType: agents.adapterType }).from(agents)
+        .where(and(eq(agents.companyId, companyId), inArray(agents.id, missingAgentIds)))).map(row => [row.id, row.adapterType]))
+    : null;
+  for (const { issueId, run, runStatus, intentId } of sentryFailures) {
+    captureTaskInterruptionFailure({ companyId, taskId: issueId, agentId: run.agentId!,
+      runId: run.id, runStatus, intentId, runErrorCode: run.errorCode ?? null,
+      agentAdapter: agentMap.get(run.agentId!)?.adapterType ?? extraAdapters?.get(run.agentId!) ?? "unknown" });
+  }
+}
 /** A scheduled retry has no outcome yet, so its provider failure is read from
  * the predecessor it retries: the countdown keeps its reason.
  * Batch list reads rather than doing seven queries per row. Keep run logs and
@@ -832,19 +1016,21 @@ export async function taskInterruptionPresentations(
   ): Promise<T> => (options?.observePhase ? options.observePhase(phase, read, attributes) : read());
   const ids = selected.map(issue => issue.id);
   const selectedById = new Map(selected.map(issue => [issue.id, issue]));
+  const isTerminalIssue = (issue: ProjectionIssue) => issue.status === "done" || issue.status === "cancelled";
+  const activeIssues = selected.filter(issue => !isTerminalIssue(issue));
+  const activeIds = activeIssues.map(issue => issue.id);
+  const terminalIssueIds = new Set(selected.filter(isTerminalIssue).map(issue => issue.id));
+  const blockedIssueIds = new Set(activeIssues.filter(issue => issue.status === "blocked").map(issue => issue.id));
   const wakeIssue = sql<string>`${agentWakeupRequests.payload}->>'issueId'`;
   const isRetryWait = sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}') = 'string', false)`;
-  const agentIds = [...new Set(selected.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
-  const projectIds = [...new Set(selected.flatMap(issue => issue.projectId ? [issue.projectId] : []))];
-  const [runs, waits, agentRows, projectRows, pauseRows, gateRows, companyRows] = await Promise.all([
+  const agentIds = [...new Set(activeIssues.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
+  const projectIds = [...new Set(activeIssues.flatMap(issue => issue.projectId ? [issue.projectId] : []))];
+  const [runs, waits, activeContext] = await Promise.all([
     observe(
       "wave1_runs",
-      () => loadLatestInterruptionRuns(db, companyId, ids),
+      () => loadLatestInterruptionRuns(db, companyId, ids, { terminalIssueIds, blockedIssueIds }),
       { "paperclip.issue_list.issue_count": ids.length },
     ),
-    // Keep at most two candidates per task: latest Retry and latest other input.
-    // A new message must not hide an existing Retry's admission explanation.
-    // Literal status/kind predicates keep partial indexes eligible under generic plans.
     observe("wave1_waits", () => db.selectDistinctOn([wakeIssue, isRetryWait], { issueId: wakeIssue, id: agentWakeupRequests.id, requestedAt: agentWakeupRequests.requestedAt,
       requestedByActorId: agentWakeupRequests.requestedByActorId,
       sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
@@ -868,85 +1054,80 @@ export async function taskInterruptionPresentations(
         sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
         sql`${agentWakeupRequests.requestedByActorType} = 'user'`))
       .orderBy(wakeIssue, isRetryWait, desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id))),
-    agentIds.length ? db.select({ id: agents.id, status: agents.status, pauseReason: agents.pauseReason }).from(agents)
-      .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
-    projectIds.length ? db.select({ id: projects.id, pausedAt: projects.pausedAt, pauseReason: projects.pauseReason }).from(projects)
-      .where(and(eq(projects.companyId, companyId), inArray(projects.id, projectIds))) : [],
-    db.select({ issueId: issueTreeHoldMembers.issueId }).from(issueTreeHoldMembers).innerJoin(issueTreeHolds, and(
-      eq(issueTreeHolds.companyId, issueTreeHoldMembers.companyId), eq(issueTreeHolds.id, issueTreeHoldMembers.holdId)))
-      .where(and(eq(issueTreeHoldMembers.companyId, companyId), inArray(issueTreeHoldMembers.issueId, ids),
-        sql`${issueTreeHolds.status} = 'active'`, sql`${issueTreeHolds.mode} = 'pause'`)),
-    observe("wave1_gates", () => unionAll(
-      db.select({ issueId: issueApprovals.issueId, kind: sql<"approval" | "question">`'approval'` }).from(issueApprovals).innerJoin(approvals, and(
-        eq(approvals.companyId, issueApprovals.companyId), eq(approvals.id, issueApprovals.approvalId)))
-        .where(and(eq(issueApprovals.companyId, companyId), inArray(issueApprovals.issueId, ids),
-          sql`${approvals.status} in ('pending', 'revision_requested')`)),
-      db.selectDistinct({ issueId: issueThreadInteractions.issueId, kind: sql<"approval" | "question">`'question'` }).from(issueThreadInteractions)
-        .where(and(eq(issueThreadInteractions.companyId, companyId), inArray(issueThreadInteractions.issueId, ids),
-          sql`${issueThreadInteractions.kind} = 'ask_user_questions'`, sql`${issueThreadInteractions.status} = 'pending'`, activeIssueInteractionCondition())),
-    )),
-    db.select({ status: companies.status, pauseReason: companies.pauseReason }).from(companies).where(eq(companies.id, companyId)),
+    observe("wave1_gates", () => loadActiveInterruptionContextAndGates(db, companyId, { activeIds, agentIds, projectIds })),
   ]);
+  const agentRows = activeContext.agentRows;
+  const projectRows = activeContext.projectRows;
+  const companyRow = activeContext.company ?? undefined;
   const byIssue = <T extends { issueId: string }>(rows: T[]) => new Map(rows.map(row => [row.issueId, row]));
   const runMap = byIssue(runs), waitMap = new Map<string, typeof waits[number]>();
-  const runIds = runs.map(run => run.id);
-  const recoveringRunIds = runs.flatMap(run => run.providerRecoveryAt ? [run.id] : []);
-  const queuedContinuationIds = runs.filter(run => run.status === "queued" && run.createdAt
-    && run.createdAt.getTime() <= Date.now() - WAITING_CONTINUATION_MOVE_FORWARD_MS).map(run => run.id);
-  const unfinished = runs.flatMap(run => {
+  const activeRuns = runs.filter(run => !terminalIssueIds.has(run.issueId));
+  const runIds = activeRuns.map(run => run.id);
+  const recoveringRunIds = activeRuns.flatMap(run => run.providerRecoveryAt ? [run.id] : []);
+  const queuedContinuationRuns = activeRuns.filter(run => run.status === "queued" && run.createdAt
+    && run.createdAt.getTime() <= Date.now() - WAITING_CONTINUATION_MOVE_FORWARD_MS);
+  const queuedContinuationIds = queuedContinuationRuns.map(run => run.id);
+  const queuedContinuationIdSet = new Set(queuedContinuationIds);
+  const unfinished = activeRuns.flatMap(run => {
     const issue = selectedById.get(run.issueId);
-    if (!issue || ["done", "cancelled"].includes(issue.status)) return [];
+    if (!issue || !run.agentId) return [];
     if (!["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)) return [];
     return [{ issueId: run.issueId, id: run.id, agentId: run.agentId, finishedAt: run.finishedAt, assigneeAgentId: issue.assigneeAgentId }];
   });
-  // A queued-message Interrupt records its queue on the stopped run. Newer
-  // input can hide that wake from the latest-wait read, so load it by id.
-  // The click's recorded intent is the authority, not the wake's requester:
-  // a user's message can join an earlier automatic wake.
   const interruptQueueId = (run: typeof runs[number]) => {
     const id = run.status === "cancelled" ? run.resultJson?.queuedCommentInterruptQueueId : null;
     return typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ? id : null;
   };
-  const interruptQueueIds = runs.flatMap(run => interruptQueueId(run) ?? []);
-  const blockedSucceededEntries = runs.flatMap(run => {
-    const issue = selectedById.get(run.issueId);
-    return run.status === "succeeded" && issue?.status === "blocked" ? [{ issueId: run.issueId, runId: run.id }] : [];
-  });
-  // A Retry belongs to the run it observed. New conversation work supersedes
-  // that authority, even before dispatch retires the old receipt. Retained
-  // ordinary input is independent and must still be shown as waiting.
+  const interruptQueueIds = activeRuns.flatMap(run => interruptQueueId(run) ?? []);
+  const agentBlockerHandoffRunIds = new Set(
+    activeRuns.flatMap(run => run.agentBlockerHandoff ? [run.id] : []),
+  );
   const currentWaits = waits.filter(wait => !wait.sourceRunId || wait.sourceRunId === runMap.get(wait.issueId)?.id);
-  const currentWaitIssueIds = new Set(currentWaits.map(wait => wait.issueId));
-  const decisionWaits = currentWaits.filter(wait => wait.executionWaitReason === "decision_pending");
-  const retryWaitMap = byIssue(currentWaits.filter(wait => wait.sourceRunId));
+  const activeCurrentWaits = currentWaits.filter(wait => !terminalIssueIds.has(wait.issueId));
+  const currentWaitIssueIds = new Set(activeCurrentWaits.map(wait => wait.issueId));
+  const queuedCommentIssueIds = new Set(activeCurrentWaits.filter(wait => wait.queuedComment).map(wait => wait.issueId));
+  const decisionWaits = activeCurrentWaits.filter(wait => wait.executionWaitReason === "decision_pending");
+  const retryWaitMap = byIssue(activeCurrentWaits.filter(wait => wait.sourceRunId));
   const retryIssueIds = [...retryWaitMap.keys()];
-  const settledIssueIds = [...runMap.values()].filter(run => run.completedTurnCleanup).map(run => run.issueId);
-  const parentIds = selected.filter(issue => issue.status === "blocked" && runMap.get(issue.id)?.status === "succeeded"
-    && currentWaits.some(wait => wait.issueId === issue.id && wait.queuedComment)).map(issue => issue.id);
-  const deniedIssues = selected.filter(issue => issue.assigneeAgentId && !["done", "cancelled"].includes(issue.status)
-    && deniedProjectId(issue, runMap.get(issue.id)) !== undefined);
-  const resumeCandidates = runs.filter(run => run.nativeResumeAt);
-  const cleanupEntries = [...runMap].flatMap(([issueId, run]) => run.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED ? [{ issueId, run }] : []);
-  // Only tasks whose status/run state can consult recovery actions need issue_recovery_actions.
-  const recoveryRuns = runs.filter(run => {
+  const settledIssueIds = activeRuns.filter(run => run.completedTurnCleanup).map(run => run.issueId);
+  const parentIds = activeIssues.filter(issue => issue.status === "blocked" && runMap.get(issue.id)?.status === "succeeded"
+    && queuedCommentIssueIds.has(issue.id)).map(issue => issue.id);
+  const deniedIssues = activeIssues.filter(issue => issue.assigneeAgentId &&
+    (deniedProjectId(issue, runMap.get(issue.id)) !== undefined || runMap.get(issue.id)?.errorCode === "low_trust_boundary_mismatch"));
+  const resumeCandidates = activeRuns.filter(run => run.nativeResumeAt);
+  const cleanupEntries = activeRuns.flatMap(run => run.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED ? [{ issueId: run.issueId, run }] : []);
+  const recoveryRuns = activeRuns.filter(run => {
     const issue = selectedById.get(run.issueId);
-    if (!issue || issue.status === "done" || issue.status === "cancelled") return false;
+    if (!issue) return false;
+    if (run.status === "running") return false;
+    if (run.status === "queued" && !queuedContinuationIdSet.has(run.id)) return false;
     if (run.status === "succeeded" && run.nativeFinalizationRetryPending) return false;
     if (run.status === "succeeded" && !currentWaitIssueIds.has(run.issueId)
-        && !run.nativeFinalizationRetry && issue.status !== "blocked") return false;
+        && !run.nativeFinalizationRetry && !(issue.status === "blocked" && run.agentBlockerHandoff)) return false;
     return true;
   });
-  const recoveryIssueIds = [...new Set(recoveryRuns.map(run => run.issueId))];
-  const recoveryRunIds = recoveryRuns.map(run => run.id);
-  // Only consulted for tasks without a run: skip todo issues that already have one.
+  const recoveryRunPairs = recoveryRuns.map(run => ({ issueId: run.issueId, runId: run.id }));
+  const restoreHoldIssueIds = [...new Set(recoveryRuns.map(run => run.issueId))];
+  const unfinishedPairs = unfinished.map(run => ({ issueId: run.issueId, runId: run.id }));
+  const queuedContinuationPairs = queuedContinuationRuns.map(run => ({ issueId: run.issueId, runId: run.id }));
   const startingIssueIdsWithoutRun = [...new Set(
-    selected.filter(issue => issue.status === "todo" && issue.assigneeAgentId && !runMap.has(issue.id)).map(issue => issue.id),
+    activeIssues.filter(issue => issue.status === "todo" && issue.assigneeAgentId && !runMap.has(issue.id)).map(issue => issue.id),
   )];
-  const approvalsSet = new Set(gateRows.filter(row => row.kind === "approval").map(row => row.issueId));
-  const questions = new Set(gateRows.filter(row => row.kind === "question").map(row => row.issueId));
+  const approvalsSet = new Set(activeContext.approvalIssueIds);
+  const questions = new Set(activeContext.questionIssueIds);
   const launchWaits = [...retryWaitMap].flatMap(([issueId, wait]) => {
     const run = runMap.get(issueId);
-    return run && wait.sourceRunId === run.id && wait.executionWaitReason === "process_identity_missing" ? [{ issueId, run }] : [];
+    return run && run.companyId && run.runtimeMode && wait.sourceRunId === run.id && wait.executionWaitReason === "process_identity_missing"
+      ? [{ issueId, run: { id: run.id, companyId: run.companyId, runtimeMode: run.runtimeMode, status: run.status,
+          finishedAt: run.finishedAt, processPid: run.processPid, processGroupId: run.processGroupId } }] : [];
+  });
+  const aiAuthFailedCandidates = activeRuns.flatMap(run =>
+    run.status === "failed" && isAiAuthenticationRepairable(run) ? [{ issueId: run.issueId, runId: run.id }] : [],
+  );
+  const claudeVersionCandidates = activeRuns.flatMap(run => {
+    const issue = selectedById.get(run.issueId);
+    return run.status === "failed" && run.errorCode === CLAUDE_CODE_VERSION_FAILURE && issue && run.agentId === issue.assigneeAgentId
+      ? [{ issueId: run.issueId, run }] : [];
   });
 
   const {
@@ -954,7 +1135,6 @@ export async function taskInterruptionPresentations(
     admissionWaits,
     interruptWaits,
     personRequestedRunIds,
-    agentBlockerHandoffRunIds,
     retryDependencyMap,
     waitingOnBlockers,
     waitingOnOpenSubtasks,
@@ -962,14 +1142,17 @@ export async function taskInterruptionPresentations(
     currentAccess,
     cleanupSettling,
     launchRefusals,
+    repairedAiAuth,
+    claudeVersionBlocks,
   } = await observe(
     "wave2",
     () => loadInterruptionWave2({
       db,
       companyId,
-      recoveryIssueIds,
-      recoveryRunIds,
-      unfinishedRunIds: unfinished.map(run => run.id),
+      recoveryRunPairs,
+      restoreHoldIssueIds,
+      unfinishedPairs,
+      queuedContinuationPairs,
       startingIssueIdsWithoutRun,
       admissionReasonSql: unpricedUsageWait(sql`${agentWakeupRequests.reason}`, sql`${agentWakeupRequests.error}`),
       resumeCandidates,
@@ -977,7 +1160,6 @@ export async function taskInterruptionPresentations(
       wakeIssue,
       queuedInterruptRequestedAt: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{queuedCommentInterrupt,requestedAt}'`, 40),
       queuedContinuationIds,
-      blockedSucceededEntries,
       decisionWaits,
       retryIssueIds,
       settledIssueIds,
@@ -985,8 +1167,10 @@ export async function taskInterruptionPresentations(
       deniedIssues,
       cleanupEntries,
       launchWaits,
+      aiAuthFailedCandidates,
+      claudeVersionCandidates,
     }),
-    { "paperclip.issue_list.issue_count": recoveryIssueIds.length },
+    { "paperclip.issue_list.issue_count": restoreHoldIssueIds.length },
   );
 
   const retryWaitSourceRunByIssue = new Map(
@@ -1001,6 +1185,7 @@ export async function taskInterruptionPresentations(
     ownerStopRequired,
     continuationCandidateRuns,
     restoreHoldCandidateIssueIds,
+    unreconciledHoldRunKeys,
   } = deriveRecoveryActionViews({
     recoveryRows,
     runIds,
@@ -1030,8 +1215,15 @@ export async function taskInterruptionPresentations(
 
   const interruptWaitById = new Map(interruptWaits.map(wait => [wait.id, wait]));
   const pendingSchema = freshRows.some(row => row.delivery === "pending") ? (freshMod?.FRESH_CONTINUATION_SCHEMA ?? null) : null;
+  const freshRowsByKey = new Map<string, typeof freshRows>();
+  for (const row of freshRows) {
+    const key = `${row.issueId}:${row.runId}`;
+    const list = freshRowsByKey.get(key);
+    if (list) list.push(row);
+    else freshRowsByKey.set(key, [row]);
+  }
   const freshContinuationFor = (issueId: string, runId: string | undefined): ProjectionState["freshContinuation"] => {
-    const rows = freshRows.filter(row => row.issueId === issueId && row.runId === runId);
+    const rows = runId ? (freshRowsByKey.get(`${issueId}:${runId}`) ?? []) : [];
     // Only the primary record (it carries `freshContinuation`) says whether a
     // continuation is still on its way; holds coalesced into it never do.
     if (rows.some(row => row.recorded && ["not_requested", "pending"].includes(row.delivery ?? ""))) {
@@ -1049,8 +1241,8 @@ export async function taskInterruptionPresentations(
   const automaticDispositionAt = new Map<string, number>();
   if (dispositionRows.length && freshMod) {
     for (const row of dispositionRows) {
-      const run = runs.find(candidate => candidate.issueId === row.issueId && candidate.id === row.runId);
-      if (!run || freshMod.isPersonOwnedFailureCode(run.errorCode)) continue;
+      const run = runMap.get(row.issueId);
+      if (!run || run.id !== row.runId || freshMod.isPersonOwnedFailureCode(run.errorCode)) continue;
       automaticDispositionAt.set(row.issueId, Math.max(automaticDispositionAt.get(row.issueId) ?? 0, row.updatedAt.getTime()));
     }
   }
@@ -1069,12 +1261,16 @@ export async function taskInterruptionPresentations(
   };
   const agentMap = new Map(agentRows.map(agent => [agent.id, agent]));
   const projectMap = new Map(projectRows.map(project => [project.id, project]));
-  const pauses = new Set(pauseRows.map(row => row.issueId));
+  const pauses = new Set(activeContext.pausedIssueIds);
   // The hold that refuses Retry on each task: the nearest pause hold on it or any ancestor, the same
   // one the API's 409 names (a task created under a held parent is held too, though not a member).
-  const { issueTreeControlService } = await import("./issue-tree-control.js");
-  const holdGates = [...(await issueTreeControlService(db).listActivePauseHoldGates(companyId, ids)).entries()]
-    .map(([issueId, gate]) => ({ issueId, ...gate }));
+  // Done and cancelled tasks present as resolved and never show a hold, and wave 1 already read
+  // whether the company has any active pause hold, so the ancestor walk runs only when one can apply.
+  const holdGates = activeContext.anyActivePauseHold && activeIds.length
+    ? [...(await (await import("./issue-tree-control.js")).issueTreeControlService(db)
+        .listActivePauseHoldGates(companyId, activeIds, { anyActivePauseHold: true })).entries()]
+        .map(([issueId, gate]) => ({ issueId, ...gate }))
+    : [];
   const holdPlacers = await treeHoldPlacers(db, companyId, [...new Set(holdGates.map(row => row.holdId))]);
   const holdRootIds = [...new Set(holdGates.map(row => row.rootIssueId))];
   const holdRoots = holdRootIds.length ? new Map((await db.select({ id: issues.id, identifier: issues.identifier }).from(issues)
@@ -1091,7 +1287,10 @@ export async function taskInterruptionPresentations(
   const owedInputs = await conversationOwedInputs(db, companyId, conversationCandidates.map(issue => issue.id));
   const modelRetryOwed = await modelRefusedRunsStillOwed(db, companyId,
     conversationCandidates.flatMap(issue => { const run = runMap.get(issue.id);
-      return run?.errorCode === "native_provider_model_rejected" ? [{ issueId: issue.id, run }] : []; }));
+      // Upstream's consolidated loader left-joins the run row, so agentId is typed nullable;
+      // a row carrying an errorCode has a run row, whose agent_id is NOT NULL.
+      return run?.errorCode === "native_provider_model_rejected" && run.agentId
+        ? [{ issueId: issue.id, run: { id: run.id, agentId: run.agentId } }] : []; }));
   // Do not borrow a failure from another message/session/assignee. The latest
   // run can be a succeeded resource-only recovery rather than an answer.
   const owedFailures = owedInputs.size ? await db.selectDistinctOn([issues.id], { issueId: issues.id,
@@ -1108,20 +1307,41 @@ export async function taskInterruptionPresentations(
     )).where(and(eq(issues.companyId, companyId), inArray(issues.id, [...owedInputs.keys()])))
     .orderBy(issues.id, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)) : [];
   const failureRunMap = new Map(owedFailures.map(run => [run.issueId, run]));
-  const claudeVersionBlocks = await claudeCodeRetryBlocks(db, companyId,
-    runs.map(run => ({ issueId: run.issueId, run })));
   const settledChannelRuns = new Set(recoveryRows.flatMap(row =>
     row.status === "resolved" && row.cause === "native_continuation_requires_reconciliation"
       && row.preservedWithoutReplay && row.hasReplayBlocked && !row.hasExecutionReconciliation
       && !row.hasOwnerGoneOrExplicit && !row.hasSystemRecovery && !row.hasFreshContinuation
       && row.runId === runMap.get(row.sourceIssueId)?.id ? [row.runId] : []));
+  // Fork adjustments to a projected presentation. Also applied when a restore hold re-projects a task below.
+  const finishPresentation = (issue: ProjectionIssue, presentation: TaskInterruptionPresentation | null) => {
+    const run = runMap.get(issue.id);
+    // A generic Retry cannot start an on-demand turn if wakes are disabled,
+    // or continue an unreconciled run through a process or webhook adapter.
+    // Cancellation alone does not rule out an authorized channel continuation.
+    const agentAdapter = run?.agentId ? agentMap.get(run.agentId)?.adapterType ?? "" : "";
+    if (presentation?.state === "failed" && presentation.canRetry && issue.status === "blocked"
+        && run?.cancelledChannelConfig && run.agentId === issue.assigneeAgentId && settledChannelRuns.has(run.id)
+        && (!presentation.retryWait || presentation.retryWait.reason === "execution_recovery")
+        && (!isHeartbeatWakeOnDemandEnabled({ runtimeConfig: run.cancelledChannelConfig })
+          || (agentAdapter !== "paperclip_runner" && !isConversationAdapter(agentAdapter)))) {
+      presentation.canRetry = false;
+      presentation.retryWait = { reason: "channel_recovery_stopped",
+        message: "The run was cancelled. A board member can close this task, or the requester can ask again in the original channel." };
+    }
+    const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
+    if (run && runStatus && presentation?.observedRunId === run.id) presentation.observedRunStatus = runStatus;
+    if (run && presentation?.observedRunId === run.id && run.resultJson?.personStopped === true) presentation.observedRunPersonStopped = true;
+    return presentation;
+  };
   const now = Date.now();
+  const projectionInputs = new Map<string, ProjectionState>();
   for (const issue of selected) {
     const required = requirements.get(issue.id);
-    const denied = required?.projectIds.filter(projectId => currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
+    const denied = required?.projectIds.filter(projectId => required.outsideBoundary.includes(projectId) ||
+      currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
       retryWait: retryWaitMap.get(issue.id) };
-    const presentation = projectTaskInterruption(issue, { ...facts,
+    const projectionInput: ProjectionState = { ...facts,
       owedInput: owedInputs.get(issue.id), modelRetryOwed: modelRetryOwed.has(issue.id), failureRun: owedInputs.has(issue.id) ? failureRunMap.get(issue.id) ?? null : undefined,
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
       freshContinuation: freshContinuationFor(issue.id, facts.run?.id),
@@ -1133,130 +1353,140 @@ export async function taskInterruptionPresentations(
       projectAccessAllowed: denied?.length === 0,
       projectAccessProjectId: denied?.includes(issue.projectId ?? "") ? issue.projectId : null,
       workspaceSelectionAvailable: required?.available ?? false,
-      ...pauseInputs(agentMap.get(issue.assigneeAgentId ?? ""), companyRows[0], pauses.has(issue.id), options?.liftPause === true),
+      ...pauseInputs(agentMap.get(issue.assigneeAgentId ?? ""), companyRow, pauses.has(issue.id), options?.liftPause === true),
       treeHold: treeHoldByIssue.get(issue.id),
       project: projectMap.get(issue.projectId ?? ""), approval: approvalsSet.has(issue.id), question: questions.has(issue.id),
-      ownerStopRequired: ownerStopRequired.has(`${issue.id}:${facts.run?.id}`),
+      ownerStopRequired: Boolean(facts.run?.liveOwnerStopRequired) || ownerStopRequired.has(`${issue.id}:${facts.run?.id}`),
       unidentifiedLaunchConfirmable: confirmableLaunches.has(issue.id),
       admissionWait: admissionWaitMap.get(issue.id),
       retryDependencies: retryDependencyMap.get(issue.id),
       waitingOnBlockers: waitingOnBlockers.has(issue.id),
       waitingOnOpenSubtasks: waitingOnOpenSubtasks.has(issue.id),
       cleanupSettling: cleanupSettling.has(issue.id),
-    }, now);
-    const run = facts.run;
-    // A generic Retry cannot start an on-demand turn if wakes are disabled,
-    // or continue an unreconciled run through a process or webhook adapter.
-    // Cancellation alone does not rule out an authorized channel continuation.
-    if (presentation?.state === "failed" && presentation.canRetry && issue.status === "blocked"
-        && run?.cancelledChannelConfig && run.agentId === issue.assigneeAgentId && settledChannelRuns.has(run.id)
-        && (!presentation.retryWait || presentation.retryWait.reason === "execution_recovery")
-        && (!isHeartbeatWakeOnDemandEnabled({ runtimeConfig: run.cancelledChannelConfig })
-          || (run.agentAdapter !== "paperclip_runner" && !isConversationAdapter(run.agentAdapter ?? "")))) {
-      presentation.canRetry = false;
-      presentation.retryWait = { reason: "channel_recovery_stopped",
-        message: "The run was cancelled. A board member can close this task, or the requester can ask again in the original channel." };
-    }
-    const runStatus = HEARTBEAT_RUN_STATUSES.find(status => status === run?.status);
-    if (run && runStatus && presentation?.observedRunId === run.id) presentation.observedRunStatus = runStatus;
-    if (run && presentation?.observedRunId === run.id && run.resultJson?.personStopped === true) presentation.observedRunPersonStopped = true;
-    result.set(issue.id, presentation);
-    const changedAt = taskInterruptionChangedAt(facts);
-    if (!options?.liftPause && presentation?.responsibility === "system" && presentation.state === "failed" && run && runStatus
-        && presentation.retryWait?.reason !== STOPPED_ACCEPTED_CONFIRMATION_RETRY_REASON
-        && (changedAt === null || changedAt > now - TASK_INTERRUPTION_REPORT_WINDOW_MS)) {
-      captureTaskInterruptionFailure({ companyId, taskId: issue.id, agentId: run.agentId,
-        runId: run.id, runStatus, intentId: presentation.intentId, runErrorCode: run.errorCode ?? null,
-        agentAdapter: run.agentAdapter ?? "unknown" });
-    }
+      aiAuthenticationRepaired: facts.run ? repairedAiAuth.repairedRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
+      restoreHoldCandidate: restoreHoldCandidateIssueIds.has(issue.id),
+      hasUnreconciledExecutionHold: facts.run ? unreconciledHoldRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
+      settledDeliveryLeftTaskBlocked:
+        issue.status === "blocked"
+        && Boolean(
+          issue.unblockDescriptor
+          || (facts.run && repairedAiAuth.settledDeliveredRunKeys.has(`${issue.id}:${facts.run.id}`)),
+        ),
+    };
+    projectionInputs.set(issue.id, projectionInput);
+    result.set(issue.id, finishPresentation(issue, projectTaskInterruption(issue, projectionInput, now)));
   }
   const offered = [...result].flatMap(([issueId, presentation]) =>
-    (presentation?.canRetry || presentation?.canRetryWithModel) && restoreHoldCandidateIssueIds.has(issueId) ? [issueId] : []);
-  if (offered.length) {
-    await observe(
-      "restore_holds",
-      async () => {
-        const { listExecutionBlockersForIssues } = await import("./execution-blocker.js");
-        const blockers = await listExecutionBlockersForIssues(db, companyId, offered, {
-          restoreHoldsOnly: true,
-        });
-        for (const [issueId, blocker] of blockers) {
-          const presentation = result.get(issueId);
-          if (!presentation || !blocker || blocker.canRetry) continue;
-          presentation.canRetry = false;
-          delete presentation.canRetryWithModel;
-          delete presentation.retryAction;
-          delete presentation.unansweredCommentId;
-          delete presentation.failure;
-          if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
-            presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
-        }
-      },
-      { "paperclip.issue_list.issue_count": offered.length },
-    );
-  }
-  // Redact each explanation with the registry of the run that recorded it: the
-  // workspace failure is the observed run's, while a scheduled retry's provider
-  // failure may be its predecessor's.
+    (presentation?.canRetry || presentation?.canRetryWithModel)
+      && (restoreHoldCandidateIssueIds.has(issueId) || hasRequiredWorkspaceRecovery(runMap.get(issueId)?.resultJson)) ? [issueId] : []);
   const disclosures = [...result.entries()].flatMap(([issueId, presentation]) =>
     (presentation?.providerFailure || presentation?.workspaceFailure || presentation?.setupFailure) && presentation.observedRunId
-      ? [{ id: presentation.observedRunId, providerFailureRunId: runMap.get(issueId)?.providerFailureRunId ?? presentation.observedRunId,
+      ? [{ issueId, id: presentation.observedRunId, providerFailureRunId: runMap.get(issueId)?.providerFailureRunId ?? presentation.observedRunId,
         setupFailureRunId: runMap.get(issueId)?.setupFailureRunId ?? presentation.observedRunId,
         providerFailure: presentation.providerFailure, workspaceFailure: presentation.workspaceFailure,
-        setupFailure: presentation.setupFailure, presentation }] : []);
-  if (disclosures.length) {
-    await observe(
-      "redaction",
-      async () => {
-        try {
-          const [redacted, settings] = await Promise.all([
-            createRunSecretRedactionRegistry(db).redactForRuns(companyId, disclosures.flatMap(({ id, providerFailureRunId, setupFailureRunId, providerFailure, workspaceFailure, setupFailure }) => [
-              { id: providerFailureRunId, providerFailure, workspaceFailure: undefined, setupFailure: undefined },
-              { id, providerFailure: undefined, workspaceFailure, setupFailure: undefined },
-              { id: setupFailureRunId, providerFailure: undefined, workspaceFailure: undefined, setupFailure },
-            ])),
-            instanceSettingsService(db).getGeneral(),
-          ]);
-          const safe = disclosures.map((_, index) => ({ providerFailure: redacted[3 * index]?.providerFailure,
-            workspaceFailure: redacted[3 * index + 1]?.workspaceFailure, setupFailure: redacted[3 * index + 2]?.setupFailure }));
-          const safeMessage = (value: unknown) => typeof value === "string"
-            ? [...redactCurrentUserText(value, { enabled: settings.censorUsernameInLogs })].slice(0, 4000).join("") : "";
-          disclosures.forEach(({ presentation }, index) => {
-            if (presentation.providerFailure) {
-              const value = safe[index]?.providerFailure;
-              const failure = readProviderFailure({ ...value, message: safeMessage(value?.message) });
-              if (failure) presentation.providerFailure = failure;
-              else delete presentation.providerFailure;
-            }
-            if (presentation.workspaceFailure) {
-              const message = safeMessage(safe[index]?.workspaceFailure?.message);
-              if (message.trim()) presentation.workspaceFailure = { message };
-              else delete presentation.workspaceFailure;
-            }
-            if (presentation.setupFailure) {
-              const value = safe[index]?.setupFailure;
-              // Redact the whole text, then shorten: the output keeps its final lines, not a head slice.
-              const whole = (text: unknown) => typeof text === "string" ? redactCurrentUserText(text, { enabled: settings.censorUsernameInLogs }) : "";
-              const command = whole(value?.command), message = whole(value?.message);
-              const failure = value && command.trim() && message.trim()
-                ? boundSetupCommandFailure({ ...value, command, output: value.output == null ? null : whole(value.output) || null, message })
-                : null;
-              if (failure) presentation.setupFailure = failure;
-              else delete presentation.setupFailure;
-            }
+        setupFailure: presentation.setupFailure }] : []);
+
+  const restoreHoldsPromise = offered.length
+    ? observe(
+        "restore_holds",
+        async () => {
+          const { listExecutionBlockersForIssues } = await import("./execution-blocker.js");
+          const blockers = await listExecutionBlockersForIssues(db, companyId, offered, {
+            restoreHoldsOnly: true,
           });
-        } catch {
-          for (const { presentation } of disclosures) {
-            delete presentation.providerFailure;
-            delete presentation.workspaceFailure;
-            delete presentation.setupFailure;
+          for (const [issueId, blocker] of blockers) {
+            const presentation = result.get(issueId);
+            if (!presentation) continue;
+            const targetIssue = selectedById.get(issueId);
+            if (!blocker) {
+              const projectionInput = projectionInputs.get(issueId);
+              if (targetIssue && projectionInput?.restoreHoldCandidate) {
+                result.set(
+                  issueId,
+                  finishPresentation(targetIssue, projectTaskInterruption(targetIssue, { ...projectionInput, restoreHoldCandidate: false }, now)),
+                );
+              }
+              continue;
+            }
+            if (blocker.canRetry) continue;
+            presentation.canRetry = false;
+            delete presentation.canRetryWithModel;
+            delete presentation.retryAction;
+            delete presentation.unansweredCommentId;
+            delete presentation.failure;
+            if (!presentation.retryWait && blocker.workspaceRecovery && blocker.workspaceRecovery.status !== "recovered")
+              presentation.retryWait = { reason: "workspace_repair_required", message: retryWaitMessages.workspace_repair_required! };
           }
-          logger.warn({ companyId, runCount: disclosures.length }, "Could not redact run failure display; explanations omitted");
-        }
-      },
-      { "paperclip.issue_list.issue_count": disclosures.length },
-    );
-  }
+        },
+        { "paperclip.issue_list.issue_count": offered.length },
+      )
+    : Promise.resolve();
+
+  const redactionPromise = disclosures.length
+    ? observe(
+        "redaction",
+        async () => {
+          try {
+            const preloadedRegistries = new Map<string, { contextSnapshot: unknown; credentialConnectionName: null }>();
+            for (const disclosure of disclosures) {
+              const run = runMap.get(disclosure.issueId);
+              if (!run) continue;
+              preloadedRegistries.set(disclosure.id, {
+                contextSnapshot: run.redactionRegistry != null ? { paperclipSecretRedactions: run.redactionRegistry } : null,
+                credentialConnectionName: null,
+              });
+              if (disclosure.providerFailureRunId !== disclosure.id) {
+                preloadedRegistries.set(disclosure.providerFailureRunId, {
+                  contextSnapshot: run.predecessorRedactionRegistry != null ? { paperclipSecretRedactions: run.predecessorRedactionRegistry } : null,
+                  credentialConnectionName: null,
+                });
+              }
+              if (disclosure.setupFailureRunId !== disclosure.id) {
+                preloadedRegistries.set(disclosure.setupFailureRunId, {
+                  contextSnapshot: run.predecessorRedactionRegistry != null ? { paperclipSecretRedactions: run.predecessorRedactionRegistry } : null,
+                  credentialConnectionName: null,
+                });
+              }
+            }
+            const [redacted, settings] = await Promise.all([
+              createRunSecretRedactionRegistry(db).redactForRuns(
+                companyId,
+                disclosures.flatMap(({ id, providerFailureRunId, setupFailureRunId, providerFailure, workspaceFailure, setupFailure }) => [
+                  { id: providerFailureRunId, providerFailure, workspaceFailure: undefined, setupFailure: undefined },
+                  { id, providerFailure: undefined, workspaceFailure, setupFailure: undefined },
+                  { id: setupFailureRunId, providerFailure: undefined, workspaceFailure: undefined, setupFailure },
+                ]),
+                null,
+                { preloadedRegistries },
+              ),
+              instanceSettingsService(db).getGeneral(),
+            ]);
+            return { ok: true as const, redacted, settings };
+          } catch {
+            logger.warn({ companyId, runCount: disclosures.length }, "Could not redact run failure display; explanations omitted");
+            return { ok: false as const };
+          }
+        },
+        { "paperclip.issue_list.issue_count": disclosures.length },
+      )
+    : Promise.resolve(null);
+
+  const [, redactionOutcome] = await Promise.all([restoreHoldsPromise, redactionPromise]);
+
+  applyRedactedFailureDisclosures(result, disclosures, redactionOutcome);
+  await emitTaskInterruptionFailures({
+    db,
+    companyId,
+    activeIssues,
+    result,
+    runMap,
+    actionMap,
+    waitMap,
+    retryWaitMap,
+    agentMap,
+    now,
+    liftPause: options?.liftPause === true,
+  });
   return result;
 }
 
@@ -1280,6 +1510,8 @@ export async function taskRetryRefusal(db: Pick<Db, "select">, companyId: string
   const shown = presentation?.retryWait?.reason === wake.reason ? presentation : null;
   // A quarantined session that is still cleaning up is a refusal only while
   // the task view hides Retry for it; every other reason has a fixed verdict.
-  if (heldRetryOffersRetry(wake.reason, wake.reason === "cleanup_quarantined" && shown?.canRetry === false)) return null;
+  // Decline this person's click without removing Retry for the review owner.
+  if (wake.reason !== "github_review_requester_mismatch" &&
+      heldRetryOffersRetry(wake.reason, wake.reason === "cleanup_quarantined" && shown?.canRetry === false)) return null;
   return { reason: wake.reason, message: shown?.retryWait?.message ?? taskRetryWaitMessage(wake.reason) };
 }

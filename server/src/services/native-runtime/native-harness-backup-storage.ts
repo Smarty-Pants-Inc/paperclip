@@ -23,12 +23,13 @@ import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { readNativeHarnessBackupSource } from "./native-harness-backup-source.js";
-import { pinNativeProviderArtifactsForBackup, releaseRetiredNativeProviderArtifacts, restoreNativeProviderArtifacts, retainNativeProviderArtifacts,
+import { pinNativeProviderArtifactsForBackup, restoreNativeProviderArtifacts, retainNativeProviderArtifacts,
   type NativeProviderArtifactReceipt, type NativeProviderArtifactSource } from "./native-provider-artifacts.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import type { SettledControllerArchiveOwner } from "./native-controller-archive-source.js";
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { measureNativeCloseWait } from "./native-close-timing.js";
 
 const SCHEMA = NATIVE_HARNESS_OBJECT_SCHEMA;
 type Binding = NativeHarnessObjectBinding;
@@ -82,21 +83,27 @@ async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner:
     return;
   }
   const checkpointOwner = "kind" in owner ? null : await lockNativeRunnerCheckpointOwner(tx, owner);
-  const [task] = await tx.select({ executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId }).from(issues)
-    .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId))).for("share");
+  const [task] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+    lock: "issues", operation: "backup_owner_fence",
+  }, () => tx.select({ executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId }).from(issues)
+    .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId))).for("share"));
   const authorityRunId = "kind" in owner ? owner.runId : owner.authorityRunId;
   if (!task) fail("owner_superseded");
   if ("kind" in owner) {
     if (!owner.writersStopped) fail("offline_writers_required");
     const [active] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(offlineMigrationExecutionWhere()).limit(1);
     if (active) fail("offline_writers_required");
-    const [run] = await tx.select({ finishedAt: heartbeatRuns.finishedAt, startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+    const [run] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+      lock: "heartbeat_runs", operation: "backup_offline_run",
+    }, () => tx.select({ finishedAt: heartbeatRuns.finishedAt, startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, owner.runId), eq(heartbeatRuns.companyId, owner.companyId),
-      eq(heartbeatRuns.nativeIssueId, owner.issueId), eq(heartbeatRuns.runtimeMode, "native"))).for("share");
-    const [coordinator] = await tx.select({ leaseOwner: nativeRunFinalizations.leaseOwner,
+      eq(heartbeatRuns.nativeIssueId, owner.issueId), eq(heartbeatRuns.runtimeMode, "native"))).for("share"));
+    const [coordinator] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+      lock: "native_run_finalizations", operation: "backup_offline_coordinator",
+    }, () => tx.select({ leaseOwner: nativeRunFinalizations.leaseOwner,
       leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt, phase: nativeRunFinalizations.phase,
       resultId: nativeRunFinalizations.resultId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt })
-      .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, owner.runId)).for("share");
+      .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, owner.runId)).for("share"));
     const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
     if (!run?.finishedAt || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(run.status)
       || !coordinator || coordinator.leaseOwner && (!coordinator.leaseExpiresAt || coordinator.leaseExpiresAt > new Date(clock.now))) {
@@ -110,8 +117,10 @@ async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner:
         // exact host-owned stop receipt, recorded after execution began.
         if (coordinator.phase !== "observed" || coordinator.resultId || coordinator.nextAttemptAt
           || task.executionRunId === owner.runId) fail("offline_owner_unsettled");
-        const leases = await tx.select().from(environmentLeases).where(and(
-          eq(environmentLeases.companyId, owner.companyId), eq(environmentLeases.heartbeatRunId, owner.runId))).for("share");
+        const leases = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+          lock: "environment_leases", operation: "backup_offline_leases",
+        }, () => tx.select().from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, owner.companyId), eq(environmentLeases.heartbeatRunId, owner.runId))).for("share"));
         const stopped = await Promise.all(leases.map(lease => resolveRemoteTerminationLease(tx as unknown as Db, lease)));
         if (!stopped.length || stopped.some(lease => {
           const receipt = lease.metadata?.remoteExecutionTermination as { confirmedAt?: unknown } | undefined;
@@ -230,9 +239,13 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     await receive(input.storage, ref, undefined, input.signal);
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`);
-      const [pending] = await tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
-        .where(eq(nativeHarnessBackups.id, ref.id)).for("update");
+      await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        lock: "native_harness_backups_advisory", operation: "backup_publication",
+      }, () => tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`));
+      const [pending] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        lock: "native_harness_backups", operation: "backup_publication",
+      }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+        .where(eq(nativeHarnessBackups.id, ref.id)).for("update"));
       if (pending?.status !== "pending") fail("publication_retired");
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId)).where(and(scope(ref),
@@ -377,16 +390,21 @@ async function withTransferProgressDeadline<T>(
   } finally { clearTimeout(outer); }
 }
 
+export interface NativeHarnessRestoreTimings {
+  byteSize: number; downloadMs: number; checkMs: number; unpackMs: number; providerArtifactsMs: number; publishMs: number;
+}
+
 export async function restoreDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
-  backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number;
+  backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
+  onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
   return withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal }));
 }
 
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
-  backupRoot: string; signal?: AbortSignal;
+  backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
   if (!row) return false;
@@ -396,7 +414,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
   const localManifest = await readFile(join(current, "manifest.json")).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null; throw error;
   });
-  if (localManifest && `sha256:${createHash("sha256").update(localManifest).digest("hex")}` === ref.manifestSha256) {
+  if (localManifest && !input.replaceLocal && `sha256:${createHash("sha256").update(localManifest).digest("hex")}` === ref.manifestSha256) {
     if (canonicalProviderPackJson(JSON.parse(localManifest.toString("utf8")).providerArtifacts)
       !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
@@ -405,21 +423,32 @@ async function restoreCurrentNativeHarnessBackup(input: {
   }
   const scratch = await mkdtemp(join(os.tmpdir(), "pc-harness-restore-"));
   const key = Buffer.from(wrapped.key, "base64");
+  let lapStartedAt = performance.now();
+  const lap = () => {
+    const now = performance.now(), elapsed = Math.round(now - lapStartedAt);
+    lapStartedAt = now;
+    return elapsed;
+  };
   try {
     if (key.length !== 32) fail("key_invalid");
     const encrypted = join(scratch, "encrypted"), archive = join(scratch, "archive");
     await receive(input.storage, ref, encrypted, input.signal);
+    const downloadMs = lap();
     const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key);
     await pipeline(createReadStream(encrypted), decipher, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal: input.signal });
-    assertNativeHarnessPlaintext(await digest(archive, input.signal), wrapped);
+    const actual = await digest(archive, input.signal);
+    assertNativeHarnessPlaintext(actual, wrapped);
+    const checkMs = lap();
     const restored = join(scratch, "restored");
     await restoreNativeHarnessArchive(archive, restored, input.signal);
     const manifest = await readFile(join(restored, "manifest.json"));
     if (`sha256:${createHash("sha256").update(manifest).digest("hex")}` !== ref.manifestSha256) fail("manifest_mismatch");
     const restoredManifest = JSON.parse(manifest.toString("utf8"));
     if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
+    const unpackMs = lap();
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
       targetRoot: join(restored, "provider-artifacts") });
+    const providerArtifactsMs = lap();
     const { mkdir, cp } = await import("node:fs/promises");
     await mkdir(input.backupRoot, { recursive: true, mode: 0o700 });
     const pending = join(input.backupRoot, `.durable-${randomUUID()}`);
@@ -430,6 +459,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
       await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
         backupRoot: input.backupRoot, pendingRoot: pending });
     } finally { await removeNativeHarnessBackup(pending); }
+    input.onRestored?.({ byteSize: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs, publishMs: lap() });
     return true;
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
 }
@@ -446,14 +476,7 @@ export async function verifyDurableNativeHarnessBackup(input: {
   return true;
 }
 
-export async function deleteRetiredNativeHarnessBackup(db: Db, storage: StorageService, id: string, signal?: AbortSignal) {
-  const [row] = await db.select().from(nativeHarnessBackups).where(and(
-    eq(nativeHarnessBackups.id, id), eq(nativeHarnessBackups.status, "retired")));
-  if (!row) return false;
-  const ref = reference(row);
-  if (ref.providerArtifacts) await releaseRetiredNativeProviderArtifacts({ db, storage, companyId: row.companyId,
-    runId: row.runId, backupId: row.id, receipt: ref.providerArtifacts, signal });
-  await storage.deleteObject(ref.companyId, ref.objectKey, { allVersions: true, signal });
-  await db.delete(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.id, id), eq(nativeHarnessBackups.status, "retired")));
-  return true;
+/** @deprecated Retirement does not prove the session is preserved elsewhere. False means kept. */
+export async function deleteRetiredNativeHarnessBackup(_db: Db, _storage: StorageService, _id: string, _signal?: AbortSignal) {
+  return false;
 }

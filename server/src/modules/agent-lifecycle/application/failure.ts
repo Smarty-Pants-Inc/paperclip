@@ -20,11 +20,30 @@ const reasons = {
   harness_cwd_invalid: "The working directory is unavailable. Check the working directory in Configuration, then retry.",
   harness_probe_timed_out: "The execution test timed out. Paperclip will retry automatically. If this continues, run the agent test in Configuration.",
   harness_probe_unexpected_output: "The execution test did not return the expected response. Run the agent test in Configuration to inspect the failed checks.",
+  harness_test_interrupted: "The execution test keeps stopping before it finishes, so this agent cannot start yet. Your AI account was not checked. Paperclip will keep trying automatically. To try sooner, choose Retry now.",
   runner_revision_mismatch: "The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.",
   test_environment_unavailable: "The test environment is unavailable. Check the agent's environment in Configuration. Paperclip will retry automatically.",
   required_plugin_unavailable: "A required plugin is unavailable. Check the plugin's status in Settings. Paperclip will retry automatically.",
   invalid_lifecycle_result: "A required plugin returned an invalid result. Check the plugin's status in Settings. Paperclip will retry automatically.",
 } as const;
+
+/** Why a test environment refused the test, by the refusing check's code (agent-environment-test.ts). Fixed copy. */
+const environmentChecks = {
+  managed_sandbox_unavailable: "This instance runs agents only in its managed sandbox, and no active managed sandbox exists.",
+  environment_not_found: "The agent's environment was not found.",
+  environment_target_unavailable: "Paperclip could not find a connection target for the agent's environment.",
+  environment_target_failed: "Paperclip could not connect to the agent's environment.",
+  environment_target_unsupported: "The agent's environment does not allow this agent's harness.",
+  environment_lease_acquire_failed: "Paperclip could not start a sandbox in the agent's environment.",
+  environment_workspace_realize_failed: "Paperclip could not prepare the workspace in the agent's environment.",
+} as const;
+
+/** The check code that refused a verification test (an identifier, never its message), if any. */
+export function lifecycleEnvironmentCheck(error: unknown): string | undefined {
+  const check = (error as { environmentCheck?: unknown } | null)?.environmentCheck;
+  return lifecycleFailureCode(error) === "test_environment_unavailable" && typeof check === "string"
+    && /^[a-z][a-z0-9_]{0,79}$/.test(check) ? check : undefined;
+}
 
 const setupFailures = {
   no_ai_connection: ["No AI connection attached", "Attach an AI connection in the agent's settings, then retry verification."],
@@ -100,6 +119,9 @@ export function lifecycleFailureMessage(context: LifecycleFailure, error: unknow
   const reason = code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
     : code && Object.hasOwn(reasons, code) ? reasons[code as keyof typeof reasons]
     : "Paperclip could not complete this step. It will retry automatically. If this continues, contact your instance administrator.";
-  return `${step} failed. ${reason}${lifecycleVerificationNeedsRetry(context, error)
+  const check = lifecycleEnvironmentCheck(error);
+  // Only known checks add words; any other check code is kept on the operation, not shown.
+  const why = check && Object.hasOwn(environmentChecks, check) ? `${environmentChecks[check as keyof typeof environmentChecks]} ` : "";
+  return `${step} failed. ${why}${reason}${lifecycleVerificationNeedsRetry(context, error)
     ? " Automatic verification is paused. Update Configuration or choose Retry now." : ""}`;
 }

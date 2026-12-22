@@ -1,4 +1,4 @@
-import { Router, type Request } from "express";
+import { Router } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
@@ -9,7 +9,6 @@ import {
   type AttentionArchiveTargetSnapshot,
   type AttentionItem,
   type CreateDecisionArchiveProposalInput,
-  type DecisionOption,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { decisionService, type DecisionServiceOptions } from "../services/decisions.js";
@@ -20,7 +19,7 @@ import { authorizationDeniedDetails, authorizationService } from "../services/au
 import { canReadDecisionSource } from "../services/decision-queues.js";
 import { hashAttentionArchiveManifest } from "../services/decision-retention.js";
 import { forbidden, unprocessable } from "../errors.js";
-import { assertMayControlPrimaryAgent, assertMayWriteConversation, gatedIssueByReference, primaryAgentRuleAlwaysAllows } from "./primary-agent-gates.js";
+import { assertMayAnswerDecision } from "./primary-agent-gates.js";
 
 const createSchema = z.object({
   title: z.string().trim().min(1).max(500),
@@ -41,6 +40,13 @@ const statsQuerySchema = z.object({
   originAgentId: z.string().guid().optional(),
   since: z.coerce.date().optional(),
 }).strict();
+const listQuerySchema = z.object({
+  status: z.enum(["open", "decided", "expired", "cancelled"]).optional(),
+  bundleId: z.string().guid().optional(),
+  targetIssueId: z.string().guid().optional(),
+  originAgentId: z.string().guid().optional(),
+  limit: z.coerce.number().int().positive().max(100).optional(),
+});
 
 function agentContext(req: Parameters<typeof getActorInfo>[0]) {
   if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId) return null;
@@ -150,7 +156,7 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
   });
   router.get("/companies/:companyId/decisions", async (req, res) => {
     const companyId = req.params.companyId as string; assertBoard(req); assertCompanyAccess(req, companyId);
-    const query = z.object({ status: z.enum(["open", "decided", "expired", "cancelled"]).optional(), bundleId: z.string().guid().optional(), targetIssueId: z.string().guid().optional(), originAgentId: z.string().guid().optional(), limit: z.coerce.number().int().positive().max(100).optional() }).safeParse(req.query);
+    const query = listQuerySchema.safeParse(req.query);
     if (!query.success) { res.status(400).json({ error: "Invalid decision filters", details: query.error.flatten() }); return; }
     res.json(await svc.list(companyId, query.data));
   });
@@ -179,30 +185,13 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
     const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
     if (!decision) return;
     if (req.actor.type === "agent" && req.actor.agentId !== decision.originAgentId) { res.status(403).json({ error: "Only the origin agent may read this decision" }); return; }
-    res.json(await svc.outcome(decision.id));
+    res.json(await svc.outcome(decision.id, decision));
   });
-  /**
-   * Answering a decision card directs its origin agent (the answer wakes it) and writes the chosen option's effects
-   * as the person answering. For another person's primary agent, or into a person's chat with their primary agent,
-   * or assigning to such an agent, that is theirs to decide.
-   */
-  async function assertMayAnswer(req: Request, decision: { companyId: string; originAgentId: string; options: DecisionOption[] }, optionId?: string) {
-    if (primaryAgentRuleAlwaysAllows(req.actor)) return;
-    await assertMayControlPrimaryAgent(db, req, { companyId: decision.companyId, agentId: decision.originAgentId }, "agent:wake");
-    for (const effect of decision.options.find((option) => option.id === optionId)?.effects ?? []) {
-      const written = [effect.targetIssueId, ...(effect.type === "create_issue" && effect.draft.parentId ? [effect.draft.parentId] : [])];
-      for (const issueId of written) await assertMayWriteConversation(db, req, await gatedIssueByReference(db, issueId));
-      const assigneeAgentId = effect.type === "assign_issue" ? effect.assigneeAgentId
-        : effect.type === "create_issue" ? effect.draft.assigneeAgentId : null;
-      await assertMayControlPrimaryAgent(db, req, { companyId: decision.companyId, agentId: assigneeAgentId }, "tasks:assign");
-    }
-  }
-
   router.post("/decisions/:id/decide", validate(decideSchema), async (req, res) => {
     const userId = boardUserId(req);
     const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
     if (!decision) return;
-    await assertMayAnswer(req, decision, req.body.optionId);
+    await assertMayAnswerDecision(db, req, decision, req.body.optionId);
     // Who the card was for, read before the answer (PAP-749 plan §6).
     const handledFor = await attentionHandledFor(db, decision.companyId, { sourceKind: "decision", sourceId: decision.id }, userId);
     res.json(await svc.decide({ id: decision.id, decidedByUserId: userId, userActor: req.actor, ...req.body,
@@ -213,13 +202,15 @@ export function decisionRoutes(db: Db, options: DecisionServiceOptions) {
     const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
     if (!decision) return;
     // Dismissing wakes the origin agent too.
-    await assertMayAnswer(req, decision);
+    await assertMayAnswerDecision(db, req, decision);
     res.json(await svc.dismiss(decision.id, userId, req.actor, req.body.reason));
   });
   router.post("/decisions/:id/cancel", async (req, res) => {
     assertBoardOrAgent(req);
     const decision = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Decision not found");
     if (!decision) return;
+    // Withdrawing a card closes it and wakes its origin agent, as an answer does.
+    await assertMayAnswerDecision(db, req, decision);
     const actor = getActorInfo(req);
     const handledFor = actor.actorType === "user"
       ? await attentionHandledFor(db, decision.companyId, { sourceKind: "decision", sourceId: decision.id }, actor.actorId)

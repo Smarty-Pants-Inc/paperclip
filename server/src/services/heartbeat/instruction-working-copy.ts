@@ -6,7 +6,7 @@ import { adapterExecutionTargetEnablesSandboxDuplexBridge } from "@paperclipai/a
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AgentDirectoryReuseInvalidatedError, isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
-import { collectStoppedInstructionCopyWithRetries, instructionWorkingCopyGuidance, type agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
+import { collectStoppedInstructionCopyWithRetries, instructionWorkingCopyGuidance, REFUSED_AGENT_FILES_NOTICE, type agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { claimWarmNativeInstructionCopy, nativeSessionWorkspaceScope, reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
 import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { supportsNativeWarmFiles } from "../native-runtime/native-warm-capability.js";
@@ -142,26 +142,37 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
   }) {
     if (hasInstructionFilesystem && !task) {
       try {
-        const priorFileRun = taskSession?.lastRunId
-          ? await db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
-              eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
-          : null;
+        // Missing contract fields on a restored session mean the deployed
+        // legacy format. New sessions opt into whole-directory persistence.
+        const warmFiles = nativeRuntimeResolution.kind === "native" && (supportsNativeWarmFiles({ ...nativeRuntimeResolution.profile, acpxAgent: parseObject(agent.adapterConfig).acpxAgent }) ||
+          (nativeRuntimeResolution.profile.backend === "acpx_runtime" && parseObject(agent.adapterConfig).acpxAgent === "cursor")) &&
+          nativeLifecyclePolicy?.mode === "warm";
         const savedFileInput = parseObject(parseObject(readRun().runnerProfileJson).nativeExecutionInput);
-        const priorFileInput = Object.keys(savedFileInput).length ? savedFileInput : parseObject(parseObject(priorFileRun?.profile).nativeExecutionInput);
+        const hasSavedFileInput = Object.keys(savedFileInput).length > 0;
+        const [priorFileRunResult, reservationResult] = await Promise.allSettled([
+          !hasSavedFileInput && taskSession?.lastRunId
+            ? db.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.id, taskSession.lastRunId), eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id))).then(rows => rows[0])
+            : Promise.resolve(null),
+          warmFiles && taskSessionForRun?.lastRunId
+            ? reserveWarmNativeInstructionDirectory({ companyId: agent.companyId, agentId: agent.id,
+                previousRunId: taskSessionForRun.lastRunId, runId: readRun().id, target: executionTarget,
+                observabilityCompatibilityKey: input.observabilityCompatibilityKey,
+                canReuse: () => instructionCopies.canReuseWarm(agent.companyId, agent.id, taskSessionForRun!.lastRunId!),
+              })
+            : Promise.resolve(null),
+        ]);
+        if (reservationResult.status === "fulfilled" && reservationResult.value) {
+          nativeInstructionReservation = reservationResult.value;
+        }
+        if (priorFileRunResult.status === "rejected") throw priorFileRunResult.reason;
+        if (reservationResult.status === "rejected") throw reservationResult.reason;
+        const priorFileRun = priorFileRunResult.value;
+        const priorFileInput = hasSavedFileInput ? savedFileInput : parseObject(parseObject(priorFileRun?.profile).nativeExecutionInput);
         const priorWorkingCopy = parseObject(parseObject(parseObject(priorFileInput.runtimeContext).instructions).workingCopy);
         const hasLegacyWorkingCopy = priorWorkingCopy.kind === undefined
           && readNonEmptyString(priorWorkingCopy.rootPath) !== null
           && readNonEmptyString(priorWorkingCopy.entryPath) !== null;
-        const warmFiles = nativeRuntimeResolution.kind === "native" && (supportsNativeWarmFiles({ ...nativeRuntimeResolution.profile, acpxAgent: parseObject(agent.adapterConfig).acpxAgent }) ||
-          (nativeRuntimeResolution.profile.backend === "acpx_runtime" && parseObject(agent.adapterConfig).acpxAgent === "cursor")) &&
-          nativeLifecyclePolicy?.mode === "warm";
-        if (warmFiles && taskSessionForRun?.lastRunId) {
-          nativeInstructionReservation = await reserveWarmNativeInstructionDirectory({ companyId: agent.companyId, agentId: agent.id,
-            previousRunId: taskSessionForRun.lastRunId, runId: readRun().id, target: executionTarget,
-            observabilityCompatibilityKey: input.observabilityCompatibilityKey,
-            canReuse: () => instructionCopies.canReuseWarm(agent.companyId, agent.id, taskSessionForRun!.lastRunId!),
-          });
-        }
         if (!warmFiles && nativeRuntimeResolution.kind === "native" && priorWorkingCopy.kind === "agent_files" && taskSession) {
           releaseWarmInstructionPreparation = await claimWarmNativeInstructionCopy({
             observabilityCompatibilityKey: input.observabilityCompatibilityKey,
@@ -183,6 +194,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           target: executionTarget, cwd: executionWorkspace.cwd,
           legacy: hasLegacyWorkingCopy,
           warm: warmFiles, reuseRunId,
+          onNotice: async message => { await appendRunEvent(readRun(), { eventType: "lifecycle", stream: "system", level: "warn", message }); },
           onWarmHandoff: copy => {
             instructionCopy = copy;
             nativeInstructionReservation?.adopt(copy.executionRoot, collectStoppedInstructions);
@@ -232,6 +244,11 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
         const guidance = instructionWorkingCopyGuidance(instructionCopy);
         for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"]) {
           context[key] = [readNonEmptyString(context[key]), guidance].filter(Boolean).join("\n\n");
+        }
+        // A warm copy taken over after the previous turn's change was refused and put back: tell this turn once,
+        // through the wake, which reaches a fresh and a resumed session alike.
+        if (isAgentDirectoryCopy(instructionCopy) && instructionCopy.receipt?.checkpointState === "refused") {
+          context.paperclipWake = { ...parseObject(context.paperclipWake), agentFilesNotice: REFUSED_AGENT_FILES_NOTICE };
         }
       }
     }

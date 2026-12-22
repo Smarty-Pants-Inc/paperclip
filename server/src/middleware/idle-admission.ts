@@ -1,6 +1,8 @@
 import { markIdleIngressTracked } from "../services/idle-local-work.js";
+import { PEER_IPC_MESSAGE_PATH } from "../services/peer-ipc.js";
 import type { Application, Request, RequestHandler } from "express";
 import { beginIdleTrackedWork, isIdleTaskDrainActive } from "../services/task-admission.js";
+import { invokeRunCallHandler, isLiveRunCallDuringDrain } from "../http/live-run-call-admission.js";
 
 type RequestWork = { application: Application; pending: number; ended: boolean; closed: boolean; responseFinished: boolean; asyncRoute: boolean; routeSequence: number; active: boolean; finish: () => void };
 const requests = new WeakMap<Request, RequestWork>();
@@ -56,7 +58,8 @@ function isControlRequest(req: Request) {
   const path = req.path.replace(/\/$/, "");
   return (path === "/api/instance/task-drain" && ["GET", "POST", "DELETE"].includes(req.method)) ||
     (path === "/api/instance/task-drain/status" && req.method === "POST") ||
-    (path === "/api/health" && ["GET", "HEAD"].includes(req.method));
+    (path === "/api/health" && ["GET", "HEAD"].includes(req.method)) ||
+    (path === PEER_IPC_MESSAGE_PATH && req.method === "POST");
 }
 
 /** Install before body parsers, auth, webhooks and tool ingress. */
@@ -64,6 +67,12 @@ export const idleAdmissionMiddleware: RequestHandler = (req, res, next) => {
   // This exact route is synchronous and has no auth, SQL, or accepted work.
   // Probing it must not prevent an otherwise quiescent instance from draining.
   if (["/api/liveness", "/api/ready"].includes(req.path.replace(/\/$/, "")) && ["GET", "HEAD"].includes(req.method)) {
+    next();
+    return;
+  }
+  // A live run's own call during the shutdown drain is not work the request drain at the signal waits for: those
+  // calls continue until the run drain ends, and the listener closes after it.
+  if (isLiveRunCallDuringDrain(req)) {
     next();
     return;
   }
@@ -135,9 +144,10 @@ export function trackIdleRequestHandlers(app: Application): void {
           return result;
         } catch (error) { finish(); throw error; }
       };
+      const dispatch = (req: Request, args: unknown[]) => invokeRunCallHandler(req, () => invoke(req, args));
       layer.handle = original.length === 4
-        ? function (error: unknown, req: Request, res: unknown, next: unknown) { return invoke(req, [error, req, res, next]); }
-        : function (req: Request, res: unknown, next: unknown) { return invoke(req, [req, res, next]); };
+        ? function (error: unknown, req: Request, res: unknown, next: unknown) { return dispatch(req, [error, req, res, next]); }
+        : function (req: Request, res: unknown, next: unknown) { return dispatch(req, [req, res, next]); };
     }
   };
   visit(app.router.stack as Layer[]);

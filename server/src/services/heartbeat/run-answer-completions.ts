@@ -1,5 +1,5 @@
-import { sql } from "drizzle-orm";
-import { heartbeatRuns } from "@paperclipai/db";
+import { sql, type SQL } from "drizzle-orm";
+import { heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
 
 export interface NativeAnswerCompletion {
   /** The saved reply this completion belongs to. */
@@ -13,8 +13,6 @@ export interface NativeAnswerCompletion {
 /** A native time later than this after the reply was saved is a skewed box clock, not proof. */
 export const NATIVE_ANSWER_MAX_LEAD_OVER_SAVE_MS = 60_000;
 
-const result = sql`${heartbeatRuns.resultJson}`;
-const decision = sql`(${result} -> 'presentationDecision')`;
 const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
 // A runner item.completed of a nonempty final assistant message of this run.
@@ -49,14 +47,15 @@ const finalAnswerEvent = (ev: ReturnType<typeof sql>) => sql`
  * is left out. A summary the server wrote for the run (`semantic_result_summary`)
  * has no provable native end and is not listed. Body-free: only ids and times.
  */
-export const runNativeAnswerCompletions = sql<NativeAnswerCompletion[]>`
+export function runNativeAnswerCompletions(decision: SQL, continuousReplies: SQL) {
+  return sql`
   case when ${heartbeatRuns.runtimeMode} = 'native' then (
     select coalesce(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('commentId', answers.comment_id,
       'itemId', answers.item_id, 'savedAt', reply.created_at,
       'emittedAt', case when answers.ends_at_save then to_jsonb(reply.created_at) else to_jsonb(answers.emitted_at) end))), '[]'::jsonb)
     from (
       select ${decision} ->> 'commentId' comment_id, null::text item_id, false ends_at_save, (
-        select ev.payload #>> '{prpEvent,emittedAt}' from heartbeat_run_events ev
+        select ev.payload #>> '{prpEvent,emittedAt}' from ${heartbeatRunEvents} ev
         -- Exact lookup on heartbeat_run_events_run_source_event_uq.
         where ev.source_event_id = ${decision} ->> 'sourceEventId' and ev.source_event_id is not null
           and ${finalAnswerEvent(sql`ev`)}
@@ -70,10 +69,10 @@ export const runNativeAnswerCompletions = sql<NativeAnswerCompletion[]>`
         and jsonb_typeof(${decision} -> 'commentId') = 'string'
       union all
       select receipts.comment_id, receipts.item_id, false, case when receipts.source_event_id is not null then (
-        select ev.payload #>> '{prpEvent,emittedAt}' from heartbeat_run_events ev
+        select ev.payload #>> '{prpEvent,emittedAt}' from ${heartbeatRunEvents} ev
         where ev.source_event_id = receipts.source_event_id and ${finalAnswerEvent(sql`ev`)}
       ) else (
-        select ev.payload #>> '{prpEvent,emittedAt}' from heartbeat_run_events ev
+        select ev.payload #>> '{prpEvent,emittedAt}' from ${heartbeatRunEvents} ev
         where ${finalAnswerEvent(sql`ev`)}
           and ev.payload #>> '{prpEvent,payload,channel}' = 'final'
           and coalesce(ev.payload #>> '{prpEvent,itemId}', ev.payload #>> '{prpEvent,payload,itemId}') = receipts.item_id
@@ -83,8 +82,8 @@ export const runNativeAnswerCompletions = sql<NativeAnswerCompletion[]>`
         select entry.value ->> 'commentId' comment_id,
           substr(entry.key, length('native-final:' || ${heartbeatRuns.id}::text || ':') + 1) item_id,
           case when jsonb_typeof(entry.value -> 'sourceEventId') = 'string' then entry.value ->> 'sourceEventId' end source_event_id
-        from jsonb_each(case when jsonb_typeof(${result} -> 'continuousReplies') = 'object'
-          then ${result} -> 'continuousReplies' else '{}'::jsonb end) entry
+        from jsonb_each(case when jsonb_typeof(${continuousReplies}) = 'object'
+          then ${continuousReplies} else '{}'::jsonb end) entry
         where starts_with(entry.key, 'native-final:' || ${heartbeatRuns.id}::text || ':')
           and jsonb_typeof(entry.value -> 'commentId') = 'string'
       ) receipts
@@ -95,7 +94,10 @@ export const runNativeAnswerCompletions = sql<NativeAnswerCompletion[]>`
       and reply.created_by_run_id = ${heartbeatRuns.id}
     where answers.emitted_at is not null or answers.ends_at_save
   ) else '[]'::jsonb end
-`.mapWith((value: unknown): NativeAnswerCompletion[] => {
+`;
+}
+
+export function decodeNativeAnswerCompletions(value: unknown): NativeAnswerCompletion[] {
   const parsed = typeof value === "string" ? JSON.parse(value) as unknown : value;
   if (!Array.isArray(parsed)) return [];
   return parsed.flatMap((row): NativeAnswerCompletion[] => {
@@ -107,4 +109,4 @@ export const runNativeAnswerCompletions = sql<NativeAnswerCompletion[]>`
       emittedMs > savedMs + NATIVE_ANSWER_MAX_LEAD_OVER_SAVE_MS) return [];
     return [{ commentId, ...(typeof itemId === "string" && itemId ? { itemId } : {}), emittedAt: emittedAt as string }];
   });
-});
+}

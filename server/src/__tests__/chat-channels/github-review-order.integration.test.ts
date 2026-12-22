@@ -216,7 +216,9 @@ describeEmbeddedPostgres("chat channels: github review publication order", () =>
       const submission = f.submit(newer, "Submitted during the gate");
       await expect.poll(async () => (await db.execute(sql`select count(*)::int as waiting from pg_locks
         where locktype = 'advisory' and not granted`))[0]?.waiting, { timeout: 10_000 }).toBe(1);
-      expect((await reviewOf(newer.runId)).assessment).toBeNull();
+      // Upstream's correction flow (#24656) creates a correcting run's review row only with its staged
+      // assessment, so while held there is either no row or a row with no assessment.
+      expect((await reviewOf(newer.runId))?.assessment ?? null).toBeNull();
       release();
       expect(await gate).toMatchObject({ decision: "current" });
       expect(await submission).toMatchObject({ status: "processed" });

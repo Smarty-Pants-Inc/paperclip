@@ -117,14 +117,26 @@ export const AGENT_NAME_FIXED_REASON = "This Smarty's name is fixed.";
  * It knows the viewer's own main agent and the listed ones; the server refuses a rename of any other
  * main agent with the same reason.
  */
-export function useAgentNameFixed(agent: Pick<Agent, "id" | "companyId"> | null | undefined): boolean {
-  const companyId = agent?.companyId ?? null;
+export function useAgentNameFixed(
+  agent: Pick<Agent, "id" | "companyId"> | null | undefined,
+  options?: { enabled?: boolean },
+): boolean {
+  const active = Boolean(agent) && (options?.enabled ?? true);
+  const companyId = active ? agent?.companyId ?? null : null;
   const own = usePrimaryAgentPresentation(companyId);
-  const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
-  const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
+  const session = useQuery({
+    queryKey: queryKeys.auth.session,
+    queryFn: () => authApi.getSession(),
+    enabled: active,
+  });
+  const userId = active ? session.data?.user?.id ?? session.data?.session?.userId ?? null : null;
   const others = useOtherPrimaryAgents(companyId, userId);
-  const access = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
-  if (!agent) return false;
+  const access = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: active,
+  });
+  if (!active || !agent) return false;
   if (access.data?.source === "local_implicit" || access.data?.isInstanceAdmin) return false;
   return own?.primaryAgentId === agent.id || (others.data ?? []).some(entry => entry.agentId === agent.id);
 }

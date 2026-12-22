@@ -42,7 +42,9 @@ test("an unread digest from the person's own main agent marks its row in the age
   const f = await setup(request, { agentCount: 2 });
   try {
     await page.goto(`/${f.company.issuePrefix}/issues`);
-    await expect(page.getByRole("navigation", { name: "Workspace navigation" })).toBeVisible();
+    const workspace = page.getByRole("navigation", { name: "Workspace navigation" });
+    await expect(workspace).toBeVisible();
+    await expect(workspace.getByRole("link", { name: "Chat", exact: true })).toHaveCount(0);
     await digestFrom(request, f, f.agent.id);
     await expect(unreadMarks(page)).toHaveCount(1, { timeout: 45_000 });
     const nav = page.getByRole("navigation", { name: "Workspace navigation" });
@@ -91,6 +93,9 @@ test("on a phone the unread count rides on the button that opens the sidebar and
     await page.goto(`/${f.company.issuePrefix}/issues`);
     const open = page.getByRole("button", { name: /^Open sidebar/ });
     await expect(open).toBeVisible({ timeout: 30_000 });
+    const tabs = page.getByRole("navigation", { name: "Mobile navigation" });
+    await expect(tabs.getByRole("link", { name: "Tasks" })).toBeVisible();
+    await expect(tabs.getByRole("link", { name: /^Chat/ })).toHaveCount(0);
     await digestFrom(request, f, f.agents[1].id);
     await expect(page.getByRole("button", { name: "Open sidebar, 1 unread chats" })).toBeVisible({ timeout: 45_000 });
     await page.getByRole("button", { name: "Open sidebar, 1 unread chats" }).click();
@@ -152,7 +157,9 @@ test("an unread chat with another person's main agent that the viewer pinned is 
     await expect(nav.getByText(theirs.name).first()).toBeVisible({ timeout: 30_000 });
     await digestFrom(request, f, theirs.id);
     await expect(nav.getByRole("link", { name: "1 unread chats" })).toHaveCount(1, { timeout: 45_000 });
-    await expect(page.locator(".design-sidebar-pinned-row")).toHaveCount(0);
+    expect(theirs.urlKey).toBeTruthy();
+    const chatPath = `/${f.company.issuePrefix}/chats/${encodeURIComponent(theirs.urlKey)}`;
+    await expect(nav.locator(`.design-sidebar-pinned-row a[href="${chatPath}"]`)).toHaveCount(0);
     await expect(unreadMarks(page)).toHaveCount(0);
   } finally { await f.restore(); }
 });

@@ -20,7 +20,7 @@ export const NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION =
   "Paperclip stopped instead of starting a new conversation: the saved conversation could not be resumed exactly, because its checkpoint is older than (or missing beside) what was already saved. Nothing was re-sent and the conversation was not replaced. Repair the saved checkpoint before you retry: a Retry that cannot resume it may start a new conversation.";
 
 export type NativeCheckpointResumeRefusalReason =
-  | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing";
+  | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing" | "pi_crash_resume_refused";
 
 /** The refusal keeps its original message, so its existing readers still find its words. */
 export class NativeCheckpointResumeRefusedError extends Error {

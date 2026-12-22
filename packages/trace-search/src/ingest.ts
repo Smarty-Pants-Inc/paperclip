@@ -2,6 +2,7 @@ import { PutVectorsCommand } from "@aws-sdk/client-s3vectors";
 import type { Embedder } from "./embedder.js";
 import { fitsTextField, lineHash, metadataLogicalBytes, parsePassageLine, passageIdHash, storedRecord, type Passage } from "./passage.js";
 import { MIRRORED_PRODUCT_SOURCES_SHA256, PRODUCT_PATTERNS_SHA256 } from "./product-patterns.js";
+import { registeredValueRefusal, type RegisteredExport } from "./registered-values.js";
 import { SCANNER_PATTERNS_SHA256 } from "./scanner-patterns.js";
 import { loadProductSecretToolCatalog, type SecretToolCatalog } from "./secret-tools.js";
 import { EMBEDDING_DIMENSION, EMBEDDING_MAX_TOKENS, LIMITS, MIN_BILLED_PUT_BYTES, traceIndexName, traceSearchBucket } from "./spec.js";
@@ -27,6 +28,10 @@ export type IngestOptions = {
   onRefused?: (refusal: Notice) => void;
   /** Called for a passage that is written but differs from its input (its token count). */
   onWarning?: (warning: Notice) => void;
+  /** The company's registered secret values, as a verified export (registered-values.ts): a passage holding one is
+   * refused, and so is a passage of another company or of a run the export does not list. REQUIRED for a write: an
+   * ingest that would write without it throws before reading its input. */
+  registered?: RegisteredExport;
   /** The product's secret-store tool catalog (secret-tools.ts); read from the product's own sources when absent. */
   secretTools?: SecretToolCatalog;
 };
@@ -51,6 +56,11 @@ export type IngestReport = {
   refusedMetadata: number;
   /** Lines that are not a valid passage (bad JSON, id, run_id, company_id, seq or text): never written. */
   refusedInvalid: number;
+  /** Passages holding a secret value registered for their company, or of a run the registered-forms export does not list
+   * (registered-values.ts): never written. */
+  refusedRegistered: number;
+  /** Whether the registered-values check ran: the export's company and how many runs it lists. */
+  registeredForms: { companyId: string; runs: number } | null;
   /** Which rules checked this input: the product's mirrored rules and their pinned sources (product-patterns.ts), the
    * scanner rules (scanner-patterns.ts) and the product's secret-store tool catalog (secret-tools.ts), by sha256. */
   rules: { productSha256: string; productSourcesSha256: string; scannerSha256: string; secretToolCatalogSha256: string };
@@ -99,6 +109,7 @@ async function ingestPass(lines: AsyncIterable<string> | Iterable<string>, optio
   if (!options.dryRun && !options.checkOnly && !options.client) throw new Error("trace_search_client_required");
   const report: IngestReport = {
     lines: 0, passages: 0, vectors: 0, overTokenLimit: 0, tokenCountMismatch: 0, refusedSecret: 0, refusedMetadata: 0, refusedInvalid: 0,
+    refusedRegistered: 0, registeredForms: options.registered ? { companyId: options.registered.companyId, runs: options.registered.runs.size } : null,
     rules: { productSha256: PRODUCT_PATTERNS_SHA256, productSourcesSha256: MIRRORED_PRODUCT_SOURCES_SHA256,
       scannerSha256: SCANNER_PATTERNS_SHA256, secretToolCatalogSha256: options.secretTools.sha256 },
     droppedClientLines: 0, emptyLines: 0, invalid: {},
@@ -150,6 +161,16 @@ async function ingestPass(lines: AsyncIterable<string> | Iterable<string>, optio
     }
     const { key, metadata } = built.record;
     const text = passage.text;
+    if (options.registered) {
+      // A secret value the product registered for this run: masked by the product, so never stored here.
+      const reason = registeredValueRefusal(options.registered, passage,
+        [text, key, ...Object.values(metadata).filter((v): v is string => typeof v === "string")]);
+      if (reason) {
+        report.refusedRegistered += 1;
+        options.onRefused?.({ idHash, reason });
+        return;
+      }
+    }
     const tokens = await options.embedder.countTokens(text);
     if (typeof passage.tokens === "number" && passage.tokens !== tokens) {
       report.tokenCountMismatch += 1;
@@ -219,11 +240,14 @@ export async function ingestPassagesAllOrNothing(
   open: () => AsyncIterable<string> | Iterable<string>,
   options: IngestOptions,
 ): Promise<IngestReport> {
+  // A write needs the verified export of the company's registered secret values (registered-values.ts): without it,
+  // nothing is read or written.
+  if (!options.dryRun && !options.checkOnly && !options.registered) throw new Error("trace_search_registered_forms_required");
   const secretTools = options.secretTools ?? await loadProductSecretToolCatalog();
   const check = await ingestPass(open(), { ...options, secretTools, checkOnly: true, onPut: undefined, onWarning: undefined });
-  if (check.refusedSecret > 0 || check.refusedMetadata > 0 || check.refusedInvalid > 0 || check.overTokenLimit > 0) {
+  if (check.refusedSecret > 0 || check.refusedMetadata > 0 || check.refusedInvalid > 0 || check.overTokenLimit > 0
+      || check.refusedRegistered > 0) {
     return { ...check, dryRun: options.dryRun === true, stoppedBeforeWrite: true };
   }
   return ingestPass(open(), { ...options, secretTools });
 }
-

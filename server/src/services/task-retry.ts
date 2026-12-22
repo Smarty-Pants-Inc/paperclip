@@ -24,6 +24,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
+import { beforeCapTurn, refuseCapRetry, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
@@ -85,7 +86,7 @@ export type TaskRetryIntent = z.infer<typeof taskRetryIntentSchema>;
  * not the task's shared state, prevents it from starting; a click by a user
  * with access replaces it. An edited saved board message
  * (`retry_source_changed`) is terminal: only new input continues. */
-export const DECLINED_TASK_RETRY_REASONS = ["retry_authority_denied"] as const;
+export const DECLINED_TASK_RETRY_REASONS = ["retry_authority_denied", "github_review_requester_mismatch"] as const;
 export function isDeclinedTaskRetry(payload: Record<string, unknown> | null | undefined) {
   const wait = payload?.executionWait;
   const reason = wait && typeof wait === "object" && !Array.isArray(wait) ? (wait as Record<string, unknown>).reason : null;
@@ -387,12 +388,19 @@ function admitTaskRetry(input: TaskRetryRequest) {
       .orderBy(...(input.observedRunId ? [sql`case when ${heartbeatRuns.id}::text = ${input.observedRunId}
         and ${liveExecutionOwnerCondition(issue.companyId, issue.id)} then 0 else 1 end`] : []),
         desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-    // A click on the scheduled run itself coalesces into it. Stop commits its fence before it settles the run.
-    const stoppingScheduled = latest?.status === "scheduled_retry" && ["startupCancellation", "cancellation", "executionCancellation"]
-      .some(key => Object.hasOwn(latest.resultJson ?? {}, key));
+    // A click on the scheduled run itself coalesces into it. Once Stop's startupCancellation fence commits,
+    // promotion refuses the run (run-dispatch postgres adapter), so the click is stale. Same predicate as that guard.
+    const startupFence = latest?.resultJson?.startupCancellation;
+    const stoppingScheduled = latest?.status === "scheduled_retry" &&
+      typeof startupFence === "object" && startupFence !== null && !Array.isArray(startupFence);
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
+    }
+    // An automatic Retry acts on behalf of the user, but isn't a new
+    // request from that user. A direct click or comment still is.
+    if (input.initiatedBy && input.initiatedBy !== "person_comment" && await refuseCapRetry(db, latest)) {
+      return { requestId: null, accepted: false, stale: true, observedRunId: latest.id, chatActionId: undefined };
     }
     const provider = parseObject(parseObject(latest.runnerProfileJson?.nativeExecutionInput).provider);
     const startupModelRefused = issue.conversationAgentId === latest.agentId && latest.nativeIssueId === issue.id &&
@@ -425,7 +433,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
     }])).get(issue.id);
     if (versionBlock) throw conflict(versionBlock, { code: CLAUDE_CODE_VERSION_FAILURE });
     if (input.retryAction === "move_forward" && !["queued", "running"].includes(latest.status) &&
-        !(await undeliveredContinuation(tx, { companyId: issue.companyId, issueId: issue.id })))
+        !(await undeliveredContinuation(tx, { companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId })))
       return { requestId: null, accepted: false, stale: false, alreadyMovedOn: true, observedRunId: latest.id, chatActionId: undefined };
     let active = (await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
@@ -475,7 +483,16 @@ function admitTaskRetry(input: TaskRetryRequest) {
       return { requestId: canonicalId ?? finalizeId, accepted: true, stale: false, observedRunId: latest.id,
         chatActionId: undefined, ...(finalizing ? { finalizeRunId: latest.id } : {}) };
     }
-    const busy = ["queued", "running", "scheduled_retry"].includes(latest.status);
+    // An unreserved cap can still stand down without doing any work. It
+    // cannot stand in for an accepted Retry, even if it has been claimed.
+    const withdraw = !active && beforeCapTurn(latest) && latest.issueId === issue.id &&
+      ["queued", "running", "scheduled_retry"].includes(latest.status);
+    if (withdraw) {
+      const held = await withdrawCapForRetry(db, latest);
+      if (!held) return { requestId: null, accepted: false, stale: true, observedRunId: latest.id, chatActionId: undefined };
+      Object.assign(latest, held);
+    }
+    const busy = !withdraw && ["queued", "running", "scheduled_retry"].includes(latest.status);
     if (!busy) {
       await preserveTaskRemoteWorkspaceWriter(db, issue.companyId, issue.id);
       // Historical deadline failures can predate their preservation record.
@@ -543,7 +560,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
-      ...(input.initiatedBy && !active ? { initiatedBy: input.initiatedBy } : {}) };
+      ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
     if (intent.initiatedBy === "restart_recovery" && input.restartCommentIds?.length) {
       intent.wakeCommentIds = input.restartCommentIds;
     }
@@ -784,7 +801,8 @@ export async function reconcileTaskChatRetryReceipts(db: Db, scope: { companyId?
   const pending = await db.select().from(agentWakeupRequests).where(and(
     scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
     scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
-    eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    eq(agentWakeupRequests.reason, "task_retry"),
+    sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
     or(sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`,
       sql`${agentWakeupRequests.payload}#>>'{taskRetry,queuedChatRequestId}' is not null`),
   )).orderBy(agentWakeupRequests.updatedAt).limit(50);

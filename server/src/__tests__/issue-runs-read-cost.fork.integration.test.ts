@@ -4,10 +4,12 @@ import express from "express";
 import request from "supertest";
 import { sql } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments, issues,
+import { activityLog, agents, companies, createDb, heartbeatRuns, issueComments, issues, issueThreadInteractions,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { activityRoutes } from "../routes/activity.js";
 import { activityService } from "../services/activity.js";
+import { readQueuedInteractionResponse } from "../services/queued-interaction-response.js";
+import { captureClientQueries, flattenRawPlan } from "./helpers/query-plan.js";
 
 type Plan = { "Relation Name"?: string; Alias?: string; "Actual Rows": number; "Actual Loops": number; Plans?: Plan[] };
 function previewRows(plan: Plan): number {
@@ -114,7 +116,7 @@ it("chooses the latest two owned runs before unpacking wide history rows", async
     await db.execute(sql`analyze heartbeat_runs`);
     const queries: { query: string; parameters: unknown[] }[] = [];
     db.$client.options.debug = (_, query, parameters) => {
-      if (query.startsWith("select ") && query.includes("from heartbeat_run_events e")) {
+      if (query.startsWith("select ") && query.includes("select matched_runs.run_id")) {
         queries.push({ query, parameters: [...parameters] });
       }
     };
@@ -127,6 +129,48 @@ it("chooses the latest two owned runs before unpacking wide history rows", async
     const [{ Plan: plan }] = explain!["QUERY PLAN"] as [{ Plan: { "Shared Hit Blocks": number; "Shared Read Blocks": number } }];
     // Count hits as well as disk reads: a warm cache must not hide repeated JSON expansion.
     expect(plan["Shared Hit Blocks"] + plan["Shared Read Blocks"]).toBeLessThan(20_000);
+  } finally {
+    await db.$client.end();
+    await postgres.cleanup();
+  }
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+it("checks a queued answer against the task's runs, not every run by its assignee", async () => {
+  const postgres = await startEmbeddedPostgresTestDatabase("queued-answer-");
+  const db = createDb(postgres.connectionString, { maxConnections: 1 });
+  try {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), other = randomUUID();
+    const interactionId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Queue", issuePrefix: "QUEUE" });
+    await db.insert(agents).values({ companyId, id: agentId, name: "Writer" });
+    await db.insert(issues).values([issueId, other].map(id => ({ id, companyId, title: "Review", assigneeAgentId: agentId })));
+    await db.insert(issueThreadInteractions).values({ companyId, issueId, id: interactionId, kind: "request_confirmation",
+      status: "accepted", continuationPolicy: "wake_assignee", resolvedAt: new Date(), payload: { version: 1, prompt: "Proceed?" } });
+    // The average agent has very few runs. This assignee has 1,811, but only 82 belong to the task.
+    await db.execute(sql`insert into agents (company_id, name) select ${companyId}, 'Agent ' || n from generate_series(1, 1500) n`);
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, status, started_at, finished_at, context_snapshot)
+      select company_id, id, 'succeeded', now(), now(), jsonb_build_object('issueId', ${other}::text)
+      from agents where company_id = ${companyId} and id <> ${agentId}`);
+    await db.execute(sql`insert into heartbeat_runs (company_id, agent_id, status, started_at, finished_at, context_snapshot)
+      select ${companyId}, ${agentId}, 'succeeded', now(), now(),
+        jsonb_build_object('issueId', case when n <= 82 then ${issueId}::text else ${other}::text end)
+      from generate_series(1, 1811) n`);
+    await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type)
+      select company_id, id, agent_id, n, 'text.delta' from heartbeat_runs cross join generate_series(1, 12) n
+      where company_id = ${companyId}`);
+    await db.execute(sql`insert into issue_comments (company_id, issue_id, created_by_run_id, author_agent_id, author_type, body)
+      select company_id, issue_id, id, agent_id, 'agent', 'Other reply' from heartbeat_runs where company_id = ${companyId}`);
+    await db.execute(sql`analyze agents, heartbeat_runs, issues, issue_comments, heartbeat_run_events, issue_thread_interactions`);
+    const { queries, result } = await captureClientQueries(db, () => readQueuedInteractionResponse(db, companyId, issueId,
+      { mutation: "interaction", interactionId, interactionStatus: "accepted" }));
+    expect(result?.source.interactionId).toBe(interactionId);
+    const statement = queries.find(q => q.query.includes("response_read"))!;
+    const [explain] = await db.$client.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${statement.query}`, statement.params as never[]);
+    const nodes = flattenRawPlan((explain!["QUERY PLAN"] as { Plan: Record<string, unknown> }[])[0]!.Plan);
+    const examined = nodes.filter(n => n["Relation Name"] === "heartbeat_runs").reduce((total, n) => total +
+      Number(n["Actual Loops"]) * (Number(n["Actual Rows"]) + Number(n["Rows Removed by Filter"] ?? 0)), 0);
+    // Both the receipt and the direct delivery check may read the task's runs.
+    expect(examined).toBeLessThan(500);
   } finally {
     await db.$client.end();
     await postgres.cleanup();
@@ -166,12 +210,16 @@ it("checks chat ownership on the distinct activity candidates, not every agent's
     await db.execute(sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id)
       select ${companyId}, 'agent', ${agentId}, 'issue.updated', 'issue', ${issueId},
         (${sql.param([...ids, conflicting, unbound])}::uuid[])[1 + n % 174] from generate_series(1, 3000) n`);
+    // Without other tasks' activity, the planner knows the table has only 174 distinct run IDs.
+    await db.execute(sql`insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, run_id)
+      select company_id, 'agent', agent_id::text, 'issue.updated', 'issue', issue_id::text, id
+      from heartbeat_runs where company_id = ${companyId} and issue_id = ${other} limit 6000`);
     await db.execute(sql`analyze heartbeat_runs`);
     await db.execute(sql`analyze agents`);
     await db.execute(sql`analyze activity_log`);
     const queries: { query: string; parameters: unknown[] }[] = [];
     db.$client.options.debug = (_, query, parameters) => {
-      if (query.startsWith("select ") && query.includes("from heartbeat_run_events e")) {
+      if (query.startsWith("select ") && query.includes("select matched_runs.run_id")) {
         queries.push({ query, parameters: [...parameters] });
       }
     };
@@ -187,9 +235,10 @@ it("checks chat ownership on the distinct activity candidates, not every agent's
       return rows + (node.Plans ?? []).reduce((sum, child) => sum + runRows(child), 0);
     }
     // Room for both arms and the final projection, not a scan of the company or one lookup per activity.
-    for (const statement of queries) {
+    for (const [index, statement] of queries.entries()) {
       const [explain] = await db.$client.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) ${statement.query}`, statement.parameters as never[]);
-      expect.soft(runRows((explain!["QUERY PLAN"] as { Plan: Plan }[])[0]!.Plan)).toBeLessThan(1000);
+      const examined = runRows((explain!["QUERY PLAN"] as { Plan: Plan }[])[0]!.Plan);
+      expect.soft(examined, index === 0 ? "latest runs" : "request comments").toBeLessThan(1000);
     }
   } finally {
     await db.$client.end();

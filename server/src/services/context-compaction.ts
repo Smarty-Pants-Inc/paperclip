@@ -10,7 +10,7 @@ import type { IssueContextCompaction } from "@paperclipai/shared";
  * Agents run with a per-turn session lifecycle: the harness session exists
  * only during a run. A compaction therefore runs as its own short heartbeat
  * run that resumes the assignee's session, asks the harness to compact (Codex
- * `thread/compact/start`, Claude's ACP `/compact` command), and settles
+ * `thread/compact/start`, Claude ACP `/compact`, Pi RPC `compact`), and settles
  * without changing the task. The run is marked by
  * `contextSnapshot.contextCompactionRequestId`.
  */
@@ -51,13 +51,17 @@ export function isContextCompactionRun(context: unknown): boolean {
 /**
  * Harnesses that can compact on request. Compaction needs the Paperclip
  * runner, which resumes the provider session: Codex through its app-server,
- * Claude through ACP.
+ * Claude through ACP. For Pi, advertise the managed Astra model only. The
+ * attached process still has to prove that it can compact natively.
  */
 export function contextCompactionSupport(agent: AgentBinding): { supported: true } | { supported: false; reason: string } {
   const unsupported = { supported: false as const, reason: "This agent's harness can't compact on request." };
   if (agent.adapterType !== "paperclip_runner") return unsupported;
   const config = asRecord(agent.adapterConfig);
   const provider = typeof config.provider === "string" ? config.provider : "codex";
+  if (provider === "pi_rpc" && typeof config.model === "string" && /^(paperclip|openai)\/gpt-6\.3-astra$/.test(config.model)) {
+    return { supported: true };
+  }
   if (provider === "codex") return { supported: true };
   if (provider === "acpx" && config.acpxAgent === "claude") return { supported: true };
   return unsupported;
@@ -119,17 +123,19 @@ export function contextCompactionService(db: Db, deps: { wakeup?: WakeupFn } = {
     if (!issue.assigneeAgentId) {
       return { status: "unavailable", reasonCode: "no_assignee", reason: "Assign an agent to compact its context." };
     }
-    const agent = await db
-      .select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
-      .from(agents)
-      .where(and(eq(agents.id, issue.assigneeAgentId), eq(agents.companyId, companyId)))
-      .then((rows) => rows[0] ?? null);
+    const [agent, run] = await Promise.all([
+      db
+        .select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+        .from(agents)
+        .where(and(eq(agents.id, issue.assigneeAgentId), eq(agents.companyId, companyId)))
+        .then((rows) => rows[0] ?? null),
+      activeRun(companyId, issue.id, issue.assigneeAgentId),
+    ]);
     if (!agent) {
       return { status: "unavailable", reasonCode: "no_assignee", reason: "Assign an agent to compact its context." };
     }
     const support = contextCompactionSupport(agent);
     if (!support.supported) return { status: "unavailable", reasonCode: "unsupported", reason: support.reason };
-    const run = await activeRun(companyId, issue.id, issue.assigneeAgentId);
     if (run && isContextCompactionRun(run.contextSnapshot)) {
       return { status: "pending", reasonCode: null, reason: null, runId: run.id };
     }

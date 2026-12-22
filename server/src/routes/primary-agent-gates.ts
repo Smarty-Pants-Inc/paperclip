@@ -1,12 +1,49 @@
 import { Router, type Request } from "express";
 import { eq, type SQL } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
-import { isUuidLike, normalizeIssueIdentifier } from "@paperclipai/shared";
+import { isUuidLike, normalizeIssueIdentifier, type DecisionOption } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
-import { authorizationDeniedDetails, authorizationService, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
+import { authorizationDeniedDetails, authorizationService, ownerPrimaryAccess, primaryAgentRuleAlwaysAllows } from "../services/authorization.js";
+import { primaryAgentService } from "../services/primary-agent.js";
+import { hasCompanyAccess } from "./authz.js";
 
 export { primaryAgentRuleAlwaysAllows };
-import { hasCompanyAccess } from "./authz.js";
+
+/** The app supplies the same ownership policy to the preference and routine routers. */
+export function primaryAgentPolicy(db: Db) {
+  const authorization = authorizationService(db);
+  const preferences = primaryAgentService(db);
+  // A recurring assignment needs management. A one-off run still uses ordinary task contact.
+  const checkRoutineAssignment = (req: Request, companyId: string, agentId: string | null, txDb = db) =>
+    assertMayControlPrimaryAgent(txDb, req, { companyId, agentId, recurringAssignment: true }, "tasks:assign");
+  return {
+    checkRoutineAssignment,
+    async checkChoice(req: Request, agent: { id: string; companyId: string; createdByUserId: string | null }) {
+      const { companyId, id: agentId } = agent;
+      // Claiming someone else's primary agent would make the caller a co-owner.
+      const takeover = await authorization.decidePrimaryAgentControl({ actor: req.actor, action: "agent_config:update", companyId, agentId });
+      if (takeover) throw forbidden(`${takeover.explanation} Choose an agent of your own as your primary.`);
+      const current = (await preferences.get(companyId, req.actor.userId!)).primaryAgentId;
+      const refusal = await authorization.decidePrimaryAgentChoice({ actor: req.actor, agent, currentPrimaryAgentId: current });
+      if (refusal) throw forbidden(refusal.explanation, authorizationDeniedDetails(refusal));
+      // The service checks this value again under the preference lock.
+      return { whileCurrent: current };
+    },
+    async checkRoutineTargets(req: Request, companyId: string, ...agentIds: Array<string | null | undefined>) {
+      for (const agentId of new Set(agentIds)) await assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign");
+    },
+    restoreOptions(req: Request, companyId: string) {
+      if (primaryAgentRuleAlwaysAllows(req.actor)) return undefined;
+      // A restored revision can target a different agent. Decide inside the restore transaction.
+      return {
+        assertMayRestoreAssignee: (agentId: string | null, txDb: Db) =>
+          checkRoutineAssignment(req, companyId, agentId, txDb),
+      };
+    },
+  };
+}
+
+export type PrimaryAgentPolicy = ReturnType<typeof primaryAgentPolicy>;
 
 /** The issue fields the conversation write gate decides on. */
 export type GatedConversationIssue = {
@@ -57,12 +94,13 @@ export async function gatedIssueById(db: Db, issueId: string): Promise<GatedConv
 export async function assertMayControlPrimaryAgent(
   db: Db,
   req: Request,
-  target: { companyId: string; agentId: string | null | undefined },
+  target: { companyId: string; agentId: string | null | undefined; recurringAssignment?: true },
   action: "agent_config:update" | "agent:wake" | "tasks:assign" = "agent_config:update",
 ) {
   if (!target.agentId) return;
   const denial = await authorizationService(db).decidePrimaryAgentControl({
     actor: req.actor, action, companyId: target.companyId, agentId: target.agentId,
+    recurringAssignment: target.recurringAssignment,
   });
   if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
 }
@@ -89,6 +127,41 @@ export async function assertMayWriteConversation(db: Db, req: Request, issue: Ga
   } });
   if (!read.allowed) throw notFound("Issue not found");
   throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+}
+
+/**
+ * Answering, dismissing or withdrawing a decision card directs its origin agent (each wakes it), and an answer writes
+ * the chosen option's effects as the person answering. For another person's primary agent, or into a person's chat
+ * with their primary agent, or assigning to such an agent, that is theirs to decide.
+ */
+export async function assertMayAnswerDecision(
+  db: Db,
+  req: Request,
+  decision: { companyId: string; originAgentId: string; options: DecisionOption[] },
+  optionId?: string,
+) {
+  if (primaryAgentRuleAlwaysAllows(req.actor)) return;
+  await assertMayControlPrimaryAgent(db, req, { companyId: decision.companyId, agentId: decision.originAgentId }, "agent:wake");
+  for (const effect of decision.options.find((option) => option.id === optionId)?.effects ?? []) {
+    const written = [effect.targetIssueId, ...(effect.type === "create_issue" && effect.draft.parentId ? [effect.draft.parentId] : [])];
+    for (const issueId of written) await assertMayWriteConversation(db, req, await gatedIssueByReference(db, issueId));
+    const assigneeAgentId = effect.type === "assign_issue" ? effect.assigneeAgentId
+      : effect.type === "create_issue" ? effect.draft.assigneeAgentId : null;
+    await assertMayControlPrimaryAgent(db, req, { companyId: decision.companyId, agentId: assigneeAgentId }, "tasks:assign");
+  }
+}
+
+/**
+ * Resolving an approval another person's primary agent requested (approve, reject, ask for a revision, withdraw) answers
+ * that agent and wakes it: theirs to decide. A hire request is the company's approval gate and stays as it is.
+ */
+export async function assertMayResolveApproval(
+  db: Db,
+  req: Request,
+  approval: { companyId: string; type: string; requestedByAgentId: string | null },
+) {
+  if (approval.type === "hire_agent" || primaryAgentRuleAlwaysAllows(req.actor)) return;
+  await assertMayControlPrimaryAgent(db, req, { companyId: approval.companyId, agentId: approval.requestedByAgentId }, "agent:wake");
 }
 
 /** POSTs under /issues/:id that only read, and the reader's own read and inbox state. */
@@ -124,10 +197,12 @@ export function primaryConversationWriteGate(db: Db) {
     if (primaryAgentRuleAlwaysAllows(req.actor)) return next();
     const issue = await gatedIssueByReference(db, req.params.id as string);
     if (issue && narrowsOwnConversation(req, issue)) return next();
+    // The grant routes still verify the issue and the grant subject under company scope.
+    if (issue && req.method === "POST" && /^\/access-grants(?:\/[^/]+\/revoke)?\/?$/i.test(req.path)
+        && await ownerPrimaryAccess(db, req.actor, issue.companyId)) return next();
     // Peer messaging does not grant PATCH, file, document or hold changes.
     await assertMayWriteConversation(db, req, issue, req.method === "POST" && /^\/comments\/?$/i.test(req.path));
     next();
   });
   return router;
 }
-

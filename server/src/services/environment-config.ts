@@ -212,6 +212,7 @@ async function getSandboxProviderConfigSchema(
   return resolvePluginSandboxProviderConfigSchema({
     db,
     driverKey: provider,
+    clone: false,
   });
 }
 
@@ -739,6 +740,8 @@ export async function resolveEnvironmentDriverConfigForRuntime(
     applyCustomImageTemplate?: boolean;
     readOnlyCustomImageTemplate?: boolean;
     readOnlyInspection?: boolean;
+    /** A resolved sandbox carrying secret inputs cannot be reused as a later grant. */
+    onSandboxSecretInput?: () => void;
     onResolvedCustomImageTemplate?: (identity: { id: string; capturedAt: string | null; templateKind: string; bindingField: string }) => void;
   },
 ): Promise<ParsedEnvironmentConfig> {
@@ -781,6 +784,14 @@ export async function resolveEnvironmentDriverConfigForRuntime(
 
   if (parsed.driver === "sandbox" && parsed.config.provider !== "fake") {
     const schema = await getSandboxProviderConfigSchema(db, parsed.config.provider);
+    if (context?.onSandboxSecretInput) {
+      for (const path of collectSecretRefPaths(schema)) {
+        if (readConfigValueAtPath(parsed.config as Record<string, unknown>, path) != null) {
+          context.onSandboxSecretInput();
+          break;
+        }
+      }
+    }
     let runtimeConfig = parsed.config;
     if (companyId) {
       runtimeConfig = await resolveConfigSecretRefsForRuntime({

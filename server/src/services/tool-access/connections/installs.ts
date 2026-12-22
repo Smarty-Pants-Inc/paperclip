@@ -1,7 +1,9 @@
+import { assertAgyInstalls } from "../../agy-sign-in.js";
 import { assertAgentToolAssignmentInteractions } from "../../connection-management.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnection, toConnectionInstall } from "./projection.js";
+import { projectEffectiveConnectionSummary } from "../profiles/projection.js";
 import { actorBinding } from "../actor.js";
 import { lockToolAssignmentAgents, lockToolConnectionRuntimeInputs } from "../assignment-locks.js";
 import type { ActorInfo } from "../types.js";
@@ -17,6 +19,27 @@ type InstallDependencies = {
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
   assertOptionalAgent(companyId: string, agentId: string | null | undefined, label: string): Promise<void>;
 };
+
+export async function readConnectionInstallRows(
+  db: Db,
+  companyId: string,
+  connectionId: string,
+): Promise<ToolConnectionInstall[]> {
+  const rows = await db
+    .select()
+    .from(toolConnectionInstalls)
+    .where(
+      and(
+        eq(toolConnectionInstalls.companyId, companyId),
+        eq(toolConnectionInstalls.connectionId, connectionId),
+      ),
+    )
+    .orderBy(
+      asc(toolConnectionInstalls.targetType),
+      asc(toolConnectionInstalls.targetId),
+    );
+  return rows.map(toConnectionInstall);
+}
 
 export function createConnectionInstalls(db: Db, { now, getConnectionRow, assertOptionalAgent }: InstallDependencies) {
   async function appProfileForConnection(
@@ -85,34 +108,123 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
   async function listConnectionInstalls(
     connectionId: string,
     companyId?: string,
+    existingConnection?: typeof toolConnections.$inferSelect,
   ): Promise<ToolConnectionInstall[]> {
-    const connection = await getConnectionRow(connectionId, companyId);
-    const rows = await db
-      .select()
-      .from(toolConnectionInstalls)
-      .where(
-        and(
-          eq(toolConnectionInstalls.companyId, connection.companyId),
-          eq(toolConnectionInstalls.connectionId, connection.id),
-        ),
-      )
-      .orderBy(
-        asc(toolConnectionInstalls.targetType),
-        asc(toolConnectionInstalls.targetId),
-      );
-    return rows.map(toConnectionInstall);
+    const connection =
+      existingConnection
+      && (existingConnection.id === connectionId || existingConnection.uid === connectionId)
+      && (companyId === undefined || existingConnection.companyId === companyId)
+        ? existingConnection
+        : await getConnectionRow(connectionId, companyId);
+    return readConnectionInstallRows(db, connection.companyId, connection.id);
   }
 
   async function resolveInstalledConnectionsForAgent(
     companyId: string,
     agentId: string,
+    options?: { agentVerified?: boolean; view?: "full" | "connections" },
   ): Promise<ToolConnection[]> {
-    await assertOptionalAgent(
-      companyId,
-      agentId,
-      "Tool connection install agent",
-    );
-    const installRows = await db
+    if (options?.view === "connections") {
+      const summaryQuery = db
+        .select({
+          id: toolConnections.id,
+          companyId: toolConnections.companyId,
+          applicationId: toolConnections.applicationId,
+          name: toolConnections.name,
+          uid: toolConnections.uid,
+          connectionKind: toolConnections.connectionKind,
+          connectionPurpose: toolConnections.connectionPurpose,
+          ownership: toolConnections.ownership,
+          transport: toolConnections.transport,
+          authKind: toolConnections.authKind,
+          credentialSource: toolConnections.credentialSource,
+          credentialPolicy: toolConnections.credentialPolicy,
+          status: toolConnections.status,
+          enabled: toolConnections.enabled,
+          agentInstructions: toolConnections.agentInstructions,
+          healthStatus: toolConnections.healthStatus,
+          healthCheckedAt: toolConnections.healthCheckedAt,
+          createdByAgentId: toolConnections.createdByAgentId,
+          createdByUserId: toolConnections.createdByUserId,
+          createdAt: toolConnections.createdAt,
+          updatedAt: toolConnections.updatedAt,
+          configSourceTemplateKey: sql<string | null>`${toolConnections.config} ->> 'sourceTemplateKey'`,
+          configProvider: sql<string | null>`${toolConnections.config} ->> 'provider'`,
+          configConnectionMethodKey: sql<string | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.config} ->> 'connectionMethodKey' else null end`,
+          configMethodConfig: sql<Record<string, unknown> | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.config} -> 'methodConfig' else null end`,
+          transportSourceTemplateKey: sql<string | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.transportConfig} ->> 'sourceTemplateKey' else null end`,
+          transportConnectionMethodKey: sql<string | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.transportConfig} ->> 'connectionMethodKey' else null end`,
+          transportMethodConfig: sql<Record<string, unknown> | null>`case when ${toolConnections.agentInstructions} is not null then ${toolConnections.transportConfig} -> 'methodConfig' else null end`,
+        })
+        .from(toolConnections)
+        .where(
+          and(
+            eq(toolConnections.companyId, companyId),
+            sql`exists (
+              select 1 from ${toolConnectionInstalls}
+              where ${toolConnectionInstalls.companyId} = ${toolConnections.companyId}
+                and ${toolConnectionInstalls.connectionId} = ${toolConnections.id}
+                and (
+                  (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId})
+                  or (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId})
+                )
+            )`,
+          ),
+        )
+        .orderBy(asc(toolConnections.name));
+      let rows;
+      if (!options?.agentVerified) {
+        const summaryPromise = summaryQuery.then((result) => result);
+        summaryPromise.catch(() => undefined);
+        [, rows] = await Promise.all([
+          assertOptionalAgent(
+            companyId,
+            agentId,
+            "Tool connection install agent",
+          ),
+          summaryPromise,
+        ]);
+      } else {
+        rows = await summaryQuery;
+      }
+      return rows.map((row) => {
+        const config: Record<string, unknown> = {};
+        if (row.configSourceTemplateKey !== null) config.sourceTemplateKey = row.configSourceTemplateKey;
+        if (row.configProvider !== null) config.provider = row.configProvider;
+        if (row.configConnectionMethodKey !== null) config.connectionMethodKey = row.configConnectionMethodKey;
+        if (row.configMethodConfig !== null) config.methodConfig = row.configMethodConfig;
+        const transportConfig: Record<string, unknown> = {};
+        if (row.transportSourceTemplateKey !== null) transportConfig.sourceTemplateKey = row.transportSourceTemplateKey;
+        if (row.transportConnectionMethodKey !== null) transportConfig.connectionMethodKey = row.transportConnectionMethodKey;
+        if (row.transportMethodConfig !== null) transportConfig.methodConfig = row.transportMethodConfig;
+        return projectEffectiveConnectionSummary({
+          id: row.id,
+          companyId: row.companyId,
+          applicationId: row.applicationId,
+          name: row.name,
+          uid: row.uid,
+          connectionKind: row.connectionKind,
+          connectionPurpose: row.connectionPurpose,
+          ownership: row.ownership,
+          transport: row.transport,
+          authKind: row.authKind,
+          credentialSource: row.credentialSource,
+          credentialPolicy: row.credentialPolicy,
+          status: row.status,
+          enabled: row.enabled,
+          agentInstructions: row.agentInstructions,
+          healthStatus: row.healthStatus,
+          healthCheckedAt: row.healthCheckedAt,
+          createdByAgentId: row.createdByAgentId,
+          createdByUserId: row.createdByUserId,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+          config,
+          transportConfig,
+        });
+      });
+    }
+    const installRowsQuery = db
       .select()
       .from(toolConnectionInstalls)
       .where(
@@ -121,6 +233,21 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           sql`((${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${companyId}) or (${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${agentId}))`,
         ),
       );
+    let installRows: Array<typeof toolConnectionInstalls.$inferSelect>;
+    if (!options?.agentVerified) {
+      const installRowsPromise = installRowsQuery.then((rows) => rows);
+      installRowsPromise.catch(() => undefined);
+      [, installRows] = await Promise.all([
+        assertOptionalAgent(
+          companyId,
+          agentId,
+          "Tool connection install agent",
+        ),
+        installRowsPromise,
+      ]);
+    } else {
+      installRows = await installRowsQuery;
+    }
     if (installRows.length === 0) return [];
     const connectionIds = [
       ...new Set(installRows.map((install) => install.connectionId)),
@@ -158,6 +285,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           install,
         ]),
       );
+      assertAgyInstalls(connection, input.installs);
       for (const install of requested.values()) {
         if (install.targetType === "company") {
           if (install.targetId !== connection.companyId)
@@ -244,9 +372,15 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           // still makes `finishApp`, which rebuilds `access` from the bindings,
           // read a target the operator already removed.
           //
-          // Only bindings tagged `source: "tool_connection_install"` are removed.
-          // A binding the operator authored through the access model carries a
-          // different source and must survive an uninstall.
+          // Only managed connection-access bindings are removed. For tool
+          // connections, `finishApp` (`app_gallery_finish`) and
+          // `putConnectionInstalls` (`tool_connection_install`) share the same
+          // `app:<connectionId>` access boundary, so removing an install target
+          // must also remove any `app_gallery_finish` binding for that target;
+          // otherwise the Permissions UI still displays the removed agent as
+          // Allowed while runtime denies it with `deny_connection_not_installed`.
+          // A binding authored outside the managed app access flow carries a
+          // different source and survives an uninstall.
           const [installProfile] = await tx
             .select({ id: toolProfiles.id })
             .from(toolProfiles)
@@ -258,6 +392,9 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             )
             .limit(1);
           if (installProfile) {
+            const managedSourceCondition = connection.connectionPurpose === "tool"
+              ? sql`${toolProfileBindings.metadata}->>'source' in ('tool_connection_install', 'app_gallery_finish')`
+              : sql`${toolProfileBindings.metadata}->>'source' = 'tool_connection_install'`;
             for (const install of removals) {
               await tx
                 .delete(toolProfileBindings)
@@ -267,7 +404,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
                     eq(toolProfileBindings.profileId, installProfile.id),
                     eq(toolProfileBindings.targetType, install.targetType),
                     eq(toolProfileBindings.targetId, install.targetId),
-                    sql`${toolProfileBindings.metadata}->>'source' = 'tool_connection_install'`,
+                    managedSourceCondition,
                   ),
                 );
             }
@@ -397,7 +534,6 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             (install) =>
               install.targetType === "company" && install.targetId === connection.companyId,
           );
-          if (hasCompanyInstall) return;
           const existingAgentIds = new Set(
             existing
               .filter((install) => install.targetType === "agent")
@@ -406,7 +542,8 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           const additions = uniqueAgentIds
             .filter((agentId) => !existingAgentIds.has(agentId))
             .map((agentId) => ({ targetType: "agent" as const, targetId: agentId }));
-          if (additions.length === 0) return;
+          if (connection.connectionPurpose === "ai") assertAgyInstalls(connection, [...existing, ...additions]);
+          if (hasCompanyInstall || additions.length === 0) return;
           const sourceAgentId =
             actor?.managementContext?.actor.type === "agent"
               ? actor.managementContext.actor.agentId

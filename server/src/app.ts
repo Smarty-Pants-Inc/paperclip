@@ -1,4 +1,5 @@
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
+import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
 import { registerIdleMcpOwners } from "./services/public-mcp/idle-sleep-proof.js";
@@ -6,7 +7,7 @@ import { startMcpRevocationIndexSync } from "./services/public-mcp/revocation-in
 import { startMcpIngressHandoffExpiry } from "./services/public-mcp/ingress-handoff-expiry.js";
 import { runnerAttachmentDownloadRoutes } from "./services/native-runtime/runner-attachment-download.js";
 import { nativeRunMcpRoutes } from "./routes/native-run-mcp.js";
-import { primaryConversationWriteGate } from "./routes/primary-agent-gates.js";
+import { primaryAgentPolicy, primaryConversationWriteGate } from "./routes/primary-agent-gates.js";
 import { connectionEventWakeRoutes } from "./routes/connection-event-wake.js";
 import { registerGitHubReviewProjectionWork } from "./services/chat-channels/github/review-projection-work.js";
 import { finishServiceShutdown } from "./shutdown.js";
@@ -23,6 +24,7 @@ import { useCommitBoundDatabaseWorkSignals } from "@paperclipai/db/work-signals"
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { createLifecycleDriver } from "./services/agent-lifecycle-driver.js";
 import { startAgentLifecycle } from "./services/agent-lifecycle.js";
+import { agentLifecycleDeliveryTask } from "./modules/agent-lifecycle/index.js";
 import { idleAdmissionMiddleware, trackIdleRequestHandlers } from "./middleware/idle-admission.js";
 import { databaseOperationMiddleware } from "./middleware/database-operation.js";
 import { staticUiFiles } from "./middleware/static-ui.js";
@@ -58,6 +60,7 @@ import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "./routes/publ
 import { agentAvatarRoutes } from "./routes/agent-avatars.js";
 import { decisionModelRoutes } from "./routes/decision-models.js";
 import { agentObservabilityRoutes } from "./routes/agent-observability.js";
+import { toolTimingRoutes } from "./routes/tool-timings.js";
 import { aiConnectionRoutes } from "./routes/ai-connections.js";
 import { taskWorkspaceRoutes } from "./routes/task-workspaces.js";
 import { projectToolRoutes } from "./routes/project-tools.js";
@@ -86,6 +89,9 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
+import { supportSessionAnswers } from "./middleware/support-session-answers.js";
+import { localOperatorCredential } from "./middleware/local-operator-credential.js";
+import { liveRunCallLastBoundary } from "./http/live-run-call-admission.js";
 import { boardMutationGuard } from "./middleware/board-mutation-guard.js";
 import { requestAttribution } from "./lib/request-attribution.js";
 import {
@@ -96,6 +102,10 @@ import {
   applyTrustProxy,
   parseTrustProxyEnv,
 } from "./middleware/trust-proxy.js";
+import {
+  apiDefaultSecurityHeadersMiddleware,
+  applyBaselineSecurityHeaders,
+} from "./middleware/security-headers.js";
 import {
   resolveDefaultImportTransferSpoolRoot,
 } from "./services/company-import-transfers.js";
@@ -108,14 +118,13 @@ import { cloudRuntimeIdentityMiddleware } from "./middleware/cloud-runtime-ident
 import { runtimeCanonicalOrigin } from "./services/cloud-runtime-identity.js";
 import { cloudControlMiddleware } from "./middleware/cloud-control.js";
 import { runnerCallOutcomeMiddleware } from "./middleware/runner-call-outcome.js";
-import { cloudRoutes } from "./routes/cloud.js";
 import { cloudInferenceInternalProxyRoutes, cloudInferenceRoutes } from "./routes/cloud-inference.js";
 import { onboardingTelemetryRoutes } from "./routes/onboarding-telemetry.js";
-import { chatPinnedMessageBeaconRoutes } from "./routes/chat-pinned-message-beacon.js";
 import {
   createCloudTrialInferenceController,
   setDefaultCloudTrialInferenceController,
 } from "./services/cloud-trial-inference.js";
+import { createPeerIpcRouter } from "./services/peer-ipc.js";
 import { companyRoutes } from "./routes/companies.js";
 import { companySkillRoutes } from "./routes/company-skills.js";
 import { companySkillPolicyRoutes } from "./routes/company-skill-policy.js";
@@ -124,6 +133,8 @@ import { builtInAgentRoutes } from "./routes/built-in-agents.js";
 import { folderRoutes } from "./routes/folders.js";
 import { summarySlotRoutes } from "./routes/summary-slots.js";
 import { statusCardRoutes } from "./routes/status-cards.js";
+import { recordRoutes } from "./routes/records.js";
+import { coordinationRoutes } from "./routes/coordination.js";
 import { teamsCatalogRoutes } from "./routes/teams-catalog.js";
 import { agentRoutes } from "./routes/agents.js";
 import {
@@ -154,9 +165,6 @@ import { createManagedChannelPoolWorker } from "./services/headless-channel-admi
 import { createScheduledBoardPostsWorker } from "./services/headless-events-schedules-interactions.js";
 import { linkPreviewRoutes } from "./routes/link-previews.js";
 import { issueTreeControlRoutes } from "./routes/issue-tree-control.js";
-import { caseRoutes } from "./routes/cases.js";
-import { caseHandoffRoutes } from "./routes/case-handoffs.js";
-import { workflowRoutes } from "./routes/workflows.js";
 import { fileResourceRoutes } from "./routes/file-resources.js";
 import { createRemoteWorkspaceFiles } from "./services/remote-workspace-files.js";
 import { createSavedWorkspaceLoader } from "./services/remote-workspaces.js";
@@ -189,7 +197,6 @@ import {
   chatChannelRoutes,
   chatWebhookRoutes,
 } from "./routes/chat-channels.js";
-import { smokeLabRoutes } from "./routes/smoke-lab.js";
 import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
 import { agentChatMessageRoutes } from "./routes/agent-chat-messages.js";
@@ -208,6 +215,7 @@ import { announcementRoutes } from "./routes/announcements.js";
 import { serverVersion } from "./version.js";
 import { workspacePreferenceRoutes } from "./routes/workspace-preferences.js";
 import { primaryAgentRoutes } from "./routes/primary-agent.js";
+import { primaryAgentListingRoutes } from "./routes/primary-agent-listing.js";
 import { resourceMembershipRoutes } from "./routes/resource-memberships.js";
 import { inboxDismissalRoutes } from "./routes/inbox-dismissals.js";
 import { instanceSettingsRoutes } from "./routes/instance-settings.js";
@@ -220,7 +228,7 @@ import {
 } from "./routes/instance-database-backups.js";
 import { llmRoutes } from "./routes/llms.js";
 import { authRoutes } from "./routes/auth.js";
-import { resolvePostHogProxyMount } from "./routes/posthog-proxy.js";
+import { isPasswordAuthDisabled, passwordAuthGuard } from "./auth/password-auth-policy.js";
 import { assetRoutes } from "./routes/assets.js";
 import { accessRoutes } from "./routes/access.js";
 import { pluginRoutes } from "./routes/plugins.js";
@@ -238,6 +246,9 @@ import { managedAgentProfileRoutes } from "./routes/managed-agent-profiles.js";
 import { remoteAgentProfileRoutes } from "./routes/remote-agent-profiles.js";
 import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
+import { applyUiContentSecurityPolicy } from "./ui-content-security-policy.js";
+import { sandboxedFrameRoutes } from "./routes/sandboxed-frame.js";
+import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
 import { applyUiBranding } from "./ui-branding.js";
@@ -255,9 +266,11 @@ import {
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
 } from "./services/bundled-plugins.js";
+import { managedPluginAutoApproval } from "./services/managed-plugin-auto-approve.js";
 import { resolveManagedPluginUninstallKeys, uninstallManagedPlugins } from "./services/managed-plugin-uninstall.js";
 import { createBundledPluginPackageResolver } from "./services/bundled-plugin-package.js";
 import { readDistributionPluginCatalog, distributionPluginActivationGuard } from "./services/distribution-plugin-catalog.js";
+import { getHiddenSettings } from "./services/settings-visibility.js";
 import {
   createPluginWorkerManager,
   type PluginWorkerManager,
@@ -529,6 +542,7 @@ export async function createApp(
     chatWebhookPublicBaseUrl?: string;
     authReady: boolean;
     companyDeletionEnabled: boolean;
+    companyDeletionDisabled?: boolean;
     announcements?: { enabled: boolean; feedUrl: string };
     instanceId?: string;
     hostVersion?: string;
@@ -537,6 +551,7 @@ export async function createApp(
     pluginWorkerManager?: PluginWorkerManager;
     decisionServiceOptions: DecisionServiceOptions;
     betterAuthHandler?: express.RequestHandler;
+    passwordAuthDisabled?: boolean;
     resolveSession?: (
       req: ExpressRequest,
     ) => Promise<BetterAuthSessionResult | null>;
@@ -556,12 +571,21 @@ export async function createApp(
   const app = express();
   // First of all: the GitHub credential broker's time budget includes admission and a slow request body.
   app.post("/runtime-tools/github/credentials", stampGitHubCredentialArrival);
+  applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
+  applyBaselineSecurityHeaders(app);
+  app.use("/api", apiDefaultSecurityHeadersMiddleware());
   const serverMetrics = (opts.serverMetricsEnabled ?? serverMetricsEnabledFromEnv(process.env)) ? startServerMetrics(() => dedicatedDbConnectionStats(db)) : null;
   if (serverMetrics) app.use("/api", serverMetricsArrival());
   // First, so the reported server time includes admission and database waits.
   app.use("/api", apiServerTiming());
   app.use(databaseOperationMiddleware);
   app.use(idleAdmissionMiddleware);
+  // Authenticated internal peer-to-peer mesh endpoint. Mounted after
+  // idleAdmissionMiddleware (which allows POST /internal/peer/v1/messages
+  // through idle drain as a control request while tracking it for
+  // drainHttpRequestWork shutdown) and before express.json() so HMAC
+  // signatures are verified before reading raw body bytes.
+  app.use(createPeerIpcRouter());
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
@@ -584,15 +608,6 @@ export async function createApp(
   ) => {
     (req as unknown as { rawBody: Buffer }).rawBody = buf;
   };
-
-  // Respect the operator's `TRUST_PROXY` env var (see middleware/trust-proxy.ts).
-  // Default is unset → Express trusts nothing, which is the only safe choice
-  // when the server may be reachable without a known reverse proxy in front.
-  applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
-  // Browser analytics on Paperclip Cloud only. Mounted before every body
-  // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
-  const posthogProxy = resolvePostHogProxyMount(process.env);
-  if (posthogProxy) app.use(posthogProxy.path, posthogProxy.router);
 
   app.use(
     COMPANY_IMPORT_API_PATH,
@@ -667,7 +682,12 @@ export async function createApp(
   // A signed claim above commits identity before any normal request can seed
   // company data. Unclaimed probes bypass session resolution as well as SQL.
   app.use(cloudWarmStandbyMiddleware(isWarmStandby, health, staticUi));
+  // Deterministic preset artwork carries no tenant or agent state; serve before
+  // actorMiddleware so browser image loads never trigger session SQL lookups.
+  const agentAvatars = agentAvatarRoutes();
+  app.use("/api", agentAvatars.router);
   const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
+  registerDbPluginWorkerManager(db, workerManager);
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
   }));
@@ -720,6 +740,7 @@ export async function createApp(
   // board/agent bearer authentication. Mount before actorMiddleware so its
   // per-session Bearer cannot be mistaken for an agent API key.
   app.use(voiceWebhookRoutes(db, chatChannels.voice));
+  if (opts.deploymentMode === "local_trusted") app.use("/api", localOperatorCredential().signInRoutes());
   // Internal OpenRouter trial inference proxy (authenticated strictly by
   // ephemeral per-run `pctrial_` bearer token, not board cookies or agent API
   // keys). Mount before actorMiddleware so its per-run Bearer token is not
@@ -746,9 +767,14 @@ export async function createApp(
   // is made only on a signed-in person's hire, and only an instance admin renames one.
   app.use(requestAttribution());
   app.use(authorizationReadScope);
+  app.use(supportSessionAnswers(db));
   app.use(runnerCallOutcomeMiddleware(db));
+  // A live run's call admitted during a shutdown drain is served only while its run is still owned here: checked again
+  // after the awaiting middleware above, and once more just before the API routes.
+  app.use(liveRunCallLastBoundary);
   app.use(connectionEventWakeRoutes(db));
   app.use(skillAccessRequestContext);
+  app.use("/api/auth", passwordAuthGuard({ disabled: opts.passwordAuthDisabled ?? isPasswordAuthDisabled() }));
   app.use("/api/auth", authRoutes(db));
   if (opts.betterAuthHandler) {
     app.all("/api/auth/{*authPath}", opts.betterAuthHandler);
@@ -830,17 +856,15 @@ export async function createApp(
 
   // Mount API routes
   const api = Router();
-  const agentAvatars = agentAvatarRoutes();
-  api.use(agentAvatars.router);
+  api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
   // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
   api.use(primaryConversationWriteGate(db));
+  const primaryPolicy = primaryAgentPolicy(db);
   api.use("/health", health);
-  api.use(openApiRoutes());
-  api.use("/cloud", cloudRoutes());
+  api.use(openApiRoutes({ deploymentMode: opts.deploymentMode }));
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
-  api.use(chatPinnedMessageBeaconRoutes(db));
   const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
   api.use(headlessIdentityRoutes(db, { deploymentMode: opts.deploymentMode }));
   api.use(headlessChannelsSchemasRoutes(db, {
@@ -851,7 +875,7 @@ export async function createApp(
     deploymentMode: opts.deploymentMode,
     heartbeat: headlessHeartbeat,
   }));
-  api.use("/companies", companyRoutes(db, opts.storageService));
+  api.use("/companies", companyRoutes(db, opts.storageService, { companyDeletionDisabled: opts.companyDeletionDisabled }));
   api.use(llmRoutes(db));
   api.use(folderRoutes(db));
   api.use(companySkillRoutes(db, { pluginWorkerManager: workerManager }));
@@ -862,6 +886,8 @@ export async function createApp(
   api.use(builtInAgentRoutes(db));
   api.use(summarySlotRoutes(db, connectionIntentHeartbeat));
   api.use(statusCardRoutes(db, { heartbeat: connectionIntentHeartbeat }));
+  api.use(recordRoutes(db, opts.storageService));
+  api.use(coordinationRoutes(db, { heartbeat: headlessHeartbeat }));
   api.use(teamsCatalogRoutes(db));
   // The setup-token login session service. The router builds it and hands it
   // back through the callback below, so the shutdown hook can cancel every live
@@ -959,16 +985,13 @@ export async function createApp(
   api.use(projectToolRoutes(db));
   api.use(taskWorkspaceRoutes(db));
   api.use(projectRoutes(db));
-  api.use(caseRoutes(db, opts.storageService));
-  api.use(caseHandoffRoutes(db));
-  api.use(workflowRoutes(db));
   api.use(issueTreeControlRoutes(db, { pluginWorkerManager: workerManager }));
   api.use(fileResourceRoutes(db, { remoteFiles: createRemoteWorkspaceFiles(db, {
     environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: workerManager }),
     loadSavedWorkspace: createSavedWorkspaceLoader(db, opts.storageService),
     openSavedWorkspaceArchive: createSavedWorkspaceArchiveOpener(db, opts.storageService),
   }) }));
-  api.use(routineRoutes(db, { pluginWorkerManager: workerManager }));
+  api.use(routineRoutes(db, { pluginWorkerManager: workerManager, primaryPolicy }));
   api.use(tailscaleConnectionRoutes(db));
   api.use(workloadIdentityRoutes(db));
   api.use(agentSetupProgressBoardRoutes(db));
@@ -1033,7 +1056,8 @@ export async function createApp(
   api.use(recentTaskRoutes(db));
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   api.use(resourceMembershipRoutes(db));
-  api.use(primaryAgentRoutes(db));
+  api.use(primaryAgentRoutes(db, primaryPolicy));
+  api.use(primaryAgentListingRoutes(db));
   api.use(workspacePreferenceRoutes(db));
   api.use(inboxDismissalRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
@@ -1102,6 +1126,7 @@ export async function createApp(
   app.use(mcpGatewayProtocolRoutes(toolGateway));
   api.use(decisionModelRoutes(db));
   api.use(agentObservabilityRoutes(db, { deploymentMode: opts.deploymentMode, deploymentExposure: opts.deploymentExposure }));
+  api.use(toolTimingRoutes(db));
   api.use(fastResponseRoutes(db));
   api.use(linkPreviewRoutes(db));
   api.use(promptInjectionPreventionRoutes(db));
@@ -1114,15 +1139,10 @@ export async function createApp(
       trustedLocalStdioRuntimeHost,
       toolGateway,
       connectionIntentHeartbeat,
+      pluginWorkerManager: workerManager,
     }),
   );
   api.use(connectionIntentBoardRoutes(db, connectionIntentHeartbeat));
-  api.use(
-    smokeLabRoutes(db, {
-      deploymentMode: opts.deploymentMode,
-      deploymentExposure: opts.deploymentExposure,
-    }),
-  );
   const jobCoordinator = createPluginJobCoordinator({
     db,
     lifecycle,
@@ -1258,6 +1278,7 @@ export async function createApp(
   api.use(museBoardRoutes(db, liveAuthPublicBaseUrl));
   api.use(museQualificationRoutes(db));
   if (serverMetrics) app.use("/api", serverMetricsAgentPreHandler(serverMetrics));
+  app.use("/api", liveRunCallLastBoundary);
   app.use("/api", api);
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API route not found" });
@@ -1266,6 +1287,7 @@ export async function createApp(
     pluginUiStaticRoutes(db, {
       localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
       resolvePackageRoot: bundledPackageResolver?.resolve,
+      allowDevFeatures: opts.uiMode === "vite-dev",
     }),
   );
 
@@ -1301,8 +1323,12 @@ export async function createApp(
         staticUi.use("/assets", retained.serve);
       }
       // Serve root/index through the same runtime HTML transform as SPA routes.
-      staticUi.get(["/", "/index.html"], (_req, res) => {
-        res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist));
+      staticUi.get(["/", "/index.html"], (req, res) => {
+        const html = applyUiContentSecurityPolicy(res, readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
+        res
+          .type("html")
+          .set("Cache-Control", "no-cache")
+          .send(html);
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
@@ -1330,11 +1356,12 @@ export async function createApp(
           res.status(404).end();
           return;
         }
+        const html = applyUiContentSecurityPolicy(res, readBrandedStaticIndexHtml(uiDist, req.path, liveAuthPublicBaseUrl()));
         res
           .status(200)
           .set("Content-Type", "text/html")
           .set("Cache-Control", "no-cache")
-          .end(readBrandedStaticIndexHtml(uiDist));
+          .end(html);
       });
     } else {
       console.warn("[paperclip] UI dist not found; running in API-only mode");
@@ -1413,6 +1440,7 @@ export async function createApp(
       vite,
       uiRoot,
       brandHtml: applyUiBranding,
+      getPublicOrigin: liveAuthPublicBaseUrl,
     });
     const renderViteHtml = viteHtmlRenderer;
 
@@ -1425,7 +1453,10 @@ export async function createApp(
         return;
       }
       try {
-        const html = await renderViteHtml.render(req.originalUrl);
+        const html = applyUiContentSecurityPolicy(res, await renderViteHtml.render(req.originalUrl), {
+          // The dev client's HMR socket listens on its own port.
+          devConnectSources: [`ws://*:${hmrPort}`],
+        });
         res.status(200).set({ "Content-Type": "text/html" }).end(html);
       } catch (err) {
         next(err);
@@ -1434,6 +1465,8 @@ export async function createApp(
     staticUi.use(vite.middlewares);
   }
 
+  app.use(photonLinkPreviewRoutes(db, liveAuthPublicBaseUrl));
+  if (opts.uiMode !== "none") app.use(sandboxedFrameRoutes());
   app.use(staticUi);
   app.use(errorHandler);
 
@@ -1453,12 +1486,7 @@ export async function createApp(
   });
   app.locals.deliveryWork = deliveryWork;
   if (mayOwnRuns) await scheduler.start(deliveryWork);
-  const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, {
-    retryMs: 1_000,
-    run: () => agentLifecycle.sweep(),
-    hasPending: () => agentLifecycle.hasPending(),
-    nextRunAt: () => agentLifecycle.nextRunAt(),
-  });
+  const agentLifecycleDelivery = deliveryWork.register(DELIVERY_QUEUES.agentLifecycle, agentLifecycleDeliveryTask(agentLifecycle));
   agentLifecycle.setWake(agentLifecycleDelivery.wake);
   const clientMirror = startMcpClientMirrorSync(db, deliveryWork, () => mcpConfig?.origin, { authorizationOrigin: mcpConfig?.authorizationOrigin });
   const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId:clientMirror.instanceId });
@@ -1536,10 +1564,10 @@ export async function createApp(
     resolveDefaultImportTransferSpoolRoot(), () => !isWarmStandby() && !isIdleTaskDrainActive());
   registerBrowserUseCleanup(deliveryWork, browserUse, () => !isIdleTaskDrainActive());
   deliveryWork.register(DELIVERY_QUEUES.claimLeaseExpiry, createClaimLeaseExpiryWorker(db).deliveryTask);
-  deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db).deliveryTask);
+  deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db, { deploymentMode: opts.deploymentMode }).deliveryTask);
   deliveryWork.register(
     DELIVERY_QUEUES.managedChannelPools,
-    createManagedChannelPoolWorker(db, heartbeatService(db)).deliveryTask,
+    createManagedChannelPoolWorker(db, heartbeatService(db, { pluginWorkerManager: workerManager })).deliveryTask,
   );
 
 
@@ -1600,16 +1628,18 @@ export async function createApp(
   // runs — can sequence on it. It never rejects.
   const managedUninstall = resolveManagedPluginUninstallKeys(managedAutoInstallKeys === null ? [] : opts.managedPluginUninstall ?? [], distributionPlugins);
   if (managedUninstall.unknownKeys.length > 0) logger.warn({ keys: managedUninstall.unknownKeys }, "managed plugin uninstall keys are not in the bundled catalog");
+  const operatorManagedPlugins =
+    managedAutoInstallKeys !== null && getHiddenSettings().has("instance.plugins");
   const bundledPluginManifestsReady = uninstallManagedPlugins(managedUninstall.pluginKeys, {
     registry: pluginRegistry, lifecycle, logger, retireConnections: (pluginKey) => retirePluginAppConnections(db, pluginKey),
   }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
     { registry: pluginRegistry, loader, lifecycle, logger },
-    // Managed mode reinstalls soft-uninstalled bundles (the control plane
-    // owns provisioning); self-hosted leaves an operator's uninstall alone.
-    // Disabled plugins never start automatically. Added distribution permissions
-    // still enter upgrade_pending so enabling them requires an operator decision.
-    { reinstallUninstalled: managedAutoInstallKeys !== null, preservePackagePath: managedAutoInstallKeys !== null },
+    {
+      preservePackagePath: managedAutoInstallKeys !== null,
+      // Fork: reinstall and capability auto-approval only on the operator's explicit opt-in (managed-plugin-auto-approve.ts).
+      ...managedPluginAutoApproval({ managed: managedAutoInstallKeys !== null, operatorManagedPlugins }),
+    },
   ));
   app.locals.bundledPluginManifestsReady = trackIdleWork(bundledPluginManifestsReady);
   const bundledPluginsStartup = bundledPluginManifestsReady
@@ -1635,6 +1665,12 @@ export async function createApp(
   // since a plugin connection is healthy only while its worker runs.
   void bundledPluginsStartup.then(() => completeLegacyPluginToolAccess(db))
     .catch((error) => logger.warn({ err: error }, "Could not keep legacy plugin tool access"));
+  void bundledPluginsStartup
+    .then(async () => {
+      const { aiProviderPluginService } = await import("./services/ai-provider-plugin.js");
+      await aiProviderPluginService(db, workerManager).ensureManagedConnectionsForAllCompanies();
+    })
+    .catch((error) => logger.warn({ err: error }, "Could not auto-enable managed AI provider connections"));
   // The shutdown hook runs at most once. It caches the in-flight promise, so a
   // second caller (for example the `exit` handler) awaits the same completion
   // instead of starting a second teardown.

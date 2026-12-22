@@ -9,8 +9,10 @@ import { invocationEnv } from "./ci-profile/record.mjs";
 import { vitestRetryArgs } from "./ci/vitest-retry.mjs";
 import {
   PR_WORKFLOW_NAME,
+  affectedNightlySuites,
   isNightlyExclusionEnabled,
   loadNightlyOnlySuites,
+  parseChangedFilesFromEnv,
   resolveNightlyOnlySuitesPath,
 } from "./ci/nightly-only-suites.mjs";
 import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vitest-shared-postgres.mjs";
@@ -134,13 +136,9 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/native-runner-restart-diskless-direct.integration.test.ts",
   "server/src/services/native-runtime/native-runner-restart-diskless-prepared-task.integration.test.ts",
   "server/src/services/native-runtime/native-cut-turn-start-retry.integration.test.ts",
-  "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts",
-  "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts",
   "server/src/services/native-runtime/native-usage-delivery.integration.test.ts",
   "server/src/services/native-runtime/native-warm-checkpoint-ownership.integration.test.ts",
   "server/src/services/native-runtime/native-warm-successor-runner-release.integration.test.ts",
-  "server/src/services/native-runtime/native-warm-owner-handover.integration.test.ts",
-  "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-task-warm.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-release-resume-cached.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-release-resume-adopted.integration.test.ts",
@@ -148,22 +146,20 @@ const nativeRunnerSuites = [
   "server/src/services/native-runtime/plugin-runner-eviction-codex-abrupt.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-retired.integration.test.ts",
   "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts",
+  "server/src/services/native-runtime/plugin-runner-warm-to-per-turn.integration.test.ts",
 ];
-// In the PR workflow (pr.yml, the caller of pr-trusted.yml — reusable
-// workflows inherit the caller's GITHUB_WORKFLOW), the last Verify Paperclip
-// Runner vitest shard runs the native-runner group instead, because those
-// lanes restore the shared release-runner-v2 Rust cache (see
-// packages/paperclip-runner/scripts/run-pr-vitest-lane.mjs). Every other
-// caller of the same group keeps the suite in the server shards, so a renamed or
-// unknown workflow degrades to today's slower-but-covered behavior rather
-// than dropping the suite.
-const prWorkflowName = PR_WORKFLOW_NAME;
+// Both callers of pr-trusted.yml run the native suites in dedicated Runner
+// lanes that restore the Rust cache. Reusable workflows inherit the caller's
+// GITHUB_WORKFLOW. Other callers keep these suites in the general server group.
 // A push-triggered copy of the PR jobs carries another workflow name. It
 // declares the same Rust-cached native lane with
 // PAPERCLIP_CI_NATIVE_RUNNER_LANE=1, so its server shards leave these suites
 // to that lane instead of running them without Runner binaries.
-const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === prWorkflowName
+const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === PR_WORKFLOW_NAME
+  || process.env.GITHUB_WORKFLOW === "Merge queue checks"
   || process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1";
+// Fork-only native suites live in run-vitest-stable-fork-native-suites.json and join only a lane declared by that variable.
+if (process.env.PAPERCLIP_CI_NATIVE_RUNNER_LANE === "1") nativeRunnerSuites.push(...JSON.parse(readFileSync(path.join(scriptsDir, "run-vitest-stable-fork-native-suites.json"), "utf8")));
 const nightlyOnlySuitesPath = resolveNightlyOnlySuitesPath({ repoRoot });
 const strictlySerialServerTests = new Set([]);
 
@@ -174,7 +170,17 @@ try {
   fail(error.message);
 }
 const nightlyExclusionActive = isNightlyExclusionEnabled();
-const activeNightlyOnlySuites = nightlyExclusionActive ? allNightlyOnlySuites : new Set();
+const changedFilesForNightlyRetention = nightlyExclusionActive ? parseChangedFilesFromEnv() : [];
+const retainedNightlyOnlySuites = nightlyExclusionActive
+  ? affectedNightlySuites({
+      repoRoot,
+      nightlySuites: allNightlyOnlySuites,
+      changedFiles: changedFilesForNightlyRetention,
+    })
+  : new Set();
+const activeNightlyOnlySuites = nightlyExclusionActive
+  ? new Set([...allNightlyOnlySuites].filter((suite) => !retainedNightlyOnlySuites.has(suite)))
+  : new Set();
 
 function activeNativeRunnerSuites() {
   return nativeRunnerSuites.filter((file) => !activeNightlyOnlySuites.has(file));
@@ -499,6 +505,10 @@ function isolatedTestEnv() {
   // Tests may launch independent runner fixtures with a different root/inventory.
   delete env.PAPERCLIP_CI_TEST_SELECTION;
   delete env.PAPERCLIP_CI_SELECTION_HASH;
+  // The trusted workflow's PR file list (upstream #25407) is CI planning input,
+  // not server configuration. Under test it becomes a host env value that run
+  // failure redaction folds into one RegExp, which V8 rejects once it is large.
+  delete env.PAPERCLIP_CI_CHANGED_FILES_JSON;
   mkdirSync(env.PAPERCLIP_HOME, { recursive: true });
   mkdirSync(env.TMPDIR, { recursive: true });
   return { testRoot, env };
@@ -836,8 +846,9 @@ const selectionProjects =
     : options.group === generalWorkspacesAGroupName ? generalWorkspacesAProjects
       : options.group === generalWorkspacesBGroupName ? generalWorkspacesBProjects
         : options.group === generalWorkspacesCGroupName ? generalWorkspacesCProjects : [];
-const selection = process.env.PAPERCLIP_CI_TEST_SELECTION
-  ? selectedShard(loadSelection(), options, selectionProjects) : null;
+const selectionManifest = process.env.PAPERCLIP_CI_TEST_SELECTION ? loadSelection() : null;
+const selection = selectionManifest
+  ? selectedShard(selectionManifest, options, selectionProjects) : null;
 if (selection?.["@paperclipai/server"]) {
   const owned = new Set(
     options.mode === serializedModeName
@@ -850,9 +861,10 @@ if (selection?.["@paperclipai/server"]) {
     if (!owned.has(file)) fail(`Selected test belongs to another server lane: ${file}`);
   }
 }
+const manifestRetainedNightlySuites = new Set(selectionManifest?.retainedNightlySuites ?? []);
 if (selection && activeNightlyOnlySuites.size > 0) {
   for (const [project, files] of Object.entries(selection)) {
-    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file));
+    selection[project] = files.filter((file) => !activeNightlyOnlySuites.has(file) || manifestRetainedNightlySuites.has(file));
   }
 }
 if (selection && options.dryRun) {

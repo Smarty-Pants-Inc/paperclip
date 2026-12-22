@@ -1,6 +1,7 @@
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
 import { and, eq, sql, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
@@ -117,6 +118,54 @@ export interface HeartbeatRunOutputInput {
  * or mirrored to object storage; output sequence and final size are recorded
  * after that. A row with none of them has no durable log prefix to restore.
  */
+const HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL = new PgDialect().sqlToQuery(
+  sql`update ${heartbeatRuns} set "last_output_at" = ${sql.placeholder("lastOutputAt")}, "last_output_seq" = ${sql.placeholder("lastOutputSeq")}, "last_output_stream" = ${sql.placeholder("lastOutputStream")}, "last_output_bytes" = ${sql.placeholder("lastOutputBytes")}, "updated_at" = ${sql.placeholder("updatedAt")} where ${heartbeatRuns.id} = ${sql.placeholder("id")}`,
+).sql;
+
+export async function updateHeartbeatRunOutputProgress(
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  input: {
+    runId: string;
+    lastOutputAt: Date;
+    lastOutputSeq: number;
+    lastOutputStream: "stdout" | "stderr";
+    lastOutputBytes: number;
+    updatedAt: Date;
+  },
+): Promise<void> {
+  const raw = tx as unknown as {
+    $client?: { unsafe?: (query: string, params?: unknown[]) => Promise<unknown> };
+    session?: {
+      client?: { unsafe?: (query: string, params?: unknown[]) => Promise<unknown> };
+    };
+  };
+  const client = raw.$client ?? raw.session?.client;
+  if (client && typeof client.unsafe === "function") {
+    await client.unsafe(
+      HEARTBEAT_RUN_OUTPUT_PROGRESS_UPDATE_SQL,
+      [
+        input.lastOutputAt.toISOString(),
+        input.lastOutputSeq,
+        input.lastOutputStream,
+        input.lastOutputBytes,
+        input.updatedAt.toISOString(),
+        input.runId,
+      ],
+    );
+    return;
+  }
+  await tx
+    .update(heartbeatRuns)
+    .set({
+      lastOutputAt: input.lastOutputAt,
+      lastOutputSeq: input.lastOutputSeq,
+      lastOutputStream: input.lastOutputStream,
+      lastOutputBytes: input.lastOutputBytes,
+      updatedAt: input.updatedAt,
+    })
+    .where(eq(heartbeatRuns.id, input.runId));
+}
+
 export function isNewRunLog(
   run: Pick<Run, "logStore" | "logRef" | "logBytes" | "lastOutputSeq">,
 ): boolean {
@@ -176,15 +225,14 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     if (!shouldFlush) return;
     progressWrite = db.transaction(async tx => {
       await notifyActiveRunSilence(tx, { companyId: run.companyId, runId: run.id });
-      await tx.update(heartbeatRuns)
-      .set({
+      await updateHeartbeatRunOutputProgress(tx, {
+        runId: run.id,
         lastOutputAt: pendingOutputProgress.at,
         lastOutputSeq: pendingOutputProgress.seq,
         lastOutputStream: pendingOutputProgress.stream,
         lastOutputBytes: pendingOutputProgress.bytes,
         updatedAt: new Date(),
-      })
-      .where(eq(heartbeatRuns.id, run.id));
+      });
     })
       .then(() => {
         lastOutputFlushAt = pendingOutputProgress.at;
@@ -257,55 +305,68 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         await reportRecordingFailure(err);
       }
     };
-    const writer: RunLogHandle = await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
-      companyId: run.companyId,
-      agentId: run.agentId,
-      runId,
-      newRun: isNewRunLog(run),
-      assertWriterAuthority: input.assertWriterAuthority,
-      previousStore,
-      signal: input.signal,
-      publishAdmittedBytesPastAbort: true,
-      ...(spanOptIn ? { onSpanBatchesPublished } : {}),
-    }), input.signal));
-    handle = writer;
-
+    let writer!: RunLogHandle;
+    // Overlap current-user redaction lookup with log-store begin and run-row persistence,
+    // settling both before propagating any error so cleanup never races an in-flight write.
+    const [logInitResult, redactionResult] = await Promise.allSettled([
+      (async () => {
+        writer = await storageOutageWaitFor("starting the run log", () => retryThroughStorageOutage(() => runLogStore.begin({
+          companyId: run.companyId,
+          agentId: run.agentId,
+          runId,
+          newRun: isNewRunLog(run),
+          assertWriterAuthority: input.assertWriterAuthority,
+          previousStore,
+          signal: input.signal,
+          publishAdmittedBytesPastAbort: true,
+          ...(spanOptIn ? { onSpanBatchesPublished } : {}),
+        }), input.signal));
+        // Record handle immediately so failRun() can finalize/close the writer even if
+        // the subsequent heartbeat_runs update fails.
+        handle = writer;
+        outputSeq = writer.initialSequence ?? outputSeq;
+        persistedLogBytes = writer.initialBytes ?? persistedLogBytes;
+        const spanJournalOn = spanOptIn && writer.store === "s3_segments";
+        const archiveAttemptId = excerptOptIn && writer.store === "s3_segments" ? writer.attemptId : undefined;
+        const spanIndexForWriter = runSpanIndexForWriter(writer.store === "s3_segments" ? writer.attemptId ?? null : null);
+        const logStart = db
+          .update(heartbeatRuns)
+          .set({
+            logStore: writer.store,
+            logRef: writer.logRef,
+            ...(writer.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
+            ...(archiveAttemptId || run.logExcerptRef != null ? {
+              logExcerptRef: archiveAttemptId ? { attemptId: archiveAttemptId } : null,
+            } : {}),
+            ...(spanJournalOn || run.logSpanIndex != null ? {
+              logSpanIndex: spanJournalOn
+                ? spanIndexForWriter
+                : sql`case when ${heartbeatRuns.logSpanIndex} is not null then ${spanIndexForWriter} else null end`,
+            } : {}),
+            updatedAt: new Date(),
+          })
+          .where(archiveAttemptId ? and(
+            eq(heartbeatRuns.id, runId),
+            eq(heartbeatRuns.companyId, run.companyId),
+            eq(heartbeatRuns.agentId, run.agentId),
+            runLogContentNotDeletedSql,
+          ) : eq(heartbeatRuns.id, runId));
+        if (archiveAttemptId) {
+          // This writer owns the excerpt reference only once the row stores its marker.
+          const marked = await logStart.returning({ id: heartbeatRuns.id });
+          excerptAttemptId = marked.length === 1 ? archiveAttemptId : undefined;
+        } else {
+          await logStart;
+        }
+        return writer;
+      })(),
+      getCurrentUserRedactionOptions(),
+    ]);
+    if (logInitResult.status === "rejected") throw logInitResult.reason;
+    handle = logInitResult.value;
+    if (redactionResult.status === "rejected") throw redactionResult.reason;
+    const currentUserRedactionOptions = redactionResult.value;
     const spanJournalEnabled = spanOptIn && writer.store === "s3_segments";
-    const archiveAttemptId = excerptOptIn && writer.store === "s3_segments" ? writer.attemptId : undefined;
-    outputSeq = writer.initialSequence ?? outputSeq;
-    persistedLogBytes = writer.initialBytes ?? persistedLogBytes;
-    const spanIndexForWriter = runSpanIndexForWriter(writer.store === "s3_segments" ? writer.attemptId ?? null : null);
-    const logStart = db
-      .update(heartbeatRuns)
-      .set({
-        logStore: writer.store,
-        logRef: writer.logRef,
-        ...(writer.store === "s3_segments" ? { logBytes: null, logSha256: null } : {}),
-        ...(archiveAttemptId || run.logExcerptRef != null ? {
-          logExcerptRef: archiveAttemptId ? { attemptId: archiveAttemptId } : null,
-        } : {}),
-        ...(spanJournalEnabled || run.logSpanIndex != null ? {
-          logSpanIndex: spanJournalEnabled
-            ? spanIndexForWriter
-            : sql`case when ${heartbeatRuns.logSpanIndex} is not null then ${spanIndexForWriter} else null end`,
-        } : {}),
-        updatedAt: new Date(),
-      })
-      .where(archiveAttemptId ? and(
-        eq(heartbeatRuns.id, runId),
-        eq(heartbeatRuns.companyId, run.companyId),
-        eq(heartbeatRuns.agentId, run.agentId),
-        runLogContentNotDeletedSql,
-      ) : eq(heartbeatRuns.id, runId));
-    if (archiveAttemptId) {
-      // This writer owns the excerpt reference only once the row stores its marker.
-      const marked = await logStart.returning({ id: heartbeatRuns.id });
-      excerptAttemptId = marked.length === 1 ? archiveAttemptId : undefined;
-    } else {
-      await logStart;
-    }
-
-    const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const appendIdentityRedactedLog = async (
       stream: "stdout" | "stderr",
       chunk: string,
@@ -475,12 +536,10 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       });
     };
 
-    const normalizeAdapterEvent = (event: AdapterRuntimeEvent): AdapterRuntimeEvent | undefined => {
-      event = identityRedactor.redact(event);
+    const normalizeAdapterEvent = (raw: AdapterRuntimeEvent) => {
+      const event = identityRedactor.redact(raw);
       const eventType = event.eventType.trim();
-      // This namespace attests host-owned handoff cleanup. Legacy adapters do
-      // not carry nativeSource identities, so they must never author it.
-      if (!eventType || eventType.startsWith("legacy.case_handoff_")) return;
+      if (!eventType) return null;
       return {
         eventType: eventType.slice(0, 120),
         stream: event.stream,
@@ -490,9 +549,37 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         payload: event.payload,
       };
     };
+
     const onAdapterEvent = async (event: AdapterRuntimeEvent) => {
       const normalized = normalizeAdapterEvent(event);
-      if (normalized) await appendRunEvent(currentRun, normalized);
+      if (!normalized) return;
+      await appendRunEvent(currentRun, normalized);
+    };
+
+    const onAdapterEventBatch = async (events: readonly AdapterRuntimeEvent[]) => {
+      // With the S3 span journal on, journaled native spans go to the run journal instead of event rows.
+      const journaled: AdapterRuntimeEvent[] = [];
+      const normalized = events.flatMap((event) => {
+        const entry = normalizeAdapterEvent(event);
+        if (!entry) return [];
+        if (spanJournalEnabled && isJournaledNativeSpan(event)) {
+          journaled.push(entry);
+          return [];
+        }
+        return [entry];
+      });
+      try {
+        if (normalized.length === 0) return;
+        if (appendRunEventBatch && normalized.length > 1) {
+          await appendRunEventBatch(currentRun, normalized);
+          return;
+        }
+        for (const event of normalized) {
+          await appendRunEvent(currentRun, event);
+        }
+      } finally {
+        if (journaled.length > 0) await enqueueSpanEvents(journaled);
+      }
     };
     const enqueueSpanEvents = async (events: readonly AdapterRuntimeEvent[]) => {
       const ts = new Date().toISOString();
@@ -535,23 +622,6 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       const normalized = normalizeAdapterEvent(event);
       if (normalized) await enqueueSpanEvents([normalized]);
     } : undefined;
-    const onDeferredSpanEvents = appendRunEventBatch && (async (events: readonly AdapterRuntimeEvent[]) => {
-      const journaled: AdapterRuntimeEvent[] | undefined = spanJournalEnabled ? [] : undefined;
-      const normalized = events.flatMap((event) => {
-        const entry = normalizeAdapterEvent(event);
-        if (!entry) return [];
-        if (journaled && isJournaledNativeSpan(event)) {
-          journaled.push(entry);
-          return [];
-        }
-        return [entry];
-      });
-      try {
-        if (normalized.length > 0) await appendRunEventBatch(currentRun, normalized);
-      } finally {
-        if (journaled?.length) await enqueueSpanEvents(journaled);
-      }
-    });
 
     return {
       currentUserRedactionOptions,
@@ -561,7 +631,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       onAdapterMeta,
       onAdapterEvent,
       onSpanEvent,
-      onDeferredSpanEvents,
+      onAdapterEventBatch,
     };
   }
 
@@ -576,6 +646,19 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     outputProgressState,
     flushOutputProgress,
     settleDeferredLogRecovery: async () => { await deferredLogRecovery; },
+    // A preparation retry opens a new writer, even on the same run. Drain this attempt before
+    // releasing its authority. A refused hand-back can still enter failRun; don't close twice.
+    async closeDeferredAttempt(store: Pick<RunLogStore, "finalize">) {
+      const writer = handle;
+      if (!writer) return;
+      try {
+        await deferredLogRecovery;
+      } finally {
+        handle = null;
+        await store.finalize(writer, { computeDigest: false });
+      }
+      await flushOutputProgress({ force: true });
+    },
     // Finalization awaits I/O and can receive more output before persisting excerpts.
     // Redact again on read: a secret registered after a chunk was appended
     // (a tool's result) is hidden before the excerpt is persisted.

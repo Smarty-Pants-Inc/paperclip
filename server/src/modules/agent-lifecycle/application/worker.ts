@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { LifecycleDriver, LifecycleStore, LifecycleFailure } from "./ports.js";
 import { isLifecycleWorkPending } from "../domain/policy.js";
-import { lifecycleFailureCode, lifecycleFailureMessage, lifecycleFailureReason, lifecycleVerificationNeedsRetry } from "./failure.js";
+import { lifecycleEnvironmentCheck, lifecycleFailureCode, lifecycleFailureMessage, lifecycleFailureReason, lifecycleVerificationNeedsRetry } from "./failure.js";
 
 /** Database leases protect each attempt across server processes. */
-export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDriver, reportFailure: (context: LifecycleFailure, error: unknown) => void, canRun = () => true) {
+/** Agents whose lifecycle work runs at once in this process, however it was started. */
+const LIFECYCLE_CONCURRENCY = 4;
+
+export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDriver, reportFailure: (context: LifecycleFailure, error: unknown) => void, canRun = () => true,
+  /** Called when work that `dispatch` started ends, so its owner looks for due work again. */
+  onSettled?: () => void) {
   let stopped = false;
   const active = new Map<string, Promise<void>>();
   let running: Promise<void> | undefined;
@@ -53,7 +58,9 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
           }
           if (host === "pending" || typeof host === "object") {
             const pendingReason = typeof host === "object" ? host.pending : "host_step_pending";
-            if (!await runStep("defer", () => store.defer(agent, owner, null, new Date(), { pendingReason }))) continue;
+            const problem = typeof host === "object" && host.problem
+              ? lifecycleFailureMessage({ ...context, stage: "host" }, { code: host.problem }) : null;
+            if (!await runStep("defer", () => store.defer(agent, owner, problem, new Date(), { pendingReason }))) continue;
             return;
           }
           if (!await runStep("complete_host", () => store.completeHost(agent, owner))) continue;
@@ -92,8 +99,11 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         const retryRequired = lifecycleVerificationNeedsRetry(failureContext, error);
         const failureReason = lifecycleFailureReason(error);
         const environmentUnavailable = failureCode === "test_environment_unavailable";
+        const environmentCheck = lifecycleEnvironmentCheck(error);
+        // A deferral with options keeps its failure code (and the refusing environment check), with or
+        // without retryRequired, so the reason survives automatic retries.
         if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined || failureReason || environmentUnavailable
-          ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(retryRequired && failureCode ? { failureCode } : {}), ...(failureReason ? { failureReason } : {}), ...(verificationFailures !== undefined ? { verificationFailures } : {}), ...(environmentUnavailable ? { environmentUnavailable } : {}) })
+          ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(failureCode ? { failureCode } : {}), ...(failureReason ? { failureReason } : {}), ...(verificationFailures !== undefined ? { verificationFailures } : {}), ...(environmentUnavailable ? { environmentUnavailable } : {}), ...(environmentCheck ? { environmentCheck } : {}) })
           : store.defer(agent, owner, message, new Date()))) continue;
         return;
       } finally {
@@ -110,6 +120,22 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
     }));
   }
 
+  /**
+   * Starts due agents' work, up to the shared limit, and returns without waiting for it. One agent's slow step (a
+   * harness verification boots a test sandbox) then holds only that agent: a later wake starts another agent's work
+   * at once. An agent whose work is running is not started again.
+   */
+  async function dispatch() {
+    if (stopped || !canRun()) return;
+    const pending = await attempt({ stage: "scan" }, () => store.pending(100, new Date()));
+    for (const id of pending) {
+      if (active.size >= LIFECYCLE_CONCURRENCY) break;
+      if (active.has(id)) continue;
+      // process reports its own failures; the owner's next pass retries from durable state.
+      void start(id).catch(() => undefined).finally(() => { if (!stopped) onSettled?.(); });
+    }
+  }
+
   function start(id: string): Promise<void> {
     if (stopped || !canRun()) return Promise.resolve();
     const existing = active.get(id);
@@ -121,6 +147,7 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
 
   return {
     process: start,
+    dispatch,
     async stop() {
       stopped = true;
       await Promise.allSettled([...active.values()]);

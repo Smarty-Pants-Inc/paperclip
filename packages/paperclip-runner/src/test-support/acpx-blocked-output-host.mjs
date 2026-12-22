@@ -39,6 +39,10 @@ export class AcpxRuntimeHost {
       agentSessionId: "blocked-output-agent", providerLifetimeFenceCandidates: [49152, 49153, 49154] };
   }
 
+  async assertRunAttachment() {
+    if (this.closed) throw new Error("Cannot attach a run to a closed provider");
+  }
+
   async status() { return {}; }
   goalCapability() { return null; }
   steeringCapability() { return null; }

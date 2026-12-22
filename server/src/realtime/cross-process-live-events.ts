@@ -5,7 +5,7 @@ import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordin
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { registerCrossProcessWorkTopic, publishCrossProcessWorkBatch } from "../services/cross-process-work.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
-import { subscribeCompanyLivePublications } from "../services/live-events.js";
+import { STREAMING_ONLY_LIVE_EVENTS, subscribeCompanyLivePublications } from "../services/live-events.js";
 import { logger } from "../middleware/logger.js";
 import {
   liveEventEntry, materializeLiveEvent, MAX_RUN_SOURCE_FLAGS, needsLiveEventSourceRow, readLiveEventSourceRows,
@@ -37,6 +37,15 @@ export function crossProcessLiveEventKey(event: LiveEvent): string | null {
   return publisher === undefined ? null : `${publisher}:${event.id}`;
 }
 
+type QueuedGap = EncodedLiveEvent & { kind: "gap"; companies?: string[] };
+type QueuedEvent = QueuedGap | (EncodedLiveEvent & { kind: "stream" | "state"; companyId: string });
+
+function gap(companies?: string[]): QueuedGap {
+  // Repeated losses can outgrow a single batch. Never send a partial scope.
+  const encoded = companies && encodeLiveEvent(["g", companies]);
+  return encoded ? { ...encoded, kind: "gap", companies } : { ...liveEventGap, kind: "gap" };
+}
+
 type Client = { event: (value: LiveEvent) => void; resync: () => void };
 type Assembly = {
   publisher: string;
@@ -60,9 +69,24 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isStreamingOnly(event: LiveEvent) {
+  if (event.type !== "heartbeat.run.event") return STREAMING_ONLY_LIVE_EVENTS.has(event.type);
+  const { eventType, payload, issueId, runId } = event.payload;
+  // Only plain output can be lost without recovery. Activations, run receipts and unknown types need it.
+  if (eventType !== "assistant" && eventType !== "item.delta") return false;
+  // Any native frame can reveal runtime selection, including a usage item or a text delta.
+  if (record(payload) && "prpEvent" in payload) return false;
+  // The first frame a tab sees for an issue run refreshes context usage. Only the tab knows which one.
+  return typeof issueId !== "string" || typeof runId !== "string";
+}
+
 function parseEntry(entry: unknown): LiveEventEntry {
   if (!Array.isArray(entry)) throw new Error("Invalid live event entry");
-  if (entry[0] === "g" && entry.length === 1) return ["g"];
+  if (entry[0] === "g") {
+    const ids = entry[1];
+    return entry.length === 2 && Array.isArray(ids) && ids.length && ids.every(id => typeof id === "string" && isUuidLike(id))
+      ? ["g", ids] : ["g"];
+  }
   if (entry[0] === "f") {
     const value: unknown = entry[1];
     if (record(value) && typeof value.companyId === "string" && isUuidLike(value.companyId)
@@ -108,7 +132,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
   const clients = new Map<string, Set<Client>>();
   const seen = new Map<string, number>();
   const peers = new Map<string, number>();
-  const queue: EncodedLiveEvent[] = [];
+  const queue: QueuedEvent[] = [];
   let queuedBytes = 0;
   let sequence = 0;
   let nextFlushAt: number | null = null;
@@ -200,27 +224,57 @@ export function registerCrossProcessLiveEvents(db: Db) {
     nextRunAt: () => nextFlushAt,
   });
 
-  function append(event: EncodedLiveEvent) {
-    if (queue.length >= MAX_QUEUED_EVENTS || queuedBytes + event.bytes > MAX_QUEUE_BYTES) {
-      queue.length = 0;
-      queue.push(liveEventGap);
-      queuedBytes = liveEventGap.bytes;
+  function warnGap(reason: string, companies: number | null, bytes: number | null, streaming: number, nonStreaming: number) {
+    logger.warn({ reason, publisher, processId: process.pid, companies, droppedEvents: streaming + nonStreaming,
+      bytes, streaming, nonStreaming }, "cross-process live event gap");
+  }
+
+  function dropBacklog() {
+    const affected = new Set<string>();
+    let unknown = false, streaming = 0, nonStreaming = 0, bytes = 0;
+    for (const item of queue) {
+      if (item.kind === "gap") {
+        // The earlier gap has not reached a receiver yet. Carry it forward.
+        if (!item.companies) unknown = true;
+        else for (const id of item.companies) affected.add(id);
+        continue;
+      }
+      bytes += item.bytes;
+      if (item.kind === "stream") streaming++;
+      else { nonStreaming++; affected.add(item.companyId); }
     }
-    if (event !== liveEventGap || queue.at(-1) !== liveEventGap) {
-      queuedBytes += event.bytes;
-      queue.push(event);
-    }
+    queue.length = 0;
+    queuedBytes = 0;
+    if (!unknown && !affected.size) return;
+    const marker = gap(unknown ? undefined : [...affected]);
+    queue.push(marker);
+    queuedBytes = marker.bytes;
+    if (nonStreaming) warnGap("publisher backlog", marker.companies?.length ?? null, bytes, streaming, nonStreaming);
+  }
+
+  function append(event: QueuedEvent) {
+    if (queue.length >= MAX_QUEUED_EVENTS || queuedBytes + event.bytes > MAX_QUEUE_BYTES) dropBacklog();
+    queuedBytes += event.bytes;
+    queue.push(event);
     if (nextFlushAt === null) nextFlushAt = Date.now() + TICK_MS;
     sender.wake();
   }
 
   const unsubscribe = subscribeCompanyLivePublications((event, source) => {
     if (stopped || !isUuidLike(event.companyId)) return;
+    const streaming = isStreamingOnly(event);
+    let encoded: EncodedLiveEvent | undefined;
+    let oversizedBytes: number | null = null;
     try {
-      append(encodeLiveEvent(liveEventEntry(event, source)) ?? liveEventGap);
-    } catch (error) {
-      logger.warn(failure(error), "could not serialize live event publication");
-      append(liveEventGap);
+      encoded = encodeLiveEvent(liveEventEntry(event, source), bytes => { oversizedBytes = bytes; });
+    } catch {
+      // Serialization can fail before the size is known. Never log the payload.
+    }
+    if (encoded) {
+      append({ ...encoded, kind: streaming ? "stream" : "state", companyId: event.companyId });
+    } else if (!streaming) {
+      warnGap(oversizedBytes === null ? "serialization failure" : "oversized event", 1, oversizedBytes, 0, 1);
+      append(gap([event.companyId]));
     }
   });
 
@@ -281,7 +335,11 @@ export function registerCrossProcessLiveEvents(db: Db) {
     const { items, bytes } = assembly;
     assembly = undefined;
     observePeer(publisher);
-    if (pendingBytes + bytes > MAX_QUEUE_BYTES) { reconnect(); return; }
+    if (pendingBytes + bytes > MAX_QUEUE_BYTES) {
+      logger.warn({ reason: "receiver backlog", publisher, processId: process.pid, pendingBytes, bytes }, "cross-process live event gap");
+      reconnect();
+      return;
+    }
     if (seen.size >= MAX_PUBLISHERS && !seen.has(publisher)) seen.delete(seen.keys().next().value!);
     seen.delete(publisher);
     seen.set(publisher, sequence);
@@ -292,12 +350,16 @@ export function registerCrossProcessLiveEvents(db: Db) {
       if (list) list.push(entry);
       else companies.set(companyId, [entry]);
     };
-    if (previous !== undefined && sequence !== previous + 1) for (const companyId of clients.keys()) add(companyId, ["g"]);
+    if (previous !== undefined && sequence !== previous + 1) {
+      // A missing packet cannot name its companies, even when the next packet can.
+      logger.warn({ reason: "sequence gap", publisher, processId: process.pid, previous, sequence }, "cross-process live event gap");
+      for (const companyId of clients.keys()) add(companyId, ["g"]);
+    }
     const sourceEntries: LiveEventEntry[] = [];
     for (const value of unpackLiveEventEntries(items)) {
       const entry = parseEntry(value);
       if (entry[0] === "g") {
-        for (const companyId of clients.keys()) add(companyId, entry);
+        for (const companyId of entry[1] ?? clients.keys()) if (clients.has(companyId)) add(companyId, entry);
         continue;
       }
       const companyId = entry[0] === "f" ? entry[1].companyId : entry[1];

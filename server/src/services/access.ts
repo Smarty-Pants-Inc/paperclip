@@ -8,6 +8,7 @@ import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notificat
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
+import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -29,9 +30,18 @@ import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
-import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
+import { authorizationService } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
 import { deleteGoogleContentWhenAccessEnds } from "./tool-access/connections/google-content-retention.js";
+import { queueMemberGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
+import {
+  invalidateInstanceAdminReadCache,
+  invalidateMembershipReadCache,
+  invalidatePermissionGrantReadCache,
+  readCachedInstanceAdmin,
+  readCachedMembership,
+  readCachedPrincipalGrants,
+} from "./membership-read-cache.js";
 
 type MembershipRow = typeof companyMemberships.$inferSelect;
 type GrantInput = {
@@ -99,7 +109,11 @@ export function accessService(db: Db) {
     const ownedGrants = await tx.select({
       id: connectionGrants.id,
       connectionId: connectionGrants.connectionId,
+      kind: connectionGrants.kind,
       status: connectionGrants.status,
+      subjectUserId: connectionGrants.subjectUserId,
+      subjectAgentId: connectionGrants.subjectAgentId,
+      providerTenant: connectionGrants.providerTenant,
       credentialSecretRefs: connectionGrants.credentialSecretRefs,
     }).from(connectionGrants).where(and(
       eq(connectionGrants.companyId, companyId),
@@ -168,6 +182,8 @@ export function accessService(db: Db) {
         )),
         definitionIds.length === 0 ? Promise.resolve([]) : tx.select({
           userSecretDefinitionId: userSecretDeclarations.userSecretDefinitionId,
+          targetType: userSecretDeclarations.targetType,
+          targetId: userSecretDeclarations.targetId,
         }).from(userSecretDeclarations).where(and(
           eq(userSecretDeclarations.companyId, companyId),
           inArray(userSecretDeclarations.userSecretDefinitionId, definitionIds),
@@ -208,7 +224,11 @@ export function accessService(db: Db) {
           retainedSecretIds.add(binding.secretId);
         }
       }
-      const declaredDefinitions = new Set(declarationRefs.map((row) => row.userSecretDefinitionId));
+      const declaredDefinitions = new Set(
+        declarationRefs
+          .filter((row) => row.targetType !== "tool_connection" || !affectedConnections.has(row.targetId))
+          .map((row) => row.userSecretDefinitionId),
+      );
       for (const secret of ownedSecrets) {
         if (secret.userSecretDefinitionId && declaredDefinitions.has(secret.userSecretDefinitionId)) {
           retainedSecretIds.add(secret.id);
@@ -274,9 +294,7 @@ export function accessService(db: Db) {
         .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIdsToDelete)))
         .orderBy(companySecrets.id).for("update", { noWait: true });
     }
-    await tx.select({ id: agents.id }).from(agents)
-      .where(and(eq(agents.companyId, companyId), notInArray(agents.status, ["pending_approval", "terminated"])))
-      .orderBy(agents.id).for("no key update");
+    await lockAgentRuntimeEvents(tx, companyId, { allActive: true });
     const removedDelegations = grantIds.length === 0 ? [] : await tx
       .delete(connectionGrantDelegations)
       .where(and(
@@ -374,6 +392,12 @@ export function accessService(db: Db) {
         ));
       }
       if (secretIdsToDelete.length > 0) {
+        await queueMemberGoogleRevocations(tx as unknown as Db, {
+          companyId,
+          grants: ownedGrants,
+          deletableSecretIds: new Set(secretIdsToDelete),
+          now,
+        });
         await tx.delete(companySecrets).where(and(
           eq(companySecrets.companyId, companyId),
           inArray(companySecrets.id, secretIdsToDelete),
@@ -410,12 +434,11 @@ export function accessService(db: Db) {
 
   async function isInstanceAdmin(userId: string | null | undefined): Promise<boolean> {
     if (!userId) return false;
-    const row = await db
+    return readCachedInstanceAdmin(db, userId, () => db
       .select({ id: instanceUserRoles.id })
       .from(instanceUserRoles)
       .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
-      .then((rows) => rows[0] ?? null);
-    return Boolean(row);
+      .then((rows) => rows.length > 0));
   }
 
   async function getMembership(
@@ -423,7 +446,7 @@ export function accessService(db: Db) {
     principalType: PrincipalType,
     principalId: string,
   ): Promise<MembershipRow | null> {
-    return db
+    return readCachedMembership(db, { companyId, principalType, principalId }, () => db
       .select()
       .from(companyMemberships)
       .where(
@@ -433,7 +456,7 @@ export function accessService(db: Db) {
           eq(companyMemberships.principalId, principalId),
         ),
       )
-      .then((rows) => rows[0] ?? null);
+      .then((rows) => rows[0] ?? null));
   }
 
   async function hasPermission(
@@ -463,12 +486,7 @@ export function accessService(db: Db) {
     }).then((decision) => decision.allowed);
   }
 
-  async function decide(input: {
-    actor: AuthorizationActor;
-    action: Parameters<typeof authorization.decide>[0]["action"];
-    resource: AuthorizationResource;
-    scope?: Record<string, unknown> | null;
-  }) {
+  async function decide(input: Parameters<typeof authorization.decide>[0]) {
     return authorization.decide(input);
   }
 
@@ -509,27 +527,27 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
   ) {
     await assertInboxReadGrantScopes(db, companyId, grants);
-    return db.transaction(async (tx) => {
-      const member = await tx.select().from(companyMemberships)
+    const member = await db.transaction(async (tx) => {
+      const found = await tx.select().from(companyMemberships)
         .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.id, memberId)))
         .for("update").then(rows => rows[0] ?? null);
-      if (!member) return null;
-      await assertNoInboxReadWidening(tx as unknown as Db, companyId, member.principalType, member.principalId, grants);
+      if (!found) return null;
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, found.principalType, found.principalId, grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
           and(
             eq(principalPermissionGrants.companyId, companyId),
-            eq(principalPermissionGrants.principalType, member.principalType),
-            eq(principalPermissionGrants.principalId, member.principalId),
+            eq(principalPermissionGrants.principalType, found.principalType),
+            eq(principalPermissionGrants.principalId, found.principalId),
           ),
         );
       if (grants.length > 0) {
         await tx.insert(principalPermissionGrants).values(
           grants.map((grant) => ({
             companyId,
-            principalType: member.principalType,
-            principalId: member.principalId,
+            principalType: found.principalType,
+            principalId: found.principalId,
             permissionKey: grant.permissionKey,
             scope: grant.scope ?? null,
             grantedByUserId,
@@ -538,8 +556,16 @@ export function accessService(db: Db) {
           })),
         );
       }
-      return member;
+      return found;
     });
+    if (member) {
+      invalidatePermissionGrantReadCache(db, {
+        companyId,
+        principalType: member.principalType as PrincipalType,
+        principalId: member.principalId,
+      });
+    }
+    return member;
   }
 
   async function updateMemberAndPermissions(
@@ -553,7 +579,7 @@ export function accessService(db: Db) {
     grantedByUserId: string | null,
   ) {
     await assertInboxReadGrantScopes(db, companyId, data.grants);
-    return memberAccessTransaction(async (tx) => {
+    const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
         from ${companyMemberships}
@@ -653,6 +679,16 @@ export function accessService(db: Db) {
 
       return updated;
     });
+    if (result) {
+      const scope = {
+        companyId,
+        principalType: result.principalType as PrincipalType,
+        principalId: result.principalId,
+      };
+      invalidateMembershipReadCache(db, scope);
+      invalidatePermissionGrantReadCache(db, scope);
+    }
+    return result;
   }
 
   async function assertCanRemoveActiveOwner(
@@ -719,7 +755,7 @@ export function accessService(db: Db) {
   }
 
   async function archiveMember(companyId: string, memberId: string, input: MemberArchiveInput = {}) {
-    return memberAccessTransaction(async (tx) => {
+    const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
         from ${companyMemberships}
@@ -817,6 +853,16 @@ export function accessService(db: Db) {
         reassignedIssueCount: resetInProgress.length + reassigned.length,
       };
     });
+    if (result) {
+      const scope = {
+        companyId,
+        principalType: result.member.principalType as PrincipalType,
+        principalId: result.member.principalId,
+      };
+      invalidateMembershipReadCache(db, scope);
+      invalidatePermissionGrantReadCache(db, scope);
+    }
+    return result;
   }
 
   async function promoteInstanceAdmin(userId: string) {
@@ -826,7 +872,7 @@ export function accessService(db: Db) {
       .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
       .then((rows) => rows[0] ?? null);
     if (existing) return existing;
-    return db
+    const inserted = await db
       .insert(instanceUserRoles)
       .values({
         userId,
@@ -834,14 +880,18 @@ export function accessService(db: Db) {
       })
       .returning()
       .then((rows) => rows[0]);
+    invalidateInstanceAdminReadCache(db, userId);
+    return inserted;
   }
 
   async function demoteInstanceAdmin(userId: string) {
-    return db
+    const deleted = await db
       .delete(instanceUserRoles)
       .where(and(eq(instanceUserRoles.userId, userId), eq(instanceUserRoles.role, "instance_admin")))
       .returning()
       .then((rows) => rows[0] ?? null);
+    invalidateInstanceAdminReadCache(db, userId);
+    return deleted;
   }
 
   async function listUserCompanyAccess(userId: string) {
@@ -953,6 +1003,8 @@ export function accessService(db: Db) {
         });
       }
     });
+    invalidateMembershipReadCache(db, { userId });
+    invalidatePermissionGrantReadCache(db, { userId });
 
     return listUserCompanyAccess(userId);
   }
@@ -964,7 +1016,7 @@ export function accessService(db: Db) {
     membershipRole: string | null = "member",
     status: "pending" | "active" | "suspended" = "active",
   ) {
-    return db.transaction(async tx => {
+    const result = await db.transaction(async tx => {
       const existing = await tx.select().from(companyMemberships).where(and(
         eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, principalType),
         eq(companyMemberships.principalId, principalId),
@@ -1006,6 +1058,8 @@ export function accessService(db: Db) {
         .returning()
         .then((rows) => rows[0]);
     });
+    invalidateMembershipReadCache(db, { companyId, principalType, principalId });
+    return result;
   }
 
   async function setPrincipalGrants(
@@ -1041,6 +1095,7 @@ export function accessService(db: Db) {
         })),
       );
     });
+    invalidatePermissionGrantReadCache(db, { companyId, principalType, principalId });
   }
 
   async function copyActiveUserMemberships(sourceCompanyId: string, targetCompanyId: string) {
@@ -1082,7 +1137,7 @@ export function accessService(db: Db) {
     principalType: PrincipalType,
     principalId: string,
   ) {
-    return db
+    return readCachedPrincipalGrants(db, { companyId, principalType, principalId }, () => db
       .select()
       .from(principalPermissionGrants)
       .where(
@@ -1092,7 +1147,7 @@ export function accessService(db: Db) {
           eq(principalPermissionGrants.principalId, principalId),
         ),
       )
-      .orderBy(principalPermissionGrants.permissionKey);
+      .orderBy(principalPermissionGrants.permissionKey));
   }
 
   async function setPrincipalPermission(
@@ -1115,6 +1170,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.permissionKey, permissionKey),
           ),
         );
+      invalidatePermissionGrantReadCache(db, { companyId, principalType, principalId });
       return;
     }
 
@@ -1144,6 +1200,7 @@ export function accessService(db: Db) {
           updatedAt: new Date(),
         })
         .where(eq(principalPermissionGrants.id, existing.id));
+      invalidatePermissionGrantReadCache(db, { companyId, principalType, principalId });
       return;
     }
 
@@ -1157,6 +1214,7 @@ export function accessService(db: Db) {
       createdAt: new Date(),
       updatedAt: new Date(),
     });
+    invalidatePermissionGrantReadCache(db, { companyId, principalType, principalId });
   }
 
   async function updateMember(
@@ -1167,7 +1225,7 @@ export function accessService(db: Db) {
       status?: "pending" | "active" | "suspended";
     },
   ) {
-    return memberAccessTransaction(async (tx) => {
+    const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
         from ${companyMemberships}
@@ -1225,8 +1283,8 @@ export function accessService(db: Db) {
       const now = new Date();
       if (
         existing.principalType === "user" &&
-        existing.status !== "suspended" &&
-        nextStatus === "suspended"
+        ((existing.status === "active" && nextStatus !== "active") ||
+          (existing.status !== "suspended" && nextStatus === "suspended"))
       ) {
         await sweepMemberConnectionAccess(tx, companyId, existing.principalId, now);
       }
@@ -1245,6 +1303,14 @@ export function accessService(db: Db) {
         .returning()
         .then((rows) => rows[0] ?? existing);
     });
+    if (result) {
+      invalidateMembershipReadCache(db, {
+        companyId,
+        principalType: result.principalType as PrincipalType,
+        principalId: result.principalId,
+      });
+    }
+    return result;
   }
 
   return {

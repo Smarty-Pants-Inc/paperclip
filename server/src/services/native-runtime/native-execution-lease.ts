@@ -6,6 +6,7 @@ import { RESUME_PREPARATION_EXHAUSTED_KEY } from "../continuation-cause.js";
 import { currentNativeControllerIdentity, type NativeControllerIdentity } from "./native-restart-recovery.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST } from "./native-controller-host-recovery.js";
 import { NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
+import type { NativeExecutionBinding } from "./native-active-runs.js";
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { recordMissedLeaseRenewal } from "../server-metrics.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
@@ -15,6 +16,8 @@ import { appendHeartbeatRunEvent, type AppendHeartbeatRunEventResult } from "../
 import type { ReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
+import { dueWithinOwnerWaitBound, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
+import { WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 
 export const NATIVE_SESSION_EXECUTION_LEASE_TTL_MS = 20 * 60_000;
 const NATIVE_SESSION_EXECUTION_LEASE_RENEW_INTERVAL_MS = 5 * 60_000;
@@ -347,22 +350,23 @@ export const RESUME_PREPARATION_RETIREMENT_BOUND_MS = 6 * 60_000;
 export const RESUME_PREPARATION_FAILED = NATIVE_RESUME_PREPARATION_FAILED;
 
 export type ResumePreparationHandBack =
-  | { outcome: "handed_back"; count: number; event: AppendHeartbeatRunEventResult["row"] }
+  | { outcome: "handed_back"; count: number; event: AppendHeartbeatRunEventResult["row"];
+      /** When the retry is due: never past the bound of an owner wait it carries. */ nextAttemptAt: Date }
   | { outcome: "released"; reason: "bound_reached" | "stop_requested"; count: number }
+  | { outcome: "preserve_workspace" }
   | { outcome: "not_owned" };
 
 /**
- * A same-run retry holds the run's own coordinator lease (taken by its resume claim), and its
- * preparation failed before any provider work. That lease is this attempt's own, not another
- * owner's hold on the run's workspace: left in place, the run stays running and leased, and nothing
- * retries it until the lease expires. Hand the run back to its same-run retry instead: the
+ * A resume claim that has not started a provider session can retry preparation without
+ * losing the conversation. An exact checkpoint retry takes the normal workspace failure path.
+ * Hand an unstarted run back to its same-run retry: the
  * coordinator returns to `retryable_failure`, due at `nextAttemptAt`, with no lease, and the reason
  * event is written in the same transaction. Counted on the run and bounded; past the bound, or
  * after a Stop, only the lease is released, so the caller's ordinary failure settles the run.
  * Any other owner, a result, or a run that is no longer running is left unchanged (`not_owned`).
  */
 export async function handBackFailedResumePreparation(input: {
-  db: Db; companyId: string; runId: string; leaseOwner: string; failure: ReattachPreparationFailure; nextAttemptAt: Date;
+  db: Db; companyId: string; runId: string; leaseOwner: string; attempt: number; failure: ReattachPreparationFailure; nextAttemptAt: Date;
   maxHandBacks?: number;
 }): Promise<ResumePreparationHandBack> {
   const maxHandBacks = input.maxHandBacks ?? RESUME_PREPARATION_MAX_HAND_BACKS;
@@ -370,12 +374,19 @@ export async function handBackFailedResumePreparation(input: {
     const [coordinator] = await tx.select().from(nativeRunFinalizations)
       .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)))
       .for("update");
+    if (!coordinator) return { outcome: "not_owned" as const };
+    const evidence = sameRunClaimOwnerWait(coordinator);
+    if (evidence.providerSessionEstablished !== false ||
+        (evidence.recoveryMode !== "bootstrap_retry" && evidence.recoveryMode !== "same_session_resume")) {
+      return { outcome: "preserve_workspace" as const };
+    }
     const [run] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId, contextSnapshot: heartbeatRuns.contextSnapshot,
       resultJson: heartbeatRuns.resultJson, runnerProfileJson: heartbeatRuns.runnerProfileJson, processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId, processStartedAt: heartbeatRuns.processStartedAt }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("update");
-    if (!coordinator || !run || run.status !== "running" || coordinator.phase !== "observed" || coordinator.resultId
-      || coordinator.leaseOwner !== input.leaseOwner) return { outcome: "not_owned" as const };
+    if (!run || run.status !== "running" || coordinator.phase !== "observed" || coordinator.resultId
+      || coordinator.leaseOwner !== input.leaseOwner || coordinator.attempt !== input.attempt
+      || !coordinator.leaseExpiresAt || coordinator.leaseExpiresAt.getTime() <= Date.now()) return { outcome: "not_owned" as const };
     // Runtime selection may have re-taken the predecessor's Runner process identity for this attempt. Every retry
     // path skips a run that carries a process identity, so a handed-back run must not keep one: an inherited
     // identity this attempt never started a process under is cleared, as the retained-owner wait does. A process
@@ -400,14 +411,11 @@ export async function handBackFailedResumePreparation(input: {
         .where(eq(heartbeatRuns.id, input.runId));
       return { outcome: "released" as const, reason: stopRequested ? "stop_requested" as const : "bound_reached" as const, count };
     }
-    // The resume claim kept what the retry it consumed was waiting for; the next claim reads the same.
-    const claimed = Array.isArray(coordinator.recoveryHistory) ? coordinator.recoveryHistory.at(-1) as Record<string, unknown> | undefined : undefined;
-    const evidence = (claimed?.evidence ?? {}) as Record<string, unknown>;
-    const profile = (run.runnerProfileJson ?? {}) as Record<string, unknown>;
-    // A retry that waited on a named warm owner keeps that name: the owner's checkpoint fence admits this run as its
-    // successor only while it waits on that owner (or on none).
-    const waitingForOwner = evidence.waitingForOwner !== null && typeof evidence.waitingForOwner === "object"
-      ? evidence.waitingForOwner as Record<string, unknown> : null;
+    // A retry that waited on a named warm owner keeps that name and when it started waiting: the owner's checkpoint
+    // fence admits this run as its successor only while it waits on that owner (or on none), and the wait keeps its
+    // bound. The retry is never due past that bound.
+    const waitingForOwner = evidence.waitingForOwner ?? null;
+    const nextAttemptAt = dueWithinOwnerWaitBound(input.nextAttemptAt, evidence.waitingForOwner, WARM_OWNER_HANDOVER_TIMEOUT_MS);
     if (inheritedProcessIdentity) {
       await tx.update(heartbeatRuns).set({ processPid: null, processGroupId: null, processStartedAt: null, updatedAt: new Date() })
         .where(eq(heartbeatRuns.id, input.runId));
@@ -416,12 +424,10 @@ export async function handBackFailedResumePreparation(input: {
     await notifyNativeFinalizationWork(tx, { companyId: input.companyId, issueId: coordinator.issueId, runId: input.runId });
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-      nextAttemptAt: input.nextAttemptAt, failureCode: RESUME_PREPARATION_FAILED,
+      nextAttemptAt, failureCode: RESUME_PREPARATION_FAILED,
       failureDetail: { originalFailureCode: RESUME_PREPARATION_FAILED,
         message: "Preparation failed on a same-run retry before any provider work; the same run is retried.",
-        recoveryMode: typeof evidence.recoveryMode === "string" ? evidence.recoveryMode
-          : profile.sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
-        providerSessionEstablished: evidence.providerSessionEstablished === true, providerEventsExist: false,
+        recoveryMode: evidence.recoveryMode, providerSessionEstablished: false, providerEventsExist: false,
         ...(waitingForOwner ? { waitingForOwner } : {}),
         resumePreparationFailure: { ...input.failure } },
       updatedAt: new Date(),
@@ -431,10 +437,10 @@ export async function handBackFailedResumePreparation(input: {
       eventType: "lifecycle", stream: "system", level: "warn",
       message: "Preparation failed on a same-run retry before any provider work; the same run is retried",
       payload: { retryReasonCode: RESUME_PREPARATION_FAILED, handBack: count + 1, maxHandBacks, ...input.failure,
-        nextAttemptAt: input.nextAttemptAt.toISOString() },
+        nextAttemptAt: nextAttemptAt.toISOString() },
       runUpdate: { contextSnapshot: { ...context, resumePreparationHandBacks: count + 1 } },
     });
-    return { outcome: "handed_back" as const, count: count + 1, event: event.row };
+    return { outcome: "handed_back" as const, count: count + 1, event: event.row, nextAttemptAt };
   });
 }
 
@@ -508,12 +514,31 @@ async function renewNativeSessionExecutionLeaseDeadline(
   let confirmedDeadline = 0;
   const [updated] = await livenessDb(input.db).transaction(async tx => {
     await tx.execute(sql`select set_config('statement_timeout', ${`${statementTimeoutMs}ms`}, true)`);
+    const owner = and(
+      eq(nativeRunFinalizations.runId, input.runId),
+      eq(nativeRunFinalizations.companyId, input.companyId),
+      eq(nativeRunFinalizations.issueId, input.issueId),
+      eq(nativeRunFinalizations.leaseOwner, input.leaseOwner),
+      eq(nativeRunFinalizations.attempt, input.attempt),
+      eq(nativeRunFinalizations.controllerBootId, controller.bootId),
+      eq(nativeRunFinalizations.controllerPid, controller.pid),
+      eq(nativeRunFinalizations.controllerProcessStartedAt, controller.processStartedAt),
+    );
     // Check expiry after acquiring the row lock. An UPDATE alone can evaluate
     // its predicate before waiting and revive an owner that expired in the wait.
-    await lockNativeExecutionLeaseForReacquire(tx, input);
+    const crossProcess = crossProcessWorkEnabled();
+    if (crossProcess && !input.reacquire) {
+      // A live-only extension changes no identity and never reads the run. Don't
+      // wait for intake's KEY SHARE on the coordinator or its lock on the run.
+      const [locked] = await tx.select({ id: nativeRunFinalizations.runId })
+        .from(nativeRunFinalizations).where(owner).for("no key update");
+      if (!locked) return [];
+    } else {
+      await lockNativeExecutionLeaseForReacquire(tx, input);
+    }
     // Several run controllers: a boot that a sibling fenced renews nothing,
     // and a renewal keeps its boot from being fenced (holdControllerInstanceForLeaseWrite).
-    if (crossProcessWorkEnabled() && !await holdControllerInstanceForLeaseWrite(tx, controller.bootId)) return [];
+    if (crossProcess && !await holdControllerInstanceForLeaseWrite(tx, controller.bootId)) return [];
     // The database extends from UPDATE time. Exclude connection/lock waits,
     // but conservatively include UPDATE/commit response time without assuming
     // that this server's wall clock agrees with the database's clock.
@@ -526,23 +551,8 @@ async function renewNativeSessionExecutionLeaseDeadline(
         leaseExpiresAt: sql`clock_timestamp() + (${leaseTtlMs} * interval '1 millisecond')`,
         updatedAt: sql`clock_timestamp()`,
       })
-      .where(
-        and(
-          eq(nativeRunFinalizations.runId, input.runId),
-          eq(nativeRunFinalizations.companyId, input.companyId),
-          eq(nativeRunFinalizations.issueId, input.issueId),
-          eq(nativeRunFinalizations.leaseOwner, input.leaseOwner),
-          eq(nativeRunFinalizations.attempt, input.attempt),
-          eq(nativeRunFinalizations.controllerBootId, controller.bootId),
-          eq(nativeRunFinalizations.controllerPid, controller.pid),
-          eq(
-            nativeRunFinalizations.controllerProcessStartedAt,
-            controller.processStartedAt,
-          ),
-          nativeExecutionLeaseHeldCondition({ remote: !input.reacquire,
-            controllerGeneration: input.reacquire?.controllerGeneration }),
-        ),
-      )
+      .where(and(owner, nativeExecutionLeaseHeldCondition({ remote: !input.reacquire,
+        controllerGeneration: input.reacquire?.controllerGeneration })))
       .returning({ runId: nativeRunFinalizations.runId });
   });
   if (!updated) throw new Error("native_session_lease_lost");
@@ -642,6 +652,7 @@ async function renewNativeExecutionLeaseBatch(db: Db, rows: BatchRow[]): Promise
     // Lock first, then read the expiry from the locked row version. A row that
     // another writer holds is skipped and renews alone, so one busy run cannot
     // hold the whole batch until its statement timeout.
+    const crossProcess = crossProcessWorkEnabled();
     const locked = await tx.execute<{ run_id: string; live: boolean }>(sql`
       with requested(run_id, company_id, issue_id, lease_owner) as (values ${values(rows, false)})
       select f.run_id::text as run_id, coalesce(f.lease_expires_at > clock_timestamp(), false) as live
@@ -649,13 +660,13 @@ async function renewNativeExecutionLeaseBatch(db: Db, rows: BatchRow[]): Promise
       join requested q on f.run_id = q.run_id and f.company_id = q.company_id
         and f.issue_id = q.issue_id and f.lease_owner = q.lease_owner
       order by f.run_id
-      for update of f skip locked`);
+      ${crossProcess ? sql`for no key update` : sql`for update`} of f skip locked`);
     const lockedRows = new Map<string, boolean>();
     for (const row of (locked as unknown as Array<{ run_id: string; live: boolean }> | undefined) ?? []) {
       lockedRows.set(row.run_id, row.live);
     }
     // Several run controllers: as on the single path, under the row locks.
-    const fencedBoots = crossProcessWorkEnabled()
+    const fencedBoots = crossProcess
       ? await fencedLeaseBoots(tx, rows.filter(row => lockedRows.has(row.binding.runId))) : undefined;
     const sampledAt = performance.now();
     const live: BatchRow[] = [];
@@ -916,4 +927,16 @@ export function startNativeSessionExecutionLeaseRenewal(input: RenewalInput): Na
     await owned.loss;
     if (owned.lost) throw owned.lost;
   } };
+}
+
+/** Whether this controller (its boot) still holds the run's execution lease, by the database clock. */
+export async function nativeExecutionLeaseHeldByThisController(db: Pick<Db, "select">, binding: NativeExecutionBinding): Promise<boolean> {
+  const [held] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.runId, binding.runId),
+    eq(nativeRunFinalizations.controllerBootId, currentControllerBootId()),
+    eq(nativeRunFinalizations.leaseOwner, binding.leaseOwner),
+    eq(nativeRunFinalizations.controllerGeneration, binding.controllerGeneration),
+    sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`,
+  )).limit(1);
+  return Boolean(held);
 }

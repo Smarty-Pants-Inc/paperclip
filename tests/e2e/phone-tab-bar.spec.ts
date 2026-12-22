@@ -147,7 +147,7 @@ for (const viewport of [{ width: 375, height: 812 }, { width: 393, height: 852 }
         await geometry(page);
         await expect(nav(page).getByRole("link", { name: "Chat", exact: true })).toHaveCount(0);
         await nav(page).getByRole("link", { name: "Tasks", exact: true }).tap();
-        await expect(page).toHaveURL(/\/issues$/);
+        await expect(page).toHaveURL(/\/issues(?:\?.*)?$/);
         await geometry(page);
         await page.goto(`${prefix}/issues/${tasks[0].identifier}`);
         // Wait for the cold task page, not just the previous shell frame.

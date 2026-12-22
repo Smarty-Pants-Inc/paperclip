@@ -20,14 +20,17 @@ export interface LifecycleStore {
   setRequiredPlugins(agent: LifecycleAgent, owner: string, pluginIds: string[]): Promise<boolean>;
   completeHost(agent: LifecycleAgent, owner: string): Promise<boolean>;
   completePlugin(agent: LifecycleAgent, owner: string, pluginId: string): Promise<boolean>;
-  defer(agent: LifecycleAgent, owner: string, error: string | null, now: Date, options?: { retryRequired?: boolean; failureCode?: string; failureReason?: string; verificationFailures?: number; waitForSignal?: boolean; pendingReason?: string; environmentUnavailable?: boolean }): Promise<boolean>;
+  defer(agent: LifecycleAgent, owner: string, error: string | null, now: Date, options?: { retryRequired?: boolean; failureCode?: string; failureReason?: string; verificationFailures?: number; waitForSignal?: boolean; pendingReason?: string; environmentUnavailable?: boolean; environmentCheck?: string }): Promise<boolean>;
   pending(limit: number, now: Date): Promise<string[]>;
 }
 
 export interface LifecycleDriver {
   requiredPluginIds(agent: LifecycleAgent): Promise<string[]>;
-  /** waiting is only a healthy verifying phase owned by an external event. */
-  runHost(agent: LifecycleAgent): Promise<"complete" | "pending" | "waiting" | { pending: string }>;
+  /**
+   * waiting is only a healthy verifying phase owned by an external event.
+   * A pending step keeps its growing pauses; its problem is a failure code to show while it does.
+   */
+  runHost(agent: LifecycleAgent): Promise<"complete" | "pending" | "waiting" | { pending: string; problem?: string }>;
   runPlugin(agent: LifecycleAgent, pluginId: string): Promise<"complete" | "pending">;
   /** Notify the scheduler only after readiness has committed. */
   onReady?(agent: LifecycleAgent): Promise<void>;

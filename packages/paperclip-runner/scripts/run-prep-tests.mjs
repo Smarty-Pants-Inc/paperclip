@@ -23,6 +23,7 @@ export const PREP_TEST_FILES = [
   "scripts/materialize-opencode-binary.test.mjs",
   "scripts/materialize-kimi-distribution.test.mjs",
   "scripts/provision-kimi-package.test.mjs",
+  "scripts/provision-pi-inputs-concurrency.test.mjs",
   "scripts/kimi-metadata-probe.test.mjs",
   "scripts/patch-kimi-runtime.test.mjs",
   "test/kimi-installed-runtime.test.mjs",

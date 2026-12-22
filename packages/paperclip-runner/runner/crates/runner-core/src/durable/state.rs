@@ -4,8 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
@@ -331,6 +330,16 @@ pub enum CommandDisposition {
     Reject(StoredCommandResult),
 }
 
+fn listener_address_from_connect_url(connect_url: &str) -> Option<String> {
+    let remainder = connect_url.strip_prefix("listen://")?;
+    let (authority, _) = remainder.split_once('/')?;
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_owned())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DurableState {
@@ -378,6 +387,8 @@ pub struct DurableState {
     pub diagnostics: Vec<String>,
     pub backpressure: bool,
     pub recoverable_failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_address: Option<String>,
 }
 
 impl DurableState {
@@ -431,6 +442,7 @@ impl DurableState {
             diagnostics: Vec::new(),
             backpressure: false,
             recoverable_failure: None,
+            listener_address: listener_address_from_connect_url(&config.connect_url),
         }
     }
 
@@ -1149,9 +1161,21 @@ fn canonical_json(value: &Value) -> String {
     }
 }
 
+type StateDigest = [u8; 32];
+
+fn state_digest(bytes: &[u8]) -> StateDigest {
+    Sha256::digest(bytes).into()
+}
+
+fn lock_digest(digest: &Mutex<Option<StateDigest>>) -> MutexGuard<'_, Option<StateDigest>> {
+    digest.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Clone, Debug)]
 pub struct DurableStateStore {
     path: PathBuf,
+    /// Content this process last read from or wrote to `path`.
+    owned: Arc<Mutex<Option<StateDigest>>>,
     #[cfg(test)]
     saves: Arc<AtomicUsize>,
 }
@@ -1186,6 +1210,7 @@ impl DurableStateStore {
         verify_private_directory(state_dir)?;
         Ok(Self {
             path: state_dir.join(STATE_FILE),
+            owned: Arc::default(),
             #[cfg(test)]
             saves: Arc::default(),
         })
@@ -1246,6 +1271,7 @@ impl DurableStateStore {
         })?;
         let has_legacy_command_journal = state.has_legacy_command_journal();
         validate_binding(&state, config, has_legacy_command_journal)?;
+        *lock_digest(&self.owned) = Some(state_digest(&bytes));
         let mut changed = false;
         if has_legacy_command_journal {
             state.compact_legacy_command_journal();
@@ -1255,13 +1281,68 @@ impl DurableStateStore {
         if state.reconcile_pending_commands() {
             changed = true;
         }
+        let current_listener_address = listener_address_from_connect_url(&config.connect_url);
+        if state.listener_address != current_listener_address {
+            state.listener_address = current_listener_address;
+            changed = true;
+        }
         if changed {
             self.save(&state)?;
         }
         Ok((state, true))
     }
 
+    /// Notes why the Runner ended with an error. Its stderr does not reach the
+    /// controller on every host; the saved state does. Best effort: the error
+    /// itself is what the caller reports.
+    ///
+    /// No lock keeps another Runner out of this directory, and a Runner can end
+    /// because another one replaced it. So the note goes only onto the exact
+    /// bytes this Runner last read or wrote, and never onto a warm transition,
+    /// whose bytes its recovery fingerprints.
+    pub(crate) fn record_exit_reason(&self, error: &DurableRunnerError) {
+        let Some(owned) = *lock_digest(&self.owned) else {
+            return;
+        };
+        let Some(bytes) = self.read_if_owned(&owned) else {
+            return;
+        };
+        let Ok(mut state) = serde_json::from_slice::<DurableState>(&bytes) else {
+            return;
+        };
+        if state.warm_transition.is_some() {
+            return;
+        }
+        state.record_diagnostic(format!("runner stopped after an error: {error}"));
+        let _ = self.replace(&state, Some(&owned));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_over_owned(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
+        let owned = (*lock_digest(&self.owned)).expect("the store read or wrote a state");
+        self.replace(state, Some(&owned))
+    }
+
+    fn read_if_owned(&self, owned: &StateDigest) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        open_private_regular_file(&self.path)
+            .ok()?
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (state_digest(&bytes) == *owned).then_some(bytes)
+    }
+
     pub fn save(&self, state: &DurableState) -> Result<(), DurableRunnerError> {
+        self.replace(state, None)
+    }
+
+    /// With `only_over`, replaces the saved state only while it still has that
+    /// content.
+    fn replace(
+        &self,
+        state: &DurableState,
+        only_over: Option<&StateDigest>,
+    ) -> Result<(), DurableRunnerError> {
         let bytes = serde_json::to_vec_pretty(state).map_err(|error| {
             DurableRunnerError::invalid(format!("failed to serialize durable state: {error}"))
         })?;
@@ -1278,6 +1359,11 @@ impl DurableStateStore {
                     DurableRunnerError::invalid(format!("failed to commit durable state: {error}"))
                 })?;
             drop(file);
+            if only_over.is_some_and(|owned| self.read_if_owned(owned).is_none()) {
+                return Err(DurableRunnerError::invalid(
+                    "durable state now belongs to another writer",
+                ));
+            }
             crate::atomic_replace::rename_replace_retrying_exdev(&temporary, &self.path).map_err(
                 |error| {
                     DurableRunnerError::invalid(format!(
@@ -1285,6 +1371,7 @@ impl DurableStateStore {
                     ))
                 },
             )?;
+            *lock_digest(&self.owned) = Some(state_digest(&bytes));
             #[cfg(unix)]
             if let Some(parent) = self.path.parent() {
                 File::open(parent)
@@ -1660,7 +1747,12 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
     if normalized == "tokenbudgetcontrol" {
         return !value.is_boolean();
     }
-    if matches!(normalized.as_str(), "tokenbudget" | "tokensused") {
+    // The context.compacted schema uses null for an unmeasured token count.
+    // A redaction string here would invalidate the entire durable receipt.
+    if matches!(
+        normalized.as_str(),
+        "tokenbudget" | "tokensused" | "pretokens" | "posttokens"
+    ) {
         return !value.is_number() && !value.is_null();
     }
     if matches!(
@@ -1675,8 +1767,6 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
             | "cachedwritetokens"
             | "thoughttokens"
             | "totaltokens"
-            | "pretokens"
-            | "posttokens"
     ) {
         // A null counter (the provider did not report it; contextCompacted's postTokens is
         // [integer, null]) holds no secret. Redacting it to a string broke the event's own
@@ -2183,6 +2273,43 @@ fn preserve_transcript_text(
 
 /// Plaintext reserved for event envelope fields and the secure-frame wrapper.
 const SECURE_EVENT_FRAME_HEADROOM_BYTES: usize = 4_096;
+/// Must stay aligned with `MAX_SEMANTIC_INPUT_JSON_DEPTH` and `MAX_SEMANTIC_INPUT_JSON_NODES`
+/// in `packages/paperclip-runner/src/contracts/semantic-input-bounds.ts`.
+const MAX_SEMANTIC_INPUT_JSON_BYTES: usize = 480 * 1024;
+const MAX_SEMANTIC_INPUT_JSON_DEPTH: usize = 64;
+const MAX_SEMANTIC_INPUT_JSON_NODES: usize = 250_000;
+
+fn validate_semantic_input_json_bounds(value: &Value) -> Result<(), DurableRunnerError> {
+    let mut stack = vec![(0_usize, value)];
+    let mut nodes: usize = 0;
+    while let Some((depth, current)) = stack.pop() {
+        nodes += 1;
+        if depth > MAX_SEMANTIC_INPUT_JSON_DEPTH {
+            return Err(DurableRunnerError::invalid(
+                "semantic tool input exceeds the 64-level canonical JSON depth limit",
+            ));
+        }
+        if nodes > MAX_SEMANTIC_INPUT_JSON_NODES {
+            return Err(DurableRunnerError::invalid(
+                "semantic tool input exceeds the 250,000 canonical JSON node limit",
+            ));
+        }
+        match current {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((depth + 1, item));
+                }
+            }
+            Value::Object(map) => {
+                for child in map.values() {
+                    stack.push((depth + 1, child));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_semantic_tool_input(
     operation_id: &str,
@@ -2192,17 +2319,18 @@ pub(crate) fn validate_semantic_tool_input(
     // redaction must never turn it into a different, apparently valid write.
     // Hex-encoded authenticated frames double JSON bytes. Reserve envelope
     // space below the 1 MiB wire cap before any effect can start.
-    // Credential policy belongs to the harness. Only transport bounds are
-    // enforced here; executed arguments must retain their original bytes.
+    // Credential policy belongs to the harness. Only transport and canonical-JSON
+    // bounds are enforced here; executed arguments must retain their original bytes.
     if serde_json::to_vec(input)
         .map_err(|_| DurableRunnerError::invalid("semantic tool input is not serializable"))?
         .len()
-        > 480 * 1024
+        > MAX_SEMANTIC_INPUT_JSON_BYTES
     {
         return Err(DurableRunnerError::invalid(
             "semantic tool input exceeds the 480 KiB encrypted transport limit",
         ));
     }
+    validate_semantic_input_json_bounds(input)?;
     if matches!(operation_id, "paperclip_finish" | "paperclip_block")
         && input
             .get("summary")
@@ -2336,6 +2464,10 @@ pub(crate) fn redact_agent_identity_text(input: &str) -> String {
     }
     result
 }
+
+/// Product names that end in a sensitive word. In prose they name the product, so a
+/// plain lowercase word after one ("1Password write actions") is not taken as its value.
+const SENSITIVE_PRODUCT_NAMES: &[&str] = &["1Password"];
 
 pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
     let identity_redacted = redact_agent_identity_text(input);
@@ -2773,8 +2905,20 @@ pub(crate) fn redact_sensitive_text_values(input: &str) -> String {
                     && bytes[candidate_start..candidate_end].iter().any(|value| {
                         value.is_ascii_digit() || matches!(value, b'_' | b'-' | b'/' | b'+' | b'=')
                     })));
+        // After a product name, only an unquoted word of lowercase ASCII letters stays
+        // visible ("1Password write actions"). Anything else after it still masks: a quoted
+        // value, or one with a digit, an uppercase letter or a symbol. `bytes` is
+        // lowercased, so the letter case is read from `input`.
+        let product_name_in_prose = SENSITIVE_PRODUCT_NAMES
+            .iter()
+            .any(|name| full_name.eq_ignore_ascii_case(name))
+            && candidate_quote.is_none()
+            && candidate_end > candidate_start
+            && input.as_bytes()[candidate_start..candidate_end]
+                .iter()
+                .all(|value| value.is_ascii_lowercase());
         let has_whitespace_separator = separator > whitespace_start
-            && (is_compound_field
+            && ((is_compound_field && !product_name_in_prose)
                 || is_cli_key
                 || opaque_value
                 || (key == "authorization" && has_authorization_scheme));
@@ -2893,6 +3037,10 @@ fn current_timestamp() -> Result<String, DurableRunnerError> {
         duration.subsec_millis()
     ))
 }
+
+#[cfg(test)]
+#[path = "state_fork_tests.rs"]
+mod fork_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3481,6 +3629,33 @@ mod tests {
             unsafe_state.processed_commands["command_unsafe"].status,
             "pending"
         );
+    }
+
+    #[test]
+    fn compaction_counts_allow_numbers_and_null_but_redact_content() {
+        let mut payload = json!({"schema":"paperclip.context.compacted.v1", "reason":"manual",
+            "compactionId":"cmp_one", "sameSession":true, "preTokens":100, "postTokens":25});
+        for key in ["postTokens", "preTokens"] {
+            assert_eq!(sanitize_value(&json!({key: 12})), json!({key: 12}));
+            for value in [
+                json!("plain-provider-secret"),
+                json!({"value":"secret"}),
+                json!(["secret"]),
+            ] {
+                assert_eq!(
+                    sanitize_value(&json!({key: value})),
+                    json!({key: "[REDACTED]"})
+                );
+            }
+            payload[key] = Value::Null;
+            let stored = preserve_bounded_display_content(
+                "context.compacted",
+                &payload,
+                sanitize_value(&payload),
+            )
+            .unwrap();
+            assert_eq!(stored, payload);
+        }
     }
 
     #[test]
@@ -4955,6 +5130,159 @@ mod tests {
             )
             .is_err());
         assert!(state.outbox.is_empty());
+    }
+
+    #[test]
+    fn durable_state_persists_listener_address_only_for_listen_transports() {
+        let dir = temporary_directory("listener-address-listen");
+        let store = DurableStateStore::new(&dir).unwrap();
+        let mut listen_config = config(dir.clone());
+        listen_config.connect_url =
+            "listen://127.0.0.1:43210/api/runner/v1/connect/run_1".to_owned();
+        let (created, recovered) = store.load_or_create(&listen_config).unwrap();
+        assert!(!recovered);
+        assert_eq!(created.listener_address.as_deref(), Some("127.0.0.1:43210"));
+        let saved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(saved["listenerAddress"], json!("127.0.0.1:43210"));
+
+        let mut replacement = listen_config.clone();
+        replacement.connect_url = "listen://127.0.0.1:43211/api/runner/v1/connect/run_1".to_owned();
+        let (reloaded, recovered) = store.load_or_create(&replacement).unwrap();
+        assert!(recovered);
+        assert_eq!(
+            reloaded.listener_address.as_deref(),
+            Some("127.0.0.1:43211")
+        );
+        let resaved: Value = serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+        assert_eq!(resaved["listenerAddress"], json!("127.0.0.1:43211"));
+
+        let dial_dir = temporary_directory("listener-address-dial");
+        let dial_store = DurableStateStore::new(&dial_dir).unwrap();
+        let dial_config = config(dial_dir.clone());
+        let (dial_state, _) = dial_store.load_or_create(&dial_config).unwrap();
+        assert_eq!(dial_state.listener_address, None);
+        let dial_saved: Value =
+            serde_json::from_slice(&fs::read(dial_store.path()).unwrap()).unwrap();
+        assert!(dial_saved.get("listenerAddress").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dial_dir);
+    }
+
+    #[test]
+    fn previous_release_runner_state_without_listener_address_resumes_cleanly() {
+        let legacy_json = |cfg: &DurableRunnerConfig| {
+            serde_json::to_vec_pretty(&json!({
+                "schema": STATE_SCHEMA,
+                "runnerInstanceId": cfg.runner_instance_id,
+                "environmentLeaseId": cfg.environment_lease_id,
+                "runId": cfg.run_id,
+                "normalizedSessionId": cfg.normalized_session_id,
+                "turnId": cfg.turn_id,
+                "itemId": cfg.item_id,
+                "lifecycle": "suspended",
+                "nextSourceSeq": 4,
+                "ackedSourceSeq": 3,
+                "lastControllerCommandSeq": 2,
+                "compactedThroughControllerSeq": 2,
+                "reconnectCount": 2,
+                "maxOutboxBytes": cfg.max_outbox_bytes,
+                "p0ReserveBytes": cfg.p0_reserve_bytes,
+                "peakOutboxBytes": 128,
+                "outbox": [],
+                "processedCommands": {},
+                "processedCommandFingerprints": {},
+                "pendingTerminalDelivery": null,
+                "executorEventReceipts": {},
+                "v2ReplayEvents": {},
+                "lastConnectionProtocolVersion": 3,
+                "generation": 1,
+                "diagnostics": [],
+                "backpressure": false,
+                "recoverableFailure": null
+            }))
+            .unwrap()
+        };
+
+        let listen_dir = temporary_directory("legacy-resume-listen");
+        let listen_store = DurableStateStore::new(&listen_dir).unwrap();
+        let mut listen_config = config(listen_dir.clone());
+        listen_config.connect_url =
+            "listen://127.0.0.1:43215/api/runner/v1/connect/run_1".to_owned();
+        fs::write(listen_store.path(), legacy_json(&listen_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(listen_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_listen, recovered) = listen_store.load_or_create(&listen_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_listen.next_source_seq, 4);
+        assert_eq!(resumed_listen.acked_source_seq, 3);
+        assert_eq!(resumed_listen.reconnect_count, 2);
+        assert_eq!(
+            resumed_listen.listener_address.as_deref(),
+            Some("127.0.0.1:43215")
+        );
+        let saved_listen: Value =
+            serde_json::from_slice(&fs::read(listen_store.path()).unwrap()).unwrap();
+        assert_eq!(saved_listen["listenerAddress"], json!("127.0.0.1:43215"));
+
+        let dial_dir = temporary_directory("legacy-resume-dial");
+        let dial_store = DurableStateStore::new(&dial_dir).unwrap();
+        let dial_config = config(dial_dir.clone());
+        fs::write(dial_store.path(), legacy_json(&dial_config)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(dial_store.path(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (resumed_dial, recovered) = dial_store.load_or_create(&dial_config).unwrap();
+        assert!(recovered);
+        assert_eq!(resumed_dial.next_source_seq, 4);
+        assert_eq!(resumed_dial.acked_source_seq, 3);
+        assert_eq!(resumed_dial.listener_address, None);
+        let saved_dial: Value =
+            serde_json::from_slice(&fs::read(dial_store.path()).unwrap()).unwrap();
+        assert!(saved_dial.get("listenerAddress").is_none());
+
+        let _ = fs::remove_dir_all(&listen_dir);
+        let _ = fs::remove_dir_all(&dial_dir);
+    }
+
+    #[test]
+    fn semantic_tool_input_enforces_canonical_json_depth_and_node_bounds() {
+        let mut depth_64 = json!({});
+        for _ in 0..64 {
+            depth_64 = json!({ "child": depth_64 });
+        }
+        assert!(validate_semantic_tool_input("run_paperclip_script", &depth_64).is_ok());
+
+        let depth_65 = json!({ "child": depth_64 });
+        assert!(validate_semantic_tool_input("run_paperclip_script", &depth_65).is_err());
+
+        let rows: Vec<Value> = (0..1_500)
+            .map(|index| {
+                json!([
+                    format!("issue-{index}"),
+                    format!("TASK-{}", 10_000 + index),
+                    "user-1",
+                    "chat_channel",
+                    "origin-1",
+                    null,
+                    "done",
+                    "2026-12-19T08:00:00.000Z"
+                ])
+            })
+            .collect();
+        let batch_input = json!({
+            "args": { "rows": rows },
+            "code": "return args.rows.length;",
+            "readOnly": true,
+            "timeoutMs": 60_000
+        });
+        assert!(validate_semantic_tool_input("run_paperclip_script", &batch_input).is_ok());
+
+        let nodes_250k = Value::Array(vec![Value::Null; MAX_SEMANTIC_INPUT_JSON_NODES - 1]);
+        assert!(validate_semantic_input_json_bounds(&nodes_250k).is_ok());
+        let nodes_250k_plus_1 = Value::Array(vec![Value::Null; MAX_SEMANTIC_INPUT_JSON_NODES]);
+        assert!(validate_semantic_input_json_bounds(&nodes_250k_plus_1).is_err());
     }
 
     include!("tests/redaction_display_bounds.rs");

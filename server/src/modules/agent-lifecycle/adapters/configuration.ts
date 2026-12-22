@@ -83,6 +83,7 @@ export async function updateAgentConfiguration(tx: Db, effects: LifecycleEffects
       id: randomUUID(), hostComplete: false,
       completedPluginIds: [], attempts: 0, leaseOwner: undefined, leaseUntil: undefined, leaseHolder: undefined,
       retryAt: undefined, retryRequired: undefined, verificationFailures: undefined, failureReason: undefined,
+      failureCode: undefined, environmentCheck: undefined,
       waitingForSignal: undefined, recheckRequested: undefined,
       // With no new hold, completed pause work resumes automatically, then verifies the new environment.
       ...(pauseForEnvironment ? { resumeState: "verifying" as const,

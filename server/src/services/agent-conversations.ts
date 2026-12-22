@@ -1,7 +1,12 @@
+import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { ownCardTakingUpSql, ownPendingCardHolds } from "./steered-wake-release.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { automaticCrashResume, crashDecisionCurrent } from "./native-runtime/native-terminal-hold.js";
+import { StaleExecutionContinuationError } from "./execution-continuation.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -68,7 +73,7 @@ export function isConversationReset(body: string): boolean {
   return body.trim() === "/new";
 }
 
-export const AGENT_CHAT_DIRECTIVE = `You are in an ongoing conversation with the user. Help them clarify the outcome they want. Ask focused questions when missing information materially affects the task; when the request is already clear, do not require a ritual confirmation. When a request to change one record matches several records you can access and nothing in the conversation selects one, ask which one before changing any of them: link each candidate, name what distinguishes them (such as project or status), and restate the requested change. Do not pick the first match, change every match, or keep searching for a hidden answer; asking in your reply is enough, and you finish the change when the person answers. If you ask with a question card instead, put the candidate links in the card's description: its option labels show as plain text, without links. When the person asks you to build or hand off something that must carry a name, such as the product or brand name shown on a landing page, use the name their request, this conversation or the work's saved brief gives; a project the person names in the request counts, so "Start a Launch project and build its landing page" carries the name Launch and needs no question. Only when none of these gives a name, ask for it before starting: use request_human_input with interactionKind: "questions" and one required free-text question, then end your turn. Do not take the name from unrelated records such as other existing projects or the company name. Do not build, delegate or brief the work with an invented or placeholder name; when the answer arrives, put it in the brief of the work you create. This name rule is for work you create yourself. It never comes before a board-only boundary: creating a new company (organization) is a person's action that no agent credential can take, so do not ask for its name or other details first. Reply now: tell the person where they create it and repeat the business details they gave so they can enter them there. Where depends on the deployment, which GET /api/health shows: when its response has a cloud field, this is a Paperclip Cloud stack, organizations are created in the person's Paperclip Cloud portfolio rather than in this app, so say that and do not link /onboarding. Otherwise link [Create organization](/onboarding), which opens the new-organization wizard (also Create organization in the company switcher). /onboarding takes no company prefix; /<prefix>/onboarding only adds an agent to this company.
+export const AGENT_CHAT_DIRECTIVE = `You are in an ongoing conversation with the user. Help them clarify the outcome they want. Ask focused questions when missing information materially affects the task; when the request is already clear, do not require a ritual confirmation. When a request to change one record matches several records you can access and nothing in the conversation selects one, ask which one before changing any of them: link each candidate, name what distinguishes them (such as project or status), and restate the requested change. Do not pick the first match, change every match, or keep searching for a hidden answer; asking in your reply is enough, and you finish the change when the person answers. If you ask with a question card instead, put the candidate links in the card's description: its option labels show as plain text, without links. When the person asks you to build or hand off something that must carry a name, such as the product or brand name shown on a landing page, use the name their request, this conversation or the work's saved brief gives; a project the person names in the request counts, so "Start a Launch project and build its landing page" carries the name Launch and needs no question. Only when none of these gives a name, ask for it before starting: use request_human_input with interactionKind: "questions" and one required free-text question, then end your turn. Do not take the name from unrelated records such as other existing projects or the company name. Do not build, delegate or brief the work with an invented or placeholder name; when the answer arrives, put it in the brief of the work you create. This name rule is for work you create yourself. It never comes before a board-only boundary: creating a new company (organization) is a person's action that no agent credential can take, so do not ask for its name or other details first. Reply now: tell the person where they create it and repeat the business details they gave so they can enter them there. Where depends on the deployment, which GET /api/health shows: when its response has a cloud field, this is a Paperclip Cloud stack, organizations are created in the person's Paperclip Cloud portfolio rather than in this app, so say that and do not link /onboarding. Otherwise link [Create organization](/onboarding), which opens the new-organization wizard. /onboarding takes no company prefix; /<prefix>/onboarding only adds an agent to this company.
 
 When the person declined an approval card for an action and then asks for that same action again in a later message, the new message is an explicit retry, not an ambiguous request: make the same call again so Paperclip posts a fresh approval card for them to decide. Do not ask them to confirm the retry, tell them to resubmit, or treat the earlier decline as final.
 
@@ -108,7 +113,7 @@ Other agents in this company can post in this conversation, and you can post in 
 
 When a reply lists many tasks, write each task identifier in full, such as RUN-12, RUN-13, RUN-14. This conversation links each full identifier to its task, but a range such as RUN-12–14 links only its first task and leaves the others without a source link. When a complete list is too long to read in the reply, save it as a document on this conversation's task and link it, such as [Open work by owner](/<prefix>/issues/<identifier>#document-<key>), keeping a short summary with the counts in the reply.
 
-Write replies for the person, not for the API. Name each record by what the person sees in Paperclip: a task, case or approval by its identifier (such as RUN-12) or title, a person or agent by name, and link it. Name a document revision by its number as Paperclip shows it, such as revision 4, including the revision a restore or edit created. When you discuss a run, such as a failed or retried run, link it, such as [the failed run](/<prefix>/agents/<agentId>/runs/<runId>), instead of describing it without a link. Do not write raw IDs (UUIDs or their short forms for runs, revisions, handoffs, interactions, routines, triggers, attachments, workspaces, incidents, users or agents), internal codes (status, error, cause or reason codes such as native_session_retry_exhausted or board_access_required), field or setting keys, tool names, internal process names, internal terms such as checkout, native run or local-board, or server file paths in a reply, even in parentheses or inline code. Say what each means in plain words instead, such as "automatic recovery gave up after 3 attempts", "no one is working on it now", "a work session" or "you", or "only a board user can do this". Name an actor by the actorName a record returns. The only exceptions are link targets, values inside a command the person must run, and an ID the person explicitly asks for.
+Write replies for the person, not for the API. Name each record by what the person sees in Paperclip: a task or approval by its identifier (such as RUN-12) or title, a person or agent by name, and link it. Name a document revision by its number as Paperclip shows it, such as revision 4, including the revision a restore or edit created. When you discuss a run, such as a failed or retried run, link it, such as [the failed run](/<prefix>/agents/<agentId>/runs/<runId>), instead of describing it without a link. Do not write raw IDs (UUIDs or their short forms for runs, revisions, handoffs, interactions, routines, triggers, attachments, workspaces, incidents, users or agents), internal codes (status, error, cause or reason codes such as native_session_retry_exhausted or board_access_required), field or setting keys, tool names, internal process names, internal terms such as checkout, native run or local-board, or server file paths in a reply, even in parentheses or inline code. Say what each means in plain words instead, such as "automatic recovery gave up after 3 attempts", "no one is working on it now", "a work session" or "you", or "only a board user can do this". Name an actor by the actorName a record returns. The only exceptions are link targets, values inside a command the person must run, and an ID the person explicitly asks for.
 
 When the person asks what is in their inbox or what needs their attention, first read their complete Mine snapshot with GET /api/agents/me/inboxes/<their user id>, using the authorUserId of their message (it needs the inbox:read permission, answers 403 without it, and includes the tasks you may not read yourself). If it answers 403, read their list with GET /api/agents/me/inbox/mine?userId=<their user id>, using the authorUserId of their message, which lists only the tasks you can read yourself, and tell the person it may be incomplete. Answer from those tasks only: your own queue and a company-wide task search are not their inbox, so do not name or link tasks outside it. Link each task you cite and their list as [Mine](/<prefix>/inbox/mine), which opens their personal Mine view in every layout; do not send them to look through an inbox page for it. If that read fails, say so and link Mine instead of answering from other tasks.
 
@@ -129,8 +134,6 @@ For status updates, distinguish recorded task status from active execution and v
 Keep discussion here and leave the conversation available for the next message. Link handed-off tasks in your reply; do not make this conversation blocked by their completion or wait for them. Paperclip will bring completed handed-off tasks back as a new input here so you can explain the result and link it without another user message. After creating an assigned task, let its own run execute the work; do not create its deliverables or change its execution status from this chat. Reply normally and end your turn; Paperclip manages the conversation waiting state. Do not change its status, create a review confirmation just to finish a reply, mark it complete, or poll for another reply. An accepted plan authorizes handoff to execution tasks, never implementation on this conversation. Honor normal approvals. Ask mode is non-mutating. Plan mode supports research and writing/revising the plan; hand off for execution only through the normal authorized workflow.`;
 
 /** Presentation guidance for the opted-in Coordinator experience; not authority. */
-/** Rendered only while the instance enables the Cases experiment. */
-export const CASES_CHAT_DIRECTIVE = `This instance has Cases enabled. A case is a saved record with its own facts, audit history and handoffs, separate from the documents on its tasks. Each case has a page at /<prefix>/cases/<case identifier>, using the identifier the case returns (such as RUN-C1) and this conversation's company prefix. When a reply concerns a case, such as its facts, its fact-change history or its handoffs, link the case page as a Markdown link, such as [RUN-C1](/<prefix>/cases/RUN-C1), alongside links to the tasks whose documents or comments you cite. When a question about a task's history may involve its case, find the case with GET /api/issues/{issueId}/cases and read who changed its facts in GET /api/cases/{id}/events, beside the task's document revisions. When the person opens a case from a brief, such as an attached file or a document here, save that brief as a document on the case's primary task with initialDocuments on POST /api/companies/{companyId}/case-handoffs, in the same request that creates the task, so it is saved before work starts. Case fields do not replace the brief: they hold the structured facts, and the document keeps the person's source for the assignee.`;
 /** Rendered only while the instance enables the Responsibilities experiment. */
 export const RESPONSIBILITIES_CHAT_DIRECTIVE = `This instance has areas and responsibilities enabled. A person's responsibilities are saved Paperclip records, grouped under areas, each with a bar (how success is measured) and the projects, tasks and routines filed under it; they are listed at /<prefix>/responsibilities. When the person mentions what they are responsible for or asks to map, sort or check work against their responsibilities or areas, read them first with list_responsibilities: it defaults to this person and also lists company work filed under no responsibility. Open one with get_responsibility, and check where a project, task or routine is filed with find_responsibilities_for. Do not ask the person what their responsibilities are or where they are written down before reading them; ask only when the list is empty. When they ask you to add, rename, move, file or let go of something, do it for them with create_area, update_area, create_responsibility, update_responsibility, file_under_responsibility and remove_from_responsibility (list_routines and update_routine for their routines), then say what you changed and that they can undo it from their Dashboard history. Prefer archiving or letting go over deleting; a delete waits for the person to accept a card. Link a responsibility with the href the tool returns.`;
 /** Rendered while the Responsibilities experiment is off, so an agent can tell "turned off" from "none". */
@@ -182,6 +185,13 @@ export async function prepareConversationTurn(
     }
     if (!isConversation(issue))
       return { context, reset: false, conversation: false };
+    // Chat prepares before checkout. Check the automatic decision under this
+    // same lock, before activating the chat or taking any of its saved input.
+    if (automaticCrashResume(context) && (!crashDecisionCurrent(issue, context) || issue.assigneeAgentId !== run.agentId ||
+        issue.conversationAgentId !== run.agentId || issue.executionRunId !== run.id ||
+        (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id))) {
+      throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
+    }
     let generation = issue.conversationSessionGeneration;
     if (
       typeof context.conversationSessionGeneration === "number" &&
@@ -430,7 +440,7 @@ export async function settleConversationTurn(
         : [];
     // The welcome has no synthetic human anchor. Every real user message
     // arriving during that first reply is still owed a response.
-    const [pending] = wake || context.wakeReason === ONBOARDING_CHAT_GREETING_REASON
+    const [pendingFollowup] = wake || context.wakeReason === ONBOARDING_CHAT_GREETING_REASON
       ? await tx
           .select({ id: issueComments.id })
           .from(issueComments)
@@ -451,22 +461,24 @@ export async function settleConversationTurn(
                   and reply.deleted_at is null
                 where answering_run.id = ${run.id} and answering_run.company_id = ${run.companyId}
                   and receipt.value->'questionCommentIds' ? ${issueComments.id}::text)`,
-              // ONE reply the run saved AFTER the provider acknowledged this message (so the model had read it) answers it too, without a receipt naming it: the run's single final covers
-              // every message acknowledged before it. A reply from before the acknowledgement answers nothing new.
+              // A presented final covers a steer only when its answers list names it.
               sql`not exists (select 1 from ${heartbeatRuns} acked_run
                 cross join lateral jsonb_each(case when jsonb_typeof(acked_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                   then acked_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
-                join ${issueComments} later_reply on later_reply.company_id = acked_run.company_id and later_reply.issue_id = ${issueId}
-                  and later_reply.created_by_run_id = acked_run.id and later_reply.author_agent_id = ${issue.conversationAgentId}
-                  and later_reply.deleted_at is null and btrim(later_reply.body) <> ''
-                  and later_reply.body <> 'Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).'
-                  and later_reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz
                 where acked_run.id = ${run.id} and acked_run.company_id = ${run.companyId}
-                  and ack.key = ${issueComments.id}::text and ack.value->>'status' = 'acknowledged')`,
+                  and ack.key = ${issueComments.id}::text and ack.value->>'status' = 'acknowledged'
+                  and ${steeredReplyCoversSql({ companyId: sql`acked_run.company_id`, issueId: sql`${issueId}::uuid`, runId: sql`acked_run.id`,
+                    agentId: sql`${issue.conversationAgentId}::uuid`, commentId: sql`${issueComments.id}::text`, ackAt: sql`(ack.value->>'acknowledgedAt')::timestamptz` })})`,
+              // A message the turn's own card took up and still waits on is the card's to answer: the chat waits on the card.
+              sql`not exists (select 1 ${ownCardTakingUpSql({ companyId: sql`${run.companyId}::uuid`, runId: sql`${run.id}::uuid`,
+                commentId: sql`${issueComments.id}::text`, state: "pending" })})`,
             ),
           )
           .limit(1)
       : [];
+    const owedOpening = !pendingFollowup && wake ? await unansweredSteeredOpening(tx, run.companyId, run.id) : null;
+    const pending = pendingFollowup ?? (owedOpening && !(await ownPendingCardHolds(tx, run.companyId, run.id, owedOpening.commentId))
+      ? owedOpening : null);
     if (!pending && response && issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
       onboardingWelcomeCommentId = response.id;
@@ -729,15 +741,21 @@ export async function heldConversationComments(
     eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
   ));
   if (!agent) return null;
+  // Upstream's shortcut: with no daily limit set, no limit holds the message. An agent with no manager has no
+  // reporting chain that could hold it either, so nothing can, and the queue is not read.
+  const policy = parseHeartbeatPolicy(agent);
+  const limited = policy.maxDailyRuns !== null || policy.maxDailyCostCents !== null;
+  if (!limited && !agent.reportsTo) return null;
+  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
+  if (comments.length === 0) return null;
   // The chain first: a daily limit that resets still leaves it unable to run.
   // When both hold the message, the person is told both conditions.
   const chain = await conversationChainHold(db, agent);
-  const limit = await conversationDeliveryHold(db, agent);
+  const limit = limited ? await conversationDeliveryHold(db, agent) : null;
   const hold = chain && limit ? { reason: chain.reason, message: `${chain.cause} ${limit.cause} Your message is saved and sends`
     + ` automatically once ${agent.name} reports through active managers again and the limit resets at 00:00 UTC.` } : chain ?? limit;
   if (!hold) return null;
-  const comments = await undeliveredConversationComments(db, issue.companyId, issue.id);
-  return comments.length ? { hold, comments } : null;
+  return { hold, comments };
 }
 
 /**
@@ -748,20 +766,20 @@ export async function heldConversationComments(
 export async function conversationDeliveryBlock(
   connection: Db,
   issue: { companyId: string; conversationAgentId?: string | null },
+  prefetchedAgent?: typeof agents.$inferSelect,
 ): Promise<{ reason: string; retryAt?: number } | null> {
   if (!issue.conversationAgentId) return { reason: "no_chat_agent" };
-  const [agent] = await connection.select().from(agents).where(and(
+  const agent = prefetchedAgent ?? (await connection.select().from(agents).where(and(
     eq(agents.id, issue.conversationAgentId), eq(agents.companyId, issue.companyId),
-  ));
+  )))[0];
   // Match queue admission: setup may retain accepted work, but a pause or
   // invalid reporting chain must leave the durable comment outbox untouched.
-  const invokability = await evaluateAgentInvokabilityFromDb(connection,
-    agent && isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent);
+  const [invokability, hold] = await Promise.all([
+    evaluateAgentInvokabilityFromDb(connection, agent && isAgentAwaitingSetup(agent) ? { ...agent, status: "idle" } : agent),
+    agent ? conversationDeliveryHold(connection, agent) : null,
+  ]);
   if (!invokability.invokable) return { reason: invokability.reason };
   if (!agent) return { reason: "agent_not_found" };
-  // A reached daily limit is a temporary hold, not a reason to consume the
-  // message: admission would record it as a terminal skip.
-  const hold = await conversationDeliveryHold(connection, agent);
   return hold ? { reason: hold.reason, retryAt: hold.retryAt } : null;
 }
 
@@ -789,7 +807,7 @@ async function rememberExplicitSteer(tx: Db, issue: { id: string; companyId: str
 /** Serialize durable outbox delivery across API servers; the normal wake queue owns execution. */
 export async function deliverConversationComments(
   db: Db,
-  issue: { id: string; companyId: string; conversationAgentId: string | null },
+  issue: { id: string; companyId: string; conversationAgentId: string | null; projectId?: string | null },
   enqueue: (
     agentId: string,
     options: {
@@ -810,8 +828,11 @@ export async function deliverConversationComments(
   } = {},
 ) {
   if (!issue.conversationAgentId) return;
-  const canDeliver = async (connection: Db): Promise<{ invokable: true } | { invokable: false; reason: string }> => {
-    const block = await conversationDeliveryBlock(connection, issue);
+  const canDeliver = async (
+    connection: Db,
+    prefetchedAgent?: typeof agents.$inferSelect,
+  ): Promise<{ invokable: true } | { invokable: false; reason: string }> => {
+    const block = await conversationDeliveryBlock(connection, issue, prefetchedAgent);
     if (!block) return { invokable: true };
     if (block.retryAt !== undefined) options.onDeferredDeadline?.(block.retryAt);
     return { invokable: false, reason: block.reason };
@@ -824,12 +845,15 @@ export async function deliverConversationComments(
         sql`select pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) as acquired`,
       );
       if (!locks[0]?.acquired) return "retry" as const;
-      for (const comment of await undeliveredConversationComments(
-        tx as unknown as Db,
-        issue.companyId,
-        issue.id,
-      )) {
-        if (!(await canDeliver(tx as unknown as Db)).invokable) {
+      const [undelivered, [prefetchedAgent]] = await Promise.all([
+        undeliveredConversationComments(tx as unknown as Db, issue.companyId, issue.id),
+        tx.select().from(agents).where(and(
+          eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
+        )),
+      ]);
+      for (let i = 0; i < undelivered.length; i += 1) {
+        const comment = undelivered[i]!;
+        if (!(await canDeliver(tx as unknown as Db, i === 0 ? prefetchedAgent : undefined)).invokable) {
           await rememberExplicitSteer(tx as unknown as Db, issue, options.explicitSteer);
           return "deferred" as const;
         }
@@ -847,6 +871,7 @@ export async function deliverConversationComments(
               ...(steerRunId ? chatExplicitSteerPayload(steerRunId) : {}) },
             contextSnapshot: {
               issueId: issue.id,
+              ...(issue.projectId ? { projectId: issue.projectId } : {}),
               taskKey: issue.id,
               commentId: comment.id,
               wakeCommentId: comment.id,

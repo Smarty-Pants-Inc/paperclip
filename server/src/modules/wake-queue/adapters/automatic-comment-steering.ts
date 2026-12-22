@@ -1,4 +1,4 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { providerInputRedactor } from "../../../services/provider-input-redaction.js";
 import { agents, agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { agentRunWritesRevoked } from "../../../agent-run-cancellation.js";
@@ -8,7 +8,8 @@ import { chatMessageSteers, wakeCarriesExplicitSteer } from "../../../services/a
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
-import { notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../services/native-runtime/native-steering-delivery.js";
+import { automaticSteeringSends, notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../services/native-runtime/native-steering-delivery.js";
+import { storedSteeringAcknowledgement } from "../../../services/run-identity.js";
 import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
 import { NativeSessionSteeringError } from "../../../services/native-runtime/native-session-executor.js";
@@ -92,6 +93,16 @@ export async function steerCommittedQueuedComment(
   db: Db,
   scope: SteeringScope & { commentId?: string; refused?: Set<string> },
 ) {
+  // Every message this can steer is named by a deferred wake of this issue's assignee: the heads of
+  // findAutomaticSteeringHead and findPendingManualSteer come only from such wakes, and the delivery re-reads one.
+  // The join below holds the assignee to scope.agentId. Without one there is nothing to steer, so do not read the
+  // whole issue and run rows. A tool boundary of every live turn asks this, and almost always nothing waits.
+  const [deferred] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+  )).limit(1);
+  if (!deferred) return;
   const [row] = await db.select({ issue: issues, run: heartbeatRuns }).from(issues)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId),
       eq(heartbeatRuns.agentId, issues.assigneeAgentId)))
@@ -102,7 +113,17 @@ export async function steerCommittedQueuedComment(
     const manual = await resumePendingManualSteer(db, row.issue, row.run);
     if (manual) return manual;
   }
-  const head = await findAutomaticSteeringHead(db, row.issue, row.run, !split, "automatic", undefined, scope.refused);
+  // A send already made can finish after its turn closes or another message joins the wake.
+  // Reconcile its receiver receipt before asking which message could be sent now.
+  let late: { queueId: string; commentId: string; attemptId: string } | undefined;
+  if (split) for (const send of automaticSteeringSends(row.run.resultJson)) {
+    if (send.state !== "pending" || scope.refused?.has(send.commentId)) continue;
+    if (await storedSteeringAcknowledgement(db, { companyId: scope.companyId, runId: row.run.id, messageId: send.commentId }, send.turnId)) {
+      late = send;
+      break;
+    }
+  }
+  const head = late ?? await findAutomaticSteeringHead(db, row.issue, row.run, !split, "automatic", scope.refused);
   if (!head) return;
   if (split && !await readNativeSteeringOwner(db, { issue: row.issue, targetRunId: row.run.id })) {
     await notifyNativeSteeringOwner(db, row.run.id);
@@ -110,7 +131,7 @@ export async function steerCommittedQueuedComment(
   }
   // With a refused-set (the drain's), a refusal that belongs to this one message is recorded and the drain continues with the next message; callers without one see the error, as before.
   try {
-    return await deliverHead(db, scope, row, head, split);
+    return await deliverHead(db, scope, row, head, split, late?.attemptId);
   } catch (error) {
     if (!scope.refused || !refusesOneMessage(error)) throw error;
     scope.refused.add(head.commentId);
@@ -120,7 +141,7 @@ export async function steerCommittedQueuedComment(
 }
 
 async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; refused?: Set<string> }, row: { issue: typeof issues.$inferSelect; run: typeof heartbeatRuns.$inferSelect },
-  head: { queueId: string; commentId: string; answeredByUserId?: string }, split: boolean) {
+  head: { queueId: string; commentId: string; answeredByUserId?: string }, split: boolean, settleAttemptId?: string) {
   const { answeredByUserId } = head;
   const isAnswer = answeredByUserId !== undefined;
   const [wake] = await db.select().from(agentWakeupRequests).where(and(
@@ -137,6 +158,26 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
     eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt),
   )))[0];
   if (!isAnswer && !comment) return;
+  const userId = answeredByUserId ?? comment?.authorUserId;
+  const actor = comment?.authorAgentId
+    ? { actorType: "agent" as const, actorId: comment.authorAgentId, agentId: comment.authorAgentId,
+      runId: comment.createdByRunId, agentApiKeyId: null }
+    : userId
+      ? { actorType: "user" as const, actorId: userId, agentId: null, runId: null, agentApiKeyId: null }
+      : null;
+  if (!actor) return;
+  const target = { issue: row.issue, actor, queueId: head.queueId, targetRunId: row.run.id, commentId: head.commentId };
+  const record = async (accepted: { turnId: string | null; duplicate: boolean }) => {
+    await logActivity(db, { companyId: scope.companyId, ...actor, action: "issue.queued_comment_steered",
+      entityType: "issue", entityId: scope.issueId, details: { commentId: head.commentId, targetRunId: row.run.id,
+        turnId: accepted.turnId, duplicate: accepted.duplicate, automatic: true } });
+  };
+  if (settleAttemptId) {
+    // The locked attempt, not a new board revision, identifies the delivery being acknowledged.
+    const accepted = await createAutomaticQueuedCommentSteering(db, settleAttemptId)(automaticSteeringInput({ ...target, revision: "" }));
+    await record(accepted);
+    return accepted;
+  }
   // The agent's own chat default, else the instance setting (agent-chat-delivery.ts).
   const [receiver] = await db.select({ adapterType: agents.adapterType, runtimeConfig: agents.runtimeConfig }).from(agents)
     .where(and(eq(agents.id, scope.agentId), eq(agents.companyId, scope.companyId))).limit(1);
@@ -148,14 +189,6 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
   if (comment && ((comment.chatDeliveryIntent?.mode && !await queueHoldSpent(db, { companyId: scope.companyId,
       intent: comment.chatDeliveryIntent, activeRunId: row.run.id, parked: wake.payload?.preDispatchInputOnly === true })) ||
       comment.chatDeliveryIntent?.state === "withdrawn" || isConversationReset(comment.body))) return;
-  const userId = answeredByUserId ?? comment?.authorUserId;
-  const actor = comment?.authorAgentId
-    ? { actorType: "agent" as const, actorId: comment.authorAgentId, agentId: comment.authorAgentId,
-      runId: comment.createdByRunId, agentApiKeyId: null }
-    : userId
-      ? { actorType: "user" as const, actorId: userId, agentId: null, runId: null, agentApiKeyId: null }
-      : null;
-  if (!actor) return;
   const allowLegacyAgentTurn = !split && comment?.authorType === "agent" &&
     Boolean(comment.authorAgentId) && actor.actorType === "agent" && actor.agentId === comment.authorAgentId &&
     comment.authorAgentId !== row.issue.assigneeAgentId &&
@@ -176,16 +209,13 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
   // the same reason is not sent here instead.
   if (!await providerInputRedactor(db, { companyId: scope.companyId, issueId: scope.issueId, runId: row.run.id })
     .then(() => true, () => false)) return;
-  const input = automaticSteeringInput({ issue: row.issue, actor, queueId: head.queueId, revision: board.revision,
-    targetRunId: row.run.id, commentId: head.commentId, ...(scope.refused ? { skipCommentIds: scope.refused } : {}) });
+  const input = automaticSteeringInput({ ...target, revision: board.revision, ...(scope.refused ? { skipCommentIds: scope.refused } : {}) });
   const accepted = split
     ? await createAutomaticQueuedCommentSteering(db)(input)
     : await createBoardQueuedCommentSteering(db, {
       requireQueueHead: true, includeAnswersInQueueHead: true, allowLegacyAgentTurn,
       ...(isAnswer ? { automaticAnswer: true as const } : {}),
     })(input);
-  await logActivity(db, { companyId: scope.companyId, ...actor, action: "issue.queued_comment_steered",
-    entityType: "issue", entityId: scope.issueId, details: { commentId: head.commentId, targetRunId: row.run.id,
-      turnId: accepted.turnId, duplicate: accepted.duplicate, automatic: true } });
+  await record(accepted);
   return accepted;
 }

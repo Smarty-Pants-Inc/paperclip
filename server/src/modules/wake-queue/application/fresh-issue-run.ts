@@ -23,6 +23,7 @@ type QueuedRunSeed = {
   contextSnapshot: Record<string, unknown>;
   sessionIdBefore: string | null;
   continuationAttempt: number;
+  runnerProfileJson?: Record<string, unknown>;
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: "transient_failure";
 };
@@ -39,6 +40,7 @@ type DeferredCommentCandidate = {
 };
 
 export type FreshIssueRunStore<Run> = {
+  refuseAutomaticSuccessor(issueId: string, runId: string, reconciliationActionId?: string | null): Promise<boolean>;
   saveReceipt(input: SaveWakeReceipt): Promise<{ id: string } | undefined>;
   readCommentCandidates(input: {
     issueId: string;
@@ -66,6 +68,8 @@ type FreshIssueRunInput = {
   issue: { id: string; assigneeAgentId: string | null; isConversation: boolean };
   durableReceipt?: DurableWakeAdmissionReceipt;
   durableChatReceiptId?: string;
+  /** Keep the person's original request as the run's only primary receipt. */
+  savedPersonId?: string;
   allowRunCoalescing?: boolean;
   executionWaitRequestId?: string;
   queuedCommentInterruptId?: string;
@@ -86,7 +90,11 @@ type FreshIssueRunInput = {
   explicitContinuationRunId: string | null;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
+  reconciledActionId?: string | null;
+  /** Only the exact failed-run or failed-chat Retry validated by admission. */
+  authorizedRetryRunId?: string | null;
   reconciledRestoreRetryCount: number | null;
+  initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
@@ -108,6 +116,16 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
   return async function admitFreshIssueRun(input: FreshIssueRunInput): Promise<Run | undefined> {
     const { receipt, durableReceipt, durableChatReceiptId, executionWaitRequestId, issue, contextSnapshot } = input;
     const { agentId, source, triggerDetail, reason, payload } = receipt;
+    // The assigned-work sweep names its source without inserting a retry
+    // link. Check it under the admission lock before saving or adopting
+    // receipts. A person's input can name a previous run independently.
+    const retryOfRunId = input.reconciledSourceRunId || input.retryOfRunId;
+    const automaticSource = source === "automation" && triggerDetail === "system" && receipt.requestedByActorType === "system"
+      ? readNonEmptyString(contextSnapshot.replacesStalledRunId) ?? readNonEmptyString(contextSnapshot.previousRunId) : null;
+    const predecessor = retryOfRunId ?? (isUuidLike(automaticSource) ? automaticSource : null);
+    const explicitRetry = !input.reconciledSourceRunId && input.authorizedRetryRunId === predecessor;
+    if (predecessor && !explicitRetry &&
+        await store.refuseAutomaticSuccessor(issue.id, predecessor, input.reconciledActionId)) return undefined;
 
     // Only a verified reassignment can bring a previous executor's saved comments.
     const interruptedRunId = readNonEmptyString(contextSnapshot.interruptedRunId);
@@ -145,18 +163,32 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
-    const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
+    const savedId = input.savedPersonId;
+    if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
+    if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
+    const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake))));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
-    if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
-    const primary = promotedPrimary ?? await store.saveReceipt({
-      kind: "insert",
-      seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt,
-    });
+    const primary = promotedPrimary ?? await store.saveReceipt(savedId
+      ? { kind: "promote", wakeId: savedId, agentId, payload }
+      : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
     if (!primary) return undefined;
-    const adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
+    // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
+    // not become A, A, B: the last instruction selects the active user. Leave other
+    // receipts in their dispatch slots, including a person's reordered chat queue.
+    if (!issue.isConversation && adopted.length > 1 && store.orderCommentIds) {
+      const handbacks = adopted.filter(wake => wake.idempotencyKey?.startsWith("continuous-unanswered:") &&
+        parseObject(parseObject(wake.payload).executionWait).savedAtPauseStop === true);
+      if (handbacks.length > 1) {
+        const ids = new Set(handbacks.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+        const ordered = await store.orderCommentIds(issue.id, [...ids]);
+        let index = 0;
+        adoptedCommentIds = [...new Set(adoptedCommentIds)].map(id => ids.has(id) ? ordered[index++]! : id);
+      }
+    }
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
@@ -179,7 +211,10 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
 
     await store.notifyRunMilestones(issue.id);
-    const responsibleUserId = await input.resolveResponsibleUserId();
+    const [responsibleUserId, sessionIdBefore] = await Promise.all([
+      input.resolveResponsibleUserId(),
+      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
+    ]);
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
@@ -190,10 +225,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       triggerDetail,
       responsibleUserId,
       wakeupRequestId: primary.id,
-      retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
+      retryOfRunId,
       contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
-      sessionIdBefore: input.explicitContinuationRunId ? null : await input.resolveSessionIdBefore(),
+      sessionIdBefore,
       continuationAttempt: input.continuationAttempt,
+      ...(input.initialRunnerProfileJson ? { runnerProfileJson: input.initialRunnerProfileJson } : {}),
       ...(input.reconciledRestoreRetryCount !== null ? {
         scheduledRetryAttempt: input.reconciledRestoreRetryCount,
         scheduledRetryReason: "transient_failure",

@@ -1,13 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
-import { desc, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, assets, cases, companies, createDb, documentRevisions, documents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issueDocuments, issues, issueThreadInteractions } from "@paperclipai/db";
-import { caseFactsFingerprint, type CaseExecutionContext } from "../case-context.js";
+import { agentWakeupRequests, agents, assets, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { buildPaperclipWakePayload } from "../heartbeat/run-preparation.js";
-import { buildPaperclipTaskMarkdown } from "../heartbeat/task-markdown.js";
+import { documentAnnotationService } from "../document-annotations.js";
+import { documentService } from "../documents.js";
+import { issueService } from "../issues.js";
+import { buildPlanReviewContext } from "../plan-review-context.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { REDACTED_EVENT_VALUE } from "../../redaction.js";
+import { buildNativeModelEnvelope } from "../../vendor/paperclip-runner/index.js";
+import { buildPaperclipWakePayload, createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
+import { buildPaperclipTaskMarkdown } from "../heartbeat/task-markdown.js";
 import { nativeAssignmentDigest, nativeAssignmentDigestToRecord, nativeRunSubmittedTurn, previousNativeTurn } from "../heartbeat/runtime-selection.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
@@ -35,9 +41,9 @@ describe("the opening of a kept native session's next turn", () => {
     await database?.cleanup();
   });
 
-  async function task() {
+  async function task(workMode: "standard" | "planning" = "standard") {
     const issueId = randomUUID();
-    const [issue] = await db.insert(issues).values({ id: issueId, companyId, title: "Bridge", description: "Keep the bridge running.",
+    const [issue] = await db.insert(issues).values({ id: issueId, companyId, workMode, title: "Bridge", description: "Keep the bridge running.",
       status: "in_progress", priority: "medium", assigneeAgentId: agentId }).returning();
     return issue!;
   }
@@ -45,29 +51,24 @@ describe("the opening of a kept native session's next turn", () => {
   /** The native input of the kept session's next turn, from the wake the server builds for this context. */
   async function nextTurn(issue: Awaited<ReturnType<typeof task>>, contextSnapshot: Record<string, unknown>,
     newMessages: Array<{ id: string; body: string; authorType?: string; authorId?: string; createdByRunId?: string | null }>,
-    extraWake: Record<string, unknown> = {}, cases: { previous: CaseExecutionContext; current: CaseExecutionContext } | null = null) {
+    extraWake: Record<string, unknown> = {}) {
     const messages = newMessages.map(message => ({ id: message.id, body: message.body, authorType: message.authorType ?? "user",
       authorId: message.authorId ?? owner, createdByRunId: message.createdByRunId ?? null, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), deleted: false }));
-    // On this line the wake input takes the continuation run preparation built from the run's context snapshot.
-    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: { issueId: issue.id, ...contextSnapshot,
-      executionContinuation: { version: 1, objective: "Keep the bridge running.", messages,
-        resumeDelta: { baseRunId: previousRunId, messages } } } });
+    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: { issueId: issue.id, ...contextSnapshot },
+      executionContinuationPromise: Promise.resolve({ version: 1, objective: "Keep the bridge running.", messages,
+        resumeDelta: { baseRunId: previousRunId, messages } }) });
     const taskShape = { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" };
-    const shared = {
-      companyId, agentId, issue: taskShape, taskPrompt: FULL_HISTORY,
+    const input = buildNativeExecutionInput({
+      companyId, runId, agentId, issue: taskShape,
+      taskPrompt: FULL_HISTORY,
+      resumedSession: true,
+      previousTurn: { runId: previousRunId, task: taskShape },
+      wakePayload: { ...(wake as Record<string, unknown>), ...extraWake },
       workspace: { id: runId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId,
-      provider: "codex" as const,
+      provider: "codex",
       completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
         contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
       runtimeContext: nativeRuntimeContextFixture(),
-    };
-    // A workflow case's kept session: the previous run's opening carried the case it was handed.
-    const previousInput = cases ? buildNativeExecutionInput({ ...shared, runId: previousRunId, caseContext: cases.previous }) : null;
-    const input = buildNativeExecutionInput({
-      ...shared, runId, resumedSession: true,
-      ...(cases ? { caseContext: cases.current } : {}),
-      previousTurn: { runId: previousRunId, task: taskShape, ...(previousInput ? { nativeExecutionInput: previousInput } : {}) },
-      wakePayload: { ...(wake as Record<string, unknown>), ...extraWake },
     });
     return { wake: wake as Record<string, unknown>, input };
   }
@@ -92,28 +93,6 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.continuationPrompt).toContain("END_OF_LONG_COMMENT");
     expect(input.continuationPrompt).not.toContain("FULL_BOUNDED_TASK_HISTORY");
     recordOpening("long comment", input);
-  }, 60_000);
-
-  it("opens a workflow case's hand-over with the compact continuation when the wake input cut its comment", async () => {
-    const issue = await task();
-    const caseContext = (handoffId: string, instructions: string, phase: string): CaseExecutionContext => {
-      const facts = { summary: "Bridge case", fields: {}, documents: [], relatedTasks: [], workProducts: [] };
-      return { id: "case", identifier: "KPT-C1", title: issue.title, phase, handoffVersion: phase === "triage" ? 1 : 2,
-        taskId: issue.id, issueStatusVersion: 1, factsSha256: caseFactsFingerprint(facts), data: JSON.stringify(facts),
-        incomingHandoff: { id: handoffId, commentId: handoffId, fromAgentId: "sender", fromAgentName: "Sender", instructions },
-        omitted: false, readPath: "/api/cases/case" };
-    };
-    const body = `Hand-over: ${"x".repeat(5_000)} END_OF_HANDOVER_COMMENT`;
-    const [comment] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner, body }).returning();
-    const { wake, input } = await nextTurn(issue, { wakeReason: "case_handoff", wakeCommentIds: [comment!.id] },
-      [{ id: comment!.id, body }], {},
-      { previous: caseContext("handoff-1", "TRIAGE_INSTRUCTIONS", "triage"), current: caseContext(comment!.id, "VERIFY_INSTRUCTIONS", "verification") });
-    expect(wake.fallbackFetchNeeded).toBe(true);
-    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
-    expect(input.continuationPrompt).toContain("END_OF_HANDOVER_COMMENT");
-    expect(input.continuationPrompt).toContain("VERIFY_INSTRUCTIONS");
-    expect(input.continuationPrompt).not.toContain("FULL_BOUNDED_TASK_HISTORY");
-    recordOpening("case hand-over, long comment", input);
   }, 60_000);
 
   it("opens with the compact continuation carrying a monitor-due wake's own framing", async () => {
@@ -214,9 +193,8 @@ describe("the opening of a kept native session's next turn", () => {
         runId: turnRunId, summary: null, exposeLowTrustRaw: false, onNativeReadState: state => { readState = state; } });
       if (previousRunId) deltas.push((envelope.resumeDelta?.messages ?? []).map(message => message.id));
       // The opening this run submits, and its receipt of what it carried whole (as runtime selection records it).
-      // On this line the wake input takes the continuation run preparation stored in the run's context snapshot.
-      const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId: turnRunId,
-        contextSnapshot: { ...context, executionContinuation: envelope } });
+      const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId: turnRunId, contextSnapshot: context,
+        executionContinuationPromise: Promise.resolve(envelope) });
       let receipt: { delivered: Record<string, string>; bootstrap: Record<string, string> } = { delivered: {}, bootstrap: {} };
       const taskShape = { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" };
       const built = buildNativeExecutionInput({ companyId, runId: turnRunId, agentId, issue: taskShape, taskPrompt: "Keep the bridge running.",
@@ -401,9 +379,8 @@ describe("the opening of a kept native session's next turn", () => {
         previousContextRunId: previousRun!.id, nativeSessionId: sessionId, nativeProviderSessionId: providerSessionId, runId,
         summary: null, exposeLowTrustRaw: false }), resumeDelta }
       : { version: 1, objective: "Keep the bridge running.", messages: [], resumeDelta };
-    // On this line the wake input takes the continuation run preparation stored in the run's context snapshot.
-    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId,
-      contextSnapshot: { ...monitorContext, executionContinuation: envelope } });
+    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: monitorContext,
+      executionContinuationPromise: Promise.resolve(envelope as never) });
     const wakeContinuation = (wake as { executionContinuation?: { humanResponses?: unknown; interactionOutcomes?: unknown } }).executionContinuation;
     const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
       assignmentDigest: nativeAssignmentDigest({ brief: briefSha(currentBrief), sections: "", wakeIssue: (wake as { issue?: unknown }).issue,
@@ -467,119 +444,186 @@ describe("the opening of a kept native session's next turn", () => {
     expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
   }, 60_000);
 
-  // A workflow case's kept session on the real path: the case row, the task's plan document, task-context's brief and
-  // case projection for each run, and runtime selection's digest. The case projection delivers case changes (facts,
-  // hand-overs, phase); the rest of the brief (the plan among it) is the digest's, as for any task.
-  async function caseTask() {
-    const issue = await task();
-    const [caseRow] = await db.insert(cases).values({ companyId, workIssueId: issue.id, phase: "triage", handoffVersion: 1,
-      caseNumber: Math.floor(Math.random() * 1_000_000), identifier: `KPT-C${randomUUID().slice(0, 6)}`, caseType: "bridge",
-      title: "Bridge case", summary: "Keep the bridge running", status: "in_progress" }).returning();
-    const [document] = await db.insert(documents).values({ companyId, title: "Plan", format: "markdown",
-      latestBody: "Plan\n\nAcceptance criteria: publish the report on Friday" } as never).returning();
-    await db.insert(issueDocuments).values({ companyId, issueId: issue.id, documentId: document!.id, key: "plan" } as never);
-    return { issue, caseId: caseRow!.id, planDocumentId: document!.id };
-  }
-  async function writePlan(documentId: string, body: string) {
-    const [current] = await db.select({ count: documentRevisions.revisionNumber }).from(documentRevisions)
-      .where(eq(documentRevisions.documentId, documentId)).orderBy(desc(documentRevisions.revisionNumber)).limit(1);
-    const [revision] = await db.insert(documentRevisions).values({ companyId, documentId, revisionNumber: (current?.count ?? 0) + 1,
-      body } as never).returning();
-    await db.update(documents).set({ latestRevisionId: revision!.id, latestBody: body } as never).where(eq(documents.id, documentId));
-  }
-  /** Runs of a case task over one kept session, each prepared by task-context, then a monitor wake's native input. */
-  async function caseRunsThenMonitor(issue: Awaited<ReturnType<typeof task>>,
-    runs: Array<{ before?: () => Promise<void>; control?: boolean }>, beforeMonitor: () => Promise<void>) {
+  // Comment and monitor wakes on one native session. Pin planning input after the brief, as in runtime selection.
+  async function keptTaskSession(workMode: "standard" | "planning" = "standard") {
+    const issue = await task(workMode);
     const sessionId = randomUUID(), providerSessionId = randomUUID();
-    const prepare = async (turnRunId: string, context: Record<string, unknown>) => {
-      const [row] = await db.select().from(issues).where(eq(issues.id, issue.id));
-      await db.insert(heartbeatRuns).values({ id: turnRunId, companyId, agentId, status: "running", runtimeMode: "native",
-        nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation",
-        createdAt: new Date(), contextSnapshot: context });
-      const prepared = { ...context };
-      await prepareHeartbeatTaskContext(db, { run: { id: turnRunId }, agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
-        task: { issueRef: { id: row!.id, identifier: row!.identifier, title: row!.title, status: row!.status, priority: row!.priority,
-          workMode: row!.workMode, conversationAgentId: null, description: row!.description, projectId: null } as never,
-          issueContext: null, context: prepared, taskSession: null },
-        policy: { trustPreset: { kind: "standard" } as never, experimentalInstanceSettings: { enableCases: true } },
-        services: { issuesSvc: { getAncestors: async () => [] } as never, getPinnedSkillTestContext: async () => null } });
-      return prepared as Record<string, unknown> & { paperclipCase?: CaseExecutionContext; paperclipTaskMarkdownAssignment?: string };
+    const preparation = createHeartbeatRunPreparation(db);
+    const docs = documentService(db), annotations = documentAnnotationService(db);
+    const actor = { actorType: "user" as const, actorId: owner, userId: owner };
+    const writePlan = (body = "Publish the report on Friday.", baseRevisionId?: string | null) =>
+      docs.upsertIssueDocument({ issueId: issue.id, key: "plan", title: "Plan", format: "markdown", body, baseRevisionId, createdByUserId: owner });
+    const openThread = async () => {
+      const { document } = await writePlan();
+      return annotations.createThread(issue.id, "plan", {
+        baseRevisionId: document.latestRevisionId!, baseRevisionNumber: document.latestRevisionNumber,
+        selector: { quote: { exact: "Publish", prefix: "", suffix: " the report on Friday." },
+          position: { normalizedStart: 0, normalizedEnd: 7, markdownStart: 0, markdownEnd: 7 } },
+        body: "Check the figures before release.",
+      }, actor);
     };
-    const brief = { id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description, workMode: "standard" };
-    const inputFor = (turnRunId: string, prepared: Awaited<ReturnType<typeof prepare>>, extra: Partial<Parameters<typeof buildNativeExecutionInput>[0]> = {}) =>
-      buildNativeExecutionInput({ companyId, runId: turnRunId, agentId, issue: brief, taskPrompt: prepared.paperclipTaskMarkdownAssignment ?? "",
-        caseContext: prepared.paperclipCase ?? null,
-        workspace: { id: turnRunId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null }, normalizedSessionId: sessionId,
+    let lastRunId: string | null = null;
+    async function turn(body?: string, beforePin?: () => Promise<unknown>) {
+      const [comment] = body ? await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner, body }).returning() : [];
+      const id = randomUUID();
+      const context: Record<string, unknown> = comment
+        ? { issueId: issue.id, wakeReason: "issue_commented", wakeCommentIds: [comment.id] }
+        : { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" };
+      const [run] = await db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "running", runtimeMode: "native",
+        nativeIssueId: issue.id, issueId: issue.id, nativeSessionId: sessionId, invocationSource: "automation", contextSnapshot: context }).returning();
+      const issueContext = await preparation.getIssueExecutionContext(companyId, issue.id);
+      const { paperclipWakePayload: wake } = await prepareHeartbeatTaskContext(db, {
+        run: run!, agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+        task: { issueRef: issue, issueContext, context, taskSession: lastRunId
+          ? { lastRunId, sessionParamsJson: { sessionId }, sessionDisplayId: providerSessionId } : null },
+        policy: { trustPreset: { kind: "standard" }, experimentalInstanceSettings: {} },
+        services: { issuesSvc: issueService(db), getPinnedSkillTestContext: preparation.getPinnedSkillTestContext },
+      });
+      const digest = nativeAssignmentDigest({ brief: context.paperclipTaskBriefSha256, sections: "", wakeIssue: wake?.issue });
+      const prior = lastRunId && await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id,
+        normalizedSessionId: sessionId, currentRunId: id, beforeCreatedAt: run!.createdAt });
+      const previousTurn = prior ? previousNativeTurn(prior, { issueId: issue.id, currentExternalChat: false,
+        assignmentDigest: digest, previousSubmitted: await nativeRunSubmittedTurn(db, prior) }) : null;
+      await beforePin?.();
+      const plan = workMode === "planning" ? await docs.getIssueDocumentByKey(issue.id, "plan") : null;
+      const markdown = plan?.body ?? "";
+      const receipt: Record<string, Record<string, string>> = {};
+      const input = buildNativeExecutionInput({ companyId, runId: id, agentId, issue, normalizedSessionId: sessionId,
+        taskPrompt: String(context.paperclipTaskMarkdownAssignment), wakePayload: context.paperclipWake, resumedSession: !!lastRunId, previousTurn,
+        onDeliveredContinuationMessages: (_prompt, delivered, bootstrap) => {
+          receipt.nativeDeliveredContinuationMessages = delivered;
+          receipt.nativeBootstrapDeliveredContinuationMessages = bootstrap;
+        },
+        planningContext: workMode === "planning" ? { documentId: plan?.id ?? null, baseRevisionId: plan?.latestRevisionId ?? null,
+          baseRevisionNumber: plan?.latestRevisionNumber ?? 0, markdown, sha256: createHash("sha256").update(markdown).digest("hex"),
+          reviewContext: { ...await buildPlanReviewContext({ db, companyId, issueId: issue.id, issueWorkMode: workMode }) } } : null,
+        workspace: { id, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
         provider: "codex", runtimeContext: nativeRuntimeContextFixture(),
         completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
           contract: { revision: "1", objective: "Keep the bridge running.", criteria: [{ id: "objective", requirement: "Answer the wake" }] } },
-        ...extra });
-    const digestOf = async (turnRunId: string, prepared: Awaited<ReturnType<typeof prepare>>) => nativeAssignmentDigest({
-      brief: prepared.paperclipTaskBriefSha256, sections: "",
-      wakeIssue: (await buildPaperclipWakePayload({ db, companyId, agentId, runId: turnRunId, contextSnapshot: prepared }) as { issue?: unknown }).issue });
-    let previous: { run: { runnerProfileJson: unknown }; submitted: boolean } | null = null;
-    for (const run of runs) {
-      await run.before?.();
-      const turnRunId = randomUUID();
-      const context = run.control ? { issueId: issue.id, wakeReason: "context_compaction", contextCompactionRequestId: randomUUID() }
-        : { issueId: issue.id, wakeReason: "issue_commented" };
-      const prepared = await prepare(turnRunId, context);
-      const recorded = nativeAssignmentDigestToRecord({ context, previous, assignmentDigest: await digestOf(turnRunId, prepared) });
-      const [saved] = await db.update(heartbeatRuns).set({ status: "succeeded", contextSnapshot: prepared,
-        runnerProfileJson: { nativeExecutionInput: inputFor(turnRunId, prepared), nativeDeliveredAssignmentDigest: recorded,
-          sessionCheckpoint: { sessionId: providerSessionId, providerSessionId } } }).where(eq(heartbeatRuns.id, turnRunId)).returning();
-      await db.insert(heartbeatRunEvents).values(["turn.started", "turn.accepted"].map((eventType, seq) =>
-        ({ companyId, agentId, runId: turnRunId, seq: seq + 1, eventType })));
-      previous = { run: saved!, submitted: await nativeRunSubmittedTurn(db, saved!) };
-      await new Promise(resolve => setTimeout(resolve, 5));
+      });
+      await db.update(heartbeatRuns).set({ status: "succeeded", contextSnapshot: context, runnerProfileJson: {
+        ...receipt, nativeExecutionInput: input, nativeDeliveredAssignmentDigest: digest, sessionCheckpoint: { sessionId, providerSessionId },
+      } }).where(eq(heartbeatRuns.id, id));
+      await db.insert(heartbeatRunEvents).values([
+        { companyId, agentId, runId: id, seq: 1, eventType: lastRunId ? "session.resumed" : "session.started",
+          payload: { prpEvent: { payload: { providerSessionId } } } },
+        { companyId, agentId, runId: id, seq: 2, eventType: "turn.accepted" },
+      ]);
+      lastRunId = id;
+      return { input, wake, previousTurn, digest, context };
     }
-    await beforeMonitor();
-    const runId = randomUUID();
-    const prepared = await prepare(runId, { issueId: issue.id, wakeReason: "issue_monitor_due", source: "issue.monitor" });
-    const previousRun = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: issue.id, normalizedSessionId: sessionId,
-      currentRunId: runId, beforeCreatedAt: new Date() });
-    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: { ...prepared,
-      executionContinuation: { version: 1, objective: "Keep the bridge running.", messages: [],
-        resumeDelta: { baseRunId: previousRun!.id, messages: [] } } } });
-    const previousTurn = previousNativeTurn(previousRun!, { issueId: issue.id, currentExternalChat: false,
-      assignmentDigest: await digestOf(runId, prepared), previousSubmitted: await nativeRunSubmittedTurn(db, previousRun!) });
-    expect(prepared.paperclipCase, "the case task-context projects").toMatchObject({ phase: expect.any(String) });
-    return inputFor(runId, prepared, { resumedSession: true, previousTurn, wakePayload: wake });
+    return { issue, turn, writePlan, openThread,
+      addNotes: () => docs.upsertIssueDocument({ issueId: issue.id, key: "notes", format: "markdown", body: "The east span is closed." }),
+      resolve: (id: string) => annotations.updateThread(issue.id, "plan", id, { status: "resolved" }, actor) };
   }
 
-  it.each([false, true])("keeps the full framing for a case run's monitor wake after its plan changed (Compact now between: %s)", async (control) => {
-    const { issue, planDocumentId } = await caseTask();
-    await writePlan(planDocumentId, "Plan\n\nAcceptance criteria: publish the report on Friday");
-    const edit = () => writePlan(planDocumentId, "Plan\n\nAcceptance criteria: draft only, do not publish");
-    const input = await caseRunsThenMonitor(issue, control ? [{}, { before: edit, control: true }] : [{}], control ? async () => {} : edit);
-    expect(input.continuationPrompt ?? null, "the full framing").toBeNull();
-    expect(input.task.prompt).toContain("draft only, do not publish");
+  it("updates and clears other live tasks on compact turns without repeating a long assignment", async () => {
+    const session = await keptTaskSession();
+    const other = await task();
+    const hold = async () => {
+      const id = randomUUID();
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId: other.id, nativeIssueId: other.id,
+        status: "running", runtimeMode: "native", invocationSource: "automation" });
+      await db.update(issues).set({ executionRunId: id }).where(eq(issues.id, other.id));
+      return id;
+    };
+    await db.insert(issueComments).values(Array.from({ length: 80 }, (_, i) => ({ companyId, issueId: session.issue.id,
+      authorType: "user" as const, authorUserId: owner, body: `Earlier post ${i}: ${"x".repeat(320)}` })));
+    const opening = await session.turn();
+    expect(opening.input.task.prompt).toContain("Earlier post 0:");
+    const first = await hold();
+    const busy = await session.turn();
+    expect(busy.input.task.prompt).toContain(other.id); // The full bootstrap still lists the held task.
+    expect(busy.context.paperclipPromptSectionsBeyondTask).toContain("tasksHeldByOtherRuns");
+    expect(busy.input.continuationPrompt, "a new sibling run must not invalidate the brief").toEqual(expect.any(String));
+    expect(busy.digest).toBe(opening.digest);
+    const unchanged = await session.turn();
+    for (const turn of [unchanged, busy]) {
+      const submitted = buildNativeModelEnvelope(turn.input, { resumedSession: true });
+      if (!("events" in submitted)) throw new Error("Expected a compact monitor turn");
+      const notice = JSON.parse(submitted.events).tasksHeldByOtherRuns;
+      expect(notice.advisory).toContain(other.id);
+      expect(notice.advisory).toContain("read the task again");
+      expect(submitted.events).not.toContain(first);
+    }
+
+    // Replace just the holder. Its task identifier is a synthetic registered value: the compact advisory must be masked too.
+    await createRunSecretRedactionRegistry(db).register(companyId, busy.input.binding.runId, other.id);
+    const second = await hold();
+    const changed = await session.turn(`Short request ${"z".repeat(5_000)} END_OF_REQUEST`);
+    expect(changed.wake?.fallbackFetchNeeded).toBe(true);
+    expect(changed.digest).toBe(opening.digest);
+    const envelope = buildNativeModelEnvelope(changed.input, { resumedSession: true });
+    if (!("events" in envelope)) throw new Error("Expected a compact turn after the other run changed");
+    const events = JSON.parse(envelope.events);
+    expect(events.messages).toMatchObject([{ body: expect.stringContaining("END_OF_REQUEST") }]);
+    expect(envelope.events).not.toContain(second);
+    expect(events.tasksHeldByOtherRuns.advisory).toContain(REDACTED_EVENT_VALUE);
+    expect(envelope.events).not.toContain(other.id);
+    expect(envelope.events).not.toContain(first);
+    expect(envelope.events).not.toContain("Earlier post 0:");
+
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, other.id));
+    const cleared = await session.turn();
+    expect(cleared.digest).toBe(opening.digest);
+    expect(JSON.parse(cleared.input.continuationPrompt!).tasksHeldByOtherRuns).toEqual({ state: "cleared" });
+    expect(cleared.input.continuationPrompt).not.toContain(second);
+
+    await session.writePlan("Revised assignment: do not publish.");
+    const edited = await session.turn();
+    expect(edited.input.continuationPrompt ?? null).toBeNull();
+    expect(edited.input.task.prompt).toContain("Revised assignment: do not publish.");
   }, 60_000);
 
-  it("opens a case run compact when only the case's phase changed, and carries the change", async () => {
-    const { issue, caseId, planDocumentId } = await caseTask();
-    await writePlan(planDocumentId, "Plan\n\nAcceptance criteria: publish the report on Friday");
-    const input = await caseRunsThenMonitor(issue, [{}], async () => {
-      await db.update(cases).set({ phase: "verification", handoffVersion: 2 }).where(eq(cases.id, caseId));
+  it("keeps a comment compact with an unchanged Plan and another document without feedback", async () => {
+    const session = await keptTaskSession();
+    await session.writePlan();
+    await session.addNotes();
+    await session.turn("Read the Plan.");
+    const { input, wake } = await session.turn("Short follow-up on the bridge.");
+    expect(wake?.planReviewContext?.totals.openThreadCount).toBe(0);
+    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
+    expect(JSON.parse(input.continuationPrompt!).messages).toMatchObject([{ body: "Short follow-up on the bridge." }]);
+  }, 60_000);
+
+  it("keeps the full framing when a person edits the Plan between comment wakes", async () => {
+    const session = await keptTaskSession();
+    const { document } = await session.writePlan();
+    await session.turn("Read the Plan.");
+    await session.writePlan("Draft only, do not publish.", document.latestRevisionId);
+    const { input } = await session.turn("Read it again.");
+    expect(input.continuationPrompt ?? null).toBeNull();
+    expect(input.task.prompt).toContain("Draft only, do not publish.");
+  }, 60_000);
+
+  it("shows an open Plan thread in full, then reports zero after resolution without a revision", async () => {
+    const session = await keptTaskSession();
+    const thread = await session.openThread();
+    await session.turn("Read the Plan.");
+    const open = await session.turn("Review my annotation.");
+    expect(open.input.continuationPrompt ?? null).toBeNull();
+    expect(open.input.task.prompt).toContain(thread.id);
+    await session.resolve(thread.id);
+    const { input, wake } = await session.turn("Short follow-up on the bridge.");
+    expect(wake?.planReviewContext?.latestRevisionId).toBe(open.wake?.planReviewContext?.latestRevisionId);
+    expect(input.continuationPrompt).toEqual(expect.any(String));
+    expect(JSON.parse(input.continuationPrompt!).reviewState).toMatchObject({
+      plan: { latestRevisionId: open.wake?.planReviewContext?.latestRevisionId, openThreadCount: 0 },
     });
-    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
-    expect(JSON.parse(input.continuationPrompt!).workflowCase).toMatchObject({ phase: "verification" });
   }, 60_000);
 
-  // A case's document list can become incomplete without any fact changing (a 21st document sorts after the 20 the
-  // case shows): the compact turn still tells the session that the list is now incomplete.
-  it("tells a kept case session that its document list became incomplete with unchanged facts", async () => {
-    const issue = await task();
-    const facts = { summary: "Bridge case", fields: {}, documents: [], relatedTasks: [], workProducts: [] };
-    const caseContext = (omitted: boolean): CaseExecutionContext => ({ id: "case", identifier: "KPT-C1", title: issue.title,
-      phase: "triage", handoffVersion: 1, taskId: issue.id, issueStatusVersion: 1, factsSha256: caseFactsFingerprint(facts),
-      data: JSON.stringify(facts), incomingHandoff: null, omitted, readPath: "/api/cases/case" } as unknown as CaseExecutionContext);
-    const [comment] = await db.insert(issueComments).values({ companyId, issueId: issue.id, authorType: "user", authorUserId: owner,
-      body: "Short follow-up." }).returning();
-    const { input } = await nextTurn(issue, { wakeReason: "issue_commented", wakeCommentIds: [comment!.id] },
-      [{ id: comment!.id, body: "Short follow-up." }], {}, { previous: caseContext(false), current: caseContext(true) });
-    expect(input.continuationPrompt, "the compact continuation").toEqual(expect.any(String));
-    expect(JSON.parse(input.continuationPrompt!).workflowCase).toMatchObject({ omitted: true });
+  it.each([false, true])("shows a Plan pinned after brief preparation on a planning turn (existing Plan: %s)", async existing => {
+    const session = await keptTaskSession("planning");
+    const prior = existing ? (await session.writePlan()).document : null;
+    await session.turn("Prepare the proposal.");
+    const markdown = "Draft only, do not publish.";
+    const { input, previousTurn } = await session.turn("Short follow-up.", () => session.writePlan(markdown, prior?.latestRevisionId));
+    expect(previousTurn, "the earlier brief still matches").not.toBeNull();
+    expect(input.task.prompt).not.toContain(markdown);
+    expect(buildNativeModelEnvelope(input, { resumedSession: true })).toMatchObject({
+      executionMode: "plan", planningContext: { baseRevisionNumber: existing ? 2 : 1, markdown },
+    });
   }, 60_000);
 
   // A person's decision between two turns (a rejected confirmation, which under the default policy wakes no one) is

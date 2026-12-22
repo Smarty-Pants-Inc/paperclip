@@ -1,6 +1,6 @@
 import { connectionActorUserId } from "../actor.js";
 import type { ActorInfo } from "../types.js";
-import { isPluginAppSlug, isRemoteMcpConnectorMethod } from "@paperclipai/shared";
+import { isGoogleWorkspaceUnifiedSlug, isPluginAppSlug, isRemoteMcpConnectorMethod } from "@paperclipai/shared";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { issueThreadInteractions, toolConnectionInstalls, toolConnections, toolProfiles } from "@paperclipai/db";
@@ -8,6 +8,7 @@ import type { ConnectToolAppResult, FinishToolApp, ToolCatalogEntry } from "@pap
 
 import type { FinishConnectionSetup } from "../catalog/contracts.js";
 import { hasAgentAccessConfiguredMarker } from "../connection-access-boundary.js";
+import { NEW_WRITE_TOOL_REASON } from "../catalog/new-write-tool.fork.js";
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
@@ -85,7 +86,7 @@ export function createOAuthCatalogCompletion(db: Db, finishGalleryAppConnection:
     // company install is always an explicit operator choice.
     const preserveEmptyInstalls = Boolean(existingAppProfile)
       || isPluginAppSlug(input.connection.config.sourceTemplateKey)
-      || input.connection.config.sourceTemplateKey === "google-workspace"
+      || isGoogleWorkspaceUnifiedSlug(input.connection.config.sourceTemplateKey)
       || isRemoteMcpConnectorMethod(
         input.connection.config.sourceTemplateKey,
         input.connection.config.connectionMethodKey,
@@ -105,10 +106,12 @@ export function createOAuthCatalogCompletion(db: Db, finishGalleryAppConnection:
           )
         : [],
     );
+    // A managed setup activates what it held, because no person reviews it one tool at a time. A new write tool that a refresh found on
+    // a retained catalog is not part of that setup: nobody has seen it, so it stays quarantined for a person's review.
     const enabledCatalog = input.catalog.filter(
       (entry) =>
         entry.status === "active" ||
-        (input.activateQuarantined === true && entry.status === "quarantined"),
+        (input.activateQuarantined === true && entry.status === "quarantined" && entry.quarantineReason !== NEW_WRITE_TOOL_REASON),
     );
     const finished = await finishGalleryAppConnection(
       input.connection.companyId,

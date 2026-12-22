@@ -5,6 +5,8 @@ import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-n
 import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { chatConversations, chatEndpoints, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { latestHeartbeatRunIdByContextOrNativeSubquery } from "./heartbeat-run-issue-lookup.js";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 export type ExternalConversationSettlementScope = { companyId: string; issueId?: string; runId?: string };
 
@@ -43,8 +45,7 @@ async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: str
     finishedAt: heartbeatRuns.finishedAt, scheduledRetryAt: heartbeatRuns.scheduledRetryAt, livenessState: heartbeatRuns.livenessState,
     runtimeMode: heartbeatRuns.runtimeMode, resultJson: heartbeatRuns.resultJson, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, companyId),
-      sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId', ${heartbeatRuns.nativeIssueId}::text) = ${issueId}`))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      sql`${heartbeatRuns.id} = (${latestHeartbeatRunIdByContextOrNativeSubquery(companyId, issueId)})`));
   if (!run || run.status !== "succeeded" || run.agentId !== issue.assigneeAgentId ||
     !run.finishedAt ||
     run.scheduledRetryAt || ["plan_only", "empty_response"].includes(run.livenessState ?? "")) return null;
@@ -69,6 +70,7 @@ async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: str
         and p.state = 'published' and p.provider_message_id is not null
         and response.created_by_run_id = ${run.id} and response.author_agent_id = ${run.agentId}
         and response.deleted_at is null
+        and coalesce(response.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
         and response.created_at >= (select original.created_at from issue_comments original
           where original.company_id = ${companyId} and original.id = ${wake.id})
         and response.metadata->>'authorizationReason' = 'allow_chat_run_presentation')
@@ -84,7 +86,11 @@ async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: str
       and (newer.created_at, newer.id) > (select original.created_at, original.id from issue_comments original
         where original.company_id = ${companyId} and original.id = ${wake.id}))
     and not exists (select 1 from heartbeat_runs r where r.company_id = ${companyId}
-      and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId', r.native_issue_id::text) = ${issueId}
+      and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = ${issueId}
+      and r.status in ('queued', 'running', 'scheduled_retry'))
+    and not exists (select 1 from heartbeat_runs r where r.company_id = ${companyId}
+      and r.native_issue_id is not null and r.native_issue_id = ${issueId}::uuid
+      and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') is null
       and r.status in ('queued', 'running', 'scheduled_retry'))
     and not exists (select 1 from agent_wakeup_requests w where w.company_id = ${companyId}
       and coalesce(w.payload->>'issueId', w.payload->>'taskId', w.payload->'_paperclipWakeContext'->>'issueId') = ${issueId}

@@ -1,6 +1,7 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
-import { and, eq, gt, isNull, lte, sql, type SQL } from "drizzle-orm";
-import { controllerLeaseDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { canonicalExecutionUuid } from "./execution-identity.js";
+import { and, eq, gt, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
+import { controllerLeaseDb, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import type { LegacyControllerLeaseLossCause, LegacyControllerLeaseLossTiming } from "./run-cancellation.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -172,6 +173,17 @@ export async function liveLegacyControllerExpiresAt(db: Db, run: Run): Promise<D
   return owner?.expiresAt ?? null;
 }
 
+/** Whether this controller (its boot) still holds a running legacy run's controller lease, by the database clock. */
+export async function legacyControllerLeaseHeldByThisController(db: Pick<Db, "select">, run: { companyId: string; runId: string }): Promise<boolean> {
+  const [held] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.runId),
+    eq(heartbeatRuns.status, "running"), ne(heartbeatRuns.runtimeMode, "native"),
+    eq(heartbeatRuns.controllerBootId, currentControllerBootId()),
+    gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`),
+  )).limit(1);
+  return Boolean(held);
+}
+
 export async function hasLiveLegacyController(db: Db, run: Run): Promise<boolean> {
   return (await liveLegacyControllerExpiresAt(db, run)) !== null;
 }
@@ -287,6 +299,33 @@ export async function legacyControllerProvenGone(
  * orphan reaper recovers it.
  */
 export const LEGACY_LIVE_OWNER_SETTLE_GRACE_MS = 5 * 60_000;
+export const LEGACY_PREPARATION_WAIT = "preparation_settling";
+
+/** Stop aborts the execution signal before the preparer's cleanup finishes.
+ * Its watcher can still attest to cleanup, never to dispatch. Cap the lease
+ * at the live owner's settling grace from cancellation, not from each tick. */
+async function renewPreparationCleanup(db: Db, run: Run, statementTimeoutMs: number) {
+  const limit = sql`r.finished_at + ${LEGACY_LIVE_OWNER_SETTLE_GRACE_MS} * interval '1 millisecond'`;
+  await controllerLeaseDb(db).transaction(async tx => {
+    await tx.execute(sql`select set_config('statement_timeout', ${`${statementTimeoutMs}ms`}, true)`);
+    await tx.execute(sql`
+      with candidate as (
+        select id from ${heartbeatRuns} where company_id = ${run.companyId} and id = ${run.id} for no key update skip locked
+      )
+      update ${heartbeatRuns} r set controller_lease_expires_at = least(
+        clock_timestamp() + ${LEGACY_CONTROLLER_LEASE_MS} * interval '1 millisecond', ${limit})
+      from candidate c where r.id = c.id and r.controller_boot_id = ${legacyControllerBootId}
+        and r.runtime_mode = 'legacy' and r.status = 'cancelled' and r.execution_stage = 'preparing'
+        and r.controller_lease_expires_at > clock_timestamp() and r.controller_lease_expires_at < ${limit}
+        and r.result_json#>'{startupCancellation,beforeNativeSelection}' = 'true'::jsonb
+        and r.result_json#>>'{executionCancellation,state}' is distinct from 'acknowledged'
+        and r.result_json->'executionRecovery' is null
+        and exists (select 1 from ${issueRecoveryActions} a where a.company_id = r.company_id
+          and a.source_issue_id = ${canonicalExecutionUuid(sql`r.context_snapshot->>'issueId'`)}
+          and a.status = 'active' and a.owner_type = 'system' and a.evidence->>'runId' = r.id::text
+          and a.evidence->>'adapterRecovery' = ${LEGACY_PREPARATION_WAIT})`);
+  });
+}
 
 /**
  * The boot id of a run's legacy controller whose lease has not expired yet but
@@ -450,8 +489,15 @@ export function watchLegacyControllerLease(
   };
   const tick = () => {
     if (pending || stopped) return;
+    // A hung preparer may never call stop(). Don't poll after even the last
+    // possible cleanup extension; the database enforces the earlier exact cap.
+    if (controller.signal.aborted && Date.now() >= deadlineDueAt + LEGACY_LIVE_OWNER_SETTLE_GRACE_MS) {
+      clearInterval(timer);
+      return;
+    }
     pending = true;
-    void assertOwned().catch(() => lost("renewal_error")).finally(() => { pending = false; });
+    const renewal = controller.signal.aborted ? renewPreparationCleanup(db, run, renewalStatementTimeoutMs) : assertOwned();
+    void renewal.catch(() => lost("renewal_error")).finally(() => { pending = false; });
   };
   const timer = setInterval(tick, LEGACY_CONTROLLER_RENEW_MS);
   timer.unref();

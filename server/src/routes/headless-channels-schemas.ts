@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   and,
   asc,
@@ -100,6 +101,7 @@ import {
   resolveProjectReference,
   serializeCommentView,
   touchChannelsLastActivity,
+  tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
@@ -210,6 +212,22 @@ function isRestrictedBoardKeyRequest(req: Request): boolean {
   );
 }
 
+/**
+ * The canonical comment route takes a UUID as the request id. A client that
+ * sends a readable id keeps its retry safety: the id is carried over as a UUID
+ * derived from it, so the same id always names the same saved comment.
+ */
+function canonicalClientRequestId(readableId: string): string {
+  const bytes = createHash("sha256")
+    .update(`issue-comment-client-request-id:${readableId}`)
+    .digest()
+    .subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function headlessChannelsSchemasRoutes(
   db: Db,
   opts?: {
@@ -225,12 +243,23 @@ export function headlessChannelsSchemasRoutes(
     "/companies/:companyId/channels",
     async (req: Request, res: Response) => {
       const companyId = req.params.companyId as string;
+      const prefix =
+        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
+      const fastActor = tryResolveFastBoardReadActor(req, companyId, {
+        deploymentMode,
+        requiredAction: "read",
+      });
+      if (fastActor) {
+        const items = await listChannels(db, companyId, fastActor, prefix, {
+          verifyCompanyExists: true,
+        });
+        res.json({ items });
+        return;
+      }
       const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
         requiredAction: "read",
       });
-      const prefix =
-        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
       const items = await listChannels(db, companyId, actor, prefix);
       res.json({ items });
     },
@@ -549,10 +578,6 @@ export function headlessChannelsSchemasRoutes(
         req.body && typeof req.body === "object"
           ? (req.body as Record<string, unknown>)
           : {};
-      const hasNonUuidClientRequestId =
-        typeof b.clientRequestId === "string" &&
-        b.clientRequestId.trim().length > 0 &&
-        !isUuidLike(b.clientRequestId.trim());
       const hasHeadlessBody =
         b.labels !== undefined ||
         b.blocks !== undefined ||
@@ -561,8 +586,7 @@ export function headlessChannelsSchemasRoutes(
         b.afterCommentId !== undefined ||
         b.internal !== undefined ||
         b.idempotencyKey !== undefined ||
-        (b.text !== undefined && b.body === undefined) ||
-        hasNonUuidClientRequestId;
+        (b.text !== undefined && b.body === undefined);
       const hasCanonicalOnlyBody =
         b.kvLabels !== undefined ||
         b.schemaBlocks !== undefined ||
@@ -578,6 +602,20 @@ export function headlessChannelsSchemasRoutes(
       const hasProfileHeader = Boolean(req.header("x-paperclip-actor-profile"));
       const isExplicitHeadless = hasHeadlessBody || hasProfileHeader;
 
+      // The route is chosen by what the request asks for, never by the shape of
+      // its request id. A comment that goes to the canonical route is judged
+      // there, including whom it wakes, so a readable id is handed over as a UUID.
+      const handToCanonicalRoute = () => {
+        if (
+          typeof b.clientRequestId === "string" &&
+          b.clientRequestId.trim().length > 0 &&
+          !isUuidLike(b.clientRequestId.trim())
+        ) {
+          b.clientRequestId = canonicalClientRequestId(b.clientRequestId.trim());
+        }
+        next();
+      };
+
       let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
         targetIssue = await resolveIssueCommentTarget(
@@ -585,7 +623,7 @@ export function headlessChannelsSchemasRoutes(
           req.params.id as string,
         );
       } catch {
-        next();
+        handToCanonicalRoute();
         return;
       }
 
@@ -595,7 +633,7 @@ export function headlessChannelsSchemasRoutes(
           (!hasCanonicalOnlyBody && targetIssue.channelId !== null));
       const isRestrictedKey = isRestrictedBoardKeyRequest(req);
       if (!isHeadless && !isRestrictedKey) {
-        next();
+        handToCanonicalRoute();
         return;
       }
 
@@ -611,7 +649,7 @@ export function headlessChannelsSchemasRoutes(
         actor,
       );
       if (!isHeadless) {
-        next();
+        handToCanonicalRoute();
         return;
       }
 

@@ -21,7 +21,17 @@ setting and the run's registered secret values.
 
 An event never uses a read that began before the event was queued. An event that
 arrives while a read is in flight starts a new set. A set is also replaced after
-250 ms or 100 events, so a large queue or slow per-event work cannot extend it. A failed read is not shared;
+250 ms or 100 events, so a large queue or slow per-event work cannot extend it.
+(Fork: the fork drops the 250 ms age limit and keeps the 100-event limit and the
+rule above. With a slow database the first read of a set took longer than 250 ms,
+so each set expired before a second event could use it: every event read its
+permissions again (about 4 reads per frame), the database slowed further, and open
+pages fell behind until the connection was closed for its backlog. In a measured
+run of 20 signed-in pages and 100 run events a second, with a single database
+connection standing in for a slow database, the 250 ms limit delivered about 5,200
+of 60,000 frames and closed all 20 pages. Without it, all 60,000 frames arrived,
+with a 95th-percentile lag of about 1 s, no page was closed, and the pages made
+about 0.8 reads per frame.) A failed read is not shared;
 the next event reads again. The set is discarded when the queue empties, so
 decrypted secret values are not retained by an idle connection. For signed-in
 session sockets outside privacy shadow mode, each authorization pass uses a fresh
@@ -30,7 +40,8 @@ the company and transcript gates. Task-bound frames use the same single-query
 task check as the live run list. A revocation still applies to the first event
 published after it. Events that were already queued when access was revoked can
 still be delivered until their set is replaced: at most 100 events or 250 ms of
-output produced before the revocation.
+output produced before the revocation. (Fork: at most 100 events queued before the
+revocation, with no time limit.)
 
 The open pages of one signed-in person can also share one event's reads, so an
 isolated event can cost one set of permission reads for all of that person's
@@ -196,15 +207,44 @@ sending both for 15 seconds without announcing departure, surviving servers
 request catch-up on their next five-second check, even if no event follows the
 loss.
 
-PostgreSQL notifications are not a durable replay log. After a missed batch,
-listener reconnect, publisher loss, or full delivery queue, the existing socket
-recovery path asks browsers to catch up from authorized reads. Enable this mode
-only with a trusted database: roles that can listen on the database can see
+PostgreSQL notifications are not a durable replay log. A publisher discards its
+backlog at 4,000 events or 1 MiB. Log chunks, tool progress, last-output times
+and plain `assistant` or `item.delta` rows alone do not require a workspace
+refresh. As before, no recovery path restores a lost transcript chunk to an
+open live view. Zero gaps does not mean nothing was lost. A later history
+read can still show output that was saved.
+
+A native `prpEvent` can reveal the run's runtime mode. The first event a tab
+sees for an issue and run triggers a context usage read. Both count as state,
+even for text deltas. So do plugin activations, connection and startup receipts,
+and all other run event types. A lost state change queues a gap for its company.
+Subsequent overflows retain the unpublished gap. A publisher reports the loss
+with counts and sizes, not event contents. Older receivers treat a scoped gap
+as an unknown packet and recover broadly. Legacy gaps, unrepresentable scopes,
+missing batches, listener reconnects, publisher loss and receiver backlog still
+request broad recovery from authorized reads. Enable this mode only with a
+trusted database: roles that can listen on the database can see
 inline notification payloads. Server logs never carry them: transport failures
 log only a PostgreSQL or driver error code, and work-signal debugging of these
 topics reports item counts and bytes, not items.
 
 ## Verification
+
+### Cross-process queue overflow
+
+Regression setup: use three publishers and one API receiver on one disposable
+PostgreSQL database. Open a visible primary chat without a plan or live run in
+one company and a second visible chat in another. Publish only log events for
+the first company. Each publisher sends eight 8 KiB chunks every 250 ms. For
+70 seconds, change the first publisher's interval to 30 ms, then restore it.
+Count the gap entries, WebSocket resyncs and plan GETs on both pages. The
+original run on `a3abff9e26` produced 67 gaps and refreshed both companies,
+although neither lost a state change. No socket reconnect was needed.
+
+The PostgreSQL integration check crosses the same limit in one burst. It also
+loses a comment notification before two consecutive overflows and checks that
+only its company refreshes. A gap from a publisher that does not identify the
+lost companies must still refresh every subscriber.
 
 The delivery tests cover legacy compatibility, authorization/redaction, revoked
 access, interest changes during authorization, item and byte bounds, and the

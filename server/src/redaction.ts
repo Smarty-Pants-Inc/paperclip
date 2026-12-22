@@ -419,46 +419,17 @@ const ESCAPED_JSON_SECRET_FIELD_TEXT_RE = new RegExp(
   String.raw`((?:\\")?${SECRET_FIELD_NAME_START}${SECRET_FIELD_NAME_PATTERN}(?:\\")?\s*:\s*(?:\\"))[^\\\r\n]+((?:\\"))`,
   "gi",
 );
-const SECRET_TEXT_HINTS = [
-  "api",
-  "key",
-  "token",
-  "auth",
-  "bearer",
-  "secret",
-  "pass",
-  "credential",
-  "jwt",
-  "private",
-  "cookie",
-  "connectionstring",
-  "sk-",
-  "sk_live_",
-  "sk_test_",
-  "rk_live_",
-  "rk_test_",
-  "ghp_",
-  "gho_",
-  "ghu_",
-  "ghs_",
-  "ghr_",
-  "github_pat_",
-  "xoxb-",
-  "xoxp-",
-  "xoxa-",
-  "xoxr-",
-  "xoxs-",
-  "akia",
-  "asia",
-  "aiza",
-  "glpat-",
-] as const;
+const SECRET_TEXT_WORD_OR_TOKEN_HINT_RE =
+  /api|key|token|auth|bearer|secret|pass|credential|jwt|private|cookie|connectionstring|sk-|(?:sk|rk)_(?:live|test)_|(?:gh[pousr]|github_pat)_|xox[baprs]-|akia|asia|aiza|glpat-/i;
+const AUTHORIZATION_WORD_HINT_RE = /authorization/i;
+const BEARER_WORD_HINT_RE = /bearer/i;
+const AUTHORIZATION_WORD_RE = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*Authorization[A-Za-z0-9_-]*\b/gi;
+const BEARER_WORD_RE = /\bBearer\b/gi;
 export const REDACTED_EVENT_VALUE = "***REDACTED***";
 
 function maybeContainsSecretText(input: string) {
-  const lower = input.toLowerCase();
   return (
-    SECRET_TEXT_HINTS.some((hint) => lower.includes(hint)) ||
+    SECRET_TEXT_WORD_OR_TOKEN_HINT_RE.test(input) ||
     input.includes(".")
   );
 }
@@ -719,14 +690,12 @@ function authorizationCredentialRange(
 }
 
 function redactAuthorizationCredentials(input: string): string {
-  // Include compound diagnostic labels such as proxyAuthorization while the
-  // value parser still requires a Basic/Bearer scheme before redacting.
-  const authorizationWord = /(?<![A-Za-z0-9_-])[A-Za-z0-9_-]*Authorization[A-Za-z0-9_-]*\b/gi;
+  AUTHORIZATION_WORD_RE.lastIndex = 0;
   const parts: string[] = [];
   let copiedThrough = 0;
   let match: RegExpExecArray | null;
 
-  while ((match = authorizationWord.exec(input)) !== null) {
+  while ((match = AUTHORIZATION_WORD_RE.exec(input)) !== null) {
     const range = authorizationCredentialRange(
       input,
       match.index + match[0].length,
@@ -734,7 +703,7 @@ function redactAuthorizationCredentials(input: string): string {
     if (!range || range.start < copiedThrough) continue;
     parts.push(input.slice(copiedThrough, range.start), range.replacement);
     copiedThrough = range.end;
-    authorizationWord.lastIndex = range.end;
+    AUTHORIZATION_WORD_RE.lastIndex = range.end;
   }
 
   if (copiedThrough === 0) return input;
@@ -743,12 +712,12 @@ function redactAuthorizationCredentials(input: string): string {
 }
 
 function redactStandaloneBearerCredentials(input: string): string {
-  const bearerWord = /\bBearer\b/gi;
+  BEARER_WORD_RE.lastIndex = 0;
   const parts: string[] = [];
   let copiedThrough = 0;
   let match: RegExpExecArray | null;
 
-  while ((match = bearerWord.exec(input)) !== null) {
+  while ((match = BEARER_WORD_RE.exec(input)) !== null) {
     const wordEnd = match.index + match[0].length;
     const credentialStart = inlineWhitespaceEnd(input, wordEnd);
     if (
@@ -784,13 +753,11 @@ function redactStandaloneBearerCredentials(input: string): string {
     }
 
     const candidate = input.slice(credentialStart, end);
-    // Preserve known authentication terms after bearer, unless explicitly quoted.
-    // Named Authorization fields are already handled independently above.
     if (/^(?:tokens?|authentication|authorization|credentials?|schemes?|flows?)[.,;:!?]?$/i.test(candidate)) continue;
     if (credentialStart < copiedThrough) continue;
     parts.push(input.slice(copiedThrough, credentialStart), replacement);
     copiedThrough = end;
-    bearerWord.lastIndex = end;
+    BEARER_WORD_RE.lastIndex = end;
   }
 
   if (copiedThrough === 0) return input;
@@ -1474,6 +1441,30 @@ function redactCredentialShapes(input: string): string {
       masked(value) ? whole : `${head}${REDACTED_EVENT_VALUE}${tail}`);
 }
 
+function redactSensitiveTextCore(input: string): string {
+  let result = input;
+  if (AUTHORIZATION_WORD_HINT_RE.test(result)) {
+    result = redactAuthorizationCredentials(result);
+  }
+  if (BEARER_WORD_HINT_RE.test(result)) {
+    result = redactStandaloneBearerCredentials(result);
+  }
+  if (result.includes(":")) {
+    if (result.includes('"') || result.includes("'")) {
+      result = result.replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`);
+    }
+    if (result.includes('\\"')) {
+      result = result.replace(
+        ESCAPED_JSON_SECRET_FIELD_TEXT_RE,
+        `$1${REDACTED_EVENT_VALUE}$2`,
+      );
+    }
+  }
+  return redactCommandText(result, REDACTED_EVENT_VALUE, {
+    preserveTransferCapabilities: false,
+  });
+}
+
 export function redactSensitiveText(
   input: string,
   options?: RedactionOptions,
@@ -1482,16 +1473,7 @@ export function redactSensitiveText(
   const preserveTransferCapabilities =
     options?.preserveTransferCapabilities === true;
   if (!preserveTransferCapabilities) {
-    return redactCredentialShapes(redactCommandText(
-      redactStandaloneBearerCredentials(redactAuthorizationCredentials(input))
-        .replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`)
-        .replace(
-          ESCAPED_JSON_SECRET_FIELD_TEXT_RE,
-          `$1${REDACTED_EVENT_VALUE}$2`,
-        ),
-      REDACTED_EVENT_VALUE,
-      { preserveTransferCapabilities: false },
-    ));
+    return redactCredentialShapes(redactSensitiveTextCore(input));
   }
   const structured = protectStructuredTransferCapabilitiesInText(
     input,
@@ -1502,16 +1484,7 @@ export function redactSensitiveText(
     structured.text,
     containsStandaloneSecretToken,
   );
-  const redacted = redactCommandText(
-    redactStandaloneBearerCredentials(redactAuthorizationCredentials(urls.text))
-      .replace(JSON_SECRET_FIELD_TEXT_RE, `$1${REDACTED_EVENT_VALUE}$2`)
-      .replace(
-        ESCAPED_JSON_SECRET_FIELD_TEXT_RE,
-        `$1${REDACTED_EVENT_VALUE}$2`,
-      ),
-    REDACTED_EVENT_VALUE,
-    { preserveTransferCapabilities: false },
-  );
+  const redacted = redactSensitiveTextCore(urls.text);
   return structured.restore(urls.restore(redactCredentialShapes(redacted)));
 }
 

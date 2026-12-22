@@ -43,7 +43,7 @@ export type {
 } from "./application/types.js";
 export { createAutomaticGoalCommentSteering } from "./application/automatic-goal-comment-steering.js";
 export { WakeQueueApplicationError } from "./application/types.js";
-export { hasRetainedExternalChatRetry } from "./domain/context.js";
+export { hasRetainedExternalChatRetry, returnedWakeCardClose } from "./domain/context.js";
 export { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringComment, isAutomaticSteeringWake } from "./domain/policy.js";
 export { closeConversationResetHold, readBoardQueuedComments };
 export { createQueuedCommentSteeringAdapter, registerBoardQueuedCommentSteering } from "./adapters/queued-comment-board-postgres.js";
@@ -134,12 +134,13 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
       return releaseIssue(input);
     },
     async admitIssueWake(
-      { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
+      target: IssueAdmissionTarget,
       // Specialized heartbeat gates and continuation writes still use this locked transaction.
       evaluateHeartbeatPolicy: (tx: IssueAdmissionDbTransaction, admission: LockedIssueAdmission) => Promise<IssueWakeAdmissionOutcome<HeartbeatRun>>,
       effects: IssueWakeAdmissionEffects<HeartbeatRun>,
     ) {
-      const outcome = await admitIssueWake(() => withIssueAdmission({ companyId, issueId, durableChatRequest }, (tx, { lockedIssue, lockIssue, recovery, deferBlockedWake, reader, writer, fresh }) => {
+      const { companyId, issueId } = target;
+      const outcome = await admitIssueWake(() => withIssueAdmission(target, (tx, { lockedIssue, lockIssue, recovery, deferBlockedWake, reader, writer, fresh }) => {
         const admitBusy = createAdmitWakeBehindIssueExecution({ reader, writer, helpers: deps.wakeAdmissionHelpers });
         const admitFresh = createFreshIssueRunAdmission(fresh);
         return evaluateHeartbeatPolicy(tx, {

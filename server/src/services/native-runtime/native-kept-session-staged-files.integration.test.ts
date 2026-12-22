@@ -59,8 +59,8 @@ describe("a kept native session's compact opening and the task's staged files", 
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
 
     const envelope = { version: 1 as const, objective: issue!.description!, messages: [], resumeDelta: { baseRunId: previousRunId, messages: [] } };
-    // On this line the wake input takes the continuation run preparation stored in the run's context snapshot.
-    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: { ...context, executionContinuation: envelope } });
+    const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot: context,
+      executionContinuationPromise: Promise.resolve(envelope as never) });
     const task = { id: issueId, identifier: issue!.identifier, title: issue!.title, description: issue!.description, workMode: "standard" };
     const execution = buildNativeExecutionInput({
       companyId, runId, agentId, issue: task, taskPrompt: "Check the bridge against the screenshot.", resumedSession: true,

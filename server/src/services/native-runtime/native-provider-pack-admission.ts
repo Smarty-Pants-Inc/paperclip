@@ -5,11 +5,13 @@ import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { canonicalProviderPackJson, type ProviderPackIdentity } from "./remote-provider-pack-verification.js";
 import { providerPackProxy, type ProviderPackProxy } from "./provider-pack-compatibility.js";
 import { PI_PACK_ADMISSION_SCHEMA, STOCK_PACK_ADMISSION_SCHEMA, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
+import type { PiPackPredecessor } from "./pi-pack-successor.fork.js";
 import { assertNativeRunnerCheckpointOwner } from "./native-runner-checkpoint.js";
 import { isTransientLockContention, postgresErrorCode } from "../transient-lock-contention.js";
 
 type Selection = {
   admittedRunId: string;
+  predecessor?: PiPackPredecessor;
   companyId: string;
   agentId: string;
   sessionId: string;
@@ -20,7 +22,7 @@ type Selection = {
   sourceRevision: string;
 };
 
-export type NativeProviderPackAdmission = Omit<Selection, "admittedRunId" | "environmentLeaseId" | "proxy"> & ProviderPackProxy & {
+export type NativeProviderPackAdmission = Omit<Selection, "admittedRunId" | "environmentLeaseId" | "proxy" | "predecessor"> & ProviderPackProxy & {
   schema: typeof PI_PACK_ADMISSION_SCHEMA | typeof STOCK_PACK_ADMISSION_SCHEMA;
   stage: "session_admitted";
   authority: "core_verified_selection";
@@ -91,6 +93,7 @@ export function rememberAdmittedNativeProviderPack(session: NativeSession, input
   runnerInstanceId: string;
   environmentLeaseId: string;
   manifest: ProviderPackIdentity;
+  predecessor?: PiPackPredecessor;
 }): boolean {
   const unavailable = () => { admitted.delete(session); return false; };
   if (typeof session.identity !== "function") return unavailable();
@@ -107,6 +110,7 @@ export function rememberAdmittedNativeProviderPack(session: NativeSession, input
     companyId: actual.companyId, agentId: actual.agentId, sessionId: actual.sessionId,
     runnerInstanceId: input.runnerInstanceId, environmentLeaseId: input.environmentLeaseId,
     providerPackDigest: input.manifest.digest, proxy, sourceRevision: revision,
+    ...(input.predecessor ? { predecessor: input.predecessor } : {}),
   };
   return rememberSelection(session, selected);
 }
@@ -157,7 +161,7 @@ export function admittedNativeProviderPack(session: NativeSession, identity: Nat
   const actual = session.identity();
   if (canonicalProviderPackJson(actual) !== canonicalProviderPackJson(identity)
     || actual.companyId !== selected.companyId || actual.agentId !== selected.agentId || actual.sessionId !== selected.sessionId) return null;
-  const { admittedRunId, environmentLeaseId, proxy, sourceRevision, ...identityFields } = selected;
+  const { admittedRunId, environmentLeaseId, proxy, predecessor: _link, sourceRevision, ...identityFields } = selected;
   const schema = "piProxySha256" in proxy ? PI_PACK_ADMISSION_SCHEMA : STOCK_PACK_ADMISSION_SCHEMA;
   return { schema, stage: "session_admitted", authority: "core_verified_selection",
     ...identityFields, ...proxy, sourceRevision, runId: actual.runId, runnerEnvironmentLeaseId: environmentLeaseId,
@@ -236,14 +240,23 @@ async function recordNativeProviderPackAdmissionOnce(db: Db, input: AdmissionInp
       || !["pending", "verified", "unknown"].includes(String(current.state))) return false;
     if (current.state === "unknown") return false;
     const previous = run.profile?.nativeProviderPackAdmission;
+    // Keep the closed receipt schema readable by older controllers. Only the new
+    // admission writes the link, never a later inherited turn or a recovery.
+    const selection = admitted.get(input.session);
+    const link = selection?.admittedRunId === input.identity.runId ? selection.predecessor : undefined;
+    const savedLink = run.profile?.nativeProviderPackAdmissionPredecessor;
+    if (link && (!receipt || link.runId === receipt.runId || link.successorDigest !== receipt.providerPackDigest ||
+        (previous != null && canonicalProviderPackJson(savedLink) !== canonicalProviderPackJson(link)))) return false;
     const unchanged = previous != null && receipt != null
       && canonicalProviderPackJson({ ...(previous as Record<string, unknown>), inheritedFromRunId: null })
         === canonicalProviderPackJson({ ...receipt, inheritedFromRunId: null });
+    if (savedLink != null && !unchanged) return false;
     const superseded = previous != null && !unchanged && receipt != null && current.state === "pending"
       && receipt.inheritedFromRunId === undefined && run.profile?.nativeProviderArtifacts == null;
     const verified = receipt != null && (previous == null ? current.state === "pending" : unchanged || superseded);
     if (verified && current.state === "verified") return true;
     const patch = { ...(verified && (previous == null || superseded) ? { nativeProviderPackAdmission: receipt } : {}),
+      ...(verified && previous == null && link ? { nativeProviderPackAdmissionPredecessor: link } : {}),
       ...(run.profile?.nativeProviderPackAdmissionRecovery != null ? { nativeProviderPackAdmissionRecovery: null } : {}),
       nativeProviderPackAdmissionState: { ...nativeProviderPackAdmissionPending(input.admissionEpoch), state: verified ? "verified" : "unknown" } };
     const saved = await tx.update(heartbeatRuns).set({

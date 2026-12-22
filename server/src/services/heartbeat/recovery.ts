@@ -1,8 +1,10 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
-import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./run-terminal-statuses.js";
-import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
+import { ACTIVE_RUN_STALE_THRESHOLD_MS, RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../run-activity-clock.js";
+import { isRunHandedOffForShutdown, admittedRunCallsSettled, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
+import { readWarmCloseOwed, WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral, wakeStoppingAgentLifecycle } from "../environment-lease-release-deferral.js";
 import { readNativeStartupCleanup, readNativeStartupContext } from "../native-runtime/native-startup-cleanup.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
@@ -41,7 +43,6 @@ import {
   settleStopOnlyCleanup,
 } from "../sandbox-stop-and-retain.js";
 import { discoverSettledNativeRunProcesses, inspectSettledNativeRunProcess, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordNativeLocalProcessStopInTransaction, retryPendingSettledNativeRunProcesses } from "../native-local-process-stop.js";
-import { pendingCaseHandoffForRun } from "./case-handoff-lifecycle.js";
 import { portableTaskPreparationLeaseId } from "../plugin-task-ownership.js";
 import { retireInheritedRemoteRunnerIdentity } from "../native-runtime/native-inherited-runner-retry.js";
 import {
@@ -190,6 +191,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   timerClaimWasFirstHeartbeat: HeartbeatRetries["timerClaimWasFirstHeartbeat"];
   executeRun: (runId: string, options?: {
     nativeLeaseOwner?: string;
+    nativeResumeClaim?: { leaseOwner: string; attempt: number };
     nativeRestartRecovery?: NativeRestartRecoveryClaim;
     portablePreparationLeaseId?: string;
     onNativeExecutionLeaseAcquired?: () => Promise<void>;
@@ -680,17 +682,22 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       });
     }
 
-    const nativeRunIds = activeRuns
+    const nativeOwners = activeRuns
       .filter(
         ({ run, adapterType }) =>
           adapterType === "paperclip_runner" &&
           isNativeSessionId(run.nativeSessionId),
       )
-      .map(({ run }) => run.id);
+      .map(({ run }) => ({ companyId: run.companyId, runId: run.id }));
+    const nativeRunIds = nativeOwners.map(owner => owner.runId);
     abort?.throwIfAborted();
     for (const runId of nativeRunIds) markHandedOffByThisController(runId);
     const detachedNativeSessions =
       await detachNativeSessionsForRestart(nativeRunIds);
+    // Admitted calls of these runs finish (bounded) before their leases are released to the next server.
+    if (!await admittedRunCallsSettled(nativeOwners)) {
+      logger.warn({ runIds: nativeRunIds }, "admitted calls of handed-over native runs did not finish within their bound; releasing the runs");
+    }
 
     logger.info(
       {
@@ -1277,6 +1284,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     markHandedOffByThisController(run.id);
     const detachStartedAt = performance.now();
     await detachNativeSessionsForRestart([run.id]);
+    // A call of this run admitted before the hand-over may still be served here: the lease is released only once
+    // it has finished (bounded), so the next controller never takes the run while this one still serves it.
+    if (!await admittedRunCallsSettled([{ companyId: run.companyId, runId: run.id }])) {
+      logger.warn({ runId: run.id }, "an admitted call of a handed-over native run did not finish within its bound; releasing the run");
+    }
     if (timing) timing.detachMs = Math.round(performance.now() - detachStartedAt);
     const recoveryHistoryEntry = JSON.stringify({
       at: now.toISOString(),
@@ -1715,15 +1727,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     return claimed.length > 0;
   }
 
-  // Defer a pending_cleanup lease whose provider plugin is not ready this tick.
-  // The sweep reads one page of the oldest rows, ordered by `updatedAt`. A lease
-  // that the sweep only skips keeps its old `updatedAt`, so it stays the oldest
-  // and refills the page on every tick. That starves a newer lease whose
-  // provider is ready. The defer bumps `updatedAt` to now, so the unavailable
-  // lease moves to the back of the queue and a ready lease takes its page slot.
-  // The defer never writes the attempt count, so a long provider outage never
-  // consumes a finite retry. The status guard keeps the write on a lease that is
-  // still pending_cleanup.
   /** A pausing or terminating agent waits for its runs' sandboxes. Once the sweep
    * settled the last lease of a run, wake that agent's stop to look again now,
    * as the run's own release does, not after its retry backoff. */
@@ -1737,11 +1740,24 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     if (!unsettled) await db.transaction(tx => wakeStoppingAgentLifecycle(tx as unknown as Db, run.agentId));
   }
 
-  async function deferPendingCleanupLease(leaseId: string): Promise<void> {
+  // The sweep reads one page of the lowest-attempt, oldest rows. A lease that
+  // the sweep only skips keeps its old `updatedAt` and zero attempts, so it
+  // would refill the page on every tick and starve ready leases behind it. The
+  // defer bumps `updatedAt` to now and, when `deferMs > 0`, sets a future
+  // `pendingCleanupRetryAfterMs` deadline so `pendingCleanupRetryDueSql`
+  // excludes the deferred lease until the cooldown elapses — letting ready
+  // higher-attempt leases take page slots without consuming a finite retry.
+  async function deferPendingCleanupLease(leaseId: string, deferMs = 0): Promise<void> {
     const now = new Date();
+    const retryAfterMs = deferMs > 0 ? now.getTime() + Math.min(deferMs, 30 * 60_000) : null;
     await db
       .update(environmentLeases)
-      .set({ updatedAt: now })
+      .set(retryAfterMs !== null
+        ? {
+            updatedAt: now,
+            metadata: sql`jsonb_set(${pendingCleanupMetadataObjectSql()}, '{pendingCleanupRetryAfterMs}', to_jsonb(${retryAfterMs}::bigint), true)`,
+          }
+        : { updatedAt: now })
       .where(
         and(
           eq(environmentLeases.id, leaseId),
@@ -1788,7 +1804,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
     if (!run || !HEARTBEAT_RUN_TERMINAL_STATUSES.some(status => status === run.status)) return false;
-    if (!deferral && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
+    // A cancelled preparation can still be legacy: it never entered native dispatch.
+    const borrowedClose = readWarmCloseOwed(lease)?.borrowedCloseBootId;
+    if (!deferral && !borrowedClose && !(run.runtimeMode === "native" && run.status === "cancelled")) return false;
     const [owner] = await db.select({ leaseOwner: nativeRunFinalizations.leaseOwner, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
     const heldUntil = Math.max(run.controllerLeaseExpiresAt?.getTime() ?? 0,
@@ -1799,12 +1817,16 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     }
     await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
       status: run.status, failureReason: run.error ?? undefined,
-      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : "destroy" });
+      providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : "destroy" });
     const [after] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
       .from(environmentLeases).where(eq(environmentLeases.id, lease.id));
     if (after?.status !== "active") return true;
     const next = readLeaseReleaseDeferral(after.metadata);
     if (next) onDeferredDeadline?.(Date.parse(next.retryAt));
+    const owed = readWarmCloseOwed({ id: lease.id, metadata: after.metadata });
+    if (owed?.borrowedCloseBootId && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()) {
+      onDeferredDeadline?.(Math.min(Date.now() + 30_000, Date.parse(owed.since) + WARM_CLOSE_HOLD_MS));
+    }
     return false;
   }
 
@@ -1844,7 +1866,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .from(environmentLeases)
       .leftJoin(heartbeatRuns, eq(environmentLeases.heartbeatRunId, heartbeatRuns.id))
       .where(and(
-        eq(environmentLeases.status, "active"),
+        sql`${environmentLeases.status} = 'active'`,
         opts.companyId ? eq(environmentLeases.companyId, opts.companyId) : undefined,
         opts.leaseId ? eq(environmentLeases.id, opts.leaseId) : undefined,
         after ? gt(environmentLeases.id, after) : undefined,
@@ -1891,7 +1913,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .select({ lease: environmentLeases })
       .from(environmentLeases)
       .where(and(
-        eq(environmentLeases.status, "active"),
+        sql`${environmentLeases.status} = 'active'`,
         opts.companyId ? eq(environmentLeases.companyId, opts.companyId) : undefined,
         opts.leaseId ? eq(environmentLeases.id, opts.leaseId) : undefined,
         isNull(environmentLeases.heartbeatRunId),
@@ -2010,7 +2032,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .from(environmentLeases)
       .where(
         and(
-          eq(environmentLeases.status, "pending_cleanup"),
+          sql`${environmentLeases.status} = 'pending_cleanup'`,
           opts?.explicitRetry ? eq(environmentLeases.companyId, opts.explicitRetry.companyId) : undefined,
           opts?.explicitRetry ? eq(environmentLeases.heartbeatRunId, opts.explicitRetry.runId) : undefined,
           opts?.environmentRetry ? eq(environmentLeases.environmentId, opts.environmentRetry.environmentId) : undefined,
@@ -2018,9 +2040,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           backoffMs > 0 ? or(lte(environmentLeases.updatedAt, cutoff), recoveredCleanupFirstAttemptSql()) : undefined,
         ),
       )
-      .orderBy(asc(environmentLeases.updatedAt))
+      .orderBy(asc(pendingCleanupAttemptsSql()), asc(environmentLeases.updatedAt))
       .limit(opts?.environmentRetry ? ENVIRONMENT_CLEANUP_RETRY_LIMIT : PENDING_CLEANUP_SWEEP_PAGE_SIZE);
 
+    const deferMs = backoffMs > 0 ? Math.min(backoffMs, 30 * 60_000) : 0;
     let destroyed = 0;
     let capped = 0;
     let swept = 0;
@@ -2029,11 +2052,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       if (pendingCleanupAttemptsInFlight.has(row.id)) return;
       if (!hasStopOnlyCleanup(row) && await parkAbandonedWorkspaceFilesLease(db, row, ["pending_cleanup"])) return;
       if (!hasStopOnlyCleanup(row) && await nativeWorkspaceExportPendingForLease(db, row)) {
-        await deferPendingCleanupLease(row.id);
+        await deferPendingCleanupLease(row.id, deferMs);
         return;
       }
       if (!(await allowLegacyShutdownWorkspaceCleanup(db, row))) {
-        await deferPendingCleanupLease(row.id);
+        await deferPendingCleanupLease(row.id, deferMs);
         return;
       }
       const metadata = { ...(row.metadata ?? {}) } as Record<string, unknown>;
@@ -2082,11 +2105,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           })
         : true;
       if (!workerReady) {
-        // Move the unavailable lease to the back of the sweep queue. Otherwise
-        // the oldest unavailable rows refill the page on every tick and starve a
-        // newer lease that has a ready provider. The defer bumps `updatedAt`
-        // only, so it consumes no finite retry attempt.
-        await deferPendingCleanupLease(row.id);
+        // Defer the unavailable lease past the current cooldown so it does not
+        // refill every sweep page ahead of ready higher-attempt leases. This
+        // consumes no finite retry attempt.
+        await deferPendingCleanupLease(row.id, deferMs);
         return;
       }
 
@@ -2232,7 +2254,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         await (async () => {
           await acknowledgeRemoteStop(lease.heartbeatRunId!, lease.companyId);
           const run = await getRun(lease.heartbeatRunId!);
-          if (run) await resumeRemoteStopComments(run);
+          if (run) {
+            await resumeRemoteStopComments(run);
+            await startNextQueuedRunForAgent(run.agentId);
+          }
         })().catch(() => logger.warn({ leaseId: lease.id }, "could not reconsider messages after cleanup retry"));
         await wakeStoppingAgentAfterSweep(lease.heartbeatRunId, lease.companyId).catch(() =>
           logger.warn({ leaseId: lease.id }, "could not wake the agent's stop after its sandbox cleanup"));
@@ -2579,6 +2604,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             dispatch: (claim) => {
               const execution = executeRun(claim.runId, {
                 nativeLeaseOwner: claim.leaseOwner,
+                nativeResumeClaim: { leaseOwner: claim.leaseOwner, attempt: claim.attempt },
               }).catch((error) => {
                 logger.error(
                   { err: error, runId: claim.runId },
@@ -2684,7 +2710,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     staleThresholdMs?: number; resumedRunIds?: Set<string>;
   } = {}) {
     const now = new Date();
-    const staleThresholdMs = options.staleThresholdMs ?? 5 * 60_000;
+    // Output moves updated_at at most every RUN_ACTIVITY_TOUCH_INTERVAL_MS (run-activity-clock.ts).
+    const staleThresholdMs = options.staleThresholdMs ?? ACTIVE_RUN_STALE_THRESHOLD_MS;
     const resumedRunIds = options.resumedRunIds ?? new Set<string>();
     // Find all runs stuck in "running" state (queued runs are legitimately waiting; resumeQueuedRuns handles them)
     const activeRuns = await db
@@ -2727,7 +2754,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         || nativeLeaseOwner || activeRunExecutions.has(run.id) || runningProcesses.has(run.id)) continue;
       const owner = readControllerProcess(run.controllerProcess);
       if (!owner || owner.bootId === legacyControllerBootId) continue;
-      const preparingSince = (run.nativePhaseUpdatedAt ?? run.updatedAt).getTime();
+      // updated_at trails the run's output by up to RUN_ACTIVITY_TOUCH_INTERVAL_MS (run-activity-clock.ts).
+      const preparingSince = run.nativePhaseUpdatedAt?.getTime() ?? run.updatedAt.getTime() + RUN_ACTIVITY_TOUCH_INTERVAL_MS;
       const ownerClaimsBy = preparingSince + LEGACY_LIVE_OWNER_SETTLE_GRACE_MS;
       if (now.getTime() >= ownerClaimsBy) continue;
       if ((await proveOwnerGone(preparingControllerOwnerStamp(owner))).verdict !== "alive") continue;
@@ -2957,7 +2985,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         ? await proveRunProcessGone(run, "legacy_run_process") : null;
       // Apply staleness threshold to avoid false positives
       if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
-        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
+        // updated_at trails the run's output by up to RUN_ACTIVITY_TOUCH_INTERVAL_MS (run-activity-clock.ts).
+        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() + RUN_ACTIVITY_TOUCH_INTERVAL_MS : 0;
         if (now.getTime() - refTime < staleThresholdMs) {
           scope.onDeferredDeadline?.(refTime + staleThresholdMs);
           continue;
@@ -3046,7 +3075,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // applies the age guard to that dispatched run.
       if (priorBootSetupExpired && !legacyControllerGone && staleThresholdMs > 0 && (revokedState.executionStage !== "preparing"
         || revokedState.processPid || revokedState.processGroupId)) {
-        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
+        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() + RUN_ACTIVITY_TOUCH_INTERVAL_MS : 0;
         scope.onDeferredDeadline?.(Math.max(refTime + staleThresholdMs, Date.now() + 60_000));
         continue;
       }
@@ -3073,7 +3102,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         && run.controllerBootId !== legacyControllerBootId;
       const conversationContinuationEligible = await runUsedConversationAdapter(db, settledRun);
       const shouldRetry =
-        !await pendingCaseHandoffForRun(db, run.id, run.companyId) &&
         // Process loss spends the durable failure retry budget that
         // enqueueProcessLossRetry schedules against. Checking it here
         // keeps "retrying once" honest and lets an exhausted chain fall

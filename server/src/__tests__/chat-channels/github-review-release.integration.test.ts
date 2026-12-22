@@ -98,9 +98,10 @@ function fakeRepository(appId: number, botLogin: string) {
     if (path === `/contents/.mergify.yml?ref=${policy.tip}`) return json({ sha: policy.blob });
     if (path === "/commits?sha=master&path=.mergify.yml&per_page=100") return json(policy.history.map(item => ({ sha: item })));
     if ((match = /^\/commits\/([0-9a-f]{40})\/check-suites/.exec(path))) return json({ total_count: 3 });
-    if ((match = /^\/commits\/([0-9a-f]{40})\/check-runs\?check_name=([^&]+)/.exec(path))) {
-      const name = decodeURIComponent(match[2]!);
-      return json({ check_runs: runs.filter(run => run.head_sha === match![1] && run.name === name) });
+    // Upstream's custom check names also list a head's checks without a name filter.
+    if ((match = /^\/commits\/([0-9a-f]{40})\/check-runs\?(?:check_name=([^&]+))?/.exec(path))) {
+      const name = match[2] === undefined ? undefined : decodeURIComponent(match[2]);
+      return json({ check_runs: runs.filter(run => run.head_sha === match![1] && (name === undefined || run.name === name)) });
     }
     if (path === "/check-runs" && method === "POST") {
       requests.push({ method, url, name: body.name });

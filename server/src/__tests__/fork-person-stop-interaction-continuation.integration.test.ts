@@ -3,7 +3,9 @@ import { randomUUID as id } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { loadLatestInterruptionRuns } from "../services/task-interruption-loaders.js";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs, issueComments, issueRecoveryActions, issues,
   issueThreadInteractions, type Db,
@@ -16,6 +18,7 @@ import { settleCancelledLegacyPreparation } from "../services/legacy-execution-r
 import { legacyControllerBootId } from "../services/legacy-controller-lease.js";
 import { errorHandler } from "../middleware/index.js";
 import { activityRoutes } from "../routes/activity.js";
+import { activityService } from "../services/activity.js";
 
 let database: EmbeddedPostgresTestDatabase;
 let db: Db;
@@ -26,6 +29,50 @@ beforeAll(async () => {
 afterAll(async () => {
   await db?.$client.end({ timeout: 5 });
   await database?.cleanup();
+});
+
+it("reads turn evidence only for unresolved Stop requests and only once per selected run", async () => {
+  const companyId = id(), agentId = id();
+  await db.insert(companies).values({ id: companyId, name: "Stop evidence", issuePrefix: `S${companyId.slice(0, 6)}` });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer" });
+  const stop = { requestedAt: "2026-01-01T00:00:00Z" };
+  const cases = [
+    { result: null, confirmed: false },
+    { result: {}, confirmed: false },
+    { result: { personStop: { requestedAt: " " } }, confirmed: false },
+    { result: { personStop: { ...stop, pending: [] } }, confirmed: false },
+    { result: { personStop: { ...stop, interrupt: { state: "acknowledged" } } }, confirmed: true },
+    { result: { personStop: stop, personStopAttempts: [{ state: "acknowledged" }] }, confirmed: true },
+    { result: { personStop: stop }, confirmed: true, event: "turn.interrupted" },
+    { result: { personStop: stop }, confirmed: true, event: "item.completed" },
+    { result: { personStop: stop }, confirmed: false, event: "item.completed" },
+  ].map(item => ({ ...item, issueId: id(), runId: id() }));
+  await db.insert(issues).values(cases.map(({ issueId }) => ({ id: issueId, companyId, title: "Review", status: "in_progress" })));
+  await db.insert(runs).values(cases.map(({ issueId, runId, result }) => ({ id: runId, companyId, agentId,
+    nativeIssueId: issueId, runtimeMode: "native", status: "succeeded", resultJson: result })));
+  await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type)
+    select company_id, id, agent_id, n, 'text.delta' from heartbeat_runs cross join generate_series(1, 200) n
+    where company_id = ${companyId}`);
+  for (const { runId, event, confirmed } of cases) {
+    const payload = { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", runId,
+      eventType: event, turnId: "turn", itemId: confirmed ? "turn:stopped" : "wrong:stopped",
+      payload: { kind: "agentMessage", channel: "final", text: "Stopped." } } };
+    await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, protocol_schema_version, payload)
+      values (${companyId}, ${runId}, ${agentId}, 201, ${event ?? "turn.interrupted"}, 1, ${JSON.stringify(payload)}::jsonb)`);
+  }
+  const reader = createDb(database.connectionString, { maxConnections: 1 });
+  try {
+    const { queries, result } = await captureClientQueries(reader, () => loadLatestInterruptionRuns(reader, companyId,
+      cases.map(item => item.issueId)));
+    expect(result).toHaveLength(cases.length);
+    for (const item of cases) expect(result.find(row => row.id === item.runId)?.confirmedPersonStop).toBe(item.confirmed);
+    expect(queries).toHaveLength(1);
+    const plan = await explainGenericPlanTree(reader, queries[0]!);
+    const probes = flattenRawPlan(plan).filter(node => node["Relation Name"] === "heartbeat_run_events" && String(node.Alias).startsWith("stop_ev"));
+    expect(probes.reduce((sum, node) => sum + Number(node["Actual Loops"]), 0)).toBeLessThanOrEqual(3);
+  } finally {
+    await reader.$client.end();
+  }
 });
 
 /** A person answered the agent's question well over the recovery grace ago. A later run R1 of the task took the answer
@@ -224,6 +271,39 @@ describe("a task's runs exclude another task's run that only wrote this task's a
       (await request(app).get(`/api/issues/${issueId}/runs`).expect(200)).body.map((row: { runId: string }) => row.runId);
     expect(await runIds(childId)).toEqual([childRun!.id, olderRun!.id]);
     expect(await runIds(parentId)).toEqual([parentRun!.id]);
+  });
+
+  // The multi-task chat bootstrap reads each task's newest two runs in one statement. Ownership applies before
+  // each limit: a newer parent run must neither show on the child nor push the child's older unbound run out.
+  it("keeps the same ownership in the multi-task read, before its per-task limit", async () => {
+    const companyId = id(), agentId = id(), parentId = id(), childId = id();
+    await db.insert(companies).values({ id: companyId, name: "Swatch", issuePrefix: `S${companyId.slice(0, 5).toUpperCase()}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "idle", adapterType: "process" });
+    await db.insert(issues).values([{ id: parentId, companyId, title: "Swatch work" },
+      { id: childId, companyId, parentId, title: "Review the swatch", status: "backlog" }]);
+    const at = (second: number) => new Date(Date.UTC(2020, 0, 1, 0, 0, second));
+    const [olderRun, childRun, parentRun, nativeParentRun] = await db.insert(runs).values([
+      { companyId, agentId, status: "succeeded", contextSnapshot: {}, createdAt: at(1) },
+      { companyId, agentId, issueId: childId, status: "succeeded", contextSnapshot: { issueId: childId }, createdAt: at(2) },
+      { companyId, agentId, issueId: parentId, status: "succeeded", contextSnapshot: { issueId: parentId }, createdAt: at(3) },
+      // A native run whose own task is the parent is the parent's run, not the child's.
+      { companyId, agentId, issueId: childId, nativeIssueId: parentId, status: "succeeded", contextSnapshot: { issueId: parentId }, createdAt: at(4) },
+    ]).returning();
+    await db.insert(activityLog).values([
+      { companyId, actorType: "agent", actorId: agentId, agentId, runId: olderRun!.id, action: "issue.updated",
+        entityType: "issue", entityId: childId, details: {} },
+      { companyId, actorType: "agent", actorId: agentId, agentId, runId: parentRun!.id, action: "issue.updated",
+        entityType: "issue", entityId: childId, details: { parentId } },
+    ]);
+    const svc = activityService(db);
+    const ids = (rows: ReadonlyArray<{ runId: string }> | undefined) => (rows ?? []).map((row) => row.runId);
+    for (const conversationIssueIds of [undefined, new Set<string>()]) {
+      const byIssue = await svc.runsForIssues(companyId, [childId, parentId], "viewer", 2, { skipLivenessBackfill: true, conversationIssueIds });
+      expect(ids(byIssue.get(childId))).toEqual([childRun!.id, olderRun!.id]);
+      expect(ids(byIssue.get(parentId))).toEqual([nativeParentRun!.id, parentRun!.id]);
+    }
+    // The single-task read agrees.
+    expect(ids(await svc.runsForIssue(companyId, childId, "viewer", 2, undefined, { skipLivenessBackfill: true }))).toEqual([childRun!.id, olderRun!.id]);
   });
 });
 

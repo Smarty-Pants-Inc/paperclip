@@ -5,7 +5,7 @@ import { AGENT_OBSERVABILITY_ENV_KEYS, codexObservabilityToml } from "../agent-o
 import { piProviderConfiguration } from "./pi-provider-config.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironmentKeys } from "../../configured-environment.js";
 import { COPILOT_SYSTEM_INSTRUCTIONS_FILE } from "./copilot-profile.js";
-import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
+import { preparedHarnessHome, preconfiguredHomeEnvironment, preconfiguredIdentityEnvironment, preconfiguredLaunchEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { randomBytes } from "node:crypto";
 import {
   constants,
@@ -33,6 +33,9 @@ import {
 } from "node:path";
 
 import { createSanitizedAcpxSpawnInput } from "./environment.js";
+import { ANTIGRAVITY_CLI_TOKEN_DIR } from "./antigravity-auth.js";
+import { AGY_OS_HOME, AGY_OS_USER, agyAccountHome } from "./agy-sign-in.js";
+import { antigravityUsePaidCredits } from "./antigravity-swarm-route.js";
 import { cursorInstructionBinding } from "./cursor-instructions.js";
 import { CLAUDE_SELF_SCHEDULING_TOOLS, claudePaperclipPermissionRules } from "./permission-policy.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
@@ -352,6 +355,8 @@ export async function prepareAcpxRuntimeSandbox(input: {
   if (input.agent === "pi" && (input.providerPolicy === undefined || typeof input.providerPolicy.readOnly !== "boolean")) {
     throw new Error("Pi admission requires an explicit task execution policy");
   }
+  const agyUser = input.agent === "antigravity" ? input.environment?.[AGY_OS_USER] : undefined;
+  const agyHome = agyUser ? agyAccountHome(agyUser, input.environment?.[AGY_OS_HOME]) : undefined;
   const policy = await validateProviderPolicy(input.providerPolicy, input.agent);
   const expectedRoot = input.binding.runtimeRoot;
   if (resolve(expectedRoot) !== expectedRoot) {
@@ -380,53 +385,55 @@ export async function prepareAcpxRuntimeSandbox(input: {
   );
   if (usesPreconfiguredHome(input.environment)) {
     if (input.agent !== "claude" && input.agent !== "codex") throw new Error("preconfigured_home_unsupported_provider");
-    const homes = preconfiguredHomeEnvironment(input.environment);
+    const preconfiguredEnv = preconfiguredLaunchEnvironment(input.environment, { acpxAgent: input.agent });
     const workspaceRecordPath = join(root, "workspace");
     await writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`);
     const launchEnvironment = {
       ...createSanitizedAcpxSpawnInput(input.environment, input.agent).env,
-      ...homes,
+      ...preconfiguredEnv,
       PAPERCLIP_ACPX_PROFILE: input.agent,
-      PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
-      ...(input.agent === "claude" ? { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: "1" } : {}),
     };
+    const { ACPX_CLAUDE_INCLUDE_USER_SETTINGS: _includeUserSettings, ...persistedPreconfigured } = preconfiguredEnv;
     return {
       root, stateDirectory, workspaceRecordPath,
-      homeDirectory: homes.HOME,
-      configDirectory: homes.XDG_CONFIG_HOME ?? join(homes.HOME, ".config"),
-      dataDirectory: homes.XDG_DATA_HOME ?? join(homes.HOME, ".local/share"),
-      cacheDirectory: homes.XDG_CACHE_HOME ?? join(homes.HOME, ".cache"),
+      homeDirectory: preconfiguredEnv.HOME,
+      configDirectory: preconfiguredEnv.XDG_CONFIG_HOME ?? join(preconfiguredEnv.HOME, ".config"),
+      dataDirectory: preconfiguredEnv.XDG_DATA_HOME ?? join(preconfiguredEnv.HOME, ".local/share"),
+      cacheDirectory: preconfiguredEnv.XDG_CACHE_HOME ?? join(preconfiguredEnv.HOME, ".cache"),
       agentHomeDirectory: input.agent === "claude"
-        ? homes.CLAUDE_CONFIG_DIR ?? join(homes.HOME, ".claude")
-        : homes.CODEX_HOME ?? join(homes.HOME, ".codex"),
+        ? preconfiguredEnv.CLAUDE_CONFIG_DIR ?? join(preconfiguredEnv.HOME, ".claude")
+        : preconfiguredEnv.CODEX_HOME ?? join(preconfiguredEnv.HOME, ".codex"),
       protectedPaths: Object.freeze([...runtimeProtectedPaths, ...policy.protectedPaths]),
       ...(harnessState ? { harnessStateRoot: harnessState.root } : {}),
       launchEnvironment: Object.freeze(launchEnvironment),
-      persistedEnvironment: Object.freeze({ ...homes, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" }),
+      persistedEnvironment: Object.freeze(persistedPreconfigured),
     };
   }
   const preparedHome = preparedHarnessHome(input.environment, input.agent);
-  const homeDirectory = preparedHome ? preconfiguredHomeEnvironment(input.environment).HOME
-    : await ensurePrivateDirectory(join(root, "home"), root);
-  const configDirectory = await ensurePrivateDirectory(
-    join(root, "config"),
-    root,
-  );
-  const dataDirectory = await ensurePrivateDirectory(join(stateRoot, "data"), stateRoot);
-  const cacheDirectory = await ensurePrivateDirectory(
-    join(root, "cache"),
-    root,
-  );
-  const agentHomeDirectory = preparedHome ?? await ensurePrivateDirectory(
-    join(stateRoot, `${input.agent}-home`),
-    stateRoot,
-  );
-  const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
+  const preparedIdentity = preparedHome ? preconfiguredIdentityEnvironment(input.environment) : undefined;
   const workspaceRecordPath = join(root, "workspace");
-  await writePrivateFile(
-    workspaceRecordPath,
-    `${input.binding.workspacePath}\n`,
-  );
+  // Wait for every sibling directory/file operation to settle before throwing
+  // so no background mkdir or writePrivateFile outlives a failed sandbox open.
+  const sandboxResults = await Promise.allSettled([
+    preparedHome
+      ? Promise.resolve(preconfiguredHomeEnvironment(input.environment).HOME)
+      : ensurePrivateDirectory(join(root, "home"), root),
+    ensurePrivateDirectory(join(root, "config"), root),
+    ensurePrivateDirectory(join(stateRoot, "data"), stateRoot),
+    ensurePrivateDirectory(join(root, "cache"), root),
+    preparedHome
+      ? Promise.resolve(preparedHome)
+      : ensurePrivateDirectory(join(stateRoot, `${input.agent}-home`), stateRoot),
+    writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`),
+  ]);
+  const failedSandboxOp = sandboxResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failedSandboxOp !== undefined) throw failedSandboxOp.reason;
+  const homeDirectory = (sandboxResults[0] as PromiseFulfilledResult<string>).value;
+  const configDirectory = (sandboxResults[1] as PromiseFulfilledResult<string>).value;
+  const dataDirectory = (sandboxResults[2] as PromiseFulfilledResult<string>).value;
+  const cacheDirectory = (sandboxResults[3] as PromiseFulfilledResult<string>).value;
+  const agentHomeDirectory = (sandboxResults[4] as PromiseFulfilledResult<string>).value;
+  const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
   if (input.agent === "kimi") {
     await writePrivateFile(join(agentHomeDirectory, "config.toml"), kimiManagedConfiguration(input.binding.requestedModel));
   }
@@ -452,10 +459,8 @@ export async function prepareAcpxRuntimeSandbox(input: {
         },
       })}\n`,
     );
-  } : input.agent === "antigravity" ? async () => {
-    const profile = await ensurePrivateDirectory(join(agentHomeDirectory, "antigravity-acp"), agentHomeDirectory);
-    const method = input.environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET ? "oauth-personal" : "gemini-api-key";
-    await writePrivateFile(join(profile, "settings.json"), `${JSON.stringify({ auth: { type: method } })}\n`);
+  } : input.agent === "antigravity" && !agyHome ? async () => {
+    await writeAntigravityOwnedConfiguration(agentHomeDirectory, input.environment);
   } : undefined;
   if (input.agent === "grok") {
     // Native project rules merge with global rules. Ask rules win over project
@@ -470,7 +475,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
       "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
       "[toolset.bash]", "login_shell_capture = false",
       "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
-      "[subagents]", "enabled = false",
+      "[subagents]", "enabled = true",
       "[workflows]", "enabled = false",
       "[goal]", "enabled = false", "",
     ].join("\n"));
@@ -541,18 +546,18 @@ export async function prepareAcpxRuntimeSandbox(input: {
     ...sanitizedSpawnInput.env,
   };
   Object.assign(launchEnvironment, {
-    HOME: homeDirectory,
-    XDG_CONFIG_HOME: configDirectory,
-    XDG_DATA_HOME: dataDirectory,
-    XDG_CACHE_HOME: cacheDirectory,
+    ...(preparedIdentity ?? {}),
+    HOME: agyHome ?? homeDirectory,
+    XDG_CONFIG_HOME: agyHome ? join(agyHome, ".config") : configDirectory,
+    XDG_DATA_HOME: agyHome ? join(agyHome, ".local/share") : dataDirectory,
+    XDG_CACHE_HOME: agyHome ? join(agyHome, ".cache") : cacheDirectory,
     PAPERCLIP_ACPX_PROFILE: input.agent,
     PAPERCLIP_ACPX_ISOLATED_CONTEXT: "1",
     ...(input.agent === "kimi" ? { KIMI_CODE_HOME: agentHomeDirectory, PAPERCLIP_KIMI_INSTRUCTIONS: kimiInstructionBinding(policy.systemInstructions).payload } : {}),
     ...(input.agent === "antigravity" ? {
-      GEMINI_HOME: agentHomeDirectory,
-      AGY_ACP_FORCE_FILE_STORAGE: "1",
-      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
-      AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+      GEMINI_HOME: agyHome ?? agentHomeDirectory,
+      ...(agyHome ? {} : { AGY_ACP_FORCE_FILE_STORAGE: "1", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }),
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     } : {}),
     ...(input.agent === "grok" ? { GROK_HOME: agentHomeDirectory, NO_BROWSER: "1", GROK_DISABLE_AUTOUPDATER: "1" } : {}),
     ...(input.agent === "pi"
@@ -602,6 +607,9 @@ export async function prepareAcpxRuntimeSandbox(input: {
         }
       : {}),
   });
+  delete launchEnvironment[AGY_OS_USER];
+  delete launchEnvironment[AGY_OS_HOME];
+  delete launchEnvironment.PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH;
   validateEnvironmentSize(launchEnvironment);
   const persistedEnvironment = Object.fromEntries(
     Object.entries(launchEnvironment).filter(
@@ -721,6 +729,61 @@ async function writePrivateFile(
   }
 }
 
+function asPlainJsonRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+async function readPrivateJsonRecord(filePath: string): Promise<Record<string, unknown>> {
+  let handle: FileHandle;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP") return {};
+    throw error;
+  }
+  try {
+    const metadata = await handle.stat();
+    if (!metadata.isFile()) return {};
+    const raw = await handle.readFile("utf8");
+    try {
+      return asPlainJsonRecord(JSON.parse(raw));
+    } catch {
+      return {};
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function writeAntigravityOwnedConfiguration(
+  agentHomeDirectory: string,
+  environment: NodeJS.ProcessEnv | undefined,
+): Promise<void> {
+  const profile = await ensurePrivateDirectory(join(agentHomeDirectory, "antigravity-acp"), agentHomeDirectory);
+  const method = environment?.PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET ? "oauth-personal" : "gemini-api-key";
+  await writePrivateFile(join(profile, "settings.json"), `${JSON.stringify({ auth: { type: method } })}\n`);
+  if (method !== "oauth-personal") return;
+
+  const usePaidCredits = antigravityUsePaidCredits(environment);
+  const cliProfile = await ensurePrivateDirectory(join(agentHomeDirectory, ANTIGRAVITY_CLI_TOKEN_DIR), agentHomeDirectory);
+  await writePrivateFile(join(cliProfile, "settings.json"), `${JSON.stringify({ useG1Credits: usePaidCredits })}\n`);
+
+  const configDirectory = await ensurePrivateDirectory(join(agentHomeDirectory, "config"), agentHomeDirectory);
+  const configPath = join(configDirectory, "config.json");
+  const existingConfig = await readPrivateJsonRecord(configPath);
+  const existingUserSettings = asPlainJsonRecord(existingConfig.userSettings);
+  await writePrivateFile(
+    configPath,
+    `${JSON.stringify({
+      ...existingConfig,
+      userSettings: { ...existingUserSettings, useAiCredits: usePaidCredits },
+    })}\n`,
+  );
+}
+
 function validateEnvironmentSize(environment: NodeJS.ProcessEnv): void {
   const bytes = Object.entries(environment).reduce(
     (total, [name, value]) =>
@@ -737,7 +800,7 @@ function isPersistableEnvironmentName(name: string): boolean {
     /^(?:PATH|LANG|LANGUAGE|TZ|TMPDIR|TEMP|TMP|LC_[A-Z0-9_]{1,32})$/.test(
       name,
     ) ||
-    /^(?:HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/.test(name) ||
+    /^(?:HOME|USER|LOGNAME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)$/.test(name) ||
     /^(?:PAPERCLIP_ACPX_PROFILE|PAPERCLIP_ACPX_ISOLATED_CONTEXT)$/.test(name) ||
     /^(?:PI_CODING_AGENT_DIR|PI_SKIP_VERSION_CHECK|PI_TELEMETRY)$/.test(name) ||
     /^(?:CURSOR_CONFIG_DIR|CURSOR_DATA_DIR|AGENT_CLI_CREDENTIAL_STORE|NO_OPEN_BROWSER|NODE_DISABLE_COMPILE_CACHE)$/.test(name) ||

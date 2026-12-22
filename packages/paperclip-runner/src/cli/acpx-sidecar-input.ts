@@ -139,6 +139,12 @@ const STABLE_ACPX_SIDECAR_CODES = new Set([
   "ACPX_RUNTIME_PACKAGE_MISSING",
   // A recovering open the Runner names provider_state_incompatible.
   "ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE",
+  "AGY_VERSION_UNAVAILABLE",
+  "AGY_VERSION_UNSUPPORTED",
+  "AGY_SIGN_IN_REQUIRED",
+  // The sign-in check ended without a definite answer (a timeout, say): retryable, not a sign-in refusal.
+  "AGY_SIGN_IN_STATUS_UNKNOWN",
+  "AGY_CREDITS_NOT_OFF",
   // Typed /swarm refusals: the swarm route's own closed codes (antigravity-swarm-guard.ts).
   "ANTIGRAVITY_SWARM_UNAVAILABLE",
   "ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED",

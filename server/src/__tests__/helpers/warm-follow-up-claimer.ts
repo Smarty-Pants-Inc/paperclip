@@ -1,4 +1,4 @@
-import { agentTaskSessions, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agentTaskSessions, controllerInstances, createDb, heartbeatRuns } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { currentControllerProcess } from "../../services/controller-process-identity.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
@@ -7,13 +7,16 @@ import { processRunDispatch } from "../../services/heartbeat/process-run-dispatc
 import { findNativeSessionResumeRun } from "../../services/native-runtime/native-session-resume.js";
 import { predecessorWarmOwner } from "../../services/native-runtime/native-restart-recovery.js";
 import { createRunStartHandover, registerRunStartHandover } from "../../services/run-start-handover.js";
+import { readTaskDrain, startTaskDrain, stopTaskDrain } from "../../services/task-admission.js";
 
 // A separate process is a real controller boot, not an override of the process-global identity. Only the
 // parent has the disposable test database URL. Stop at the committed claim, before any provider can start.
 async function start(databaseUrl: string) {
   const db = createDb(databaseUrl);
   const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
-  const starts = createRunStartHandover({ db, coordinator, canDispatch: () => true, crossProcessWork: true });
+  let canDispatch = true;
+  const starts = createRunStartHandover({ db, coordinator, crossProcessWork: true,
+    canDispatch: () => canDispatch && readTaskDrain(new Date()) === null });
   registerRunStartHandover(starts);
   await starts.ready;
   await starts.begin();
@@ -25,9 +28,10 @@ async function start(databaseUrl: string) {
   await work.ready;
   const identity = await currentControllerProcess();
   const { bootId } = identity;
-  process.on("message", async (command: { companyId: string; agentId: string; runId: string; stop?: boolean }) => {
+  type Command = { stop: true } | { canDispatch: boolean } | { companyId: string; agentId: string; runId: string };
+  process.on("message", async (command: Command) => {
     try {
-      if (command.stop) {
+      if ("stop" in command) {
         await work.stop();
         await starts.stop();
         await coordinator.stop();
@@ -35,6 +39,25 @@ async function start(databaseUrl: string) {
         await heartbeat.drainActiveRunExecutions();
         await db.$client.end();
         process.disconnect();
+        return;
+      }
+      if ("canDispatch" in command) {
+        canDispatch = command.canDispatch;
+        if (canDispatch) stopTaskDrain(); else startTaskDrain();
+        // Wait on the handover's own write: a cleared lease while draining, a ready lease after resuming.
+        let settled = false;
+        for (const deadline = Date.now() + 12_000; Date.now() < deadline;) {
+          if (canDispatch) settled = starts.isReady();
+          else {
+            const [row] = await db.select({ lease: controllerInstances.dispatchLeaseExpiresAt })
+              .from(controllerInstances).where(eq(controllerInstances.bootId, bootId));
+            settled = !row?.lease;
+          }
+          if (settled) break;
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        if (!settled) throw new Error(`handover did not ${canDispatch ? "resume" : "clear"} its dispatch lease`);
+        process.send!({ bootId, canDispatch });
         return;
       }
       const { companyId, agentId, runId } = command;

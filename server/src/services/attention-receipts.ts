@@ -25,7 +25,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
-import { firstApprovalIssueId } from "./approval-visibility.js";
+import { firstApprovalIssueId, readableApprovalResponsibleUserId } from "./approval-visibility.js";
 import {
   approvalTitle,
   escalateStaleAudience,
@@ -132,13 +132,14 @@ export async function resolveAttentionCardAudience(
         payload: approvals.payload,
         requestedByUserId: approvals.requestedByUserId,
         issueId: firstApprovalIssueId(),
+        readableApprovalUserId: readableApprovalResponsibleUserId(),
         updatedAt: approvals.updatedAt,
       })
       .from(approvals)
       .where(and(eq(approvals.companyId, companyId), eq(approvals.id, source.sourceId)))
       .limit(1);
     if (!row) return null;
-    input = { issueId: row.issueId ?? null, requestedByUserId: row.requestedByUserId };
+    input = { issueId: row.issueId ?? null, requestedByUserId: row.requestedByUserId, readableApprovalUserId: row.readableApprovalUserId };
     title = approvalTitle(row.type, row.payload);
     since = row.updatedAt;
     required = true;
@@ -283,7 +284,7 @@ export function readAttentionHandledDetails(details: unknown): AttentionHandledD
 
 /** SQL: the entry names this person as the one a card was for. */
 export function handledForUserCondition(userId: string) {
-  return sql<boolean>`(${activityLog.details} ->> 'handledForUserId') = ${userId}`;
+  return sql<boolean>`((${activityLog.details} ->> 'handledForUserId') IS NOT NULL AND (${activityLog.details} ->> 'handledForUserId') = ${userId})`;
 }
 
 export function attentionReceiptService(db: Db) {

@@ -1,5 +1,5 @@
 import { and, eq } from "drizzle-orm";
-import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, companies, environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { parseNativeExecutionInput, type NativeExecutionInput, type PersistedNativeSession, type DurableRecoveryIdentity } from "../../vendor/paperclip-runner/index.js";
 import {
@@ -13,6 +13,7 @@ import {
 } from "./native-restart-recovery.js";
 import { NativeControllerRecoveryWaitingError, readNativeControllerRecovery } from "./native-controller-recovery.js";
 import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
+import { nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { logger } from "../../middleware/logger.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { readyPortableTaskSource } from "../plugin-task-ownership.js";
@@ -65,14 +66,23 @@ export async function waitForWarmPredecessorOfSameRunRetry(input: {
   try {
     const [coordinator] = await input.db.select({ recoveryHistory: nativeRunFinalizations.recoveryHistory,
       controllerBootId: nativeRunFinalizations.controllerBootId, controllerGeneration: nativeRunFinalizations.controllerGeneration,
-      leaseOwner: nativeRunFinalizations.leaseOwner })
+      leaseOwner: nativeRunFinalizations.leaseOwner, attempt: nativeRunFinalizations.attempt })
       .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, binding.runId),
         eq(nativeRunFinalizations.companyId, binding.companyId))).limit(1);
-    // Only this attempt's own claim counts, read past any later entry of another writer.
+    // Only this attempt's own claim counts, read past any later entry of another writer, and only for a retry the
+    // owner wait admits: an unstarted one, or one past its first provider attempt with no provider evidence and no
+    // checkpoint authority of its own (it carries its predecessor's session untouched).
     const claim = coordinator?.leaseOwner === input.leaseOwner ? currentSameRunResumeClaim(coordinator) : null;
+    if (claim && coordinator!.attempt !== 0) {
+      const [authority] = await input.db.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
+        .where(and(eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(1);
+      if (authority || (await nativeSessionProviderEvidence(input.db, [binding.runId])).has(binding.runId)) return;
+    }
     const evidence = claim?.evidence !== null && typeof claim?.evidence === "object" ? claim.evidence as Record<string, unknown> : {};
     if (!claim) return;
-    if (!evidence.waitingForOwner && !(evidence.recoveryMode === "bootstrap_retry" && evidence.providerSessionEstablished === false)) return;
+    // A retry that waited on an owner, or that has no provider session of its own yet (a bootstrap retry, or a
+    // resume deferred before provider work), meets the predecessor's owner like every run of the session.
+    if (!evidence.waitingForOwner && evidence.providerSessionEstablished !== false) return;
     const [run] = await input.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
       eq(heartbeatRuns.companyId, binding.companyId))).limit(1);
     if (!run) return;
@@ -118,7 +128,7 @@ function postTerminalEvents(control: Record<string, unknown>): unknown[] {
  * are reported instead. Every event must still authenticate as this session's. */
 const RUNNER_LIFECYCLE_COMMAND_TYPES = new Set(["runner.suspend", "runner.drain", "runner.shutdown"]);
 
-function outcomeUnknown(command: Record<string, unknown>): boolean {
+export function isIndeterminateControllerCommand(command: Record<string, unknown>): boolean {
   return command.status === "indeterminate" ||
     (command.status === "failed" && (record(command.result).code === "execution_indeterminate" ||
       record(record(command.result).result).code === "execution_indeterminate"));
@@ -130,7 +140,7 @@ export function unsettledControllerCommands(commands: readonly Record<string, un
     .map(command => Number(command.controllerSeq)));
   return commands.filter(command => {
     if (command.status === "completed") return false;
-    if (outcomeUnknown(command)) {
+    if (isIndeterminateControllerCommand(command)) {
       return !(command.type === "turn.start" && Number(command.controllerSeq) < lastCompletedTurnStart);
     }
     return !((command.status === "failed" || command.status === "rejected") &&
@@ -243,9 +253,9 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   identity: Record<string, unknown>;
   readControlState: () => Record<string, unknown>;
-  matchesExecution: (previous: NativeExecutionInput) => boolean;
-  loadCheckpoint: (previous: NativeExecutionInput) => PersistedNativeSession | null;
-  canReuseProcess: (previous: NativeExecutionInput) => boolean;
+  matchesExecution: (previous: NativeExecutionInput, previousProfile?: Record<string, unknown>) => boolean;
+  loadCheckpoint: (previous: NativeExecutionInput, previousProfile?: Record<string, unknown>) => PersistedNativeSession | null;
+  canReuseProcess: (previous: NativeExecutionInput, previousProfile?: Record<string, unknown>) => boolean;
   portableSourceTaskId?: string;
 }): Promise<RemoteWarmSessionRecovery | null> {
   const { binding } = input.execution;
@@ -286,8 +296,9 @@ export async function inspectRemoteWarmSessionRecovery(input: {
       eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId)));
   if (!prior || prior.run.status !== "succeeded" || !prior.owner.resultId || !prior.owner.controllerPid ||
       !prior.owner.controllerProcessStartedAt || !prior.owner.controllerBootId) return deny("owner_unsettled");
-  const previous = parseNativeExecutionInput(prior.run.runnerProfileJson?.nativeExecutionInput);
-  if (previous.binding.runId !== identity.runId || !input.matchesExecution(previous)) return deny("execution_mismatch");
+  const previousProfile = prior.run.runnerProfileJson ?? undefined;
+  const previous = parseNativeExecutionInput(previousProfile?.nativeExecutionInput);
+  if (previous.binding.runId !== identity.runId || !input.matchesExecution(previous, previousProfile)) return deny("execution_mismatch");
   if (prior.owner.leaseOwner && prior.owner.leaseExpiresAt && prior.owner.leaseExpiresAt > new Date()) {
     throw new NativeControllerRecoveryWaitingError(prior.owner.leaseExpiresAt);
   }
@@ -300,7 +311,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });
   }
   if (sourceProviderLeaseId === providerLeaseId) settledPredecessor = { runId: identity.runId, providerLeaseId };
-  const checkpoint = input.loadCheckpoint(previous);
+  const checkpoint = input.loadCheckpoint(previous, previousProfile);
   if (!checkpoint || checkpoint.identity.runId !== identity.runId ||
       checkpoint.identity.companyId !== binding.companyId || checkpoint.identity.issueId !== binding.issueId ||
       checkpoint.identity.agentId !== binding.agentId || checkpoint.identity.sessionId !== identity.normalizedSessionId ||
@@ -338,7 +349,7 @@ export async function inspectRemoteWarmSessionRecovery(input: {
     return deny("prior_lease_mismatch");
   }
   return {
-    identity, checkpoint, previousExecution: previous, reuseProcess: !owedClose && input.canReuseProcess(previous),
+    identity, checkpoint, previousExecution: previous, reuseProcess: !owedClose && input.canReuseProcess(previous, previousProfile),
     portableSourceTaskId: input.portableSourceTaskId,
     remote: { providerLeaseId, remoteCwd: target.remoteCwd },
     revalidate: async leaseOwner => {

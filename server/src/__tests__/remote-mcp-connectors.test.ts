@@ -133,7 +133,11 @@ describe("remote connector lifecycle", () => {
     const refreshed = await remote.service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
     const newId = refreshed.catalog.find((entry) => entry.toolName === "new_tool")!.id;
     const entries = await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, finished.profile.id));
-    expect(entries.map((entry) => entry.catalogEntryId)).toEqual(expect.arrayContaining([ids.read, ids.ask, newId]));
+    // Fork: these aggregators classify every tool as a write, so a tool newly published into the existing catalog is quarantined for review
+    // and stays out of the default profile (catalog-new-write-tool.fork.integration.test.ts); the rest of the cell is unchanged.
+    expect(refreshed.catalog.find((entry) => entry.toolName === "new_tool")).toMatchObject({ status: "quarantined", quarantineReason: "new_write_tool" });
+    expect(entries.map((entry) => entry.catalogEntryId)).toEqual(expect.arrayContaining([ids.read, ids.ask]));
+    expect(entries.map((entry) => entry.catalogEntryId)).not.toContain(newId);
     expect(entries.map((entry) => entry.catalogEntryId)).not.toContain(ids.off);
     await expect(remote.service.connectGalleryApp(other.id, { ...input, reconnectConnectionId: connected.connectionId }, actor)).rejects.toThrow("not found");
     const reconnected = await remote.service.connectGalleryApp(org.id, { ...input, reconnectConnectionId: connected.connectionId }, actor);

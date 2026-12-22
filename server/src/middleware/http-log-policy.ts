@@ -90,6 +90,10 @@ const PERSON_TEXT_HTTP_PATHS = [
   /^\/api\/companies\/[^/]+\/schedules(?:\/|$)/i,
   /^\/api\/companies\/[^/]+\/channels\/posts\/?$/i,
   /^\/api\/companies\/[^/]+\/issues\/batch\/?$/i,
+  // An onboarding seed and company imports carry a company's mission, its agents' instructions and first tasks.
+  /^\/api\/companies\/[^/]+\/onboarding-seed\/?$/i,
+  /^\/api\/companies\/import(?:\/|$)/i,
+  /^\/api\/companies\/[^/]+\/imports(?:\/|$)/i,
 ];
 
 export function isPrivatePersonTextHttpRequest(method: string | undefined, url: string | undefined): boolean {

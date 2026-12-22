@@ -16,11 +16,15 @@ import { createRunnerTestTlsTunnel } from "../../__tests__/helpers/docker-comman
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { canonicalNativeRuntimeContextDigest, defaultCapabilityRunnerdBinary, DurablePrpControlPlane,
   inspectDurablePrpCheckpointHeader, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
+import { logger } from "../../middleware/logger.js";
+import { currentControllerBootId } from "../controller-process-identity.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { buildNativeHarnessBackupManifestStreamed, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
-  handOverIdleWarmNativeSessions, idleWarmNativeSessionOwners, readNativeSessionIdleWork, resolveNativeHarnessPersistenceProfile,
+  idleWarmNativeSessionOwners, readNativeSessionIdleWork, resolveNativeHarnessPersistenceProfile,
   scopedRunnerdStateRoot, syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed, WARM_IDLE_CLOSE_RETRY_MS } from "./native-session-executor.js";
 import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
@@ -234,6 +238,10 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         expect((await stat(staged!)).mode & 0o777).toBe(0o700);
         expect((await stat(join(staged!, history))).mode & 0o777).toBe(0o600);
       }
+      // The owner listens on this database for a committed company/run/boot hint.
+      const requestHandover = (ownerRunId: string) => db.transaction(tx => notifyDeliveryWork(tx,
+        DELIVERY_QUEUES.nativeWarmOwnerHandover,
+        warmOwnerHandoverHint({ companyId, runId: ownerRunId, controllerBootId: currentControllerBootId() })));
       let closingRun = runId;
       if (scenario === "new owner") {
         // A local continuation can take the owner token before the timer fires. The old
@@ -250,8 +258,15 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", runnerProfileJson: { ...preparedProfile, nativeExecutionInput: followUp,
           nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution.provider.kind) } }).where(eq(heartbeatRuns.id, nextId));
         expect(await run(followUp, prepared.runnerInstanceId)).toMatchObject({ exitCode: 0, timedOut: false });
-        expect(handOverIdleWarmNativeSessions(new Set([runId]))).toBe(0);
-        expect(handOverIdleWarmNativeSessions(new Set([nextId]))).toBe(1);
+        const armed = vi.spyOn(logger, "info");
+        try {
+          const handoverArmed = () => armed.mock.calls.some(([fields]) =>
+            (fields as { armOrigin?: string })?.armOrigin === "handover");
+          await requestHandover(runId);
+          expect(handoverArmed()).toBe(false);
+          await requestHandover(nextId);
+          expect(handoverArmed()).toBe(true);
+        } finally { armed.mockRestore(); }
         await waitForCondition("new owner closing", () => !idleWarmNativeSessionOwners().some(owner => owner.runId === nextId));
         release();
         await waitForCondition("new owner closed", () => readNativeSessionIdleWork() === "none", 20_000);
@@ -263,7 +278,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           release();
           await waitForCondition("idle save", async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId)))[0]?.metadata?.nativeHarnessBackup != null);
         }
-        expect(handOverIdleWarmNativeSessions(new Set([runId]))).toBe(1);
+        await requestHandover(runId);
         await waitForCondition("hand-over claimed the idle owner", () => !idleWarmNativeSessionOwners().some(owner => owner.runId === runId));
       }
       if (scenario !== "after" && scenario !== "new owner") {

@@ -1,7 +1,5 @@
 import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
-import type { CaseExecutionContext, projectCaseContinuation } from "../case-context.js";
-import { caseInstructionAlreadyRepresented } from "../case-context.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
@@ -22,21 +20,20 @@ export function buildNativeContinuationPrompt(input: {
   previousIssue: { title: string; description: string | null } | null;
   /** The constructor opts complete plain-text chat batches into the resume protocol. */
   allowExternalChat?: boolean;
-  caseContext?: CaseExecutionContext | null;
-  workflowCase?: ReturnType<typeof projectCaseContinuation>;
   previousGitHubReviewConfigurationKeys?: readonly string[];
 }): string | null {
   const wake = normalizePaperclipWakePayload(input.wakePayload);
   const continuation = wake?.executionContinuation;
   const delta = continuation?.resumeDelta;
   if (!wake || !delta || delta.baseRunId !== input.previousRunId) return null;
-  if (input.caseContext && !input.workflowCase) return null;
   const rawWake = input.wakePayload && typeof input.wakePayload === "object"
     ? input.wakePayload as Record<string, unknown> : {};
   // A kept session whose agent instructions changed takes the full turn framing:
   // only it carries the one-time instructions notice, and the compact delta would
   // leave the conversation on its earlier copy for good.
   if (typeof rawWake.agentInstructionsUpdate === "string" && rawWake.agentInstructionsUpdate.trim()) return null;
+  // The same for the one-time notice that the agent's own agent-file change was refused and put back.
+  if (typeof rawWake.agentFilesNotice === "string" && rawWake.agentFilesNotice.trim()) return null;
   // Attachment descriptors are intentionally omitted by the generic normalizer.
   // Retain the complete bootstrap framing whenever current input needs them or
   // an omission notice. The compact path never guesses an unavailable file.
@@ -65,7 +62,6 @@ export function buildNativeContinuationPrompt(input: {
         messages[0]!.authorType === comments[0]!.authorType &&
         messages[0]!.authorId === comments[0]!.authorId;
     });
-  const caseHandoff = wake.reason === "case_handoff" && !!input.workflowCase && !!input.caseContext?.incomingHandoff;
   // A wake the kept session takes as a compact turn whose event is the wake itself: its reason is the framing the full
   // wake gives it (a monitor came due, blockers resolved, the task reopened by a comment, more work needed).
   const framedWake = (KEPT_SESSION_FRAMED_WAKE_REASONS as readonly string[]).includes(wake.reason ?? "");
@@ -78,14 +74,17 @@ export function buildNativeContinuationPrompt(input: {
   const onlyClippedBodies = wake.cutCount === 0 && wake.missingCount === 0 && !wake.issue?.descriptionTruncated &&
     clippedBodies.length > 0 && clippedBodies.every((comment) => delta.messages.some((message) => message.id === comment.id));
   if ((wake.fallbackFetchNeeded || wake.truncated) && !onlyClippedBodies) return null;
+  // A comment wake includes the Plan even with no feedback. Other documents only appear for open threads.
+  const plan = wake.planReviewContext;
+  if (plan && (plan.threads.length || plan.totals.openThreadCount || plan.interaction || plan.truncated)) return null;
   if (rawWake.chatCompletionUpdates || (wake.externalChatProvider && !externalChat) ||
-    (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !caseHandoff && !framedWake &&
+    (!['issue_commented', 'issue_children_completed'].includes(wake.reason ?? '') && !framedWake &&
       !(externalChat && wake.reason === "External chat message received")) ||
     wake.recovery || continuation?.interruptedRunId ||
     (wake.externalChatExecutionBound && !externalChat) || wake.externalChatQuestionResponse ||
     wake.taskWatchdog || wake.livenessContinuation || wake.activeTreeHold ||
     wake.skillTest || wake.executionStage || wake.agentMessage ||
-    wake.documentReviewContext || wake.planReviewContext || wake.annotationDeltas.length > 0
+    wake.documentReviewContext || wake.annotationDeltas.length > 0
   ) return null;
   const taskChanges = Object.fromEntries(
     (["title", "description"] as const)
@@ -98,8 +97,17 @@ export function buildNativeContinuationPrompt(input: {
   // Compact resumes bypass the full wake renderer. The native wake carries
   // only this turn's connection notices, never the standing instructions.
   const connectionNotices = asString(parseObject(rawWake.connectionInstructions).text, "").trim();
+  const held = rawWake.tasksHeldByOtherRuns;
   const events = {
     ...(connectionNotices ? { connectionNotices } : {}),
+    // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
+    ...(typeof held === "string" ? { tasksHeldByOtherRuns: { state: "active", advisory: held } }
+      : held === null ? { tasksHeldByOtherRuns: { state: "cleared" } } : {}),
+    // Resolving the last thread need not change the Plan revision or the assignment digest.
+    ...(plan ? { reviewState: { plan: {
+      latestRevisionId: plan.latestRevisionId, latestRevisionNumber: plan.latestRevisionNumber,
+      openThreadCount: plan.totals.openThreadCount,
+    } } } : {}),
     ...(wake.githubReviewConfigurations.some((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key))
       ? { reviewConfigurations: wake.githubReviewConfigurations.filter((config) => !input.previousGitHubReviewConfigurationKeys?.includes(config.key)) }
       : {}),
@@ -108,8 +116,7 @@ export function buildNativeContinuationPrompt(input: {
     // agent response; neither becomes a new provider instruction.
     messages: externalChat
       ? wake.commentIds.map((id) => delta.messages.find((message) => message.id === id)!)
-      : delta.messages.filter(message => !input.workflowCase || !caseInstructionAlreadyRepresented(input.caseContext, message)),
-    ...(input.workflowCase ? { workflowCase: input.workflowCase } : {}),
+      : delta.messages,
     ...(humanResponses.length ? { humanResponses } : {}),
     ...(Object.keys(taskChanges).length ? { taskChanges } : {}),
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
@@ -139,7 +146,7 @@ export function buildNativeContinuationPrompt(input: {
     Object.assign(events, { wake: { reason: wake.reason,
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
-  if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length && !input.workflowCase) return null;
+  if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
   const compact = JSON.stringify({ ...events, messages: events.messages.map((message) =>

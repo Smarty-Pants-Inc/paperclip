@@ -8,7 +8,8 @@ import { ChangePasswordSection } from "@/components/ChangePasswordSection";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { assetsApi } from "@/api/assets";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -47,6 +48,9 @@ export function ProfileSettings() {
   const healthQuery = useQuery({ queryKey: queryKeys.health, queryFn: () => healthApi.get() });
   const cloudInstance = useCloudInstance();
   const canChangePassword = healthQuery.data?.deploymentMode === "authenticated" && !cloudInstance;
+  const isWaitingForSession =
+    sessionQuery.isLoading || !isQueryViewSettled(sessionView.kind);
+  usePageContentReady(!isWaitingForSession);
   const name = nameDraft ?? sessionQuery.data?.user.name ?? "";
   const image = imageDraft ?? sessionQuery.data?.user.image ?? "";
 
@@ -137,7 +141,7 @@ export function ProfileSettings() {
     },
   });
 
-  if (sessionQuery.isLoading || sessionView.kind === "reconnecting") {
+  if (isWaitingForSession) {
     return <div className="text-sm text-muted-foreground">Loading profile...</div>;
   }
 
@@ -213,7 +217,7 @@ export function ProfileSettings() {
                     {uploadAvatarMutation.isPending ? <LoaderCircle className="size-4 animate-spin" /> : <Camera className="size-4" />}
                   </span>
                   <Avatar size="lg" className="data-[size=lg]:size-24 ring-4 ring-background shadow-xl">
-                    {currentImage ? <AvatarImage src={currentImage} alt={currentName} /> : null}
+                    {currentImage ? <AvatarImage src={currentImage} alt={currentName} thumbnailSize={256} /> : null}
                     <AvatarFallback>{initials}</AvatarFallback>
                   </Avatar>
                 </label>

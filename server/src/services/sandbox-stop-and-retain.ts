@@ -1,5 +1,7 @@
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
+import { readWarmCloseOwed } from "./warm-close-owed.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
@@ -112,7 +114,7 @@ export async function prepareSandboxStopAndRetain(db: Db, lease: Lease, recovery
  * ownership before calling. Lease reuse policy does not authorize destruction. */
 export async function prepareHistoricalSandboxStopVerification(db: Db, lease: typeof environmentLeases.$inferSelect) {
   if (lease.status !== "released" || !lease.heartbeatRunId || !lease.providerLeaseId ||
-      lease.metadata?.pendingCleanupInFlight === true)
+      isPendingCleanupInFlight(lease.metadata))
     return null;
   return prepareStopAndRetain(db, lease, "released");
 }
@@ -179,7 +181,7 @@ export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof env
   /** Checked in the same atomic update as the stop intent (for example, no successor run started meanwhile). */
   condition?: SQL) {
   if (lease.status !== "retained" || lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId
-    || !lease.providerLeaseId || lease.metadata?.pendingCleanupInFlight === true) return null;
+    || !lease.providerLeaseId || isPendingCleanupInFlight(lease.metadata)) return null;
   return prepareStopAndRetain(db, lease, "retained", recovery, undefined, condition);
 }
 
@@ -191,7 +193,7 @@ export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof env
  * the caller verifies that the run has ended. */
 export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect) {
   if (!lease.heartbeatRunId || !lease.provider || lease.provider === "local" || !lease.providerLeaseId
-    || lease.metadata?.pendingCleanupInFlight === true || hasStopOnlyCleanup(lease)
+    || isPendingCleanupInFlight(lease.metadata) || hasStopOnlyCleanup(lease)
     || (lease.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "destroyed") return null;
   return prepareStopAndRetain(db, lease, lease.status);
 }
@@ -250,7 +252,41 @@ export async function settleStopOnlyCleanup(db: Db, lease: Lease, options: { att
   if (hasNativeWorkspaceExportResume(lease)) return settleNativeWorkspaceExportResume(db, lease, options);
   const intent = readStopOnlyCleanup(lease);
   if (!intent) return null;
-  const receipt = remoteTerminationReceipt(lease, options.receipt), stopped = receipt?.state === "stopped";
+  const receipt = remoteTerminationReceipt(lease, options.receipt);
+  const record = (connection: Db) => recordStopOnlyReceipt(connection, lease, options, intent, receipt);
+  const runId = lease.heartbeatRunId;
+  if (!receipt || !runId || !readWarmCloseOwed(lease)?.borrowedCloseBootId) return record(db);
+
+  // The cancelled waiter's first settlement may have preceded this receipt. Retry in the
+  // receipt transaction (task → run → lease), whether release or the cleanup sweep delivered it.
+  const { lockWorkspaceRunParents } = await import("./remote-workspaces.js");
+  const { settleCancelledLegacyPreparation } = await import("./legacy-execution-recovery.js");
+  let settlementFailure: { error: unknown } | undefined;
+  const result = await db.transaction(async tx => {
+    await lockWorkspaceRunParents(tx, lease.companyId, runId);
+    const connection = tx as unknown as Db;
+    const released = await record(connection);
+    if (!released || !readWarmCloseOwed(released)?.borrowedCloseBootId) return released;
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.companyId, lease.companyId), eq(heartbeatRuns.runtimeMode, "legacy"),
+      eq(heartbeatRuns.status, "cancelled")));
+    const proof = run?.resultJson?.preDispatchCancellationSettledAt;
+    if (run && typeof proof === "string" && Number.isFinite(Date.parse(proof))) {
+      // Settlement has its own savepoint. Surface a failed correction only after
+      // committing the provider receipt: it must never cause another stop RPC.
+      try {
+        await settleCancelledLegacyPreparation(connection, { run, providerDispatchStarted: false, queuePauseResume: true });
+      } catch (error) { settlementFailure = { error }; }
+    }
+    return released;
+  });
+  if (settlementFailure) throw settlementFailure.error;
+  return result;
+}
+
+async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId: string },
+  intent: NonNullable<ReturnType<typeof readStopOnlyCleanup>>, receipt: ReturnType<typeof remoteTerminationReceipt>) {
+  const stopped = receipt?.state === "stopped";
   // The provider confirmed the sandbox is gone: the stop settles with that
   // receipt, and nothing claims its files were retained.
   const gone = receipt?.state === "destroyed";

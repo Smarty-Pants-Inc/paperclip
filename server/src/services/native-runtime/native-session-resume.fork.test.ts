@@ -6,8 +6,8 @@ import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
-// Fork-only cases kept out of native-session-resume.test.ts. Setup and helpers are copied from that file.
-// (On this line the file holds only the connection-notice case; fix-line's file also holds other fork cases.)
+// Fork-only cases moved out of native-session-resume.test.ts, which stays byte-equal to upstream
+// paperclipai/paperclip. Setup and helpers are copied from that file.
 
 const companyId = "10000000-0000-4000-8000-000000000001";
 const issueId = "20000000-0000-4000-8000-000000000002";
@@ -112,6 +112,21 @@ beforeAll(() => vi.stubEnv("PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT", "false"));
 afterAll(() => vi.unstubAllEnvs());
 
 describe("rebindNativeSessionCheckpoint", () => {
+  it.each([false, true])("continuous Pi MCP remains a capability-gated refresh (%s)", toolRefreshOnResume => {
+    const prior = execution(previousRunId), current = execution(currentRunId);
+    for (const value of [prior, current]) {
+      value.provider = { kind: "pi_rpc", model: "fixture/model" };
+      value.session.driverKind = "pi_rpc";
+    }
+    const source = previousRun({ nativeExecutionInput: prior });
+    source.runnerProfileJson.sessionCheckpoint.driverKind = "pi_rpc";
+    current.runtimeContext.mcp.digest = "d".repeat(64);
+    current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(current.runtimeContext);
+    const rebound = rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current, toolRefreshOnResume });
+    expect(Boolean(rebound)).toBe(toolRefreshOnResume);
+    if (rebound) expect(rebound.sessionId).toBe("provider-thread-123");
+  });
+
   // Sessions saved before connection-availability notices moved to the turn hold the notice inside their connection
   // instructions; the first run after that change holds the standing text only. The fingerprint keeps exactly that saved
   // session (session-preparation.ts priorConnectionInstructionComposition), and this rule lets the same Pi provider

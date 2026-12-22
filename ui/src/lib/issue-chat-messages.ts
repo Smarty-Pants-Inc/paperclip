@@ -19,7 +19,7 @@ import {
 } from "./issue-thread-interactions";
 import type { IssueTimelineEvent } from "./issue-timeline-events";
 import { isLiveIssueRun } from "./liveIssueIds";
-import { findUIAdapter } from "../adapters/registry";
+import { adapterTranscriptMaxVisibleEntries } from "../adapters/transcript-presentation";
 import {
   summarizeNotice,
 } from "./transcriptPresentation";
@@ -31,6 +31,7 @@ const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "timed_out", "canc
 export interface IssueChatComment extends IssueComment {
   /** Canonical time retained when a sender keeps its optimistic drawing position. */
   serverCreatedAt?: Date | string;
+  questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   runId?: string | null;
   runAgentId?: string | null;
   interruptedRunId?: string | null;
@@ -136,9 +137,8 @@ const ISSUE_CHAT_TRANSCRIPT_MAX_VISIBLE_ENTRIES = 30;
 // Resolved through the registry so shared code never branches on adapter
 // identities.
 function issueChatTranscriptMaxVisibleEntries(adapterType: string | null | undefined): number {
-  if (!adapterType) return ISSUE_CHAT_TRANSCRIPT_MAX_VISIBLE_ENTRIES;
   return (
-    findUIAdapter(adapterType)?.transcriptPresentation?.maxVisibleEntries ??
+    adapterTranscriptMaxVisibleEntries(adapterType) ??
     ISSUE_CHAT_TRANSCRIPT_MAX_VISIBLE_ENTRIES
   );
 }

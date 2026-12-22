@@ -1,11 +1,13 @@
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaces, type Db } from "@paperclipai/db";
+import { executionWorkspaces, issues, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { persistActivity } from "./activity-log.js";
+import { initialRecipe, recipeOwnsSource } from "./remote-workspace-initial-recipe.js";
+import { systemNoticePresentation } from "./recovery/notice-format.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export const REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA = "paperclip.remote-workspace-abandoned-epoch.v1";
-export const ABANDONED_WORKSPACE_FILES_RETENTION_DAYS = 7;
+export const ABANDONED_WORKSPACE_FILES_RETENTION_DAYS = 30;
 export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 /**
@@ -58,5 +60,18 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
   await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "remote-workspaces",
     action: "workspace.remote_epoch_abandoned", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
     details: { abandonedEpoch: current.epoch, epoch: next.epoch, snapshotId: next.snapshotId } });
-  return { workspace: saved!, authority: next };
+  // The epoch transition is the once-only loss decision. The notice commits with it,
+  // before any replacement can try the recorded commits (which may no longer exist).
+  const recipe = current.snapshotId === null ? initialRecipe(workspace) : null;
+  const fromRecipe = !!recipe?.sealedAt && recipeOwnsSource(recipe, current);
+  if (fromRecipe) {
+    const [task] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, recipe.issueId)));
+    if (!task) throw new Error("remote_workspace_run_binding_changed");
+    const { issueService } = await import("./issues.js");
+    await issueService(tx as unknown as Db).addComment(task.id,
+      "The first turn's workspace edits were not saved. Recovery will use the original repository commits and rerun provisioning. "
+      + "If those commits are unavailable, recovery will stop rather than substitute newer files.", {},
+      { authorType: "system", presentation: systemNoticePresentation({ tone: "warning", title: "Workspace changes not saved" }) });
+  }
+  return { workspace: saved!, authority: next, fromRecipe };
 }

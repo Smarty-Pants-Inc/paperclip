@@ -42,6 +42,12 @@ export const githubReviewPolicySchema = z
     issueOpened: z.boolean().optional(),
     issueOpenedInstructions: z.string().max(12000).optional(),
     returnFailuresToRegisteredTask: z.boolean().optional(),
+    checkName: z
+      .string()
+      .trim()
+      .max(100)
+      .refine((value) => !/[\r\n]/.test(value), "Check name must be a single line.")
+      .optional(),
     reviewDrafts: z.boolean(),
     reviewBotAuthors: z.boolean(),
     includeAuthors: shortList,

@@ -832,12 +832,18 @@ pub(crate) fn read_bounded_line<R: BufRead>(
 pub struct ProviderEventSource<'a> {
     pub(crate) fd: BorrowedFd<'a>,
     pub(crate) buffered: bool,
+    /// Buffered text becomes deliverable at this instant even if the pipe stays quiet.
+    pub(crate) wake_at: Option<Instant>,
 }
 
 #[cfg(unix)]
 impl<'a> ProviderEventSource<'a> {
     pub fn new(fd: BorrowedFd<'a>, buffered: bool) -> Self {
-        Self { fd, buffered }
+        Self {
+            fd,
+            buffered,
+            wake_at: None,
+        }
     }
 
     pub(crate) fn with_buffered(mut self, buffered: bool) -> Self {
@@ -2206,7 +2212,14 @@ mod tests {
         ));
         fs::create_dir_all(&directory).unwrap();
         let shell = fs::canonicalize(directory.join(".")).unwrap().join("sh");
-        fs::copy(fs::canonicalize("/bin/sh").unwrap(), &shell).unwrap();
+        // Copy in a child process so this multi-threaded test binary never
+        // holds a writable FD that sibling `fork()`s could inherit (`ETXTBSY`).
+        let copy_status = Command::new("cp")
+            .arg(fs::canonicalize("/bin/sh").unwrap())
+            .arg(&shell)
+            .status()
+            .unwrap();
+        assert!(copy_status.success(), "cp failed: {copy_status}");
         let program = VerifiedProcessArtifact::in_place_on_trusted_root(
             shell.clone(),
             File::open(&shell).unwrap(),

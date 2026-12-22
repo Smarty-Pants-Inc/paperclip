@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { parseBuildCommit, readBuildCommit } from "./build-commit.js";
+
 const FAVICON_BLOCK_START = "<!-- PAPERCLIP_FAVICON_START -->";
 const FAVICON_BLOCK_END = "<!-- PAPERCLIP_FAVICON_END -->";
 const RUNTIME_BRANDING_BLOCK_START = "<!-- PAPERCLIP_RUNTIME_BRANDING_START -->";
@@ -218,6 +222,34 @@ function replaceMarkedBlock(html: string, startMarker: string, endMarker: string
   return `${before}${indentedContent}${after}`;
 }
 
+let checkoutCommit: string | null | undefined;
+/** The checkout's HEAD, read once: a source checkout run without a build marker, as the UI build used to read it. */
+function readCheckoutCommit(): string | null {
+  if (checkoutCommit !== undefined) return checkoutCommit;
+  try {
+    checkoutCommit = parseBuildCommit(execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: fileURLToPath(new URL("../..", import.meta.url)), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 1000,
+    }));
+  } catch {
+    checkoutCommit = null;
+  }
+  return checkoutCommit;
+}
+
+/**
+ * The install's source commit for the page (ui/src/lib/build-commit.ts reads it). The UI build no longer
+ * compiles it into the code, so an install that leaves ui/ unchanged leaves every chunk's name unchanged.
+ * Same order the UI build used: PAPERCLIP_BUILD_COMMIT, then the install's marker or build stamp, then the
+ * checkout's HEAD.
+ */
+export function pageBuildCommit(env: NodeJS.ProcessEnv = process.env): string | null {
+  return readBuildCommit({ environmentCommit: env.PAPERCLIP_BUILD_COMMIT ?? null }) ?? readCheckoutCommit();
+}
+
+export function renderBuildCommitMeta(commit: string | null): string {
+  return commit ? `<meta name="paperclip-build-commit" content="${escapeHtmlAttribute(commit)}" />` : "";
+}
+
 export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.env): string {
   const branding = getWorktreeUiBranding(env);
   const withFavicon = replaceMarkedBlock(html, FAVICON_BLOCK_START, FAVICON_BLOCK_END, renderFaviconLinks(branding));
@@ -225,6 +257,6 @@ export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.e
     withFavicon,
     RUNTIME_BRANDING_BLOCK_START,
     RUNTIME_BRANDING_BLOCK_END,
-    renderRuntimeBrandingMeta(branding),
+    [renderRuntimeBrandingMeta(branding), renderBuildCommitMeta(pageBuildCommit(env))].filter(Boolean).join("\n"),
   );
 }

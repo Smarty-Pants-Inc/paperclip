@@ -9,6 +9,7 @@ import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
+import { readStallWaiter } from "./native-blocker-stall-resume.fork.js";
 
 export async function restoreNativeSessionExecution(db: Db, input: {
   issue: Pick<typeof issues.$inferSelect, "id" | "executionRunId">;
@@ -41,26 +42,37 @@ function nativeSessionResumptionStopped(run: typeof heartbeatRuns.$inferSelect,
     typeof coordinator.failureDetail?.successorRunId === "string";
 }
 
-export async function readNativeSessionResumptionAgent(db: Db, input: {
+type NativeSessionResumptionAdmissionInput = {
   issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "executionRunId" | "checkoutRunId" | "assigneeAgentId">;
   run: typeof heartbeatRuns.$inferSelect;
   coordinator: typeof nativeRunFinalizations.$inferSelect;
-}) {
+};
+
+export async function readNativeSessionResumptionAgent(db: Db, input: NativeSessionResumptionAdmissionInput) {
+  const admission = await admitNativeSessionResumptionAgent(db, input);
+  return "agent" in admission ? admission.agent : null;
+}
+
+/** `readNativeSessionResumptionAgent`, naming the check that refused the resumption when it is refused. */
+export async function admitNativeSessionResumptionAgent(db: Db, input: NativeSessionResumptionAdmissionInput,
+  recheckStall = false):
+  Promise<{ agent: typeof agents.$inferSelect } | { refused: string; obsoleteSince?: number }> {
   const { issue, run, coordinator } = input;
   if (issue.companyId !== run.companyId || issue.id !== run.nativeIssueId ||
-      coordinator.companyId !== run.companyId || coordinator.issueId !== issue.id || coordinator.runId !== run.id ||
-      !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status) ||
-      (issue.executionRunId && issue.executionRunId !== run.id) ||
-      (issue.checkoutRunId && issue.checkoutRunId !== run.id)) return null;
+      coordinator.companyId !== run.companyId || coordinator.issueId !== issue.id || coordinator.runId !== run.id) return { refused: "task_binding" };
+  const stall = recheckStall ? await readStallWaiter(db, issue, run, coordinator) : null;
+  if (!stall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) return { refused: "task_status" };
+  if ((issue.executionRunId && issue.executionRunId !== run.id) ||
+      (issue.checkoutRunId && issue.checkoutRunId !== run.id)) return { refused: "task_held_by_another_run" };
   const [agent] = await db.select().from(agents).where(and(
     eq(agents.companyId, run.companyId), eq(agents.id, run.agentId),
   )).limit(1);
-  if (!agent || !(await evaluateAgentInvokabilityFromDb(db, agent)).invokable) return null;
+  if (!agent || !(await evaluateAgentInvokabilityFromDb(db, agent)).invokable) return { refused: "agent_not_invokable" };
   if (issue.assigneeAgentId !== run.agentId && !await getNativeReviewAssignment(db, {
     companyId: run.companyId, issueId: issue.id, agentId: run.agentId, contextSnapshot: run.contextSnapshot,
-  })) return null;
-  if (await isAutomaticRecoverySuppressedByPauseHold(db, run.companyId, issue.id)) return null;
-  if (!(await issueService(db).getDependencyReadiness(issue.id, db)).isDependencyReady) return null;
+  })) return { refused: "agent_not_assignee" };
+  if (await isAutomaticRecoverySuppressedByPauseHold(db, run.companyId, issue.id)) return { refused: "pause_hold" };
+  if (!stall && !(await issueService(db).getDependencyReadiness(issue.id, db)).isDependencyReady) return { refused: "dependencies_not_ready" };
   const [competing] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, run.companyId), ne(heartbeatRuns.id, run.id),
     inArray(heartbeatRuns.status, issue.executionRunId === run.id
@@ -68,7 +80,8 @@ export async function readNativeSessionResumptionAgent(db: Db, input: {
     or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
   )).limit(1);
-  if (competing) return null;
-  if (nativeSessionResumptionStopped(run, coordinator)) return null;
-  return agent;
+  if (competing) return { refused: "competing_run" };
+  if (nativeSessionResumptionStopped(run, coordinator)) return { refused: "stopped" };
+  if (stall && !stall.current) return { refused: "obsolete_blocker_stall", obsoleteSince: stall.since };
+  return { agent };
 }

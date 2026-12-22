@@ -56,5 +56,16 @@ export default defineConfig({
       hooks: "list",
     },
     setupFiles: ["./src/__tests__/setup-supertest.ts"],
+    // Suites run with the run_paperclip_script tool switched on, the behavior
+    // they were written for. native-tool-contract-switch.test.ts covers the
+    // switched-off default explicitly; set the variable to run any suite off.
+    // Suites also run with connection content deletion switched on, the behavior
+    // upstream's deletion suites were written for. The fork's default is off;
+    // connection-content-deletion-default-off.fork.integration.test.ts and
+    // connection-content-deletion-off.fork.integration.test.ts cover it explicitly.
+    env: {
+      PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT: process.env.PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT ?? "true",
+      PAPERCLIP_CONNECTION_CONTENT_DELETION: process.env.PAPERCLIP_CONNECTION_CONTENT_DELETION ?? "on",
+    },
   },
 });

@@ -7,20 +7,52 @@ import type { NativeStatusReassessmentScope } from "../native-status-reassessmen
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { nativeRunnerOwnershipNotHeldCondition } from "./native-runner-ownership.js";
 import { answeredConversationStatusCondition, reassessNativeStatusFromSource } from "./native-status-reassessment.js";
+import { nativeWorkspaceFinalizationNotDeferredCondition } from "./native-workspace-finalization-state.js";
 
 type Entry = { id: string; companyId: string; issueId: string; agentId: string; dueAt: number };
 
+const MAX_INLINE_PENDING_EFFECT_DECISIONS = 500;
+
 export function nativeStatusReassessmentWork(db: Db) {
-  function candidates(scope?: NativeStatusReassessmentScope, after?: string, runId?: string) {
+  /** Pre-read the tiny partial index `status_decision_effects_pending_delivery_idx`
+   * once per scan so `candidates()` avoids probing `status_decision_effects` per
+   * finalization row when zero or few pending effects exist. */
+  async function readPendingEffectDecisionIds(scope?: NativeStatusReassessmentScope): Promise<string[] | null> {
+    const rows = await db
+      .selectDistinct({ decisionId: statusDecisionEffects.decisionId })
+      .from(statusDecisionEffects)
+      .where(and(
+        scope ? eq(statusDecisionEffects.companyId, scope.companyId) : undefined,
+        scope?.issueId ? eq(statusDecisionEffects.issueId, scope.issueId) : undefined,
+        inArray(statusDecisionEffects.deliveryState, ["pending", "failed"]),
+      ))
+      .limit(MAX_INLINE_PENDING_EFFECT_DECISIONS + 1);
+    return rows.length <= MAX_INLINE_PENDING_EFFECT_DECISIONS ? rows.map((row) => row.decisionId) : null;
+  }
+
+  function candidates(
+    scope?: NativeStatusReassessmentScope,
+    after?: string,
+    runId?: string,
+    pendingEffectDecisionIds?: string[] | null,
+  ) {
     const projectedVersion = sql`case
       when jsonb_typeof(${statusDecisions.decisionJson}->'projectedStatusVersion') = 'number'
         then (${statusDecisions.decisionJson}->>'projectedStatusVersion')::numeric
       else ${statusDecisions.decisionVersion} - case when ${statusDecisions.decisionJson}->>'statusAction' = 'preserve' then 1 else 0 end
       end`;
-    const matchesDecision = sql`coalesce(${issues.lastStatusDecisionId} = ${nativeRunFinalizations.decisionId}
+    // Each is written once and read twice, so the statement stays under the client's prepared-statement length
+    // (packages/db/src/prepared-queries.ts) instead of being parsed and planned on every call.
+    // (Each is a nested SQL so that its columns keep their table names inside the subquery, which has no table of its own.)
+    const matchesDecisionCondition = sql<boolean>`coalesce(${issues.lastStatusDecisionId} = ${nativeRunFinalizations.decisionId}
       and ${statusDecisions.assessmentId} = ${workAssessments.id} and ${statusDecisions.toStatus} = ${issues.status}
       and ${projectedVersion} = ${issues.statusVersion}, false)`;
-    const answeredConversationStatus = answeredConversationStatusCondition();
+    const derived = db.select({
+      answered: sql<boolean>`${answeredConversationStatusCondition()}`.as("answered_conversation_status"),
+      matches: sql<boolean>`${matchesDecisionCondition}`.as("matches_decision"),
+    }).from(sql`(values (1)) as derived_row(one)`).as("derived");
+    const answeredConversationStatus = derived.answered;
+    const matchesDecision = derived.matches;
     // While the task is in the chat cycle a committed preserve decision is settled for status-only triggers (the evidence
     // and review arms below still select it). Once the task has left the cycle the status change is real: upstream's arm decides.
     const preserveSettled = sql`coalesce(${nativeRunFinalizations.phase} = 'committed'
@@ -38,6 +70,18 @@ export function nativeStatusReassessmentWork(db: Db) {
         or ${statusDecisions.decisionJson}->'effects' @> jsonb_build_array(jsonb_build_object('gate',
           jsonb_build_object('kind', 'interaction', 'id', ${issueThreadInteractions.id}::text))))`,
     )));
+    const pendingEffectsFilter = pendingEffectDecisionIds === undefined || pendingEffectDecisionIds === null
+      ? notExists(db.select({ id: statusDecisionEffects.id }).from(statusDecisionEffects).where(and(
+          eq(statusDecisionEffects.companyId, nativeRunFinalizations.companyId), eq(statusDecisionEffects.issueId, nativeRunFinalizations.issueId),
+          eq(statusDecisionEffects.decisionId, nativeRunFinalizations.decisionId), inArray(statusDecisionEffects.deliveryState, ["pending", "failed"]),
+        )))
+      : pendingEffectDecisionIds.length === 0
+        ? undefined
+        // One array parameter, so every count of pending decisions reads with one statement text.
+        : or(
+            isNull(nativeRunFinalizations.decisionId),
+            sql`not (${nativeRunFinalizations.decisionId} = any(${sql.param(pendingEffectDecisionIds)}::uuid[]))`,
+          );
     return db.select({ answeredConversationStatus, runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: issues.id, issueStatus: issues.status, issueStatusVersion: issues.statusVersion,
       issueDecisionId: issues.lastStatusDecisionId, coordinatorPhase: nativeRunFinalizations.phase,
@@ -53,19 +97,25 @@ export function nativeStatusReassessmentWork(db: Db) {
         eq(workAssessments.runId, nativeRunFinalizations.runId)))
       .leftJoin(statusDecisions, and(eq(statusDecisions.id, nativeRunFinalizations.decisionId),
         eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.issueId, nativeRunFinalizations.issueId)))
+      .crossJoinLateral(derived)
       .where(and(eq(heartbeatRuns.runtimeMode, "native"), nativeRunnerOwnershipNotHeldCondition(),
         ne(nativeRunFinalizations.phase, "terminal_failure"), isNotNull(nativeRunFinalizations.resultId),
+        nativeWorkspaceFinalizationNotDeferredCondition(),
         or(isNull(nativeRunFinalizations.leaseOwner), isNotNull(nativeRunFinalizations.leaseExpiresAt)),
+        // Prune superseded historical committed runs before consulting `status_decisions`:
+        // if a newer decision owns the issue and this assessment did not preserve that decision,
+        // `statusAction = 'preserve' AND prior_decision_id = last_status_decision_id` cannot hold.
+        sql`not (${nativeRunFinalizations.phase} = 'committed'
+          and ${nativeRunFinalizations.decisionId} is not null and ${issues.lastStatusDecisionId} is not null
+          and ${issues.lastStatusDecisionId} <> ${nativeRunFinalizations.decisionId}
+          and ${workAssessments.priorDecisionId} is distinct from ${issues.lastStatusDecisionId})`,
         sql`not coalesce(${nativeRunFinalizations.phase} = 'committed'
           and ${nativeRunFinalizations.decisionId} is not null and ${issues.lastStatusDecisionId} is not null
           and ${issues.lastStatusDecisionId} <> ${nativeRunFinalizations.decisionId}
           and not coalesce(${statusDecisions.decisionJson}->>'statusAction' = 'preserve'
             and ${workAssessments.priorDecisionId} = ${issues.lastStatusDecisionId}, false), false)`,
         or(statusChanged, evidenceChanged, and(matchesDecision, retiredReview)),
-        notExists(db.select({ id: statusDecisionEffects.id }).from(statusDecisionEffects).where(and(
-          eq(statusDecisionEffects.companyId, nativeRunFinalizations.companyId), eq(statusDecisionEffects.issueId, nativeRunFinalizations.issueId),
-          eq(statusDecisionEffects.decisionId, nativeRunFinalizations.decisionId), inArray(statusDecisionEffects.deliveryState, ["pending", "failed"]),
-        ))),
+        pendingEffectsFilter,
         scope ? eq(nativeRunFinalizations.companyId, scope.companyId) : undefined,
         scope?.issueId ? eq(nativeRunFinalizations.issueId, scope.issueId) : undefined,
         scope?.runId ? eq(nativeRunFinalizations.runId, scope.runId) : undefined,
@@ -80,9 +130,10 @@ export function nativeStatusReassessmentWork(db: Db) {
   }
   async function load(scope?: NativeStatusReassessmentScope, signal?: AbortSignal, canRun = () => true): Promise<Entry[]> {
     const entries: Entry[] = [];
+    const pendingEffectDecisionIds = await readPendingEffectDecisionIds(scope);
     let after: string | undefined;
     while (canRun() && !signal?.aborted) {
-      const rows = await candidates(scope, after);
+      const rows = await candidates(scope, after, undefined, pendingEffectDecisionIds);
       entries.push(...rows.map(entry));
       if (rows.length < 100) return entries;
       after = rows[rows.length - 1].runId;
@@ -111,6 +162,7 @@ export function nativeStatusReassessmentWork(db: Db) {
       matches: (item: Entry, scope?: NativeStatusReassessmentScope) => !scope || item.companyId === scope.companyId
         && (!scope.issueId || item.issueId === scope.issueId) && (!scope.runId || item.id === scope.runId)
         && (!scope.agentId || item.agentId === scope.agentId),
+      scopeKey: { entry: (item: Entry) => item.companyId, scope: (scope: NativeStatusReassessmentScope) => scope.companyId },
       load: (scope, signal) => load(scope, signal, canRun),
       check: (item, signal) => {
         if (!canRun()) throw new Error("Native status reassessment paused");

@@ -14,7 +14,10 @@ import {
   chatGitHubReviews,
   type Db,
 } from "@paperclipai/db";
-import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import {
+  resolveGitHubReviewCheckName,
+  type GitHubReviewEventContext,
+} from "@paperclipai/shared";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import {
   githubBotRepositoryClient,
@@ -58,6 +61,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
     // GitHub does not merge a draft, and marking it ready sends a new event
     // that is admitted on its own. A refused draft gets no check.
     if (event.draft && !admitted) return;
+    const checkName = resolveGitHubReviewCheckName(policy.checkName);
     await db.transaction(async tx => {
       await notifyGitHubReviewChecks(tx, { companyId: endpoint.companyId, endpointId: endpoint.id,
         repositoryId: event.repositoryId, number: event.pullNumber });
@@ -73,6 +77,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             event,
             admitted,
             reason,
+            checkName,
             runtimeGeneration:
               (endpoint.setup as { runtimeGeneration?: number })
                 .runtimeGeneration ?? 0,
@@ -150,6 +155,13 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             ...source.configuration.repositories[event.repositoryId],
           };
           const conclusion = policy.ratingThreshold === null ? "neutral" : "action_required";
+          // Keep the check name pinned from admission/first publication so a
+          // mid-review config rename never strands an in_progress check run.
+          const checkName = resolveGitHubReviewCheckName(
+            (typeof fresh.result?.checkName === "string" ? fresh.result.checkName : undefined) ??
+              (typeof fresh.payload.checkName === "string" ? fresh.payload.checkName : undefined) ??
+              policy.checkName,
+          );
           // A fork head starts no work, so no mention can bring a review for it.
           const forkHead = state === "manual_required" && fresh.payload.reason === "fork_head";
           const title = forkHead
@@ -162,7 +174,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   ? "Review execution did not complete"
                   : state === "running"
                     ? "Agent is reviewing this commit"
-                    : "Waiting for the assigned agent";
+                    : "Queued for agent";
           const github = await githubBotRepositoryClient(
             db,
             action.companyId,
@@ -204,9 +216,10 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             });
             return;
           }
+          let postedCheckId = typeof fresh.result?.checkId === "string" ? fresh.result.checkId : undefined;
           if (fresh.result?.state !== state) {
             const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
-              `/commits/${event.headSha}/check-runs?check_name=Paperclip%20Review&per_page=100`,
+              `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
             const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
@@ -238,7 +251,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               {
                 method: updateCheck ? "PATCH" : "POST",
                 body: {
-                  name: "Paperclip Review",
+                  name: checkName,
                   head_sha: event.headSha,
                   external_id: externalId,
                   ...(detailsUrl ? { details_url: detailsUrl } : {}),
@@ -254,6 +267,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
               },
             );
             await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
+            postedCheckId = String(posted.id);
             if (review)
               await lease.commit(async (tx) => {
                 await notifyGitHubReviewProjection(tx, { companyId: action.companyId, endpointId: action.endpointId });
@@ -276,6 +290,19 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     ),
                   );
               });
+          } else if (review && !review.checkId && postedCheckId) {
+            await lease.commit(async (tx) => {
+              await tx
+                .update(chatGitHubReviews)
+                .set({ checkId: postedCheckId, updatedAt: new Date() })
+                .where(
+                  and(
+                    eq(chatGitHubReviews.id, review.id),
+                    isNull(chatGitHubReviews.checkId),
+                    isNull(chatGitHubReviews.assessment),
+                  ),
+                );
+            });
           }
           const savedPolls = Number(fresh.result?.unchangedPolls);
           const unchangedPolls = fresh.status === "received" && fresh.result?.state === state
@@ -288,6 +315,8 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 status: status === "completed" ? "processed" : "received",
                 result: {
                   state,
+                  checkName,
+                  ...(postedCheckId ? { checkId: postedCheckId } : {}),
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
