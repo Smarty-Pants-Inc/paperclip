@@ -5279,8 +5279,10 @@ export function environmentRuntimeService(
                     sql`${environmentLeases.metadata} is not distinct from ${leaseRow.metadata === null ? null : JSON.stringify(leaseRow.metadata)}::jsonb`))
                   .returning();
                 const [marked] = await (borrowedClose || peer ? writeEnvironmentCleanup(db, async tx => {
-                  if (peer) await requestPeerClose(tx, leaseRow.companyId, peer);
-                  return mark(tx);
+                  const rows = await mark(tx);
+                  // Only a held sandbox asks: without the mark, nothing here waits for the peer's close.
+                  if (peer && rows.length > 0) await requestPeerClose(tx, leaseRow.companyId, peer);
+                  return rows;
                 },
                   { companyId: leaseRow.companyId, runId: heartbeatRunId, leaseId: leaseRow.id }) : mark(db));
                 if (!marked) {

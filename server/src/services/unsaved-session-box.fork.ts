@@ -26,6 +26,8 @@ async function lastSessionOnBox(db: Db, lease: Box) {
     runId: environmentLeases.heartbeatRunId,
     windowMs: sql<unknown>`${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`,
     savedAt: sql<string | null>`${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}'`,
+    save: sql<string | null>`${environmentLeases.metadata}#>>'{nativeHarnessBackup,manifestSha256}'`,
+    createdAt: environmentLeases.createdAt,
     termination: sql<string | null>`${environmentLeases.metadata}#>>'{remoteExecutionTermination,state}'`,
     startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode,
   }).from(environmentLeases).leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
@@ -36,12 +38,15 @@ async function lastSessionOnBox(db: Db, lease: Box) {
   for (const [index, row] of rows.entries()) {
     if (!row.runId || !row.startedAt || row.runtimeMode !== "native"
       || await nativeRunNeverLaunchedRunner(db, row.runId, lease.companyId)) continue;
-    const startedAt = row.startedAt.getTime();
     // Its own row and the later ones: an earlier row's save belongs to an earlier run, even one made while this run waited.
-    const since = rows.slice(0, index + 1);
+    // A new row starts as a copy of the previous one, save included. A copied save was made before the row, or, when the
+    // two controllers' clocks differ, is still the save an earlier row names.
+    const since = rows.slice(0, index + 1), earlierSaves = new Set(rows.slice(index + 1).map(entry => entry.save));
+    const takenAt = row.createdAt.getTime();
     return { runId: row.runId, warm: typeof row.windowMs === "number" && row.windowMs > 0,
       gone: since.some(entry => entry.termination === "destroyed"),
-      saved: since.some(entry => entry.savedAt !== null && Date.parse(entry.savedAt) >= startedAt) };
+      saved: since.some(entry => entry.savedAt !== null && Date.parse(entry.savedAt) >= takenAt
+        && (entry.save === null || !earlierSaves.has(entry.save))) };
   }
   return null;
 }

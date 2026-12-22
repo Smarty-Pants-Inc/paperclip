@@ -74,8 +74,9 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
     return { issueId, owner, ownerLease, waiter, held: await lease(issueId, waiter, folder, box, now - MINUTE, input.waiterLease) };
   }
   /** What the owner's close writes when it saved the session. */
-  const save = (leaseId: string) => db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata}
-    || ${JSON.stringify({ nativeHarnessBackup: { completedAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, leaseId));
+  const save = (leaseId: string, stamp: { completedAt: string; manifestSha256: string } = { completedAt: new Date().toISOString(),
+    manifestSha256: `sha256:${randomUUID().replaceAll("-", "").repeat(2)}` }) => db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata}
+    || ${JSON.stringify({ nativeHarnessBackup: stamp })}::jsonb` }).where(eq(environmentLeases.id, leaseId));
   async function sweep() {
     for (let pass = 0; pass < 2; pass++) {
       await runOwnershipReconciliationPass(db, { state: createOwnershipReportState(), record: true });
@@ -115,6 +116,29 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
     await sweep();
     expect((await row(held)).status).toBe("released");
   }, 60_000);
+
+  // The next run's row starts as a copy of the previous row, with its save. That save can finish after the next run
+  // was claimed and before it took the sandbox; the previous row can also hold a newer save by the time it is read.
+  it.each(["still on the previous row and stamped by a clock that runs ahead", "replaced there by a newer save"])(
+    "does not take a save copied from the previous row, %s, for this run's own", async previousRow => {
+      const issueId = randomUUID(), folder = await workspace(), box = `sandbox://fake/${randomUUID()}`, now = Date.now();
+      await db.insert(issues).values({ id: issueId, companyId, title: "Copied save", status: "blocked", assigneeAgentId: agentId, executionWorkspaceId: folder });
+      const first = await run(issueId, now - 10 * MINUTE, { status: "succeeded", started: true });
+      const earlier = await lease(issueId, first, folder, box, now - 10 * MINUTE, "expired");
+      const second = await run(issueId, now - 5 * MINUTE, { status: "succeeded", started: true });
+      const held = await lease(issueId, second, folder, box, now - 5 * MINUTE + 2_000, "released");
+      const copied = { completedAt: new Date(now - 5 * MINUTE + (previousRow.startsWith("still") ? 3_000 : 1_000)).toISOString(), manifestSha256: `sha256:${"a".repeat(64)}` };
+      await save(held, copied);
+      await save(earlier, previousRow.startsWith("still") ? copied : undefined);
+      await roads["the task is finished"]!(issueId);
+      await sweep();
+      expect((await row(held)).status).toBe("released");
+
+      await save(held);
+      await roads["the task is finished"]!(issueId);
+      await sweep();
+      expect((await row(held)).status).toBe("expired");
+    }, 60_000);
 
   // The provider is an outside service: a small stand-in that hands out and destroys sandboxes. No waiting run is needed here.
   it("keeps it when the environment changed before the task's next start, until the session is saved", async () => {
@@ -192,6 +216,30 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
         await release(task.waiter);
         expect(await row(task.held)).toMatchObject({ status: "released", cleanupStatus: "success" });
         expect(await boxState(task.held)).toBe("stopped");
+      } finally { unsubscribe(); }
+    }, 60_000);
+
+    it("does not ask for the close when the lease changed before it was marked", async () => {
+      const task = await onPeer();
+      const asked: unknown[] = [];
+      const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.nativeWarmOwnerHandover, (event, hints) => {
+        if (event === "settled") asked.push(...hints ?? []);
+      });
+      try {
+        let releasing: Promise<unknown> | undefined;
+        await db.transaction(async tx => {
+          const [me] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+          await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"changedMeanwhile": true}'::jsonb` })
+            .where(eq(environmentLeases.id, task.held));
+          releasing = release(task.waiter);
+          await expect.poll(async () => (await db.execute<{ waiting: boolean }>(sql`select exists (select from pg_stat_activity
+            where ${me!.pid} = any(pg_blocking_pids(pid))) as waiting`))[0]!.waiting, { timeout: 30_000 }).toBe(true);
+        });
+        await releasing;
+        expect((await row(task.held)).metadata?.warmCloseOwed).toBeUndefined();
+        expect(asked).toEqual([]);
+        await release(task.waiter);
+        expect(asked).toHaveLength(1);
       } finally { unsubscribe(); }
     }, 60_000);
 
