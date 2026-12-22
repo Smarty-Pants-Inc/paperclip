@@ -32,6 +32,8 @@ const RECHECK_DELAYS_MS = [5_000, 10_000, 20_000, 30_000, 60_000];
 const RECHECKS_BEFORE_ANONYMOUS = 3;
 const FIRST_CHECK_TIMEOUT_MS = 10_000;
 const RECHECK_TIMEOUT_MS = 25_000;
+// Fork: the longest a run's first turn waits for the bridge to be read once.
+const RUN_BOUNDARY_WAIT_MS = 8_000;
 
 /** A process-lifetime transport, with authority only while its controller owns a run.
  * No run token or GitHub credential is stored in the provider's environment/files.
@@ -79,6 +81,7 @@ export async function createNativeGitHubAccess(input: {
   let stopping: Promise<void> | undefined;
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
   let bridgePollingPaused = false;
+  let runBoundary = Promise.resolve();
   const stopBridge = async () => {
     bridge?.markOrderlyCompletion?.();
     await bridge?.stop();
@@ -256,7 +259,11 @@ export async function createNativeGitHubAccess(input: {
             binding.issueId !== input.scope.issueId) throw new Error("GitHub session scope mismatch");
         const owner = { ...binding };
         active = owner;
-        void syncBridgePolling();
+        const waited = new AbortController();
+        runBoundary = Promise.race([
+          Promise.resolve(syncBridgePolling()).catch(() => undefined),
+          delay(RUN_BOUNDARY_WAIT_MS, undefined, { signal: AbortSignal.any([waited.signal, stopWaits.signal]) }).catch(() => undefined),
+        ]).finally(() => waited.abort());
         return () => {
           if (active === owner) {
             active = null;
@@ -264,6 +271,14 @@ export async function createNativeGitHubAccess(input: {
           }
         };
       },
+      /**
+       * Fork: await this before the active run's first turn. A command that an ended run left behind may have asked while no
+       * run was active. It is refused, never answered for this run; once this resolves, a request can no longer be mistaken
+       * for such a one. Resolves at once unless the bridge was paused, ends with `signal`, and never rejects or waits longer
+       * than some seconds.
+       */
+      runBoundary: (signal?: AbortSignal): Promise<void> => !signal ? runBoundary : Promise.race([runBoundary,
+        delay(RUN_BOUNDARY_WAIT_MS, undefined, { signal, ref: false }).catch(() => undefined)]),
       stop,
     });
     const giveUpTransport = async () => {

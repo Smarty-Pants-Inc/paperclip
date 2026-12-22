@@ -18458,6 +18458,8 @@ async function executePaperclipNativeSessionAttempt(
                   throw beforeTurn;
                 }
                 if (session.resolveRuntimeRequest) await liveQuestions.attach();
+                // Fork: no GitHub command of this run may be taken for one that an ended run left behind in the box.
+                await githubAccess?.runBoundary?.(active.admissionAbort!.signal);
                 if (active.cancelRequested) {
                   await active.cancellationSettled;
                   throw new NativeCancellationPendingRecoveryError();

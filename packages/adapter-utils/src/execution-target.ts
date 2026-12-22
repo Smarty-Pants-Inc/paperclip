@@ -383,7 +383,8 @@ export interface AdapterExecutionTargetPaperclipBridgeHandle {
   pausePolling?(): void | Promise<void>;
   /**
    * File bridge only. Resume polling after `pausePolling()`, polling at once
-   * instead of waiting out the idle interval.
+   * instead of waiting out the idle interval. Resolves once what was asked
+   * during the pause has been read and new requests reach the host.
    */
   resumePolling?(): void | Promise<void>;
   /**
