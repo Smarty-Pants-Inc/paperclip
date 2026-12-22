@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: fork-only case for a server default; the owning suite, workspace-preferences.test.ts, stays byte-equal to upstream.
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDb } from "@paperclipai/db";
