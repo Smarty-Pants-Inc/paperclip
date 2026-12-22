@@ -213,24 +213,27 @@ describe.skipIf(!support.supported)("a card an agent addresses to a person", () 
       const other = await garden();
       const task = kind === "private" ? (await g.privateTask("task")).task : await g.newTask({});
       const ask = await g.work(task.id);
-      const membership = and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, g.stranger));
+      // Has never belonged to any company. A person of this case's own, so nobody else's memberships are touched.
+      const nobody = `sorrel-${randomUUID().slice(0, 8)}`;
+      await g.db.insert(authUsers).values({ id: nobody, name: "sorrel", email: `${nobody}@fixture.invalid`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+      const membershipsOf = (userId: string, ...more: Parameters<typeof and>) =>
+        and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId), ...more);
+      const here = membershipsOf(g.stranger, eq(companyMemberships.companyId, g.companyId));
+      expect(await g.db.select().from(companyMemberships).where(membershipsOf(g.stranger, eq(companyMemberships.companyId, other.companyId)))).toHaveLength(1);
+      expect(await g.db.select().from(companyMemberships).where(membershipsOf(nobody))).toEqual([]);
       const before = await g.grants();
-      for (const leaves of ["was never a member", "left", "belongs to no company"] as const) {
-        const mine = and(membership, eq(companyMemberships.companyId, g.companyId));
-        if (leaves === "left") await g.db.insert(companyMemberships).values({ companyId: g.companyId, principalType: "user", principalId: g.stranger, membershipRole: "owner", status: "archived" });
-        else await g.db.delete(companyMemberships).where(mine);
-        const elsewhere = and(membership, eq(companyMemberships.companyId, other.companyId));
-        if (leaves === "belongs to no company") await g.db.delete(companyMemberships).where(membership);
-        expect(await g.db.select().from(companyMemberships).where(elsewhere)).toHaveLength(leaves === "belongs to no company" ? 0 : 1);
-        await g.db.insert(instanceUserRoles).values({ userId: g.stranger, role: "instance_admin" });
+      for (const [leaves, person] of [["was never a member", g.stranger], ["left", g.stranger], ["belongs to no company", nobody]] as const) {
+        await g.db.delete(companyMemberships).where(here);
+        if (leaves === "left") await g.db.insert(companyMemberships).values({ companyId: g.companyId, principalType: "user", principalId: person, membershipRole: "owner", status: "archived" });
+        await g.db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
         try {
-          expect(await g.reads(g.stranger, task.id), "their own page").toBe(404);
-          const { card, refusal } = await ask(way, g.stranger, "questions", `plant-${leaves}`);
+          if (person === g.stranger) expect(await g.reads(person, task.id), "their own page").toBe(404);
+          const { card, refusal } = await ask(way, person, "questions", `plant-${leaves}`);
           expect(card, leaves).toBeUndefined();
           expect(refusal).toContain("interaction_addressee_user_unavailable");
           expect(refusal).toContain("not an active member of this company");
         } finally {
-          await g.db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, g.stranger));
+          await g.db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, person));
         }
       }
       expect(await g.cards(task.id)).toEqual([]);
@@ -272,7 +275,8 @@ describe.skipIf(!support.supported)("a card an agent addresses to a person", () 
     const { card, refusal } = await ask("tool", undefined);
     expect(refusal).toBeUndefined();
     expect(await g.cards(task.id)).toEqual([{ id: card!.id }]);
-    expect(await g.db.select({ to: issueThreadInteractions.addresseeUserId }).from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.id))).toEqual([{ to: null }]);
+    expect(await g.db.select({ to: issueThreadInteractions.addresseeUserId }).from(issueThreadInteractions)
+      .where(and(eq(issueThreadInteractions.companyId, g.companyId), eq(issueThreadInteractions.id, card!.id)))).toEqual([{ to: null }]);
     expect(await g.grants()).toEqual(before);
   });
 
