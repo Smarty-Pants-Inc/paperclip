@@ -253,7 +253,8 @@ export async function admitExplicitNativeContinuation(input: {
   interactionPayload?: unknown;
   dryRun?: boolean;
   onBlocked?: (reason: string, message: string) => void;
-}): Promise<{ previousRunId: string; commentId: string | null; failedRunId?: string; taskRetryRequestId?: string; queuedCommentInterruptId?: string; readiness?: ContinuationReadiness } | null> {
+}): Promise<{ previousRunId: string; commentId: string | null; failedRunId?: string; taskRetryRequestId?: string; queuedCommentInterruptId?: string;
+  readiness?: ContinuationReadiness; savedAnswerActionId?: string } | null> {
   const { db, companyId, issueId, agentId, actorId, commentId } = input;
   const blocked = (reason: string, message: string) => { input.onBlocked?.(reason, message); return null; };
   let blocker: Awaited<ReturnType<typeof getExecutionBlocker>> = null;
@@ -905,7 +906,7 @@ export async function admitExplicitNativeContinuation(input: {
       }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
     }
   });
-  for (const proof of superseded.values()) await retireSavedResult(db, task, actorId, proof);
+  for (const proof of superseded.values()) await retireSavedResult(db, task, proof);
   if (nativeSources.length) await db.update(nativeRunFinalizations).set({
     failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "explicit_user_continuation" })}::jsonb`,
     updatedAt: new Date(),
@@ -971,6 +972,10 @@ export async function admitExplicitNativeContinuation(input: {
     }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, input.taskRetryRequestId)));
   }
   await liftInterruptionBlock(db, task, actions, sources, input.successorRunId);
+  // Fork: a saved answer needs the hold we actually settled, not an id
+  // supplied by a wake. The worker uses it to return an unstarted receipt.
+  if (decided?.source.interactionKind === "ask_user_questions" && superseded.size && (input.resumingSavedResultAnswer || task.status === "blocked"))
+    return { ...continuation, savedAnswerActionId: superseded.values().next().value?.actionId };
   return continuation;
 }
 

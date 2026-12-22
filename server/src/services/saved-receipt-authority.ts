@@ -17,6 +17,7 @@ type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "st
 export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusDecisionId"> & {
   wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
   wait?: Record<string, unknown>;
+  liftedForAnswer?: true;
   originalReason?: string | null;
   explicitRetryRunId?: string;
   explicitRetryAt?: string;

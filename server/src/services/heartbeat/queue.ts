@@ -6457,7 +6457,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 issueId: issue.id, agentId, context: enrichedContextSnapshot }),
             );
 
-          if (savedPerson?.kind === "answer" && issue.status === "todo" && !await isUnstartedTaskQuestionAnswer(tx as unknown as Db, {
+          if ((savedPerson?.kind === "answer" || savedResultAnswerId) && issue.status === "todo" && !await isUnstartedTaskQuestionAnswer(tx as unknown as Db, {
             companyId: issue.companyId, issueId: issue.id, interactionId: enrichedContextSnapshot.interactionId,
           })) return { kind: "deferred" as const };
           if (blockedInteractionWake) {
@@ -7239,7 +7239,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
-          if (savedResultAnswerId && !explicitContinuation) return { kind: "deferred" as const };
+          if (savedResultAnswerId && !explicitContinuation?.savedAnswerActionId) return { kind: "deferred" as const };
           if (explicitContinuation) {
             // A verified explicit continuation owns its own run and adopts the
             // saved comments. Do not promote their carrier as another primary.
@@ -7420,6 +7420,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          // Fork: bind a promoted answer (or one that lifted its own files
+          // block) to the actual receipt and the resulting locked decision.
+          if (explicitContinuation?.savedAnswerActionId) {
+            const task = await lockIssue();
+            const lifted = issue.status === "blocked" && task?.status === "todo";
+            if (savedResultAnswerId || lifted) {
+              const { bindSavedAnswer } = await import("../superseded-preserved-result.fork.js");
+              newRun.contextSnapshot = await bindSavedAnswer(tx as unknown as Db, task, newRun,
+                explicitContinuation.savedAnswerActionId, lifted);
+            }
+          }
           // Fork: bind only this newly admitted person's Retry to a verified
           // predecessor. Leave the reset in place on disk for older workers.
           if ((opts.taskRetryRequestId || opts.failedRunId) && personRetryQuestionSource && !personRetryQuestionSource.automatic &&

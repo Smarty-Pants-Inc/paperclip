@@ -1,11 +1,10 @@
 // Fork: a saved answer behind a newer turn is history, not work to replay.
-import { and, asc, eq, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, chatConversations, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueAccessGrants,
+  agentWakeupRequests, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
   issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, type Db,
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
-import { redactNativeResultText } from "../redaction.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
 import { readObject } from "../lib/objects.js";
 import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
@@ -16,7 +15,7 @@ import { insertIssueComment } from "./issue-comment-writes.js";
 import { newerResultAttempt } from "./preserved-result-finalization.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
-import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { heldPersonDecision, savedReceiptCurrent } from "./saved-receipt-authority.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { RUN_ANSWER_COPIES_DELETED_MARKER, RUN_CONTENT_DELETED_MARKER } from "./tool-access/connections/run-session-reset.js";
 import { completedWorkspaceRecoveryCondition, immutableRemoteWorkspaceRecoveryAttachment } from "./workspace-recovery-receipt.js";
@@ -85,6 +84,30 @@ export async function resumeEarlierSavedAnswer(db: Db, issueId: string, trigger:
   return Boolean(after?.runId && after.status !== "deferred_issue_execution");
 }
 
+// Only called under the admission lock, after binding the actual primary
+// receipt. A stale claim can now hand it back via the resolved recovery.
+export async function bindSavedAnswer(db: Db, task: Parameters<typeof heldPersonDecision>[1] | null,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id" | "agentId" | "wakeupRequestId">,
+  recoveryActionId: string, lifted: boolean) {
+  const { companyId, id, agentId, wakeupRequestId } = run;
+  const wait = { reason: "execution_recovery", recoveryActionId,
+    message: "The task changed before the turn could start. Your answer is saved." };
+  if (!task || !wakeupRequestId) throw new Error("Missing saved answer binding");
+  const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+    eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.runId, id), eq(agentWakeupRequests.id, wakeupRequestId)));
+  const saved = wake && await heldPersonDecision(db, task, { ...wake, payload: { ...wake.payload, executionWait: wait } });
+  if (saved?.kind !== "answer" || !await savedReceiptCurrent(db, task, agentId, saved, id))
+    throw new PersistedExecutionWaitRefusal(wait.message);
+  if (lifted) saved.liftedForAnswer = true;
+  const [bound] = await db.update(heartbeatRuns).set({
+    contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot}, '{savedPersonDecision}', ${JSON.stringify(saved)}::jsonb)`,
+  }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, id),
+    eq(heartbeatRuns.wakeupRequestId, wakeupRequestId), eq(heartbeatRuns.status, "queued")))
+    .returning({ context: heartbeatRuns.contextSnapshot });
+  if (!bound?.context) throw new Error("Missing queued answer");
+  return bound.context;
+}
+
 // The caller locks the task, action, coordinator and source. This proves
 // preservation only. It does not make an old epoch usable for execution.
 export async function savedResultRetirementProof(db: Db, issueId: string, run: Source,
@@ -119,9 +142,9 @@ export async function savedResultRetirementProof(db: Db, issueId: string, run: S
 }
 export type SavedResultRetirement = NonNullable<Awaited<ReturnType<typeof savedResultRetirementProof>>>;
 
-// Never turn an old answer into a reply to a new message. Only the notice's
-// body enters turn history; the private answer, when allowed, is a UI detail.
-async function earlierAnswer(db: Db, task: Task, actorId: string, proof: SavedResultRetirement) {
+// Link to the original run. A private chat can be shared later, so even
+// its notice metadata must not contain another copy of the answer.
+async function earlierAnswer(db: Db, task: Task, proof: SavedResultRetirement) {
   const { companyId, id: issueId } = task;
   const [row] = await db.select({ run: heartbeatRuns, accepted: nativeRunResults }).from(heartbeatRuns)
     .innerJoin(nativeRunResults, and(eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
@@ -140,35 +163,16 @@ async function earlierAnswer(db: Db, task: Task, actorId: string, proof: SavedRe
   if (posted) return;
   const result = accepted.resultJson.result as { summary?: unknown } | undefined;
   if (typeof result?.summary !== "string" || !result.summary.trim()) return;
-  let text: string | undefined;
-  if (task.scope === "chat" && task.visibility === "private" && task.privacyRootIssueId === task.id && !task.privacyParentIssueId
-      && !task.channelId && !task.projectId && task.conversationAgentId === run.agentId && task.conversationUserId === actorId
-      && run.responsibleUserId === actorId && task.responsibleUserId === actorId
-      && task.conversationSessionGeneration === run.contextSnapshot?.conversationSessionGeneration) {
-    const [external] = await db.select({ id: chatConversations.id }).from(chatConversations).where(and(
-      eq(chatConversations.companyId, companyId), eq(chatConversations.issueId, issueId))).limit(1);
-    const [shared] = await db.select({ id: issueAccessGrants.id }).from(issueAccessGrants).where(and(
-      eq(issueAccessGrants.issueId, issueId), isNull(issueAccessGrants.revokedAt), or(
-        and(eq(issueAccessGrants.subjectType, "user"), ne(issueAccessGrants.subjectId, actorId)),
-        and(eq(issueAccessGrants.subjectType, "agent"), ne(issueAccessGrants.subjectId, run.agentId))))).limit(1);
-    if (!external && !shared) {
-      const { acceptedResponseDigestMatches } = await import("./native-runtime/native-run-finalizer.js");
-      if (await acceptedResponseDigestMatches(db, run, accepted)) {
-        const mask = await createRunSecretRedactionRegistry(db).registeredValuesRedactorForRun(companyId, run.id);
-        text = redactNativeResultText(mask(result.summary));
-      }
-    }
-  }
   await insertIssueComment(db, { companyId, issueId, authorType: "system", noSync: true, clientRequestId: key,
     body: "An earlier answer was not shown because its files could not be saved at the time. The files have since been saved. This is not a reply to your latest message.",
     presentation: { ...systemNoticePresentation({ tone: "info", title: "An earlier answer was not shown" }), detailsDefaultOpen: true },
     metadata: { version: 1, sections: [{ title: "Earlier answer", rows: [
-      { type: "run_link", runId: run.id, title: "Earlier run" }, ...(text ? [{ type: "text" as const, text }] : []),
+      { type: "run_link", runId: run.id, title: "Earlier run" },
     ] }] } });
 }
 
 // Only after all normal admission (including every other hold and Stop) passed.
-export async function retireSavedResult(db: Db, task: Task, actorId: string, proof: SavedResultRetirement) {
+export async function retireSavedResult(db: Db, task: Task, proof: SavedResultRetirement) {
   const { NATIVE_FINALIZATION_SUPERSEDED } = await import("./native-runtime/native-run-finalizer.js");
   const [retired] = await db.update(nativeRunFinalizations).set({ failureCode: NATIVE_FINALIZATION_SUPERSEDED,
     nextAttemptAt: null, updatedAt: new Date(), failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
@@ -178,5 +182,5 @@ export async function retireSavedResult(db: Db, task: Task, actorId: string, pro
       eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.leaseOwner),
       sql`${nativeRunFinalizations.failureCode} is distinct from ${NATIVE_FINALIZATION_SUPERSEDED}`))
     .returning({ id: nativeRunFinalizations.runId });
-  if (retired) await earlierAnswer(db, task, actorId, proof);
+  if (retired) await earlierAnswer(db, task, proof);
 }

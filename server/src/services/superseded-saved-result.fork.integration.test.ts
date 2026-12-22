@@ -4,7 +4,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb,
   environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issueRecoveryActions,
-  issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
+  issues, issueQuestionResponseDeliveries, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
@@ -255,6 +255,11 @@ describe("continuing a chat after its saved result was overtaken", () => {
     if (sent) expect(JSON.stringify(next.contextSnapshot)).toContain(sent);
     await f.sweep();
     expect((await expectOne(f)).id).toBe(next.id);
+    if (kind === "answer") {
+      const checked = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId,
+        runId: next.id, expectedStatus: "queued", now: new Date() });
+      expect(checked, checked.outcome === "cancelled" ? checked.reason : "answer admission").toMatchObject({ outcome: "not_stale" });
+    }
   }, 60_000);
 
   it("an overtaken save preserves verified current copy-back outside the task's own directory", async () => {
@@ -508,7 +513,14 @@ describe("continuing a chat after its saved result was overtaken", () => {
     await db.update(workspaceOperations).set({ status: "succeeded" }).where(eq(workspaceOperations.id, f.source.operationId));
     await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000) }).where(eq(agentWakeupRequests.companyId, f.companyId));
     await f.sweep();
-    await expectOne(f);
+    const next = await expectOne(f);
+    if (kind === "answer") {
+      expect.soft(next.contextSnapshot?.savedPersonDecision).toMatchObject({ kind: "answer", wakeId: next.wakeupRequestId });
+      expect(await db.transaction(tx => savedRunCurrent(tx as unknown as typeof db, next, "claim"))).toBe(true);
+      const checked = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId,
+        runId: next.id, expectedStatus: "queued", now: new Date() });
+      expect(checked, checked.outcome === "cancelled" ? checked.reason : "answer promotion").toMatchObject({ outcome: "not_stale" });
+    }
   });
 
   it.each(["terminal failure", "committed", "seven open cards", "legacy", "legacy with seven open cards"])("heals an old parked message on the first pass: %s", async kind => {
@@ -575,6 +587,46 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(await f.successors()).toHaveLength(0);
   });
 
+  it.each(["backlog", "blocked", "reassigned"])("a board change after the answer lift keeps its receipt: %s", async change => {
+    const f = await seed({ missing: true, task: change === "reassigned" });
+    await f.answer();
+    const [waiting] = await f.wakes();
+    await db.update(workspaceOperations).set({ status: "succeeded" }).where(eq(workspaceOperations.id, f.source.operationId));
+    await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000) }).where(eq(agentWakeupRequests.id, waiting!.id));
+    await f.sweep();
+    const next = await expectOne(f);
+    const task = and(eq(issues.companyId, f.companyId), eq(issues.id, f.issueId));
+    expect((await db.select().from(issues).where(task))[0]?.status).toBe("todo");
+    await db.update(issues).set(change === "reassigned" ? { assigneeAgentId: null, assigneeUserId: f.userId }
+      : { status: change, blockedTransitionAt: change === "blocked" ? new Date() : null }).where(task);
+    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId,
+      runId: next.id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled" });
+    expect(await f.successors()).toHaveLength(0);
+    expect((await f.wakes())[0]).toMatchObject({ id: waiting!.id, status: "deferred_issue_execution", runId: null });
+  });
+
+  it("one saved answer delivered directly and by the sweep at once still gets one run", async () => {
+    const f = await seed({ missing: true });
+    const card = await f.answer();
+    const [waiting] = await f.wakes();
+    expect(waiting).toMatchObject({ status: "deferred_issue_execution", idempotencyKey: `question-response:${card}` });
+    await db.update(workspaceOperations).set({ status: "succeeded" }).where(eq(workspaceOperations.id, f.source.operationId));
+    await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000) }).where(eq(agentWakeupRequests.id, waiting!.id));
+    // The first worker committed its wake but did not record the reply.
+    // A new worker reclaims the delivery while the sweep promotes the wake.
+    const delivery = and(eq(issueQuestionResponseDeliveries.companyId, f.companyId), eq(issueQuestionResponseDeliveries.interactionId, card));
+    const [pending] = await db.update(issueQuestionResponseDeliveries).set({ status: "delivering", deliveryMode: null,
+      lastAttemptAt: new Date(Date.now() - 60 * 60_000) }).where(delivery).returning();
+    await Promise.all([f.sweep(), questionResponseDeliveryService(db, { heartbeat: f.heartbeat }).deliver(card)]);
+    const [retried] = await db.select().from(issueQuestionResponseDeliveries).where(delivery);
+    expect(retried?.attemptCount).toBe(pending!.attemptCount + 1);
+    const next = await expectOne(f);
+    expect(next).toMatchObject({ wakeupRequestId: waiting!.id, contextSnapshot: { interactionId: card } });
+    await f.sweep();
+    expect(await f.wakes()).toHaveLength(1);
+    expect((await expectOne(f)).id).toBe(next.id);
+  });
+
   it.each(["unchanged", "status version", "board decision", "Stop", "already parked todo"])(
     "a promoted saved answer still belongs to the original decision: %s", async change => {
       const f = await seed({ missing: true, task: true });
@@ -603,9 +655,17 @@ describe("continuing a chat after its saved result was overtaken", () => {
           contextSnapshot: { issueId: f.issueId }, status: "cancelled", finishedAt: now,
           resultJson: { personStop: { requestedAt: now.toISOString() } } });
       }
-      for (const stage of ["claim", "checkout", "dispatch"] as const) {
-        expect.soft(await db.transaction(tx => savedRunCurrent(tx as unknown as typeof db, next, stage)), stage).toBe(change === "unchanged");
-      }
+      // The queued receipt has no execution owner until claim. Also check
+      // the later guards with that exact owner, so a missing claim cannot
+      // mask a changed decision. Leave the real queued row for dispatch.
+      await db.transaction(async tx => {
+        const current = (stage: "claim" | "checkout" | "dispatch") => savedRunCurrent(tx as unknown as typeof db, next, stage);
+        expect.soft(await current("claim"), "claim").toBe(change === "unchanged");
+        await tx.update(issues).set({ executionRunId: next.id }).where(task);
+        expect.soft(await current("checkout"), "checkout").toBe(change === "unchanged");
+        expect.soft(await current("dispatch"), "dispatch").toBe(change === "unchanged");
+        await tx.update(issues).set({ executionRunId: null }).where(task);
+      });
       const checked = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId,
         runId: next.id, expectedStatus: "queued", now: new Date() });
       if (change === "unchanged") expect(checked.outcome).toBe("not_stale");
