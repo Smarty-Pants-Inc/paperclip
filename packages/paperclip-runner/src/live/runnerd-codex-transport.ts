@@ -5203,6 +5203,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (method === "turn/interrupt") {
       try {
         await this.#command("turn.interrupt", params);
+        // Fork: after a stop it could not carry out, the Runner can answer that nothing is left to interrupt. Such a
+        // turn gets no end, so that stop's refusal is the answer.
+        const stop = this.#openTurnStop;
+        if (stop !== null && this.#core?.getCommand(stop.commandId)?.status === "failed") await this.#waitCommand("turn.stop", stop.commandId);
       } catch (error) {
         // Fork: a Runner without a provider refuses to interrupt the turn it still names as active.
         if (!await this.#interruptTurnWithoutProvider(String(params.turnId ?? this.#turnId))) throw error;

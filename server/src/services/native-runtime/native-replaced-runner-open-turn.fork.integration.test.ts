@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, renameSync, rmdirSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
@@ -15,6 +16,7 @@ import { agentRoutes } from "../../routes/agents.js";
 import { heartbeatService } from "../heartbeat.js";
 
 const provider = resolve(import.meta.dirname, "../../../../packages/paperclip-runner/test/fixtures/fake-late-accounting-codex-app-server.mjs");
+const STOP_CLOSES = "the Runner refused the Stop; closing the session to end the run";
 const quote = (part: string) => `'${part.replaceAll("'", "'\\''")}'`;
 
 // Real heartbeat, runnerd, PRP and native finalization. The provider command is the process boundary: it sends usage
@@ -26,8 +28,9 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
   /**
    * `turnQuietMs`: how long the controller waits before it ends the open turn by itself. `turn`: the turn that is left
    * open; the runs before it end normally. `liveProvider`: no Runner is lost; the provider holds that turn and does not
-   * know the interrupt. `race`: so too, but the provider ends the turn just as it refuses the Stop, and the run then takes
-   * longer to save than the Stop waits before it closes a session.
+   * know the interrupt. `race`: so too, but the provider ends the turn just as it refuses the Stop, and the run does not save
+   * before the Stop closes its session. `refuseTurnStop`: the Runner cannot save its provider state when it gets the stop of
+   * the open turn, so it refuses that stop.
    */
   async function openTurn(turnQuietMs: number, options: { turn?: number; liveProvider?: boolean; race?: boolean; lifecycle?: "per_turn" | "warm"; refuseTurnStop?: boolean } = {}) {
     const turn = options.turn ?? 1;
@@ -48,6 +51,7 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     const diagnostics: string[] = [];
     const commands: string[] = [];
+    const stopAnswers: { status: string; message: string }[] = [];
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -69,9 +73,21 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
             const queue = authority.queueCommand.bind(authority);
             authority.queueCommand = (type, payload, commandId, immediately) => {
               commands.push(type);
-              // The Runner itself refuses a steer in this state. Sent in place of the stop, it is a stop the Runner refuses.
-              return options.refuseTurnStop && type === "turn.stop" && commandId?.startsWith("command_open_turn_stop_")
-                ? queue("turn.steer", { text: "refused" }, commandId, immediately) : queue(type, payload, commandId, immediately);
+              if (options.refuseTurnStop && commandId?.startsWith("command_open_turn_stop_")) {
+                const saved = join(root, execution.session.normalizedSessionId!, "runner", "codex-provider-state.json");
+                // A directory in the place of its state file: the Runner cannot replace that file.
+                renameSync(saved, `${saved}.aside`);
+                mkdirSync(saved);
+                const settled = authority.onReadableStateChange(() => {
+                  const stop = authority.getCommand(commandId);
+                  if (!stop || stop.status === "pending") return;
+                  settled();
+                  stopAnswers.push({ status: stop.status, message: JSON.stringify(stop.result) });
+                  rmdirSync(saved);
+                  renameSync(`${saved}.aside`, saved);
+                });
+              }
+              return queue(type, payload, commandId, immediately);
             };
             return registerRunnerPrpAuthority({ companyId, runId, authority });
           },
@@ -80,16 +96,17 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
         return bundle.transport;
       } });
     }
-    /** Once the Stop has cancelled the session, its run saves its state only after the 2 s the Stop waits. */
+    /** Once the Stop has cancelled the session, its run saves its state only when the run's log says that the Stop closes it. */
     function endingSlowly(session: NativeSession): NativeSession {
-      let cancelledAt = 0;
+      let cancelled = false;
       return new Proxy(session, { get(target, key) {
         if (options.race && key === "cancel") return (...input: Parameters<NonNullable<NativeSession["cancel"]>>) => {
-          cancelledAt = Date.now();
+          cancelled = true;
           return target.cancel!(...input);
         };
         if (options.race && key === "snapshot") return async (...input: Parameters<NativeSession["snapshot"]>) => {
-          if (cancelledAt > 0) await waitForCondition("the Stop's grace to pass", () => Date.now() - cancelledAt > 2_500, 10_000);
+          if (cancelled) await waitForCondition("the Stop to close the session", async () =>
+            (await heartbeat.readLog((await runs()).at(-1)!.id)).content.includes(STOP_CLOSES), 10_000);
           return target.snapshot(...input);
         };
         const value = Reflect.get(target, key, target);
@@ -149,7 +166,7 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
     } else if (options.liveProvider) await reached("turn.accepted");
     else await waitForCondition("the replacement Runner to stand ready", () => diagnostics.includes("runner process restored its durable PRP session"), 30_000);
     return {
-      db, heartbeat, issueId, runId: run!.id, runs, coordinator, commands, diagnostics,
+      db, heartbeat, issueId, runId: run!.id, runs, coordinator, commands, diagnostics, stopAnswers,
       provider: async () => JSON.parse(await readFile(state, "utf8")) as { processes: number; resumed: string[]; turns: Record<string, string> },
       /** The execution gave its ownership of the run back. */
       released: (runId: string) => waitForCondition("the execution to give its ownership back", async () => {
@@ -220,7 +237,9 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
       const closed = "refuseTurnStop" in options && options.refuseTurnStop || "liveProvider" in options;
       expect(await t.turnEnds()).toEqual(closed ? [] : ["turn.interrupted"]);
       const log = (await t.heartbeat.readLog(t.runId)).content;
-      expect(log.split("the Runner refused the Stop; closing the session to end the run")).toHaveLength(closed ? 2 : 1);
+      expect(log.split(STOP_CLOSES)).toHaveLength(closed ? 2 : 1);
+      if ("refuseTurnStop" in options && options.refuseTurnStop) expect(t.stopAnswers).toEqual([
+        { status: "failed", message: expect.stringContaining("failed to replace provider state atomically") }]);
       expect(log).not.toContain("could not be closed");
       const next = await t.nextMessage();
       expect(next).toMatchObject({ status: "succeeded", nativeSessionId: (await t.run()).nativeSessionId });
@@ -237,7 +256,7 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
       await t.executionEnds();
       // The turn had ended by itself, and the Stop still closed the session: the run's own end was not through yet.
       expect(await t.turnEnds()).toEqual(["turn.cancelled"]);
-      expect((await t.heartbeat.readLog(t.runId)).content).toContain("the Runner refused the Stop; closing the session to end the run");
+      expect((await t.heartbeat.readLog(t.runId)).content).toContain(STOP_CLOSES);
       expect(await t.run()).toMatchObject({ status: "cancelled" });
       expect(await t.coordinator(t.runId)).toMatchObject({ leaseOwner: null, leaseExpiresAt: null });
       // The run's own end joined that close.
