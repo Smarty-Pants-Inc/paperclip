@@ -611,7 +611,7 @@ import {
 
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
-import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
+import { endMaskedTexts, keepMaskedTexts, maskProviderInputAfterEnvironment, type ProviderExcerpts } from "./provider-input-redaction.js";
 import { preparedContextSnapshot, withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
@@ -2528,6 +2528,8 @@ export function heartbeatService(
       return !nativeOwnershipHeld;
     };
     let resumeHandedBack = false, awaitingPredecessorRetirement = false;
+    // Fork: this start's own table of masked texts. It ends when the runtime is selected, or with the attempt.
+    const startExcerpts: ProviderExcerpts = new WeakMap();
     const handBackFailedResumeClaim = async (failureError: unknown, claim: { leaseOwner: string; attempt: number }) => {
       const failure = describeReattachPreparationFailure(failureError,
         failedPreparation && failedPreparation.error === failureError ? failedPreparation.step : undefined);
@@ -3589,6 +3591,7 @@ export function heartbeatService(
       // The launch fence evaluates adoption after the target has been realized.
       let fenceExecutionTarget: AdapterExecutionTarget | null | undefined;
       try {
+        keepMaskedTexts(startExcerpts);
         preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
           context,
           prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
@@ -3596,6 +3599,7 @@ export function heartbeatService(
             task: { issueRef, issueContext, context, taskSession },
             policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
             services: { issuesSvc, getPinnedSkillTestContext },
+            providerExcerpts: startExcerpts,
           })),
           persistLedgerScope,
           selectWorkspace: selectWorkspaceWithWarmPrefetch,
@@ -4559,6 +4563,8 @@ export function heartbeatService(
             return { runtimeConfig, instructionCopy: preparedInstructions.instructionCopy };
           },
         });
+        // Every prompt and save of this start is made.
+        endMaskedTexts(startExcerpts, run.id);
         if (!runtimeSelection.selected) return;
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
@@ -5164,6 +5170,7 @@ export function heartbeatService(
             logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
       }
     } finally {
+      endMaskedTexts(startExcerpts, run.id);
       let legacyCleanupSettled = false;
       let cleanupCompleted = false;
       let retirementCleanupFailed = false;

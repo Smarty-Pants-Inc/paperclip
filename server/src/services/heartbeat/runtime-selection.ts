@@ -1256,10 +1256,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
               ].filter(Boolean).join("\n\n");
             const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
+            // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
+            // Fork: masked once for this prompt. It holds the task's whole history.
+            const maskedWake = maskForProvider(context.paperclipWake);
+            const maskedContinuation = parseObject(parseObject(maskedWake).executionContinuation);
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
-              sections: ownSections, wakeIssue: parseObject(maskForProvider(context.paperclipWake)).issue,
-              wakeDecisions: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).humanResponses,
-              wakeOutcomes: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).interactionOutcomes });
+              sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
+              wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
@@ -1269,8 +1272,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
               taskPrompt: assignment,
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(maskForProvider(context.paperclipTaskCommunicationGuidance)),
-              // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
-              wakePayload: maskForProvider(context.paperclipWake),
+              wakePayload: maskedWake,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
               resumedSession,
@@ -1492,7 +1494,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
     // Ours: the run's record keeps the continuation's masked projection, with its revision evidence (withheld-answers.ts).
     const storedContinuation = await storedContinuationProjection(db, context.executionContinuation,
-      { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
+      { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, providerExcerpts });
     let ownershipHeld = false;
     const selectNative = () => measureRunTransaction(db, "runtime_selection", async (tx) => {
       ownershipHeld = false;
