@@ -4,6 +4,7 @@ import { isUuidLike, type Issue } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
+import { holdChatRead } from "@/lib/pending-chat-reads";
 import { chatReadReceiptDue, observeThreadLayout, watchOpenChat } from "@/lib/open-chat-reading";
 
 type Seen = { id: string; at: number };
@@ -79,17 +80,13 @@ export function AgentChatReadProvider({
       while (scope.active && scope.pending) {
         const next = scope.pending;
         let receipt: { id?: string; lastReadAt?: Date | string } | undefined;
-        // The list shows the read before the receipt is sent: the server's live event for it can arrive ahead
-        // of the answer, and a list that already shows the chat read is not asked for again.
-        client.setQueryData<Issue[]>(queryKeys.agentChats.list(companyId, userId), (previous) =>
-          previous?.map((chat) => chat.id === issueId && !(parseReadTimestamp(chat.lastExternalCommentAt) > next.at)
-            ? { ...chat, isUnreadForMe: false, unreadMessageCount: 0 } : chat),
-        );
+        // While the receipt is out, its live notice leaves the chat list to the answer.
+        const answered = holdChatRead(client, companyId, userId, issueId);
         try {
           receipt = await issuesApi.markRead(issueId, next.id);
         } catch (cause) {
-          // The server may not hold the read shown above.
-          void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
+          // A notice was left to an answer that did not come: ask the server.
+          if (answered()) void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
           if (!scope.active) return;
           const retryable = !(cause instanceof ApiError) || cause.status === 408 || cause.status === 429 || cause.status >= 500;
           const delay = READ_RETRY_DELAYS[scope.failures];
@@ -104,7 +101,11 @@ export function AgentChatReadProvider({
           }
           return;
         }
-        if (!scope.active) return;
+        const noticeLeft = answered();
+        if (!scope.active) {
+          if (noticeLeft) void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
+          return;
+        }
         if (scope.pending?.id === next.id) scope.pending = null;
         const confirmedAt = Math.max(next.at, parseReadTimestamp(receipt?.lastReadAt));
         scope.sentAt = Math.max(scope.sentAt, confirmedAt);
@@ -128,7 +129,8 @@ export function AgentChatReadProvider({
         client.setQueriesData<Issue | null>({ queryKey: ["agent-chat", companyId, userId] }, (previous) =>
           previous && previous.id === issueId ? patchChatRead(previous) : previous,
         );
-        if (uncoveredNewerReply) {
+        // A list read still out can be older than the receipt: the notice left above would have replaced it.
+        if (uncoveredNewerReply || (noticeLeft && client.isFetching({ queryKey: queryKeys.agentChats.list(companyId, userId) }) > 0)) {
           void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
         }
       }

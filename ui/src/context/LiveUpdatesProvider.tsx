@@ -4,6 +4,7 @@ import { RUN_STARTUP_STAGES, resolveAgentAppearance, TASK_IDENTITY_CHANGED_FIELD
 import { getPageVisibility, usePageVisibility } from "../lib/page-visibility";
 import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
+import { leaveChatListToRead } from "../lib/pending-chat-reads";
 import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery, startsWithQueryKey } from "../lib/live-reconcile";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
@@ -2547,12 +2548,16 @@ function invalidateActivityQueries(
     }
     if (readerId && readerId === currentActor.userId) {
       refreshRecentTaskSummaries(queryClient, companyId, entityId, subtaskParents);
+      // This page's own receipt, not yet answered: the answer updates the chat's row in the list.
+      const listWaitsForAnswer = action === "issue.read_marked" && !!entityId
+        && !!queryClient.getQueryData<Issue[]>(chatListKey)?.some((chat) => chat.id === entityId)
+        && leaveChatListToRead(queryClient, companyId, readerId, entityId);
       for (const queryKey of [
         queryKeys.issues.listMineByMe(companyId),
         queryKeys.issues.listTouchedByMe(companyId),
         queryKeys.issues.listUnreadTouchedByMe(companyId),
         queryKeys.sidebarBadges(companyId),
-        queryKeys.agentChats.list(companyId, readerId),
+        ...(listWaitsForAnswer ? [] : [chatListKey]),
       ]) queryClient.invalidateQueries({ queryKey });
     }
     return;
