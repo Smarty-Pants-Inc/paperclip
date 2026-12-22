@@ -2241,6 +2241,54 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     }
   }, 60_000);
 
+  it.each(["the interaction route", "its request_human_input tool"])(
+    "A36: a question that an agent asks on P's task through %s, naming no policy, is a person's: SP answers it only with the switch on, in a turn that P's own message started",
+    async (road) => {
+    const w = await world();
+    const pTask = await task(w, { createdByAgentId: null, createdByUserId: w.P });
+    const askerRun = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: askerRun, companyId: w.companyId, agentId: w.X, status: "running", runtimeMode: "native",
+      invocationSource: "assignment", issueId: pTask, nativeIssueId: pTask, startedAt: new Date(), contextSnapshot: { issueId: pTask } } as never);
+    await ctx.db.update(issues).set({ checkoutRunId: askerRun, executionRunId: askerRun }).where(eq(issues.id, pTask));
+    const x = app({ type: "agent", source: "agent_jwt", companyId: w.companyId, agentId: w.X, runId: askerRun });
+    const byRoute = (extra: Record<string, unknown> = {}) => request(x).post(`/api/issues/${pTask}/interactions`)
+      .send({ kind: "ask_user_questions", sourceRunId: askerRun, title: "Pick a color", payload: QUESTION, ...extra });
+    let id: string;
+    if (road === "the interaction route") {
+      const made = await byRoute({ idempotencyKey: "color" });
+      expect(made.status, made.text).toBe(201);
+      id = made.body.id;
+      // The marker for P's own click and the default stand side by side: the same key with the marker added is another request.
+      expect([(await byRoute({ idempotencyKey: "color" })).body.id, (await byRoute({ idempotencyKey: "color", ownClickRequired: true })).status])
+        .toEqual([id, 409]);
+    } else {
+      const tools = new PaperclipRunnerToolAuthority(ctx.db, { companyId: w.companyId, agentId: w.X, issueId: pTask, runId: askerRun } as never);
+      id = (await tools.execute({ tool: "request_human_input", callId: "ask-1", arguments: { interactionKind: "questions", title: "Pick a color",
+        prompt: "Pick a color.", continuationPolicy: "wake_assignee", idempotencyKey: "color", payload: QUESTION } } as never) as
+        { interaction: { id: string } }).interaction.id;
+    }
+    const [made] = await ctx.db.select({ requested: issueThreadInteractions.requestedResolverPolicy, effective: issueThreadInteractions.effectiveResolverPolicy,
+      provenance: issueThreadInteractions.resolverPolicyProvenance }).from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id));
+    expect(made).toEqual({ requested: "human_only", effective: "human_only", provenance: "inherited" });
+
+    const respond = async (http: ReturnType<typeof app>, cardId = id) => answerOf(await request(http)
+      .post(`/api/issues/${pTask}/interactions/${cardId}/respond`).send({ answers: [{ questionId: "color", optionIds: ["green"] }] }));
+    const PEOPLE_ONLY = [403, "interaction_human_only"];
+    const worker = (await runFrom(w, w.W, w.P, w.pChat)).http;
+    const othersAgent = (await runFrom(w, w.SK, w.K, w.kChat)).http;
+    const own = await runFrom(w, w.SP, w.P, w.pChat);
+    const routine = (await runFrom(w, w.SP, w.P, w.pChat, { initiating: { source: "timer", reason: "routine_scheduled",
+      requestedByActorType: "system", requestedByActorId: "routine-scheduler", idempotencyKey: `routine:${randomUUID()}` } })).http;
+    expect({ worker: await respond(worker), othersAgent: await respond(othersAgent), asker: await respond(x), own: await respond(own.http) })
+      .toEqual({ worker: PEOPLE_ONLY, othersAgent: PEOPLE_ONLY, asker: PEOPLE_ONLY, own: [403, "delegation_not_enabled"] });
+    await switchFor(w, w.asP, true);
+    expect({ worker: await respond(worker), othersAgent: await respond(othersAgent), asker: await respond(x), routine: await respond(routine) })
+      .toEqual({ worker: PEOPLE_ONLY, othersAgent: PEOPLE_ONLY, asker: PEOPLE_ONLY, routine: [403, "origin_not_person"] });
+    expect(await status(id)).toBe("pending");
+    expect(await respond(own.http)).toEqual([200, null]);
+    expect(await resolvedFor(id)).toEqual({ resolved_by_agent_id: w.SP, resolved_by_run_id: own.runId, resolved_by_user_id: null, resolved_for_user_id: w.P });
+  }, 90_000);
+
   it("the switch: only P signed in sets it, it writes and touches no grant, and agents cannot set it", async () => {
     const w = await world();
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
