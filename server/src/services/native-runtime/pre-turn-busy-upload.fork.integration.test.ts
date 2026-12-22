@@ -295,8 +295,20 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const { environmentRuntimeService } = await import("../environment-runtime.js");
     const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
     const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    const probe = async (at: string) => {
+      const runs = await t.runs();
+      const answers = await t.db.execute(sql`select status, delivery_mode, to_jsonb(d) - 'answer_payload' as row from issue_question_response_deliveries d
+        where company_id = ${t.companyId}`).catch(error => String(error));
+      const wakes = await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, t.agentId));
+      process.stdout.write(`CARD-PROBE ${shape} ${at} heard=${await t.heard("Plum ledger")} words=${await t.heard(WORDS)} answers=${await t.answerCount()}\n`
+        + `CARD-RUNS ${runs.map(run => `${run.status}/${run.errorCode ?? "-"}/${run.contextSnapshot?.wakeReason}/${run.contextSnapshot?.interactionId ? "card" : "-"}/${String(run.nativeSessionId).slice(0, 8)}/${String(run.error ?? "").slice(0, 90)}`).join(" || ")}\n`
+        + `CARD-ANSWER ${JSON.stringify(answers).slice(0, 1500)}\n`
+        + `CARD-NOTES ${JSON.stringify((await t.holds()).map(h => ({ kind: h.kind, cause: h.cause, status: h.status, wake: h.wakePolicy, next: h.nextAction, evidence: h.evidence }))).slice(0, 2500)}\n`
+        + `CARD-WAKES ${wakes.map(w => `${w.status}/${w.reason}/${w.error ?? "-"}`).join(" ")}\n`);
+    };
     // Let the file worker run on each side of the interruption's hand-off.
-    for (const minute of readFailed ? [60] : [2, 5, 12, 18, 32]) {
+    for (const minute of readFailed ? [60] : card ? [2, 5, 12, 18, 32, 45, 60, 75, 90, 120] : [2, 5, 12, 18, 32]) {
+      if (card && minute > 32) await probe(`before +${minute}`);
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
         .where(sql`${nativeRunFinalizations.runId} = ${failed.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
@@ -320,6 +332,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       const runs = await t.drain();
       if (runs.at(-1)?.status === "succeeded") break;
     }
+    if (card) await probe("end");
     if (card) {
       const answer = (await t.runs()).at(-1)!;
       expect(answer.status, answer.error ?? "card answer").toBe("succeeded");
