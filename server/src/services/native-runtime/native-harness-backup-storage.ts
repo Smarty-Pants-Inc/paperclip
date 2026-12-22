@@ -1,4 +1,5 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { restoreInterruptedSave, runtimeSaveOwner } from "./native-harness-backup-interrupted.fork.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -232,7 +233,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await tx.insert(nativeHarnessBackups).values({ ...binding, issueId: input.owner.issueId, runId: input.owner.runId,
-        manifestSha256, reference: ref });
+        manifestSha256, reference: { ...ref, ...runtimeSaveOwner(input.owner, Boolean(inactiveSource)) } });
       if (providerArtifacts) await pinNativeProviderArtifactsForBackup(tx, { companyId: input.owner.companyId,
         runId: input.owner.runId, backupId: binding.id, receipt: providerArtifacts });
     });
@@ -251,6 +252,8 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
         lock: "native_harness_backups", operation: "backup_publication",
       }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
         .where(eq(nativeHarnessBackups.id, ref.id)).for("update"));
+      // Fork: the session's next run already published this whole save (native-harness-backup-interrupted.fork.ts).
+      if (pending?.status === "current") return;
       if (pending?.status !== "pending") fail("publication_retired");
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId)).where(and(scope(ref),
@@ -403,6 +406,8 @@ export async function restoreDurableNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
   onRestored?: (timings: NativeHarnessRestoreTimings) => void;
+  /** Fork: the run that restores. With it, a save that a server stop left unconfirmed is used first. */
+  currentRunId?: string;
 }): Promise<boolean> {
   return withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal }));
 }
@@ -410,9 +415,19 @@ export async function restoreDurableNativeHarnessBackup(input: {
 async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
+  currentRunId?: string;
 }): Promise<boolean> {
+  const { currentRunId } = input;
+  if (currentRunId && await restoreInterruptedSave({ ...input, currentRunId }, (save, beforePublish) =>
+    restoreNativeHarnessBackupRow({ ...input, replaceLocal: true, beforePublish }, save))) return true;
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
-  if (!row) return false;
+  return row ? restoreNativeHarnessBackupRow(input, row) : false;
+}
+
+async function restoreNativeHarnessBackupRow(input: Parameters<typeof restoreCurrentNativeHarnessBackup>[0] & {
+  /** Fork: runs once the object is read whole, verified and unpacked, before anything local changes. */
+  beforePublish?: (restoredRoot: string) => Promise<void>;
+}, row: Row): Promise<boolean> {
   const ref = reference(row);
   const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
   const current = join(input.backupRoot, "current");
@@ -454,6 +469,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
       targetRoot: join(restored, "provider-artifacts") });
     const providerArtifactsMs = lap();
+    await input.beforePublish?.(restored);
     const { mkdir, cp } = await import("node:fs/promises");
     await mkdir(input.backupRoot, { recursive: true, mode: 0o700 });
     const pending = join(input.backupRoot, `.durable-${randomUUID()}`);
