@@ -47,6 +47,19 @@ test("a problem that ends by itself keeps its place in the open Inbox, greyed, u
   await expect(card(titles[1]!)).toHaveAttribute("data-attention-ended", "true", { timeout: 30_000 });
   expect(await page.evaluate(() => (window as any).__missing)).toBe(0);
 
+  // Put away in another window: the task is still stuck, so its card must leave here, not stay with false words.
+  const other = await page.context().newPage();
+  await other.route("**/api/workspace-preferences/me", route => route.fulfill({ json: { ...preferences, coordinatorWorkspaceEnabled: true } }));
+  await other.goto(`/${company.issuePrefix}/decisions`);
+  const elsewhere = other.locator("[data-attention-card]").filter({ hasText: titles[0]! });
+  await elsewhere.getByRole("button", { name: /close|dismiss|more|actions/i }).first().click();
+  await other.getByRole("menuitem", { name: /archive/i }).first().click();
+  await expect(elsewhere).toHaveCount(0, { timeout: 15_000 });
+  await page.bringToFront();
+  await expect(card(titles[0]!)).toHaveCount(0, { timeout: 45_000 });
+  await expect(card(titles[1]!)).toHaveAttribute("data-attention-ended", "true");
+  await other.close();
+
   // A card the person closes leaves at once.
   await card(titles[2]!).getByRole("button", { name: /close|dismiss|more|actions/i }).first().click();
   await page.getByRole("menuitem", { name: /archive/i }).first().click();
@@ -54,6 +67,7 @@ test("a problem that ends by itself keeps its place in the open Inbox, greyed, u
 
   // Leaving the page clears it.
   await page.reload();
-  await expect(card(titles[0]!)).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole("button", { name: "View" })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText("Loading decisions…")).toHaveCount(0, { timeout: 30_000 });
   await expect(card(titles[1]!)).toHaveCount(0);
 });

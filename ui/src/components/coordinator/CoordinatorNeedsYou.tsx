@@ -718,11 +718,11 @@ export function CoordinatorNeedsYou() {
       showReview(item, mentioned);
     };
     const title = coordinatorCardTitle(item);
-    const ended = !receipt && endedProblems.has(id);
+    const ended = !receipt && endedProblems.get(id)?.moving === true;
     const detail = ended ? "No longer stuck. Nothing for you to do." : coordinatorCardDetail(item, attentionDetailLine(item));
     // The ask, with one plain line under it (UI1).
     const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)}><h2>{title}</h2>{detail && !sameText(detail, title) ? <p role={ended ? "status" : undefined} className="text-sm text-muted-foreground">{detail}</p> : null}</div>;
-    const footerContext = <AttentionObligationEvidence item={item} evidence={ended ? endedProblems.get(id)!.evidence : attentionObligationEvidence(obligations, item)} />;
+    const footerContext = <AttentionObligationEvidence item={item} evidence={endedProblems.get(id)?.evidence ?? attentionObligationEvidence(obligations, item)} />;
     const type = attentionCardType(item);
     const requestContext = (
       <div key="requester" className="flex min-w-0 items-center gap-2">
