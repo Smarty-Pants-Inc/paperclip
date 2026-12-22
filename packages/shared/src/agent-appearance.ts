@@ -15,13 +15,15 @@ export const CHARACTER_STATES = ["rest", "idle", "listening", "thinking", "worki
 export type CharacterState = typeof CHARACTER_STATES[number];
 export const agentAppearanceSchema = z.object({
   schemaVersion: z.literal(1),
-  // A pack's sets are shown, never stored: every write keeps cap-v1, which a server without the pack reads.
-  characterVersion: z.enum(CHARACTER_VERSIONS).transform((): string => "cap-v1"),
+  // A pack's default set is what cap-v1 already shows, so a write that names it keeps cap-v1.
+  characterVersion: z.enum(CHARACTER_VERSIONS).transform((version): string => version === PACK_CHARACTER_SETS.defaultVersion ? "cap-v1" : version),
   paletteId: z.enum(AGENT_PALETTE_IDS),
   /** Company-scoped normalized image, set through the avatar upload service. */
   customAvatarAssetId: z.uuid().optional(),
 }).strict();
 export type AgentAppearance = z.infer<typeof agentAppearanceSchema>;
+/** For reading what is stored: a pack's set that this server lacks reads as cap-v1, and the palette and upload stay. */
+export const storedAgentAppearanceSchema = agentAppearanceSchema.extend({ characterVersion: agentAppearanceSchema.shape.characterVersion.catch("cap-v1") });
 
 export function appearanceForPalette(paletteId: AgentPaletteId): AgentAppearance {
   return { schemaVersion: 1, characterVersion: "cap-v1", paletteId };
@@ -41,7 +43,7 @@ export function legacyAgentAppearance(id: string): AgentAppearance {
   return appearanceForPalette(AGENT_PALETTE_IDS[hash]);
 }
 export function resolveAgentAppearance(appearance: unknown, id = "agent"): AgentAppearance {
-  const parsed = agentAppearanceSchema.safeParse(appearance);
+  const parsed = storedAgentAppearanceSchema.safeParse(appearance);
   return parsed.success ? parsed.data : legacyAgentAppearance(id);
 }
 // A pack's default set is shown for cap-v1 on screen only: what is stored, compared or sent back keeps cap-v1.

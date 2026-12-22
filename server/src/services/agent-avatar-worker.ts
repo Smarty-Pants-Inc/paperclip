@@ -1,17 +1,15 @@
 import { parentPort } from "node:worker_threads";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import sharp from "sharp";
 import { renderAgentSvg } from "@paperclipai/shared/cliplab/static";
 import { PAPERCLIP_DARK_AVATAR_BACKGROUND } from "@paperclipai/shared";
 import type { AgentAvatarRequest } from "./agent-avatars.js";
 
-/** A pack's set ships stills baked from its live renderer: `<dir>/<version>/<pose>-<size>@<scale>x.png`, else `<pose>-1024.png` resized. */
-async function packStill(request: AgentAvatarRequest) {
-  const dir = path.join(process.env.PAPERCLIP_CHARACTER_STILLS_DIR ?? "", path.basename(request.appearance.characterVersion));
-  const pose = request.muted ? "muted" : request.pose, pixels = request.size * request.scale;
-  return readFile(path.join(dir, `${pose}-${request.size}@${request.scale}x.png`))
-    .catch(() => sharp(path.join(dir, `${pose}-1024.png`)).resize(pixels, pixels).toBuffer());
+/** A pack draws the stills of its own sets: `still(request, sharp)` in `still.mjs` of its stills folder returns the PNG. */
+async function packStill(request: AgentAvatarRequest): Promise<Buffer> {
+  const { still } = await import(pathToFileURL(path.join(process.env.PAPERCLIP_CHARACTER_STILLS_DIR ?? "", "still.mjs")).href);
+  return still(request, sharp);
 }
 
 parentPort!.on("message", async (request: AgentAvatarRequest) => {
