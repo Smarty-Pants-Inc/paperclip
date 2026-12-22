@@ -29,7 +29,8 @@ function supersededRunStillRunningCondition() {
 export function nativeRunProjectionWork(db: Db, project = projectCommittedRun,
   endSuperseded: (db: Db, runIds: readonly string[]) => Promise<string[]> = endSupersededNativeFinalizationRuns,
   preserveExport: (db: Db, runId: string) => Promise<{ recheckAt: number | null }> =
-    (db, runId) => preserveSupersededWorkspaceExport(db, runId, preserveNativeFailedWorkspace)) {
+    // The run ended and its result was stored before this save: the result stays as it is.
+    (db, runId) => preserveSupersededWorkspaceExport(db, runId, (db, run) => preserveNativeFailedWorkspace(db, run, { keepRunResult: true }))) {
   type CandidateKind = "superseded_running" | "superseded_export" | "projection";
   type CandidateRow = { id: string; companyId: string; issueId: string; kind: CandidateKind };
 

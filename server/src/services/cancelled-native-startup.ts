@@ -8,7 +8,7 @@ import { claimedAdapterType, isConversationAdapter } from "./conversation-contin
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { canContinueCancelledRun, readRunCancellation } from "./run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, legacyControllerBootId, legacyControllerProvenGone } from "./legacy-controller-lease.js";
-import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { readFailedPreparationSettlement } from "./failed-preparation-settlement.js";
 import { failedPreparationOwnsBoundedRetry } from "./failed-preparation-retry.js";
@@ -74,7 +74,7 @@ async function failedNativePreparation(db: Db, run: Run, coordinator: Coordinato
 
 function holdsPreparedFiles(run: Run) {
   return run.runnerProfileJson?.remoteWorkspace != null || run.resultJson?.workspaceRestoreFailure != null
-    || hasRequiredWorkspaceRecovery(run.resultJson);
+    || hasRequiredWorkspaceRecovery(workspaceRestoreResult(run));
 }
 
 async function hasSettledFailedPreparationEvidence(db: Db, run: Run, historicalRetryAncestor = false): Promise<boolean> {
@@ -137,7 +137,7 @@ export function isInterruptedNativePreparationCandidate(run: Run): boolean {
   // controller. A generic process-lost error cannot establish safe replay.
   const lostPreparation = run.status === "failed"
     && (run.errorCode === "process_lost" || run.errorCode === CONTROLLER_LEASE_LOST_FAILURE_CODE
-      || hasRequiredWorkspaceRecovery(run.resultJson)
+      || hasRequiredWorkspaceRecovery(workspaceRestoreResult(run))
         && failedPreparationOwnsBoundedRetry({ ...run, runnerInstanceId: run.runnerInstanceId ?? null }))
     && recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
   // Older shutdown records predate structured cancellation. Current records
@@ -172,7 +172,7 @@ export async function isInterruptedNativePreparation(db: Db, run: Run): Promise<
   if (leases.some(lease => !lease.releasedAt || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed"
     || lease.metadata?.pendingCleanupInFlight === true
     || lease.provider !== "local" && !hasRemoteTerminationReceipt(lease))) return false;
-  if (hasRequiredWorkspaceRecovery(run.resultJson) || run.runnerProfileJson?.remoteWorkspace != null
+  if (hasRequiredWorkspaceRecovery(workspaceRestoreResult(run)) || run.runnerProfileJson?.remoteWorkspace != null
     || run.runnerProfileJson?.nativeWorkspaceSync != null) return hasVerifiedWorkspaceRepair(db, run);
   return run.resultJson?.workspaceRestoreFailure == null;
 }
@@ -308,7 +308,7 @@ export async function cancelledNativeStartupRunIds(
       ["preparing", "settled"].includes(run.executionStage ?? "") &&
       run.runnerProfileJson?.nativeExecutionInput == null && run.runnerProfileJson?.nativeWorkspaceSync == null &&
       run.runnerProfileJson?.remoteWorkspace == null && run.resultJson?.workspaceRestoreFailure == null &&
-      !hasRequiredWorkspaceRecovery(run.resultJson));
+      !hasRequiredWorkspaceRecovery(workspaceRestoreResult(run)));
     const legacyBeforeDispatch = run.runtimeMode === "legacy" &&
       run.executionStage === "preparing" && !run.nativeIssueId && !run.nativeSessionId && !coordinator &&
       isConversationAdapter(claimedAdapterType(run) ?? "") &&

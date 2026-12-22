@@ -2,7 +2,7 @@ import { environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRu
 import { executionStartedEventPredicate } from "../pre-dispatch-execution-evidence.js";
 import { and, eq, exists, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
-import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess, workspaceRestoreResult } from "../workspace-restore-recovery-state.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { abandonedWorkspaceFilesHeldOnLease } from "../remote-workspace-abandoned-files-hold.js";
@@ -41,7 +41,7 @@ export async function preserveRemoteWorkspacePreparationFailure(db: Db, lease: W
     if (!current || current.issueId !== task.id || current.run.id !== run.id) return null;
     if (options.assertOwned && run.controllerBootId !== null
       && (!run.controllerLeaseExpiresAt || run.controllerLeaseExpiresAt.getTime() <= Date.now())) return null;
-    if (hasRequiredWorkspaceRecovery(run.resultJson)) return run;
+    if (hasRequiredWorkspaceRecovery(workspaceRestoreResult(run))) return run;
     // A terminal preparation that never changed its files has nothing to keep:
     // hand the workspace on at its saved version instead of creating a restore hold.
     if (!options.assertOwned && await releaseUnchangedRemoteWorkspaceWriterById(tx, {

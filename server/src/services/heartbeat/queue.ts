@@ -278,6 +278,7 @@ import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 import { columnPlaceholder, preparedStatement, preparedStatements, supportsPreparedStatements } from "../prepared-statements.js";
+import { workspaceRestoreResult } from "../workspace-restore-recovery-state.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 
@@ -5848,7 +5849,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reconciledRestoreRetryCount = executionFailureRetryCount(reconciledRun!);
               enrichedContextSnapshot.workspaceReconstructionActionId = action.id;
             }
-            if (hasWorkspaceRestoreFailure(reconciledRun?.resultJson)) {
+            if (hasWorkspaceRestoreFailure(workspaceRestoreResult(reconciledRun))) {
               if ((readNonEmptyString(decision.workspaceRepairEvidence)?.length ?? 0) < 20)
                 return { kind: "skipped" as const };
               // Repair does not reset the remaining automatic retry budget.

@@ -10,6 +10,7 @@ import { isTaskOwnedLocalWorkspace, readableOwnGitRoot, recoveryGenerationSettle
   workspaceHasOtherWriter } from "./fresh-workspace-continuation.js";
 import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
+import { workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 
 const execFile = promisify(execFileCallback);
 const gitOptions = { timeout: 120_000, maxBuffer: 1024 * 1024 };
@@ -25,7 +26,8 @@ export async function describeRetainedPriorWorkspace(db: Db, input: {
   companyId: string; issueId: string; sourceRunId: string; successorRunId: string; freshCwd: string;
 }): Promise<NonNullable<ExecutionContinuationEnvelope["priorWorkspace"]> | null> {
   const [prior] = await db.select({ workspace: executionWorkspaces,
-    source: { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, resultJson: heartbeatRuns.resultJson } })
+    source: { id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt, resultJson: heartbeatRuns.resultJson,
+      runnerProfileJson: heartbeatRuns.runnerProfileJson } })
     .from(environmentLeases).innerJoin(executionWorkspaces, and(
       eq(executionWorkspaces.companyId, environmentLeases.companyId),
       eq(executionWorkspaces.id, environmentLeases.executionWorkspaceId),
@@ -41,7 +43,7 @@ export async function describeRetainedPriorWorkspace(db: Db, input: {
     .from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${input.sourceRunId}`));
-  if (sourceNeedsWorkspaceRepair(null, prior.source.resultJson) || holds.some(hold =>
+  if (sourceNeedsWorkspaceRepair(null, workspaceRestoreResult(prior.source) ?? null) || holds.some(hold =>
     !recoveryGenerationSettled(hold.evidence, input.sourceRunId) || sourceNeedsWorkspaceRepair(hold.cause, null))) return null;
   // A tree that another writer may still change is not a recovery source.
   if (await workspaceHasOtherWriter(db, { companyId: input.companyId, workspaceId: workspace.id,

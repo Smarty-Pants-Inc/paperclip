@@ -5,7 +5,8 @@ import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-n
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
-import { hasRequiredWorkspaceRecovery, preserveWorkspaceRestoreRecoveryMetadata, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, preserveWorkspaceRestoreRecoveryMetadata, LEGACY_WORKSPACE_RECOVERY_SCHEMA,
+  WORKSPACE_RESTORE_RETENTION_KEY, workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 import { hasUnrestoredRemoteWorkspace, preserveLegacyWorkspaceRestoreSources, type LegacyWorkspaceRestoreSource } from "./legacy-workspace-restore-recovery.js";
 import { isPreDispatchReviewWaitVerified } from "./pre-dispatch-review-wait.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
@@ -234,9 +235,13 @@ export async function terminalizeLegacyExecution(input: {
   /** The stopped run's files are only retained and the system saves them by itself (the retention at lease
    * release). The hold is then the system's from the moment it is written, never a board hold. */
   ownedBySystem?: boolean;
+  /** With `recordRestoreFailureOnly`: the run's result is already stored and stays as it is. The retention
+   * facts go beside it (the runner profile's `workspaceRestoreRetention`) and into the hold's evidence. */
+  keepRunResult?: boolean;
   workspaceRestoreSource?: LegacyWorkspaceRestoreSource;
 }) {
   const { db, run, status } = input;
+  const keepRunResult = Boolean(input.recordRestoreFailureOnly && input.keepRunResult);
   let patch = input.patch;
   const issueId =
     run.nativeIssueId ?? run.issueId ??
@@ -258,7 +263,8 @@ export async function terminalizeLegacyExecution(input: {
       : [];
     const [current] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
       runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
-      resultJson: heartbeatRuns.resultJson, executionStatusDeliveryId: heartbeatRuns.executionStatusDeliveryId,
+      resultJson: heartbeatRuns.resultJson, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      executionStatusDeliveryId: heartbeatRuns.executionStatusDeliveryId,
     }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
     )).for("no key update");
@@ -275,9 +281,17 @@ export async function terminalizeLegacyExecution(input: {
       if (await findRecordedLegacyDecision(tx as unknown as Db, run, task.id, unchanged.resultJson)) return unchanged;
     }
     if (patch?.resultJson !== undefined) patch = { ...patch,
-      resultJson: preserveWorkspaceRestoreRecoveryMetadata(current.resultJson,
-        input.recordRestoreFailureOnly ? { ...current.resultJson, ...patch.resultJson } : patch.resultJson),
+      resultJson: keepRunResult
+        ? preserveWorkspaceRestoreRecoveryMetadata(workspaceRestoreResult(current), { ...workspaceRestoreResult(current), ...patch.resultJson })
+        : preserveWorkspaceRestoreRecoveryMetadata(current.resultJson,
+          input.recordRestoreFailureOnly ? { ...current.resultJson, ...patch.resultJson } : patch.resultJson),
     };
+    // A save recorded after the result was stored reads these facts and writes none of them into the result.
+    const keptFacts = keepRunResult ? patch?.resultJson : undefined;
+    if (keepRunResult && patch) {
+      const { resultJson: _kept, ...rest } = patch;
+      patch = rest;
+    }
     if (issueId) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: current.companyId, issueId });
     await notifyInstructionCollection(tx, { companyId: current.companyId, runId: current.id });
     await notifyExecutionRunWork(tx, { companyId: current.companyId, runId: current.id });
@@ -310,8 +324,24 @@ export async function terminalizeLegacyExecution(input: {
         && updated.errorCode === SERVER_SHUTDOWN_INTERRUPTED_CODE)
       updated = await recordLegacyShutdownBeforeDispatch(tx as unknown as Db, updated) ?? updated;
     const retainedLeaseIds = await preserveLegacyWorkspaceRestoreSources(tx as unknown as Db,
-      input.recordRestoreFailureOnly ? { ...updated, status: "failed" } : updated, input.workspaceRestoreSource);
-    if (retainedLeaseIds.length) {
+      input.recordRestoreFailureOnly ? { ...updated, status: "failed", ...(keptFacts ? { resultJson: keptFacts } : {}) } : updated,
+      input.workspaceRestoreSource);
+    const retention = keptFacts && retainedLeaseIds.length ? {
+      workspaceRestoreFailure: keptFacts.workspaceRestoreFailure,
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, leaseIds: [...retainedLeaseIds].sort() },
+    } : null;
+    if (retention) {
+      const recorded = updated.runnerProfileJson?.[WORKSPACE_RESTORE_RETENTION_KEY] as Record<string, unknown> | undefined;
+      // Only the retention facts change; an adoption already recorded beside them stays.
+      const [retained] = await tx.update(heartbeatRuns).set({
+        runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || jsonb_build_object(
+          ${WORKSPACE_RESTORE_RETENTION_KEY}::text, coalesce(${heartbeatRuns.runnerProfileJson}->${WORKSPACE_RESTORE_RETENTION_KEY}::text, '{}'::jsonb)
+            || ${JSON.stringify(retention)}::jsonb)`,
+        executionStatusDeliveryId: randomUUID(),
+      }).where(and(eq(heartbeatRuns.id, updated.id), eq(heartbeatRuns.companyId, updated.companyId),
+        recorded && JSON.stringify({ ...recorded, ...retention }) === JSON.stringify(recorded) ? sql`false` : undefined)).returning();
+      if (retained) updated = retained;
+    } else if (retainedLeaseIds.length) {
       const retainedResult = {
         ...updated.resultJson,
         workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, leaseIds: [...retainedLeaseIds].sort() },
@@ -324,7 +354,7 @@ export async function terminalizeLegacyExecution(input: {
       if (retained) updated = retained;
     }
     const needsRecovery = input.recordRestoreFailureOnly
-      ? retainedLeaseIds.length > 0 || hasRequiredWorkspaceRecovery(updated.resultJson)
+      ? retainedLeaseIds.length > 0 || hasRequiredWorkspaceRecovery(workspaceRestoreResult(updated))
       : !input.reconcileIfNeeded || await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, updated);
     if (!needsRecovery) return updated;
     if (!input.recordRestoreFailureOnly && task && (task.executionRunId === run.id || task.checkoutRunId === run.id)) {
@@ -344,7 +374,8 @@ export async function terminalizeLegacyExecution(input: {
         .update(issues)
         .set({ checkoutRunId: null })
         .where(eq(issues.id, task.id));
-    if (task && hasRequiredWorkspaceRecovery(updated.resultJson)) {
+    const facts = workspaceRestoreResult(updated);
+    if (task && hasRequiredWorkspaceRecovery(facts)) {
       // File recovery belongs to this exact source, even if cancellation let a
       // newer owner or conversation generation start before copy-back settled.
       // A resolved no-replay hold can coexist with another active incident; the
@@ -364,11 +395,11 @@ export async function terminalizeLegacyExecution(input: {
       const continuation = existing?.evidence.freshContinuation as Record<string, unknown> | undefined;
       if (existing && (continuation?.sourceRunId === run.id || (existing.status === "resolved"
         && recorded?.runId === run.id && recorded.replay === "blocked"
-        && existing.evidence.workspaceRestoreFailure === updated.resultJson!.workspaceRestoreFailure
-        && JSON.stringify(existing.evidence.workspaceRestoreRecovery) === JSON.stringify(updated.resultJson!.workspaceRestoreRecovery))))
+        && existing.evidence.workspaceRestoreFailure === facts!.workspaceRestoreFailure
+        && JSON.stringify(existing.evidence.workspaceRestoreRecovery) === JSON.stringify(facts!.workspaceRestoreRecovery))))
         return updated;
       const now = new Date();
-      const notPutBack = filesNotPutBack(updated, input.filesNotPutBack || existing?.evidence.filesNotPutBack === true);
+      const notPutBack = filesNotPutBack({ resultJson: facts ?? null }, input.filesNotPutBack || existing?.evidence.filesNotPutBack === true);
       // A preparation wait does not make the system the owner of a later file failure.
       const preparationWait = existing && isLegacyPreparationWait(existing);
       const evidence = {
@@ -377,8 +408,12 @@ export async function terminalizeLegacyExecution(input: {
         runId: run.id,
         ...(notPutBack ? { filesNotPutBack: true } : {}),
         originalFailureCode: updated.errorCode,
-        workspaceRestoreFailure: updated.resultJson!.workspaceRestoreFailure,
-        workspaceRestoreRecovery: updated.resultJson!.workspaceRestoreRecovery,
+        workspaceRestoreFailure: facts!.workspaceRestoreFailure,
+        workspaceRestoreRecovery: facts!.workspaceRestoreRecovery,
+        // Older controllers look here when the stored result has no lease list. They can take
+        // the hold before historical adoption runs, even for a lease kept under a reusable policy.
+        ...(retention ? { historicalWorkspaceSource: { schema: "paperclip.historical-workspace-source.v1",
+          runId: run.id, leaseIds: retention.workspaceRestoreRecovery.leaseIds } } : {}),
         executionReconciliation: undefined,
         continuationDelivery: "invalidated",
         automaticRecovery: { policy: "preserve_without_replay_v1", runId: run.id, replay: "blocked",
@@ -785,10 +820,10 @@ export async function recordLegacyWorkspaceRestoreFailure(db: Db, run: Run, evid
 }
 
 export async function recordRequiredWorkspaceRestoreFailure(db: Db, run: Run, evidence: Record<string, unknown>, source?: LegacyWorkspaceRestoreSource,
-  options: { filesNotPutBack?: boolean; ownedBySystem?: boolean } = {}) {
+  options: { filesNotPutBack?: boolean; ownedBySystem?: boolean; keepRunResult?: boolean } = {}) {
   if (!hasWorkspaceRestoreFailure(evidence)) return;
   return terminalizeLegacyExecution({ db, run, status: run.status,
     recordRestoreFailureOnly: true, patch: { resultJson: evidence }, workspaceRestoreSource: source,
-    filesNotPutBack: options.filesNotPutBack, ownedBySystem: options.ownedBySystem,
+    filesNotPutBack: options.filesNotPutBack, ownedBySystem: options.ownedBySystem, keepRunResult: options.keepRunResult,
   });
 }

@@ -133,6 +133,7 @@ import {
   listCurrentRuntimeServicesForProjectWorkspaces,
   selectConfiguredRuntimeServiceRows,
 } from "./workspace-runtime-read-model.js";
+import { workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 
 export type TaskWorkspaceBindingPatch = Partial<Pick<typeof issues.$inferInsert,
   "executionWorkspaceId" | "projectWorkspaceId" | "executionWorkspacePreference" | "executionWorkspaceSettings"
@@ -1518,7 +1519,7 @@ function hasSettledBootstrapNoWorkReceipt(
     || finalization.resultId !== null
     || run.processPid !== null
     || run.processGroupId !== null
-    || hasWorkspaceRestoreFailure(run.resultJson)
+    || hasWorkspaceRestoreFailure(workspaceRestoreResult(run))
     || run.runnerProfileJson?.nativeWorkspaceSync != null
     || run.runnerProfileJson?.nativeWorkspaceFinalizationOwner != null
   ) {

@@ -39,7 +39,7 @@ import {
 } from "@paperclipai/shared";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
-import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
@@ -218,7 +218,7 @@ async function validateExecutionReconciliationInScope(
     review?.status === "pending" &&
     review.currentParticipant?.type === "agent" &&
     review.currentParticipant.agentId === run?.agentId;
-  const retainedWorkspace = hasRequiredWorkspaceRecovery(run?.resultJson);
+  const retainedWorkspace = hasRequiredWorkspaceRecovery(workspaceRestoreResult(run));
   const repairOnly = input.workspaceRepairOnly === true && retainedWorkspace;
   const terminalRepairSource = ["failed", "interrupted", "timed_out", "cancelled"].includes(run?.status ?? "") ||
     (repairOnly && run?.runtimeMode === "legacy" && run.status === "succeeded");
@@ -234,7 +234,7 @@ async function validateExecutionReconciliationInScope(
       "The recovery source or task owner changed. Inspect the current execution before continuing.",
     );
   }
-  if (hasWorkspaceRestoreFailure(run.resultJson) &&
+  if (hasWorkspaceRestoreFailure(workspaceRestoreResult(run)) &&
       (!decision.workspaceRepairEvidence || decision.workspaceRepairEvidence.trim().length < 20)) {
     throw conflict("Verify safe workspace staging or repair and record workspaceRepairEvidence before continuing this run.");
   }
@@ -243,7 +243,7 @@ async function validateExecutionReconciliationInScope(
     const leases = await db.select().from(environmentLeases).where(and(
       eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, run.id),
     ));
-    const recovery = run.resultJson!.workspaceRestoreRecovery as { leaseIds?: unknown };
+    const recovery = workspaceRestoreResult(run)!.workspaceRestoreRecovery as { leaseIds?: unknown };
     const retainedIds = recovery.leaseIds;
     // The terminal transaction records the exact source allocations. A release
     // timestamp is written before stop dispatch, so only matching provider
@@ -1290,7 +1290,7 @@ export async function settleUnrecoverableExecutions(
           }
         }
         const note = executionRecoverySettlementNote({ current, cause: action.cause,
-          workspaceRestoreFailed: hasWorkspaceRestoreFailure(run.resultJson), trigger: action.evidence.trigger });
+          workspaceRestoreFailed: hasWorkspaceRestoreFailure(workspaceRestoreResult(run)), trigger: action.evidence.trigger });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });
         let nativeFailureBlock = action.evidence.nativeFailureBlock;
         let nativeBootstrapFailureBlock = action.evidence.nativeBootstrapFailureBlock;

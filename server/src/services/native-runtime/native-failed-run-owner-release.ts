@@ -15,7 +15,7 @@ import { logActivity, persistActivity, publishActivity, type ActivityPublication
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
-import { LEGACY_WORKSPACE_RECOVERY_KEY } from "../workspace-restore-recovery-state.js";
+import { LEGACY_WORKSPACE_RECOVERY_KEY, workspaceRestoreResult } from "../workspace-restore-recovery-state.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { currentNativeControllerIdentity, isCurrentNativeControllerProcess, NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS, settledNativeControllerNamespaceAttention, surfaceNativeControllerNamespaceAttention, recordLegacyHostFallbackProof } from "./native-restart-recovery.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -252,7 +252,7 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
         || isNativeRunnerOwnershipHeld(run) || (run.controllerLeaseExpiresAt !== null && run.controllerLeaseExpiresAt > now)
         || run.runnerProfileJson?.nativeWorkspaceSync != null || run.runnerProfileJson?.remoteWorkspace != null
         || run.runnerProfileJson?.nativeControllerRecovery != null
-        || run.resultJson?.[LEGACY_WORKSPACE_RECOVERY_KEY] != null
+        || workspaceRestoreResult(run)?.[LEGACY_WORKSPACE_RECOVERY_KEY] != null
         || adapterExecutionControls.has(run.id) || activeNativeExecutionRunIds.has(run.id)) return false;
       if (task.executionRunId === null) {
         // Issue lock serializes admission. A cleared failure pointer does not
@@ -280,7 +280,7 @@ async function settleFailedRunOwner(db: Db, release: Release, now: Date): Promis
       // meaningless local PID observation only in this exact authority branch.
     } else if (release.kind === "expired_owner") {
       if (!coordinator.leaseExpiresAt || coordinator.controllerGeneration !== release.controllerGeneration
-        || run.resultJson?.[LEGACY_WORKSPACE_RECOVERY_KEY] != null
+        || workspaceRestoreResult(run)?.[LEGACY_WORKSPACE_RECOVERY_KEY] != null
         || coordinator.leaseExpiresAt > now) return false;
       // An expired lease does not make foreign PID numbers local evidence.
       // Keep this boot's exact owner semantics; every other owner needs the
@@ -517,7 +517,7 @@ export async function hasCommittedNativeControllerContainment(
     || (run.controllerLeaseExpiresAt !== null && run.controllerLeaseExpiresAt > new Date())
     || run.runnerProfileJson?.nativeWorkspaceSync != null || run.runnerProfileJson?.remoteWorkspace != null
     || run.runnerProfileJson?.nativeControllerRecovery != null
-    || run.resultJson?.[LEGACY_WORKSPACE_RECOVERY_KEY] != null) return false;
+    || workspaceRestoreResult(run)?.[LEGACY_WORKSPACE_RECOVERY_KEY] != null) return false;
   const [task] = await db.select().from(issues).where(and(eq(issues.companyId, run.companyId),
     eq(issues.id, issueId))).for("share", { noWait: true });
   if (!task || task.assigneeAgentId !== run.agentId || ["done", "cancelled"].includes(task.status)) return false;

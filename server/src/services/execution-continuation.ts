@@ -26,6 +26,7 @@ import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 import { STORED_REVISIONS_KEY, storedRevisionSha256 } from "./withheld-answers.js";
+import { workspaceRestoreResultSql } from "./workspace-restore-recovery-state.js";
 export { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
@@ -160,7 +161,7 @@ export const submitsNoTaskOpening = (context: unknown) => {
     || snapshot.resumeSessionGoalHeartbeat === true;
 };
 const historyResult = sql<Record<string, unknown> | null>`case
-  when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then (
+  when jsonb_typeof(${workspaceRestoreResultSql()}) = 'object' then (
     select coalesce(jsonb_object_agg(field.key, case
       when field.key = 'apiToolReceipts' and jsonb_typeof(field.value) = 'object' then (
         select coalesce(jsonb_object_agg(receipt.key, (
@@ -178,9 +179,9 @@ const historyResult = sql<Record<string, unknown> | null>`case
         where detail.key = 'schema'
       )
       else field.value end), '{}'::jsonb)
-    from jsonb_each(${heartbeatRuns.resultJson}) as field(key, value)
+    from jsonb_each(${workspaceRestoreResultSql()}) as field(key, value)
     where field.key in ('apiToolReceipts', 'conversationContinuation', 'workspaceRestoreFailure', 'workspaceRestoreRecovery')
-  ) else ${heartbeatRuns.resultJson} end`;
+  ) else ${workspaceRestoreResultSql()} end`;
 export function continuationOriginCommentIds(context: unknown): string[] {
   const c = object(context);
   const prior = object(c.executionContinuation);

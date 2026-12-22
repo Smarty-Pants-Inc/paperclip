@@ -10,7 +10,7 @@ import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type R
 import { readSnapshot, verifiedWorkspaceSnapshotReceipt } from "./workspace-recovery-snapshot.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 import { immutableRemoteWorkspaceRecoveryAttachment } from "./workspace-recovery-receipt.js";
-import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 import { assertExecutionWorkspaceRecordAccess } from "./task-workspace-access.js";
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
@@ -63,7 +63,7 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
     }
     const parsed = remoteWorkspaceRunReferenceSchema.safeParse(source.runnerProfileJson.remoteWorkspace);
     if (!parsed.success) {
-      if (hasRequiredWorkspaceRecovery(source.resultJson)) skipUnverifiedRecoverySource(input, source.id, "reference_unreadable");
+      if (hasRequiredWorkspaceRecovery(workspaceRestoreResult(source))) skipUnverifiedRecoverySource(input, source.id, "reference_unreadable");
       continue;
     }
     const remote = parsed.data;
@@ -76,7 +76,7 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
     if (!proof) {
       // A source that saved only the snapshot its own restore loaded left no
       // unsaved files; any other unverified source is reported and skipped.
-      if (hasRequiredWorkspaceRecovery(source.resultJson) && !await savedOnlyItsRestoredSnapshot(input.db, source, remote))
+      if (hasRequiredWorkspaceRecovery(workspaceRestoreResult(source)) && !await savedOnlyItsRestoredSnapshot(input.db, source, remote))
         skipUnverifiedRecoverySource(input, source.id, "receipt_unverified");
       continue;
     }
