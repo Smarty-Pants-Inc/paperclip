@@ -232,27 +232,26 @@ export function applyUiBranding(html: string, env: NodeJS.ProcessEnv = process.e
 }
 
 const UI_THEME_ID = /^[a-z0-9][a-z0-9-]{0,31}$/;
-let lastThemedPage: { html: string; ids: string[]; at: number } | undefined;
+let lastParsedPage: { html: string; ids: string[]; offer: string; at: number } | undefined;
 
-/** The themes a page lists, found by the web app's own selector, and where its <html> tag takes the chosen one. */
-function readThemedPage(html: string) {
-  if (lastThemedPage?.html === html) return lastThemedPage; // a parse costs ~25 ms; a build's page rarely changes
+/** The themes a page lists, and where its <html> tag takes them. The web app never reads the theme list tag itself. */
+function readPage(html: string) {
+  if (lastParsedPage?.html === html) return lastParsedPage; // a parse costs ~25 ms; a build's page rarely changes
   const source = html.replace(/^\uFEFF/, ""); // a byte order mark would hide where <html> starts
   const dom = new JSDOM(source, { includeNodeLocations: true, virtualConsole: new VirtualConsole() });
   const { document } = dom.window;
   const list = document.querySelector('meta[name="paperclip-ui-themes"]')?.getAttribute("content") ?? "";
-  const ids = list.split(",").map((entry) => entry.split(":")[0]!.trim()).filter((id) => UI_THEME_ID.test(id));
-  const start = dom.nodeLocation(document.documentElement)?.startOffset;
+  const start = dom.nodeLocation(document.documentElement)?.startOffset; // none: the page has no <html> tag to mark
   dom.window.close();
-  const at = html.length - source.length + (start ?? 0) + "<html".length;
-  return (lastThemedPage = { html, ids: start === undefined ? [] : ids, at });
+  const ids = start === undefined ? [] : list.split(",").map((entry) => entry.split(":")[0]!.trim()).filter((id) => UI_THEME_ID.test(id));
+  const offer = ` data-ui-themes="${list.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}"`;
+  return (lastParsedPage = { html, ids, offer, at: html.length - source.length + (start ?? 0) + "<html".length });
 }
 
-/** How to mark a page with a theme it lists, or null for a page with no list: that one is served as it is. */
+/** How to mark a page that lists themes, or null for any other page: that one is served as it is. */
 export function uiThemeMarker(html: string) {
-  const page = html.includes("paperclip-ui-themes") ? readThemedPage(html) : null;
-  if (!page?.ids.length) return null;
-  return (uiTheme: string | null | undefined) => uiTheme && page.ids.includes(uiTheme)
-    ? `${html.slice(0, page.at)} data-ui-theme="${uiTheme}"${html.slice(page.at)}`
-    : html;
+  const { ids, offer, at } = readPage(html);
+  if (!ids.length) return null;
+  return (uiTheme: string | null | undefined) =>
+    html.slice(0, at) + (uiTheme && ids.includes(uiTheme) ? ` data-ui-theme="${uiTheme}"` : "") + offer + html.slice(at);
 }

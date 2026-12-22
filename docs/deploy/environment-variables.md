@@ -275,12 +275,10 @@ defaults AI feedback sharing to allowed; pairing it with
 `instance.general.feedbackDataSharingPreference` in `PAPERCLIP_HIDDEN_SETTINGS`
 also hides the control and floors value-changing writes.
 
-`uiTheme` is the id of a theme the served page lists in its
-`<meta name="paperclip-ui-themes" content="id:Label,id:Label">` tag (the
-build supplies the list). A page without that tag shows no Theme section and is
-served unchanged, whatever theme is stored or defaulted. The server does not
-write a theme that the tag does not list. Choosing Default in the
-Theme section stores no choice, so an operator `uiTheme` keeps applying.
+`uiTheme` is the id of a theme listed in the served page's `<meta name="paperclip-ui-themes" content="id:Label,id:Label">`
+tag (the build supplies it). The server reads that tag and writes the list on `<html>` for the web app. A page without the
+tag, or without an `<html>` tag, shows no Theme section and is served unchanged. A theme the page does not list counts as
+none. Choosing Default in the Theme section stores no choice, so an operator `uiTheme` keeps applying.
 
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy

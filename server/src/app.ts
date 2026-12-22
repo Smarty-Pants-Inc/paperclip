@@ -566,11 +566,11 @@ export async function createApp(
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
-  // The instance's UI theme, written into a page that lists themes. A plain page and an unclaimed standby page
-  // are returned as they are, with no settings read; a settings read failure serves the build's own look.
+  // A page that lists themes gets the list and the instance's choice. A plain page is returned as it is. An unclaimed
+  // standby page gets the list alone, with no settings read; a settings read failure serves the build's own look.
   const withUiTheme = async (html: string) => {
-    const mark = isWarmStandby() ? null : uiThemeMarker(html);
-    return mark ? mark(await instanceSettingsService(db).getGeneral().then((general) => general.uiTheme, () => null)) : html;
+    const mark = uiThemeMarker(html);
+    return mark ? mark(isWarmStandby() ? null : await instanceSettingsService(db).getGeneral().then((general) => general.uiTheme, () => null)) : html;
   };
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) useCommitBoundDatabaseWorkSignals(db);

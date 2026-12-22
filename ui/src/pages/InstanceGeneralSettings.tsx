@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { UI_THEMES, applyUiThemeToDocument } from "@/lib/ui-themes";
+import { UI_THEMES, applyUiThemeToDocument, offeredUiTheme } from "@/lib/ui-themes";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { PatchInstanceGeneralSettings, BackupRetentionPolicy } from "@paperclipai/shared";
 import {
@@ -58,7 +58,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
       setActionError(null);
       signOutMutation.reset();
       // The server's answer, not the button, decides the look: an operator default can outlast a reset.
-      if ("uiTheme" in patch) applyUiThemeToDocument(general.uiTheme);
+      if ("uiTheme" in patch) applyUiThemeToDocument(offeredUiTheme(general.uiTheme));
       await queryClient.invalidateQueries({ queryKey: queryKeys.instance.generalSettings });
     },
     onError: (error) => {
@@ -92,7 +92,7 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const showUiTheme = UI_THEMES.length > 0 && !hiddenSettings.has("instance.general.uiTheme");
-  const uiTheme = generalQuery.data?.uiTheme ?? null;
+  const uiTheme = offeredUiTheme(generalQuery.data?.uiTheme);
   const visibleTopics = [
     ...(showCensorUsernameInLogs ? ["log display"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
