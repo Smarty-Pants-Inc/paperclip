@@ -5,7 +5,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
@@ -16,6 +16,7 @@ import {
   executionWorkspaces,
   heartbeatRunEvents,
   heartbeatRuns,
+  issueRecoveryActions,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
@@ -25,11 +26,23 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
+import { TRY_AGAIN_HELD_TASK_ROWS } from "../../__tests__/helpers/try-again-held-task-rows.js";
+import { executionProjectionForRun } from "../execution-projection.js";
+import { settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { issueRecoveryActionService, type UpsertIssueRecoveryActionInput } from "../issue-recovery-actions.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { UNCHANGED_BASELINE_SCHEMA } from "../remote-workspace-unchanged-baseline.js";
 import { initTelemetry, isPostHogDirectTelemetryActive, resetTelemetryForTests } from "../../telemetry.js";
 import type { PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from "./native-restart-recovery.js";
+
+// What the executor saves with a retryable failure: on the finalization, and on the task's recovery notice.
+const RESUME_INSTRUCTION = "Resume this same run from its exact persisted native provider checkpoint after the retry delay.";
+const RESUME_NOTICE_ACTION = "Resume the exact persisted native session on the same heartbeat run.";
+// The acknowledged Stop of a run that the system cancelled, from captured rows.
+const ACKNOWLEDGED_STOP = (TRY_AGAIN_HELD_TASK_ROWS.heartbeat_runs![0]!.result_json as {
+  nativeCancellation: Record<string, unknown>;
+}).nativeCancellation;
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -69,7 +82,13 @@ const support = await getEmbeddedPostgresTestSupport();
       await temporary?.cleanup();
     });
 
-    async function seedSupersededFailedRemoteRun() {
+    /** `lockLost`: a bootstrap retry whose task lock moved off it. `stopped`: a retry that a system Stop
+     * ended, with no newer run; `stoppedFollowed`: the same with one. `filesUnchanged`: the run never asked for its provider process, so its
+     * retirement hands the workspace on and records no saved-files hold. */
+    async function seedSupersededFailedRemoteRun(
+      kind: "superseded" | "lockLost" | "stopped" | "stoppedFollowed" = "superseded",
+      filesUnchanged = false,
+    ) {
       const issueId = randomUUID();
       const runId = randomUUID();
       const nativeSessionId = randomUUID();
@@ -110,6 +129,10 @@ const support = await getEmbeddedPostgresTestSupport();
         errorCode,
         error,
         contextSnapshot: { issueId },
+        resultJson: kind !== "stopped" && kind !== "stoppedFollowed" ? null : {
+          startupCancellation: { errorCode: "github_review_superseded", recordedAt: finishedAt.toISOString() },
+          nativeCancellation: { ...ACKNOWLEDGED_STOP, companyId, issueId, runId },
+        },
         runnerProfileJson: {
           mode: "native",
           sessionCheckpoint: {
@@ -132,7 +155,7 @@ const support = await getEmbeddedPostgresTestSupport();
         },
       });
 
-      await db
+      if (kind === "superseded") await db
         .update(issues)
         .set({ executionRunId: runId, checkoutRunId: runId, executionLockedAt: startedAt })
         .where(eq(issues.id, issueId));
@@ -179,7 +202,7 @@ const support = await getEmbeddedPostgresTestSupport();
         metadata: { driver: "sandbox", remoteCwd },
       });
 
-      await db.insert(heartbeatRunEvents).values({
+      if (!filesUnchanged) await db.insert(heartbeatRunEvents).values({
         companyId,
         runId,
         agentId,
@@ -201,14 +224,15 @@ const support = await getEmbeddedPostgresTestSupport();
           message: error,
           originalFailureCode: errorCode,
           recoverable: true,
-          recoveryMode: "exact_checkpoint_resume",
+          recoveryMode: kind === "lockLost" ? "bootstrap_retry" : "exact_checkpoint_resume",
           providerSessionEstablished: true,
           providerEventsExist: false,
           checkpointExists: true,
+          nextAction: RESUME_INSTRUCTION,
         },
       });
 
-      await db.insert(heartbeatRuns).values({
+      if (kind !== "stopped") await db.insert(heartbeatRuns).values({
         id: newerRunId,
         companyId,
         agentId,
@@ -222,6 +246,27 @@ const support = await getEmbeddedPostgresTestSupport();
 
       return { issueId, runId, newerRunId, errorCode, error };
     }
+
+    /** Opens the task's recovery notice as the executor does after a retryable failure of `runId`. */
+    const openResumeNotice = (issueId: string, runId: string, input: Partial<UpsertIssueRecoveryActionInput> = {}) =>
+      issueRecoveryActionService(db).upsertSourceScoped({
+        companyId,
+        sourceIssueId: issueId,
+        kind: "active_run_watchdog",
+        ownerType: "agent",
+        ownerAgentId: agentId,
+        returnOwnerAgentId: agentId,
+        cause: "native_session_interrupted",
+        fingerprint: `resume:${runId}`,
+        evidence: { runId, coordinatorAttempt: 1 },
+        nextAction: RESUME_NOTICE_ACTION,
+        wakePolicy: { kind: "resume_native_run", runId, notBefore: new Date(Date.now() - 60_000).toISOString() },
+        maxAttempts: 3,
+        supersedeOnIdentityChange: true,
+        ...input,
+      });
+    const readNotice = async (id: string) =>
+      (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)))[0]!;
 
     it("keeps the original error code and records the superseded reason beside it", async () => {
       const f = await seedSupersededFailedRemoteRun();
@@ -417,6 +462,125 @@ const support = await getEmbeddedPostgresTestSupport();
 
       expect(dispositions).toEqual([]);
       expect(await read()).toEqual(before);
+    });
+
+    it.each(["superseded", "lockLost"] as const)(
+      "stops telling people to resume a retired run (%s)",
+      async (kind) => {
+        const f = await seedSupersededFailedRemoteRun(kind, true);
+        expect(await executionProjectionForRun(db, companyId, f.runId)).toMatchObject({ nextAction: RESUME_INSTRUCTION });
+
+        expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] })).toEqual([
+          { kind: "blocked", runId: f.runId, reason: "native_retry_source_superseded" },
+        ]);
+
+        expect(await executionProjectionForRun(db, companyId, f.runId)).toMatchObject({
+          label: "Continued in another run",
+          successorRunId: f.newerRunId,
+          nextAction: "This run stopped before it finished. Your saved work is kept.",
+        });
+      },
+    );
+
+    it.each(["superseded", "lockLost"] as const)(
+      "settles the retired run's own resume notice in the transaction that retires it (%s)",
+      async (kind) => {
+        const f = await seedSupersededFailedRemoteRun(kind);
+        const notice = await openResumeNotice(f.issueId, f.runId);
+        // Record the top-level transaction of each write, so the case can show that both commit together.
+        await db.execute(sql`create table notice_writes (source text, row_id text, xid text)`);
+        await db.execute(sql`create function record_notice_write() returns trigger language plpgsql as $$ begin
+          insert into notice_writes values (tg_table_name, to_jsonb(new)->>tg_argv[0], pg_current_xact_id()::text);
+          return null; end $$`);
+        await db.execute(sql`create trigger record_notice_write after update on native_run_finalizations
+          for each row when (new.phase = 'terminal_failure') execute function record_notice_write('run_id')`);
+        await db.execute(sql`create trigger record_notice_write after update on issue_recovery_actions
+          for each row when (new.status = 'cancelled') execute function record_notice_write('id')`);
+        try {
+          expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] })).toEqual([
+            { kind: "blocked", runId: f.runId, reason: "native_retry_source_superseded" },
+          ]);
+
+          expect(await readNotice(notice.id)).toMatchObject({
+            status: "cancelled",
+            outcome: "cancelled",
+            resolvedAt: expect.any(Date),
+          });
+          expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, f.issueId)).toBeNull();
+          expect((await executionProjectionForRun(db, companyId, f.runId))?.nextAction).not.toBe(RESUME_INSTRUCTION);
+          const writes = [...await db.execute<{ source: string; row_id: string; xid: string }>(
+            sql`select distinct source, row_id, xid from notice_writes order by source`)];
+          expect(writes).toEqual([
+            { source: "issue_recovery_actions", row_id: notice.id, xid: expect.any(String) },
+            { source: "native_run_finalizations", row_id: f.runId, xid: writes[0]!.xid },
+          ]);
+        } finally {
+          await db.execute(sql`drop function record_notice_write() cascade`);
+          await db.execute(sql`drop table notice_writes`);
+        }
+      },
+    );
+
+    it.each(["the newer run's own resume", "a person's", "a board hold on the same run"] as const)(
+      "leaves a notice alone that is not the retired run's own resume: %s",
+      async (owner) => {
+        const f = await seedSupersededFailedRemoteRun();
+        const notice = owner === "the newer run's own resume" ? await openResumeNotice(f.issueId, f.newerRunId)
+          : owner === "a person's"
+            ? await openResumeNotice(f.issueId, f.runId, { ownerType: "user", ownerAgentId: null, ownerUserId: "person" })
+            : await openResumeNotice(f.issueId, f.runId, { ownerType: "board", ownerAgentId: null, wakePolicy: null });
+        const before = await readNotice(notice.id);
+        expect(before.status).toBe("active");
+
+        expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] })).toEqual([
+          { kind: "blocked", runId: f.runId, reason: "native_retry_source_superseded" },
+        ]);
+
+        expect(await readNotice(notice.id)).toEqual(before);
+      },
+    );
+
+    it("stops telling people to resume a retry that a Stop ended", async () => {
+      const f = await seedSupersededFailedRemoteRun("stopped", true);
+
+      expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] })).toEqual([
+        { kind: "blocked", runId: f.runId, reason: "native_retry_cancelled" },
+      ]);
+
+      expect(await executionProjectionForRun(db, companyId, f.runId)).toMatchObject({
+        successorRunId: null,
+        nextAction: "This run stopped before it finished. Your saved work is kept.",
+      });
+    });
+
+    it("settles the resume notice of a stopped retry that a newer run follows", async () => {
+      const f = await seedSupersededFailedRemoteRun("stoppedFollowed", true);
+      const notice = await openResumeNotice(f.issueId, f.runId);
+
+      expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] })).toEqual([
+        { kind: "blocked", runId: f.runId, reason: "native_retry_cancelled" },
+      ]);
+      // The later pass sees the newer run and never settles the notice itself.
+      await settleUnrecoverableExecutions(db);
+
+      expect(await readNotice(notice.id)).toMatchObject({ status: "cancelled", outcome: "cancelled" });
+      expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, f.issueId)).toBeNull();
+    });
+
+    it("leaves the notice of a stopped retry to the pass that continues the task from it", async () => {
+      const f = await seedSupersededFailedRemoteRun("stopped", true);
+      const notice = await openResumeNotice(f.issueId, f.runId);
+      const before = await readNotice(notice.id);
+
+      await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] });
+      expect(await readNotice(notice.id)).toEqual(before);
+
+      await settleUnrecoverableExecutions(db);
+      expect(await readNotice(notice.id)).toMatchObject({
+        status: "resolved",
+        outcome: "restored",
+        evidence: { freshContinuation: { sourceRunId: f.runId } },
+      });
     });
   },
 );
