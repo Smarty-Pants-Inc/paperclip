@@ -8,13 +8,16 @@ import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, environmentLeases, nativeRunFinalizations, toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { prepareUnconfirmedSourceSandboxStop } from "../sandbox-stop-and-retain.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 /** The longest wait between two looks of an idle bridge, and how long without one counts as silent. */
@@ -94,6 +97,32 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
   const silent = () => expect.poll(() => Date.now() - (allLooks().at(-1) ?? Date.now()), { timeout: 15_000, message: "ms since the bridge asked its box" })
     .toBeGreaterThan(SILENT_MS);
   const last = async () => (await t.runs()).at(-1)!;
+  /** The server's own periodic work once five more minutes have passed. */
+  async function fiveMinutesLater() {
+    for (const table of ["agent_wakeup_requests", "heartbeat_runs", "issue_recovery_actions"]) {
+      const columns = await t.db.execute(sql`select column_name from information_schema.columns where table_name = ${table}
+        and table_schema = 'public' and data_type = 'timestamp with time zone'`) as unknown as Array<{ column_name: string }>;
+      await t.db.execute(sql`update ${sql.identifier(table)} set ${sql.join(columns.map(({ column_name: name }) =>
+        sql`${sql.identifier(name)} = ${sql.identifier(name)} - interval '5 minutes'`), sql`, `)}`);
+    }
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(sql`${nativeRunFinalizations.companyId} = ${t.companyId} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
+    await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
+    await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+    await Promise.all(await reconcileRetainedWorkspaces(t.db, environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager }),
+      t.heartbeat.resumeRemoteStopComments, true) ?? []);
+    await t.heartbeat.drainActiveRunExecutions();
+    const later = new Date(Date.now() + 60 * 60_000);
+    await settleUnrecoverableExecutions(t.db, later);
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await t.heartbeat.reconcileStrandedAssignedIssues();
+    await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
+    await t.heartbeat.promoteDueScheduledRetries(later);
+    return t.drain();
+  }
+
   async function firstTurn() {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
@@ -270,12 +299,23 @@ describeEmbeddedPostgres("the GitHub bridge of a run that has ended", () => {
     await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     expect(stops).toEqual([true]);
     expect((await lease()).metadata?.remoteExecutionTermination, "the stop's receipt").toMatchObject({ state: "stopped", runId: run.id });
-    await expect.poll(async () => {
+    const state = async () => JSON.stringify({ heard: await t.heard("Check May."), runs: (await t.runs()).map(run =>
+      [run.id.slice(0, 8), run.status, run.errorCode, run.contextSnapshot?.wakeReason]) });
+    const red = await expect.poll(async () => {
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       await t.heartbeat.resumeQueuedRuns();
       return [(await last()).status, await t.heard("Check May.")];
     },
-      { timeout: 120_000, interval: 500 }).toEqual(["succeeded", 1]);
+      { timeout: 60_000, interval: 500 }).toEqual(["succeeded", 1]).then(() => null, (error: unknown) => error);
+    if (red) {
+      console.log("RUNON 0", await state());
+      for (let n = 1; n <= 6; n++) {
+        await fiveMinutesLater().catch((error: unknown) => console.log("RUNON pass failed", String(error)));
+        console.log("RUNON", n, await state());
+      }
+      throw red;
+    }
+    console.log("RUNON green", await state());
     expect(stops).not.toContain(false);
-  }, 300_000);
+  }, 900_000);
 });
