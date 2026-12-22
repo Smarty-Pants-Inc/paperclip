@@ -1,0 +1,338 @@
+// Fork: one agent's task whose conversation lives in a sandbox, worked by server processes that a test can kill. Only the
+// provider's API and the model are stand-ins: queue, leases, executor, Runner, journal and stored copies are the product's.
+import { execFileSync, fork, spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readlinkSync } from "node:fs";
+import { chmod, cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { createConnection, type Socket } from "node:net";
+import { dirname, join } from "node:path";
+import { createServer } from "node:tls";
+import { desc, eq } from "drizzle-orm";
+import { afterAll, beforeAll, expect, vi } from "vitest";
+import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
+import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environments, issues, plugins, type Db } from "@paperclipai/db";
+import { canonicalProviderPackJson } from "../../services/native-runtime/remote-provider-pack-verification.js";
+import { sha256DirectoryTree } from "../../services/native-runtime/native-session-executor.js";
+import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
+import { instanceSettingsService } from "../../services/instance-settings.js";
+import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
+import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
+import { channel, type Controller } from "./sandbox-conversation.fork.test-worker.js";
+
+const sha = (value: string) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+const DRIVER = "dist/cli/pi-rpc-command.sh";
+const PROVIDER = "boat";
+
+/** Where every box keeps its files, as seen from inside it: the same path in each box, as a provider's boxes have. */
+const HOME = "/box";
+/** The mounts of a box: the host's own files, its own directory at HOME, and a network of its own. */
+function boxArguments(files?: string): string[] {
+  const args = ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net"];
+  for (const entry of readdirSync("/", { withFileTypes: true })) {
+    const source = join("/", entry.name);
+    if (entry.isSymbolicLink()) args.push("--symlink", readlinkSync(source), source);
+    else if (entry.isDirectory()) args.push("--dev-bind-try", source, source);
+  }
+  if (files) args.push("--dir", HOME, "--bind", files, HOME);
+  return [...args, "--remount-ro", "/"];
+}
+export const boxSupported = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary())
+  && spawnSync("bwrap", [...boxArguments(), "true"]).status === 0 && spawnSync("nsenter", ["--version"]).status === 0;
+
+/** A sealed Pi pack. Only the model behind its driver is a stand-in: it keeps its conversation in the Runner's own
+ * state directory, so an old conversation opens in a new box only when its files came along. */
+async function sealPack(root: string, shared: string) {
+  const artifact = async (path: string, text: string) => {
+    await mkdir(dirname(join(root, path)), { recursive: true });
+    await writeFile(join(root, path), text, { mode: 0o755 });
+    return { path, sha256: sha(text) };
+  };
+  const nodeCommand = await artifact("node_modules/node/bin/node", `#!/bin/sh\nexec '${process.execPath}' "$@"\n`);
+  const productionLock = await artifact("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+  await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
+  const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
+const { spawn } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } = require("node:fs");
+const { createInterface } = require("node:readline");
+const shared = ${JSON.stringify(shared)};
+const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
+const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transcript = home + "/session.jsonl";
+mkdirSync(home, { recursive: true, mode: 0o700 });
+const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
+const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
+const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
+  "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
+// The stand-in server knows one name for its conversation. The model's own name is in the transcript.
+let thread = lines()[0]?.id;
+createInterface({ input: child.stdout }).on("line", line => {
+  const frame = JSON.parse(line);
+  if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
+  if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
+  process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+});
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "thread/start") {
+    thread = "talk-" + randomUUID();
+    write({ type: "session", version: 3, id: thread });
+    log({ event: "start", thread });
+  }
+  if (method === "thread/resume") {
+    log({ event: "resume", thread: params.threadId });
+    const refused = existsSync(shared + "/refuse-next-resume");
+    if (refused) rmSync(shared + "/refuse-next-resume");
+    if (refused || params.threadId !== thread) {
+      process.stdout.write(JSON.stringify({ id, error: { code: -32000, message: "Provider request failed." } }) + "\\n");
+      return;
+    }
+  }
+  if (method === "turn/start") {
+    const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
+    write({ type: "message", message: { role: "user", content: text } });
+    log({ event: "turn", thread, text, before });
+  }
+  child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
+});
+process.stdin.on("end", () => child.stdin.end());
+child.on("exit", code => process.exit(code ?? 0));
+`);
+  const piExecutable = await artifact("pi-runtime/cli.js", "// Pi\n");
+  await artifact("pi-resources/addon.js", "// resources\n");
+  const tree = (path: string) => ({ path, sha256: sha256DirectoryTree(join(root, path)) });
+  const payload = { compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pins: { nodeMinimum: "24.11.0" },
+    runnerSourceRevision: "a".repeat(40), target: { platform: process.platform, architecture: process.arch },
+    pi_rpc: { version: "fixture", runtime: tree("pi-runtime"), resources: tree("pi-resources") },
+    artifacts: { nodeCommand, productionLock, piProxy, piExecutable }, distDigest: tree("dist").sha256 };
+  await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload,
+    digest: sha(canonicalProviderPackJson(payload)) }));
+  return root;
+}
+
+/** Everything that runs on the network of this box: a stop leaves nothing alive, and keeps the files. */
+function killAll(pid: number) {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  if (!own || own === network(process.pid)) return;
+  for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && Number(id) !== pid && network(id) === own) {
+    try { process.kill(Number(id), "SIGKILL"); } catch { /* already gone */ }
+  }
+}
+
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }) {
+  const files = join(root, "files");
+  await mkdir(files, { recursive: true });
+  const socket = join(root, "in.sock"), router = join(root, "router.cjs");
+  await writeFile(router, `
+const { createConnection, createServer } = require("node:net");
+createServer(outer => {
+  const inner = createConnection({ host: "127.0.0.1", port: ${PAPERCLIP_RUNNER_INGRESS_PORT} });
+  for (const end of [outer, inner]) end.on("error", () => { outer.destroy(); inner.destroy(); });
+  outer.pipe(inner).pipe(outer);
+}).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
+`);
+  const init = spawn("bwrap", [...boxArguments(files), "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
+  const pid = await new Promise<number>((resolve, reject) => {
+    init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
+    init.stdout.setEncoding("utf8").once("data", line => resolve(Number(line)));
+  });
+  const sockets = new Set<Socket>();
+  const server = createServer(tls, outer => {
+    const inner = createConnection(socket);
+    for (const end of [outer, inner]) {
+      sockets.add(end);
+      end.on("close", () => sockets.delete(end));
+      end.on("error", () => { outer.destroy(); inner.destroy(); });
+    }
+    outer.pipe(inner).pipe(outer);
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("No ingress port");
+  /** The host's path of a file named as the box names it. */
+  const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
+  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), async stop() {
+    killAll(pid);
+    for (const end of sockets) end.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    const stopped = new Promise(resolve => init.once("close", resolve));
+    try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    await stopped;
+  } };
+}
+type Box = Awaited<ReturnType<typeof startBox>>;
+
+/** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
+ * One store for the whole file: the product keeps its first run-log writer for the life of the process. */
+export function objectStorage(fixture: ReturnType<typeof nativeRestartFixture>) {
+  const storage = createMaintenanceS3Boundary();
+  beforeAll(async () => {
+    await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
+    const address = storage.server.address();
+    if (!address || typeof address === "string") throw new Error("No object storage port");
+    for (const [name, value] of Object.entries({ DATABASE_URL: fixture.current.temporary.connectionString, PAPERCLIP_STORAGE_PROVIDER: "s3",
+      PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString("hex"), PAPERCLIP_STORAGE_S3_ENDPOINT: `http://127.0.0.1:${address.port}`,
+      PAPERCLIP_STORAGE_S3_BUCKET: "maintenance-test", PAPERCLIP_STORAGE_S3_REGION: "us-east-1", PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true",
+      AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture" })) vi.stubEnv(name, value);
+  });
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await new Promise<void>(resolve => { storage.server.close(() => resolve()); storage.server.closeAllConnections(); });
+    expect(storage.snapshot().errors).toEqual([]);
+  });
+}
+
+export async function sandboxConversation(fixture: ReturnType<typeof nativeRestartFixture>) {
+  const { companyId, runtimeRoot, temporary } = fixture.current;
+  const db = createDb(temporary.connectionString) as unknown as Db;
+  const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
+  const root = join(runtimeRoot, issueId.slice(0, 8)), shared = join(root, "model");
+  await mkdir(shared, { recursive: true });
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(root, "k"), "-out", join(root, "c"),
+    "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], { stdio: "ignore" });
+  const tls = { key: await readFile(join(root, "k")), cert: await readFile(join(root, "c")) };
+  await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true, enableIsolatedWorkspaces: true, remoteWorkspaceStorageEnabled: true });
+  const pack = await sealPack(join(root, "pack"), shared);
+
+  const boxes = new Map<string, Box>();
+  const boxOf = (id: string) => {
+    const box = boxes.get(id);
+    if (!box) throw new Error("boat_sandbox_not_found");
+    return box;
+  };
+  async function sync(box: Box, direction: "in" | "out", operations: { operationId: string; files: { sourcePath: string; targetPath: string;
+    kind: string; mode?: number; exclude?: string[] }[]; postUploadCommands?: { command: string; cwd?: string; timeoutMs?: number }[] }[]) {
+    const done = [];
+    for (const { operationId, files, postUploadCommands } of operations) {
+      let bytesTransferred = 0;
+      for (const file of files) {
+        const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
+        const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
+        await mkdir(dirname(target), { recursive: true });
+        await cp(source, target, { recursive: file.kind === "directory", verbatimSymlinks: true,
+          filter: path => !(file.exclude ?? []).some(name => path === join(source, name)) });
+        if (file.mode) await chmod(target, file.mode);
+        if (file.kind === "file") bytesTransferred += (await stat(target)).size;
+      }
+      for (const { command, cwd, timeoutMs } of postUploadCommands ?? []) {
+        const { exitCode, stderr } = await execute(box, { command: "sh", args: ["-c", command], cwd, timeoutMs });
+        if (exitCode !== 0) throw new Error(`Boat command failed: ${stderr}`);
+      }
+      done.push({ operationId, filesTransferred: files.length, bytesTransferred });
+    }
+    return { operations: done };
+  }
+  async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
+    env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
+    stdout: string; stderr: string; timedOut: boolean }> {
+    const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
+      `--wdns=${cwd ?? HOME}`, "--", command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "", stderr = "", timedOut = false;
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(stdin);
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs ?? 30_000);
+    try {
+      return await new Promise((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", (exitCode, signal) => resolve({ exitCode, signal, stdout, stderr, timedOut }));
+      });
+    } finally { clearTimeout(timer); }
+  }
+  /** What the stand-in model reports as its result: done, under the contract of the run it works for. */
+  async function writeResult() {
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId))
+      .orderBy(desc(completionContracts.revision)).limit(1);
+    if (!contract) return;
+    const { criteria } = contract.contractJson as { criteria: { id: string }[] };
+    await writeFile(join(shared, "result.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+      summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: true,
+        criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
+      evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+  }
+  const provider = async (method: string, params: any): Promise<unknown> => {
+    const id = params.providerLeaseId ?? params.lease?.providerLeaseId;
+    await writeResult();
+    if (method === "environmentAcquireLease") {
+      const providerLeaseId = randomUUID();
+      boxes.set(providerLeaseId, await startBox(join(root, `b${boxes.size}`), tls));
+      return { providerLeaseId, metadata: { remoteCwd: HOME } };
+    }
+    if (method === "environmentResumeLease") {
+      boxOf(id);
+      return { providerLeaseId: id, metadata: { remoteCwd: HOME } };
+    }
+    if (method === "environmentReleaseLease") return undefined;
+    if (method === "environmentStopLease") {
+      boxOf(id).halt();
+      return { state: "stopped", providerLeaseId: id };
+    }
+    if (method === "environmentInspectLease") return boxes.has(id) ? { state: "running", providerLeaseId: id } : { state: "absent", providerLeaseId: id };
+    if (method === "environmentDestroyLease") {
+      await boxes.get(id)?.stop();
+      boxes.delete(id);
+      return { state: "destroyed", providerLeaseId: id };
+    }
+    if (method === "environmentRealizeWorkspace") return { cwd: HOME };
+    if (method === "environmentExecute") return execute(boxOf(id), params);
+    if (method === "environmentSyncIn") return sync(boxOf(id), "in", params.operations);
+    if (method === "environmentSyncOut") return sync(boxOf(id), "out", params.operations);
+    if (method === "environmentRunnerIngressEndpoint") return { kind: "authenticated_websocket", websocketUrl: `${boxOf(id).url}${params.path}`,
+      secretHeaders: [], generation: id };
+    throw new Error(`Unexpected provider call: ${method}`);
+  };
+  const pluginKey = `test.boat.${pluginId}`;
+  await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "@test/boat", version: "1.0.0", apiVersion: 1,
+    categories: ["automation"], status: "ready", manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0", displayName: "Boat",
+      description: "Boxes", author: "Test", categories: ["automation"], capabilities: ["environment.drivers.register"],
+      entrypoints: { worker: "worker.js" }, environmentDrivers: [{ driverKey: PROVIDER, kind: "sandbox_provider", displayName: "Boat",
+        supportsReusableLeases: true, sandboxCapabilities: { reusableLeases: true, nativeSyncIn: true, nativeSyncOut: true,
+          independentControlCommands: true, runnerWebSocketIngress: true }, configSchema: { type: "object" } }] } as never });
+
+  await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, emailVerified: true,
+    createdAt: new Date(), updatedAt: new Date() });
+  await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
+  await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
+  await db.insert(environments).values({ id: environmentId, name: `Box ${issueId}`, driver: "sandbox", status: "active",
+    config: { provider: PROVIDER, reuseLease: true } });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
+    adapterConfig: { provider: "pi_rpc", model: "example/first", lifecycleMode: "warm", idleTimeoutMs: 600_000 },
+    runtimeConfig: {}, permissions: {}, defaultEnvironmentId: environmentId });
+  await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
+    assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+
+  const controllers = new Set<ReturnType<typeof fork>>();
+  /** A server process with a data folder of its own. */
+  async function startController() {
+    const home = join(root, `controller-${controllers.size}`);
+    const worker = fork(join(import.meta.dirname, "sandbox-conversation.fork.test-worker.ts"), [], {
+      execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
+      env: { ...process.env, PAPERCLIP_HOME: home, PAPERCLIP_RUNNER_STATE_DIR: join(home, "sessions"), NODE_EXTRA_CA_CERTS: join(root, "c"),
+        PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: pack, PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: defaultCapabilityRunnerdBinary() } });
+    controllers.add(worker);
+    const ask = channel(worker, (method, [params]) => provider(method, params));
+    await ask("start", { companyId, agentId, issueId, owner, environmentId });
+    return { wake: () => ask("wake"), say: words => ask("say", words), retry: () => ask("retry"), pause: () => ask("pause"),
+      async kill() {
+        const gone = new Promise(resolve => worker.once("exit", resolve));
+        if (worker.exitCode === null && worker.signalCode === null && worker.kill("SIGKILL")) await gone;
+      } } as Controller & { kill(): Promise<void> };
+  }
+  /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
+  const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
+    .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
+  return { db, companyId, issueId, startController,
+    refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
+    opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
+    turns: async () => (await model()).filter(e => e.event === "turn").map(({ thread, before }) => ({ thread, before })),
+    async close() {
+      for (const worker of controllers) worker.kill("SIGKILL");
+      for (const box of boxes.values()) await box.stop();
+      for (const item of await readdir(root, { recursive: true, withFileTypes: true }).catch(() => [])) {
+        if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700).catch(() => undefined);
+      }
+      await rm(root, { recursive: true, force: true });
+    } };
+}
