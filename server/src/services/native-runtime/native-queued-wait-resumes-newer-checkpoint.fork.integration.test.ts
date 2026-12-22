@@ -115,12 +115,14 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
     const [lease] = await ctx.db.insert(environmentLeases).values({
       companyId: f.companyId, issueId: f.issueId, heartbeatRunId: runId,
     }).returning();
+    const profile = run!.runnerProfileJson ?? {};
     return selectHeartbeatRuntime(ctx.db, {
       run: run!, agent,
       nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run!, enabled: true,
         runtimeConfig: {}, adapterConfig: agent!.adapterConfig, agent: agent!, issue: issue!, target: null, workspaceId: null }),
       task: { issueRef: issue!, issueContext, context, ...prepared, acceptedPlanContinuationWake: false },
-      session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: input.taskResumeSessionId,
+      session: { persistedNativeExecutionInput: (profile.nativeExecutionInput ?? null) as NativeExecutionInput | null,
+        persistedRunnerProfile: profile, taskResumeSessionId: input.taskResumeSessionId,
         isFailedChatRunRetry: false, getFreshSessionHandoff: undefined },
       workspace: { persistedExecutionWorkspace: null,
         executionWorkspace: { cwd: process.env.PAPERCLIP_HOME!, repoUrl: null, repoRef: null, branchName: null },
@@ -437,6 +439,32 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
       eventType: "turn.started", seq: 1, payload: {} });
     expect(await findNativeSessionResumeRun(ctx.db, { ...scope, normalizedSessionId: published,
       currentRunId: next, beforeCreatedAt: new Date() })).toBeNull();
+  }, 120_000);
+
+  it.each(["published", "before bootstrap"])("a first claim after the writer: %s", async stage => {
+    const f = await seed();
+    const { companyId, issueId, agentId } = f;
+    const writer = randomUUID(), consumer = randomUUID(), context = { issueId, taskId: issueId };
+    const task = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+    const run = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, consumer));
+    const read = async () => (await ctx.db.select().from(heartbeatRuns).where(run))[0]!;
+    await insertRun(f, { id: writer, createdAt: at(-48), status: "queued", context });
+    await insertRun(f, { id: consumer, createdAt: at(-24), status: "queued", context });
+    await ctx.db.update(issues).set({ executionRunId: writer }).where(task);
+    await ctx.db.update(heartbeatRuns).set({ status: "running", startedAt: at(-12) })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, writer)));
+    const session = await publish(f, writer, await select(f, writer, { taskResumeSessionId: null }), "writer");
+    await ctx.db.update(issues).set({ status: "in_progress", executionRunId: consumer }).where(task);
+    await ctx.db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(run);
+    if (stage === "published") {
+      expect((await select(f, consumer, { taskResumeSessionId: session })).selected).toBe(true);
+      expect((await read()).runnerProfileJson?.sessionCheckpoint).toMatchObject({ lineage: [{ nickname: "writer" }] });
+    }
+    await ctx.db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: consumer, eventType: PROCESS_START_REQUESTED, seq: 1 });
+    const retry = await select(f, consumer, { taskResumeSessionId: session });
+    expect(retry.selected && retry.nativeExecution?.session.normalizedSessionId).toBe(session);
+    expect((await read()).runnerProfileJson?.sessionCheckpoint).toMatchObject({ identity: { runId: consumer, sessionId: session },
+      lineage: [{ nickname: "writer" }] });
   }, 120_000);
 
   it("does not take a newer run on a different session", async () => {

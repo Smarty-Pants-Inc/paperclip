@@ -857,11 +857,14 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
     .from(heartbeatRuns)
     .innerJoin(barrier, and(scope, or(eq(heartbeatRuns.id, barrier.id), overlap)))
     .where(and(
-      // Even an older queue entry can have written *after* a started consumer.
-      // Its creation can be outside the window. It may veto, never supply state.
+      // Even an older queue entry may have started after this consumer's first
+      // claim. A writer outside the window may veto, never supply state. A writer
+      // that ran while the consumer waited must not veto its same-run retry.
       allowNewerOwnCheckpoint === false && input.currentRunId && !input.includeProgressBarrier
         ? not(exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(scope, hasCheckpoint,
-            sql`date_trunc('milliseconds', ${heartbeatRuns.startedAt}) > ${input.beforeCreatedAt.toISOString()}::timestamptz`)))) : undefined,
+            sql`${heartbeatRuns.startedAt} > coalesce((select consumer.started_at from heartbeat_runs consumer
+              where consumer.company_id = ${input.companyId} and consumer.agent_id = ${input.agentId}
+                and consumer.id = ${input.currentRunId}), ${input.beforeCreatedAt.toISOString()}::timestamptz)`)))) : undefined,
       ...(input.includeProgressBarrier ? [] : [
         eq(barrier.runtimeMode, "native"),
         inArray(barrier.status, terminalStatuses),
