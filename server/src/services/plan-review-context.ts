@@ -34,6 +34,8 @@ type BuildPlanReviewContextInput = {
   includeForIssueComment?: boolean;
   includeForAnnotationDelta?: boolean;
   interactionId?: string | null;
+  /** Ours: hides the task's secret values in the review text. Given the full text, before any cut. */
+  maskForProvider?: (text: string) => string;
 };
 
 type BuildDocumentReviewContextInput = Omit<BuildPlanReviewContextInput, "issueWorkMode" | "interactionId">;
@@ -42,7 +44,8 @@ function nonEmptyString(value: unknown) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
-function truncateText(value: string, maxChars: number) {
+function truncateText(input: Pick<BuildPlanReviewContextInput, "maskForProvider">, source: string, maxChars: number) {
+  const value = input.maskForProvider?.(source) ?? source;
   if (value.length <= maxChars) return { text: value, truncated: false };
   return { text: value.slice(0, maxChars), truncated: true };
 }
@@ -260,9 +263,9 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
   let includedCommentCount = 0;
   let truncated = openThreadCount > threadRows.length;
   const threads = threadRows.map((thread) => {
-    const selectedText = truncateText(thread.selectedText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-    const prefixText = truncateText(thread.prefixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-    const suffixText = truncateText(thread.suffixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+    const selectedText = truncateText(input, thread.selectedText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+    const prefixText = truncateText(input, thread.prefixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+    const suffixText = truncateText(input, thread.suffixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
     if (selectedText.truncated || prefixText.truncated || suffixText.truncated) truncated = true;
 
     const threadComments = commentsByThread.get(thread.id) ?? [];
@@ -273,7 +276,7 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
         break;
       }
       const allowedChars = Math.min(PLAN_REVIEW_CONTEXT_LIMITS.maxBodyChars, remainingBodyChars);
-      const body = truncateText(comment.body, allowedChars);
+      const body = truncateText(input, comment.body, allowedChars);
       if (body.truncated) truncated = true;
       remainingBodyChars -= body.text.length;
       includedCommentCount += 1;
@@ -470,9 +473,9 @@ export async function buildDocumentReviewContext(
     let documentIncludedComments = 0;
     let documentTruncated = openThreadCount > threadRows.length;
     const threads = threadRows.map((thread) => {
-      const selectedText = truncateText(thread.selectedText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-      const prefixText = truncateText(thread.prefixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-      const suffixText = truncateText(thread.suffixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+      const selectedText = truncateText(input, thread.selectedText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+      const prefixText = truncateText(input, thread.prefixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+      const suffixText = truncateText(input, thread.suffixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
       if (selectedText.truncated || prefixText.truncated || suffixText.truncated) documentTruncated = true;
       const sourceComments = commentsByThread.get(thread.id) ?? [];
       const comments = [];
@@ -482,7 +485,7 @@ export async function buildDocumentReviewContext(
           break;
         }
         const body = truncateText(
-          comment.body,
+          input, comment.body,
           Math.min(PLAN_REVIEW_CONTEXT_LIMITS.maxBodyChars, remainingBodyChars),
         );
         if (body.truncated) documentTruncated = true;
