@@ -1,5 +1,4 @@
 import { conversationOwedInputs } from "../conversation-owed-input.js";
-import { commentWakeRecorded } from "../issue-comment-delivery.fork.js";
 import { notStopHeldAnswer, stopHeldAnswersFor } from "../../lib/person-stop-answer-hold.js";
 import { wakeHoldsUnsettledAnswer } from "../question-response-delivery.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
@@ -4514,9 +4513,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
               eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
             )).limit(1).then(rows => rows[0] ?? null);
-          if (opts.onceForCommentId && await commentWakeRecorded(tx, {
-            companyId: issue.companyId, issueId: issue.id, commentId: opts.onceForCommentId,
-          })) return { kind: "skipped" as const };
           // Under the issue lock, so overlapping sweeps cannot both continue
           // the same run. A skipped, failed or cancelled wake is no successor.
           const successorRunId = issueStateGuard?.withoutSuccessorOfRunId;

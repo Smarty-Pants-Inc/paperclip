@@ -834,8 +834,6 @@ export interface WakeupOptions {
     /** Internal diagnostic only; the callback cannot grant admission. */
     onExecutionDeferred?: (blockerCause: string, recoveryActionId?: string | null) => void;
   };
-  /** Fork: record no wake when one already names this comment. Checked under the issue lock, so two copies of one request make one wake. */
-  onceForCommentId?: string;
   /** Keep causally distinct external chat continuations out of an existing run. */
   allowRunCoalescing?: boolean;
   /** Durable deferred wake request already saved with the triggering domain write. */

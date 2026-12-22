@@ -2,8 +2,9 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, agentWakeupRequests, issueAttachments, issueComments, issueExecutionDecisions, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -47,9 +48,12 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
       title: "Work assigned to another agent", status: "in_progress", assigneeAgentId: assigneeId,
       responsibleUserId: f.responsibleUserId,
     });
-    const token = createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", f.runId, f.responsibleUserId);
-    if (!token) throw new Error("Missing test agent identity");
-    const headers = { Authorization: `Bearer ${token}`, "X-Paperclip-Run-Id": f.runId };
+    const headersFor = (runId: string) => {
+      const token = createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", runId, f.responsibleUserId);
+      if (!token) throw new Error("Missing test agent identity");
+      return { Authorization: `Bearer ${token}`, "X-Paperclip-Run-Id": runId };
+    };
+    let headers = headersFor(f.runId);
     const task = (id: string) => and(eq(issues.companyId, f.companyId), eq(issues.id, id));
     return {
       f, taskId, ownTaskId: f.issueId, assigneeId,
@@ -62,6 +66,16 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
         const result = await response.json() as { id?: string; comment?: { id: string }; error?: string };
         return { status: response.status, commentId: method === "POST" ? result.id : result.comment?.id, error: result.error };
       },
+      /** The agent's first run is over, and its next one sends from here on. */
+      async startNextRun() {
+        const runId = randomUUID();
+        await server.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+          .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+        await server.db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "running",
+          responsibleUserId: f.responsibleUserId, invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId: f.issueId } });
+        await initializeRunIdentity(server.db, { companyId: f.companyId, runId, issueId: f.issueId, responsibleUserId: f.responsibleUserId!, cause: "instruction" });
+        headers = headersFor(runId);
+      },
       async upload(name: string) {
         const form = new FormData();
         form.append("file", new Blob([name], { type: "text/plain" }), name);
@@ -73,11 +87,6 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
       },
       comments: (id: string = taskId) => server.db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments)
         .where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, id))).orderBy(issueComments.createdAt, issueComments.id),
-      async activity(id: string = taskId) {
-        const rows = await server.db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
-          eq(activityLog.entityId, id), eq(activityLog.action, "issue.comment_added"))).orderBy(activityLog.createdAt);
-        return rows.map(row => row.details?.commentId);
-      },
       async files(commentId: string) {
         const rows = await server.db.select({ id: issueAttachments.id }).from(issueAttachments)
           .where(and(eq(issueAttachments.companyId, f.companyId), eq(issueAttachments.issueCommentId, commentId)));
@@ -99,26 +108,24 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
     where datname = current_database() and wait_event_type = 'Lock'`))[0]!.count);
 
   /** Starts two copies of one request and lets them go on once both wait to save their comment. */
-  async function twoAtOnce(taskId: string, send: () => Promise<Sent>, beforeRelease?: () => Promise<void>) {
+  async function twoAtOnce(taskId: string, send: () => Promise<Sent>) {
     let copies: Array<Promise<Sent>> = [];
     await server.db.transaction(async tx => {
       await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, taskId)).for("update");
       copies = [send(), send()];
       await expect.poll(lockWaiters, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
-      await beforeRelease?.();
     });
     return copies;
   }
 
-  /** Runs `during` while each new "comment added" activity row first runs this statement in PostgreSQL. */
-  async function withActivityTrigger<T>(statement: string, during: () => Promise<T>) {
-    await server.db.execute(sql.raw(`create or replace function on_comment_activity() returns trigger language plpgsql as $$
-      begin if new.action = 'issue.comment_added' then ${statement}; end if; return new; end $$`));
-    await server.db.execute(sql.raw("create trigger on_comment_activity before insert on activity_log for each row execute function on_comment_activity()"));
+  /** Runs `during` while PostgreSQL runs this statement before each new row of the table. */
+  async function withTrigger<T>(table: "activity_log" | "agent_wakeup_requests", statement: string, during: () => Promise<T>) {
+    await server.db.execute(sql.raw(`create or replace function on_new_row() returns trigger language plpgsql as $$ begin ${statement}; return new; end $$`));
+    await server.db.execute(sql.raw(`create trigger on_new_row before insert on ${table} for each row execute function on_new_row()`));
     try {
       return await during();
     } finally {
-      await server.db.execute(sql.raw("drop trigger on_comment_activity on activity_log"));
+      await server.db.execute(sql.raw(`drop trigger on_new_row on ${table}`));
     }
   }
 
@@ -143,57 +150,45 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
       expect(await t.comments()).toEqual([{ id: first.commentId, body: "The build passed" }]);
     }, 30_000);
 
-    it("refuses other files under a used id, and answers a true repeat with its files", async () => {
-      const t = await setUp();
-      const [report, late] = [await t.upload("report.txt"), await t.upload("late.txt")];
-      const send = (attachmentIds?: string[]) => t.send(method, "The report", uuid(1), { attachmentIds }, t.ownTaskId);
-      const first = await send([report]);
-      expect(first.status).toBe(ok);
-      expect(await send([report])).toEqual(first);
-      expect(await send([report, late])).toMatchObject({ status: 409, error: CHANGED });
-      expect(await send([late])).toMatchObject({ status: 409, error: CHANGED });
-      expect(await send()).toMatchObject({ status: 409, error: CHANGED });
-      expect(await t.files(first.commentId!)).toEqual([report]);
-      expect(await t.comments(t.ownTaskId)).toHaveLength(1);
-    }, 30_000);
-
-    it("answers a repeat with the first comment and wakes nobody again", async () => {
+    it("answers a repeat with the first comment, and wakes for it as before", async () => {
       const t = await setUp();
       const first = await t.send(method, "The build passed", uuid(1));
       await t.wokenFor(first.commentId!);
-      const repeat = await t.send(method, "The build passed", uuid(1));
-      const next = await t.send(method, "The release is out", uuid(2));
-      expect(repeat).toEqual(first);
-      expect(await t.comments()).toHaveLength(2);
-      expect(await t.wokenFor(next.commentId!)).toEqual([first.commentId, next.commentId].sort());
-      // A repeated task update still writes a second activity row, for a person as for an agent: not changed here.
-      if (method === "POST") expect(await t.activity()).toEqual([first.commentId, next.commentId]);
+      expect(await t.send(method, "The build passed", uuid(1))).toEqual(first);
+      expect(await t.comments()).toEqual([{ id: first.commentId, body: "The build passed" }]);
+      await expect.poll(t.wakes, { timeout: 5_000 }).toEqual([first.commentId, first.commentId]);
     }, 30_000);
 
-    it("does not reopen a finished task again for a repeat", async () => {
+    it("answers a repeat from the agent's next run with the first comment", async () => {
       const t = await setUp();
-      await t.set({ status: "done", assigneeAgentId: t.f.agentId });
-      const first = await t.send(method, "One more thing to do", uuid(1), { resume: true });
-      expect({ status: first.status, task: await t.status() }).toEqual({ status: ok, task: "todo" });
-      await t.set({ status: "done" });
-      expect(await t.send(method, "One more thing to do", uuid(1), { resume: true })).toEqual(first);
-      expect(await t.status()).toBe("done");
+      const first = await t.send(method, "The build passed", uuid(1));
+      expect(first.status).toBe(ok);
+      await t.startNextRun();
+      expect(await t.send(method, "The build passed", uuid(1))).toEqual(first);
+      expect(await t.comments()).toEqual([{ id: first.commentId, body: "The build passed" }]);
     }, 30_000);
 
-    it("delivers the comment on a retry when the first request failed after it was saved, and only once", async () => {
+    it("adds a later file under a used id to the first comment, as before", async () => {
       const t = await setUp();
-      const first = await withActivityTrigger("raise exception 'the activity log is not available'", () => t.send(method, "The build passed", uuid(1)));
+      const [report, late] = [await t.upload("report.txt"), await t.upload("late.txt")];
+      const send = (attachmentIds: string[]) => t.send(method, "The report", uuid(1), { attachmentIds }, t.ownTaskId);
+      const first = await send([report]);
+      expect(first.status).toBe(ok);
+      expect((await send([report, late])).commentId).toBe(first.commentId);
+      expect(await t.files(first.commentId!)).toEqual([report, late].sort());
+      expect(await t.comments(t.ownTaskId)).toHaveLength(1);
+    }, 30_000);
+
+    it("delivers the comment on a retry when the first request failed after it was saved", async () => {
+      const t = await setUp();
+      const first = await withTrigger("activity_log", "if new.action = 'issue.comment_added' then raise exception 'refused'; end if",
+        () => t.send(method, "The build passed", uuid(1)));
       expect(first.status).toBe(500);
       const [saved] = await t.comments();
       expect(await t.wakes()).toEqual([]);
-      const retry = await t.send(method, "The build passed", uuid(1));
-      expect(retry).toEqual({ status: ok, commentId: saved!.id, error: undefined });
+      expect(await t.send(method, "The build passed", uuid(1))).toMatchObject({ status: ok, commentId: saved!.id });
       expect(await t.wokenFor(saved!.id)).toEqual([saved!.id]);
-      expect(await t.send(method, "The build passed", uuid(1))).toEqual(retry);
-      const next = await t.send(method, "The release is out", uuid(2));
-      expect(await t.wokenFor(next.commentId!)).toEqual([saved!.id, next.commentId].sort());
-      expect(await t.comments()).toHaveLength(2);
-      if (method === "POST") expect(await t.activity()).toEqual([saved!.id, next.commentId]);
+      expect(await t.comments()).toHaveLength(1);
     }, 30_000);
 
     it("keeps two companies apart when their agents use the same id", async () => {
@@ -212,57 +207,28 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
       expect(await ours.wokenFor(own.commentId!)).toEqual([own.commentId]);
     }, 30_000);
 
-    it("saves one comment and one wake for two copies sent at once", async () => {
+    it("saves one comment for two copies sent at once", async () => {
       const t = await setUp();
       const [first, second] = await Promise.all(await twoAtOnce(t.taskId, () => t.send(method, "The build passed", uuid(1))));
-      const next = await t.send(method, "The release is out", uuid(2));
       expect(first!.status).toBe(ok);
       expect(second).toEqual(first);
-      expect(await t.comments()).toHaveLength(2);
-      expect(await t.wokenFor(next.commentId!)).toEqual([first!.commentId, next.commentId].sort());
-      if (method === "POST") expect(await t.activity()).toEqual([first!.commentId, next.commentId]);
+      expect(await t.comments()).toHaveLength(1);
     }, 30_000);
   });
 
-  it("does not answer the second of two copies before the comment's activity is saved", async () => {
-    const t = await setUp();
-    const key = 19511;
-    await withActivityTrigger(`perform pg_advisory_xact_lock_shared(${key})`, async () => {
-      const answers: Sent[] = [];
-      let copies: Array<Promise<Sent>> = [];
-      await server.db.transaction(async tx => {
-        await tx.execute(sql`select pg_advisory_xact_lock(${key})`);
-        copies = await twoAtOnce(t.taskId, async () => { const sent = await t.send("POST", "The build passed", uuid(1)); answers.push(sent); return sent; });
-        // The first copy waits to write the activity. The other one waits with it, or has answered already.
-        await expect.poll(async () => await lockWaiters() + answers.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
-        expect(answers).toEqual([]);
-      });
-      const [first, second] = await Promise.all(copies);
-      expect(first!.status).toBe(201);
-      expect(second).toEqual(first);
-      expect(await t.activity()).toEqual([first!.commentId]);
+  /** The first send's wake is refused by the database. The send itself succeeds, so the agent only knows of it by its retry. */
+  async function sendWithRefusedWake(send: () => Promise<Sent>) {
+    await server.db.execute(sql.raw("create sequence if not exists refused_wakes"));
+    const refused = async () => Number((await server.db.execute<{ n: string }>(sql`select (case when is_called then last_value else 0 end)::text as n from refused_wakes`))[0]!.n);
+    const before = await refused();
+    return withTrigger("agent_wakeup_requests", "perform nextval('refused_wakes'); raise exception 'refused'", async () => {
+      const sent = await send();
+      await expect.poll(refused, { timeout: 5_000 }).toBeGreaterThan(before);
+      return sent;
     });
-  }, 30_000);
+  }
 
-  it("records one approval for two copies of an approving comment", async () => {
-    const t = await setUp();
-    const policy = normalizeIssueExecutionPolicy({ stages: [{ id: randomUUID(), type: "review", participants: [{ type: "agent", agentId: t.f.agentId }] }] })!;
-    const participant = { type: "agent" as const, agentId: t.f.agentId, userId: null };
-    await t.set({
-      status: "in_review", assigneeAgentId: t.f.agentId, executionPolicy: policy as unknown as Record<string, unknown>,
-      executionState: { status: "pending", currentStageId: policy.stages[0]!.id, currentStageIndex: 0, currentStageType: "review",
-        currentParticipant: participant, returnAssignee: { type: "agent", agentId: t.assigneeId, userId: null }, reviewRequest: null,
-        completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null },
-    });
-    const [first, second] = await Promise.all(await twoAtOnce(t.taskId, () => t.send("POST", "## Review: APPROVED\n\nLooks good.", uuid(1))));
-    expect(first!.status).toBe(201);
-    expect(second).toEqual(first);
-    expect(await t.status()).toBe("done");
-    expect(await server.db.select({ outcome: issueExecutionDecisions.outcome }).from(issueExecutionDecisions)
-      .where(and(eq(issueExecutionDecisions.companyId, t.f.companyId), eq(issueExecutionDecisions.issueId, t.taskId)))).toEqual([{ outcome: "approved" }]);
-  }, 30_000);
-
-  it("wakes the next reviewer once for an approving comment and its repeat", async () => {
+  it("tells the next reviewer of an approval on a retry, when the first wake was refused", async () => {
     const t = await setUp();
     const policy = normalizeIssueExecutionPolicy({ stages: [t.f.agentId, t.assigneeId].map(agentId => (
       { id: randomUUID(), type: "review", participants: [{ type: "agent", agentId }] })) })!;
@@ -272,12 +238,31 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
         currentParticipant: { type: "agent", agentId: t.f.agentId, userId: null }, returnAssignee: null, reviewRequest: null,
         completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null },
     });
-    const first = await t.send("POST", "## Review: APPROVED\n\nLooks good.", uuid(1));
+    const send = () => t.send("POST", "## Review: APPROVED\n\nLooks good.", uuid(1));
+    const first = await sendWithRefusedWake(send);
     expect(first.status).toBe(201);
-    await expect.poll(t.wakes, { timeout: 5_000 }).toHaveLength(1);
-    expect(await t.send("POST", "## Review: APPROVED\n\nLooks good.", uuid(1))).toEqual(first);
-    const next = await t.send("POST", "One more note", uuid(2));
-    expect(await t.wokenFor(next.commentId!)).toHaveLength(2);
+    expect(await t.wakes()).toEqual([]);
+    expect(await send()).toEqual(first);
+    await expect.poll(t.wakes, { timeout: 5_000 }).toEqual([first.commentId]);
+  }, 30_000);
+
+  it("tells a new assignee of the comment on a retry, when the first wake was refused", async () => {
+    const t = await setUp();
+    await t.set({ status: "todo", assigneeAgentId: null });
+    const send = () => t.send("PATCH", "Please take this", uuid(1), { assigneeAgentId: t.assigneeId });
+    const first = await sendWithRefusedWake(send);
+    expect(first.status).toBe(200);
+    expect(await t.wakes()).toEqual([]);
+    expect(await send()).toEqual(first);
+    await expect.poll(t.wakes, { timeout: 5_000 }).toEqual([first.commentId]);
+  }, 30_000);
+
+  it("refuses the id of a comment that was deleted", async () => {
+    const t = await setUp();
+    const first = await t.send("POST", "The build passed", uuid(1));
+    await server.db.update(issueComments).set({ deletedAt: new Date() })
+      .where(and(eq(issueComments.companyId, t.f.companyId), eq(issueComments.id, first.commentId!)));
+    expect(await t.send("POST", "The build passed", uuid(1))).toMatchObject({ status: 409, error: CHANGED });
   }, 30_000);
 
   it("Control: a readable id keeps the same text under two ids as two comments", async () => {

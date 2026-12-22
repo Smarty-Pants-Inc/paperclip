@@ -10,7 +10,6 @@ import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
 import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-notice-notifications.js";
-import { commentDelivered } from "../services/issue-comment-delivery.fork.js";
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -6080,16 +6079,6 @@ export function issueRoutes(
       issue,
       issueWriteDenialCodeForDecision(decision),
     );
-  }
-
-  /** Fork: whether this agent already saved a comment on this task under its own request id. */
-  async function agentCommentAlreadySaved(req: Request, issue: { id: string; companyId: string }, clientRequestId?: string) {
-    if (req.actor.type !== "agent" || !req.actor.agentId || !clientRequestId) return false;
-    const saved = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-      eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-      eq(issueComments.authorAgentId, req.actor.agentId), eq(issueComments.clientRequestId, clientRequestId),
-    ));
-    return saved.length > 0;
   }
 
   async function assertAgentIssueCommentAllowed(
@@ -15895,17 +15884,6 @@ export function issueRoutes(
         { allowVisibleIssueWrite: true },
       );
       if (!issueMutationAccess) return;
-      // Fork: a repeat of an agent's own keyed comment is answered with the first one. What that comment asked for
-      // (reopen, resume, a wake) was done then and is not done again.
-      let agentCommentRepeated = Boolean(req.body.comment)
-        && await agentCommentAlreadySaved(req, existing, req.body.commentClientRequestId);
-      const repeatedResume = agentCommentRepeated && req.body.resume === true;
-      if (agentCommentRepeated) {
-        delete req.body.reopen;
-        delete req.body.resume;
-      }
-      const agentRequest = req.actor.type === "agent" && req.body.commentClientRequestId
-        ? { agentRequest: { onRepeat: () => { agentCommentRepeated = true; } } } : {};
       if (req.body.comment && !(await assertBoardCommentNotPaused(req, res, existing))) return;
       const issueMutationAuthorizationReason =
         req.actor.type === "agent"
@@ -17389,8 +17367,7 @@ export function issueRoutes(
                   rawCommentSchemaBlocks !== undefined
                     ? { schemaBlocks: validatedPatchCommentSchemaBlocks }
                     : {}),
-                  clientRequestId: commentClientRequestId,
-                  ...agentRequest,
+                  clientRequestId: commentClientRequestId, ...(actor.actorType === "agent" ? { agentRequest: true } : {}),
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
                   sourceTrust: transactionalCommentSourceTrust,
@@ -17662,7 +17639,6 @@ export function issueRoutes(
       }
       const reopened =
         commentBody &&
-        !agentCommentRepeated &&
         effectiveMoveToTodoRequested &&
         (isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers)) &&
         previous.status !== undefined &&
@@ -18026,7 +18002,6 @@ export function issueRoutes(
       let comment: Awaited<ReturnType<typeof svc.addComment>> | null =
         transactionalComment;
       let goalCommentSteered = false;
-      let repeatDelivered = false;
       let lostReviewPathRef: string | null = null;
       if (commentBody) {
         const commentReferenceSummaryBefore =
@@ -18051,8 +18026,7 @@ export function issueRoutes(
             rawCommentSchemaBlocks !== undefined
               ? { schemaBlocks: validatedPatchCommentSchemaBlocks }
               : {}),
-            clientRequestId: commentClientRequestId,
-            ...agentRequest,
+            clientRequestId: commentClientRequestId, ...(actor.actorType === "agent" ? { agentRequest: true } : {}),
             mirrorToSlack: actor.actorType === "user",
             sourceTrust: await sourceTrustForActorWrite(issue, actor),
           },
@@ -18069,10 +18043,7 @@ export function issueRoutes(
           : await addCommentAndReceipt(db);
         await issueReferencesSvc.syncComment(comment.id);
         await externalObjectsSvc.syncCommentSafely(comment.id);
-        // Fork: a repeat delivers its comment only when the first request failed before it did.
-        repeatDelivered = agentCommentRepeated
-          && await commentDelivered(db, { companyId: issue.companyId, issueId: issue.id, commentId: comment.id });
-        goalCommentSteered = !repeatDelivered && await steerAutomaticGoalComment(issue, actor, comment);
+        goalCommentSteered = await steerAutomaticGoalComment(issue, actor, comment);
         const commentReferenceSummaryAfter =
           await issueReferencesSvc.listIssueReferenceSummary(issue.id);
         const commentReferenceDiff =
@@ -18132,8 +18103,6 @@ export function issueRoutes(
               : {}),
             ...(interruptedRunId ? { interruptedRunId } : {}),
             ...(hasFieldChanges ? { updated: true, changes: issueChanges } : {}),
-            ...(goalCommentSteered ? { commentDelivery: "goal_steer" }
-              : issue.assigneeAgentId !== existing.assigneeAgentId || issue.assigneeUserId !== existing.assigneeUserId ? { commentDelivery: "assignment" } : {}),
             ...summarizeIssueReferenceActivityDetails({
               addedReferencedIssues:
                 commentReferenceDiff.addedReferencedIssues.map(
@@ -18402,7 +18371,7 @@ export function issueRoutes(
           const shouldWakeAssigneeForComment =
             shouldWakeAssigneeForIssueComment({
               selfComment,
-              resumeRequested: resumeRequested === true || repeatedResume,
+              resumeRequested: resumeRequested === true,
               commentCreatedByRunId: comment.createdByRunId,
               issueAtCommentStart: existing,
               reopened,
@@ -18412,7 +18381,6 @@ export function issueRoutes(
           if (
             assigneeId &&
             !assigneeChanged &&
-            !repeatDelivered &&
             !goalCommentSteered &&
             !claudeCodeBlocksCommentWake &&
             shouldWakeAssigneeForComment &&
@@ -18421,7 +18389,6 @@ export function issueRoutes(
             addWakeup(assigneeId, {
               source: "automation",
               triggerDetail: "system",
-              ...(actorIsAgent && commentClientRequestId ? { onceForCommentId: comment.id } : {}),
               reason: reopened
                 ? "issue_reopened_via_comment"
                 : "issue_commented",
@@ -21514,90 +21481,40 @@ export function issueRoutes(
         })
       )
         return;
-      // Fork: an agent's repeat ends here too, before the reopen, interrupt and wake that its first request did.
-      let agentCommentRepeated = false;
-      const agentRequest = req.actor.type === "agent" && req.body.clientRequestId
-        ? { agentRequest: { onRepeat: () => { agentCommentRepeated = true; } } } : {};
-      const requestAuthor = req.actor.type === "agent"
-        ? req.actor.agentId ? { agentId: req.actor.agentId, runId: req.actor.runId,
-          onBehalfOfUserId: authenticatedActorResponsibleUserId(req) } : null
-        : req.actor.userId ? { userId: req.actor.userId } : null;
-      // Answers with the saved comment once its references and activity are written.
-      const answerRepeat = async (receipt: Awaited<ReturnType<typeof svc.addComment>>, approving = false) => {
-        // Fork: an agent's repeat also delivers the comment when its first request failed before it did.
-        const repeating = requestAuthor?.agentId ? getActorInfo(req) : null;
-        // The other copy of an approving comment makes the approval's own wake.
-        const target = repeating && !approving && !(await commentDelivered(db, { companyId: issue.companyId, issueId: issue.id, commentId: receipt.id }))
-          ? await svc.getById(issue.id) : null;
-        const steered = Boolean(repeating && target && await steerAutomaticGoalComment(target, repeating, receipt).catch(() => false));
-        await completeIssueCommentReceipt(db, issueReferencesSvc, {
-          companyId: issue.companyId, issueId: issue.id, commentId: receipt.id,
-          activity: diff => ({
-            companyId: issue.companyId,
-            ...(requestAuthor?.agentId ? { actorType: "agent" as const, actorId: requestAuthor.agentId, agentId: requestAuthor.agentId }
-              : { actorType: "user" as const, actorId: requestAuthor!.userId! }),
-            runId: receipt.createdByRunId,
-            responsibleUserIdOverride: receipt.onBehalfOfUserId ?? requestAuthor?.userId ?? null,
-            action: "issue.comment_added", entityType: "issue", entityId: issue.id,
-            details: {
-              commentId: receipt.id, bodySnippet: receipt.body.slice(0, 120),
-              identifier: issue.identifier, issueTitle: issue.title,
-              authorizationReason: commentAuthorizationReason, source: "comment_receipt_recovery",
-              ...(steered ? { commentDelivery: "goal_steer" } : approving ? { commentDelivery: "stage_wake" } : {}),
-              ...summarizeIssueReferenceActivityDetails({
-                addedReferencedIssues: diff.addedReferencedIssues.map(summarizeIssueRelationForActivity),
-                removedReferencedIssues: diff.removedReferencedIssues.map(summarizeIssueRelationForActivity),
-                currentReferencedIssues: diff.currentReferencedIssues.map(summarizeIssueRelationForActivity),
-              }),
-            },
-          }),
-        });
-        await externalObjectsSvc.syncCommentSafely(receipt.id);
-        // A resent /swarm request answers with the same marker as its first send.
-        const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [receipt]);
-        if (repeating && target && !steered) await wakeForRepeatedComment(target, receipt, repeating);
-        res.status(201).json(marked);
-      };
-      /** The assignee's wake for a saved comment, by the rules of a first send. The queue makes it at most once. */
-      const wakeForRepeatedComment = async (
-        target: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
-        saved: Awaited<ReturnType<typeof svc.addComment>>,
-        author: ReturnType<typeof getActorInfo>,
-      ) => {
-        const assigneeAgentId = target.assigneeAgentId;
-        const resume = req.body.resume === true && !isConversation(target);
-        if (!assigneeAgentId || !shouldWakeAssigneeForIssueComment({
-          selfComment: author.actorId === assigneeAgentId || await commentWasCreatedByAssigneeRun(saved, assigneeAgentId),
-          resumeRequested: resume, commentCreatedByRunId: saved.createdByRunId, issueAtCommentStart: target,
-          reopened: false, currentStatus: target.status,
-        })) return;
-        if (target.status === "blocked" && await readTaskClaudeCodeRetryBlock(db, target)) return;
-        if (await agentWakeHeldByWorkspace(db, {
-          actorType: author.actorType, companyId: target.companyId, issueId: target.id, assigneeAgentId,
-        })) return;
-        const intent = resume ? { resumeIntent: true, followUpRequested: true } : {};
-        await heartbeat.wakeup(assigneeAgentId, {
-          source: "automation", triggerDetail: "system", reason: "issue_commented", onceForCommentId: saved.id,
-          payload: { issueId: target.id, commentId: saved.id, mutation: "comment", ...intent },
-          requestedByActorType: author.actorType, requestedByActorId: author.actorId,
-          contextSnapshot: {
-            issueId: target.id, taskId: target.id, commentId: saved.id, wakeCommentId: saved.id,
-            source: "issue.comment", wakeReason: "issue_commented", ...intent,
-            ...(target.externalConversationState && target.identifier ? { taskKey: target.identifier } : {}),
-          },
-        }).catch(err => logger.warn({ err, issueId: target.id, agentId: assigneeAgentId }, "failed to wake agent on repeated issue comment"));
-      };
-      if (requestAuthor && req.body.clientRequestId) {
-        const accepted = requestAuthor.agentId ? await agentCommentAlreadySaved(req, issue, req.body.clientRequestId)
-          : (await db.select({ id: issueComments.id }).from(issueComments).where(and(
-            eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-            eq(issueComments.authorUserId, requestAuthor.userId!), eq(issueComments.clientRequestId, req.body.clientRequestId),
-          ))).length > 0;
+      if (req.actor.type === "board" && req.actor.userId && req.body.clientRequestId) {
+        const [accepted] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+          eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+          eq(issueComments.authorUserId, req.actor.userId), eq(issueComments.clientRequestId, req.body.clientRequestId),
+        ));
         if (accepted) {
-          await answerRepeat(await svc.addComment(issue.id, req.body.body, requestAuthor, {
+          const receipt = await svc.addComment(issue.id, req.body.body, { userId: req.actor.userId }, {
             clientRequestId: req.body.clientRequestId, attachmentIds: req.body.attachmentIds,
-            authorType: requestAuthor.agentId ? "agent" : "user", ...agentRequest,
-          }));
+            authorType: "user",
+          });
+          const userId = req.actor.userId;
+          await completeIssueCommentReceipt(db, issueReferencesSvc, {
+            companyId: issue.companyId, issueId: issue.id, commentId: receipt.id,
+            activity: diff => ({
+              companyId: issue.companyId, actorType: "user", actorId: userId,
+              runId: receipt.createdByRunId,
+              responsibleUserIdOverride: receipt.onBehalfOfUserId ?? userId,
+              action: "issue.comment_added", entityType: "issue", entityId: issue.id,
+              details: {
+                commentId: receipt.id, bodySnippet: receipt.body.slice(0, 120),
+                identifier: issue.identifier, issueTitle: issue.title,
+                authorizationReason: commentAuthorizationReason, source: "comment_receipt_recovery",
+                ...summarizeIssueReferenceActivityDetails({
+                  addedReferencedIssues: diff.addedReferencedIssues.map(summarizeIssueRelationForActivity),
+                  removedReferencedIssues: diff.removedReferencedIssues.map(summarizeIssueRelationForActivity),
+                  currentReferencedIssues: diff.currentReferencedIssues.map(summarizeIssueRelationForActivity),
+                }),
+              },
+            }),
+          });
+          await externalObjectsSvc.syncCommentSafely(receipt.id);
+          // A resent /swarm request answers with the same marker as its first send.
+          const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [receipt]);
+          res.status(201).json(marked);
           return;
         }
       }
@@ -21964,14 +21881,13 @@ export function issueRoutes(
           req.body.schemaBlocks !== undefined
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
-          clientRequestId: req.body.clientRequestId,
-          ...agentRequest,
+          clientRequestId: req.body.clientRequestId, ...(actor.actorType === "agent" ? { agentRequest: true } : {}),
           mirrorToSlack: actor.actorType === "user",
           sourceTrust,
         };
         let txResult: {
           comment: Awaited<ReturnType<typeof svc.addComment>>;
-          issue: typeof currentIssue;
+          issue: NonNullable<Awaited<ReturnType<typeof svc.update>>>;
         };
         const postCommitActivityPublications: ActivityPublication[] = [];
         const postCommitIssueActions: IssuePostCommitAction[] = [];
@@ -21992,8 +21908,6 @@ export function issueRoutes(
               },
               tx,
             );
-            // Fork: the other copy of this request has made this approval.
-            if (agentCommentRepeated) return { comment: insertedComment, issue: currentIssue };
             // The swarm request commits with its comment or not at all.
             if (swarmRequested && actor.actorType === "user") {
               await recordAntigravitySwarmRequest(tx as unknown as Db, {
@@ -22093,8 +22007,7 @@ export function issueRoutes(
           req.body.schemaBlocks !== undefined
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
-          clientRequestId: req.body.clientRequestId,
-          ...agentRequest,
+          clientRequestId: req.body.clientRequestId, ...(actor.actorType === "agent" ? { agentRequest: true } : {}),
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
           sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
@@ -22129,11 +22042,6 @@ export function issueRoutes(
           return saved;
         }) : await add();
       }
-      // Fork: another copy of this request was saved while this one was on its way.
-      if (agentCommentRepeated) {
-        await answerRepeat(comment, shouldAutoApproveReviewComment);
-        return;
-      }
 
       if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {
         await db.transaction(tx => enqueueFastResponse(tx as unknown as Db, { companyId: currentIssue.companyId, issueId: currentIssue.id, agentId: currentIssue.assigneeAgentId,
@@ -22141,8 +22049,7 @@ export function issueRoutes(
           .catch(() => logger.warn({ issueId: currentIssue.id }, "fast response admission unavailable"));
       }
 
-      const goalCommentSteered = await steerAutomaticGoalComment(currentIssue, actor, comment);
-      const keyedComment = Boolean(req.body.clientRequestId) && (req.actor.type === "agent" || Boolean(req.actor.userId));
+      const keyedComment = req.actor.type === "board" && Boolean(req.actor.userId && req.body.clientRequestId);
       const buildCommentActivity = (commentReferenceDiff: ReturnType<typeof issueReferencesSvc.diffIssueReferenceSummary>) => ({
         companyId: currentIssue.companyId,
         actorType: actor.actorType,
@@ -22184,7 +22091,6 @@ export function issueRoutes(
               }
             : {}),
           ...(interruptedRunId ? { interruptedRunId } : {}),
-          ...(goalCommentSteered ? { commentDelivery: "goal_steer" } : commentDecisionStageWakeup ? { commentDelivery: "stage_wake" } : {}),
           ...summarizeIssueReferenceActivityDetails({
             addedReferencedIssues:
               commentReferenceDiff.addedReferencedIssues.map(
@@ -22207,6 +22113,7 @@ export function issueRoutes(
       });
       else await issueReferencesSvc.syncComment(comment.id);
       await externalObjectsSvc.syncCommentSafely(comment.id);
+      const goalCommentSteered = await steerAutomaticGoalComment(currentIssue, actor, comment);
 
       if (actor.runId) {
         await heartbeat
@@ -22279,8 +22186,6 @@ export function issueRoutes(
           currentIssue.status === "todo",
       });
 
-      // Fork: the retry of an agent's own request may be deciding on this wake too.
-      const onceForComment = actor.actorType === "agent" && keyedComment ? { onceForCommentId: comment.id } : {};
       // Merge all wakeups from this comment into one enqueue per agent to avoid duplicate runs.
       void (async () => {
         type WakeupRequest = NonNullable<
@@ -22411,7 +22316,6 @@ export function issueRoutes(
             addWakeup(assigneeId, {
               source: "automation",
               triggerDetail: "system",
-              ...onceForComment,
               reason: "issue_reopened_via_comment",
               payload: {
                 issueId: currentIssue.id,
@@ -22444,7 +22348,6 @@ export function issueRoutes(
             addWakeup(assigneeId, {
               source: "automation",
               triggerDetail: "system",
-              ...onceForComment,
               reason: "issue_commented",
               payload: {
                 issueId: currentIssue.id,
