@@ -10243,8 +10243,10 @@ export function piPackPredecessorMatches(
   return previous.binding.runId === predecessorRunId && previous.binding.issueId === execution.binding.issueId &&
     previous.provider.kind === "pi_rpc" && previous.provider.model !== execution.provider.model &&
     previous.schema === execution.schema && nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) &&
-    matchesNativeSessionContinuation(previous, execution,
-      { executionTargetKind: "remote", toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange,
+    // Fork: the same lifecycle-only comparison as remote recovery permits
+    // reading the saved pack, not reusing the previous Runner process.
+    matchesRemoteWarmExecution(previous, execution,
+      { toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange,
         piLegacyMcpDigest: crossing ? release.piLegacyMcpDigest : undefined,
         allowPiSkillVersionChange: crossing && release.allowPiSkillVersionChange });
 }
