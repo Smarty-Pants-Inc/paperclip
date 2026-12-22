@@ -5,7 +5,7 @@ import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:ch
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { createRequire } from "node:module";
-import { chmod, cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -259,7 +259,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** Whether a Runner in a box answers a new connection. */
     answers: (providerLeaseId: string) => boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
-    refusePack?: (phase: "extract" | "reuse") => boolean;
+    /** True or an exit code: that is how the command ends. The server unpacks again only after tar's own code for a fault, 2. */
+    refusePack?: (phase: "extract" | "reuse") => boolean | number;
     retryAfterMs?: number;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
@@ -299,7 +300,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     stdout: string; stderr: string; timedOut: boolean }> {
     const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
       : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
-    if (phase && provider.refusePack?.(phase)) return { exitCode: 2, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
+    const refused = phase ? provider.refusePack?.(phase) : false;
+    if (refused) return { exitCode: refused === true ? 2 : refused, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
@@ -324,10 +326,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       .orderBy(desc(completionContracts.revision)).limit(1);
     if (!contract) return;
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
-    await writeFile(join(shared, "result.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+    // In one step: the model reads this file while the server goes on calling the box, and must never find it half written.
+    const next = join(shared, `result-${randomUUID()}.json`);
+    await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
       summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: true,
         criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
       evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+    await rename(next, join(shared, "result.json"));
   }
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
     "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
@@ -347,7 +352,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
       if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
-      return { providerLeaseId: id, metadata: { remoteCwd: HOME } };
+      // As the provider does: a reopened box names the folder it was asked for, or the one its lease recorded.
+      return { providerLeaseId: id, metadata: { remoteCwd: params.requestedCwd ?? params.leaseMetadata?.remoteCwd ?? HOME } };
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
