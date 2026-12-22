@@ -46,6 +46,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
   let heartbeat: ReturnType<typeof heartbeatService>;
   let api: Awaited<ReturnType<typeof createApp>> | undefined;
   let refuseStageUpload: boolean;
+  let stageError: string;
   let afterClaim: ((id: string) => Promise<void>) | undefined;
   const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
 
@@ -59,6 +60,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     calls = join(root, "opens");
     afterClaim = undefined;
     refuseStageUpload = false;
+    stageError = "Boat signed upload failed";
     await mkdir(root);
     await db.insert(authUsers).values([owner, commenter].map(id => ({ id, name: id, email: `${id}@example.test`,
       emailVerified: true, createdAt: new Date(), updatedAt: new Date() })));
@@ -107,7 +109,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
           // Simulate the transport refusing the upload at the pre-launch boundary,
           // after the real selector staged the run and before the Runner starts.
-          if (refuseStageUpload) throw new Error("Boat signed upload failed");
+          if (refuseStageUpload) throw new Error(stageError);
           const normalizedSessionId = execution.session.normalizedSessionId!;
           const bundle = createRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: proxy,
             codexArgs: [`thread-${normalizedSessionId}`], stateDirectory: join(root, normalizedSessionId),
@@ -372,7 +374,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(history).toHaveLength(2);
     const prior = history[0]!, lost = history[1]!;
     expect(prior.status).toBe("succeeded");
-    expect(lost).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", error: "Boat signed upload failed",
+    expect(lost).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", error: stageError,
       nativeSessionId: prior.nativeSessionId, sessionIdAfter: null, runnerProfileJson: { sessionCheckpoint: {
         identity: { runId: lost.id, sessionId: prior.nativeSessionId }, cursor: null, terminal: null, activeTurnId: null } } });
     const pointer = await createHeartbeatRunState(db).getTaskSession(companyId, agentId, "paperclip_runner", issueId);
@@ -407,13 +409,16 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   const common = ["upload", "lease", "settled", "messages", "accepted", "late work", "board", "identity stopped", "download"];
   const taskControls = ["identity unbound", "identity missing", "new conversation", "stop", "reset", "new writer", "changed account",
     "without copy", "handover", "two uploads", "double press", "earlier work", "restore unknown", "forced reset", "superseded",
-    "identity remote", "lost Retry", "lease fresh", ...restoreSteps];
+    "identity remote", "lost Retry", "lease fresh", "legacy claim", "checkpoint refused", "reconciliation", "provider crash",
+    "bad receipt", "changed source", "late copy", ...restoreSteps];
   const automatic = ["settled", "download", "identity stopped", "two uploads", "earlier work", "late download work", "lease fresh",
     "forced reset", "lost Retry", ...restoreSteps];
   realProcessIt.each([...["task", "detail"].flatMap(route => [...common, ...(route === "task" ? taskControls : [])].map(cause => ({ route, cause }))),
     ...automatic.map(cause => ({ route: "held", cause }))])(
     "the $route continuation after $cause respects the current conversation", async ({ route, cause }) => {
     const author = cause === "messages" ? commenter : owner;
+    if (cause === "download" || cause === "late download work") stageError = "Boat signed download failed";
+    if (cause.startsWith("identity")) stageError = "runner_remote_process_identity_unavailable";
     const f = await lostUpload(author, 1, true);
     const { issueId, prior } = f;
     let runId = f.runId;
@@ -432,6 +437,10 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       refuseStageUpload = false;
       const second = (await runs(issueId)).at(-1)!;
       expect(second.id).not.toBe(f.runId);
+      if (cause === "lost Retry") {
+        expect(second.contextSnapshot?.forceFreshSession).toBe(false);
+        expect(second.runnerProfileJson?.personRetryCheckpoint).toMatchObject({ writerId: prior.id });
+      }
       expect(second).toMatchObject({ status: "failed", error: "Boat signed upload failed", nativeSessionId: prior.nativeSessionId,
         runnerProfileJson: { sessionCheckpoint: { identity: { runId: second.id } } } });
       await settleLostUpload(issueId, second.id);
@@ -450,7 +459,6 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('freshContinuationSupersededAt', clock_timestamp())`,
     }).where(source);
     const restore = restoreSteps.includes(cause) || cause === "restore unknown";
-    if (cause === "download" || cause === "late download work") await db.update(heartbeatRuns).set({ error: "Boat signed download failed" }).where(source);
     if (restore) {
       const step = cause === "restore unknown" ? "after_turn" : cause;
       await db.update(heartbeatRuns).set({ errorCode: "remote_workspace_restore_failed",
@@ -473,31 +481,32 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       expect(await runs(issueId)).toHaveLength(2);
       return;
     }
-    if (cause === "lease" || cause === "lease fresh" || cause === "handover") {
-      const code = cause === "handover" ? "native_warm_owner_handover_timeout" : "controller_lease_lost";
-      await db.update(heartbeatRuns).set({ errorCode: code, error: "controller lease lost" }).where(source);
+    const alternateCode: Record<string, string> = { lease: "controller_lease_lost", "lease fresh": "controller_lease_lost",
+      handover: "native_warm_owner_handover_timeout", "checkpoint refused": "native_checkpoint_resume_refused",
+      reconciliation: "native_continuation_requires_reconciliation", "provider crash": "native_provider_process_crashed" };
+    const code = alternateCode[cause];
+    if (code) {
+      await db.update(heartbeatRuns).set({ errorCode: code, error: code }).where(source);
       await db.update(nativeRunFinalizations).set({ failureCode: code })
         .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
     }
     if (cause.startsWith("identity")) {
-      await db.update(heartbeatRuns).set({ error: "runner_remote_process_identity_unavailable" }).where(source);
       const [lease] = await db.update(environmentLeases).set({ provider: "fixture", providerLeaseId: randomUUID() })
         .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId))).returning();
       if (cause === "identity remote") {
-      // The stopped remote lease used the task's own clean, committed save.
-      // Keep the existing workspace ownership checks, including its operation.
-      const workspaceId = lease!.executionWorkspaceId!, snapshotId = randomUUID(), operationId = randomUUID();
-      const metadata = { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId, source: { kind: "empty" },
-        location: null, writerRunId: null, dirty: false };
-      await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: metadata } })
-        .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, workspaceId)));
-      await db.insert(workspaceOperations).values({ id: operationId, companyId, issueId, heartbeatRunId: prior.id,
-        executionWorkspaceId: workspaceId, phase: "remote_workspace_snapshot", status: "succeeded", finishedAt: new Date() });
-      await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
-        sourceOperationId: operationId, sourceRunId: prior.id, generation: 1, epoch: 1, status: "committed", sha256: "a".repeat(64) });
-      const reference = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId: lease!.id,
-        providerLeaseId: lease!.providerLeaseId, remoteCwd: "/fixture/saved-work", epoch: 1, state: "saved", snapshotId };
-      await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ remoteWorkspace: reference })}::jsonb` }).where(source);
+        // A stopped remote lease with a committed, task-owned save.
+        const workspaceId = lease!.executionWorkspaceId!, snapshotId = randomUUID(), operationId = randomUUID();
+        const metadata = { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId, source: { kind: "empty" },
+          location: null, writerRunId: null, dirty: false };
+        await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: metadata } })
+          .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, workspaceId)));
+        await db.insert(workspaceOperations).values({ id: operationId, companyId, issueId, heartbeatRunId: prior.id,
+          executionWorkspaceId: workspaceId, phase: "remote_workspace_snapshot", status: "succeeded", finishedAt: new Date() });
+        await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
+          sourceOperationId: operationId, sourceRunId: prior.id, generation: 1, epoch: 1, status: "committed", sha256: "a".repeat(64) });
+        const reference = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId: lease!.id,
+          providerLeaseId: lease!.providerLeaseId, remoteCwd: "/fixture/saved-work", epoch: 1, state: "saved", snapshotId };
+        await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ remoteWorkspace: reference })}::jsonb` }).where(source);
       }
       if (cause !== "identity missing") {
         const receipt = remoteTerminationReceipt(lease!, { providerLeaseId: lease!.providerLeaseId, state: "stopped" });
@@ -559,8 +568,16 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     if (route !== "held") expect(carrier.contextSnapshot?.forceFreshSession).toBe(true);
     expect(carrier.status).toBe("queued");
     const keep = ["upload", "lease", "handover", "settled", "messages", "without copy", "board", "two uploads", "double press",
-      "identity stopped", "download", "lost Retry", ...restoreSteps].includes(cause);
+      "download", "lost Retry", ...restoreSteps].includes(cause) || (cause === "identity stopped" && route !== "task");
     if (cause === "late work" || cause === "late download work") await turn();
+    if (cause === "legacy claim") await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'personRetryCheckpoint'` })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, carrier.id)));
+    if (cause === "bad receipt") await db.update(agentWakeupRequests).set({ requestedByActorId: commenter })
+      .where(wakeWhere(carrier.wakeupRequestId!));
+    if (cause === "changed source") await db.update(heartbeatRuns).set({ errorCode: "native_checkpoint_resume_refused" }).where(source);
+    if (cause === "late copy") await db.update(heartbeatRuns).set({
+      runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,cursor}', '42'::jsonb)`,
+    }).where(source);
     if (cause === "reset") await createHeartbeatRunState(db).clearTaskSessions(companyId, agentId, { taskKey: issueId });
     if (cause === "new writer") {
       const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", invocationSource: "automation" }).returning();
@@ -572,6 +589,11 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }).where(and(eq(agentTaskSessions.id, f.pointerId), eq(agentTaskSessions.companyId, companyId)));
     const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId: prior.nativeSessionId!,
       currentRunId: carrier.id, beforeCreatedAt: carrier.createdAt });
+    // With a non-local stopped lease but only a local directory, the task
+    // Retry still needs workspace isolation. No session rule can bypass it.
+    if (cause === "identity stopped" && route === "task") {
+      expect(carrier.runnerProfileJson?.personRetryCheckpoint).toMatchObject({ writerId: prior.id });
+    }
     if (cause === "identity remote") {
       // The local test Runner cannot execute a remote-only directory. Prove
       // this separate admission shape without bypassing environment selection.
