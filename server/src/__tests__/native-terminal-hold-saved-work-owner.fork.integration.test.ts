@@ -147,7 +147,11 @@ describeEmbeddedPostgres("a terminal hold written beside the system's save of it
     await attempt(leaseOwner);
     const finalCoordinator = await coordinator();
     expect(finalCoordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
-    if (mode === "ambiguous") expect(finalCoordinator.failureDetail).toMatchObject({ recoveryMode: "ambiguous_state" });
+    expect(finalCoordinator.resultId, "no result is committed").toBeNull();
+    // The provider ends its turn with an error, and nobody knows how far it came. An interruption of that kind (its own
+    // cause, native_session_interrupted) is not reached here; native-ambiguous-system-hold covers it.
+    if (mode === "ambiguous") expect(finalCoordinator.failureDetail).toMatchObject({ recoveryMode: "ambiguous_state",
+      originalFailureCode: "provider_terminal_error_missing" });
     if (mode === "native_provider_terminal_failed") {
       // The safe-replacement pass already refused this run for fresh continuation, so the disposition pass owns it.
       await db.update(nativeRunFinalizations).set({
@@ -236,7 +240,7 @@ describeEmbeddedPostgres("a terminal hold written beside the system's save of it
     expect((await f.stallSweepWakes()).wakes).toEqual([]);
   }, 180_000);
 
-  realProcessIt("keeps the ambiguous-state hold system-owned while the save acts: zero cards and zero wakes", async () => {
+  realProcessIt("keeps the hold of a turn the provider ended with an error system-owned while the save acts: zero cards and zero wakes", async () => {
     const f = await failWithSave("ambiguous");
     expect(await f.terminalHold("native_provider_terminal_failed")).toMatchObject({ ownerType: "system", status: "active",
       evidence: { recoveryMode: "ambiguous_state" } });
