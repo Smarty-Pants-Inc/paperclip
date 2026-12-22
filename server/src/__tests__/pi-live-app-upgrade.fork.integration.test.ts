@@ -70,7 +70,7 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       const next = execution(runId, options.to ?? current, options.pi ?? true);
       // Selection binds the comparison to the saved assignment, not the next run's grants.
       const authority = { toolRefreshOnResume: options.refresh ?? refresh,
-        piLegacyMcpDigest: (options.from ?? prior).prompt.revision === "paperclip-execution.v8" ? prior.mcp.digest : undefined };
+        piLegacyMcpDigest: (options.from ?? prior).mcp.assignmentSetId.startsWith("sha256:") ? prior.mcp.digest : undefined };
       const previousRun = { id: savedId, companyId, agentId, nativeSessionId: sessionId, runnerProfileJson: {
         nativeExecutionInput: old, nativeToolContractFingerprint: options.tool ?? remoteV20,
         sessionCheckpoint: { backendKind: "runner", driverKind: old.session.driverKind, sessionId: options.thread ?? "kept", providerSessionId: options.thread ?? "kept",
@@ -102,6 +102,18 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     const result = compare();
     expect.soft(result.checkpoint?.sessionId).toBe("kept");
     expect(result.warm).toBe(true);
+  });
+
+  it("keeps the thread of a checkpoint that has the present prompt and still the assigned tools", async () => {
+    const { compare, current } = await prepare();
+    const parts = { ...prior, prompt: current.prompt };
+    const saved = { ...parts, aggregateDigest: canonicalNativeRuntimeContextDigest(parts) } as NativeRuntimeContextSnapshot;
+    expect(saved.prompt.revision).toBe("paperclip-execution.v9");
+    const result = compare({ from: saved });
+    expect.soft(result.checkpoint?.sessionId).toBe("kept");
+    expect(result.warm).toBe(true);
+    const later = { ...parts, prompt: { ...current.prompt, revision: "paperclip-execution.v10" } };
+    expect(compare({ from: { ...later, aggregateDigest: canonicalNativeRuntimeContextDigest(later) } as NativeRuntimeContextSnapshot }).checkpoint).toBeNull();
   });
 
   realProcessIt("cold Pi rotation sends current declarations on thread/resume before the next turn", async () => {
