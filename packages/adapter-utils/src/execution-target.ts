@@ -5476,6 +5476,8 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     // request `sandbox.exec` span parents to the live run span.
     const configuredPollIntervalMs = Number(process.env.PAPERCLIP_SANDBOX_BRIDGE_POLL_INTERVAL_MS?.trim() || Number.NaN);
     const configuredIdleMaxMs = Number(process.env.PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS?.trim() || Number.NaN);
+    // Fork: how long an idle poll waits in the sandbox; 0 turns the wait off.
+    const configuredWaitHoldMs = Number(process.env.PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS?.trim() || Number.NaN);
     worker = await startSandboxCallbackBridgeWorker({
       client,
       queueDir,
@@ -5484,6 +5486,9 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
         : undefined,
       idleMaxMs: Number.isInteger(configuredIdleMaxMs)
         ? Math.min(5000, Math.max(25, configuredIdleMaxMs))
+        : undefined,
+      waitHoldMs: Number.isInteger(configuredWaitHoldMs)
+        ? Math.min(10_000, Math.max(0, configuredWaitHoldMs))
         : undefined,
       maxBodyBytes,
       getRuntimeParentContext: input.getRuntimeParentContext,
