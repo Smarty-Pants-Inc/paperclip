@@ -161,6 +161,9 @@ test("a task page restored in an outage stays mounted, and another saved task wa
     // A task with the same title as the one on screen.
     await open(data.twinRoute);
     await ninetyMoreFrames();
+    const twinVisit = (await readFrames()).filter(frame => frame.path === data.twinRoute);
+    expect.soft(twinVisit.some(frame => frame.shown.length === 0), "the first task is hidden before going back to it").toBe(true);
+    expect.soft(twinVisit.at(-1)?.shown, "no task is named at the end of the same-titled task's visit").toEqual([]);
     // Back to the first task: its page was closed in between, so it is a new view and waits too.
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${data.route}$`));

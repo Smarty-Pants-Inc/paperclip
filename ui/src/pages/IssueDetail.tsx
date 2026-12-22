@@ -7891,8 +7891,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const goToInboxShortcutTimeoutRef = useRef<number | null>(null);
   const canQuickArchiveFromInbox = !issue?.hiddenAt;
 
-  // Fork: a task held until the identity answer takes no single-letter keys: its composer is not on screen,
-  // so a word typed there would act on the task.
+  // Fork: a task held until the identity answer does not take this page's own keys (y archives it; g c and
+  // g f open its message box and files): its composer is not on screen, so a typed word would act on the task.
+  // The app-wide shortcuts are the layout's and stay on, as on every page.
   useEffect(() => {
     if (!issue?.id || !canQuickArchiveFromInbox || holdSavedPaint) return;
     const handleKeyDown = (event: KeyboardEvent) => {
