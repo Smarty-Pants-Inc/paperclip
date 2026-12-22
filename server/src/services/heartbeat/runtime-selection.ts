@@ -28,6 +28,7 @@ import { retryTransientLockContention } from "../transient-lock-contention.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { resolveHeartbeatNativeLifecyclePolicy, type NativeLifecyclePolicy } from "./native-lifecycle.js";
 import { resolveWarmProviderSelection } from "../native-runtime/native-warm-capability.js";
+import { isRunLimitContinuationCode } from "../native-runtime/native-tool-call-limit.js";
 import {
   getNativeReviewAssignment,
   readNativeReviewAssignmentContext,
@@ -1363,8 +1364,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const keptSessionBlockerContinuation = context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
           || context.livenessContinuationReason === "native_agent_blocker_continuation"
-          // Fork: the Pi driver's tool-call cap continuation keeps its task session too (native-tool-call-limit.ts).
-          || context.livenessContinuationReason === "pi_tool_call_limit_reached");
+          // Fork: a run-limit continuation keeps its task session too (native-tool-call-limit.ts).
+          || isRunLimitContinuationCode(context.livenessContinuationReason));
       // A legacy retry can still name the prior session after preparation reset it.
       // That id cannot authorize a combined prompt refresh, whatever caused the reset.
       const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;

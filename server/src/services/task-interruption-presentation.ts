@@ -1,4 +1,4 @@
-import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
+import { CAP_START_REFUSED, isRunLimitContinuationCode } from "./native-runtime/native-tool-call-limit.js";
 import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
@@ -558,6 +558,10 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     }
     return base;
   }
+  // Fork: a cap cancelled by its source's Stop has no scheduled turn left.
+  if (run.status === "cancelled" && run.errorCode === "operator_interrupted" && isRunLimitContinuationCode(run.scheduledRetryReason)
+      && run.agentId === issue.assigneeAgentId && issue.status === "in_progress" && !wait && !retryWait && !action)
+    return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true };
   // A queued-message Interrupt stops this run to deliver that exact message.
   // The stop is the user's intent and the message starts next, so show the
   // hand-off as working, not as a failed attempt.

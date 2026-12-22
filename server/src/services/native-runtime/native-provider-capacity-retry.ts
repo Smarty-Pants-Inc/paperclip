@@ -4,7 +4,7 @@ import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
-import { accountingForScheduledRetry, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
+import { accountingForScheduledRetry, executionRetryAttemptCount, runLimitContinuationCount } from "../execution-recovery-attempt.js";
 import { NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_CONTINUATION_DELAY_MS, NATIVE_TOOL_RECEIPT_LIMIT_HINT,
   NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS, NATIVE_TOOL_RECEIPT_LIMIT_MESSAGE, nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
@@ -12,8 +12,9 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_HINT, NATIV
   NATIVE_ENVIRONMENT_BLOCKER_RETRY_DELAY_MS } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_CONTINUATION_DELAY_MS, NATIVE_AGENT_BLOCKER_HINT,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS, NATIVE_AGENT_BLOCKER_MESSAGE } from "./native-agent-blocker.js";
-import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS, NATIVE_TOOL_CALL_LIMIT_HINT,
-  NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS, NATIVE_TOOL_CALL_LIMIT_MESSAGE } from "./native-tool-call-limit.js";
+import { CROSS_ISSUE_CAP_CONTINUATION_DELAY_MS, CROSS_ISSUE_CAP_HINT, CROSS_ISSUE_CAP_MESSAGE,
+  CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS, NATIVE_TOOL_CALL_LIMIT_HINT,
+  NATIVE_TOOL_CALL_LIMIT_MESSAGE, RUN_LIMIT_MAX_CONTINUATIONS, isRunLimitContinuationCode } from "./native-tool-call-limit.js";
 import { NativeStatusRaceError } from "./status-decision-committer.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { NATIVE_RESUME_REFUSAL_REASONS, NATIVE_RESUME_REFUSED_CONTINUATION_CODE, NATIVE_RESUME_REFUSED_CONTINUATION_DELAY_MS,
@@ -77,7 +78,7 @@ export async function materializeNativeToolReceiptLimitContinuation(input: Nativ
 export async function materializeNativeToolCallLimitContinuation(input: NativeRetryTarget) {
   return materializeNativeFreshSessionRetry(input, {
     reason: NATIVE_TOOL_CALL_LIMIT_CODE,
-    maxRetries: NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS,
+    maxRetries: RUN_LIMIT_MAX_CONTINUATIONS,
     delayMs: () => NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS,
     message: NATIVE_TOOL_CALL_LIMIT_MESSAGE,
     idempotencyPrefix: "native-tool-call-limit",
@@ -88,6 +89,25 @@ export async function materializeNativeToolCallLimitContinuation(input: NativeRe
       livenessContinuationSourceRunId: run.id,
       livenessContinuationReason: NATIVE_TOOL_CALL_LIMIT_CODE,
       livenessContinuationInstruction: NATIVE_TOOL_CALL_LIMIT_HINT,
+    }),
+  });
+}
+
+/** Fork: the per-run limit on writes to other tasks. Shares the tool-call continuation budget. */
+export async function materializeCrossIssueCapContinuation(input: NativeRetryTarget) {
+  return materializeNativeFreshSessionRetry(input, {
+    reason: CROSS_ISSUE_CAP_REACHED_CODE,
+    maxRetries: RUN_LIMIT_MAX_CONTINUATIONS,
+    delayMs: () => CROSS_ISSUE_CAP_CONTINUATION_DELAY_MS,
+    message: CROSS_ISSUE_CAP_MESSAGE,
+    idempotencyPrefix: "cross-issue-cap",
+    exhaustedError: "cross_issue_cap_continuation_exhausted",
+    refuseStopped: true,
+    keepTaskSession: true,
+    context: run => ({
+      livenessContinuationSourceRunId: run.id,
+      livenessContinuationReason: CROSS_ISSUE_CAP_REACHED_CODE,
+      livenessContinuationInstruction: CROSS_ISSUE_CAP_HINT,
     }),
   });
 }
@@ -179,7 +199,9 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
   )).limit(1);
   if (existing) return existing.id;
   const attempt = executionRetryAttemptCount(run, lane.reason) + 1;
-  if (attempt > lane.maxRetries) throw new Error(lane.exhaustedError);
+  // Recheck the whole chain under the predecessor lock. The stored attempt remains local to the reason.
+  const spent = isRunLimitContinuationCode(lane.reason) ? runLimitContinuationCount(run) : attempt - 1;
+  if (spent >= lane.maxRetries) throw new Error(lane.exhaustedError);
   const now = new Date();
   const dueAt = new Date(now.getTime() + lane.delayMs(attempt));
   const retryId = randomUUID();

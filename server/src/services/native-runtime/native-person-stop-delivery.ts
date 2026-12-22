@@ -4,6 +4,7 @@ import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { lockQueuedStopWakes, recordRetirementRetryStop, returnQueuedStopInput, settleStartupStop } from "../person-stop-before-turn.js";
 import { logActivity } from "../activity-log.js";
+import { personStopOutcome } from "../person-stop-result.js";
 import type { heartbeatService } from "../heartbeat.js";
 import { logger } from "../../middleware/logger.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
@@ -76,6 +77,16 @@ function holdsStop(press: Press, attempts: Attempt[]) {
   if (press.target === "finalization") return true;
   if (press.target !== "turn" && press.target !== "hold") return false;
   return attempts.find(attempt => attempt.attemptId === press.attemptId)?.state !== "no_turn";
+}
+
+/** Fork: a missed press can leave a returned-input receipt (and even the
+ * original hold). Use the same routed outcomes as the writer, not the
+ * fallback cutoff for returning a person's messages. */
+export function capSourceTurnStopped(runId: string, result: Run["resultJson"]) {
+  const { mark, presses, attempts } = readRecords(result, runId);
+  if (mark?.pending !== undefined) return personStopOutcome(result) !== null;
+  if (!presses.length) return Boolean(result?.personStopHeld || mark?.requestedAt);
+  return presses.some(press => press.target === "startup" || holdsStop(press, attempts));
 }
 
 /** The run mark names only the first person. Read all effective presses on the locked run,
