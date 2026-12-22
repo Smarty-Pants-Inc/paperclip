@@ -179,7 +179,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
 
     /** The run ends: the Runner reports its result and Paperclip finalizes it. */
     const end = async (t: Task, run: Run, how: "plain reply" | "extra evidence" | "real finish" | "failed" | "cancelled" | Blocker = "plain reply",
-      beforeFinalize?: () => Promise<void>) => {
+      beforeFinalize?: () => Promise<void>, suppressImmediateRecovery = true) => {
       const result: PrpStructuredRunResult = typeof how === "object"
         ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "blocked", summary: how.unblockAction, blocker: how,
           completionClaim: { contractRevision: t.revision, objectiveSatisfied: false,
@@ -202,7 +202,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
         .where(eq(heartbeatRuns.id, run.runId));
       await beforeFinalize?.();
       await finalizeNativeRun({ db, runId: run.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-      await release(run.runId);
+      await release(run.runId, suppressImmediateRecovery);
       return outcome(t, run.runId);
     };
     const outcome = async (t: Task, runId: string) => {
@@ -220,7 +220,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: retry.id, now: retry.scheduledRetryAt! });
 
     /** The heartbeat's release of the task's execution when a run ends (the same drain as run completion). */
-    const release = async (runId: string) => {
+    const release = async (runId: string, suppressImmediateRecovery: boolean) => {
       const prep = createHeartbeatRunPreparation(db);
       const state = createHeartbeatRunState(db);
       const unexpected = async (): Promise<never> => { throw new Error("Unexpected escalation on release"); };
@@ -236,7 +236,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
         wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot,
           shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
         recovery: { escalateStrandedAssignedIssue: unexpected, escalateStrandedRecoveryIssueInPlace: unexpected },
-      }).releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+      }).releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery });
     };
 
     /** A run that writes until it is refused, then ends with the given report. `during` acts while the run is live;
@@ -369,6 +369,23 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       expect(wake?.payload).toMatchObject({ retryCause: "native_run_failed", _paperclipWakeContext: {
         executionRetryAccounting: { toolCallLimitContinuations: 1, crossIssueCapContinuations: 2 } } });
     }
+  }, 120_000);
+
+  it("keeps both counts on immediate recovery of a failed continuation", async () => {
+    const w = await world();
+    const t = await w.task();
+    const run = await w.start(t, undefined, true);
+    // No write on the failed turn. The ordinary release queue can create a recovery run
+    // before the failed-turn wake is dispatched. That run also needs the spent budget.
+    const failed = await w.end(t, run, "failed", undefined, false);
+    expect(failed.decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
+    expect(failed.retries).toMatchObject([{ status: "queued", contextSnapshot: {
+      executionRetryAccounting: { toolCallLimitContinuations: 1, crossIssueCapContinuations: 2 } } }]);
+    const recovery = await w.start(t, failed.retries[0]!.id);
+    await w.writeUntilRefused(recovery);
+    const result = await w.end(t, recovery);
+    expect(result.decision.reasonCode).toBe(EXHAUSTED);
+    expect(result.retries).toEqual([]);
   }, 120_000);
 
   it("saves a session-neutral retry and effect for a driver that starts fresh", async () => {
