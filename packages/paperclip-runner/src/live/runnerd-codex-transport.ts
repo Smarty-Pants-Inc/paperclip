@@ -8592,15 +8592,27 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? committedEvents[runAttachment.providerIdentityEventIndex]!.sourceSeq -
           1
         : core.store.state.ackedSourceSeq;
-    if (warmRecovery === null && exactAuthority && runAttachment === null &&
+    // Fork: also for a run that began with a run.attach; its identity event is then taken here and not with the whole run after it.
+    const attachedAs = committedEvents[runAttachment?.providerIdentityEventIndex ?? -1];
+    let resumesAtTranscript = runAttachment === null;
+    if (warmRecovery === null && exactAuthority && (runAttachment === null || attachedAs !== undefined) &&
       !sourceAttachmentTarget && this.options.applicationFrontier) {
-      this.#resumeFromApplicationFrontier(committedEvents, await this.options.applicationFrontier());
+      const fromAttachment = this.#eventSourceSeq, acknowledged = this.#eventSourceSeq = core.store.state.ackedSourceSeq;
+      const frontier = await this.options.applicationFrontier();
+      this.#resumeFromApplicationFrontier(committedEvents, frontier);
+      if (attachedAs !== undefined) {
+        // A transcript that names no event of this journal says nothing: then the run is delivered again as a whole. One that is
+        // ahead of this journal, whose checkpoint keeps no streamed event, has all that the journal holds.
+        resumesAtTranscript = this.#redeliveredThroughSourceSeq !== null || (frontier !== null && frontier.sourceSeq > acknowledged);
+        if (resumesAtTranscript) this.#applyProviderIdentityEvent(attachedAs);
+        else this.#eventSourceSeq = fromAttachment;
+      }
     }
     // One decision: when the frontier does not deliver the acknowledged
     // events again, delivery resumes after the ACK, and only the reattached
     // turn's agent messages the transcript lacks are delivered again.
     this.#reattachedThroughSourceSeq =
-      warmRecovery === null && exactAuthority && runAttachment === null &&
+      warmRecovery === null && exactAuthority && resumesAtTranscript && // Fork: also after a run.attach.
       !sourceAttachmentTarget && this.options.recordedTurnItemIds &&
       this.#redeliveredThroughSourceSeq === null
         ? this.#eventSourceSeq

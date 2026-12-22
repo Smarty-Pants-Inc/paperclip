@@ -443,3 +443,76 @@ describe("a second controller is lost during the replay", () => {
     expect(before.at(-1)).toBe(reached);
   }, 60_000);
 });
+
+// A conversation that goes on in a new run: that run's journal begins with a run.attach.
+describe("a run that began with a run.attach is taken over", () => {
+  const attachedRun = async (count: number, streamed = 0) => {
+    const worked = await session();
+    const { commandId } = worked.core().queueCommand("run.attach", {}, undefined, true);
+    await vi.waitFor(() => expect(worked.core().getCommand(commandId)?.status).toBe("completed"));
+    const live = worked.first.transport.notifications()[Symbol.asyncIterator]();
+    for (let sent = 0; sent < count; sent += 200) {
+      worked.runner.emit(...items(200));
+      await readThrough(live, worked.runner.lastSourceSeq);
+    }
+    if (streamed > 0) {
+      worked.runner.emit({ eventType: "item.completed", payload: { itemId: "whole", kind: "agentMessage", status: "completed", text: "The whole message." } });
+      worked.runner.emit(...deltas(streamed));
+      await readThrough(live, worked.runner.lastSourceSeq);
+    }
+    await vi.waitFor(() => expect(worked.runner.ackedSourceSeq).toBe(worked.runner.lastSourceSeq));
+    await worked.first.detachControllerForRestart();
+    await worked.restore();
+    return worked;
+  };
+
+  it.each([
+    { read: 1_800, unread: 1 }, { read: 3_000, unread: 1 }, { read: 6_000, unread: 1 }, { read: 3_000, unread: 2_500 },
+  ])("after $read events that were read, and gives the driver only the $unread that were not", async ({ read, unread }) => {
+    const { runner, attach, applied } = await attachedRun(read);
+    const last = runner.lastSourceSeq;
+    const { transport } = attach(applied(last));
+    // The conversation is known without the events that told of it.
+    expect(await transport.request("thread/read", {})).toMatchObject({ thread: { id: runner.threadId, sessionId: runner.providerSessionId } });
+    runner.emit(...items(unread));
+    // The last event the transcript names comes again, as for every other run.
+    expect(await readThrough(transport.notifications()[Symbol.asyncIterator](), last + unread)).toEqual(range(last, last + unread));
+  }, 40_000);
+
+  it("after its transcript when that is ahead of the journal, whose checkpoint keeps no streamed event", async () => {
+    const { runner, attach, applied } = await attachedRun(200, 1_000);
+    const last = runner.lastSourceSeq;
+    const { transport } = attach(applied(last));
+    await transport.request("thread/read", {});
+    runner.emit(...items(5));
+    expect(await readThrough(transport.notifications()[Symbol.asyncIterator](), last + 5)).toEqual(range(last + 1, last + 5));
+  }, 40_000);
+
+  it("and is given a finished message again that its transcript lacks", async () => {
+    const { runner, attach, applied } = await attachedRun(200, 1_000);
+    const last = runner.lastSourceSeq, asked: string[] = [];
+    const { transport } = attach({ ...applied(last), recordedTurnItemIds: async (_turnId, itemIds) => { asked.push(...itemIds); return []; } });
+    await transport.request("thread/read", {});
+    const { value } = await transport.notifications()[Symbol.asyncIterator]().next();
+    expect(asked).toEqual(["whole"]);
+    expect(value).toMatchObject({ method: "item/completed", params: { item: { id: "whole", text: "The whole message." } } });
+  }, 40_000);
+
+  it("with a Runner that was started again, when only the journal names the conversation", async () => {
+    const { runner, attach, applied } = await attachedRun(200);
+    const last = runner.lastSourceSeq;
+    const { transport } = attach({ ...applied(last), adoptExistingRunner: undefined, resumeProviderSession: undefined, runnerProcessLauncher: runner.launch });
+    expect(await transport.request("thread/read", {})).toMatchObject({ thread: { id: runner.threadId, sessionId: runner.providerSessionId } });
+    runner.emit(...items(5));
+    expect(await readThrough(transport.notifications()[Symbol.asyncIterator](), last + 5)).toEqual(range(last, last + 5));
+  }, 40_000);
+
+  it("as a whole when nobody knows how far its transcript is", async () => {
+    const { runner, attach } = await attachedRun(3_000);
+    const last = runner.lastSourceSeq;
+    const { transport } = attach({ applicationFrontier: async () => null });
+    await transport.request("thread/read", {});
+    runner.emit(...items(1));
+    expect((await readThrough(transport.notifications()[Symbol.asyncIterator](), last + 1)).slice(-3_001)).toEqual(range(last - 2_999, last + 1));
+  }, 40_000);
+});

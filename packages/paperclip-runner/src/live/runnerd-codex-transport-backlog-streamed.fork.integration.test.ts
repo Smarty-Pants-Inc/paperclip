@@ -194,6 +194,29 @@ describe("a takeover in the middle of a turn", () => {
     }, 150_000);
   });
 
+  // A kept conversation goes on in a new run: the Runner is attached to that run, whose journal begins with it.
+  it("gives the driver only what is new when the run is not the conversation's first one", async () => {
+    const plan: Plan = { workTurn: 2, bytes: 24, perItem: 300, parts: [{ pieces: 2_400, by: "helper" }, { pieces: 600, by: "both" }] };
+    const { opened, core, open, takeOver, leave } = await working(plan);
+    expect(core().store.state.commands.map(command => [command.type, command.status])).toContainEqual(["run.attach", "completed"]);
+    await open(0);
+    // The second controller reads all of the first part, and the transcript keeps it.
+    const second = await takeOver({ applicationFrontier: async () => ({ sourceEventId: "", sourceSeq: 0, committed: [] }) });
+    expect(second.reason ?? "recovered").toBe("recovered");
+    const events = second.session!.events()[Symbol.asyncIterator](), read: PrpEvent[] = [];
+    while (read.at(-1)?.eventType !== "tool.execution.completed" || numbers(payloadOf(read.at(-1)!).output)[0] !== 2_100) {
+      const next = await events.next();
+      if (next.done) throw new Error("the session's events ended");
+      read.push(next.value);
+    }
+    expect(pieces(read)).toEqual(upTo(2_400));
+    await leave();
+    const last = read.at(-1)!, { sourceEventId, sourceSeq, ordinal } = last.runnerDelivery!;
+    const third = await takeOver({ applicationFrontier: async () => ({ sourceEventId, sourceSeq,
+      committed: [{ eventType: last.eventType, ordinal, turnId: last.turnId!, itemId: last.itemId! }] }) });
+    await goesOn(third, opened, open, 3_000, plan.perItem, { from: 2_400, turns: 3 });
+  }, 150_000);
+
   describe("whose driver never gets its session", () => {
     const plan: Plan = { bytes: 24, perItem: 300, parts: [{ pieces: 3_000, by: "helper" }, { pieces: 600, by: "both" }] };
     const nothingRead = { applicationFrontier: async () => ({ sourceEventId: "", sourceSeq: 0, committed: [] }) };
