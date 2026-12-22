@@ -1230,6 +1230,12 @@ function runnerdStoppedTurnTerminal(
   };
 }
 
+/** Fork: the Runner names this turn as active, and restored no provider before it answered. */
+function snapshotTurnHasNoProvider(snapshot: Record<string, unknown>, turnId: string): boolean {
+  return snapshot.activeProviderTurnId === turnId
+    && Array.isArray(snapshot.warmAttachBlockers) && snapshot.warmAttachBlockers.includes("provider_unavailable");
+}
+
 export function runnerdTurnOutcome(
   state: {
     commands: readonly RunnerdStoppedTurnCommand[];
@@ -5359,8 +5365,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const reattachedTurnId = activeProviderTurnId ?? endedProviderTurnId;
       await this.#redeliverUnrecordedTurnItems(
         reattachedTurnId !== null && reattachedTurnId === this.options.resumeActiveTurnId ? reattachedTurnId : null);
+      // Fork: a controller that restarted can meet a Runner whose replaced predecessor left this turn open.
+      const openWithoutProvider = this.#recoveryTurnBindingPending && activeProviderTurnId !== null
+        && snapshotTurnHasNoProvider(snapshot, activeProviderTurnId);
       this.#recoveryTurnBindingPending = false;
       this.#pumpEvents();
+      if (openWithoutProvider) this.#watchOpenTurn(this.#handle);
       const prepared = this.#preparedThreadWorkingDirectory();
       if (prepared.cwd !== undefined && typeof snapshot.cwd === "string"
         && snapshot.cwd.length > 0 && snapshot.cwd !== prepared.cwd) {
@@ -10335,6 +10345,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     } });
   }
 
+  /** Fork: end this run's open turn when the Runner, `handle` or an adopted one, has no provider for it. */
+  #watchOpenTurn(handle: RunnerProcessHandle | null): void {
+    void this.#endTurnLeftOpenByReplacedRunner(handle).catch(async error => {
+      // Losing this Runner too starts its own recovery, which sends the pending stop again.
+      if (this.#handle !== handle || await this.#runnerProvenExited()) return;
+      this.#failTransport(new Error(`provider_transport_failed: a replaced runner left its turn open and it could not be ended: ${error instanceof Error ? error.message : String(error)}`));
+    });
+  }
+
   /**
    * Fork: a Runner can end itself after its provider's turn completed and
    * before it recorded that end (its usage accounting did not get quiet in
@@ -10346,7 +10365,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    * provider still runs, or whose provider the Runner does not report as gone,
    * is never stopped.
    */
-  async #endTurnLeftOpenByReplacedRunner(handle: RunnerProcessHandle): Promise<void> {
+  async #endTurnLeftOpenByReplacedRunner(handle: RunnerProcessHandle | null): Promise<void> {
     const quietMs = this.options.replacedRunnerTurnQuietMs ?? REPLACED_RUNNER_TURN_QUIET_MS;
     // A further replacement watches the turn itself.
     const watching = () => this.#handle === handle && !this.#closed && this.#failure === null && this.#releaseEpisode === null;
@@ -10381,9 +10400,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   /** Fork: whether the Runner names this turn as active and reports that no provider process holds it. */
   async #openTurnHasNoProvider(turnId: string): Promise<boolean> {
-    const snapshot = await this.#commandResult("session.snapshot", {}, undefined, true);
-    return snapshot.activeProviderTurnId === turnId
-      && Array.isArray(snapshot.warmAttachBlockers) && snapshot.warmAttachBlockers.includes("provider_unavailable");
+    return snapshotTurnHasNoProvider(await this.#commandResult("session.snapshot", {}, undefined, true), turnId);
   }
 
   /** Fork: stop an open turn no provider holds, once, and deliver its end. Throws when the Runner does not confirm it. */
@@ -11160,11 +11177,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           try { this.options.onRunnerReplaced?.(replaced); } catch {}
           // Fork: a replacement can stand ready with this run's turn open and no provider to end it.
           if (this.#startupComplete && this.#turnId.length > 0) {
-            void this.#endTurnLeftOpenByReplacedRunner(recoveredHandle).catch(async error => {
-              // Losing this Runner too starts its own recovery, which sends the pending stop again.
-              if (this.#handle !== recoveredHandle || await this.#runnerHasExited()) return;
-              this.#failTransport(new Error(`provider_transport_failed: a replaced runner left its turn open and it could not be ended: ${error instanceof Error ? error.message : String(error)}`));
-            });
+            this.#watchOpenTurn(recoveredHandle);
           }
           return;
         }
