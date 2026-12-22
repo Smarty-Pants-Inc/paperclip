@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CornerDownRight, Pencil, SendHorizontal, Trash2, type LucideIcon } from "lucide-react";
+import { ArrowUp, CornerDownRight, Pencil, SendHorizontal, Trash2, type LucideIcon } from "lucide-react";
 
 const ICON_BUTTON = "inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
 const TEXT_BUTTON = "inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
@@ -13,7 +13,7 @@ function Failure({ words }: { words: string | null }) {
 
 /** Fork: what a person can still do with their own message while the agent does not have it yet. The test ids are the
  * strip's own: the actions are the same, only their place is the message itself. */
-export function TaskChatWaitingMessageActions({ messageId, busy, onSteer, onInterrupt, onEdit, onDelete }: {
+export function TaskChatWaitingMessageActions({ messageId, busy, onSteer, onInterrupt, onMoveUp, onEdit, onDelete }: {
   messageId: string;
   /** An action on any waiting message is under way. */
   busy: boolean;
@@ -21,11 +21,13 @@ export function TaskChatWaitingMessageActions({ messageId, busy, onSteer, onInte
   onSteer?: Action;
   /** Ends the running reply, so that this message is answered next. */
   onInterrupt?: Action;
+  /** The agent gets this message before the one above it. */
+  onMoveUp?: Action;
   onEdit?: () => void;
   onDelete?: Action;
 }) {
   const [failed, setFailed] = useState<string | null>(null);
-  if (!failed && !onSteer && !onInterrupt && !onEdit && !onDelete) return null;
+  if (!failed && !onSteer && !onInterrupt && !onMoveUp && !onEdit && !onDelete) return null;
   const run = (action: Action) => { setFailed(null); void action().then(setFailed); };
   const button = (name: string, label: string, Icon: LucideIcon, onClick: () => void) => <button type="button" className={ICON_BUTTON}
     data-testid={`task-chat-queued-${name}-${messageId}`} title={label} aria-label={label} disabled={busy} onClick={onClick}><Icon className="h-3.5 w-3.5" aria-hidden /></button>;
@@ -33,6 +35,7 @@ export function TaskChatWaitingMessageActions({ messageId, busy, onSteer, onInte
     <Failure words={failed} />
     {onSteer ? button("steer", "Send this message into the running reply", CornerDownRight, () => run(onSteer)) : null}
     {onInterrupt ? button("interrupt", "Stop this reply and answer this message now", SendHorizontal, () => run(onInterrupt)) : null}
+    {onMoveUp ? button("move-up", "Move message up", ArrowUp, () => run(onMoveUp)) : null}
     {onEdit ? button("edit", "Edit message", Pencil, onEdit) : null}
     {onDelete ? button("discard", "Delete message", Trash2, () => run(onDelete)) : null}
   </>;

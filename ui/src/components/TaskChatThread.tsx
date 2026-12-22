@@ -6886,12 +6886,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}
           onInterrupt={delivery === "interrupt" && targetRunId && !nextQueuedWithdrawn ? () => run(item.id, "interrupt") : undefined}
+          onMoveUp={(onReorderQueuedComments && queuedRowActions.moveUp(item.id)) || undefined}
           onEdit={entry.canEdit && onEditQueuedComment ? () => beginQueuedEdit(item.id) : undefined}
           onDelete={entry.canDiscard && onDiscardQueuedComment ? () => run(item.id, "discard") : undefined} />,
       };
     };
   }, [offersOwnMessageActions, queuedMessageQueue, queuedRowActions, waitingInLogCommentIds, currentUserId, nextQueuedId, nextQueuedHasFiles,
-    nextQueuedWithdrawn, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId]);
+    nextQueuedWithdrawn, onReorderQueuedComments, onEditQueuedComment, onDiscardQueuedComment, beginQueuedEdit, isUserStop, newestLinkedRunId]);
   const mountQueuedMessages =
     showComposer &&
     !composerPause &&

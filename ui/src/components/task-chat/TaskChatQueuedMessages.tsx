@@ -280,6 +280,8 @@ export type QueuedRowActions = {
   busy: boolean;
   /** Resolves to null when it is done or already under way, else to the words the message shows. */
   run: (commentId: string, action: "steer" | "interrupt" | "discard") => Promise<string | null>;
+  /** Puts the message before the one above it. Null when the strip would not let it be dragged there. */
+  moveUp: (commentId: string) => (() => Promise<string | null>) | null;
 };
 
 function queuedThumbnails(images: { url: string; name: string }[]) {
@@ -825,6 +827,26 @@ function TaskChatQueuedMessageQueue({
     }
   }
 
+  /** Fork: what dragging a row up by one does, for a message in the log. */
+  async function moveRowUp(commentId: string): Promise<string | null> {
+    const { queueId, revision, entries: current } = latestQueue.current;
+    const above = current[current.findIndex(entry => entry.comment.id === commentId) - 1];
+    const next = above && reorderQueuedMessageEntries(current, commentId, above.comment.id);
+    if (!queueId || !next || reordering || pending) return "Not possible right now. The order is as before.";
+    setReordering(true);
+    setVisibleError(null);
+    try {
+      await onReorder(next.map(entry => entry.comment.id), revision);
+      setAnnouncement(`Moved queued message to position ${next.findIndex(entry => entry.comment.id === commentId) + 1} of ${next.length}.`);
+      return null;
+    } catch (error) {
+      return queueActionErrorCode(error) === "queued_comment_revision_conflict"
+        ? "The waiting messages changed. Look at them again, then move it." : "Couldn’t move it. The order is as before.";
+    } finally {
+      setReordering(false);
+    }
+  }
+
   async function runRowAction(
     commentId: string,
     action: Exclude<QueueAction, null>,
@@ -958,6 +980,8 @@ function TaskChatQueuedMessageQueue({
 
   const runRowActionRef = useRef(runRowAction);
   runRowActionRef.current = runRowAction;
+  const moveRowUpRef = useRef(moveRowUp);
+  moveRowUpRef.current = moveRowUp;
   const rowActionsBusy = Boolean(pending || reordering);
   const canInterrupt = Boolean(onInterrupt);
   useLayoutEffect(() => onRowActions?.({
@@ -967,6 +991,10 @@ function TaskChatQueuedMessageQueue({
       const entry = queue.entries.find(({ comment }) => comment.id === commentId);
       return entry ? queuedMessageDeliveryAction({ queue, entry, stopPending, waitingForRun, agentStarting, conversationMode, joinsLiveReply,
         countingDown: autoSteerDeadlines.has(commentId), canInterrupt }) : null;
+    },
+    moveUp: commentId => {
+      const above = queue.entries[queue.entries.findIndex(({ comment }) => comment.id === commentId) - 1];
+      return queue.queueId && above && reorderQueuedMessageEntries(queue.entries, commentId, above.comment.id) ? () => moveRowUpRef.current(commentId) : null;
     },
   }), [onRowActions, rowActionsBusy, queue, stopPending, waitingForRun, agentStarting, conversationMode, joinsLiveReply, autoSteerDeadlines, canInterrupt]);
   useLayoutEffect(() => () => onRowActions?.(null), [onRowActions]);

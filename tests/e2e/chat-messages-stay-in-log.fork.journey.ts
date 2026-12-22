@@ -147,6 +147,38 @@ for (const width of [393, 1280]) {
 
 // The order can have been changed in another window. The chat shows the order the server delivers in, so that "next" is
 // always the first of the waiting messages.
+for (const width of [393, 1280]) test(`a waiting message can be moved before the one above it at ${width}px`, async ({ page, request }) => {
+  await page.setViewportSize({ width, height: 852 });
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await send(page, { action: "hold" });
+    await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    const [first, second, third] = ["Sent first.", "Sent second.", "Sent third."] as const;
+    for (const text of [first, second, third]) await send(page, text);
+    const up = page.getByRole("button", { name: "Move message up" });
+    await expect(up, "the first one has no place above it").toHaveCount(2, { timeout: 20_000 });
+    const chat = await json(await request.get(f.chatPath));
+    const stored = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries
+      .map((entry: { comment: { body: string } }) => entry.comment.body);
+    if (width > 500) await log(page).getByText(third).hover();
+    await up.last().click();
+    await expect.poll(stored).toEqual([first, third, second]);
+    await inOrder(page, [first, third, second]);
+    if (width > 500) await log(page).getByText(third).hover();
+    await up.first().click();
+    await expect.poll(stored).toEqual([third, first, second]);
+    await inOrder(page, [third, first, second]);
+    await page.reload();
+    await expect(up).toHaveCount(2, { timeout: 30_000 });
+    await inOrder(page, [third, first, second]);
+    // The one on top is now the one that can be answered next.
+    await expect(page.getByRole("button", { name: "Stop this reply and answer this message now" })).toHaveCount(1);
+  } finally {
+    await f.restore();
+  }
+});
+
 test("waiting messages stand in the order the server delivers them", async ({ page, request }) => {
   const f = await setup(request);
   try {
