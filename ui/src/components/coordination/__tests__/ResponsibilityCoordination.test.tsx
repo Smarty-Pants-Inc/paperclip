@@ -366,9 +366,15 @@ describe("ResponsibilityDetail experimental enableRecords gate & Workflow Coordi
         </QueryClientProvider>,
       );
     });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    });
+    await vi.waitFor(
+      () => {
+        const rendered =
+          container.querySelector('[data-testid="legacy-responsibility-view"]') ??
+          container.querySelector('button[aria-label="Responsibility options"]');
+        expect(rendered).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
   }
 
   it("renders the classic ResponsibilityDetail view when experimental.enableRecords is false", async () => {

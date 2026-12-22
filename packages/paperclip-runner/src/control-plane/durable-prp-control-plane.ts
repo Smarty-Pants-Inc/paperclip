@@ -122,6 +122,9 @@ const runnerDigestPattern = /^sha256:[0-9a-f]{64}$/;
 export function isRunnerRecoveryMaintenanceCommand(type: string): boolean {
   return ["session.snapshot", "session.goal.get", "runner.drain", "runner.suspend", "runner.shutdown", "turn.stop"].includes(type);
 }
+// Fork: a one-use bootstrap ticket must outlive the controller's whole wait for the Runner it launched: 120 s, the
+// checkpoint flush and launch before it, and the last dial's 15 s handshake and sign-in after it. No longer than that.
+const maxBootstrapTicketTtlMs = 150_000;
 const orderIndependentResultTypes = new Set(["session.snapshot", "session.goal.get", "runner.drain", "semantic_tool.result"]);
 const attachBurstCoalescibleEventTypes = new Set([
   "session.started",
@@ -420,7 +423,9 @@ export interface DurablePrpControlPlaneOptions {
   /** Diagnostic only: called synchronously after each runner connection is authenticated. */
   onAuthenticatedConnection?: () => void;
   /** Called synchronously when the last authenticated runner connection closes. Not proof of exit. */
-  onAuthenticatedDisconnect?: () => void;
+  onAuthenticatedDisconnect?: (resultsIntact: () => boolean) => void;
+  /** Extra host check only while the process owner's monitor grace is open. */
+  beforeMonitorReconnect?: RunnerProcessHandle["beforeMonitorReconnect"];
   connectionLeaseTtlMs?: number;
 }
 
@@ -1341,7 +1346,9 @@ export interface RunnerProcessHandle {
   startedAt?: string;
   isExitConfirmed?(): boolean;
   /** Check the process now. `exitCommitted`: keep checking until its exit is verified. */
-  requestExitVerification?(exitCommitted?: boolean): void;
+  requestExitVerification?(exitCommitted?: boolean, resultsIntact?: () => boolean): void;
+  /** A pending monitor read may be superseded only by this connection's completed admission. */
+  beforeMonitorReconnect?(): Promise<{ isCurrent(): boolean; authenticated(): void }> | undefined;
   /** Relaunches the same process specification with a fresh ticket and current authority. */
   restart?: ((ticket: string, identity?: DurableRecoveryIdentity, connection?: RunnerProcessConnection) => RunnerProcessHandle) | null;
 }
@@ -3110,18 +3117,31 @@ export interface TransportCloseReason {
 
 /** A transport-neutral JSON peer used by hosted PRP integrations. */
 export interface PrpWireConnection {
-  sendJson(value: unknown): void;
+  /** Returns false when the transport is closed and dropped the frame. */
+  sendJson(value: unknown): void | boolean;
   /** Sends text that is already the JSON of the value; a wire without it is sent the parsed value. */
-  sendText?(text: string): void;
+  sendText?(text: string): void | boolean;
   close(code?: number): void;
   onJson(listener: (value: unknown) => void): void;
   onClose(listener: (reason: TransportCloseReason) => void): void;
+}
+
+export type PrpAuthStage =
+  | "auth_hello_received"
+  | "challenge_sent"
+  | "auth_response_received"
+  | "welcome_sent";
+
+/** Read-only authentication progress for an attached PRP peer; names only. */
+export interface PrpAuthProgress {
+  readonly stage: PrpAuthStage | null;
 }
 
 /** Read-only authentication state for an attached PRP peer. */
 export interface PrpWireAttachment {
   isAuthenticated(): boolean;
   whenAuthenticated?: Promise<void>;
+  authProgress?(): PrpAuthProgress;
 }
 
 /** Read surface retained for live transports that project durable PRP state. */
@@ -3182,13 +3202,13 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     if (data.length > 0) this.#consume(data);
   }
 
-  sendJson(value: unknown): void {
-    this.sendText(JSON.stringify(value));
+  sendJson(value: unknown): boolean {
+    return this.sendText(JSON.stringify(value));
   }
 
-  sendText(text: string): void {
+  sendText(text: string): boolean {
     if (this.#closed) {
-      return;
+      return false;
     }
     const length = Buffer.byteLength(text);
     const header: number[] = [0x81];
@@ -3208,6 +3228,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
     for (let index = 0; index < header.length; index += 1) frame[index] = header[index]!;
     frame.write(text, header.length);
     this.socket.write(frame);
+    return true;
   }
 
   close(_code?: number): void {
@@ -3290,6 +3311,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
 class AuthorityConnection {
   pendingChallenge: PendingChallenge | null = null;
   secureChannel: SecureChannel | null = null;
+  authStage: PrpAuthStage | null = null;
   lease: ConnectionLeaseRecord | null = null;
   connectionId: string | null = null;
   terminalLifecycleCommandId: string | null = null;
@@ -3329,12 +3351,15 @@ class AuthorityConnection {
     if (!this.#closed) this.wire.onJson(this.#onJson);
   }
 
-  sendJson(value: unknown): void {
-    if (this.#closed) return;
-    if (this.secureChannel === null) { this.wire.sendJson(value); return; }
+  /** Returns false when the connection closed before the frame could be handed to the wire. */
+  sendJson(value: unknown): boolean {
+    if (this.#closed) return false;
+    if (this.secureChannel === null) return this.wire.sendJson(value) !== false;
     const text = encryptSecureText(this.secureChannel, value);
-    if (this.wire.sendText !== undefined) this.wire.sendText(text);
-    else this.wire.sendJson(JSON.parse(text));
+    const sent = this.wire.sendText !== undefined
+      ? this.wire.sendText(text)
+      : this.wire.sendJson(JSON.parse(text));
+    return sent !== false;
   }
 
   close(code?: number): void {
@@ -3394,6 +3419,7 @@ export class DurablePrpControlPlane {
   #onProtocolIntegrityError?: DurablePrpControlPlaneOptions["onProtocolIntegrityError"];
   #onAuthenticatedConnection?: DurablePrpControlPlaneOptions["onAuthenticatedConnection"];
   #onAuthenticatedDisconnect?: DurablePrpControlPlaneOptions["onAuthenticatedDisconnect"];
+  #beforeMonitorReconnect?: DurablePrpControlPlaneOptions["beforeMonitorReconnect"];
   readonly #runnerExitListeners = new Set<() => void>();
   #protocolIntegrityError: NativeSessionProtocolIntegrityError | null = null;
   #eventDeliveryStall: { runId: string; ackedSourceSeq: number; since: number; failures: number } | null = null;
@@ -3473,6 +3499,7 @@ export class DurablePrpControlPlane {
     this.#onProtocolIntegrityError = options.onProtocolIntegrityError;
     this.#onAuthenticatedConnection = options.onAuthenticatedConnection;
     this.#onAuthenticatedDisconnect = options.onAuthenticatedDisconnect;
+    this.#beforeMonitorReconnect = options.beforeMonitorReconnect;
     this.#connectionLeaseTtlMs = options.connectionLeaseTtlMs ?? 60_000;
   }
 
@@ -4041,10 +4068,11 @@ export class DurablePrpControlPlane {
   }
 
   /** `owned`: the caller built `value` for this send and shares nothing the plane changes later (the journal's command payload is
-   * immutable once queued), so it is not cloned before the checkpoint wait. */
-  #sendJson(connection: AuthorityConnection, value: unknown, owned = false): void {
+   * immutable once queued), so it is not cloned before the checkpoint wait. `onDispatched` runs only when the frame is actually
+   * handed to the wire, never when it is merely queued behind a checkpoint write or dropped by a closed connection. */
+  #sendJson(connection: AuthorityConnection, value: unknown, owned = false, onDispatched?: () => void): void {
     if (!this.#persistCheckpoint) {
-      connection.sendJson(value);
+      if (connection.sendJson(value)) onDispatched?.();
       this.#noteCommandSent(value);
       return;
     }
@@ -4053,7 +4081,10 @@ export class DurablePrpControlPlane {
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
-      .then(() => { connection.sendJson(frame); this.#noteCommandSent(frame); })
+      .then(() => {
+        if (connection.sendJson(frame)) onDispatched?.();
+        this.#noteCommandSent(frame);
+      })
       .catch(() => {
         if (checkpointFailure !== null && this.#protocolIntegrityError === null) {
           this.#checkpointFlushFailed(connection, checkpointFailure);
@@ -4604,7 +4635,7 @@ export class DurablePrpControlPlane {
         "Warm transition recovery requires its explicit one-use bootstrap capability.",
       );
     }
-    if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > 60_000) {
+    if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > maxBootstrapTicketTtlMs) {
       throw new Error("Durable PRP bootstrap TTL is invalid.");
     }
     this.#pruneCredentials();
@@ -4669,7 +4700,7 @@ export class DurablePrpControlPlane {
       input.transitionId !== proof.transition.receipt.transitionId ||
       !Number.isInteger(ttlMs) ||
       ttlMs < 1_000 ||
-      ttlMs > 60_000
+      ttlMs > maxBootstrapTicketTtlMs
     ) {
       throw new Error(
         "Warm transition bootstrap snapshot proof is not authorized.",
@@ -5123,7 +5154,9 @@ export class DurablePrpControlPlane {
         this.#connections.delete(connection);
         if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0) {
           this.#runnerDisconnectedAt ??= Date.now();
-          try { this.#onAuthenticatedDisconnect?.(); } catch {}
+          // Only a previously authenticated connection can grant this observation window.
+          // Check again at the probe: persistence can fail after the socket closes.
+          try { this.#onAuthenticatedDisconnect?.(() => !this.#semanticResultPersistenceFailed); } catch {}
         }
       },
     });
@@ -5134,6 +5167,7 @@ export class DurablePrpControlPlane {
     return {
       isAuthenticated: () => connection.secureChannel !== null,
       whenAuthenticated: connection.whenAuthenticated,
+      authProgress: () => ({ stage: connection.authStage }),
     };
   }
 
@@ -5289,10 +5323,12 @@ export class DurablePrpControlPlane {
     if (!this.#admitEnvelopeVersion(connection, envelope)) return;
     const kind = envelope.kind;
     if (connection.secureChannel === null && kind === "auth_hello") {
+      connection.authStage = "auth_hello_received";
       this.#authHello(connection, envelope);
       return;
     }
     if (connection.secureChannel === null && kind === "auth_response") {
+      connection.authStage = "auth_response_received";
       await this.#authResponse(connection, envelope);
       return;
     }
@@ -5746,7 +5782,7 @@ export class DurablePrpControlPlane {
       version: selectedVersion,
       kind: "auth_challenge",
       payload: { ...challengePayload, serverProof },
-    });
+    }, false, () => { connection.authStage = "challenge_sent"; });
   }
 
   async #authResponse(
@@ -5782,8 +5818,10 @@ export class DurablePrpControlPlane {
       connection.close();
       return;
     }
-    if (this.#beforeAuthenticatedConnection) {
-      await this.#beforeAuthenticatedConnection({
+    const reconnect = this.#beforeMonitorReconnect?.();
+    const monitor = reconnect && await reconnect;
+    if (this.#beforeAuthenticatedConnection || reconnect) {
+      await this.#beforeAuthenticatedConnection?.({
         identity: structuredClone(
           pending.requestedIdentity ?? pending.authorization.identity,
         ),
@@ -5802,7 +5840,7 @@ export class DurablePrpControlPlane {
       )
         return;
       authorization = this.#reauthorizePendingChallenge(pending, Date.now());
-      if (authorization === null) {
+      if (authorization === null || (monitor && !monitor.isCurrent())) {
         connection.close();
         return;
       }
@@ -5953,6 +5991,8 @@ export class DurablePrpControlPlane {
         active.close();
     }
     this.#welcome(connection, leaseToken);
+    // A failed welcome journal write closes the connection instead of returning a live owner.
+    if (monitor && this.#protocolIntegrityError === null && this.#connections.has(connection)) monitor.authenticated();
   }
 
   #welcome(connection: AuthorityConnection, leaseToken: string | null): void {
@@ -6034,7 +6074,7 @@ export class DurablePrpControlPlane {
               }
             : {}),
       },
-    });
+    }, false, () => { connection.authStage = "welcome_sent"; });
   }
 
   #wireCommand(
@@ -6907,6 +6947,19 @@ function runnerEnvironment(
     }
     Object.assign(environment, githubCredentialEnvironment(explicitSource), configuredEnvironment(taskEnvironmentSource));
   }
+  // This is a runner policy, not a provider setting. Apply it after both
+  // provider filtering and the task's configured environment projection.
+  const intervalKey = "PAPERCLIP_RUN_EVENT_COALESCE_MS";
+  if (environment.PAPERCLIP_CONFIGURED_ENV_KEYS) {
+    const names: string[] = JSON.parse(environment.PAPERCLIP_CONFIGURED_ENV_KEYS);
+    const kept = names.filter(name => name.toUpperCase() !== intervalKey);
+    if (kept.length !== names.length) {
+      for (const name of names) if (name.toUpperCase() === intervalKey) delete environment[name];
+      environment.PAPERCLIP_CONFIGURED_ENV_KEYS = JSON.stringify(kept);
+    }
+  }
+  const interval = process.env[intervalKey]?.trim();
+  if (interval && /^\d+$/.test(interval)) environment[intervalKey] = interval;
   return environment;
 }
 

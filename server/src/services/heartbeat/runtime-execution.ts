@@ -1,9 +1,12 @@
+import type { ConnectionReplay } from "../connection-instructions.js";
 import { needsLegacyGateway } from "../native-runtime/app-tool-contract.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
 import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
+import { initialSaveDispatch } from "../remote-workspace-initial-save.js";
+import { legacyControllerLeaseHeldByThisController } from "../legacy-controller-lease.js";
 import { readNativePostResultFailureDiagnostic } from "../native-runtime/native-post-result-failure.js";
 import { acceptedNativeAdapterResult } from "../native-runtime/native-accepted-result-settlement.js";
 import { NativeStartupCleanupPendingError } from "../native-runtime/native-startup-cleanup.js";
@@ -121,7 +124,7 @@ import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { resolvePluginWorkspaceFinalization } from "../plugin-workspaces.js";
 import type { RealizedExecutionWorkspace } from "../workspace-runtime.js";
 import type { reserveWarmNativeInstructionDirectory } from "../native-runtime/index.js";
-import { providerPackPathForEnvironment } from "../native-runtime/provider-pack-path.js";
+import { providerPackPathForEnvironment, runnerBinaryPathForEnvironment } from "../native-runtime/provider-pack-path.js";
 import { runOutputWithheld, WITHHELD_RUN_OUTPUT } from "./run-output.js";
 import { readPluginRunnerCodexAuthFile } from "../native-runtime/plugin-runner-credentials.js";
 
@@ -171,7 +174,8 @@ export interface HeartbeatRuntimeExecutionInput {
   };
   runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
     /** The checkpoint selection's authorization for a session saved with this run's availability notice (warm recovery reuses it). */
-    allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+    allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
+    piLegacyMcpDigest?: string;
     /** The checkpoint selection's authorization for an edited instructions entry (warm recovery reuses it). Handed over whole by resumeAuthorizationsFor. */
     allowPiInstructionChange?: boolean;
     allowPiSkillVersionChange?: boolean;
@@ -718,6 +722,21 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     // in the forms a live registration gives: the run's log redactor takes them now, and every later redactor of the
     // run at attach, before anything is written or restored.
     await registerStoredRunProtectedText(db, run.companyId, run.id);
+    if (remoteWorkspaceAuthority && persistedExecutionWorkspace) {
+      const decision = await initialSaveDispatch(db, persistedExecutionWorkspace, run.id, nativeRuntimeResolution.kind, async () => {
+        const lease = remoteWorkspaceAuthority.location
+          ? await environmentService(db).getLeaseById(remoteWorkspaceAuthority.location.leaseId) : null;
+        if (!lease || lease.companyId !== run.companyId || lease.heartbeatRunId !== run.id) throw new Error("remote_workspace_lease_changed");
+        await measureRunPhase("workspace.remote.initial_save", () => saveRemoteWorkspace({ db, workspace: persistedExecutionWorkspace,
+          runId: run.id, lease, target: executionTarget, boundary: "initial", assertOwned: async () => {
+            if (!await legacyControllerLeaseHeldByThisController(db, { companyId: run.companyId, runId: run.id })) {
+              throw new Error("remote_workspace_authority_changed");
+            }
+          } }));
+      });
+      if (decision) await onAdapterEvent({ eventType: "workspace.initial_save", stream: "system", level: "info",
+        message: `Initial workspace save: ${decision}`, payload: { elected: true, decision, joined: decision === "joined" } });
+    }
     if (nativeRuntimeResolution.kind === "native") {
       if (!nativeExecution || !nativeRunnerInstanceId)
         throw new Error("native_runtime_selection_not_persisted");
@@ -872,6 +891,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               refreshTools: context.refreshTools === true,
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
               allowPiConnectionNotice: input.runtime.allowPiConnectionNotice,
+              piLegacyMcpDigest: input.runtime.piLegacyMcpDigest,
               allowPiInstructionChange: input.runtime.allowPiInstructionChange,
               allowPiSkillVersionChange: input.runtime.allowPiSkillVersionChange,
               conversationMode: isConversation(issueContext),
@@ -989,8 +1009,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 runtimeEnv.PAPERCLIP_RUNNER_CA_BUNDLE_PATH?.trim() ||
                 null,
               runnerRemoteBinaryPath:
-                runtimeEnv.PAPERCLIP_RUNNER_REMOTE_BINARY_PATH?.trim() ||
-                null,
+                runnerBinaryPathForEnvironment(executionTarget?.environmentId, runtimeEnv) ?? null,
               runnerRemoteCodexPath:
                 runtimeEnv.PAPERCLIP_RUNNER_REMOTE_CODEX_PATH?.trim() ||
                 null,

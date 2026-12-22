@@ -5,7 +5,8 @@ import { hasUnverifiedSession } from "@/lib/cached-session";
 import { refKey } from "@/lib/issue-alias-cache";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS, type IssueChatBootstrapEntry } from "@/lib/issueChatBootstrapCache";
-import { failClosedPersistedSession, isRestoredSavedRead } from "@/lib/persisted-query-cache";
+import { failClosedPersistedSession, forgetSavedAgentChat, isRestoredSavedRead } from "@/lib/persisted-query-cache";
+import { agentRouteRef } from "@/lib/utils";
 import { queryKeys } from "@/lib/queryKeys";
 
 /** Payload returned by `GET /api/companies/by-prefix/:prefix/chats/:agentRef/bootstrap`. */
@@ -28,7 +29,7 @@ type EarlyAgentChatBootstrap = {
   prefix: string;
   agentRef: string;
   startedAt?: number;
-  promise: Promise<EarlyAgentChatBootstrapPayload | EarlyAgentChatBootstrapAuthRefusal | null>;
+  promise: Promise<EarlyAgentChatBootstrapPayload | EarlyAgentChatBootstrapAuthRefusal | { __earlyBootstrapHttpStatus: 404 } | null>;
 };
 
 type Owner = { account: string | null | undefined; revoked: boolean };
@@ -111,12 +112,6 @@ function agentChatBootstrapOwnerMatches(
   return true;
 }
 
-function isEarlyAgentChatAuthRefusal(value: unknown): value is EarlyAgentChatBootstrapAuthRefusal {
-  if (!value || typeof value !== "object") return false;
-  const status = (value as { __earlyBootstrapHttpStatus?: unknown }).__earlyBootstrapHttpStatus;
-  return status === 401 || status === 403;
-}
-
 function isValidEarlyAgentChatPayload(value: unknown): value is EarlyAgentChatBootstrapPayload {
   if (!value || typeof value !== "object") return false;
   const candidate = value as Partial<EarlyAgentChatBootstrapPayload>;
@@ -143,6 +138,21 @@ function isValidEarlyAgentChatPayload(value: unknown): value is EarlyAgentChatBo
   return true;
 }
 
+// Capture only the restored conversation for this route. A delayed refusal
+// must not remove a replacement chat or another company's saved history.
+function savedChatForRoute(client: QueryClient, userId: string, prefix: string, ref: string) {
+  const directory = client.getQueryData<{ companies: { id: string; issuePrefix: string }[] }>(queryKeys.companies.list(userId));
+  const company = directory?.companies?.find(row => row.issuePrefix?.toUpperCase() === prefix.toUpperCase());
+  if (!company) return;
+  const agents = client.getQueryData<Agent[]>(queryKeys.agents.list(company.id));
+  const agentId = agents?.find(agent => agent.id === ref || agentRouteRef(agent) === ref)?.id ?? ref;
+  const key = queryKeys.agentChats.detail(company.id, userId, agentId);
+  if (isRestoredSavedRead(client, key)) return client.getQueryData<Issue>(key);
+  const list = queryKeys.agentChats.list(company.id, userId);
+  if (isRestoredSavedRead(client, list)) return client.getQueryData<Issue[]>(list)?.find(chat =>
+    chat.conversationAgentId === agentId && chat.companyId === company.id && chat.conversationUserId === userId);
+}
+
 export function consumeGlobalEarlyAgentChatBootstrap(
   queryClient: QueryClient,
   seedIssueBootstrap: SeedEarlyIssueBootstrapFn,
@@ -156,9 +166,9 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     return adoptedAgentChatBootstrap;
   }
   const startedAt = typeof early.startedAt === "number" ? early.startedAt : Date.now();
-  if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
   if (sessionAccount(queryClient) === null) return null;
   const owner = newOwner(queryClient);
+  const saved = owner.account ? savedChatForRoute(queryClient, owner.account, early.prefix, early.agentRef) : undefined;
   const adopted: AdoptedAgentChatBootstrap = {
     prefix: early.prefix.toUpperCase(),
     agentRef: early.agentRef,
@@ -167,17 +177,33 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     payload: null,
     promise: Promise.resolve(null),
   };
+  const refuse = (accountRefused: boolean) => {
+    adopted.owner.revoked = true;
+    if (accountRefused && hasUnverifiedSession(queryClient)) {
+      failClosedPersistedSession(queryClient);
+    } else if (saved) {
+      forgetSavedAgentChat(queryClient, saved);
+    }
+    return null;
+  };
   adopted.promise = Promise.resolve(early.promise).then((raw) => {
     adopted.settledAt = Date.now();
-    if (isEarlyAgentChatAuthRefusal(raw)) {
-      adopted.owner.revoked = true;
-      if (hasUnverifiedSession(queryClient)) {
-        failClosedPersistedSession(queryClient);
+    if (raw && typeof raw === "object" && "__earlyBootstrapHttpStatus" in raw) {
+      return refuse(raw.__earlyBootstrapHttpStatus !== 404);
+    }
+    if (!isValidEarlyAgentChatPayload(raw)) return null;
+    if (saved && raw.userId !== saved.conversationUserId) return refuse(true);
+    const detailKey = queryKeys.agentChats.detail(raw.companyId, raw.userId, raw.agent.id);
+    if (saved && raw.chat === null) {
+      // An empty conversation is a successful draft read. Detach the matching
+      // detail from the old issue before revoking its saved history, so we
+      // don't cancel the mounted reader or replace a newer conversation.
+      if (queryClient.getQueryData<Issue>(detailKey)?.id === saved.id) {
+        queryClient.setQueryData<Issue | null>(detailKey, null);
       }
-      return null;
+      forgetSavedAgentChat(queryClient, saved);
     }
     if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
-    if (!isValidEarlyAgentChatPayload(raw)) return null;
     const currentAccount = sessionAccount(queryClient);
     if (!agentChatBootstrapOwnerMatches(adopted, currentAccount, raw.userId)) {
       if (currentAccount && currentAccount !== raw.userId && hasUnverifiedSession(queryClient)) {
@@ -190,7 +216,6 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     if (chat && raw.bootstrap?.issue?.id === chat.id && raw.bootstrap.issue.companyId === raw.companyId) {
       seedIssueBootstrap(queryClient, raw.companyId, raw.bootstrap, startedAt, raw.userId);
     }
-    const detailKey = queryKeys.agentChats.detail(raw.companyId, raw.userId, raw.agent.id);
     const existingDetail = queryClient.getQueryState(detailKey);
     if (
       !existingDetail ||
@@ -202,14 +227,14 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     return raw;
   }, (error) => {
     adopted.settledAt = Date.now();
-    if (["auth", "forbidden"].includes(classifyError(error))) {
-      adopted.owner.revoked = true;
-      if (hasUnverifiedSession(queryClient)) {
-        failClosedPersistedSession(queryClient);
-      }
-    }
+    const refusal = classifyError(error);
+    if (refusal === "not_found") return refuse(false);
+    if (refusal === "auth" || refusal === "forbidden") return refuse(true);
     return null;
   });
+  // A slow entry bundle can miss the sharing window. Still observe the
+  // inline answer above for refusals and absences, but never share stale data.
+  if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
   adoptedAgentChatBootstrap = adopted;
   return adopted;
 }

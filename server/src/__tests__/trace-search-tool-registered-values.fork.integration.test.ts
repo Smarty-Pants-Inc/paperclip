@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { eq, sql } from "drizzle-orm";
@@ -25,19 +27,35 @@ const SHORT_VALUE = "kw7q2";
 
 type FakeVector = { key: string; metadata: Record<string, string | number> };
 
+function listen(server: Server): Promise<string> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      resolve(`http://127.0.0.1:${port}`);
+    });
+  });
+}
+
+function close(server: Server): Promise<void> {
+  return new Promise(resolve => server.close(() => resolve()));
+}
+
 describe("search_traces withholds hits that hold a value registered anywhere in the company", () => {
   let db: schema.Db;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let directory: string;
+  let s3Server: Server;
+  let denyBody = "{}";
   let companyId: string;
   let agentId: string;
   const runs: Record<"caller" | "outputOwner" | "registryOwner" | "quoting" | "broken", string> = {} as never;
   let vectors: FakeVector[] = [];
   const actor = { type: "board" as const, userId: "trace-search-test-user", isInstanceAdmin: true };
 
-  const passage = (run: string, seq: string, text: string): FakeVector => ({
+  const passage = (run: string, seq: string, text: string, extra: FakeVector["metadata"] = {}): FakeVector => ({
     key: `${run}#${seq}`,
-    metadata: { run_id: run, agent_id: agentId, role: "tool_result", ts_start: Date.UTC(2026, 11, 15, 12), text },
+    metadata: { run_id: run, agent_id: agentId, role: "tool_result", ts_start: Date.UTC(2026, 11, 15, 12), text, ...extra },
   });
   const search = async (limit = 10) => callSearchTraces(db, { companyId, runId: runs.caller },
     actor, { query: "harbor compass notes", mode: "bm25", limit }) as {
@@ -57,13 +75,40 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), "trace-search-registered-"));
+    s3Server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (request.method === "GET" && url.pathname === "/trace-search-deny/trace-search/deny.json") {
+        const bytes = Buffer.from(denyBody);
+        response.writeHead(200, { "content-type": "application/json", "content-length": String(bytes.length) });
+        response.end(bytes);
+        return;
+      }
+      // The same edge answers the role the server assumes to read the list.
+      if (request.method === "POST") {
+        response.writeHead(200, { "content-type": "text/xml" });
+        response.end(`<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials>`
+          + `<AccessKeyId>test-query-key</AccessKeyId><SecretAccessKey>test-query-secret</SecretAccessKey>`
+          + `<SessionToken>test-query-token</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration>`
+          + `</Credentials></AssumeRoleResult></AssumeRoleResponse>`);
+        return;
+      }
+      response.writeHead(404, { "content-type": "application/xml" });
+      response.end("<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>");
+    });
+    const s3Url = await listen(s3Server);
+    vi.stubEnv("AWS_ENDPOINT_URL_S3", s3Url);
+    vi.stubEnv("AWS_ENDPOINT_URL_STS", s3Url);
+    vi.stubEnv("AWS_ACCESS_KEY_ID", "test-access-key");
+    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "test-secret-key");
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_ENABLED", "true");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_BUCKET", "trace-search-test-bucket");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "arn:aws:iam::000000000000:role/test-trace-query");
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(directory, "storage"));
     database = await startEmbeddedPostgresTestDatabase("trace-search-registered-");
     db = schema.createDb(database.connectionString);
 
@@ -90,6 +135,9 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       })),
     ).returning();
     [runs.caller, runs.outputOwner, runs.registryOwner, runs.quoting, runs.broken] = rows.map(row => row.id);
+    // A valid empty deny list: these cases search unfiltered apart from the deny list, which lists no run.
+    denyBody = JSON.stringify({ format: "trace-search-deny/v2", company_id: companyId, runs: {}, unknown: {} });
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=s3://trace-search-deny/trace-search/deny.json`);
   });
 
   beforeEach(() => {
@@ -99,6 +147,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
   afterAll(async () => {
     vi.restoreAllMocks();
     await database?.cleanup();
+    await close(s3Server);
     vi.unstubAllEnvs();
     if (directory) await rm(directory, { recursive: true, force: true });
   });
@@ -108,6 +157,80 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     expect(result.outcome).toBeUndefined();
     expect(result.results?.map(hit => hit.entry_id).sort()).toEqual(
       [`${runs.quoting}#1`, `${runs.quoting}#2`, `${runs.quoting}#3.1`, `${runs.quoting}#4`, `${runs.quoting}#5`]);
+  });
+
+  describe("encoded and projected values", () => {
+    const value = "red/blue";
+    const encode = (text: string, layers: number) => {
+      for (let i = 0; i < layers; i++) text = encodeURIComponent(text);
+      return text;
+    };
+    const base64 = Buffer.from(value).toString("base64");
+    const split = (gap: string) => base64.slice(0, 4) + gap + base64.slice(4);
+    const register = (...values: string[]) => createRunOutputSecretStore(db).registerAll(companyId, runs.caller, values);
+
+    afterEach(async () => {
+      // Only this block registers on the caller. Don't leave a role or agent name registered for other searches.
+      await db.update(schema.heartbeatRuns).set({ contextSnapshot: null }).where(eq(schema.heartbeatRuns.id, runs.caller));
+    });
+
+    it("withholds unresolved percent escapes even without registered values, but allows four clean layers", async () => {
+      vectors = [passage(runs.quoting, "1", encode("safe/path", 5)), passage(runs.quoting, "2", encode("safe/path", 4))];
+      expect((await search()).results?.map(hit => hit.entry_id)).toEqual([vectors[1]!.key]);
+    });
+
+    it.each([
+      ["two percent layers", encode(value, 2)],
+      ["four percent layers", encode(value, 4)],
+      ["Base64 split by CRLF", split("\r\n")],
+      ["Base64 split by percent-encoded CRLF", split("%0D%0A")],
+      ["Base64 split by literal JSON escapes", split("\\r\\n")],
+      ["plain text split by a newline", value.slice(0, 3) + "\n" + value.slice(3)],
+    ])("withholds a value from another run: %s", async (_kind, form) => {
+      vectors = [passage(runs.quoting, "1", `harbor ${form} end`), passage(runs.quoting, "2", "clean harbor note")];
+      expect((await search()).results?.map(hit => hit.entry_id)).toEqual(vectors.map(hit => hit.key));
+      await register(value);
+      expect((await search()).results?.map(hit => hit.entry_id)).toEqual([vectors[1]!.key]);
+    });
+
+    it("screens all seven returned fields including the resolved agent name and the text after own-run masking", async () => {
+      const [named, linked] = await db.insert(schema.agents).values([REGISTRY_VALUE, "Link Agent"].map(name => ({
+        companyId, name, adapterType: "codex_local",
+      }))).returning();
+      const [own, byName, byLink, byRun, byKey] = await db.insert(schema.heartbeatRuns).values(
+        [agentId, named.id, linked.id, agentId, agentId].map(id => ({
+          companyId, agentId: id, status: "succeeded", scopeKind: "company" as const,
+        })),
+      ).returning();
+      await createRunOutputSecretStore(db).registerAll(companyId, own.id, [SHORT_VALUE]);
+      const stamp = Date.UTC(2026, 5, 18, 19, 41, 6);
+      const clean = "clean harbor note";
+      const masked = `prefix${REDACTED_EVENT_VALUE}suffix`;
+      // Only the entry ID contains this suffix with its sequence. The run suffix alone is below the edge floor.
+      const keySuffix = `${byKey.id.slice(-6)}#5`;
+      vectors = [
+        passage(own.id, "1", `prefix${SHORT_VALUE}suffix`),
+        passage(byName.id, "2", clean, { agent_id: named.id }),
+        passage(byLink.id, "3", clean, { agent_id: linked.id }),
+        passage(byRun.id, "4", clean),
+        passage(byKey.id, "5", clean),
+        passage(runs.quoting, "6", clean, { role: "tool_call" }),
+        passage(runs.quoting, "7", clean, { ts_start: stamp }),
+        passage(runs.quoting, "8", clean),
+        passage(own.id, "9", `harbor ${SHORT_VALUE} end`),
+      ];
+      const controls = [
+        { entry_id: vectors[7]!.key, text: clean },
+        { entry_id: vectors[8]!.key, text: `harbor ${REDACTED_EVENT_VALUE} end` },
+      ];
+      expect((await search()).results).toMatchObject([
+        { text: masked }, { agent: named.name }, { link: expect.stringContaining(linked.id) },
+        { run_id: byRun.id }, { entry_id: expect.stringContaining(keySuffix) },
+        { role: "tool_call" }, { ts: new Date(stamp).toISOString() }, ...controls,
+      ]);
+      await register(masked, named.name, linked.id, byRun.id, keySuffix, "tool_call", new Date(stamp).toISOString());
+      expect((await search()).results).toMatchObject(controls);
+    });
   });
 
   // Every case in this block needs both values registered on other runs. They are registered here, not inside a

@@ -69,6 +69,7 @@ import {
   listCatalogSkillsOrEmpty,
   readCatalogSkillFile,
 } from "../services/skills-catalog.js";
+import { assertNamedPrivacy } from "../services/new-private-root.js";
 import { badRequest, conflict, forbidden, unauthorized, notFound, HttpError } from "../errors.js";
 import { assertAuthenticated, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { getTelemetryClient } from "../telemetry.js";
@@ -959,6 +960,8 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
         }
         if (!skillProjectId) throw forbidden("Choose an agent with access to this skill's project.");
       }
+      // A board request must be decided before the test snapshots a new version of the skill.
+      if (skillProjectId && !actor.runId) await assertNamedPrivacy(db, companyId, { projectId: skillProjectId });
       const result = await svc.createTestRun(companyId, skillId, req.body, skillActor(req), {
         createHarnessIssue: async (harnessIssue) => {
           const created = await issues.create(companyId, {

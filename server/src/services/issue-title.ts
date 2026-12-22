@@ -8,6 +8,7 @@ import { setIssueTitleSchema, type SetIssueTitle } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { persistActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { issueReferenceService } from "./issue-references.js";
+import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 
 type TitleActor = Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId">;
@@ -91,6 +92,8 @@ export async function setIssueTitle(
     operation: "edit", issueId, texts: title === issue.title ? [] : [title], lock: true });
   await notifyAttentionRetentionWork(tx, { companyId });
   await tx.update(issues).set({ title, titleNeedsGeneration: false, updatedAt: new Date() }).where(predicate);
+  // Fork: a named task's replaced title is withdrawn.
+  if (replacedTitleIsWithdrawn(issue, title)) await recordTaskContentWithdrawn(tx, { companyId, issueIds: [issueId] });
   await issueReferenceService(tx).syncIssue(issueId, tx);
   const { publication } = await persistActivity(tx, {
     ...actor, companyId, action: "issue.updated", entityType: "issue", entityId: issueId,

@@ -1,8 +1,9 @@
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { runnerStageSyncMinimumTimeoutMs } from "./runner-stage-sync-budget.js";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
-import type { Db } from "@paperclipai/db";
-import type { Environment, EnvironmentLease } from "@paperclipai/shared";
+import { environmentLeases, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import type { Environment, EnvironmentLease, SandboxEnvironmentConfig } from "@paperclipai/shared";
 import { adapterSupportsRemoteManagedEnvironments } from "@paperclipai/shared";
 import {
   resolveDefaultPaperclipRunnerIdleTimeoutMs,
@@ -24,6 +25,21 @@ import {
 import { parseObject } from "../adapters/utils.js";
 import { getStartupTracer } from "../instrumentation.js";
 import { resolveEnvironmentDriverConfigForRuntime } from "./environment-config.js";
+
+/**
+ * Secret-free subset of a parsed sandbox environment config needed by
+ * `resolveEnvironmentExecutionTarget`. Callers that already validated and
+ * resolved the environment config during lease acquisition can pass this so
+ * target resolution skips a redundant DB + secret resolution round trip.
+ */
+export type PreResolvedSandboxTargetConfig = {
+  provider: SandboxEnvironmentConfig["provider"];
+  timeoutMs?: number | null;
+  runnerLifecycleMode?: SandboxEnvironmentConfig["runnerLifecycleMode"];
+  runnerIdleTimeoutMs?: SandboxEnvironmentConfig["runnerIdleTimeoutMs"];
+  reuseLease?: SandboxEnvironmentConfig["reuseLease"];
+  streamRunLogs?: SandboxEnvironmentConfig["streamRunLogs"];
+};
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { getEnvironmentDriverTraits } from "./environment-driver-traits.js";
 
@@ -248,6 +264,8 @@ export async function resolveEnvironmentExecutionTarget(input: {
   environmentRuntime?: EnvironmentRuntimeService | null;
   /** Pre-verified result of `environmentRuntime.supportsTasks({ lease })` from the caller. */
   supportsTasks?: boolean;
+  /** Secret-free sandbox target config already validated during lease acquisition. */
+  preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
   signal?: AbortSignal;
   // The startup tracer for the provider-exec span. Defaults to the endpoint-
   // gated server tracer, which is a no-op when tracing is off. Tests inject a
@@ -316,12 +334,14 @@ export async function resolveEnvironmentExecutionTarget(input: {
       return null;
     }
 
-    const parsed = await resolveEnvironmentDriverConfigForRuntime(input.db, input.companyId, {
-      id: input.environment.id,
-      driver: input.environment.driver as "sandbox",
-      config: parseObject(input.environment.config),
-    });
-    if (parsed.driver !== "sandbox") {
+    const sandboxConfig: PreResolvedSandboxTargetConfig | null = input.preResolvedSandboxConfig
+      ? input.preResolvedSandboxConfig
+      : await resolveEnvironmentDriverConfigForRuntime(input.db, input.companyId, {
+          id: input.environment.id,
+          driver: input.environment.driver as "sandbox",
+          config: parseObject(input.environment.config),
+        }).then((parsed) => (parsed.driver === "sandbox" ? parsed.config : null));
+    if (!sandboxConfig) {
       return null;
     }
 
@@ -329,7 +349,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       typeof input.leaseMetadata?.remoteCwd === "string" && input.leaseMetadata.remoteCwd.trim().length > 0
         ? input.leaseMetadata.remoteCwd.trim()
         : DEFAULT_SANDBOX_REMOTE_CWD;
-    const timeoutMs = "timeoutMs" in parsed.config ? parsed.config.timeoutMs : null;
+    const timeoutMs = "timeoutMs" in sandboxConfig ? (sandboxConfig.timeoutMs ?? null) : null;
     const shellCommand =
       input.leaseMetadata?.shellCommand === "bash" || input.leaseMetadata?.shellCommand === "sh"
         ? input.leaseMetadata.shellCommand
@@ -337,7 +357,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
 
     // The low-cardinality public provider family. A plugin-backed / operator-
     // defined key maps to `plugin`, so a raw unbounded key never rides a span.
-    const providerFamily = normalizeProviderFamily(parsed.config.provider);
+    const providerFamily = normalizeProviderFamily(sandboxConfig.provider);
     // The endpoint-gated startup tracer (no-op when tracing is off). Tests inject
     // a recording tracer.
     const tracer = input.tracer ?? getStartupTracer();
@@ -419,29 +439,41 @@ export async function resolveEnvironmentExecutionTarget(input: {
     return {
       kind: "remote",
       transport: "sandbox",
-      providerKey: parsed.config.provider,
+      providerKey: sandboxConfig.provider,
       shellCommand,
       remoteCwd,
       enableSandboxDuplexBridge,
       runnerLifecyclePolicy:
-        parsed.config.runnerLifecycleMode === "warm"
+        sandboxConfig.runnerLifecycleMode === "warm"
           ? {
               mode: "warm",
               idleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
-                parsed.config.runnerIdleTimeoutMs,
+                sandboxConfig.runnerIdleTimeoutMs,
                 resolveDefaultPaperclipRunnerIdleTimeoutMs(),
               ),
             }
-          : parsed.config.runnerLifecycleMode === "per_turn"
+          : sandboxConfig.runnerLifecycleMode === "per_turn"
             ? { mode: "per_turn", idleTimeoutMs: null }
             : null,
-      ...(typeof parsed.config.runnerIdleTimeoutMs === "number" ? { runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs } : {}),
-      reusableLeaseConfigured: parsed.config.reuseLease === true,
+      ...(typeof sandboxConfig.runnerIdleTimeoutMs === "number" ? { runnerIdleTimeoutMs: sandboxConfig.runnerIdleTimeoutMs } : {}),
+      reusableLeaseConfigured: sandboxConfig.reuseLease === true,
       sandboxLeaseAcquisition: sandboxLeaseAcquisitionFromMetadata(
         input.lease?.metadata?.sandboxLeaseAcquisition,
         input.lease?.providerLeaseId,
         input.lease?.metadata,
       ),
+      ...(input.lease && input.environmentRuntime ? {
+        inspectRunnerAllocation: () => input.environmentRuntime!.inspectRunLeaseAllocation({
+          environment: input.environment as Environment, lease: input.lease!,
+        }),
+        // Recheck the binding, never a cached provider id or a lease found by box name.
+        readRunnerProviderLeaseId: async () => {
+          const [current] = await input.db.select({ id: environmentLeases.providerLeaseId }).from(environmentLeases)
+            .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, input.lease!.id),
+              eq(environmentLeases.environmentId, input.environment.id!), eq(environmentLeases.status, "active")));
+          return current?.id ?? null;
+        },
+      } : {}),
       // Attach the host duplex observability recorder next to the runner. The bridge
       // binds it to the fixed observability surface. Absent keeps the no-op
       // default, so the surface stays inert on a run with no injected recorder.
@@ -449,12 +481,13 @@ export async function resolveEnvironmentExecutionTarget(input: {
       ...(effectiveCapabilities ? { effectiveCapabilities: Object.freeze({ ...effectiveCapabilities }) } : {}),
       ...(input.environmentRuntime?.getRunnerIngressEndpoint && input.lease
         ? {
-            getRunnerIngressEndpoint: ({ port, path }) =>
+            getRunnerIngressEndpoint: ({ port, path, runId }) =>
               input.environmentRuntime!.getRunnerIngressEndpoint({
                 environment: input.environment as Environment,
                 lease: input.lease!,
                 port,
                 path,
+                ...(runId ? { runId } : {}),
               }),
           }
         : {}),
@@ -464,7 +497,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       // Run-log streaming defaults ON for sandbox environments so agent CLI
       // output reaches the UI mid-run; `streamRunLogs: false` is an explicit
       // opt-out back to batch-at-end delivery.
-      streamRunLogs: parsed.config.streamRunLogs !== false,
+      streamRunLogs: sandboxConfig.streamRunLogs !== false,
       // Interactive ACP output streaming is decided downstream from the effective
       // capability snapshot alone: the process session bridge streams only when
       // the provider keeps persistent process sessions and runs independent
@@ -746,5 +779,11 @@ export async function resolveEnvironmentExecutionTarget(input: {
 export async function resolveEnvironmentExecutionTransport(
   input: Parameters<typeof resolveEnvironmentExecutionTarget>[0],
 ): Promise<Record<string, unknown> | null> {
+  // `adapterExecutionTargetToRemoteSpec` only produces a remote spec for SSH
+  // targets. Non-SSH drivers always return null, so skip redundant sandbox
+  // config and secret resolution during lease acquisition.
+  if (input.environment.driver !== "ssh") {
+    return null;
+  }
   return adapterExecutionTargetToRemoteSpec(await resolveEnvironmentExecutionTarget(input)) as Record<string, unknown> | null;
 }

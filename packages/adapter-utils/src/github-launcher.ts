@@ -93,6 +93,9 @@ async function main() {
   let env = { ...process.env };
   const anonymousLauncher = ${anonymousLauncher ? 'true' : 'false'};
   let brokerAnonymous = false;
+  // True while the task's broker file is there with no usable broker: its GitHub
+  // session failed (a bridge that did not start, or a transport not yet checked).
+  let brokerWithheld = false;
 ${options.brokerFile ? String.raw`
   delete env.PAPERCLIP_API_URL;
   delete env.PAPERCLIP_API_KEY;
@@ -105,15 +108,17 @@ ${options.brokerFile ? String.raw`
     let broker;
     try { broker = JSON.parse(fs.readFileSync(path.join(directory, 'broker.json'), 'utf8')); }
     catch (error) {
-      if (error && error.code === 'ENOENT') { brokerAnonymous = false; return 'absent'; }
+      if (error && error.code === 'ENOENT') { brokerAnonymous = false; brokerWithheld = false; return 'absent'; }
       return 'unreadable';
     }
     // A failed replacement bridge publishes empty values without anonymous: true.
     if (!broker || typeof broker.url !== 'string' || typeof broker.token !== 'string' || !broker.url || !broker.token) {
       brokerAnonymous = Boolean(broker && broker.anonymous === true);
+      brokerWithheld = !brokerAnonymous;
       return 'absent';
     }
     brokerAnonymous = false;
+    brokerWithheld = false;
     env.PAPERCLIP_GITHUB_BROKER_URL = broker.url;
     env.PAPERCLIP_GITHUB_BROKER_TOKEN = broker.token;
     return 'present';
@@ -124,6 +129,10 @@ ${options.brokerFile ? String.raw`
 `}
   const diagnostic = (code) => process.stderr.write('Paperclip: GitHub ' + code + '; continuing without managed credentials.\n');
   let connected = false;
+  // Set when the broker was asked and failed, not when it refused or has no identity.
+  let brokerFault = '';
+  let gitCommand;
+  let gitOperationMode = false;
   let localOperation = false;
   let closeAskpass = () => {};
   let credentialInput;
@@ -178,6 +187,11 @@ ${options.brokerFile ? String.raw`
       if (gitValueOptions.some(option => arg.startsWith(option + '=')) || gitFlagOptions.includes(arg)) continue;
       break;
     }
+    if (program === 'git') gitCommand = args[commandIndex];
+    // Only the mode itself, as the command's sole argument, ends or shows an operation
+    // in progress; the same text as a message, a path or an option's value does not.
+    const modeArgs = program === 'git' ? args.slice(commandIndex + 1) : [];
+    gitOperationMode = modeArgs.length === 1 && (['--abort', '--quit', '--show-current-patch'].includes(modeArgs[0]) || modeArgs[0].startsWith('--show-current-patch='));
     const credentialFill = program === 'git' && args[commandIndex] === 'credential' && args[commandIndex + 1] === 'fill';
     let credentialRepository;
     if (credentialFill) {
@@ -577,7 +591,15 @@ ${options.brokerFile ? String.raw`
         }
       }
       if (!response.ok) {
-        diagnostic(response.status === 401 || response.status === 403 ? 'capability_rejected' : 'broker_response_unavailable');
+        // Name the status and the answer's own short error, so the layer that
+        // answered can be told apart (the box gateway, the host bridge, the session).
+        const answer = await response.text().catch(() => '');
+        let reason = '';
+        try { const parsed = JSON.parse(answer); if (parsed && typeof parsed.error === 'string') reason = parsed.error; } catch {}
+        reason = reason.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 200);
+        const status = 'HTTP ' + response.status + (reason ? ': ' + reason : '');
+        if (response.status === 401 || response.status === 403) diagnostic('capability_rejected (' + status + ')');
+        else { brokerFault = 'broker_response_unavailable (' + status + ')'; diagnostic(brokerFault); }
       } else {
       if (result.status === 'unavailable') {
         const reason = typeof result.reason === 'string'
@@ -593,9 +615,21 @@ ${options.brokerFile ? String.raw`
         }
       }
       }
-    } else if (askBroker) { diagnostic('capability_missing'); }
-    } catch { diagnostic('broker_transport_unavailable'); }
+    } else if (askBroker) {
+      diagnostic('capability_missing');
+      if (brokerWithheld) brokerFault = 'capability_missing: the GitHub session has no working broker';
+    }
+    } catch { brokerFault = 'broker_transport_unavailable'; diagnostic(brokerFault); }
   }
+  // A command that writes commits would take the fallback author in silence
+  // while the broker fails. Withhold that fallback for it: Git itself then refuses
+  // only a commit that needs an identity the command or repository does not name,
+  // and a fast-forward, an abort or a commit with a configured author still runs.
+  // Ending or showing an operation in progress writes no commit, but git am checks
+  // the committer even to abort, so those keep the fallback.
+  const identityWithheld = Boolean(brokerFault) && !askpassPrompt && ['commit', 'merge', 'cherry-pick', 'revert', 'rebase', 'am', 'pull'].includes(gitCommand)
+    && !gitOperationMode;
+  if (identityWithheld) env.GIT_CONFIG_GLOBAL = '/dev/null';
   if (askpassPrompt) {
     // Without an answer, Git fails as it did before.
     const token = connected ? env.PAPERCLIP_GIT_TOKEN : '';
@@ -628,7 +662,14 @@ ${options.brokerFile ? String.raw`
   }
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
   child.once('error', () => { process.stderr.write('Paperclip: GitHub command could not start.\n'); process.exitCode = 1; });
-  child.once('exit', (code, signal) => { closeAskpass(); process.exitCode = code === null ? 128 : code; });
+  child.once('exit', (code, signal) => {
+    closeAskpass();
+    if (identityWithheld && code !== 0) {
+      process.stderr.write('Paperclip: the GitHub broker gave no identity (' + brokerFault + '), so this git ' + gitCommand +
+        ' had no fallback author. If Git asked for an identity above, run it again in a moment.\n');
+    }
+    process.exitCode = code === null ? 128 : code;
+  });
 }
 main().catch(() => { process.stderr.write('Paperclip: GitHub launcher_setup_failed.\n'); process.exitCode = 1; });
 `;

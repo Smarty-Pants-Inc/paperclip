@@ -10,6 +10,7 @@ import {
   Puzzle,
   Shield,
   SlidersHorizontal,
+  Unplug,
   Upload,
   UserRoundPen,
   Users,
@@ -121,6 +122,7 @@ export function CompanySettingsSidebar() {
             />
           )}
           <SidebarNavItem to="/company/settings/connections" label="Connections" icon={Link2} end />
+          <SidebarNavItem to="/apps" label="Connect apps" icon={Unplug} />
           {showPage("instance.access") && (
             <SidebarNavItem
               to={`${INSTANCE_SETTINGS_PATH_PREFIX}/access`}

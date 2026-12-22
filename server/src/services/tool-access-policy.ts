@@ -18,6 +18,7 @@ import {
   toolInvocations,
   toolMcpGateways,
   toolMcpGatewayTokens,
+  toolApplications,
   toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
@@ -51,6 +52,7 @@ import {
   isConnectionAccessProfile,
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
+import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
@@ -99,6 +101,7 @@ export type ToolAccessContext = {
   providerType: string | null;
   connectionTransport: string | null;
   agentAccessConfigured: boolean;
+  lowTrust?: boolean;
   applicationKey: string | null;
   upstreamToolName: string | null;
   toolName: string;
@@ -230,7 +233,7 @@ type DecisionCacheState = {
   lastEnabledPolicies: PolicySelectorIndex<EnabledToolPolicy> | undefined;
   lastAgentCompanyId: string | null;
   lastAgentLookupId: string | null;
-  lastAgentRows: Array<{ id: string }> | undefined;
+  lastAgentRows: Array<{ id: string; lowTrust: boolean }> | undefined;
   lastRunId: string | null;
   lastRunRows: Array<{
     companyId: string;
@@ -382,7 +385,7 @@ export function createToolAccessDecisionCache(): ToolAccessDecisionCache {
  * for that id; an existing entry is never replaced.
  */
 export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows: {
-  agent?: { companyId: string; agentId: string };
+  agent?: { companyId: string; agentId: string; lowTrust: boolean };
   run?: { id: string; companyId: string; agentId: string; issueId: string | null; projectId: string | null; routineId: string | null };
   issue?: { id: string; companyId: string; projectId: string | null };
   project?: { id: string; companyId: string };
@@ -424,7 +427,7 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
       cacheState?.resolved.set(key, value);
     }
   };
-  if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId }]);
+  if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId, lowTrust: rows.agent.lowTrust }]);
   if (rows.run) {
     const { id, ...run } = rows.run;
     seed(`run:${id}`, [run]);
@@ -1025,6 +1028,29 @@ export function indexEnabledToolPolicies(
     policies.map((policy) => ({ policy, selector: compilePolicySelector(policy.selectors), conditions: policyConditions(policy) })),
     (entry) => entry.selector,
   );
+}
+
+function policyNamesAgentById(policy: Pick<typeof toolPolicies.$inferSelect, "selectors" | "conditions">, agentId: string): boolean {
+  const names = (value: unknown) => {
+    if (!isRecord(value)) return false;
+    const single = typeof value.agentId === "string" ? value.agentId : null;
+    const many = listValues(value.agentIds);
+    return single === agentId || many.includes(agentId);
+  };
+  if (names(policy.selectors)) return true;
+  const conditions = isRecord(policy.conditions) ? policy.conditions : null;
+  return Boolean(conditions && names(conditions.actor));
+}
+
+function lowTrustBlocksCompanyWideTool(
+  ctx: ToolAccessContext,
+  boundary: ConnectionAccessBoundary | null,
+): boolean {
+  return Boolean(ctx.agentId)
+    && ctx.lowTrust === true
+    && Boolean(ctx.connectionId)
+    && Boolean(boundary?.companyWideInstalled)
+    && !boundary?.agentTargetInstalled;
 }
 
 export type EnabledToolPolicyMatch =
@@ -1871,24 +1897,38 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   > {
     const redaction = summarizeAndRedact(input.request.arguments ?? {});
     let agentId = input.actor.agentId ?? (input.actor.actorType === "agent" ? input.actor.actorId : null);
+    let lowTrust = false;
     let heartbeatRunId = input.runContext?.heartbeatRunId ?? null;
     let issueId = input.runContext?.issueId ?? null;
     let projectId = input.runContext?.projectId ?? null;
     let routineId = input.runContext?.routineId ?? null;
     const gatewayId = input.runContext?.gatewayId ?? null;
 
-    if (input.actor.actorType === "agent") {
-      const lookupAgentId = agentId ?? "";
-      let agentRows: Array<{ id: string }>;
+    // An agent actor must exist. A non-agent actor with a bound agent id (for
+    // example a board-issued named-gateway client) stays that actor, and the
+    // bound agent is read only to classify low trust.
+    const lookupAgentId = input.actor.actorType === "agent"
+      ? (agentId ?? "")
+      : (input.actor.agentId ?? null);
+    if (lookupAgentId) {
+      let agentRows: Array<{ id: string; lowTrust: boolean }>;
       if (cacheState && cacheState.lastAgentCompanyId === input.companyId && cacheState.lastAgentLookupId === lookupAgentId && cacheState.lastAgentRows !== undefined) {
         agentRows = cacheState.lastAgentRows;
       } else {
         const agentKey = `agent:${input.companyId}:${lookupAgentId}`;
-        const cachedAgent = cacheState?.resolved.get(agentKey) as Array<{ id: string }> | undefined;
+        const cachedAgent = cacheState?.resolved.get(agentKey) as Array<{ id: string; lowTrust: boolean }> | undefined;
         agentRows = cachedAgent !== undefined
           ? cachedAgent
-          : await cachedRead(cache, cacheState, agentKey, async () =>
-              db.select({ id: agents.id }).from(agents).where(and(eq(agents.id, lookupAgentId), eq(agents.companyId, input.companyId))));
+          : await cachedRead(cache, cacheState, agentKey, async () => {
+              const rows = await db.select({
+                id: agents.id,
+                permissions: agents.permissions,
+              }).from(agents).where(and(eq(agents.id, lookupAgentId), eq(agents.companyId, input.companyId)));
+              return rows.map((row) => ({
+                id: row.id,
+                lowTrust: agentPermissionsAreLowTrust(input.companyId, row.permissions),
+              }));
+            });
         if (cacheState) {
           cacheState.lastAgentCompanyId = input.companyId;
           cacheState.lastAgentLookupId = lookupAgentId;
@@ -1896,10 +1936,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         }
       }
       const [agent] = agentRows;
-      if (!agent) {
-        return { ok: false, redaction, decision: decision("deny", "deny_missing_agent", "Authenticated agent was not found in the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
+      if (input.actor.actorType === "agent") {
+        if (!agent) {
+          return { ok: false, redaction, decision: decision("deny", "deny_missing_agent", "Authenticated agent was not found in the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
+        }
+        agentId = agent.id;
       }
-      agentId = agent.id;
+      lowTrust = agent?.lowTrust === true;
     }
 
     const originatingAgentId = input.runContext?.originatingAgentId;
@@ -2236,6 +2279,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         providerType,
         connectionTransport,
         agentAccessConfigured,
+        lowTrust,
         applicationKey,
         upstreamToolName,
         toolName: input.request.toolName,
@@ -2308,6 +2352,25 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           eq(toolProfileBindings.companyId, ctx.companyId),
           or(...targetConditions),
         )));
+  }
+
+  // Fork: whether a connection-intent grant still stands: its own profile is active, bound to the agent and permits the
+  // tool. Read by itself and not from the effective profiles: a run's own gateway serves only the run's assignment
+  // profile, so there the grant's profile is never among them.
+  async function intentGrantStands(
+    ctx: ToolAccessContext, connectionId: string, agentId: string,
+    cache?: ToolAccessDecisionCache, cacheState?: DecisionCacheState,
+  ): Promise<boolean> {
+    const origin = (await loadProfileBindingsWithProfiles(ctx, cache, cacheState)).find(({ binding, profile }) =>
+      binding.targetType === "agent" && binding.targetId === agentId && profile.status === "active"
+      && profile.profileKey === `connection-intent:${connectionId}:${agentId}` && isConnectionAccessProfile(profile, connectionId),
+    )?.profile;
+    if (!origin) return false;
+    const entries = await cachedRead(cache, cacheState, `intent-profile-entries:${ctx.companyId}:${origin.id}`, () =>
+      db.select().from(toolProfileEntries).where(and(
+        eq(toolProfileEntries.companyId, ctx.companyId), eq(toolProfileEntries.profileId, origin.id),
+      )));
+    return profilePermitsTool(origin, entries, ctx);
   }
 
   function loadEnabledPoliciesForCompany(
@@ -2547,12 +2610,19 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return pending;
   }
 
+  function needsAgentConnectionBoundary(ctx: ToolAccessContext): boolean {
+    // An agent actor always evaluates its install boundary. A non-agent actor
+    // with a bound agent reads it only to classify low trust (for example a
+    // board-issued named-gateway client), leaving standard clients unchanged.
+    return ctx.actorType === "agent" || (ctx.lowTrust === true && Boolean(ctx.agentId));
+  }
+
   async function connectionAccessBoundary(
     ctx: ToolAccessContext,
     cache?: ToolAccessDecisionCache,
     cacheState?: DecisionCacheState,
   ): Promise<ConnectionAccessBoundary | null> {
-    if (ctx.actorType !== "agent" || !ctx.connectionId) return null;
+    if (!needsAgentConnectionBoundary(ctx) || !ctx.connectionId) return null;
     const connectionId = ctx.connectionId;
     const boundaryKey = `connection-access-boundary:${ctx.companyId}:${ctx.agentId ?? "none"}:${connectionId}`;
     const cachedBoundary = cacheState?.resolved.get(boundaryKey) as ConnectionAccessBoundary | null | undefined;
@@ -2867,7 +2937,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
     if (input.consumeRateLimit === true) consumedRateAdmissions.push(...(admittedRates ?? []));
     let connectionBoundary: ConnectionAccessBoundary | null;
-    if (ctx.actorType !== "agent" || !ctx.connectionId) {
+    if (!needsAgentConnectionBoundary(ctx) || !ctx.connectionId) {
       connectionBoundary = null;
     } else if (
       cacheState
@@ -2979,8 +3049,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       );
     }
     const matchingPolicies = policyMatch.matching;
+    const lowTrustCompanyWide = lowTrustBlocksCompanyWideTool(ctx, connectionBoundary);
     if (matchingPolicies.length > 0) {
       const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
+      // For a low-trust agent, an approval policy that does not name it cannot admit a company-wide tool by itself,
+      // but it still governs: a later allow or trust rule that names the agent leads to approval, never to execution.
+      let lowTrustPendingApproval: { policy: (typeof matchingPolicies)[number]["policy"]; policyExplanation: Record<string, unknown> } | null = null;
+      const approvalBeforeNamedAllow = () => lowTrustPendingApproval
+        ? requireApproval(ctx, "requires_approval_policy", lowTrustPendingApproval.policy.description ?? "Tool access requires approval.",
+          effectiveProfileIds, [lowTrustPendingApproval.policy.id],
+          { redactionPlan: redaction.redactionPlan, policyExplanation: lowTrustPendingApproval.policyExplanation })
+        : null;
       for (const { policy, conditionEvaluation } of matchingPolicies) {
         const policyExplanation = {
           policyId: policy.id,
@@ -3029,6 +3108,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           continue;
         }
         if (policy.policyType === "trust_rule") {
+          if (lowTrustCompanyWide) {
+            if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+            if (!policyNamesAgentById(policy, ctx.agentId!)) continue;
+          }
           if (blockedByConnectionInstall) continue;
           const rule = trustRuleConfig(policy);
           if (!rule || !trustRuleIsActive(policy)) continue;
@@ -3045,12 +3128,17 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
+          const pendingTrustApproval = lowTrustCompanyWide ? approvalBeforeNamedAllow() : null;
+          if (pendingTrustApproval) return pendingTrustApproval;
           if (input.consumeRateLimit === true && !options.admittedInvocationId) {
             await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
           }
           return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "require_approval") {
+          if (lowTrustCompanyWide && explicitBlock) {
+            return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+          }
           const source = policy.config?.source;
           if (source === "app_gallery_finish" && !permittedByProfile) continue;
           if (source === "connection_intent") {
@@ -3076,12 +3164,40 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           if (policy.config?.source === "connection_intent" && explicitBlock) {
             return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
           }
+          if (lowTrustCompanyWide && !policyNamesAgentById(policy, ctx.agentId!)) {
+            lowTrustPendingApproval ??= { policy, policyExplanation };
+            continue;
+          }
           return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
+          // Fork: a named intent allow needs its own active, permitting profile and agent binding, and the profile
+          // this session serves must permit the tool too.
+          // Old orphan rows must fall through to later policies, not grant access or suppress approval.
+          if (policy.config?.source === "connection_intent") {
+            const { connectionId, agentId } = policy.config;
+            if (!ctx.connectionId || connectionId !== ctx.connectionId || !ctx.agentId || agentId !== ctx.agentId) continue;
+            if (!permittedByProfile || !await intentGrantStands(ctx, ctx.connectionId, ctx.agentId, cache, cacheState)) continue;
+          }
+          if (lowTrustCompanyWide) {
+            if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
+            if (!policyNamesAgentById(policy, ctx.agentId!)) continue;
+            const pendingAllowApproval = approvalBeforeNamedAllow();
+            if (pendingAllowApproval) return pendingAllowApproval;
+          }
           return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
       }
+    }
+    if (lowTrustCompanyWide) {
+      return decision(
+        "deny",
+        "low_trust_default_deny",
+        "Low-trust agents cannot use company-wide installed tools unless an enabled policy naming the agent by id allows them.",
+        effectiveProfileIds,
+        [],
+        { redactionPlan: redaction.redactionPlan },
+      );
     }
     const governedByConnectionProfile = ctx.actorType === "agent" && !!ctx.connectionId && (
       Boolean(connectionBoundary?.requiresInstall || connectionBoundary?.hasManagedProfile)
@@ -3788,6 +3904,117 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return updated;
   }
 
+  async function lowTrustConnectionContextAllowed(input: {
+    companyId: string;
+    agentId: string | null;
+    connectionId: string;
+    applicationId?: string | null;
+    applicationKey?: string | null;
+    providerType?: string | null;
+    connectionTransport?: string | null;
+    heartbeatRunId?: string | null;
+    issueId?: string | null;
+    projectId?: string | null;
+    gatewayId?: string | null;
+  }): Promise<boolean> {
+    if (!input.agentId) return true;
+    const boundaries = await readConnectionAccessBoundaries(db, {
+      companyId: input.companyId,
+      agentId: input.agentId,
+      connectionIds: [input.connectionId],
+      knownConnections: new Map([[input.connectionId, {
+        transport: input.connectionTransport ?? null,
+        agentAccessConfigured: false,
+      }]]),
+    });
+    const boundary = boundaries.get(input.connectionId) ?? null;
+    // Context reads (resources and prompts) have no profile/grant fallback: an
+    // agent-bound connection that requires an install the agent lacks is hidden.
+    if (boundary?.requiresInstall && !boundary.installedForAgent) return false;
+    const [agent] = await db
+      .select({ permissions: agents.permissions })
+      .from(agents)
+      .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
+      .limit(1);
+    if (!agent) return false;
+    if (!agentPermissionsAreLowTrust(input.companyId, agent.permissions)) return true;
+    if (!lowTrustBlocksCompanyWideTool({
+      companyId: input.companyId,
+      actorType: "agent",
+      actorId: input.agentId,
+      agentId: input.agentId,
+      heartbeatRunId: input.heartbeatRunId ?? null,
+      issueId: input.issueId ?? null,
+      projectId: input.projectId ?? null,
+      routineId: null,
+      gatewayId: input.gatewayId ?? null,
+      applicationId: input.applicationId ?? null,
+      connectionId: input.connectionId,
+      catalogEntryId: null,
+      catalogStatus: null,
+      catalogVersionHash: null,
+      catalogSchemaHash: null,
+      providerType: input.providerType ?? null,
+      connectionTransport: input.connectionTransport ?? null,
+      agentAccessConfigured: false,
+      lowTrust: true,
+      applicationKey: input.applicationKey ?? null,
+      upstreamToolName: null,
+      toolName: "",
+      riskLevel: null,
+      argumentsHash: "",
+      arguments: {},
+    }, boundary)) return true;
+    const policies = await db
+      .select()
+      .from(toolPolicies)
+      .where(and(eq(toolPolicies.companyId, input.companyId), eq(toolPolicies.enabled, true)))
+      .orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt));
+    // An application block names the application by key, so read it when the caller did not pass it.
+    const applicationKey = input.applicationKey ?? (input.applicationId
+      ? (await db.select({ applicationKey: toolApplications.applicationKey }).from(toolApplications)
+        .where(and(eq(toolApplications.id, input.applicationId), eq(toolApplications.companyId, input.companyId)))
+        .limit(1))[0]?.applicationKey ?? null
+      : null);
+    const ctx: ToolAccessContext = {
+      companyId: input.companyId,
+      actorType: "agent",
+      actorId: input.agentId,
+      agentId: input.agentId,
+      heartbeatRunId: input.heartbeatRunId ?? null,
+      issueId: input.issueId ?? null,
+      projectId: input.projectId ?? null,
+      routineId: null,
+      gatewayId: input.gatewayId ?? null,
+      applicationId: input.applicationId ?? null,
+      connectionId: input.connectionId,
+      catalogEntryId: null,
+      catalogStatus: null,
+      catalogVersionHash: null,
+      catalogSchemaHash: null,
+      providerType: input.providerType ?? null,
+      connectionTransport: input.connectionTransport ?? null,
+      agentAccessConfigured: false,
+      lowTrust: true,
+      applicationKey,
+      upstreamToolName: null,
+      toolName: "",
+      riskLevel: null,
+      argumentsHash: "",
+      arguments: {},
+    };
+    const match = matchEnabledToolPolicies(indexEnabledToolPolicies(policies), ctx);
+    if ("unsupportedConditions" in match) return false;
+    if (match.matching.some(({ policy }) => policy.policyType === "block")) return false;
+    // In priority order, as tool calls are decided. Resources and prompts have no approval step, so a connection an
+    // approval governs ahead of the naming allow stays hidden.
+    for (const { policy } of match.matching) {
+      if (policy.policyType === "require_approval") return false;
+      if (policy.policyType === "allow" && policyNamesAgentById(policy, input.agentId!)) return true;
+    }
+    return false;
+  }
+
   async function prefetchForListing(
     input: {
       companyId: string;
@@ -4015,6 +4242,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
   return {
     decide,
+    lowTrustConnectionContextAllowed,
     prefetchForListing,
     prefetchEvaluationContext,
     admitInvocation,
