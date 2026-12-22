@@ -49,7 +49,9 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
 
   realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy", "rollback", "stale metadata", "active owner", "claimed stop", "prior keep", "failed", "expired", "other task",
     "held files", "owner ends", "keep during cleanup", "turn after save", "turn after the run's end", "no save", "lease taken, saved", "lease taken, unsaved", "run back, saved", "run back, unsaved",
-    "two servers", "in use at the last moment, saved", "in use at the last moment, unsaved"] as const)("next message: %s", async mode => {
+    "two servers", "in use at the last moment, saved", "in use at the last moment, unsaved",
+    "taken over, never started, unsaved", "taken over, never started, saved", "taken over, never started, not replaced",
+    "taken over twice, never started, unsaved", "taken over twice, never started, not replaced"] as const)("next message: %s", async mode => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const db = createDb(fixture.current.temporary.connectionString);
     const svc = environmentService(db);
@@ -106,7 +108,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
       } finally { await initial.transport.close(); }
     }
     let thread: Awaited<ReturnType<typeof start>>;
-    const old = await next();
+    let old = await next();
     await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
       sourceOperationId: randomUUID(), sourceRunId: old.heartbeatRunId, generation: 1, epoch: 1, status: "committed" });
     let living = old;
@@ -120,7 +122,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
       await mkdir(join(backupRoot, "codex-home"), { recursive: true });
       await writeFile(join(backupRoot, "runner", "runner-state.json"), "{}");
       // A replaced box is destroyed only when its session was saved after the last turn. Then nothing is lost with it.
-      const saved = ["destroy", "held files", "owner ends", "keep during cleanup", "failed", "lease taken, saved", "run back, saved", "two servers", "in use at the last moment, saved"].includes(mode);
+      const saved = ["destroy", "held files", "owner ends", "keep during cleanup", "failed", "lease taken, saved", "run back, saved", "two servers", "in use at the last moment, saved", "taken over, never started, saved"].includes(mode);
       if (mode === "turn after save") {
         // The session was saved while its run went on. The run's next turn is only in the box.
         await db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
@@ -138,6 +140,26 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
       await writeFile(manifestPath, JSON.stringify(backup));
       const stamp = createNativeHarnessBackupStamp({ manifestPath, sessionScopeId, authorizedProviderLeaseId: old.providerLeaseId!,
         normalizedSessionId, runnerInstanceId, completedAt });
+      if (mode.startsWith("taken over")) {
+        // The first run's turn is in the box. Then one run, or two, take the box over and end before their Runner starts.
+        await svc.updateLeaseMetadata(old.id, { ...old.metadata, nativeHarnessBackup: stamp });
+        for (let taken = 0; taken < (mode.startsWith("taken over twice") ? 2 : 1); taken += 1) {
+          await svc.releaseLease(old.id, "retained");
+          const before = old;
+          old = await next();
+          expect(old).toMatchObject({ providerLeaseId: before.providerLeaseId, metadata: { nativeHarnessBackup: stamp } });
+          expect(old.id).not.toBe(before.id);
+          await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(Date.now() + 5_000) }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
+        }
+        if (mode.endsWith("never started, not replaced")) {
+          // Its failure takes the box down, without any replacement.
+          await runtime.destroyRunLease({ environment: environment as unknown as Environment, lease: (await svc.getLeaseById(old.id))! });
+          for (let sweep = 0; sweep < 3; sweep += 1) await heartbeat.sweepPendingCleanupLeases();
+          const { state, destroyCalls } = JSON.parse(await readFile(join(runtimeRoot, `${old.providerLeaseId}.json`), "utf8")) as Record<string, unknown>;
+          expect({ state, destroyCalls }).toEqual({ state: "stopped", destroyCalls: 0 });
+          return;
+        }
+      }
       await svc.updateLeaseMetadata(old.id, { ...old.metadata, nativeHarnessBackup: stamp,
         [REPLACE_BEFORE_REUSE_KEY]: { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: old.heartbeatRunId,
           predecessorRunId: old.heartbeatRunId, recordedAt: new Date().toISOString() } });
@@ -291,7 +313,13 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
         const { state, destroyCalls } = JSON.parse(await readFile(join(runtimeRoot, `${old.providerLeaseId}.json`), "utf8")) as Record<string, unknown>;
         return { state, destroyCalls };
       };
-      if (mode.startsWith("turn after") || mode === "no save") {
+      if (mode === "taken over, never started, saved") {
+        // The save is newer than all the work in the box: nothing is lost with it.
+        await heartbeat.sweepPendingCleanupLeases();
+        expect(await box()).toEqual({ state: "destroyed", destroyCalls: 1 });
+        return;
+      }
+      if (mode.startsWith("turn after") || mode === "no save" || mode.endsWith("never started, unsaved")) {
         for (let sweep = 0; sweep < 3; sweep += 1) await heartbeat.sweepPendingCleanupLeases();
         // Stopped, with its disk: a stop can be taken back. It does not run on, and it is not tried for ever.
         expect(await box()).toEqual({ state: "stopped", destroyCalls: 0 });
@@ -362,10 +390,15 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
         let release: () => Promise<unknown>;
         if (mode.startsWith("lease taken")) {
           const runId = randomUUID();
-          await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, invocationSource: "automation", status: "running", startedAt: new Date() });
+          await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
+            invocationSource: "automation", status: "running", startedAt: new Date() });
           const other = await svc.acquireLease({ companyId, environmentId, executionWorkspaceId: workspaceId, issueId, heartbeatRunId: runId,
             leasePolicy: "reuse_by_environment", provider: driverKey, providerLeaseId: old.providerLeaseId, metadata: { agentId } });
-          release = () => svc.releaseLease(other.id, "released", { cleanupStatus: "success" });
+          // It ends before its Runner starts, so the save still covers all the work in the box.
+          release = async () => {
+            await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+            await svc.releaseLease(other.id, "released", { cleanupStatus: "success" });
+          };
         } else {
           await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
           release = () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(Date.now() - 1_000) }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));

@@ -324,7 +324,7 @@ export {
 import { ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT } from "./environment-driver-traits.js";
 import { WARM_SANDBOX_IDLE_TIMEOUT_KEY, warmSandboxWindowMetadata } from "./warm-sandbox-expiry.js";
 import { reusableSandboxRetired } from "./reusable-sandbox-kept-marker.js";
-import { replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
+import { lastRunnerStartInSandbox, replacedSandboxInUseSql, replacedSandboxUnsaved, whileReplacedSandboxUnused } from "./replaced-sandbox-cleanup.js";
 
 /**
  * The one general capability classifier. It resolves each of the eight effective
@@ -4775,7 +4775,9 @@ async function runStopRequested(db: Db, runId: string): Promise<boolean> {
  * a check for sessions without a newer backup still finds it.
  */
 export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
-  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">): Promise<boolean> {
+  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">,
+  // Fork: also ask about the runs that held the sandbox before this lease. Only for a destroy: the expiry waits for a save.
+  options: { earlierRuns?: boolean } = {}): Promise<boolean> {
   const window = lease.metadata?.[WARM_SANDBOX_IDLE_TIMEOUT_KEY];
   if (lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local" || typeof window !== "number" || window <= 0) return false;
@@ -4785,10 +4787,15 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
   // The provider confirmed the sandbox is gone: there is nothing left to keep.
   const termination = lease.metadata?.remoteExecutionTermination;
   if (isRecord(termination) && termination.state === "destroyed") return false;
-  if (await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) return false;
+  let startedAt: Date | null = run.startedAt;
+  if (await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) {
+    // Fork: this run did nothing in the sandbox. The last one before it that did can have left its last turn there.
+    startedAt = options.earlierRuns ? await lastRunnerStartInSandbox(db, lease) : null;
+    if (!startedAt) return false;
+  }
   const stamp = lease.metadata?.nativeHarnessBackup;
   const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
-  return !(Number.isFinite(completedAt) && completedAt >= run.startedAt.getTime());
+  return !(Number.isFinite(completedAt) && completedAt >= startedAt.getTime());
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,
@@ -4798,7 +4805,7 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
   // Fork: a replaced sandbox is kept, stopped, also when its last save is older than its last turn.
-  if (!row || !(await warmSessionBackupOwed(db, row) || await replacedSandboxUnsaved(db, row))) return false;
+  if (!row || !(await warmSessionBackupOwed(db, row, { earlierRuns: true }) || await replacedSandboxUnsaved(db, row))) return false;
   // The stop is written only while the run holding the lease is not live again,
   // in the same statement, as the destroy claim checks it.
   const runNotLive = sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}

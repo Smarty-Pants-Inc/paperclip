@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, withDedicatedDbConnection, type Db } from "@paperclipai/db";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY } from "./remote-workspace-abandoned-files-hold.js";
@@ -93,26 +93,50 @@ export async function handBackReplacedSandboxInUse(db: Db, lease: { id: string; 
   return back.length > 0;
 }
 
+/** Every run that held this very sandbox under a lease, the latest first. Each run that takes a sandbox over has its own row. */
+async function runsThatHeldSandbox(db: Db, lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "provider" | "providerLeaseId">) {
+  const rows = await db.select({ id: heartbeatRuns.id, startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt, runtimeMode: heartbeatRuns.runtimeMode })
+    .from(environmentLeases).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, environmentLeases.heartbeatRunId), eq(heartbeatRuns.companyId, environmentLeases.companyId)))
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.provider, lease.provider!),
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId!)))
+    .orderBy(desc(environmentLeases.acquiredAt), desc(environmentLeases.id));
+  return [...new Map(rows.map(run => [run.id, run])).values()];
+}
+
+/** The start of the last native run that started a runner in this sandbox. A run that never did has no work in it, but the runs before it can. */
+export async function lastRunnerStartInSandbox(db: Db, lease: Parameters<typeof runsThatHeldSandbox>[1]): Promise<Date | null> {
+  for (const run of await runsThatHeldSandbox(db, lease)) {
+    if (run.runtimeMode === "native" && run.startedAt && !(await nativeRunNeverLaunchedRunner(db, run.id, lease.companyId))) return run.startedAt;
+  }
+  return null;
+}
+
 /**
- * Whether a replaced sandbox can hold the only copy of its run's last turn. Its session counts as saved only when the
- * verified save of this very sandbox was made after the run ended and after the last turn it recorded. A save from the
- * middle of a run says nothing about the turns that followed. Such a sandbox is stopped and keeps its disk; it is never
- * destroyed by itself. A run that never started a runner left nothing in it.
+ * Whether a replaced sandbox can hold the only copy of a run's last turn. Its session counts as saved only when the
+ * verified save of this very sandbox was made after the end of every run that worked in it, and after the last turn
+ * these recorded. A save from the middle of a run says nothing about the turns that followed, and the lease's own run
+ * can have ended before it did anything in a sandbox that others used for days. Such a sandbox is stopped and keeps its
+ * disk; it is never destroyed by itself. A run that never started a runner left nothing in it.
  */
 export async function replacedSandboxUnsaved(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
   "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId" | "metadata">): Promise<boolean> {
   if (!reusableSandboxRetired({ metadata: lease.metadata ?? {} }) || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local") return false;
   if ((lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return false;
-  const [run] = await db.select({ finishedAt: heartbeatRuns.finishedAt, runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
-  if (!run || (run.runtimeMode === "native" && await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId))) return false;
   const savedAt = Date.parse(readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, lease.providerLeaseId)?.completedAt ?? "");
-  if (!Number.isFinite(savedAt) || !run.finishedAt || savedAt < run.finishedAt.getTime()) return true;
-  const [turn] = await db.select({ at: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, lease.companyId), eq(heartbeatRunEvents.runId, lease.heartbeatRunId),
-    inArray(heartbeatRunEvents.eventType, PROVIDER_TURN_EVENT_TYPES))).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  return Boolean(turn && savedAt < turn.at.getTime());
+  const runs = await runsThatHeldSandbox(db, lease);
+  for (const run of runs) {
+    if (Number.isFinite(savedAt) && run.finishedAt && savedAt >= run.finishedAt.getTime()) continue;
+    if (run.runtimeMode !== "native" || !(await nativeRunNeverLaunchedRunner(db, run.id, lease.companyId))) return true;
+  }
+  if (!runs.length || !Number.isFinite(savedAt)) return false;
+  // The last turn that each of them recorded, whatever its saved end says.
+  const [later] = await db.execute(sql`select 1 from unnest(${sql.param(runs.map(run => run.id))}::uuid[]) held(run_id)
+    cross join lateral (select turn.created_at from ${heartbeatRunEvents} turn where turn.company_id = ${lease.companyId}::uuid
+      and turn.run_id = held.run_id and turn.event_type = any(${sql.param(PROVIDER_TURN_EVENT_TYPES)}::text[])
+      order by turn.seq desc limit 1) last_turn
+    where date_trunc('milliseconds', last_turn.created_at) > ${new Date(savedAt).toISOString()}::timestamptz limit 1`);
+  return Boolean(later);
 }
 
 /** When the cleanup next looks for replaced sandboxes: now, or after `waitMs` while their own runs are still live. */
