@@ -69,22 +69,28 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
 
     // What the page shows when the browser brings it back, in the order it happens, told by the page itself. It also tells
     // when there is nothing more to come: it was loaded anew, or it stayed and showed no text for 5 s.
-    const seen: string[] = [];
-    page.on("console", message => { if (message.text().startsWith("kept-page ")) seen.push(message.text().slice(10)); });
+    const seen: string[] = [], heard = new Set<string>();
+    page.on("console", message => {
+      const told = message.text();
+      if (!told.startsWith("kept-page ") || heard.has(told)) return; // The browser repeats a page's old lines when it brings the page back.
+      heard.add(told);
+      seen.push(told.split(" ").slice(2).join(" "));
+    });
     await context.addInitScript(body => {
       if (window !== window.top) return;
-      console.log("kept-page loaded anew"); // A page from the browser's memory does not run this again.
+      const tell = (line: string) => console.log(`kept-page ${performance.timeOrigin + performance.now()} ${line}`);
+      tell("loaded anew"); // A page from the browser's memory does not run this again.
       const visible = () => [...document.querySelectorAll("p, span, div")].some(node =>
         node.textContent === body && (node as HTMLElement).checkVisibility({ visibilityProperty: true }));
       window.addEventListener("pageshow", event => {
         if (!event.persisted) return;
         const start = performance.now();
         // The very first moment: what the browser may draw before any other code of the page has run.
-        console.log(`kept-page returned ${visible() ? "shown" : "hidden"}`);
+        tell(`returned ${visible() ? "shown" : "hidden"}`);
         const sample = () => {
-          if (visible()) console.log(`kept-page text after ${Math.round(performance.now() - start)} ms`);
+          if (visible()) tell(`text after ${Math.round(performance.now() - start)} ms`);
           else if (performance.now() - start < 5_000) requestAnimationFrame(sample);
-          else console.log("kept-page no text in 5 s");
+          else tell("no text in 5 s");
         };
         requestAnimationFrame(sample);
       }, { capture: true });
