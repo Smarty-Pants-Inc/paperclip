@@ -413,7 +413,7 @@ describe("the ingest command, read back from the store", () => {
       writeFileSync(file, buildRegisteredExport({ companyId: company, runIds: [RUN], forms, oneTimeKeyHex }), { mode: 0o600 });
       const key = spawn("sh", ["-c", 'printf "%s\\n" "$ONE_TIME_KEY" > "$0"', pipe], { env: { ...process.env, ONE_TIME_KEY: oneTimeKeyHex } });
       const command = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("./cli.ts", import.meta.url)), "ingest", "--execute",
-        "--company", company, "--registered-forms", file, "--registered-key-pipe", pipe], { env: { ...process.env,
+        "--company", company, "--registered-forms", file, "--registered-key-pipe", pipe], { cwd: fileURLToPath(new URL("..", import.meta.url)), env: { ...process.env,
         AWS_ENDPOINT_URL_S3VECTORS: `http://127.0.0.1:${(store.address() as AddressInfo).port}`, AWS_ACCESS_KEY_ID: "made-up",
         AWS_SECRET_ACCESS_KEY: "made-up", PAPERCLIP_TRACE_SEARCH_BUCKET: "example-trace-search", PAPERCLIP_TRACE_SEARCH_MIN_FREE_BYTES: "1" } });
       let output = "";
@@ -439,7 +439,7 @@ describe("the ingest command, read back from the store", () => {
       const refused = holding.map(([, text], i) => passage(200 + i, text));
 
       const stopped = await ingest([...clean, ...refused], [value, quoted]);
-      expect(stopped.code).toBe(5);
+      expect(stopped.code, stopped.output).toBe(5);
       for (const [i, [reason]] of holding.entries()) {
         expect(stopped.output).toContain(`REFUSED id_sha256=${passageIdHash(refused[i]!)} ${reason} `);
       }
@@ -447,7 +447,8 @@ describe("the ingest command, read back from the store", () => {
       for (const part of [value.slice(0, 20), value.slice(-20), "willow"]) expect(stopped.output).not.toContain(part);
       expect([...stored.keys()]).toEqual([]);
 
-      expect((await ingest(clean, [value, quoted])).code).toBe(0);
+      const written = await ingest(clean, [value, quoted]);
+      expect(written.code, written.output).toBe(0);
       expect([...stored.keys()].sort()).toEqual(clean.map(p => p.id).sort());
       for (const p of clean) {
         const [alone] = await embedder.embed([p.text]);
