@@ -9,7 +9,9 @@ import { agentService } from "../services/agents.js";
 import { environmentService } from "../services/environments.js";
 import { buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { issueService } from "../services/issues.js";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { settleStartupStop } from "../services/person-stop-before-turn.js";
 import { liveAppsForExecution } from "../services/native-runtime/live-assigned-mcp-tools.js";
 import { warmIdleCloseRetryTiming, warmRetirementSaveWait } from "../services/native-runtime/native-session-executor.js";
@@ -269,6 +271,32 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       const events = await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, second.row.id), eq(heartbeatRunEvents.eventType, "native.runner_connection"))).orderBy(heartbeatRunEvents.seq);
       expect(events.map(event => event.payload?.state)).toEqual(["saving_last_turn", "restored"]);
     } finally { warmRetirementSaveWait.delaysMs = delays; warmIdleCloseRetryTiming.retryMs = retryMs; }
+  }, 120_000);
+
+  it.each([false, true])("the page's own answer about the running run says that it waits for the save, and stops saying it (an agent with files: %s)", async files => {
+    const t = await seed({ warm: true, instructions: files });
+    const first = await t.run();
+    expectStarted(first, t.first);
+    const delays = warmRetirementSaveWait.delaysMs;
+    warmRetirementSaveWait.delaysMs = [2_000];
+    const issue = await issueService(t.db).getById(t.issueId);
+    // GET /issues/:id/live-runs returns exactly this.
+    const page = async () => (await issueRunPresenceService(t.db, { heartbeat: t.heartbeat, getAgentIdentityById: async () => null }).liveRuns(issue!)).find(run => run.id !== first.row.id);
+    const told: (string | null)[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(t.companyId, event => {
+      if (event.type === "heartbeat.run.startup_stage") told.push((event.payload as { stage: string | null }).stage);
+    });
+    try {
+      await t.saveSettings({ idleTimeoutMs: 200_000 });
+      t.gate.failedSaves = 1;
+      const waiting = t.run();
+      await expect.poll(async () => (await page())?.startupStage, { timeout: 20_000, interval: 50 }).toBe("saving_last_turn");
+      const second = await waiting;
+      expectSameConversation(first, second, t.first);
+      expect(told.filter(stage => stage === "saving_last_turn")).toHaveLength(1);
+      expect(told.at(-1), "over before the turn").toBeNull();
+      expect(told.slice(told.indexOf("saving_last_turn") + 1)).not.toEqual([]);
+    } finally { unsubscribe(); warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; }
   }, 120_000);
 
   it.each([true, false])("a first save that merely takes long is named to the person too, a quick one is not (long: %s)", async long => {

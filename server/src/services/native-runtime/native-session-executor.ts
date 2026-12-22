@@ -156,7 +156,7 @@ import {
 import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase } from "../execution-preparation-timing.js";
 import { measureNativeCloseWait } from "./native-close-timing.js";
 import { recordUnscopedControllerTimings } from "./native-controller-unscoped-timings.js";
-import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
+import { endRunStartup, noteRunStartupSessionResumed, noteRunWaitsForSave } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
 import { apiKeyBillingType } from "@paperclipai/adapter-utils/api-billing-type";
@@ -1817,9 +1817,11 @@ const PREDECESSOR_SAVE_STATES = {
   save_not_finished: "The last turn of this conversation could not be saved in time.",
 } as const;
 
-/** Fork: the chat shows this event's state as its status line. A page that does not know a state draws nothing. */
+/** Fork: the chat's status line. While files are prepared the run is not native yet and the page reads its startup stage; later
+ * it reads this event. A page that does not know a state draws nothing. */
 async function sayPredecessorSave(waiting: RunWaitingForSave | undefined, state: keyof typeof PREDECESSOR_SAVE_STATES): Promise<void> {
   if (!waiting?.db || waiting.quiet) return;
+  noteRunWaitsForSave(waiting.runId, state === "saving_last_turn");
   await appendHeartbeatRunEvent(waiting.db, { companyId: waiting.companyId, runId: waiting.runId, agentId: waiting.agentId,
     eventType: "native.runner_connection", stream: "system", level: state === "restored" ? "info" : "warn",
     message: PREDECESSOR_SAVE_STATES[state], payload: { state } }).catch(() => undefined);

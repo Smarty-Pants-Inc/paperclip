@@ -48,6 +48,8 @@ interface RunStartupEntry {
    * and may name an earlier stage (a stopped machine starting during submit).
    */
   pluginStage: RunStartupStage | null;
+  /** Fork: the run waits until the turn before it is saved. Shown instead of every other stage until that wait is over. */
+  waitsForSave?: boolean;
   sessionResumed: boolean;
   updatedAt: Date;
 }
@@ -59,7 +61,7 @@ const pluginWindows = new Map<string, { runId: string; open: number }>();
 const windowKey = (pluginId: string, taskId: string) => `${pluginId}\u0000${taskId}`;
 
 function shownStage(entry: RunStartupEntry): RunStartupStage | null {
-  return entry.stage === null ? null : entry.pluginStage ?? entry.stage;
+  return entry.stage === null ? null : entry.waitsForSave ? "saving_last_turn" : entry.pluginStage ?? entry.stage;
 }
 
 export function runStartupStageForStep(stepName: string): RunStartupStage | "started" | null {
@@ -122,6 +124,15 @@ export function noteRunStartupStep(runId: string, stepName: string) {
   entry.stage = next;
   entry.updatedAt = new Date();
   if (shownStage(entry) !== shown) publish(runId, entry);
+}
+
+/** Fork: the page reads a run's own events only once the run is native, and this wait comes before that. The stage reaches it. */
+export function noteRunWaitsForSave(runId: string, waits: boolean) {
+  const entry = entriesByRunId.get(runId);
+  if (!entry || entry.stage === null || (entry.waitsForSave ?? false) === waits) return;
+  entry.waitsForSave = waits;
+  entry.updatedAt = new Date();
+  publish(runId, entry);
 }
 
 /** The provider confirmed it resumed a saved session for this run. */
@@ -188,7 +199,7 @@ export function openPluginStartupWindow(pluginId: string, taskId: string, runId:
  * for that plugin and task, and only before the run's agent turn starts.
  */
 export function reportPluginStartupStage(pluginId: string, taskId: string, stage: RunStartupStage): boolean {
-  if (!STAGE_ORDER.has(stage)) return false;
+  if (!STAGE_ORDER.has(stage) || stage === "saving_last_turn") return false; // Fork: only the server knows that wait
   const slot = pluginWindows.get(windowKey(pluginId, taskId));
   if (!slot) return false;
   const entry = entriesByRunId.get(slot.runId);
