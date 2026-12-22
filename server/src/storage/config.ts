@@ -6,17 +6,14 @@ import { resolveDefaultStorageDir, resolveHomeAwarePath } from "../home-paths.js
 export interface RemoteWorkspaceSnapshotRetentionConfig {
   mode: "on" | "dry-run" | "off";
   excludedCompanyIds: string[];
-  /** How long a superseded or orphaned save is kept before cleanup claims it. */
+  /** How long the save writer keeps a save that a newer save has just replaced. */
   supersededGraceMs: number;
 }
 
-export const DEFAULT_SUPERSEDED_SNAPSHOT_GRACE_HOURS = 7 * 24;
+const DEFAULT_SUPERSEDED_SNAPSHOT_GRACE_HOURS = 7 * 24;
 const MIN_SUPERSEDED_SNAPSHOT_GRACE_HOURS = 24;
 
-/**
- * How long a save that a newer save replaced is kept. The setting can only
- * shorten the default seven days: it never keeps paid storage longer.
- */
+/** The setting can only shorten the default seven days, never keep paid storage longer. */
 export function loadSupersededSnapshotGraceMs(env: NodeJS.ProcessEnv = process.env) {
   const raw = env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS;
   if (raw === undefined) return DEFAULT_SUPERSEDED_SNAPSHOT_GRACE_HOURS * 3_600_000;
@@ -28,7 +25,7 @@ export function loadSupersededSnapshotGraceMs(env: NodeJS.ProcessEnv = process.e
 }
 
 export function loadRemoteWorkspaceSnapshotRetention(env: NodeJS.ProcessEnv = process.env): RemoteWorkspaceSnapshotRetentionConfig {
-  const mode = env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION?.trim() ?? "on";
+  const mode = env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION?.trim() ?? "off";
   if (mode !== "on" && mode !== "dry-run" && mode !== "off") {
     throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION must be on, dry-run, or off");
   }

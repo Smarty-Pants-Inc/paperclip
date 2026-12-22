@@ -33,6 +33,7 @@ import { createGitRemoteAuthProvider } from "./git-credentials.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
+import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
@@ -505,6 +506,35 @@ function recoveryPin(recipe: InitialRecipe, repository: NonNullable<RemoteWorksp
   return recipe.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
 }
 
+// Fork: a fresh workspace's independent repositories are prepared up to four at a time;
+// recovery keeps one repository at a time, as before.
+const REMOTE_REPOSITORY_PREPARE_CONCURRENCY = 4;
+
+/**
+ * Prepare independent repositories with a fixed concurrency ceiling. On failure,
+ * start no new preparation, let every started one settle, then throw the earliest
+ * failing entry in input order so the reported error does not depend on timing.
+ */
+async function prepareRepositoriesBounded<T>(items: readonly T[], concurrency: number, prepare: (item: T) => Promise<void>) {
+  if (items.length === 1) {
+    await prepare(items[0]!);
+    return;
+  }
+  const failures: Array<{ error: unknown } | undefined> = new Array(items.length);
+  let next = 0, failed = false;
+  const worker = async () => {
+    while (!failed) {
+      const index = next++;
+      if (index >= items.length) return;
+      try { await prepare(items[index]!); }
+      catch (error) { failures[index] = { error }; failed = true; return; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  const first = failures.find(failure => failure !== undefined);
+  if (first) throw first.error;
+}
+
 // Recovery can publish the first checkpoint after preparation's upload failed.
 // With no parent receipt, use the same sealed pins and additions as preparation.
 function setupPendingAtPublication(workspace: Workspace, authority: RemoteWorkspaceAuthority) {
@@ -737,7 +767,8 @@ export async function prepareRemoteWorkspace(input: {
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
       const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
-      for (const repository of sourceRepositories) {
+      // Fork: recovery prepares pinned repositories one at a time; a fresh workspace keeps the four-way ceiling.
+      await prepareRepositoriesBounded(sourceRepositories, recovering ? 1 : REMOTE_REPOSITORY_PREPARE_CONCURRENCY, async repository => {
         await input.assertOwned?.();
         // Only repositories already owned by the saved authority may rely on the
         // archive when their old local origin was intentionally omitted. New source
@@ -745,10 +776,7 @@ export async function prepareRemoteWorkspace(input: {
         const pin = recovering && recoveryPin(recovering, repository);
         // A new project can be unavailable independently of the recorded sources.
         // Do not let it prevent the replacement's first verified publication.
-        if (recovering && !pin) {
-          additions.push(repository);
-          continue;
-        }
+        if (recovering && !pin) return;
         await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
           repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
           restoreBranch: pin?.branch,
@@ -757,6 +785,9 @@ export async function prepareRemoteWorkspace(input: {
             if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
             throw error;
           });
+      });
+      if (recovering) for (const repository of sourceRepositories) {
+        if (!recoveryPin(recovering, repository)) additions.push(repository);
       }
     });
   }
@@ -1339,6 +1370,7 @@ export async function saveRemoteWorkspace(input: {
       if (!committed) throw new Error("remote_workspace_snapshot_publication_changed");
       await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
       if (boundary === "final") {
+        await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
         await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
         // The hold ends with this commit; runs parked behind it start now.
