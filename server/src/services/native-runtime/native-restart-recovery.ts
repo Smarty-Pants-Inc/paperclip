@@ -193,6 +193,22 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
       eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
 }
 
+/**
+ * Fork: the session is open again on the controller that closed it, so its earlier record ends no wait any more. Without
+ * this, a run that waits on another controller reads that record although the new session's Runner may still be alive.
+ */
+export async function withdrawWarmSessionOwnerClosed(db: Db, input: { companyId: string; agentId: string; issueId: string;
+  normalizedSessionId: string; controllerBootId: string }) {
+  await db.update(nativeRunFinalizations)
+    .set({ failureDetail: sql`nullif(${nativeRunFinalizations.failureDetail} - 'warmSessionClosed', '{}'::jsonb)` })
+    .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
+      sql`${nativeRunFinalizations.failureDetail} ? 'warmSessionClosed'`,
+      inArray(nativeRunFinalizations.runId, db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+        eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId))))));
+}
+
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */
 export function warmSessionOwnerClosed(owner: { controllerBootId: string | null; failureDetail?: unknown }): boolean {
   const detail = owner.failureDetail;
