@@ -139,6 +139,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await saves(), "only the first turn is saved").toEqual([{ runId: first.id, status: "current" }]);
     const [box] = t.boxes.keys();
 
+    // The server's periodic pass comes before the idle owner tries to save again, as it may at any refusal.
+    warmIdleCloseRetryTiming.retryMs = 10 * 60_000;
     let refusals = 0;
     t.provider.refuse = async transfer => {
       if (!isSave(transfer) || ++refusals > times) return false;
@@ -147,13 +149,40 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     };
     await t.say(WORDS, { refreshTools: true });
     await t.drain();
-    await expect.poll(async () => (await t.runs()).length, { timeout: 30_000 }).toBeGreaterThan(3);
     const refused = (await t.runs())[2]!;
     expect(refused).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
       resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
-    let last = (await t.runs()).at(-1)!;
-    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass();
+    await expect.poll(async () => (await pass()).id !== refused.id && (await t.runs()).at(-1)!.status, { timeout: 30_000, interval: 500 })
+      .toBe("succeeded").catch(() => undefined); // told in full below
     expect(t.boxes.has(box!), "the box with the unsaved turn is still there").toBe(true);
     await expectSameConversation(first, [0, 1, 2]);
   }, 180_000);
+
+  boxIt("keeps the conversation when the files of the next start come late and it waits for them", async () => {
+    const first = await firstTurn();
+    let late = 0;
+    t.provider.refuse = async ({ direction, to }) => {
+      if (direction === "in" && to.includes("/sessions/") && ++late === 1) await new Promise(resolve => setTimeout(resolve, UNREACHABLE_MS));
+      return false;
+    };
+    await t.say(WORDS, { refreshTools: true });
+    await t.drain();
+    expect(late).toBeGreaterThan(0);
+    await expectSameConversation(first);
+  }, 120_000);
+
+  boxIt("keeps the conversation when the next start's Runner never signs in", async () => {
+    const first = await firstTurn();
+    let dialled = 0;
+    t.provider.answers = () => { dialled++; return false; };
+    await t.say(WORDS, { refreshTools: true });
+    // The start gives up at the product's own sign-in deadline, two minutes.
+    let last = (await t.drain()).at(-1)!;
+    expect(last).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId, errorCode: "runner_ingress_startup_failed" });
+    expect(dialled).toBeGreaterThan(0);
+    expect(await t.heard(WORDS), "no turn began").toBe(0);
+    t.provider.answers = () => true;
+    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass();
+    await expectSameConversation(first);
+  }, 300_000);
 });

@@ -127,7 +127,7 @@ function killAll(pid: number) {
   }
 }
 
-async function startBox(root: string, tls: { key: Buffer; cert: Buffer }) {
+async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean) {
   const files = join(root, "files");
   await mkdir(files, { recursive: true });
   const socket = join(root, "in.sock"), router = join(root, "router.cjs");
@@ -146,6 +146,11 @@ createServer(outer => {
   });
   const sockets = new Set<Socket>();
   const server = createServer(tls, outer => {
+    if (!answers()) {
+      // The connection stands and nothing behind it speaks, as while the Runner still waits for its files.
+      sockets.add(outer.on("error", () => outer.destroy()).on("close", () => sockets.delete(outer)).resume());
+      return;
+    }
     const inner = createConnection(socket);
     for (const end of [outer, inner]) {
       sockets.add(end);
@@ -217,7 +222,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
   /** Decides each transfer. True refuses it. */
-  const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean> } = { refuse: () => false };
+  const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
+    /** Whether a Runner in a box answers a new connection. */
+    answers: () => boolean } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -286,7 +293,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
-      boxes.set(providerLeaseId, await startBox(join(root, `b${boxes.size}`), tls));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${boxes.size}`), tls, () => provider.answers()));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
