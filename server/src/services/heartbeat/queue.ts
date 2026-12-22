@@ -66,7 +66,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
-import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
+import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
@@ -103,6 +103,7 @@ import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.
 import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
+import { retryOfHandedBackTurn } from "../native-runtime/native-status-retry-supersession.js";
 import { carriesInput, keepsInputToOnePerson, undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
 import { liveHereOrElsewhere } from "./run-live-elsewhere.fork.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
@@ -1772,16 +1773,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return null;
       }
     }
-    if (systemContinuationReason && SYSTEM_CONTINUATION_WAKE_REASONS.has(systemContinuationReason) && continuedIssueId
-      && runContext.onboardingCompletion !== true) {
+    // Ours: a failed turn's retry has nothing to do once the turn's end gave its messages to a request that runs them.
+    const handedBack = await retryOfHandedBackTurn(db, run);
+    if (continuedIssueId && (handedBack || systemContinuationReason && SYSTEM_CONTINUATION_WAKE_REASONS.has(systemContinuationReason)
+      && runContext.onboardingCompletion !== true)) {
       const [target] = await db.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
         .where(and(eq(issues.companyId, run.companyId), eq(issues.id, continuedIssueId)));
       const closedTask = Boolean(target && ["done", "cancelled"].includes(target.status));
       // Dropped quietly: the run is cancelled before it started and its wake is
       // skipped, the same as a continuation whose task closed. Nothing failed.
       const seen: { finishedTurn?: boolean } = {};
-      const outcome = closedTask ? CLOSED_TASK_CONTINUATION
-        : target && RECOVERY_WAKE_REASONS.has(systemContinuationReason)
+      const why = "The failed turn's messages run on their own request.";
+      const outcome = handedBack ? { error: why, errorCode: "native_status_retry_superseded", resultJson: { cancellation: requestedRunCancellation({}, why) } }
+        : closedTask ? CLOSED_TASK_CONTINUATION
+        : target && RECOVERY_WAKE_REASONS.has(systemContinuationReason!)
           && await recoveryRunNoLongerNeeded(run, continuedIssueId, target, seen) ? RECOVERY_NO_LONGER_NEEDED : null;
       if (!outcome) sourceTurnSeen = seen.finishedTurn ?? null;
       if (outcome) {
@@ -2386,6 +2391,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const owes = await finishedChatTurnOwes(run, issueId, tx);
         if (owes === false || (owes && !sourceTurnSeen)) return declined("recovery_source_turn_finished", run.retryOfRunId ?? undefined);
       }
+      // Ours: likewise a failed turn can end and hand its messages back in between.
+      if (!handedBack && await retryOfHandedBackTurn(tx, run)) return declined("failed_turn_handed_back", run.retryOfRunId ?? undefined);
       return { ownsIssue, blocked: false };
     }
     let issueExecutionBoundInClaimTx = false;

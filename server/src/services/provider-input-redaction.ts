@@ -431,8 +431,3 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
     details: { commentId: notice.id, source: input.reason ?? PROVIDER_INPUT_UNMASKABLE, interactionId: input.interactionId },
   }, publications);
 }
-
-/** A short, bounded reason for a log line: an error's own message (a code here), never its cause or parameters. */
-export function boundedErrorReason(error: unknown) {
-  return error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 160) : "unknown";
-}

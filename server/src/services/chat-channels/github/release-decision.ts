@@ -20,8 +20,6 @@ export const RELEASE_INVESTIGATION_LIMIT = 8;
 export const RELEASE_LABEL = /^release-([1-9][0-9]*)-([0-9a-f]{12})-([1-9][0-9]*)$/;
 export const REVIEWED_LABEL = /^reviewed-[0-9a-f]{40}$/;
 
-export type ReleaseMode = GitHubReviewReleasePolicy["mode"];
-
 export function githubReleasePolicy(
   configuration: GitHubChatConfiguration | null | undefined,
   repositoryId: string,
