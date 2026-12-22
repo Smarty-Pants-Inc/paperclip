@@ -23,7 +23,7 @@
     "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts": 28492,
     "server/src/__tests__/chat-channels/github-review-stop-settle.integration.test.ts": 30000,
     "server/src/__tests__/chat-channels/github-review-superseded-in-line.fork.integration.test.ts": 223136,
-    "server/src/__tests__/chat-channels/github-superseded-files-hold.fork.integration.test.ts": 36100,
+    "server/src/__tests__/chat-channels/github-superseded-files-hold.fork.integration.test.ts": 75000,
     "server/src/__tests__/chat-channels/github-review-release.integration.test.ts": 15595,
     "server/src/__tests__/chat-channels/github-review-return-read.integration.test.ts": 20000,
     "server/src/__tests__/chat-channels/github-review-response-maintenance.integration.test.ts": 34444,

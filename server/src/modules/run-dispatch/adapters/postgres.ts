@@ -22,6 +22,7 @@ import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, cr
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
+import { isSupersededReviewStop } from "../../../services/superseded-review-stop.js";
 import { continueFreshInTransaction, recordFreshContinuationCheck } from "../../../services/fresh-continuation-fallback.js";
 import { validateReconstructedWorkspaceDispatch } from "../../../services/native-runtime/native-workspace-reconstruction.js";
 import { getNativeReviewAssignment } from "../../../services/native-runtime/native-review-participant.js";
@@ -1601,6 +1602,27 @@ export function createPostgresRunDispatchAdapter(
     return { outcome: "deferred" as const, postCommitEffects: [statusEffect(waiting, run.status)] };
   }
 
+  /** Fork: the hold of a review that the system stopped for a newer one refused that newer review before it started. Its request
+   * is input that nobody has read, so it waits again as it did before its run was made. The held-review pass starts it once
+   * the hold is settled: only that pass can read the pull request's head, so the hold is not settled here. */
+  async function returnNewerReviewRequest(tx: Db, run: HeartbeatRun, issueId: string,
+    blocker: NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, now: Date): Promise<boolean> {
+    if (!run.wakeupRequestId || run.startedAt || !blocker.runId || blocker.runId === run.id) return false;
+    const [stopped] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+      eq(heartbeatRuns.id, blocker.runId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.nativeIssueId, issueId)));
+    if (!stopped || !isSupersededReviewStop(stopped) || stopped.wakeupRequestId === run.wakeupRequestId) return false;
+    const [returned] = await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, claimedAt: null,
+      finishedAt: null, error: null, updatedAt: now }).where(and(eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.id, run.wakeupRequestId),
+      eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "skipped"),
+      sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).returning({ id: agentWakeupRequests.id });
+    if (!returned) return false;
+    await notifyDeferredExecutionWork(tx, { companyId: run.companyId });
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+    return true;
+  }
+
   async function settleOlderRunHold(tx: Db, run: HeartbeatRun, issueId: string,
     blocker: NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, now: Date) {
     if (!blocker.recoveryActionId || !blocker.runId || blocker.runId === run.id) return;
@@ -1724,7 +1746,8 @@ export function createPostgresRunDispatchAdapter(
         if (deferred) return deferred;
       }
       const cancelled = await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now);
-      if (cancelled.outcome === "cancelled" && executionBlocker) await settleOlderRunHold(tx, run, issueId, executionBlocker, input.now);
+      if (cancelled.outcome === "cancelled" && executionBlocker && !await returnNewerReviewRequest(tx, run, issueId, executionBlocker, input.now))
+        await settleOlderRunHold(tx, run, issueId, executionBlocker, input.now);
       return cancelled;
     };
 

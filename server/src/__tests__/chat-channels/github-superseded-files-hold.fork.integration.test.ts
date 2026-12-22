@@ -4,7 +4,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { agents, agentWakeupRequests, companies, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, executionWorkspaceSnapshots, workspaceOperations } from "@paperclipai/db";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
@@ -15,7 +15,10 @@ import { registerCancelledWorkspacePreservationWork } from "../../services/nativ
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { remoteTerminationReceipt } from "../../services/remote-execution-termination.js";
 import { issueService } from "../../services/issues.js";
-import { describeEmbeddedPostgres } from "./providers.js";
+import { createSystemRecovery } from "../../services/system-recovery-state.js";
+import { errorHandler } from "../../middleware/error-handler.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { boardActor, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -28,7 +31,7 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
   const github = createGitHubHarness(h);
   const reviews = createGitHubReviewHarness(h, github);
 
-  async function stoppedReview(kind: "first delivery" | "automatic retry") {
+  async function stoppedReview(kind: "first delivery" | "automatic retry", continued = true) {
     const db = h.db;
     resetBacklogContinuationPacingForTests(db);
     const f = await reviews.reviewBotFixture();
@@ -115,11 +118,39 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
       .where(eq(nativeRunFinalizations.runId, runId));
     const filesHold = async () => (await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.fingerprint, `native-workspace:${runId}`))))[0];
-    // The continuation gives up the old workspace first.
-    await settleUnrecoverableExecutions(db);
-    await continueHeldExecutions(db, new Date(Date.now() + 6_000));
-    const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
-    expect(workspace.metadata).toMatchObject({ remoteWorkspace: { epoch: 2, writerRunId: null }, remoteWorkspaceAbandonedEpochs: [{ runId, epoch: 1 }] });
+    if (continued) {
+      // The continuation gives up the old workspace first.
+      await settleUnrecoverableExecutions(db);
+      await continueHeldExecutions(db, new Date(Date.now() + 6_000));
+      const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+      expect(workspace.metadata).toMatchObject({ remoteWorkspace: { epoch: 2, writerRunId: null }, remoteWorkspaceAbandonedEpochs: [{ runId, epoch: 1 }] });
+    } else {
+      // No continuation ran. The newer review was admitted in the second of the stop, before the files hold was written.
+      const [firstRun] = await h.readHeartbeatRunsById(first.runId!);
+      const [queuedReview] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, invocationSource: "assignment", status: "queued",
+        runtimeMode: "legacy", responsibleUserId: firstRun!.responsibleUserId, wakeupRequestId: replacement.id,
+        contextSnapshot: { ...firstRun!.contextSnapshot, wakeCommentId: replacement.payload!.wakeCommentId, wakeCommentIds: [replacement.payload!.wakeCommentId],
+          commentId: replacement.payload!.wakeCommentId } }).returning();
+      await db.update(agentWakeupRequests).set({ status: "queued", runId: queuedReview!.id }).where(eq(agentWakeupRequests.id, replacement.id));
+    }
+    /** Recovery has saved the files that the stopped run left. */
+    const saveCompletes = async () => {
+      const snapshotId = randomUUID(), sha256 = "c".repeat(64), files = (await filesHold())!;
+      const [now] = await h.readHeartbeatRunsById(runId);
+      await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
+        sourceOperationId: randomUUID(), sourceRunId: runId, generation: 1, epoch: 1, status: "committed", sha256 });
+      await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1,
+        snapshotId, source: { kind: "empty" }, location: null, writerRunId: null, dirty: false } } }).where(eq(executionWorkspaces.id, workspaceId));
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { ...now!.runnerProfileJson, remoteWorkspace: {
+        ...(now!.runnerProfileJson!.remoteWorkspace as object), state: "saved", snapshotId } } }).where(eq(heartbeatRuns.id, runId));
+      const [saved] = await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId, executionWorkspaceId: workspaceId,
+        phase: "workspace_recovery", status: "succeeded", finishedAt: new Date(), metadata: { recoveryActionId: files.id, leaseId,
+          providerLeaseId: location.providerLeaseId, snapshotId, generation: 1, sha256, storage: "remote_workspace", epoch: 1 } }).returning();
+      await db.update(issueRecoveryActions).set({ evidence: { ...files.evidence, systemRecovery: { ...createSystemRecovery(runId),
+        state: "complete", phase: "reconcile_effects", attempts: 1, preservationOperationIds: [saved!.id] },
+      workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId, status: "recovered", stage: "saving_receipts", attempt: 1,
+        attemptLimit: 6, retryable: true, requestIds: [] } } }).where(eq(issueRecoveryActions.id, files.id));
+    };
     // Only then the server's own worker records the files of the stopped run.
     const recordFiles = async () => {
       const errors: unknown[] = [];
@@ -148,9 +179,24 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
         await heartbeat.drainActiveRunExecutions();
       }
     };
-    return { db, companyId, issueId, runId, newestId: replacement.id, filesHold, recordFiles, save, boxStops, cleanup, queue, starts,
+    return { saveCompletes, db, companyId, issueId, runId, newestId: replacement.id, filesHold, recordFiles, save, boxStops, cleanup, queue, starts,
       withdraw: () => db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, replacement.id)),
       promote: () => heartbeat.resumeDeferredExecutionReceipts({ companyId }),
+      comment: async (body: string) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => { req.actor = boardActor(companyId); next(); });
+        app.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: f.service }));
+        app.use(errorHandler);
+        const posted = await request(app).post(`/api/issues/${issueId}/comments`).send({ body });
+        expect(posted.status, posted.text).toBe(201);
+        return posted.body.id as string;
+      },
+      request: async () => (await wakes()).find(wake => wake.id === replacement.id)!,
+      startedComments: async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId)))
+        .filter(run => run.startedAt && run.id !== runId).flatMap(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []),
+      reviewRuns: async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, replacement.id)))
+        .map(run => run.startedAt ? "started" : run.errorCode),
       task: async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]! };
   }
   const refuses = { status: "resolved", outcome: "blocked", evidence: { automaticRecovery: { replay: "blocked" }, systemRecovery: { state: "exhausted" } } };
@@ -194,6 +240,80 @@ describeEmbeddedPostgres("the files hold of a review whose workspace was already
     await f.queue();
     expect(await f.filesHold()).toMatchObject(settled);
     expect(f.starts).toEqual([f.newestId]);
+  }, 120_000);
+
+  it("keeps the request of a newer review that came to its turn before the stop's proof, and starts it once after the proof", async () => {
+    const f = await stoppedReview("automatic retry");
+    await f.promote();
+    await f.recordFiles();
+    await f.save();
+    await f.queue();
+    expect(f.starts).toEqual([]);
+    expect(await f.reviewRuns()).toEqual(["execution_reconciliation_required"]);
+    await f.boxStops();
+    await f.cleanup();
+    await f.queue();
+    expect(f.starts).toEqual([f.newestId]);
+    expect((await f.reviewRuns()).sort()).toEqual(["execution_reconciliation_required", "started"]);
+  }, 120_000);
+
+  it.each(["before", "after"] as const)("starts a newer review once when the files were saved, and it came to its turn %s the stop's proof", async order => {
+    const f = await stoppedReview("first delivery", false);
+    await f.recordFiles();
+    await f.saveCompletes();
+    if (order === "before") {
+      await f.queue();
+      expect(f.starts).toEqual([]);
+    }
+    await f.boxStops();
+    await f.cleanup();
+    await f.queue();
+    expect(f.starts).toEqual([f.newestId]);
+    expect((await f.reviewRuns()).filter(result => result === "started")).toHaveLength(1);
+  }, 120_000);
+
+  // The refused run of the newer review never started. It is no newer work: the rules for a replaced review still hold.
+  async function refusedOnce() {
+    const f = await stoppedReview("automatic retry");
+    await f.promote();
+    await f.recordFiles();
+    await f.save();
+    await f.queue();
+    expect(await f.request()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    return f;
+  }
+
+  it("makes no second run for a returned request while the hold stands", async () => {
+    const f = await refusedOnce();
+    for (let i = 0; i < 4; i += 1) await f.queue();
+    expect(await f.reviewRuns()).toEqual(["execution_reconciliation_required"]);
+    expect(await f.request()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+  }, 120_000);
+
+  it("keeps a returned request waiting while a person's later block stands, and starts it once when the block is lifted", async () => {
+    const f = await refusedOnce();
+    await issueService(f.db).update(f.issueId, { status: "blocked", actorUserId: "owner-user" });
+    await f.boxStops();
+    await f.cleanup();
+    await f.queue();
+    expect((await f.task()).status).toBe("blocked");
+    expect(f.starts).toEqual([]);
+    await issueService(f.db).update(f.issueId, { status: "todo", actorUserId: "owner-user" });
+    await f.queue();
+    expect(f.starts).toEqual([f.newestId]);
+  }, 120_000);
+
+  it("keeps a comment that is written beside a returned request when the task is cancelled, and delivers it once after Todo", async () => {
+    const f = await refusedOnce();
+    const commentId = await f.comment("Please also check the migration.");
+    await issueService(f.db).update(f.issueId, { status: "cancelled", actorUserId: "owner-user" });
+    await f.boxStops();
+    await f.cleanup();
+    await f.queue();
+    expect(f.starts).toEqual([]);
+    await issueService(f.db).update(f.issueId, { status: "todo", actorUserId: "owner-user" });
+    await f.queue();
+    expect((await f.startedComments()).filter(id => id === commentId)).toEqual([commentId]);
   }, 120_000);
 
   it("control: a hold that somebody ended as blocked stays, also after the stop's proof", async () => {
