@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect } from "vitest";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { asc, eq } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { statusDecisions } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
 import { fakeCodexAppServer, realProcessIt } from "./helpers/native-restart.js";
@@ -63,15 +63,31 @@ describe("a person's block during a run stays when the run ends, on the real ser
     expect(await task.runs()).toHaveLength(2);
   }, 900_000);
 
-  realProcessIt("keeps the reference history of an edit that also blocks the task", async () => {
-    const { avery, companyId } = server!;
-    const other = await avery("create task", "POST", `/api/companies/${companyId}/issues`, { title: "Legal review", status: "backlog" });
-    const task = await avery("create task", "POST", `/api/companies/${companyId}/issues`, { title: "Report", status: "backlog" });
-    await avery("block task", "PATCH", `/api/issues/${task.id}`, { ...block, description: `Waits for ${other.identifier}.` });
-    const rows = (await avery<Array<{ action: string; details: Record<string, any> | null }>>("read activity", "GET",
-      `/api/issues/${task.id}/activity`)).filter(row => row.action === "issue.updated");
-    expect(rows.filter(row => row.details?._previous?.status).map(row => row.details!.status)).toEqual(["blocked"]);
-    expect(rows.flatMap(row => row.details?.addedReferencedIssues ?? []).map(issue => issue.id)).toEqual([other.id]);
+  realProcessIt("saves the person's block after PostgreSQL rolls its first try back, with one history row and one mark", async () => {
+    const { avery, companyId, db } = server!;
+    // PostgreSQL ends the first write of each kind on this task as a deadlock victim. The sequence keeps its count.
+    for (const table of ["issues", "activity_log"]) {
+      const other = await avery("create task", "POST", `/api/companies/${companyId}/issues`, { title: `Legal review (${table})`, status: "backlog" });
+      const task = await avery("create task", "POST", `/api/companies/${companyId}/issues`, { title: `Report (${table})`, status: "backlog" });
+      const name = `one_deadlock_${table}`, id = table === "issues" ? "NEW.id" : "NEW.entity_id";
+      await db.execute(sql.raw(`create sequence ${name}`));
+      await db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$begin
+        if nextval('${name}') = 1 then raise exception 'made-up deadlock' using errcode = '40P01'; end if; return NEW; end $$`));
+      await db.execute(sql.raw(`create trigger ${name} before ${table === "issues" ? "update" : "insert"} on ${table} for each row
+        when (${id}::text = '${task.id}') execute function ${name}()`));
+      try {
+        await avery("block task", "PATCH", `/api/issues/${task.id}`, { ...block, description: `Waits for ${other.identifier}.` });
+        const [tries] = await db.execute<{ tries: string }>(sql.raw(`select last_value::text as tries from ${name}`));
+        expect(Number(tries!.tries)).toBeGreaterThan(1);
+      } finally {
+        await db.execute(sql.raw(`drop trigger ${name} on ${table}`));
+      }
+      expect(await avery("read task", "GET", `/api/issues/${task.id}`)).toMatchObject(block);
+      const rows = await avery<Array<{ action: string; details: Record<string, any> | null }>>("read activity", "GET", `/api/issues/${task.id}/activity`);
+      expect(rows.filter(row => row.details?._previous?.status).map(row => [row.action, row.details!.status])).toEqual([["issue.updated", "blocked"]]);
+      expect(rows.flatMap(row => row.details?.addedReferencedIssues ?? []).map(issue => issue.id)).toEqual([other.id]);
+      expect(rows.filter(row => row.action === "issue.blocked_by_person")).toHaveLength(1);
+    }
   }, 120_000);
 
   realProcessIt("control: a task nobody blocks, and one whose block a person takes back, still finish", async () => {
