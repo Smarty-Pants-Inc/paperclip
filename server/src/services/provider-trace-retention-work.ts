@@ -40,21 +40,24 @@ export function registerProviderTraceRetentionWork(
     retryMs: 30_000,
     next: async () => null,
     run: async signal => {
-      const pending = await db.select({ runId: providerTraceRecords.runId, companyId: providerTraceRecords.companyId })
+      const pending = await db.select({ runId: providerTraceRecords.runId, companyId: providerTraceRecords.companyId, code: heartbeatRuns.errorCode })
         .from(providerTraceRecords).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, providerTraceRecords.runId),
           eq(heartbeatRuns.companyId, providerTraceRecords.companyId)))
         .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
           eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(nativeRunFinalizations.issueId, heartbeatRuns.nativeIssueId)))
         .where(and(eq(providerTraceRecords.status, "capturing"),
           isNull(providerTraceRecords.deletedAt), gt(providerTraceRecords.expiresAt, new Date()),
-          eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_dependencies_blocked"),
+          eq(heartbeatRuns.status, "cancelled"),
           eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.resultId),
-          eq(nativeRunFinalizations.failureCode, "issue_dependencies_blocked"),
-          sql`${nativeRunFinalizations.failureDetail}->>'obsoleteStallWakeId' = ${heartbeatRuns.wakeupRequestId}::text`));
+          eq(nativeRunFinalizations.failureCode, heartbeatRuns.errorCode),
+          // Fork: also a waiter its own wake's start rule refused (native-owner-waiter-start.fork.ts), whatever the reason.
+          sql`((${heartbeatRuns.errorCode} = 'issue_dependencies_blocked'
+              and ${nativeRunFinalizations.failureDetail}->>'obsoleteStallWakeId' = ${heartbeatRuns.wakeupRequestId}::text)
+            or ${nativeRunFinalizations.failureDetail}->>'refusedWaiterEndedAtBound' = 'true')`));
       const failures: unknown[] = [];
       for (const capture of pending) {
         signal.throwIfAborted();
-        try { await traces.finalize(capture.runId, capture.companyId, "issue_dependencies_blocked", { sealOnly: true }); }
+        try { await traces.finalize(capture.runId, capture.companyId, capture.code ?? "issue_dependencies_blocked", { sealOnly: true }); }
         catch (error) { failures.push(error); }
       }
       if (failures.length) throw new AggregateError(failures, "Stall trace seal pending");

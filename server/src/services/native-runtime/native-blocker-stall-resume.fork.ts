@@ -14,6 +14,7 @@ import { requestedRunCancellation } from "../run-cancellation.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
+import { giveBackRefusedWaiterBox } from "./native-owner-waiter-start.fork.js";
 import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
@@ -126,6 +127,7 @@ export async function settleObsoleteStallWaiter(tx: Db, run: Run, issueId: strin
     nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, error: reason, errorCode: code,
     resultJson: { ...run.resultJson, stopReason: code, cancellation: requestedRunCancellation({}, reason) },
   }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, run.id))).returning();
+  await giveBackRefusedWaiterBox(tx, ended!, now);
   await settleNativeTerminalWake(tx, ended!);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
     .where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId), eq(issues.executionRunId, run.id)));

@@ -2,6 +2,8 @@ import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
+import { startsPastOpenDependency } from "./queued-dependency-start.fork.js";
+import { refusedWaiterHoldingBox } from "../native-runtime/native-owner-waiter-start.fork.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
@@ -2191,34 +2193,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const readiness = dependencyReadiness?.get(issueId);
       const unresolvedBlockerCount = readiness?.unresolvedBlockerCount ?? 0;
-      // The run's wake request records who asked for it.
-      const blockerStallVerified = unresolvedBlockerCount > 0 && await verifyBlockerStallWake(db, {
-        companyId: run.companyId, issueId, contextSnapshot: context,
-        requestedByActorType: run.wakeupRequestId
-          ? (await db.select({ actor: agentWakeupRequests.requestedByActorType }).from(agentWakeupRequests)
-            .where(eq(agentWakeupRequests.id, run.wakeupRequestId)).then(rows => rows[0]?.actor ?? null))
-          : null,
-      });
-      const monitorWakeVerified = unresolvedBlockerCount > 0 && await verifyIssueMonitorWake(db, {
-        companyId: run.companyId,
-        issueId,
-        agentId: run.agentId,
-        contextSnapshot: context,
-        wakeupRequestId: run.wakeupRequestId,
-      });
+      // Fork: the rule lives in one function, so a run that waited on another controller's warm session is judged by it too.
       if (
-        unresolvedBlockerCount > 0 &&
-        !allowsDependencyBlockedWake(
-          context,
-          ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
-          blockerStallVerified,
-          await isVerifiedDependencyInteractionResponse(db, { companyId: run.companyId,
-            issueId, agentId: run.agentId, context }),
-          monitorWakeVerified,
-        ) &&
-        // A removal has to restore the new wait, not just drop the run.
-        // Its locked claim below rechecks the entire dependency graph.
-        !savedDecision(run) && !await removalForRun(db, run)
+        unresolvedBlockerCount > 0 && !await startsPastOpenDependency(db, run, issueId)
       ) {
         await cancelQueuedRunForBlockedDependencies(
           run,
@@ -2377,6 +2354,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (issueId) {
         const owing = await runOwingWarmClose(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id });
         if (owing) return declined("predecessor_cleanup_pending", owing);
+        // Fork: a refused owner waiter ended without its executor, so its box comes back later. Started before that, this
+        // run gets a new box and refuses the session's backup (backup_without_reusable_lease). It waits for the box.
+        const holding = await refusedWaiterHoldingBox(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id });
+        if (holding) return declined("predecessor_cleanup_pending", holding);
       }
       // The source turn can finish, and its reply land, between the answer before
       // this claim and this lock. Leave the run queued: the next pass asks again.
