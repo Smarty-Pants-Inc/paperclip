@@ -12,9 +12,9 @@
     }
   ],
   "coverage": {
-    "measured": 2347,
+    "measured": 2351,
     "withSetup": 2317,
-    "inventory": 2447
+    "inventory": 2451
   },
   "durations": {
     "server/scripts/build-config.test.mjs": 13793,
@@ -248,6 +248,7 @@
     "server/src/__tests__/chat-channels/discord-gateway-lease.integration.test.ts": 7200,
     "server/src/__tests__/chat-channels/discord-modals-and-publications.integration.test.ts": 6507,
     "server/src/__tests__/chat-channels/discord-setup-and-commands.integration.test.ts": 72200,
+    "server/src/__tests__/chat-channels/failed-retry-backup-exhausted.integration.test.ts": 5689,
     "server/src/__tests__/chat-channels/github-lifecycle-and-revocation.integration.test.ts": 17500,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.fork-drain.integration.test.ts": 30815,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.integration.test.ts": 67500,
@@ -265,6 +266,8 @@
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 20202,
     "server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts": 20859,
     "server/src/__tests__/chat-channels/message-after-stop.integration.test.ts": 9303,
+    "server/src/__tests__/chat-channels/native-retry-production-restore.fork.integration.test.ts": 40115,
+    "server/src/__tests__/chat-channels/native-retry-restored-thread.fork.integration.test.ts": 310880,
     "server/src/__tests__/chat-channels/slack-form-enrollment-wait.integration.test.ts": 12547,
     "server/src/__tests__/chat-channels/slack-ingress-and-threads.integration.test.ts": 9836,
     "server/src/__tests__/chat-channels/slack-interactions-and-files.integration.test.ts": 28768,
@@ -2057,6 +2060,7 @@
     "server/src/services/native-runtime/native-github-access.test.ts": 30690,
     "server/src/services/native-runtime/native-harness-backup-archive.test.ts": 1169,
     "server/src/services/native-runtime/native-harness-backup-cleanup.test.ts": 780,
+    "server/src/services/native-runtime/native-harness-backup-displaced-save.fork.integration.test.ts": 7371,
     "server/src/services/native-runtime/native-harness-backup-publication.test.ts": 1357,
     "server/src/services/native-runtime/native-harness-backup-stamp.test.ts": 1039,
     "server/src/services/native-runtime/native-harness-backup-storage.integration.test.ts": 29009,

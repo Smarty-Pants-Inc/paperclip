@@ -1544,6 +1544,16 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
     return { sourceActionIds: sourceIds, skippedActionIds: skippedIds } satisfies TaskRetryInput;
   }
 
+  /** A direct Retry has one durable action per failed run. When its automatic
+   * checks of the saved session ran out, no wake and no run exist, so a person
+   * may authorize it again after a repair. An admitted Retry keeps its history. */
+  async function exhaustedBeforeAdmission(tx: DbOrTransaction, action: typeof chatActions.$inferSelect, retryIntentId?: string) {
+    if (retryIntentId || action.status !== "failed" || action.result?.code !== "failed_chat_retry_backup_unavailable") return false;
+    const [receipt] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, action.companyId), eq(agentWakeupRequests.id, action.id)));
+    return !receipt;
+  }
+
   async function prepareFailedChatRunRetry(
     tx: DbOrTransaction,
     input: {
@@ -1601,7 +1611,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
           : JSON.stringify(existing.payload) !== JSON.stringify(payload))
       )
         throw failedChatRetryDenied();
-      return { actionId: existing.id, issueId: input.issueId };
+      if (!await exhaustedBeforeAdmission(tx, existing, input.retryIntentId)) return { actionId: existing.id, issueId: input.issueId };
     }
     if (!input.retryIntentId) {
       if (!source) throw failedChatRetryDenied();
@@ -1626,7 +1636,13 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
     if (busy || !input.initiatedByUserId) throw failedChatRetryDenied();
     const now = new Date();
     await notifyChatActionWork(tx, "failed_run_retry");
-    const [intent] = await tx
+    // This person authorized the same input again, and the saved session was
+    // checked and pinned again above. Reopen the one Retry of this failed run.
+    const [reopened] = existing ? await tx.update(chatActions).set({ payload, status: "issued", updatedAt: now,
+      result: { code: "failed_chat_retry_queued", attemptCount: 0, reauthorizedCount: Number(existing.result?.reauthorizedCount ?? 0) + 1 },
+    }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, input.companyId), eq(chatActions.status, "failed"))).returning() : [];
+    if (existing && !reopened) throw failedChatRetryDenied();
+    const [intent] = reopened ? [reopened] : await tx
       .insert(chatActions)
       .values({
         companyId: input.companyId,
@@ -1654,6 +1670,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       details: {
         retryActionId: intent.id,
         issueId: input.issueId,
+        ...(reopened ? { reauthorized: true } : {}),
         ...(source ? { commentCount: source.commentIds.length } : { sourceAuthorizationPending: true }),
       },
     });

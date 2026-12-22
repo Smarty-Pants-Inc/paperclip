@@ -6,8 +6,8 @@
     "github-actions:50250299599@3bc3cb20a5f6"
   ],
   "coverage": {
-    "measured": 28,
-    "inventory": 28
+    "measured": 31,
+    "inventory": 31
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
@@ -15,6 +15,7 @@
     "server/src/__tests__/chat-channels/discord-gateway-lease.integration.test.ts": 7200,
     "server/src/__tests__/chat-channels/discord-modals-and-publications.integration.test.ts": 36248,
     "server/src/__tests__/chat-channels/discord-setup-and-commands.integration.test.ts": 72200,
+    "server/src/__tests__/chat-channels/failed-retry-backup-exhausted.integration.test.ts": 5689,
     "server/src/__tests__/chat-channels/github-lifecycle-and-revocation.integration.test.ts": 17500,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.fork-drain.integration.test.ts": 7758,
     "server/src/__tests__/chat-channels/github-retry-and-recovery.integration.test.ts": 67500,
@@ -32,6 +33,8 @@
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 62020,
     "server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts": 52606,
     "server/src/__tests__/chat-channels/message-after-stop.integration.test.ts": 9303,
+    "server/src/__tests__/chat-channels/native-retry-production-restore.fork.integration.test.ts": 40115,
+    "server/src/__tests__/chat-channels/native-retry-restored-thread.fork.integration.test.ts": 310880,
     "server/src/__tests__/chat-channels/slack-form-enrollment-wait.integration.test.ts": 12547,
     "server/src/__tests__/chat-channels/slack-ingress-and-threads.integration.test.ts": 45584,
     "server/src/__tests__/chat-channels/slack-interactions-and-files.integration.test.ts": 94522,

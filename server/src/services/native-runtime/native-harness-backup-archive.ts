@@ -20,6 +20,7 @@ const fail = () => new Error("native_harness_archive_invalid");
 // before Pi starts and removes it once Pi answers. A run killed inside that window leaves it (or its temp) on disk:
 // it never enters a saved archive (rf-5, 2026-11-28).
 const PI_LANGFUSE_SECRET_FILE = /(?:^|\/)pi-home\/agent\/langfuse\.json(?:\.[0-9a-f-]{36}\.tmp)?$/u;
+export const isUnsavedNativeHarnessSecret = (entry: string) => PI_LANGFUSE_SECRET_FILE.test(entry);
 export function nativeHarnessArchiveSizeLimit(contentBytes: number) {
   if (!Number.isSafeInteger(contentBytes) || contentBytes < 0 || contentBytes > MAX_NATIVE_HARNESS_BYTES) throw fail();
   return Math.min(MAX_NATIVE_HARNESS_OBJECT_BYTES, contentBytes + MAX_NATIVE_HARNESS_TAR_OVERHEAD_BYTES);

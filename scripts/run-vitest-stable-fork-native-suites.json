@@ -24,5 +24,6 @@
   "server/src/services/native-runtime/pi-declared-pack-successor.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-pack-successor-cold-resume.fork.integration.test.ts",
   "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
-  "server/src/__tests__/chat-channels/native-retry-restored-thread.fork.integration.test.ts"
+  "server/src/__tests__/chat-channels/native-retry-restored-thread.fork.integration.test.ts",
+  "server/src/__tests__/chat-channels/native-retry-production-restore.fork.integration.test.ts"
 ]

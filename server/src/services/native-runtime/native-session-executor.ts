@@ -44,6 +44,7 @@ import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { beforeCapTurn, capStart } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { nativeHarnessQuarantineRoot, nativeHarnessRetryStagePrefix, retireNativeHarnessRetryStage } from "./native-harness-backup-custody.fork.js";
 import { assertChatRestoreReservation, chatProviderDigest, NativeHarnessBackupRestoreRefusalError,
   pinChatRestore, requireChatRestore, type ChatRestorePin } from "./failed-chat-restore.fork.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
@@ -6737,6 +6738,8 @@ export type NativeFailedRunRetryStateInput = {
   processGroupId: number | null;
   recoveryMode: "bootstrap_retry" | "exact_checkpoint_resume";
   allowVerifiedBackup: boolean;
+  /** Fork: the controller journal of a run that keeps it in the database. Its file on disk is only a marker. */
+  controller?: { identity: Record<string, unknown>; ackedSourceSeq: number };
 };
 
 type NativeFailedRunRetryState =
@@ -6817,7 +6820,7 @@ function evaluateNativeFailedRunRetryState(input: NativeFailedRunRetryStateInput
       }
       return safe;
     }
-    const identity = readRunnerdDurableIdentity(root);
+    const identity = input.controller?.identity ?? readRunnerdDurableIdentity(root);
     if (
       !durableIdentityMatchesSession(identity, execution) ||
       !durableIdentityMatchesExecution(identity, execution) ||
@@ -6907,10 +6910,40 @@ export type ChatRestorePlan = {
   root: string; leaseIds: string[];
 };
 
+/**
+ * A live run keeps its controller journal in the database and leaves only a
+ * marker on disk. Read the journal of exactly the run that marker names, in the
+ * caller's transaction. Without a marker the file on disk stays the authority.
+ */
+async function databaseControllerState(tx: Db, input: NativeFailedRunRetryStateInput): Promise<NativeFailedRunRetryStateInput["controller"]> {
+  let execution: NativeExecutionInput;
+  try { execution = parseNativeExecutionInput(input.execution); } catch { return undefined; }
+  const root = scopedRunnerdStateRoot(execution);
+  if (readRunnerdDurableIdentity(root)) return undefined;
+  const marker = readRunnerdDurableIdentity(root, true);
+  if (!marker || marker.runId !== input.runId) return undefined;
+  // A retired or unreadable journal proves nothing; the state check then denies the Retry as before.
+  const checkpoint = await loadNativeRunnerCheckpoint(tx, { companyId: input.companyId, issueId: input.issueId, runId: input.runId })
+    .catch(() => null);
+  if (!checkpoint) return undefined;
+  const controllerRoot = mkdtempSync(join(tmpdir(), "paperclip-chat-retry-"));
+  try {
+    checkpoint.restoreSessionDirectory(controllerRoot);
+    const identity = readRunnerdDurableIdentity(controllerRoot);
+    const ackedSourceSeq = readRunnerdControllerAckedSourceSeq(controllerRoot);
+    if (!identity || ackedSourceSeq === null || REMOTE_RUNNER_IDENTITY_FIELDS.some(field => identity[field] !== marker[field])) return undefined;
+    return { identity, ackedSourceSeq };
+  } finally { rmSync(controllerRoot, { recursive: true, force: true }); }
+}
+
+const chatControllerAckedSourceSeq = (input: NativeFailedRunRetryStateInput, root: string) =>
+  input.controller?.ackedSourceSeq ?? readRunnerdControllerAckedSourceSeq(root);
+
 /** Inspect only bounded metadata under the chat authorization locks. A missing
  * suspended copy is not authority to replace a damaged or unproven slot. */
-export async function planFailedChatRestore(tx: Db, input: NativeFailedRunRetryStateInput,
+export async function planFailedChatRestore(tx: Db, retryInput: NativeFailedRunRetryStateInput,
   checkpointIdentity: unknown, leaseIds: string[]): Promise<boolean | ChatRestorePlan> {
+  const input = { ...retryInput, controller: await databaseControllerState(tx, retryInput) };
   const state = evaluateNativeFailedRunRetryState(input, "inspect");
   if (state.kind !== "backup") return state.kind === "safe";
   // Without a durable store keep the original read-only local proof.
@@ -6921,7 +6954,7 @@ export async function planFailedChatRestore(tx: Db, input: NativeFailedRunRetryS
   }
   const { execution, root } = state;
   const identity = record(checkpointIdentity);
-  const ackedSourceSeq = readRunnerdControllerAckedSourceSeq(root);
+  const ackedSourceSeq = chatControllerAckedSourceSeq(input, root);
   requireChatRestore(input.recoveryMode === "exact_checkpoint_resume" && ackedSourceSeq !== null &&
     identity.companyId === input.companyId && identity.agentId === input.agentId && identity.issueId === input.issueId &&
     identity.runId === input.runId && identity.sessionId === input.nativeSessionId);
@@ -6953,11 +6986,11 @@ function chatBackupSlot(root: string) {
 
 export function assertChatBackupMetadata(plan: ChatRestorePlan, candidate?: string) {
   const { pin, input } = plan;
-  const root = candidate ?? chatBackupSlot(plan.root).current;
+  const slot = candidate ?? chatBackupSlot(plan.root).current;
   try {
-    requireChatRestore(isSafeNativeStateDirectory(root) && readRunnerdControllerAckedSourceSeq(plan.root) === pin.ackedSourceSeq &&
-      evaluateNativeFailedRunRetryState(input, { root, ackedSourceSeq: pin.ackedSourceSeq }).kind === "safe");
-    const manifest = readBoundedNativeFile(join(root, "manifest.json"), NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "manifest_too_large");
+    requireChatRestore(isSafeNativeStateDirectory(slot) && chatControllerAckedSourceSeq(input, plan.root) === pin.ackedSourceSeq &&
+      evaluateNativeFailedRunRetryState(input, { root: slot, ackedSourceSeq: pin.ackedSourceSeq }).kind === "safe");
+    const manifest = readBoundedNativeFile(join(slot, "manifest.json"), NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "manifest_too_large");
     requireChatRestore(nativeHarnessBackupManifestSha256(manifest) === pin.manifestSha256 &&
       plan.leaseIds.includes(JSON.parse(manifest.toString("utf8")).sourceProviderLeaseId));
   } catch {
@@ -6993,19 +7026,19 @@ export async function verifyChatRestoreForDispatch(db: Db, execution: NativeExec
 export async function stageFailedChatRestore(db: Db, plan: ChatRestorePlan,
   publish: (commit: (current: ChatRestorePlan) => void) => Promise<void>) {
   let staging: string | undefined;
-  let scopeRoot: string | undefined;
   let reauthorizing = false;
+  const { root, execution, pin } = plan;
+  const quarantineRoot = nativeHarnessQuarantineRoot(harnessBackupRoot(root));
   try {
-    const { root, execution, pin } = plan;
-    scopeRoot = root;
     const slot = chatBackupSlot(root);
     let candidate = slot.current;
     if (!slot.existing) {
       const storage = durableNativeHarnessStorage();
       if (!storage) throw new NativeHarnessBackupRestoreRefusalError("storage_unavailable");
-      staging = mkdtempSync(join(root, ".retry-"));
+      mkdirSync(slot.parent, { recursive: true, mode: 0o700 });
+      staging = mkdtempSync(join(slot.parent, nativeHarnessRetryStagePrefix));
       requireChatRestore(await restoreDurableNativeHarnessBackup({ db, storage, companyId: plan.input.companyId,
-        scopeDigest: pin.scopeDigest, backupRoot: staging, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }));
+        scopeDigest: pin.scopeDigest, backupRoot: staging, quarantineRoot, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }));
       candidate = join(staging, "current");
     }
     const verified = await verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId: pin.runnerInstanceId }, [candidate]);
@@ -7030,18 +7063,11 @@ export async function stageFailedChatRestore(db: Db, plan: ChatRestorePlan,
     throw new NativeHarnessBackupRestoreRefusalError();
   } finally {
     if (staging) {
-      // A refusal must keep the downloaded, unpacked store copy for inspection
-      // instead of deleting it with the scratch directory. Never move or delete
-      // the live session directory or a local slot holding un-stored turns.
-      const unpacked = join(staging, "failover-backups", "current");
-      const stagedQuarantine = join(staging, "quarantine");
-      if (scopeRoot && (existsSync(unpacked) || existsSync(stagedQuarantine))) {
-        const quarantine = join(harnessBackupRoot(scopeRoot), "quarantine");
-        mkdirSync(quarantine, { recursive: true, mode: 0o700 });
-        if (existsSync(unpacked)) renameSync(unpacked, join(quarantine, `chat-retry-${Date.now()}-${randomUUID()}`));
-        if (existsSync(stagedQuarantine)) renameSync(stagedQuarantine, join(quarantine, `chat-retry-store-${Date.now()}-${randomUUID()}`));
-      }
-      await removeNativeHarnessBackup(staging);
+      // The unpacked copy is staged at `<staging>/current` until the commit
+      // above renames it. After any later refusal it is still there: keep it.
+      // If it cannot be moved, the stage stays; the evidence sweep adopts it.
+      await retireNativeHarnessRetryStage(staging, quarantineRoot, pin.scopeDigest).catch(err =>
+        logger.warn({ err, scope: pin.scopeDigest }, "a refused chat Retry left its unpacked saved session in its private stage"));
     }
   }
 }

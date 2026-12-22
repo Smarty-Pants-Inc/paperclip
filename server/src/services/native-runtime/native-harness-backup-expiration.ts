@@ -22,9 +22,11 @@ import { nativeSessionScopeDigestIsBusy } from "./native-session-executor.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeHarnessBackupExpirationScope } from "../native-harness-backup-expiration-notifications.js";
-import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
+import { durableNativeHarnessStorage, NATIVE_HARNESS_RESTORE_MAX_MS } from "./native-harness-backup-storage.js";
 import { isObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
 import type { StorageService } from "../../storage/types.js";
+import { adoptStrandedNativeHarnessStages, nativeHarnessQuarantinedAt, nativeHarnessQuarantineRoot,
+  nativeHarnessSaveIsStored } from "./native-harness-backup-custody.fork.js";
 import { releaseExpiredNativeProviderArtifactRun } from "./native-provider-artifacts.js";
 
 export const NATIVE_HARNESS_BACKUP_EXPIRATION_INTERVAL_MS = 60 * 60 * 1000;
@@ -292,7 +294,7 @@ export function nativeHarnessBackupExpirationService(
   const includeBackups = defaults.duty !== "evidence";
   const includeEvidence = defaults.duty !== "backups";
   let cursor: string | null = null;
-  let resume: { scope: string; archive: string } | null = null;
+  let resume: { scope: string; archive: string; saved?: string } | null = null;
   let quarantineCursor: string | null = null;
   let phase: "sessions" | "quarantine" = "sessions";
   let passActive = false;
@@ -317,7 +319,7 @@ export function nativeHarnessBackupExpirationService(
         or(eq(nativeHarnessBackups.status, "retired"), lt(nativeHarnessBackups.createdAt, options.closedBefore))))
       .orderBy(asc(nativeHarnessBackups.id)).limit(options.maxEntries + 1);
     const assessments = await assessSessionRetention(db, candidates.slice(0, options.maxEntries)
-      .filter(candidate => candidate.survivingRunId && candidate.sessionId && !["retired", "pending", "superseded"].includes(candidate.status))
+      .filter(candidate => candidate.survivingRunId && candidate.sessionId && !["retired", "pending", "abandoned", "superseded"].includes(candidate.status))
       .map(candidate => ({ key: candidate.id, scopeDigest: candidate.scopeDigest,
         identity: { runId: candidate.runId, normalizedSessionId: candidate.sessionId!, environmentLeaseId: null } })),
     { closedBefore: options.closedBefore, checkpoint: true });
@@ -334,7 +336,7 @@ export function nativeHarnessBackupExpirationService(
       }
       if (candidate.survivingRunId && !candidate.sessionId) continue;
       try {
-        if (candidate.status === "pending" || candidate.status === "superseded") {
+        if (["pending", "abandoned", "superseded"].includes(candidate.status)) {
           if (await isObsoleteNativeHarnessBackup(db, candidate, options.closedBefore)) result.candidates++;
           continue;
         }
@@ -573,6 +575,14 @@ export function nativeHarnessBackupExpirationService(
       context.retry();
       return skip("session_active");
     }
+    // Retired session state can carry its own quarantined saves.
+    const saved = await retireSavedQuarantine(path.join(target, "failover-backups"), scopeDigest, null, context, result);
+    if (saved.kept || saved.stoppedAt !== null) {
+      // Stopped by the budget alone: proven copies left the list, so a later pass gets further.
+      if (saved.kept) context.dueAt(context.now + context.retentionMs);
+      else context.retry();
+      return skip("unproven_evidence");
+    }
     const bytes = await allocatedBytes(target);
     result.evidenceCandidates++;
     result.evidenceCandidateBytes += bytes;
@@ -586,6 +596,56 @@ export function nativeHarnessBackupExpirationService(
     await removeBackupTree(trash);
     result.evidenceRemoved++;
     result.evidenceReclaimedBytes += bytes;
+  }
+
+  /**
+   * Fork: saves that were displaced or refused without proof that the store
+   * holds them. Age alone never deletes one: its own stored version must match,
+   * now. The rest is reported and looked at again after another retention period.
+   */
+  async function retireSavedQuarantine(
+    backupRoot: string,
+    scopeDigest: string,
+    resumeAfter: string | null,
+    context: EvidenceContext,
+    result: NativeHarnessBackupExpirationResult,
+  ): Promise<{ kept: number; stoppedAt: string | null }> {
+    const parent = nativeHarnessQuarantineRoot(backupRoot);
+    let kept = 0;
+    if (!(await isRealDirectory(backupRoot))) return { kept, stoppedAt: null };
+    if (!context.dryRun && resumeAfter === null && !context.isSessionBusy(scopeDigest)) {
+      await adoptStrandedNativeHarnessStages(backupRoot, context.retainedBefore, scopeDigest);
+    }
+    if (!(await isRealDirectory(parent))) return { kept, stoppedAt: null };
+    if (!context.dryRun) await removeExpiredLeftovers(parent, context, result);
+    let last = resumeAfter ?? "";
+    for (const name of (await fs.readdir(parent)).filter(name => name > last && !name.startsWith(EXPIRED_PREFIX)).sort()) {
+      if (!context.canInspect()) return { kept, stoppedAt: last };
+      result.checked++;
+      last = name;
+      try {
+        const target = path.join(parent, name);
+        const quarantinedAt = nativeHarnessQuarantinedAt(name) ?? 0;
+        const stat = await fs.lstat(target);
+        const due = (quarantinedAt > 0 && quarantinedAt <= context.now ? quarantinedAt : stat.mtimeMs) < context.retainedBefore;
+        const storage = due ? defaults.storage ?? durableNativeHarnessStorage() : null;
+        if (due && !(storage && await nativeHarnessSaveIsStored({ db, storage, scopeDigest, root: target, readObject: true,
+          signal: AbortSignal.timeout(NATIVE_HARNESS_RESTORE_MAX_MS) }))) {
+          kept++;
+          result.skipped.unproven_evidence = (result.skipped.unproven_evidence ?? 0) + 1;
+          context.dueAt(context.now + context.retentionMs);
+          continue;
+        }
+        await retireEvidence(parent, name, scopeDigest, quarantinedAt, context, result);
+        if (await isRealDirectory(target)) kept++;
+      } catch (err) {
+        kept++;
+        result.failed++;
+        context.retry();
+        logger.warn({ err, scope: scopeDigest }, "native runner evidence retention skipped a quarantined save");
+      }
+    }
+    return { kept, stoppedAt: null };
   }
 
   async function retireContinuityBreaks(
@@ -726,6 +786,7 @@ export function nativeHarnessBackupExpirationService(
           break;
         }
         const resumeAfter = resume?.scope === name ? resume.archive : null;
+        const resumeSaved = resume?.scope === name ? resume.saved ?? null : null;
         if (resume && name >= resume.scope) resume = null;
         if (resumeAfter === null) result.checked++;
         const previous = cursor;
@@ -753,7 +814,16 @@ export function nativeHarnessBackupExpirationService(
         if (!evidencePass) continue;
         let stoppedAt: string | null = null;
         try {
-          stoppedAt = await retireContinuityBreaks(root, name, resumeAfter, context, result);
+          if (resumeSaved === null) stoppedAt = await retireContinuityBreaks(root, name, resumeAfter, context, result);
+          if (stoppedAt === null) {
+            const saved = await retireSavedQuarantine(path.join(root, "failover-backups"), name, resumeSaved, context, result);
+            if (saved.stoppedAt !== null) {
+              resume = { scope: name, archive: resumeAfter ?? "", saved: saved.stoppedAt };
+              cursor = previous;
+              result.truncated = true;
+              break;
+            }
+          }
         } catch (err) {
           result.failed++;
           context.retry();

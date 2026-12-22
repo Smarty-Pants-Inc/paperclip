@@ -3,6 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { agentTaskSessions, chatActions, heartbeatRuns, issues, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
+import { fenceAbandonedNativeHarnessUploads } from "./native-harness-backup-custody.fork.js";
+import { NATIVE_HARNESS_PERSIST_MAX_MS } from "./native-harness-backup-storage.js";
 
 /** A commitment to a single authorized source, not an alternative source of
  * authority. No paths, chat text or provider account identifiers go in a wake. */
@@ -52,6 +54,9 @@ export async function pinChatRestore(tx: Db, binding: Binding, source: Omit<Chat
     .orderBy(desc(agentTaskSessions.updatedAt), desc(sql`${agentTaskSessions.taskKey} = ${issueId}`))
     .limit(1).for("share", { of: agentTaskSessions, noWait: true });
   requireChatRestore(pointer && pointer.runId === source.sourceRunId && pointer.sessionId === source.nativeSessionId);
+  // A save that is still uploading stops a Retry. One whose writer is gone is
+  // named and skipped: the cursor check still refuses an older current copy.
+  await fenceAbandonedNativeHarnessUploads(tx, { companyId, scopeDigest: source.scopeDigest }, NATIVE_HARNESS_PERSIST_MAX_MS);
   const rows = await tx.select({ id: nativeHarnessBackups.id, status: nativeHarnessBackups.status,
     runId: nativeHarnessBackups.runId, issueId: nativeHarnessBackups.issueId, manifestSha256: nativeHarnessBackups.manifestSha256 })
     .from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId),
