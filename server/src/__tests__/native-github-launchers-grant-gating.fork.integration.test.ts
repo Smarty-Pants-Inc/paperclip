@@ -924,27 +924,35 @@ if (config.mode === 'steer') {
     }
   }, 150_000);
 
-  realProcessIt("a pending Steer starts no bridge, and its acceptance starts one for the new person's grant", async () => {
-    const db = createDb(fixture.current.temporary.connectionString);
-    try {
-      const binding = await seedRun(db);
-      const personal = await credentials.grant(binding as never, USER_B);
-      await secretService(db).rotate(personal.secretId, { value: "steered-token" });
-      const commentId = randomUUID();
-      await db.insert(issueComments).values({
-        id: commentId, companyId: binding.companyId, issueId: binding.issueId, authorUserId: USER_B, body: "Use my GitHub",
-      });
-      const pending = await reserveSteeredIdentity(db, { companyId: binding.companyId, runId: binding.runId, issueId: binding.issueId, messageId: commentId });
-      const run = await openAccess(db, binding);
+  for (const granted of [true, false]) {
+    realProcessIt(`a command during a pending Steer waits for its acceptance, and ${granted ? "gets the new person's grant" : "the bridge ends when that person has none"}`, async () => {
+      const db = createDb(fixture.current.temporary.connectionString);
       try {
-        expect((await run.gh()).stdout).toContain("token=[]");
-        expect({ bridgeStarted: run.bridgeStarted(), polls: run.polls() }).toEqual({ bridgeStarted: false, polls: 0 });
-        await reconcileSteeredIdentity(db, pending!);
-        await run.published();
-        expect((await run.gh()).stdout).toContain("token=[steered-token]");
-      } finally { await run.close(); }
-    } finally { await db.$client.end({ timeout: 1 }); }
-  }, 150_000);
+        const binding = await seedRun(db);
+        if (granted) {
+          const personal = await credentials.grant(binding as never, USER_B);
+          await secretService(db).rotate(personal.secretId, { value: "steered-token" });
+        }
+        const commentId = randomUUID();
+        await db.insert(issueComments).values({
+          id: commentId, companyId: binding.companyId, issueId: binding.issueId, authorUserId: USER_B, body: "Use my GitHub",
+        });
+        const pending = await reserveSteeredIdentity(db, { companyId: binding.companyId, runId: binding.runId, issueId: binding.issueId, messageId: commentId });
+        const run = await openAccess(db, binding);
+        try {
+          let answered = false;
+          const first = run.gh().finally(() => { answered = true; });
+          await run.published();
+          await new Promise(resolve => setTimeout(resolve, 750));
+          expect(answered).toBe(false);
+          await reconcileSteeredIdentity(db, pending!);
+          expect((await first).stdout).toContain(granted ? "token=[steered-token]" : "token=[]");
+          if (granted) expect((await run.gh()).stdout).toContain("token=[steered-token]");
+          else { await run.withdrawn(); await run.quiet(); }
+        } finally { await run.close(); }
+      } finally { await db.$client.end({ timeout: 1 }); }
+    }, 150_000);
+  }
 
   /** Holds whoever passes it from `close` to `open`. */
   function gate() {

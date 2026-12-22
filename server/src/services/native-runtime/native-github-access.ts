@@ -322,9 +322,9 @@ export async function createNativeGitHubAccess(input: {
       const waited = new AbortController();
       // Only a clear "no grant" keeps the bridge from starting. Without an answer in time it starts as it always did,
       // or the run's first command would go without GitHub; the read behind activation withdraws it if there is none.
-      // A steered identity that is not accepted yet (409) is clear: no operation gets a grant until it is.
+      // A steered identity that is not accepted yet (409) is no answer either: a command waits for the acceptance.
       grantLive = await Promise.race([
-        presence({ ...input.scope, runId: input.scope.runId ?? "" }).catch((error: { status?: number }) => error?.status === 409 ? false : undefined),
+        presence({ ...input.scope, runId: input.scope.runId ?? "" }).catch(() => undefined),
         delay(PRESENCE_START_WAIT_MS, undefined, { signal: waited.signal }).catch(() => undefined),
       ]) !== false;
       waited.abort();
