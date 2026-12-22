@@ -823,6 +823,21 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       expect(f.said(turn.runId, "hindsight_pages.waiting_for_box")).toBeTruthy();
     });
 
+    it.each(["with page tools", "without page tools"])("waits past the limit on a restored box of which nothing is recorded, when no row names the source of its disk (agent %s)", async form => {
+      const other = await conversation();
+      await other.pages.give();
+      await other.say();
+      const f = await conversation();
+      await (form === "with page tools" ? f.pages : f.other).give();
+      f.box.putBack(other.box.disk());
+      f.acquisition.restoredFromSnapshotAt = new Date().toISOString();
+      Object.assign(f.box.silence, { of: "folder", looks: 2 });
+      const turn = await f.say();
+      expect(turn.heldAtStart).toEqual([]);
+      expect(turn.looksAtStart).toBe(3);
+      expect(f.said(turn.runId, "hindsight_pages.waiting_for_box")).toBeTruthy();
+    });
+
     it("does not wait on a restored box for pages that are the agent's own", async () => {
       const f = await conversation();
       await f.pages.give();

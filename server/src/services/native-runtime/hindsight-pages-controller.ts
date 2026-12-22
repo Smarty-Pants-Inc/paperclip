@@ -51,7 +51,7 @@ export type PagesBoxRecord = {
 
 type PagesOwner = { agentId: string; scope: string };
 const ownerKey = (owner: PagesOwner): string => `${owner.agentId}:${owner.scope}`;
-/** Of a box that named an epoch no record of ours has, or whose record does not say: anyone's. */
+/** Of a box that named an epoch no record of ours has, whose record does not say, or that was restored from nobody knows what: anyone's. */
 const HELD_FOR_ANYONE = "anyone";
 /** Whose pages the box may hold by this record alone. N is saved as risen before its generation is sent. An isolated record of an
  * earlier build does not say whose pages its failed wipe left. */
@@ -76,7 +76,7 @@ export type PagesBoxStore = {
   rememberRestored(): Promise<void>;
   /** By the lease rows alone, without asking the box: may it hold pages of anyone but this owner (null: not known, so of anyone)?
    * No for a box that never had any, and for one proven empty since. While a restore of its disk is open, whatever this box, or the
-   * box it was restored from, ever held counts again. */
+   * box it was restored from, ever held counts again; with no record of this box and no source named, anyone's pages do. */
   mayHoldPagesOfAnother(owner: PagesOwner | null): Promise<boolean>;
   save(record: PagesBoxRecord): Promise<void>;
   /** This run is still the one the lease serves and the box record still names this owner and epoch. */
@@ -500,7 +500,8 @@ export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; env
   const readRestored = async () => {
     const { records, restored, open } = await read();
     const before = !open ? [] : await Promise.all([...new Set(restored.flatMap(one => one.from && one.from !== scope.box ? [one.from] : []))].map(box => read(box)));
-    const back = open ? [...new Set([...records, ...before.flatMap(one => one.records)].flatMap(r => [...holdersOf(r), ...heldBefore(r)]))] : null;
+    const unknown = records.length === 0 && restored.some(one => !one.from); // no record of this box, and none names the disk's source
+    const back = open ? [...new Set([...(unknown ? [HELD_FOR_ANYONE] : []), ...[...records, ...before.flatMap(one => one.records)].flatMap(r => [...holdersOf(r), ...heldBefore(r)])])] : null;
     return { records, restored, back };
   };
   const load = async () => {
