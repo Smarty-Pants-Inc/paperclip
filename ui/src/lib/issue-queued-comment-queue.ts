@@ -142,6 +142,7 @@ export function normalizeIssueQueuedCommentQueue(
   const wait = record(source?.executionWait);
 
   return {
+    ...(typeof source?.sendWouldSteer === "boolean" ? { sendWouldSteer: source.sendWouldSteer } : {}),
     issueId:
       typeof source?.issueId === "string" ? source.issueId : fallbackIssueId,
     queueId: typeof source?.queueId === "string" ? source.queueId : null,
@@ -261,13 +262,12 @@ export function isQueuedInterruptHandoff(queue: Pick<IssueQueuedCommentQueue, "s
 }
 
 /**
- * Whether the server's queue keeps this comment from the live reply for now: it lists the comment while that
- * reply cannot take steering, or holds it for its own run (`automaticHold`). A plain Send that expected to join
- * the reply is then shown as queued, not as "Sending into this reply".
+ * Only an unsupported reply or a hold on this message rules out the expected steer.
+ * A starting session can report temporary unavailability until it accepts the text.
  */
 export function queuedCommentHeldFromLiveReply(queue: IssueQueuedCommentQueue | null | undefined, commentId: string): boolean {
   const entry = queue?.entries.find(item => item.comment.id === commentId);
-  return Boolean(entry && (queue!.steeringDisposition !== "available" || entry.automaticHold));
+  return Boolean(entry && (queue!.steeringDisposition === "unsupported" || entry.automaticHold));
 }
 
 /**
