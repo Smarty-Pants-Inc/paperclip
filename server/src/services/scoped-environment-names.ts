@@ -46,16 +46,23 @@ function meaning(value: unknown): unknown {
 }
 
 /** Why an agent may not save `next` over `current`, or null. A value that stays as it is needs no one's right. */
-export function agentScopedEnvRefusal(current: unknown, next: unknown): string | null {
+export function agentScopedEnvRefusal(current: unknown, next: unknown, place = "a project's or a routine's environment"): string | null {
   const before = entriesOf(current), after = entriesOf(next);
   const names = [...new Set([...Object.keys(before), ...Object.keys(after)])]
     .filter(name => isPersonSetName(name) && !isDeepStrictEqual(meaning(before[name]), meaning(after[name])))
     .sort();
   return names.length === 0 ? null
-    : `Only a person who manages it can set, change or remove these names in a project's or a routine's environment: ${names.join(", ")}.`;
+    : `Only a person who manages it can set, change or remove these names in ${place}: ${names.join(", ")}.`;
 }
 
-export function assertAgentMaySaveScopedEnv(current: unknown, next: unknown): void {
-  const refusal = agentScopedEnvRefusal(current, next);
+export function assertAgentMaySaveScopedEnv(current: unknown, next: unknown, place?: string): void {
+  const refusal = agentScopedEnvRefusal(current, next, place);
   if (refusal) throw forbidden(refusal, { code: "scoped_environment_name_person_only" });
+}
+
+/** The same for a task's settings for its agent (assigneeAdapterOverrides); undefined leaves them as they are. */
+export function assertAgentMaySaveTaskEnv(current: unknown, next: unknown): void {
+  if (next === undefined) return;
+  const env = (overrides: unknown) => entriesOf(entriesOf(overrides).adapterConfig).env;
+  assertAgentMaySaveScopedEnv(env(current), env(next), "a task's settings for its agent");
 }

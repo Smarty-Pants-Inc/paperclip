@@ -7,6 +7,7 @@ import type {
   SharedWorkspaceConcurrency,
 } from "@paperclipai/shared";
 import { asString, parseObject } from "../adapters/utils.js";
+import { isAgentScopeName } from "./execution-environment-bindings.js";
 
 export type ParsedExecutionWorkspaceMode = Exclude<ExecutionWorkspaceMode, "inherit" | "reuse_existing">;
 
@@ -422,6 +423,12 @@ export function parseIssueAssigneeAdapterOverrides(
   const parsedAdapterConfig = Object.fromEntries(
     Object.entries(parseObject(parsed.adapterConfig)).filter(([key]) => key !== "homeMode"),
   );
+  // Fork: a task leaves the same names to the agent as a project and a routine do.
+  if (parsedAdapterConfig.env !== undefined) {
+    parsedAdapterConfig.env = Object.fromEntries(
+      Object.entries(parseObject(parsedAdapterConfig.env)).filter(([name]) => !isAgentScopeName(name)),
+    );
+  }
   const adapterConfig =
     Object.keys(parsedAdapterConfig).length > 0 ? parsedAdapterConfig : null;
   const useProjectWorkspace =

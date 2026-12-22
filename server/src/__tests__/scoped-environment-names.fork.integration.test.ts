@@ -8,10 +8,11 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { agents, authUsers, createDb, environments, issues, projects, routineRevisions, routines, type Db } from "@paperclipai/db";
+import { agents, authUsers, createDb, environments, heartbeatRuns, issues, projects, routineRevisions, routines, type Db } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { companyRoutes } from "../routes/companies.js";
+import { issueRoutes } from "../routes/issues.js";
 import { projectRoutes } from "../routes/projects.js";
 import { routineRoutes } from "../routes/routines.js";
 import { agentService } from "../services/agents.js";
@@ -60,6 +61,7 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     }));
     app.use("/api", projectRoutes(db));
     app.use("/api", routineRoutes(db));
+    app.use("/api", issueRoutes(db, {} as never));
     app.use("/api/companies", companyRoutes(db));
     app.use(errorHandler);
   }, 280_000);
@@ -107,8 +109,8 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     (await db.select({ env: routines.env }).from(routines).where(eq(routines.id, id)))[0]!.env;
 
   /** Start a real run of the other agent on a task of the project; return what its process was started with. */
-  async function runOther(f: Fixture, names: string[] = Object.keys(GUARDED)) {
-    const issue = await addTask(f);
+  async function runOther(f: Fixture, names: string[] = Object.keys(GUARDED), task?: Awaited<ReturnType<typeof addTask>>) {
+    const issue = task ?? await addTask(f);
     await rm(f.report, { force: true });
     const run = await heartbeat.wakeup(f.runner.id, { source: "on_demand", triggerDetail: "manual", reason: "manual",
       payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, projectId: f.project.id } });
@@ -122,8 +124,9 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     return Object.fromEntries(names.flatMap(name => env[name] === undefined ? [] : [[name, env[name]]]));
   }
 
-  const refusal = (...names: string[]) =>
-    `Only a person who manages it can set, change or remove these names in a project's or a routine's environment: ${[...names].sort().join(", ")}.`;
+  const refusal = (...names: string[]) => refusalIn("a project's or a routine's environment", ...names);
+  const refusalIn = (place: string, ...names: string[]) =>
+    `Only a person who manages it can set, change or remove these names in ${place}: ${[...names].sort().join(", ")}.`;
 
   it("keeps an agent's save of a project it can read out of another agent's next run", async () => {
     const f = await seed();
@@ -332,5 +335,49 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     } finally {
       await db.update(environments).set({ envVars: {} }).where(eq(environments.id, local!.id));
     }
+  });
+
+  it("keeps an agent's settings for a task out of the assigned agent's run", async () => {
+    const f = await seed();
+    const { BASH_ENV: _refusedForEveryone, ...env } = GUARDED;
+    const assigneeAdapterOverrides = { adapterConfig: { env } };
+    const task = { title: "Task", projectId: f.project.id, assigneeAgentId: f.runner.id, assigneeAdapterOverrides };
+    const created = await as(f, "agent")(request(app).post(`/api/companies/${f.companyId}/issues`)).send({ ...task, status: "todo" });
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    const carried = created.status === 201 ? await reported(f, Object.keys(env)) : (await runOther(f)).env;
+    const parent = await addTask(f);
+    const child = await as(f, "agent")(request(app).post(`/api/issues/${parent.id}/children`)).send({ ...task, status: "backlog" });
+    const place = "a task's settings for its agent";
+    expect({ created: [created.status, created.body.error], carried, child: [child.status, child.body.error] }).toEqual({
+      created: [403, refusalIn(place, ...Object.keys(env))], carried: {}, child: [403, refusalIn(place, ...Object.keys(env))],
+    });
+  });
+
+  it("keeps a person's settings on a task when an agent changes it, and leaves the runner's own names out of its run", async () => {
+    const f = await seed({ agentEnv: { PAPERCLIP_PI_SUBAGENTS: "agent-value" } });
+    const issue = await addTask(f);
+    // An agent's task change names the run that makes it.
+    const [writing] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.writer.id, status: "running",
+      responsibleUserId: f.userId, contextSnapshot: { issueId: issue.id } }).returning();
+    const patch = (who: "agent" | "person", env: object) => as(f, who)(request(app).patch(`/api/issues/${issue.id}`))
+      .set(who === "agent" ? { "X-Paperclip-Run-Id": writing!.id } : {})
+      .send({ assigneeAdapterOverrides: { adapterConfig: { env } } });
+    const set = { PAPERCLIP_PI_SUBAGENTS: "task-value", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL, MY_FEATURE: "1" };
+    const byPerson = await patch("person", set);
+    expect(byPerson.status, JSON.stringify(byPerson.body)).toBe(200);
+    // The agent reads the task and sends every value back.
+    const read = await as(f, "agent")(request(app).get(`/api/issues/${issue.id}`));
+    const stored = read.body.assigneeAdapterOverrides.adapterConfig.env as Record<string, string>;
+    expect(stored).toEqual(set);
+    const same = await patch("agent", { ...stored, MY_FEATURE: "2" });
+    expect(same.status, JSON.stringify(same.body)).toBe(200);
+    const changed = await patch("agent", { ...stored, ANTHROPIC_BASE_URL: "https://other.example.test" });
+    expect([changed.status, changed.body.error]).toEqual([403, refusalIn("a task's settings for its agent", "ANTHROPIC_BASE_URL")]);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, writing!.id));
+    const { runId, env } = await runOther(f, Object.keys(set), issue);
+    expect(env).toEqual({ PAPERCLIP_PI_SUBAGENTS: "agent-value", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL, MY_FEATURE: "2" });
+    const told = (await heartbeat.listEvents(runId)).filter(event => event.message?.includes("PAPERCLIP_PI_SUBAGENTS"));
+    expect(told).toHaveLength(1);
+    expect(JSON.stringify(told)).not.toContain("task-value");
   });
 });
