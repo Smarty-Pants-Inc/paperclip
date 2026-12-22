@@ -49,11 +49,17 @@ test("a reply being written shows its words while the run's saved log is still b
 
     // The saved log's answer is on its way for as long as the test wants; it never fails.
     let asked = 0, release!: () => void;
+    const answers: Array<{ status: number; body: string }> = [];
     const released = new Promise<void>(resolve => { release = resolve; });
     await page.route(url => url.pathname === `/api/heartbeat-runs/${runId}/log`, async route => {
       asked += 1;
       await released;
-      await route.continue().catch(() => {});
+      // Read the answer here: the browser gives out no answer's body any more once the page has moved on.
+      const response = await route.fetch().catch(() => null);
+      if (!response) return;
+      const body = await response.text();
+      answers.push({ status: response.status(), body });
+      await route.fulfill({ response, body }).catch(() => {});
     });
     const events = page.waitForResponse(response => new URL(response.url()).pathname === `/api/heartbeat-runs/${runId}/events`, { timeout: 90_000 });
     await page.goto(`/${f.company.issuePrefix}/chats/${f.agent.id}`);
@@ -69,11 +75,10 @@ test("a reply being written shows its words while the run's saved log is still b
     const shown = await words.first().waitFor({ state: "visible", timeout: 15_000 }).then(() => Math.round(performance.now() - started), () => null);
     console.log("live-reply-while-log-loads", JSON.stringify({ utc: new Date().toISOString(), logAsked: asked, logAnswered: false, wordsAfterMs: shown }));
     expect.soft(shown, "the words are shown while the log is still on its way").not.toBeNull();
-    const answered = page.waitForResponse(response => new URL(response.url()).pathname === `/api/heartbeat-runs/${runId}/log`);
     release();
-    const log = await answered;
-    expect(log.status(), "the saved log's answer").toBe(200);
-    expect(await log.text()).toContain(next);
+    await expect.poll(() => answers.length, { message: "the saved log's answer arrives", timeout: 20_000 }).toBeGreaterThan(0);
+    expect(answers[0]!.status, "the saved log's answer").toBe(200);
+    expect(answers[0]!.body).toContain(next);
     // The log takes over: what only it has appears, and the words that were there already stay, once.
     await expect(page.getByText(next, { exact: true })).toHaveCount(1);
     await expect(page.getByText(next, { exact: true })).toBeVisible();
