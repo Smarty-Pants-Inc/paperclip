@@ -181,6 +181,7 @@ export const DELIVERY_QUEUES = {
   agentTimers: "agent-timers",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",
+  nativeCheckpointMaintenance: "native-checkpoint-maintenance",
   claimLeaseExpiry: "claim-lease-expiry",
   scheduledBoardPosts: "scheduled-board-posts",
   managedChannelPools: "managed-channel-pools",

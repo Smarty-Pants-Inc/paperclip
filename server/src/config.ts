@@ -96,6 +96,11 @@ export interface Config extends StorageConfig {
   skillVersionRetentionDryRun: boolean;
   skillVersionRetentionKeepNewest: number;
   skillVersionRetentionGraceMinutes: number;
+  nativeCheckpointCompactionEnabled?: boolean;
+  nativeCheckpointCompactionMaxHeaders?: number;
+  nativeCheckpointCompactionMaxRuns?: number;
+  nativeCheckpointCompactionMaxBytes?: number;
+  nativeHarnessBackupPeriodicExpirationEnabled?: boolean;
   nativeHarnessBackupExpirationEnabled: boolean;
   nativeHarnessBackupExpirationDryRun: boolean;
   nativeHarnessBackupExpirationDays: number;
@@ -430,6 +435,11 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     skillVersionRetentionDryRun: process.env.PAPERCLIP_SKILL_VERSION_RETENTION_DRY_RUN === "true",
     skillVersionRetentionKeepNewest,
     skillVersionRetentionGraceMinutes,
+    nativeCheckpointCompactionEnabled: process.env.PAPERCLIP_NATIVE_CHECKPOINT_COMPACTION_ENABLED === "true",
+    nativeCheckpointCompactionMaxHeaders: nonNegativeIntegerEnv("PAPERCLIP_NATIVE_CHECKPOINT_COMPACTION_MAX_HEADERS", 32),
+    nativeCheckpointCompactionMaxRuns: nonNegativeIntegerEnv("PAPERCLIP_NATIVE_CHECKPOINT_COMPACTION_MAX_RUNS", 2),
+    nativeCheckpointCompactionMaxBytes: nonNegativeIntegerEnv("PAPERCLIP_NATIVE_CHECKPOINT_COMPACTION_MAX_BYTES", 2 * 1024 * 1024),
+    nativeHarnessBackupPeriodicExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_PERIODIC_EXPIRATION_ENABLED === "true",
     nativeHarnessBackupExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED === "true",
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",
     nativeHarnessBackupExpirationDays,
