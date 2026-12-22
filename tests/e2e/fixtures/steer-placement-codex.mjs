@@ -12,6 +12,13 @@ if (process.argv.includes("--version")) {
 // own log, never the next case's. Record method names and signals, not request bodies.
 const dir = readFileSync(join(process.argv[2], "current"), "utf8");
 const note = (step) => appendFileSync(join(dir, "provider.log"), `${Date.now()} ${step}\n`);
+// A case can name made-up texts; the log then says which request brought one of them, still without the request itself.
+const names = join(dir, "texts.json");
+const noteTexts = (method, params) => {
+  if (!existsSync(names)) return;
+  const sent = JSON.stringify(params ?? {});
+  for (const text of JSON.parse(readFileSync(names, "utf8"))) if (sent.includes(text)) note(`${method} brought: ${text}`);
+};
 const signal = (name) => {
   note(name);
   writeFileSync(join(dir, name), "");
@@ -35,6 +42,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
   if (!method) return;
   note(method);
+  noteTexts(method, params);
   const reply = (result) => send({ id, result });
   const event = (method, details) => send({ method, params: { threadId, turnId, ...details } });
   if (method === "initialize") reply({ user: { sessionId: threadId } });
