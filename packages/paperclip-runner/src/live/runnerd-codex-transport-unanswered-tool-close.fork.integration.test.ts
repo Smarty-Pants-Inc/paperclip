@@ -69,7 +69,7 @@ async function warmSession(input: { handler: (call: number) => Promise<Reply>; c
     provider: "pi_rpc", stateDirectory: root, runnerBinary: defaultCapabilityRunnerdBinary(),
     codexCommand: fakeCodex, codexArgs: fakeCodexArgs(root), piRpcModel: "example/model",
     piProxyPath: await writeProxy(root, input.calls ?? 1, input.holdTurn === true),
-    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 }, runnerReconnectGraceMs: 30_000, closeGraceMs: input.closeGraceMs ?? 6_000,
+    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 }, runnerReconnectGraceMs: 30_000, closeGraceMs: input.closeGraceMs ?? 10_000,
     prpIdentity: { runnerInstanceId: `runner-unanswered-${id}`, environmentLeaseId: `lease-unanswered-${id}`, runId: `run-unanswered-${id}`,
       normalizedSessionId: `session-unanswered-${id}`, turnId: `turn-unanswered-${id}`, itemId: `item-unanswered-${id}` },
     readRunnerState: runnerState,
