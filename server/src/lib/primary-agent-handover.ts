@@ -16,7 +16,12 @@ export function assignmentLabels(labels: Record<string, string> | undefined, hol
 export type PrimaryAgentHandover = {
   status?: "backlog";
   kvLabels?: Record<string, string>;
-  issueFields: ReturnType<typeof handoverRecord> & { responsibleUserId?: string };
+  issueFields: ReturnType<typeof handoverRecord> & {
+    responsibleUserId?: string;
+    /** An existing task forgets whose identity its earlier runs carried: dispatch would start the next run as them. */
+    continuationIdentityContextId?: null;
+    originIdentityContextId?: null;
+  };
 };
 
 /** Who handed the task over, for whom, and when. The task page and its activity read this. */

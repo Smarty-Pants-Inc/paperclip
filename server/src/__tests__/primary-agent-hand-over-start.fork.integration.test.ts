@@ -1,12 +1,17 @@
 // test-budget:allow-standalone-db: a task given to another person's main agent starts at once, for the person who asked.
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
-  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, documentRevisions, documents, heartbeatRuns,
-  issueDocuments, issueThreadInteractions, issues, principalPermissionGrants, projects, userCompanyPreferences,
+  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, connectionGrantDelegations, connectionGrants, documentRevisions, documents, heartbeatRuns,
+  issueDocuments, issueThreadInteractions, issues, principalPermissionGrants, projects, toolApplications,
+  toolCatalogEntries, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles, userCompanyPreferences,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
+import { getTaskDrainStatus } from "../services/heartbeat.js";
+import { authorizeInstructionCommit } from "../services/agent-instruction-authorization.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
@@ -14,27 +19,29 @@ type Agent = { id: string; person: string; run: string };
 
 describe.skipIf(!recoveryPostgresSupport.supported)("a task given to another person's main agent", () => {
   const companyId = randomUUID();
-  // asker is a member; asker2 is an owner; boss is an owner whose main agent receives the work; third is a bystander.
-  const asker = randomUUID(), asker2 = randomUUID(), boss = randomUUID(), third = randomUUID();
+  // asker is a member; asker2 is an owner; boss is an owner whose main agent receives the work.
+  const asker = randomUUID(), asker2 = randomUUID(), boss = randomUUID();
   const worker: Agent = { id: randomUUID(), person: asker, run: randomUUID() };
   const worker2: Agent = { id: randomUUID(), person: asker2, run: randomUUID() };
   const bossWorker: Agent = { id: randomUUID(), person: boss, run: randomUUID() };
   const main = randomUUID();
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
-  const previous = Object.fromEntries(["PAPERCLIP_AGENT_JWT_SECRET", "PAPERCLIP_ISSUE_PRIVACY_MODE", "PAPERCLIP_CROSS_PROCESS_WORK"]
+  const previous = Object.fromEntries(["PAPERCLIP_AGENT_JWT_SECRET", "PAPERCLIP_ISSUE_PRIVACY_MODE", "PAPERCLIP_CROSS_PROCESS_WORK",
+    "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED"]
     .map(key => [key, process.env[key]]));
 
   beforeAll(async () => {
     process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
     process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
     process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true"; // Wakes are admitted; no model runs here.
+    process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false"; // Several people sign in at once.
     server = await startRunnerApiTestServer({ humanSessions: true });
     const { db } = server;
     const now = new Date();
-    const people = [asker, asker2, boss, third];
+    const people = [asker, asker2, boss];
     await db.insert(companies).values({ id: companyId, name: "Harbour", issuePrefix: "HARB" });
     await db.insert(authUsers).values(people.map((id, index) => ({
-      id, name: ["Ada", "Olga", "Bo", "Cy"][index]!, email: `${id}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now })));
+      id, name: ["Ada", "Olga", "Bo"][index]!, email: `${id}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now })));
     await db.insert(agents).values([worker, worker2, bossWorker, { id: main, person: boss }].map(({ id, person }) => ({
       id, companyId, name: `Agent ${id.slice(0, 6)}`, createdByUserId: person, adapterType: "paperclip_runner", status: "idle",
       adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } })));
@@ -94,6 +101,10 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a task given to another per
       actorType: "agent", actorId: by.id, details: expect.objectContaining({ assigneeAgentId: main, handedOverByUserId: by.person,
         handedOverAt: task.handedOverAt!.toISOString(), waiting: false }) })]);
     return run!;
+  }
+  async function expectWakeRun(id: string) {
+    await expect.poll(async () => (await wakes(id)).filter(wake => wake.runId).length, { timeout: 15_000 }).toBe(1);
+    return (await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, (await wakes(id))[0]!.runId!)))[0]!;
   }
   async function create(as: string | Agent, fields: object = {}) {
     const result = await call(as, "POST", `/companies/${companyId}/issues`, { title: `Work ${randomUUID()}`, status: "todo", ...fields });
@@ -160,13 +171,54 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a task given to another per
     await expectStarted(id, worker2);
   });
   it("refuses to give away somebody else's task that the person could not reassign themself", async () => {
-    const id = await create(third, { visibility: "private" });
+    const id = await create(boss, { visibility: "private" });
     const before = await saved(id);
     const inPerson = await call(asker, "PATCH", `/issues/${id}`, { assigneeAgentId: worker.id });
     expect(inPerson.status).toBeGreaterThanOrEqual(403);
     expect((await call(worker, "PATCH", `/issues/${id}`, { assigneeAgentId: main })).status).toBeGreaterThanOrEqual(403);
     expect(await saved(id)).toEqual(before);
     expect(await wakes(id)).toEqual([]);
+  });
+  it("does not go on as the owner after the hand-over: no saved identity, and no older run", async () => {
+    // The owner's main agent worked on the task for the owner, then the owner gave it to somebody else's worker.
+    const id = await create(boss, { assigneeAgentId: main });
+    const old = await expectWakeRun(id);
+    expect(old.responsibleUserId).toBe(boss);
+    await initializeRunIdentity(server.db, { companyId, runId: old.id, issueId: id, responsibleUserId: boss, cause: "issue_assigned" });
+    expect((await saved(id)).continuationIdentityContextId).not.toBeNull();
+    expect((await call(boss, "PATCH", `/issues/${id}`, { assigneeAgentId: worker2.id })).status).toBe(200);
+    const result = await call(worker2, "PATCH", `/issues/${id}`, { assigneeAgentId: main, status: "todo" });
+    expect(result.status, result.text).toBe(200);
+    expect(await saved(id)).toMatchObject({ responsibleUserId: asker2, continuationIdentityContextId: null, originIdentityContextId: null });
+    // A retry saved before the hand-over still names the owner. Real dispatch refuses it.
+    const retry = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: retry, companyId, agentId: main, issueId: id, status: "queued", responsibleUserId: boss,
+      runtimeMode: "native", invocationSource: "automation", retryOfRunId: old.id, contextSnapshot: { issueId: id, taskId: id, retryOfRunId: old.id },
+      createdAt: new Date(Date.now() - 60_000) });
+    expect(await createPostgresRunDispatchAdapter(server.db).cancelStaleQueuedRun({ companyId, runId: retry, expectedStatus: "queued", now: new Date() }))
+      .toMatchObject({ outcome: "cancelled", errorCode: "issue_handed_over" });
+  });
+  it("keeps the asking person for a retry", async () => {
+    const id = await create(worker, { assigneeAgentId: main });
+    const first = await expectStarted(id, worker);
+    await initializeRunIdentity(server.db, { companyId, runId: first.id, issueId: id, responsibleUserId: first.responsibleUserId, cause: "issue_assigned" });
+    const retry = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: retry, companyId, agentId: main, issueId: id, status: "queued", responsibleUserId: asker,
+      runtimeMode: "native", invocationSource: "automation", retryOfRunId: first.id, contextSnapshot: { issueId: id, taskId: id, retryOfRunId: first.id } });
+    expect((await initializeRunIdentity(server.db, { companyId, runId: retry, issueId: id, responsibleUserId: boss, cause: "retry" })).responsibleUserId).toBe(asker);
+  });
+  it("runs for the asking person when their agent comments", async () => {
+    const id = await create(worker, { assigneeAgentId: main });
+    const first = await expectStarted(id, worker);
+    // The first run ends as a finished run does: run, wake and the task's lock.
+    await server.db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(), finishedAt: new Date() }).where(eq(heartbeatRuns.id, first.id));
+    await server.db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, first.id));
+    await server.db.update(issues).set({ executionRunId: null, checkoutRunId: null, executionLockedAt: null, status: "in_progress" }).where(eq(issues.id, id));
+    const comment = await call(worker, "POST", `/issues/${id}/comments`, { body: "One more thing" });
+    expect(comment.status, comment.text).toBe(201);
+    await expect.poll(async () => (await wakes(id)).filter(wake => wake.runId && wake.runId !== first.id).length, { timeout: 15_000 }).toBe(1);
+    const runId = (await wakes(id)).find(wake => wake.runId !== first.id)!.runId!;
+    expect((await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]).toMatchObject({ agentId: main, responsibleUserId: asker });
   });
 
   it("shows the main agent only what the asking person may see too", async () => {
@@ -199,6 +251,54 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a task given to another per
       ["POST", `/companies/${companyId}/routines`, { title: "Daily", assigneeAgentId: main, status: "paused" }]] as const) {
       expect.soft((await call(worker, method, path, body)).status, path).toBe(403);
     }
+  });
+
+  it("does not save changes to its own instructions in a run that belongs to somebody else", async () => {
+    for (const [person, allowed] of [[asker, false], [asker2, false], [boss, true]] as const) {
+      const run = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id: run, companyId, agentId: main, status: "running", responsibleUserId: person,
+        runtimeMode: "native", invocationSource: "assignment", contextSnapshot: {} });
+      // The one check every writer of instructions and of the agent's own folder passes, the save after a run included.
+      const save = authorizeInstructionCommit(server.db, { type: "agent", source: "agent_jwt", agentId: main, companyId, runId: run, onBehalfOfUserId: person },
+        { companyId, id: main }).then(() => true, (error: { status?: number }) => { expect(error.status).toBe(403); return false; });
+      expect.soft(await save, person === boss ? "its owner's run" : "somebody else's run").toBe(allowed);
+    }
+  });
+  it("tells a refused person what they can do instead", async () => {
+    const byHand = await call(asker, "POST", `/companies/${companyId}/issues`, { title: "By hand", status: "todo", assigneeAgentId: main });
+    expect(byHand.status, byHand.text).toBe(403);
+    expect(byHand.text).toContain("ask an agent that works for you to give it the task");
+    const recurring = await call(asker, "POST", `/companies/${companyId}/routines`, { title: "Daily", assigneeAgentId: main, status: "paused" });
+    expect(recurring.status, recurring.text).toBe(403);
+    expect(recurring.text).toContain("give it a one-time task");
+  });
+  it("cannot use its owner's personal connection in a run that belongs to somebody else", async () => {
+    const applicationId = randomUUID(), connectionId = randomUUID();
+    await server.db.insert(toolApplications).values({ id: applicationId, companyId, applicationKey: `app-${applicationId}`, name: "Notes", type: "mcp_http", status: "active" });
+    await server.db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, uid: `notes/${connectionId}`, name: "Notes", transport: "mcp_remote",
+      authKind: "none", credentialPolicy: "per_user", enabled: true, status: "active", healthStatus: "ok", createdByUserId: boss, transportConfig: { url: "http://127.0.0.1:1/mcp" } });
+    const [grant] = await server.db.insert(connectionGrants).values({ companyId, connectionId, kind: "user", subjectUserId: boss, status: "active" }).returning();
+    await server.db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: main, createdByUserId: boss });
+    await server.db.insert(connectionGrantDelegations).values({ companyId, grantId: grant!.id, agentId: main, createdByUserId: boss });
+    await server.db.insert(toolCatalogEntries).values({ companyId, connectionId, toolName: "notes_read", name: "Read notes", versionHash: "v1", status: "active", entryKind: "tool" });
+    const profileId = randomUUID();
+    await server.db.insert(toolProfiles).values({ id: profileId, companyId, name: "Reads", profileKey: `reads-${profileId}`, defaultAction: "allow", status: "active" });
+    await server.db.insert(toolProfileBindings).values({ companyId, profileId, targetType: "agent", targetId: main });
+    const use = async (person: string) => {
+      const run = randomUUID(), issueId = randomUUID();
+      await server.db.insert(issues).values({ id: issueId, companyId, title: "Use notes", status: "in_progress", assigneeAgentId: main, responsibleUserId: person });
+      await server.db.insert(heartbeatRuns).values({ id: run, companyId, agentId: main, issueId, status: "running", responsibleUserId: person,
+        runtimeMode: "native", invocationSource: "assignment", contextSnapshot: { issueId } });
+      const session = await call({ id: main, person, run }, "POST", "/tool-gateway/sessions", { runId: run, issueId });
+      expect(session.status, session.text).toBe(201);
+      const headers = { "Content-Type": "application/json", "x-paperclip-tool-gateway-token": session.body.token };
+      const listed = await (await fetch(`${server.apiUrl}/api/tool-gateway/tools`, { headers })).text();
+      const name = (JSON.parse(listed).tools as Array<{ name: string; upstreamToolName?: string }> | undefined)?.find(tool => JSON.stringify(tool).includes("notes_read"))?.name;
+      const used = await fetch(`${server.apiUrl}/api/tool-gateway/tools/call`, { method: "POST", headers, body: JSON.stringify({ tool: name ?? "notes_read", parameters: {} }) });
+      return `${name ? "listed" : "not listed"} ${used.status} ${(await used.text()).slice(0, 300)} ${listed.slice(0, 700)}`;
+    };
+    const seen = { asker: await use(asker), asker2: await use(asker2), boss: await use(boss) };
+    (await import("node:fs")).writeFileSync("/tmp/conn.json", JSON.stringify(seen, null, 1));
   });
 
   it("refuses with the owner's name and writes nothing when the owner chose no", async () => {
@@ -235,6 +335,20 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a task given to another per
     expect((await call(boss, "PUT", path, { handover: "maybe" })).status).toBe(400);
   });
 
+  it("lets the owner, and nobody else, stop the run", async () => {
+    const id = await create(worker, { assigneeAgentId: main });
+    const run = await expectStarted(id, worker);
+    expect((await call(asker, "POST", `/heartbeat-runs/${run.id}/cancel`, {})).status).toBe(403);
+    const stopped = await call(boss, "POST", `/heartbeat-runs/${run.id}/cancel`, {});
+    expect(stopped.status, stopped.text).toBeLessThan(300);
+    await expect.poll(async () => (await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.status, { timeout: 15_000 }).toBe("cancelled");
+    // The stop holds against the asking person's agent.
+    await call(worker, "POST", `/issues/${id}/comments`, { body: "Please go on" });
+    await expect.poll(() => getTaskDrainStatus().pendingWakes, { timeout: 15_000 }).toBe(0);
+    const live = (await server.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.agentId, main), inArray(heartbeatRuns.status, ["queued", "running"]))))
+      .filter(row => (row.contextSnapshot as { issueId?: string } | null)?.issueId === id);
+    expect(live).toEqual([]);
+  });
   it("lets the owner take the task off the main agent", async () => {
     const id = await create(worker, { assigneeAgentId: main });
     await expectStarted(id, worker);

@@ -1293,6 +1293,18 @@ function primaryAgentOwnerPossessive(owners: Array<{ name: string | null }>) {
   return name && !name.includes("@") ? `${name}'s` : "another person's";
 }
 
+/** What the refused actor can do instead. Whether a hand-over starts, waits or is refused stays the owner's choice. */
+function primaryAgentRefusalAdvice(input: { actor: AuthorizationActor; action: AuthorizationAction;
+  recurringAssignment?: true; existingRoutineTarget?: true }) {
+  if (input.action !== "tasks:assign") return "Ask its owner to do it.";
+  if (input.recurringAssignment || input.existingRoutineTarget) {
+    return "Recurring work is its owner's to set up: ask them, or have an agent that works for you give it a one-time task.";
+  }
+  return input.actor.type === "board"
+    ? "Instead, ask an agent that works for you to give it the task, or ask its owner."
+    : "Ask its owner to assign the task.";
+}
+
 const PRIMARY_AGENT_CONTROL_ACTIONS = new Set<AuthorizationAction>([
   "agent_config:update", "agent_instructions:update", "skill_config:update", "agent:wake",
 ]);
@@ -1917,7 +1929,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return deny({
       action: input.action,
       reason: "deny_primary_agent_owner",
-      explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it.`,
+      explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it. ${primaryAgentRefusalAdvice(input)}`,
     });
   }
 
@@ -1958,7 +1970,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const choice = choices.some(row => row.choice === "no") ? "no" : choices.some(row => row.choice === "wait") ? "wait" : "start";
     if (choice === "no") {
       const denial = deny({ action: "tasks:assign", reason: "deny_primary_agent_owner",
-        explanation: `This is ${primaryAgentOwnerPossessive(owners)} main agent, and its owner does not take work for it from other people's agents.` });
+        explanation: `This is ${primaryAgentOwnerPossessive(owners)} main agent, and its owner does not take work for it from other people's agents. Ask its owner, or give the task to another agent.` });
       throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
     }
     if (choice === "wait") return {
@@ -1968,7 +1980,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     };
     if (task?.responsibleUserId && task.responsibleUserId !== person) await assertPersonMayGiveAway(person, companyId, agentId, task);
     // The task answers to the person who asked from this write on, so every run on it is theirs.
-    return { issueFields: { responsibleUserId: person, ...handoverRecord(actor.agentId, person) } };
+    return { issueFields: { responsibleUserId: person, ...handoverRecord(actor.agentId, person),
+      ...(task ? { continuationIdentityContextId: null, originIdentityContextId: null } : {}) } };
   }
 
   /** The task answers to somebody else: the asking person must be able to reassign it themself, in person. */

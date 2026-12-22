@@ -131,6 +131,14 @@ function dispatchStopped(run: HeartbeatRun) {
   return Boolean(run.resultJson?.cancellation || run.resultJson?.startupCancellation ||
     (run.runtimeMode === "native" && run.resultJson?.executionCancellation));
 }
+/** Fork: a run queued before the task was handed over, for somebody other than the person it answers to now. */
+async function runPredatesHandover(db: Db, issue: { handedOverAt: Date | null; responsibleUserId: string | null } | null,
+  run: { runId: string; companyId: string; responsibleUserId: string | null }) {
+  if (!issue?.handedOverAt || !run.responsibleUserId || run.responsibleUserId === issue.responsibleUserId) return false;
+  const [row] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, run.runId), eq(heartbeatRuns.companyId, run.companyId)));
+  return Boolean(row && row.createdAt < issue.handedOverAt);
+}
 type LoadGateFactsInput = {
   conversationContinuation: boolean;
   responsibleUserId: string | null;
@@ -513,6 +521,7 @@ export function createPostgresRunDispatchAdapter(
         projectId: issues.projectId,
         status: issues.status,
         kvLabels: issues.kvLabels,
+        handedOverAt: issues.handedOverAt,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         responsibleUserId: issues.responsibleUserId,
@@ -538,6 +547,7 @@ export function createPostgresRunDispatchAdapter(
     facts.issueStatus = issue.status;
     // Fork: a retry may predate the hand-over.
     facts.waitingForHandover = isWaitingPrimaryAgentHandover(issue);
+    facts.predatesHandover = await runPredatesHandover(dbOrTx as unknown as Db, issue, input);
     facts.continuesNoWorkRunOnBlockedTask = retryReasonKind === "native_safe_replacement" && issue.status === "blocked"
       && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
     facts.issueAssigneeAgentId = issue.assigneeAgentId;
@@ -857,6 +867,7 @@ export function createPostgresRunDispatchAdapter(
       continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))),
       issueStatus: issue?.status ?? null,
       waitingForHandover: isWaitingPrimaryAgentHandover(issue),
+      predatesHandover: await runPredatesHandover(dbOrTx as unknown as Db, issue, input),
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
       issueCheckoutRunId: issue?.checkoutRunId ?? null,
@@ -1473,6 +1484,7 @@ export function createPostgresRunDispatchAdapter(
 
   const stalenessIssueFields = {
     kvLabels: issues.kvLabels,
+    handedOverAt: issues.handedOverAt,
     id: issues.id,
     companyId: issues.companyId,
     projectId: issues.projectId,

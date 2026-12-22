@@ -55,6 +55,7 @@ export type ScheduledRetryGateErrorCode =
   | "issue_not_found"
   | "issue_reassigned"
   | "issue_in_backlog"
+  | "issue_handed_over"
   | "issue_cancelled"
   | "issue_terminal_status"
   | "issue_not_in_progress"
@@ -95,6 +96,7 @@ export type ScheduledRetryFacts = {
   issueFound: boolean;
   issueStatus: string | null;
   waitingForHandover?: boolean;
+  predatesHandover?: boolean;
   issueAssigneeAgentId: string | null;
   issueExecutionRunId: string | null;
   issueCheckoutRunId?: string | null;
@@ -152,6 +154,7 @@ export type QueuedRunFacts = {
   issueFound: boolean;
   issueStatus: string | null;
   waitingForHandover?: boolean;
+  predatesHandover?: boolean;
   issueAssigneeAgentId: string | null;
   issueExecutionRunId: string | null;
   issueCheckoutRunId?: string | null;
@@ -329,6 +332,11 @@ export function decideScheduledRetryGate(
   if (facts.waitingForHandover) return {
     allowed: false, issueId: facts.issueId, errorCode: "issue_in_backlog",
     reason: "Retry suppressed while the hand-over awaits acceptance", details: { issueId: facts.issueId },
+  };
+  // Fork: the task answers to somebody else since. An older run must not go on as the person before.
+  if (facts.predatesHandover) return {
+    allowed: false, issueId: facts.issueId, errorCode: "issue_handed_over",
+    reason: "Retry suppressed because the task was handed over for another person since", details: { issueId: facts.issueId },
   };
 
   if (!facts.issueFound) {
@@ -540,6 +548,10 @@ export function decideQueuedRunStaleness(
   if (facts.waitingForHandover) return {
     stale: true, errorCode: "issue_in_backlog",
     reason: "Cancelled because the hand-over awaits acceptance", details: { issueId: facts.issueId },
+  };
+  if (facts.predatesHandover) return {
+    stale: true, errorCode: "issue_handed_over",
+    reason: "Cancelled because the task was handed over for another person since", details: { issueId: facts.issueId },
   };
 
   if (facts.continuationDecisionChanged) {
