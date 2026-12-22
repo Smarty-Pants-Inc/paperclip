@@ -266,7 +266,7 @@ import {
 import { cp, lstat, readFile, readdir, readlink, stat, symlink } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, lockNativeRunnerCheckpointOwner, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointError, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, hasNativeRunnerCheckpoint, loadNativeRunnerCheckpoint, lockNativeRunnerCheckpointOwner, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointError, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 import { basename, dirname, join, posix, resolve } from "node:path";
@@ -8735,6 +8735,7 @@ async function migrateRunnerdStateRoot(input: {
   onUnsentAttachProven?: (proof: UnsentAttachProof) => void;
 }): Promise<VerifiedWarmTransitionBinding | undefined> {
   const scoped = scopedRunnerdStateRoot(input.execution);
+  await setAsideOwnMarkerWithoutRecord(input, scoped);
   if (!input.skipWarmRestore) await restoreWarmRunnerdController(input);
   await archiveNeverOpenedRunnerdOwner(input, scoped);
   await restorePerTurnRunnerdController(input);
@@ -10432,6 +10433,29 @@ async function archiveNeverOpenedRunnerdOwner(input: {
   });
   if (archived) await input.onLog?.("stdout",
     "[paperclip-runner] The previous run never started its runner; continuing from the session saved before it.\n");
+}
+
+/**
+ * A controller writes its local marker just before its first Postgres record, and launches no Runner until that record
+ * is committed. A server killed in between leaves this run's marker and no record. An incomplete-bootstrap claim, granted
+ * only after that controller lost its lease, may then start as if this run had written no journal: what its start left
+ * here is kept in the archive, and the backup and any earlier archive stay where they are.
+ */
+async function setAsideOwnMarkerWithoutRecord(input: {
+  db: Db; execution: NativeExecutionInput;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  restartRecovery?: NativeRestartRecoveryClaim;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+}, root: string): Promise<void> {
+  const target = input.runnerExecutionTarget, claim = input.restartRecovery, { binding } = input.execution;
+  if (claim?.kind !== "bootstrap_incomplete" || claim.runId !== binding.runId
+    || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask
+    || !isSafeNativeStateDirectory(root) || readRunnerdDurableIdentity(root)
+    || !durableIdentityMatchesExecution(readRunnerdDurableIdentity(root, true), input.execution)
+    || await hasNativeRunnerCheckpoint(input.db, binding)) return;
+  scrubRunnerdQuarantineLaunchState(root);
+  archiveRunnerdStateKeepingBackup(root);
+  await input.onLog?.("stdout", "[paperclip-runner] The interrupted start saved no controller record, so it never started its runner; starting it again.\n");
 }
 
 function startsInOwnSandbox(target: AdapterExecutionTarget | null | undefined): boolean {
@@ -15177,6 +15201,7 @@ async function executePaperclipNativeSessionAttempt(
     }
   }
   if (input.useRunnerd) {
+    await setAsideOwnMarkerWithoutRecord(input, scopedRunnerdStateRoot(input.execution));
     await timeController("warm_restore", () => restoreWarmRunnerdController(
       replayPortablePreparation
         ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
@@ -17060,6 +17085,7 @@ async function executePaperclipNativeSessionAttempt(
       toolCatalogStartup,
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
+      predecessorRetiredWithoutSave: priorOwnerRetired,
       onDiagnosticLease: ownDiagnosticLease,
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
@@ -23326,6 +23352,8 @@ export async function createRunnerdBackend(input: {
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
   /** State migration proved this run's unsent attachment after its retired Runner's recorded exit. */
   unsentAttachAfterRetiredRunnerExit?: UnsentAttachProof;
+  /** State migration retired the previous Runner without a saved session: the stored backup is older than the conversation. */
+  predecessorRetiredWithoutSave?: boolean;
   execution: NativeExecutionInput;
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
   runnerInstanceId: string;
@@ -25596,7 +25624,7 @@ async function createRunnerdBackendWithinSessionClaim(
   };
   const loadBackupAndClearInterruptedStart = async (): Promise<VerifiedHarnessBackup | null> => {
     if (!remoteCommandRunner || !remoteRuntimeRoot || !remoteSessionRoot || !remoteStateDirectory || !startsInOwnSandbox(remoteTarget)
-      || input.restartRecovery?.kind !== "bootstrap_incomplete" || input.restartRecovery.runId !== input.execution.binding.runId) return null;
+      || input.predecessorRetiredWithoutSave || input.restartRecovery?.kind !== "bootstrap_incomplete" || input.restartRecovery.runId !== input.execution.binding.runId) return null;
     const probe = await remoteCommandRunner.execute({
       command: "sh",
       args: ["-c",
