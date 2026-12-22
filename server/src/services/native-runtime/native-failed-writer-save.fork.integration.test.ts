@@ -53,7 +53,7 @@ describe("an ended native writer whose save was not recorded still gets a system
   /**
    * A native run that resumed a reused warm sandbox, as the executor leaves it when it throws before any
    * provider work: its coordinator claim keeps its owner (renewal stopped), its prepared epoch is the
-   * workspace's dirty one, and its setup refreshed the workspace configuration.
+   * workspace's dirty one, and its setup ran a provision command.
    */
   async function resumedWriter(options: { endedAgoMs: number; claim: "spent" | "live"; lockHeldBy?: "none" | "other_run" }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
@@ -93,7 +93,7 @@ describe("an ended native writer whose save was not recorded still gets a system
       executionWorkspaceId: workspaceId, environmentId: environment!.id, provider: "sandbox-test", providerLeaseId,
       status: "active", leasePolicy: "reuse_by_environment", metadata: { remoteCwd, agentId } }).returning();
     await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
-      phase: "workspace_config_freshness", status: "succeeded", startedAt, finishedAt: startedAt });
+      phase: "workspace_provision", status: "succeeded", startedAt, finishedAt: startedAt });
     return { companyId, issueId, runId, workspaceId, leaseId, providerLeaseId, predecessorRunId, finishedAt, run: run!, lease: lease! };
   }
   type Writer = Awaited<ReturnType<typeof resumedWriter>>;
@@ -106,7 +106,7 @@ describe("an ended native writer whose save was not recorded still gets a system
       .toMatchObject({ providerWorkStarted: false, replacedProviderLeaseIds: [f.providerLeaseId] });
     const [failed] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: f.finishedAt, errorCode: "adapter_failed",
       error: RETIREMENT_FAILURE, resultJson }).where(eq(heartbeatRuns.id, f.runId)).returning();
-    // The workspace cannot be handed on unchanged: the setup's configuration refresh is not file-neutral.
+    // The workspace cannot be handed on unchanged: the setup's provision command is not file-neutral.
     const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
     expect(await proveRemoteWorkspaceUnchanged(db, { workspace: workspace!, authority: readRemoteWorkspaceAuthority(workspace!.metadata)!,
       callerOwnsWriter: true, isSavedRepository: () => true })).toEqual({ proven: false, reason: "workspace_operation_recorded" });
