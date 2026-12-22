@@ -2,13 +2,14 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, asc, eq, ne } from "drizzle-orm";
-import { expect } from "vitest";
+import { and, asc, eq, ne, sql } from "drizzle-orm";
+import { expect, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, documentRevisions, heartbeatRuns, issueDocuments, issues,
   issueThreadInteractions, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
+import { logger } from "../../middleware/logger.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { documentService } from "../documents.js";
 import { heartbeatService } from "../heartbeat.js";
@@ -36,7 +37,9 @@ describeEmbeddedPostgres("a Plan-mode task on a native Pi agent", () => {
     /** A report the agent makes first, once its plan is saved. */
     first?: (result: PrpStructuredRunResult) => Partial<PrpStructuredRunResult>;
     /** The task is in its approval stage, and this agent is the one who decides it, when it makes that first report. */
-    approver?: boolean };
+    approver?: boolean;
+    /** The database refuses the review card, with this text in its error. */
+    cardRefused?: string };
 
   /** The database as a report finds it when the review card it asked for turns out to be someone else's. */
   async function withCardOf(db: ReturnType<typeof createDb>, whose: NonNullable<Task["cardOf"]>, companyId: string) {
@@ -145,12 +148,19 @@ child.on('exit', code => process.exit(code ?? 0));
       return { descriptor: async () => (await backend).descriptor(), openSession: async input => (await backend).openSession(input),
         recoverSession: async (session, options) => (await backend).recoverSession!(session, options) };
     } });
+    if (input.cardRefused) {
+      await db.execute(sql.raw(`create function refuse_review_card() returns trigger language plpgsql as $$ begin raise exception '${input.cardRefused}'; end $$`));
+      await db.execute(sql`create trigger refuse_review_card before insert on ${issueThreadInteractions} for each row execute function refuse_review_card()`);
+    }
     try {
       await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
         contextSnapshot: { issueId, taskId: issueId } });
       await heartbeat.resumeQueuedRuns();
       await heartbeat.drainActiveRunExecutions();
-    } finally { for (const bundle of transports) await bundle.transport.close(); }
+    } finally {
+      for (const bundle of transports) await bundle.transport.close();
+      if (input.cardRefused) await db.execute(sql`drop function refuse_review_card() cascade`);
+    }
 
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt));
     const decisions = await db.select({ reason: statusDecisions.reasonCode, effect: statusDecisionEffects.effectKind }).from(statusDecisions)
@@ -264,6 +274,19 @@ child.on('exit', code => process.exit(code ?? 0));
   realProcessIt("opens the review of a saved plan also when the agent ended without its report tool", async () => {
     const { status } = await planRun({ title: "Think about April", savedInTurn: 1, unreported: true, report: DONE });
     expect(status).toBe("in_review");
+  }, 120_000);
+
+  realProcessIt("logs only the kind of the error when the review of a saved plan could not be opened", async () => {
+    const warned = vi.spyOn(logger, "warn");
+    try {
+      const task = await runTask({ title: "Think about April", savedInTurn: 1, unreported: true, cardRefused: "text of the refused row", report: DONE });
+      expect(task.cards).toEqual([]);
+      const lines = warned.mock.calls.filter(([, text]) => String(text).startsWith("Plan review card could not be opened at settle"));
+      expect(lines.length).toBeGreaterThan(0);
+      for (const [fields] of lines) {
+        expect(fields).toEqual({ runId: expect.any(String), issueId: expect.any(String), errorClass: expect.any(String), errorCode: "P0001" });
+      }
+    } finally { warned.mockRestore(); }
   }, 120_000);
 
   for (const planChosenMeanwhile of [false, true]) {
