@@ -188,6 +188,8 @@ export interface WakeQueueTransaction {
   }>;
   hasConsumedInteractionResponse(input: { companyId: string; issueId: string; runId: string; agentId: string; payload: Record<string, unknown>;
     parkedSource?: { wakeId: string; commentId: string } }): Promise<boolean>;
+  /** Fork: recovery's run already took the person's answer that this wake carries, with everything else the wake carries. */
+  continuationTookAnswer?(input: { companyId: string; issueId: string; wake: DeferredWakeCandidate }): Promise<boolean>;
   /** Apply the resolved-answer checkout status without creating another run or clearing execution policy state. */
   resumeConsumedInteractionIssue(input: { companyId: string; issueId: string; agentId: string }): Promise<IssueSnapshot | null>;
   /**

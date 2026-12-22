@@ -27,6 +27,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { continuationThatTookAnswer } from "./answer-cancelled-while-blocked.js";
 import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -1335,6 +1336,12 @@ export function questionResponseDeliveryService(
         companyId: interaction.companyId,
         idempotencyKey: wakeIdempotencyKey,
       });
+      // Ours: recovery's run opened with this answer and ended before the answer's wake was made. A second run would repeat it.
+      const takenByRunId = existingWake || externalChatBoundary ? null : await continuationThatTookAnswer(db, {
+        companyId: interaction.companyId, issueId: issue.id, agentId: assigneeAgentId, interactionId: interaction.id,
+        commentIds: [freshSourceCommentId, ...carriedHeld] });
+      if (takenByRunId) return recordTerminal({ delivery: claimed, interaction, status: "delivered", mode: "coalesced",
+        targetRunId: takenByRunId, adapter });
       const wakeRun =
         existingWake?.run ??
         (existingWake
