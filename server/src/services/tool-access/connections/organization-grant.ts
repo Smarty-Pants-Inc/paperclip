@@ -2,6 +2,8 @@ import { lockConnectionAddress } from "../../connection-credential-destination.j
 import type { ToolAccessMutationDb } from "../types.js";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+// Fork: running GitHub bridges hear about grant changes.
+import { notifyGitHubAccessChange } from "../../github-connection-notifications.js";
 import { connectionGrants, toolConnections } from "@paperclipai/db";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
@@ -90,6 +92,8 @@ export function createOrganizationGrantStore(db: Db) {
           .returning();
         if (!updated)
           throw new Error("Failed to update default connection grant");
+        // Fork: running GitHub access follows the shared grant.
+        if (connection.config.sourceTemplateKey === "github") notifyGitHubAccessChange(tx, connection.companyId);
         onMutation?.({ previous: existing, current: updated });
         return updated;
       }
@@ -108,6 +112,8 @@ export function createOrganizationGrantStore(db: Db) {
         })
         .returning();
       if (!created) throw new Error("Failed to create default connection grant");
+      // Fork: running GitHub access follows the shared grant.
+      if (connection.config.sourceTemplateKey === "github") notifyGitHubAccessChange(tx, connection.companyId);
       onMutation?.({ previous: null, current: created });
       return created;
     });

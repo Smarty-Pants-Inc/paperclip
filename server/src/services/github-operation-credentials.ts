@@ -19,12 +19,14 @@ import {
 import { forbidden } from "../errors.js";
 import { connectionGrantCredentialRef } from "./connection-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
-import { captureRunCompletionIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
+// Fork: captureRunIdentity, for the one-attempt read in runHasLiveGitHubGrant.
+import { captureRunCompletionIdentity, captureRunIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
 import {
   buildGitAuthInvocation,
   GIT_CREDENTIAL_TOKEN_ENV_KEY,
   resolveGitHubApiCredential,
   resolveManagedGitHubCredential,
+  resolveManagedGitHubIdentitySelection,
 } from "./git-credentials.js";
 import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
 import { secretService } from "./secrets.js";
@@ -180,6 +182,26 @@ async function saveGitHubSummary(
     .update(runIdentityContexts)
     .set({ github: summary })
     .where(eq(runIdentityContexts.id, context.id));
+}
+
+/** Fork: whether any GitHub operation of this run could select a live grant now. It decides only if a remote bridge
+ * is worth running; resolveGitHubOperationCredentials below stays the authority and reads again for each operation.
+ * One attempt: a steered identity that is not accepted yet throws, and the caller asks again. */
+export async function runHasLiveGitHubGrant(
+  db: Db,
+  input: { companyId: string; agentId: string; runId: string },
+): Promise<boolean> {
+  const { run, context } = await captureRunIdentity(db, {
+    companyId: input.companyId, agentId: input.agentId, runId: input.runId,
+  }, { readScope: "github_credentials" });
+  if (!context) return false;
+  const selection = await resolveManagedGitHubIdentitySelection(db, run.companyId, {
+    agentId: run.agentId,
+    responsibleUserId: context.cause === "company_default" ? null : context.responsibleUserId,
+    allowStandingDelegation: false,
+    anyLive: true,
+  });
+  return Boolean(selection.grant);
 }
 
 /** No company secrets or ambient credentials are consulted by this path. */

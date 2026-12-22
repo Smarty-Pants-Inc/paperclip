@@ -166,6 +166,8 @@ export const DELIVERY_QUEUES = {
   connection: "connection-continuations",
   connectionEvents: "connection-events",
   connectionContinuity: "connection-continuity",
+  /** Fork: a write changed which GitHub grant a run can use; running GitHub bridges read their run's grant again. */
+  githubAccess: "github-access",
   gitRestorePoints: "git-restore-points",
   remoteWorkspaceSnapshots: "remote-workspace-snapshots",
   nativeWorkspaceSyncRetention: "native-workspace-sync-retention",

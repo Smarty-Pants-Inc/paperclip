@@ -16,6 +16,8 @@ import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
+// Fork: a run's GitHub bridge follows its accepted identity.
+import { notifyGitHubAccessChange } from "./github-connection-notifications.js";
 
 /** Resolve an explicit click from persisted receipts, never caller context or message authors. */
 export async function explicitOperatorRunIdentity(
@@ -645,6 +647,8 @@ export async function acceptSteeredIdentity(
     )
     .returning();
   if (accepted) await activate(executor, accepted);
+  // Fork: another person's grants now apply to this run.
+  if (accepted) notifyGitHubAccessChange(executor, accepted.runId);
 }
 
 const runIdentityFields = {

@@ -1,6 +1,8 @@
 import { assertAgyInstalls } from "../../agy-sign-in.js";
 import { assertAgentToolAssignmentInteractions } from "../../connection-management.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+// Fork: running GitHub bridges hear about grant changes.
+import { notifyGitHubAccessChange } from "../../github-connection-notifications.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnection, toConnectionInstall } from "./projection.js";
 import { projectEffectiveConnectionSummary } from "../profiles/projection.js";
@@ -316,6 +318,8 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
       }> = [];
       await db.transaction(async (tx) => {
         if (connection.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, connection.companyId);
+        // Fork: a run uses a GitHub grant only where the connection is installed.
+        if (connection.config.sourceTemplateKey === "github") notifyGitHubAccessChange(tx, connection.companyId);
         await lockToolConnectionRuntimeInputs(tx, connection.companyId, connection.id);
         if (markAccessConfigured) {
           // Preserve explicit install selections (including zero agents) across
@@ -544,6 +548,8 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             .map((agentId) => ({ targetType: "agent" as const, targetId: agentId }));
           if (connection.connectionPurpose === "ai") assertAgyInstalls(connection, [...existing, ...additions]);
           if (hasCompanyInstall || additions.length === 0) return;
+          // Fork: a run uses a GitHub grant only where the connection is installed.
+          if (connection.config.sourceTemplateKey === "github") notifyGitHubAccessChange(tx, connection.companyId);
           const sourceAgentId =
             actor?.managementContext?.actor.type === "agent"
               ? actor.managementContext.actor.agentId

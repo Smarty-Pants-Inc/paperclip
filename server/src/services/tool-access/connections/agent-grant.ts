@@ -1,6 +1,8 @@
 import { lockGrantsThenConnection } from "../../connection-credential-destination.js";
 import { and, desc, eq, exists, inArray, ne, or, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+// Fork: running GitHub bridges hear about grant changes.
+import { notifyGitHubAccessChange } from "../../github-connection-notifications.js";
 import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
 import type { CreateToolConnection } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
@@ -153,6 +155,8 @@ export function createAgentGrantStore(db: Db) {
           credentialSecretRefCount: input.credentialSecretRefs.length,
         },
       });
+      // Fork: the agent's running GitHub access follows its own grant.
+      if (input.connection.config.sourceTemplateKey === "github") notifyGitHubAccessChange(tx, input.companyId);
       return { previous, current };
     });
   }
@@ -227,6 +231,9 @@ export function createAgentGrantStore(db: Db) {
         })));
       }
       if (added.length > 0 || removed.length > 0) {
+        // Fork: a shared GitHub account starts or ends for these agents. The provider is not known here; a hint
+        // for another one costs a running bridge one read.
+        notifyGitHubAccessChange(tx, input.companyId);
         await tx.insert(toolAccessAuditEvents).values({
           companyId: input.companyId,
           connectionId: input.connectionId,
