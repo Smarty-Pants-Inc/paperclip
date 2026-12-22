@@ -92,12 +92,20 @@ export function runRequestTransaction<T extends { _: { session: unknown } }>(con
 // Fork: whether a standalone statement may run without the owner's lock. The text only proposes; the server decides, by
 // refusing a write in the READ ONLY transaction (25006). So the text has to name what the server would let through:
 // several commands in one text, and built-in functions that act outside the rows (notices, advisory locks, settings,
-// signals to other sessions), all named pg_*, lo_* or set_config; of these only pg_sleep is known to do nothing. A text
-// that starts in any other way keeps the lock too. The writing words only save a refused first try.
+// signals to other sessions), all named pg_*, lo_* or set_config. A text that starts in any other way keeps the lock too.
+// The writing words only save a refused first try. Two pg_* functions have no effect: pg_input_is_valid only says whether
+// a text would convert to a type, and pg_sleep only waits.
 const READS = /^[\s(]*(?:select|with)\b/i;
-const KEEPS_LOCK = /;|\b(?:pg_(?!sleep\b|catalog\b)\w+|lo_\w+|set_config|insert|update|delete|merge|for\s+(?:no\s+key|key|share))\b/i;
+const KEEPS_LOCK = /;|\b(?:pg_(?!(?:catalog|input_is_valid|sleep)\b)\w+|lo_\w+|set_config|insert|update|delete|merge|for\s+(?:no\s+key|key|share))\b/i;
+// Prose in a line comment is no SQL. Only this copy loses its comments; the server gets the text as it is. A string and a
+// quoted name are passed over whole, so a mark inside one hides nothing. With a backslash, a dollar quote or a block
+// comment the scan could be wrong about where a string ends: such a text is judged with its comments.
+const UNSURE = /\\|\$\w*\$|\/\*/;
+const STRING_NAME_OR_COMMENT = /'[^']*'|"[^"]*"|--[^\r\n]*/g;
 function readsOnly(text: string): boolean {
-  return READS.test(text) && !KEEPS_LOCK.test(text);
+  const judged = !text.includes("--") || UNSURE.test(text) ? text
+    : text.replace(STRING_NAME_OR_COMMENT, piece => piece.startsWith("--") ? "" : piece);
+  return READS.test(judged) && !KEEPS_LOCK.test(judged);
 }
 
 // Drizzle uses postgres.js unsafe for every standalone statement. Give it its own transaction, not a
