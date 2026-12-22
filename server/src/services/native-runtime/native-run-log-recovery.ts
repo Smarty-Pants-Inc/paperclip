@@ -107,7 +107,7 @@ async function reopenShortNativeRunLog(db: Db, store: RunLogStore, logRef: strin
   const excerpts = await readArchivedRunLogExcerpts(run, { signal, store: {
     read: async (handle, options) => ({ ...await store.read(handle, { ...options, requireSealedBytes: undefined }), nextOffset: undefined }),
   } });
-  const reopened = await db.update(heartbeatRuns)
+  const [reopened] = await db.update(heartbeatRuns)
     .set({ logBytes: null, logSha256: null, ...(excerpts ? { ...excerpts, logExcerptRef: null } : {}) })
     .where(and(
       endedNativeRunLog(companyId, agentId, runId, logRef),
@@ -117,7 +117,10 @@ async function reopenShortNativeRunLog(db: Db, store: RunLogStore, logRef: strin
       sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`,
     ))
     .returning({ id: heartbeatRuns.id });
-  return reopened.length > 0;
+  if (reopened) return true;
+  // Another read can have been first. Then this one waits for the same recovery.
+  const [now] = await db.select({ logBytes: heartbeatRuns.logBytes }).from(heartbeatRuns).where(endedNativeRunLog(companyId, agentId, runId, logRef));
+  return now?.logBytes === null;
 }
 
 export async function readRecoverableRunLog(

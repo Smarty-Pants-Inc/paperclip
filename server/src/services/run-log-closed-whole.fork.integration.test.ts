@@ -331,8 +331,10 @@ it("completes a log that was closed short, by adding the missing events at its e
   const rows = () => db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.runId)).orderBy(heartbeatRunEvents.seq);
   const rowsBefore = await rows();
 
-  const log = await ended(run.runId);
+  // Two pages open at once: both get the whole log, and no event is in it twice.
+  const [log, other] = await Promise.all([ended(run.runId), ended(run.runId)]);
   expect(log.events).toEqual(all(run.sent));
+  expect(other.content).toBe(log.content);
   expect(log.bytes).toBeGreaterThan(short.logBytes!);
   expect(createHash("sha256").update(Buffer.from(log.content).subarray(0, short.logBytes!)).digest("hex")).toBe(short.logSha256);
   expect(await rows()).toEqual(rowsBefore);
