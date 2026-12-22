@@ -14,8 +14,14 @@ export type Controller = {
   say(words: string): Promise<Run>;
   /** The last run's own next try, without its wait. */
   retry(): Promise<Run>;
+  /** What a starting server does with the runs a gone one left. */
+  takeOver(): Promise<Run>;
   /** The idle close of the task's environment. */
   pause(): Promise<WarmNativeSessionCloseResult>;
+  /** The task's newest run is cancelled: a newer push replaces its review, or a person stops it. */
+  cancel(by: "review" | "person"): Promise<string | undefined>;
+  /** One round of what a server does again and again. */
+  round(): Promise<Run>;
 };
 type Message = { id: string; name?: string; args: unknown[]; result?: unknown; error?: string };
 type Port = { send?(message: Message): unknown; on(event: "message", listener: (message: any) => void): unknown };
@@ -44,7 +50,7 @@ export function channel(port: Port, handle: (name: string, args: any[]) => Promi
 async function controller(ids: { companyId: string; agentId: string; issueId: string; owner: string; environmentId: string },
   provider: (method: string, params: unknown) => Promise<unknown>): Promise<Controller> {
   const { companyId, agentId, issueId, owner, environmentId } = ids;
-  const [{ heartbeatService }, { registerAssignedMcpGateway }, { createToolGatewayService }, { closeWarmNativeSessionsForEnvironment },
+  const [{ heartbeatService }, { registerAssignedMcpGateway }, { createToolGatewayService }, { closeWarmNativeSessionsForEnvironment, interruptNativeTurn },
     { registerLocalRuntimeApiServer }] = await Promise.all([
     import("../../services/heartbeat.js"), import("../../services/native-runtime/assigned-mcp-tools.js"), import("../../services/tool-gateway.js"),
     import("../../services/native-runtime/native-session-executor.js"), import("../../runtime-api.js")]);
@@ -87,6 +93,30 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) })
         .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, (await settled()).id)));
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      return settled();
+    },
+    async takeOver() {
+      const left = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      await heartbeat.recoverNativeRunsAfterRestart(new Date(), left.map(({ id }) => id), { skipDelegatedWork: true });
+      return settled();
+    },
+    async cancel(by) {
+      const { id } = (await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, agentId))).orderBy(asc(heartbeatRuns.createdAt))).at(-1)!;
+      // The button first asks the turn itself to end.
+      if (by === "person") {
+        const landed = await interruptNativeTurn({ runId: id, reason: "person_stop" }).catch(() => null);
+        if (landed !== null && landed !== "no_turn") return (await settled()).status;
+      }
+      return (await (by === "review" ? heartbeat.cancelRun(id, "A newer push replaced this review", { errorCode: "github_review_superseded" })
+        : heartbeat.cancelRun(id, "Cancelled by a user", { resultJson: { cancelledByActorType: "user", cancelledByUserId: owner } })))?.status;
+    },
+    async round() {
+      await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      await heartbeat.resumeExecutionWaitComments();
+      await heartbeat.reconcileStrandedAssignedIssues();
       return settled();
     },
     pause: () => closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" }),

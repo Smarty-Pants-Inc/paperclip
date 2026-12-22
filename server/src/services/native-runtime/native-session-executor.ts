@@ -451,7 +451,7 @@ import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launc
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { emitTerminalRunFailure, isNewTerminalRunFailure } from "../run-failure-report.js";
 import {
-  REMOTE_RECOVERY_MARKER_READ_SCRIPT, REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
+  REMOTE_RECOVERY_MARKER_READ_SCRIPT, REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT, REMOTE_RUNNER_LIVE_PROCESS_CHECK_SCRIPT, runnerLookProvesNothing,
   REMOTE_RUNNER_EXIT_EVIDENCE_SCRIPT, RemoteRunnerRecoveryError, attachRemoteRunnerRecoveryDiagnostic, boundRemoteRunnerExitEvidence,
   describeExitedRemoteRunner, describeExitedRemoteRunnerReason, diagnosticMatchesSettledRunnerExit,
   exitedRunnerRequestedFreshBootstrap, readRemoteRunnerRecoveryError, remoteRecoveryProbeReason,
@@ -465,7 +465,7 @@ import {
   type NativeStagedAttachmentCheck,
   type NativeStagedAttachmentRefusal,
 } from "./native-staged-attachment-diagnostics.js";
-import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
+import { isPluginRpcTimeout, readRemoteRunnerRecoveryProbe, REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS, REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS, remoteRunnerLookMayPass, remoteRunnerPluginStall, type RemoteRunnerPluginStall } from "./remote-runner-recovery-probe.js";
 import { describeOwnFailedAttachment, inspectRemoteWarmSessionRecovery, isSettledRemoteWarmControlState, summarizePostTerminalEvents, type RemoteWarmSessionRecovery, unsettledControllerCommands, waitForLiveWarmSessionOwner, waitForWarmPredecessorOfSameRunRetry, withoutOwedRunnerClose } from "./remote-warm-session-recovery.js";
 import { assertNativeWarmIngressRetirement, nativeWarmIngressAllocation, nativeWarmIngressIdentity, type NativeWarmIngressClaim, type NativeWarmIngressOwner } from "./native-warm-ingress-ownership.js";
 import { nativeSupervisorBusyError, type NativeSupervisorBusyReason } from "./native-supervisor-busy-diagnostics.js";
@@ -23730,7 +23730,7 @@ export function createRemoteRunnerProcessLauncher(input: {
               command: "sh",
               args: [
                 "-c",
-                REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
+                identity.processStartFingerprint ? REMOTE_RUNNER_LIVE_PROCESS_CHECK_SCRIPT : REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT,
                 "paperclip-runner-monitor",
                 input.processIdentityPath,
                 identityNonce,
@@ -23738,6 +23738,8 @@ export function createRemoteRunnerProcessLauncher(input: {
                 String(identity.pid),
                 ...(identity.processStartFingerprint ? [identity.processStartFingerprint] : []),
               ],
+              // Not in the workspace: a command does not start where its folder is away.
+              cwd: "/",
               bypassSession: true,
             },
           });
@@ -23756,6 +23758,9 @@ export function createRemoteRunnerProcessLauncher(input: {
               clearTimeout(timer);
             }
           } else observed = await probe;
+          // Fork: such an answer is as good as none. It must not end a turn whose Runner may be at work.
+          if (observed && runnerLookProvesNothing(observed)) throw new RemoteRunnerRecoveryError({ stage: "process_verification",
+            reason: remoteRecoveryProbeReason("process_verification", observed.exitCode, observed.timedOut) });
         } catch (error) {
           const now = Date.now();
           supervisionUnknownSince ??= now;
@@ -23768,10 +23773,10 @@ export function createRemoteRunnerProcessLauncher(input: {
             endGrace("reconnected");
             if (now - supervisionUnknownSince >= REMOTE_RUNNER_RECONNECT_GRACE_MS) throw error;
           } else {
-            // Only an unconfirmed read of the same sandbox process qualifies. This is not
+            // Only a look without an answer at the same sandbox process qualifies. This is not
             // evidence of exit and grants no authority to resend a tool or relaunch a Runner.
             if (input.target.transport !== "sandbox" || exitCommitted || pendingSignal || !disconnected?.resultsIntact() ||
-                !(error instanceof Error) || error.message !== "Boat command result_unconfirmed, evidence=unknown (possibly ran)." ||
+                !remoteRunnerLookMayPass(error) ||
                 now >= (grace?.deadline ?? disconnected.deadline)) {
               endGrace("expired");
               throw error;
@@ -23920,6 +23925,8 @@ export function createRemoteRunnerProcessLauncher(input: {
       // confirmed so reconnect recovery can retry within its grace window
       // instead of failing closed on an unverifiable replacement.
       if (!launchDispatched) exitConfirmed = true;
+      // Fork: the run keeps only this text, so it says which look ended the turn.
+      if (error instanceof RemoteRunnerRecoveryError) error.message = `${error.code}: ${error.remoteRunnerRecovery.reason}`;
       throw error;
     });
     return {
