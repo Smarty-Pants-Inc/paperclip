@@ -2,9 +2,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { chmod, cp, mkdir, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { runBoxCommand } from "./box-commands.fork.js";
 
 /** Every command runs inside the box; files cross by copy. */
-export function boxRunner(box: { pid: number; privatePids?: boolean }): CommandManagedRuntimeRunner {
+export function boxRunner(box: { pid: number; commands?: string }): CommandManagedRuntimeRunner {
   const sync: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({
     operations: await Promise.all(operations.map(async ({ operationId, files }) => {
       let bytesTransferred = 0;
@@ -26,7 +27,11 @@ export function boxRunner(box: { pid: number; privatePids?: boolean }): CommandM
     })) });
   return { syncIn: sync, syncOut: sync, async execute({ command, args = [], cwd, env, stdin, timeoutMs }) {
     const startedAt = new Date().toISOString();
-    const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", ...(box.privatePids ? ["--pid"] : []), "--target", String(box.pid),
+    if (box.commands) {
+      const result = await runBoxCommand(box.commands, { command, args, cwd: cwd ?? "/", env: { ...process.env, ...env }, stdin, timeoutMs: timeoutMs ?? 30_000 });
+      return { ...result, startedAt, pid: null };
+    }
+    const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
       `--wdns=${cwd ?? "/"}`, "--", command, ...args], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
     child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });

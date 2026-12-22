@@ -17,6 +17,7 @@ import { sha256DirectoryTree } from "../../services/native-runtime/native-sessio
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
+import { boxCommandServer, runBoxCommand } from "./box-commands.fork.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
 import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
 import { channel, type Controller } from "./sandbox-conversation.fork.test-worker.js";
@@ -135,20 +136,8 @@ async function startBox(root: string, tls: { key: Buffer; cert: Buffer }) {
   const socket = join(root, "in.sock"), commands = join(root, "run.sock"), router = join(root, "router.cjs");
   // The provider's own process in the box: it passes connections on to the Runner and runs the commands it is asked for.
   await writeFile(router, `
-const { spawn } = require("node:child_process");
 const { createConnection, createServer } = require("node:net");
-createServer({ allowHalfOpen: true }, call => {
-  let asked = "";
-  call.on("error", () => {}).setEncoding("utf8").on("data", text => { asked += text; }).on("end", () => {
-    const { command, args, cwd, env, stdin, timeoutMs } = JSON.parse(asked);
-    const child = spawn(command, args, { cwd, env }), done = { stdout: "", stderr: "", timedOut: false };
-    for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", text => { done[name] += text; });
-    child.stdin.on("error", () => {}).end(stdin);
-    const timer = setTimeout(() => { done.timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
-    child.on("error", error => { done.stderr += error.message; });
-    child.on("close", (exitCode, signal) => { clearTimeout(timer); call.end(JSON.stringify({ ...done, exitCode, signal })); });
-  });
-}).listen(${JSON.stringify(commands)});
+${boxCommandServer(commands)}
 createServer(outer => {
   const inner = createConnection({ host: "127.0.0.1", port: ${PAPERCLIP_RUNNER_INGRESS_PORT} });
   for (const end of [outer, inner]) end.on("error", () => { outer.destroy(); inner.destroy(); });
@@ -178,13 +167,7 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  type Result = { exitCode: number | null; signal: string | null; stdout: string; stderr: string; timedOut: boolean };
-  const run = (request: object) => new Promise<Result>((resolve, reject) => {
-    let answer = "";
-    createConnection(commands).once("error", reject).setEncoding("utf8").on("data", text => { answer += text; })
-      .once("end", () => { if (answer) resolve(JSON.parse(answer)); else reject(new Error("The box stopped")); })
-      .end(JSON.stringify(request));
-  });
+  const run = (request: object) => runBoxCommand(commands, request);
   return { pid, outside, run, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();

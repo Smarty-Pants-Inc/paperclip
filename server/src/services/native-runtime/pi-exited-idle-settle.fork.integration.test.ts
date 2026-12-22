@@ -1,27 +1,52 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
 import { appendFile, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { expect } from "vitest";
-import { realProcessIt, stopOwnedProcessGroup } from "../../__tests__/helpers/native-restart.js";
+import { realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { suite, usePiBox } from "../../__tests__/helpers/pi-remote-box.js";
 import { nativeSessionFailureSourceCode } from "./native-session-executor.js";
 
 // Fork: the first controller exits after a real turn. The next one finds
 // the same box, proves the idle Runner gone and launches it only to suspend.
 suite("a restored Boat box loses its idle Runner before suspension", () => {
-  const conversation = usePiBox();
+  // The reaper must see the processes of this box only. A host job orphaned
+  // after the last sample would otherwise look like an untracked Runner child.
+  const start = usePiBox();
+  const conversation = (provider = "boat", spool = false) => start({
+    born: "uploaded", provider, separateController: true, privatePids: true, spool,
+  });
+  type Box = Awaited<ReturnType<typeof conversation>>;
+
+  async function stopIdleRunner(box: Box) {
+    const previous = await readFile(join(box.runnerState, "runner-process.identity"), "utf8");
+    const pid = Number(previous.split("\n")[1]);
+    expect(pid).toBeGreaterThan(2);
+    const stopped = await box.runner.execute({ command: process.execPath, args: ["-e", `
+      const fs = require('node:fs'), pid = Number(process.argv[1]);
+      if (fs.readFileSync('/proc/1/comm', 'utf8').trim() !== 'bwrap' ||
+          !fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').includes(process.argv[2])) process.exit(1);
+      process.kill(-pid, 'SIGKILL');`, String(pid), box.remoteCwd] });
+    expect(stopped.exitCode).toBe(0);
+    return previous;
+  }
+
+  // This service lives until the box shuts down, not on the host.
+  async function startService(execute: Box["runner"]["execute"]) {
+    const service = await execute({ command: "sh", args: ["-c", "setsid tail -f /dev/null </dev/null >/dev/null 2>&1 & echo $!"] });
+    const pid = Number(service.stdout);
+    expect(pid).toBeGreaterThan(2);
+    return pid;
+  }
+
   realProcessIt.each(["spool", "linked state", "header only", "long header", "ready whitespace", "suspended whitespace", "short ready view",
     "short ready with private", "short ready with published", "short ready on box",
     "resume after refusal", "live after refusal", "missing after ready", "rewrite beyond header limit", "link inside backup"])(
     "preserves the idle conversation: %s", async mode => {
-      const box = await conversation({ born: "uploaded", provider: "boat", separateController: true, spool: mode === "spool" });
+      const box = await conversation("boat", mode === "spool");
       const reply = "Remember the orchard.", state = box.runnerState;
       try {
         await box.send({ reply, pack: box.packA });
-        const pid = Number((await readFile(join(state, "runner-process.identity"), "utf8")).split("\n")[1]);
-        await stopOwnedProcessGroup(pid, box.remoteCwd);
+        await stopIdleRunner(box);
         if (mode === "linked state") {
           const root = join(dirname(box.remoteCwd), "state");
           await mkdir(root, { recursive: true });
@@ -85,29 +110,27 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           if (mode === "live after refusal") {
             // Between the missing journal and its recheck the same Runner
             // instance has a live replacement PID. Never replay across it.
-            const live = spawn(process.execPath, ["-e", "process.stdin.resume()"], { cwd: box.remoteCwd });
-            const exited = once(live, "exit");
-            let replaced = false;
-            try {
-              const execute = box.runner.execute.bind(box.runner);
-              box.runner.execute = async request => {
-                const result = await execute(request);
-                if (request.args?.[2] === "paperclip-runner-predecessor-reap" && result.stdout.includes("journal_unavailable")) {
-                  const path = join(state, "runner-process.identity"), marker = (await readFile(path, "utf8")).split("\n");
-                  const stat = await readFile(`/proc/${live.pid}/stat`, "utf8");
-                  marker[1] = String(live.pid);
-                  marker[4] = `linux:${(await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim()}:${stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[19]}`;
-                  await writeFile(path, marker.join("\n"));
-                  replaced = true;
-                }
-                return result;
-              };
-              const stopped = await box.send({ reply: "Must not start.", pack: box.packA, expectFailure: true });
-              expect(replaced).toBe(true);
-              expect(stopped.error).not.toBeNull();
-              expect(live.exitCode).toBeNull();
-              expect((await box.driverLog()).filter(row => row.event === "turn/start")).toHaveLength(1);
-            } finally { live.stdin.end(); await exited; }
+            const execute = box.runner.execute.bind(box.runner);
+            let replacement: number | undefined, replayed = false;
+            box.runner.execute = async request => {
+              if (replacement && request.args?.[2] === "paperclip-runner-lineage-reap") replayed = true;
+              const result = await execute(request);
+              if (request.args?.[2] === "paperclip-runner-predecessor-reap" && result.stdout.includes("journal_unavailable")) {
+                const path = join(state, "runner-process.identity"), marker = (await readFile(path, "utf8")).split("\n");
+                replacement = await startService(execute);
+                const stat = (await execute({ command: "cat", args: [`/proc/${replacement}/stat`] })).stdout;
+                marker[1] = String(replacement);
+                marker[4] = `linux:${(await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim()}:${stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[19]}`;
+                await writeFile(path, marker.join("\n"));
+              }
+              return result;
+            };
+            const stopped = await box.send({ reply: "Must not start.", pack: box.packA, expectFailure: true });
+            expect(replacement).toBeGreaterThan(2);
+            expect(replayed).toBe(false);
+            expect(stopped.error).not.toBeNull();
+            expect((await execute({ command: "cat", args: [`/proc/${replacement}/comm`] })).stdout.trim()).toBe("tail");
+            expect((await box.driverLog()).filter(row => row.event === "turn/start")).toHaveLength(1);
             return;
           }
         }
@@ -148,20 +171,11 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
   realProcessIt.each(["new boot", "same boot", "marker disappeared", "same boot marker disappeared",
     "missing at first read", "linked marker", "replaced marker", "reappeared as file", "reappeared as link"])(
     "proves the predecessor boot: %s", async fault => {
-      // A private PID namespace keeps the real reaper and the unrelated
-      // service in this disposable box, away from the host process table.
-      const box = await conversation({ born: "uploaded", provider: "boat", separateController: true, privatePids: true });
+      const box = await conversation();
       const marker = join(box.runnerState, "runner-process.identity");
       try {
         const first = await box.send({ reply: "The submitted turn.", pack: box.packA });
-        const previous = await readFile(marker, "utf8"), pid = Number(previous.split("\n")[1]);
-        expect(pid).toBeGreaterThan(2);
-        const stopped = await box.runner.execute({ command: process.execPath, args: ["-e", `
-          const fs = require('node:fs'), pid = Number(process.argv[1]);
-          if (fs.readFileSync('/proc/1/comm', 'utf8').trim() !== 'bwrap' ||
-              !fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').includes(process.argv[2])) process.exit(1);
-          process.kill(-pid, 'SIGKILL');`, String(pid), box.remoteCwd] });
-        expect(stopped.exitCode).toBe(0);
+        const previous = await stopIdleRunner(box);
         // The old disk names the preceding boot. Start an unrelated service
         // of the same user, orphaned to PID 1 after the last journal sample.
         if (!fault.startsWith("same boot")) {
@@ -169,13 +183,11 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(old).not.toBe(previous);
           await writeFile(marker, old);
         }
-        const service = await box.runner.execute({ command: "sh", args: ["-c",
-          "setsid tail -f /dev/null </dev/null >/dev/null 2>&1 & echo $!"] });
-        const servicePid = Number(service.stdout);
-        expect(servicePid).toBeGreaterThan(2);
-        if (fault === "missing at first read") await rename(marker, `${marker}.old`);
-        let moved = false, reappeared = false, reaps = 0, remaining = 0;
         const execute = box.runner.execute.bind(box.runner);
+        const servicePid = await startService(execute);
+        if (fault === "missing at first read") await rename(marker, `${marker}.old`);
+        let moved = false, reappeared = false, reaps = 0;
+        let remaining: number[] = [];
         box.runner.execute = async request => {
           if (!moved && request.args?.[2] === "paperclip-runner-recovery-check" &&
               (fault.endsWith("disappeared") || fault.startsWith("reappeared") || fault === "linked marker" || fault === "replaced marker")) {
@@ -192,7 +204,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           const result = await execute(request);
           if (request.args?.[2] === "paperclip-runner-predecessor-reap") {
             reaps++;
-            remaining = JSON.parse(result.stdout.trim().split("\n").at(-1)!).remaining.length;
+            remaining = JSON.parse(result.stdout.trim().split("\n").at(-1)!).remaining;
           }
           return result;
         };
@@ -210,8 +222,8 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           if (fault === "same boot") {
             expect(reaps).toBe(1);
             expect(proof).not.toContain("tail");
-            expect(remaining).toBeGreaterThan(0);
-            expect(proof).toContain(`lineage_unattributed_orphan count=${remaining}`);
+            expect(remaining).toEqual([servicePid]);
+            expect(proof).toContain("lineage_unattributed_orphan count=1");
             expect(proof).not.toContain("/dev/null");
           }
         }
@@ -226,7 +238,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
     "before first GET runner", "before first GET provider", "unconfirmed inspection", "unconfirmed syncOut", "unconfirmed syncOut with reset", "GET at suspend"])(
     "the next turn respects the suspended cut: %s", async fault => {
       const boat = fault !== "other sandbox";
-      const box = await conversation({ born: "uploaded", provider: boat ? "boat" : "test-container", separateController: true });
+      const box = await conversation(boat ? "boat" : "test-container");
       const state = box.runnerState, reply = "First turn: remember the orchard.";
       const copied: string[] = [];
       let tars = 0, changed = false, unconfirmed = 0;
@@ -234,9 +246,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
       let privateCopy: string | undefined, suspendedCopy: string | undefined;
       try {
         const first = await box.send({ reply, pack: box.packA });
-        const pid = Number((await readFile(join(state, "runner-process.identity"), "utf8")).split("\n")[1]);
-        expect(pid).toBeGreaterThan(1);
-        if (fault !== "still running") await stopOwnedProcessGroup(pid, box.remoteCwd);
+        if (fault !== "still running") await stopIdleRunner(box);
         if (fault === "large backup") {
           // More than the external importer's limit, still a legal backup.
           const entry = JSON.stringify({ type: "custom", customType: "tool-output", data: "x".repeat(1 << 20) }) + "\n";

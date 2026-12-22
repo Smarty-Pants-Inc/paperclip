@@ -12,6 +12,7 @@ import { createServer, getCACertificates, setDefaultCACertificates } from "node:
 import { eq } from "drizzle-orm";
 import { describe, expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
+import { boxCommandServer } from "./box-commands.fork.js";
 import { boxRunner } from "./pi-box-runner.js";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { completionContracts, environmentLeases, environments, heartbeatRuns, issues,
@@ -151,8 +152,10 @@ child.on("exit", code => process.exit(code ?? 0));
 /** A running box. Its first process joins the box's own loopback to a socket outside, as a sandbox provider's router does. */
 async function startBox(root: string, bakedPack: string | null, privatePids = false) {
   const socket = join(root, "ingress.sock"), router = join(root, "router.cjs");
+  const commands = privatePids ? join(root, "run.sock") : undefined;
   await writeFile(router, `
 const { createConnection, createServer } = require("node:net");
+${commands ? boxCommandServer(commands) : ""}
 createServer(outer => {
   const inner = createConnection({ host: "127.0.0.1", port: ${PAPERCLIP_RUNNER_INGRESS_PORT} });
   for (const end of [outer, inner]) end.on("error", () => { outer.destroy(); inner.destroy(); });
@@ -162,7 +165,7 @@ createServer(outer => {
   const isolation = privatePids ? ["--unshare-pid", "--proc", "/proc", "--info-fd", "3"] : [];
   const init = spawn("bwrap", [...boxArguments(bakedPack), ...isolation, "--die-with-parent", "--", process.execPath, router],
     { stdio: ["ignore", "pipe", "inherit", "pipe"] });
-  // The router announces readiness with its in-box PID. nsenter needs
+  // The router announces readiness with its in-box PID. Teardown needs
   // the outer PID of the namespace owner, from bwrap itself.
   // It writes them in more than one piece.
   let info = "";
@@ -175,7 +178,7 @@ createServer(outer => {
     init.stdout!.setEncoding("utf8").once("data", line => resolve(Number(line)));
   });
   const pid = outer ? await outer : routerPid;
-  return { pid, privatePids, socket, async stop() {
+  return { pid, commands, socket, async stop() {
     const stopped = new Promise(resolve => init.once("close", resolve));
     process.kill(pid, "SIGKILL");
     await stopped;
@@ -320,7 +323,7 @@ export function usePiBox() {
               if (item.error) reject(new Error(item.error));
               if (item.result) resolve(item.result);
             });
-            child.send({ connectionString: environment.current.temporary.connectionString, pid: box.pid, privatePids: box.privatePids,
+            child.send({ connectionString: environment.current.temporary.connectionString, pid: box.pid, commands: box.commands,
               url: tunnel.url, generation: providerLeaseId, options: { ...options, runnerExecutionTarget: { ...target, runner: undefined } } });
           });
         } finally {

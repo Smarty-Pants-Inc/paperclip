@@ -7,7 +7,7 @@ import { executePaperclipNativeSession } from "../../services/native-runtime/nat
 import { boxRunner } from "./pi-box-runner.js";
 
 process.once("message", async (input: {
-  connectionString: string; pid: number; privatePids: boolean; url: string; generation: string;
+  connectionString: string; pid: number; commands?: string; url: string; generation: string;
   options: Parameters<typeof executePaperclipNativeSession>[0];
 }) => {
   const api = createServer((_request, response) => response.writeHead(404).end());
