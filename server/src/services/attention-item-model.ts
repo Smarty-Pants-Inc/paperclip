@@ -37,22 +37,45 @@ export type AttentionAudienceInput = {
   issueId: string | null;
   addresseeUserId?: string | null;
   requestedByUserId?: string | null;
+  /** Absent for other cards. Null means no eligible responsible member for this approval. */
+  readableApprovalUserId?: string | null;
   ownerUserId?: string | null;
   reviewParticipantUserId?: string | null;
   companyScoped?: boolean;
   escalatesToBudgetOwner?: boolean;
+  /**
+   * Set on decision, interaction and approval cards, whether an agent or a
+   * person raised them. Such a card goes past the company's service accounts to
+   * a person. A card of another kind treats a service account like any member,
+   * unless it is grouped under one of these and takes that card's reader.
+   */
+  skipsServiceAccounts?: boolean;
+  /**
+   * Placement for a person-actionable recovery hold on a chat task. The hold
+   * stays board-owned; only its card follows the chat's person. `activeUserId`
+   * is null when that person is not an active member, so the resolver uses the
+   * existing escalation owner or Company fallback rather than a dead inbox.
+   */
+  chatAudience?: { activeUserId: string | null };
 };
 
 export type IssueAudienceContext = {
   conversationUserId: string | null;
   assigneeUserId: string | null;
+  /** Nearest task made by hand, a service account's included. */
   instigatorUserId: string | null;
+  /** Nearest task a person made by hand: the walk goes past a service account's. */
+  personInstigatorUserId?: string | null;
+  responsibleUserId?: string | null;
+  responsibleIsServiceAccount?: boolean;
   issueStatus?: string | null;
   projectOwnerUserId?: string | null;
+  projectOwnerIsServiceAccount?: boolean;
 };
 
 export type AttentionAudienceCompanyConfig = {
   defaultDecisionOwnerUserId?: string | null;
+  defaultDecisionOwnerIsServiceAccount?: boolean;
   budgetOwnerUserId?: string | null;
 };
 
@@ -415,9 +438,12 @@ export function buildInteractionItem(params: {
 function escalationOwnerAudience(
   ctx: IssueAudienceContext | null,
   companyConfig: AttentionAudienceCompanyConfig,
+  skipsServiceAccounts: boolean | undefined,
 ): AttentionAudience | null {
-  if (ctx?.projectOwnerUserId) return { kind: "user", userId: ctx.projectOwnerUserId, reason: "project_owner" };
-  if (companyConfig.defaultDecisionOwnerUserId) {
+  if (ctx?.projectOwnerUserId && !(skipsServiceAccounts && ctx.projectOwnerIsServiceAccount)) {
+    return { kind: "user", userId: ctx.projectOwnerUserId, reason: "project_owner" };
+  }
+  if (companyConfig.defaultDecisionOwnerUserId && !(skipsServiceAccounts && companyConfig.defaultDecisionOwnerIsServiceAccount)) {
     return { kind: "user", userId: companyConfig.defaultDecisionOwnerUserId, reason: "escalation_owner" };
   }
   return null;
@@ -437,11 +463,28 @@ export function resolveAttentionAudience(
   if (input.addresseeUserId) return { kind: "user", userId: input.addresseeUserId, reason: "addressee" };
   if (input.requestedByUserId) return { kind: "user", userId: input.requestedByUserId, reason: "requester" };
   if (input.ownerUserId) return { kind: "user", userId: input.ownerUserId, reason: "assignee" };
+  if (input.chatAudience) {
+    if (input.chatAudience.activeUserId) {
+      return { kind: "user", userId: input.chatAudience.activeUserId, reason: "conversation" };
+    }
+    const escalation = escalationOwnerAudience(ctx, companyConfig, input.skipsServiceAccounts);
+    if (escalation) return escalation;
+    return { kind: "company", userId: null, reason: "none" };
+  }
   if (ctx?.conversationUserId) return { kind: "user", userId: ctx.conversationUserId, reason: "conversation" };
   if (input.reviewParticipantUserId) return { kind: "user", userId: input.reviewParticipantUserId, reason: "reviewer" };
   if (ctx?.assigneeUserId) return { kind: "user", userId: ctx.assigneeUserId, reason: "assignee" };
-  if (ctx?.instigatorUserId) return { kind: "user", userId: ctx.instigatorUserId, reason: "instigator" };
-  const escalation = escalationOwnerAudience(ctx, companyConfig);
+  const skips = input.skipsServiceAccounts === true;
+  const instigatorUserId = skips && ctx?.personInstigatorUserId !== undefined ? ctx.personInstigatorUserId : ctx?.instigatorUserId;
+  if (instigatorUserId) return { kind: "user", userId: instigatorUserId, reason: "instigator" };
+  if (
+    ctx?.responsibleUserId
+    && !(skips && ctx.responsibleIsServiceAccount)
+    && (input.readableApprovalUserId === undefined || input.readableApprovalUserId === ctx.responsibleUserId)
+  ) {
+    return { kind: "user", userId: ctx.responsibleUserId, reason: "responsible" };
+  }
+  const escalation = escalationOwnerAudience(ctx, companyConfig, skips);
   if (escalation) return escalation;
   return { kind: "pool", userId: null, reason: "none" };
 }
@@ -535,13 +578,14 @@ export function escalateStaleAudience(input: {
   now: number;
   companyConfig?: AttentionAudienceCompanyConfig;
   ctx?: IssueAudienceContext | null;
+  skipsServiceAccounts?: boolean;
 }): AttentionAudience {
   const age = input.now - timestamp(input.since);
   if (input.audience.kind === "pool" && age >= ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS * DAY_MS) {
     return { kind: "company", userId: null, reason: "none" };
   }
   if (input.required && input.audience.kind === "user" && age >= ATTENTION_STALE_AFTER_DAYS * DAY_MS) {
-    return escalationOwnerAudience(input.ctx ?? null, input.companyConfig ?? {})
+    return escalationOwnerAudience(input.ctx ?? null, input.companyConfig ?? {}, input.skipsServiceAccounts)
       ?? { kind: "company", userId: null, reason: "none" };
   }
   return input.audience;
@@ -578,6 +622,7 @@ export function resolveAttentionItemAudienceState(params: {
     now,
     companyConfig: audienceConfig,
     ctx,
+    skipsServiceAccounts: input.skipsServiceAccounts,
   });
   if (
     input.addresseeUserId

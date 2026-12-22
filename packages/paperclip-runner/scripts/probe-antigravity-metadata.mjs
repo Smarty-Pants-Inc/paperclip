@@ -28,7 +28,7 @@ export function antigravityMetadataEnvironment(root, _runtimeDirectory) {
   return {
     PATH: "/usr/bin:/bin", HOME: join(root, "home"), GEMINI_HOME: join(root, "gemini"),
     XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"),
-    TMPDIR: join(root, "tmp"), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+    TMPDIR: join(root, "tmp"), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     NO_COLOR: "1", LANG: "en_US.UTF-8",
   };
 }

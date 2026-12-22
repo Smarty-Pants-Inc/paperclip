@@ -54,6 +54,8 @@ export function buildAgentRosterIndex(
   agents: readonly Agent[],
   accounts?: AiConnectionList,
   users?: readonly CompanyUserDirectoryEntry[],
+  // Fork: names the model that answers a saved name. The filter value stays the saved one.
+  modelLabel?: (model: string) => string | undefined,
 ) {
   const connectionNames = new Map<string, string>();
   const connectionsById = new Map<string, NonNullable<AiConnectionList["connections"]>[number]>();
@@ -129,7 +131,7 @@ export function buildAgentRosterIndex(
         : { value: harness, label: getAdapterLabel(harness) },
       model: pending ? { value: "unconfigured", label: "Not available yet" }
         : managedHarness?.hideModelSelector ? { value: "managed", label: "Managed" }
-        : model ? { value: `model:${model}`, label: model } : { value: "default", label: "Harness default" },
+        : model ? { value: `model:${model}`, label: modelLabel?.(model) ?? model } : { value: "default", label: "Harness default" },
       status: { value: status, label: status.charAt(0).toUpperCase() + status.slice(1) },
       connection,
       createdBy,
