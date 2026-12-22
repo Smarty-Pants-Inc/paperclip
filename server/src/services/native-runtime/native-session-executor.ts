@@ -18684,7 +18684,7 @@ async function executePaperclipNativeSessionAttempt(
               }).where(and(eq(heartbeatRuns.companyId, input.execution.binding.companyId),
                 eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.status, "running"))).catch(async (error: unknown) => {
                   await input.onLog?.("stderr", `[paperclip-runner] the continuity reason was not saved on the run: ${
-                    redactOutputText(error instanceof Error ? error.message : String(error)).slice(-1_000)}\n`);
+                    Object.values(boundedErrorFields(error)).join(" ")}\n`);
                 });
             },
             onSession: async (session) => {

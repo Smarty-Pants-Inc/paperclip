@@ -1,5 +1,6 @@
 import { and, desc, eq } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { noteRunWaitsForSave } from "../run-startup-stage.js";
@@ -43,7 +44,7 @@ export function sayOwnerWait(db: Db, run: WaitingRun, since: number): void {
       // It went on, ended, or asks again right now: that next answer decides.
       if (waits?.phase !== "retryable_failure" || waits.code !== NATIVE_RETAINED_OWNER_WAIT || waits.status !== "running") return;
       if (!await saysItWaits(db, run)) await writeSaveWait(db, run, "saving_last_turn");
-    })().catch(err => logger.warn({ err, runId: run.runId }, "could not say that a run waits for the server that holds its conversation"));
+    })().catch(err => logger.warn({ ...boundedErrorFields(err), runId: run.runId }, "could not say that a run waits for the server that holds its conversation"));
   }, Math.max(0, since + ownerWaitLine.afterMs - Date.now())).unref();
 }
 
