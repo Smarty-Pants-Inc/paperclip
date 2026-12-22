@@ -2893,7 +2893,111 @@ impl CodexCommandExecutor {
             &|pid| local_process_definitely_gone(pid, false),
             &|group| local_process_definitely_gone(group, true),
         )?;
+        self.settle_turn_left_open()?; // Fork: see there.
         self.restore_provider_if_needed()
+    }
+
+    /// Fork: an earlier program could end itself between a turn's completion and writing it down, when that turn's accounts
+    /// did not get quiet. It left the turn open in `reconciliation_required`, where nothing restores a provider and nothing
+    /// is reported, so the controller waited without end. The process that loads this state settles that turn once: with an
+    /// accepted result as completed, without one as lost in the restart, which the controller continues in the same
+    /// conversation. The state is then the one `turn.stop` leaves: the thread is kept, and only the next start reopens it.
+    /// A new run's Runner has no stream for the old run's end, and a remote provider's end is not ours to state.
+    fn settle_turn_left_open(&mut self) -> Result<(), DurableRunnerError> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(());
+        };
+        let Some(turn_id) = state.active_provider_turn_id.clone().filter(|_| {
+            state.lifecycle == "reconciliation_required"
+                && state.config.provider != "cursor_cloud"
+                && self.provider.is_none()
+                && !self.awaiting_new_run_attach
+        }) else {
+            return Ok(());
+        };
+        let mut next = state.clone();
+        let completed = next.active_provider_result_fingerprint.is_some();
+        let rejected =
+            next.active_terminal_tool_rejected && !next.active_terminal_tool_rejection_retryable;
+        next.push_terminal_event(NormalizedProviderEvent {
+            event_type: "harness.diagnostic".to_owned(),
+            priority: EventPriority::P0,
+            payload: json!({
+                "provider": next.config.provider,
+                "code": "open_turn_settled_after_restart",
+                "severity": "warning",
+                "providerTurnId": turn_id,
+                "outcome": if completed { "completed" } else { "lost" },
+            }),
+        })?;
+        next.settle_active_provider_turn_identity()?;
+        let settled = next
+            .tool_bridge
+            .settle_turn("provider_turn_terminated")
+            .map_err(|error| {
+                DurableRunnerError::invalid(format!(
+                    "failed to settle semantic tools of a turn left open: {error}"
+                ))
+            })?;
+        for result in settled {
+            next.push_terminal_event(semantic_result_event(&self.event_identity()?, &result))?;
+        }
+        let goal_status = next.goal.as_ref().map(|goal| goal.status.clone());
+        let events = if completed {
+            with_terminal_outcome(
+                normalize_provider_notification(
+                    &mut next,
+                    "turn/completed",
+                    &json!({"threadId": state.thread_id, "turn": {"id": turn_id, "status": "completed"}}),
+                )?,
+                terminal_events(&next, "turn.completed", goal_status.as_deref()),
+            )
+        } else {
+            let lost = NormalizedProviderEvent {
+                event_type: "turn.failed".to_owned(),
+                priority: EventPriority::P0,
+                payload: json!({
+                    "provider": next.config.provider,
+                    "providerTurnId": turn_id,
+                    "status": "failed",
+                    "providerTerminalObserved": true,
+                    "error": {
+                        "code": RESTART_LOST_TURN_CODE,
+                        "recoverable": true,
+                        "message": "The runner ended before it recorded the end of this turn, and the turn left no accepted result.",
+                    },
+                }),
+            };
+            // As after a restore: a completion report that was refused for good ends the run instead of continuing it.
+            let outcome = if rejected {
+                terminal_events(&next, "turn.failed", goal_status.as_deref())
+            } else {
+                Vec::new()
+            };
+            with_terminal_outcome(vec![lost], outcome)
+        };
+        next.extend_terminal_events(events)?;
+        next.active_provider_turn_id = None;
+        next.restored_active_provider_turn_id = None;
+        next.runner_interrupted_provider_turn_id = None;
+        next.ambiguous_turn_start_pending = false;
+        next.completed_turn_authoritative = false;
+        next.completed_turn_process_generation = None;
+        next.completed_provider_turn_id = None;
+        next.receipt_limit_diagnostic_emitted = false;
+        next.receipt_limit_interrupt_pending = false;
+        next.receipt_limit_interrupt_accepted = false;
+        next.receipt_limit_interrupt_attempts = 0;
+        next.receipt_limit_interrupt_deadline_unix_ms = None;
+        next.active_provider_result_fingerprint = None;
+        next.active_provider_result_disposition = None;
+        next.clear_terminal_tool_rejection();
+        next.last_agent_message = None;
+        next.lifecycle = "prepared".to_owned();
+        // The end and the settled state are one write: a further restart finds no open turn and says nothing again.
+        self.persist_state(&next)?;
+        self.state = Some(next);
+        Ok(())
     }
 
     /// A runner killed during a provider launch leaves an unadmitted startup
@@ -4123,6 +4227,34 @@ impl CodexCommandExecutor {
             .as_mut()
             .map(CodexProvider::drain_completed_turn_tail_for_warm_attachment)
             .unwrap_or_else(|| (Vec::new(), Ok(())));
+        // Fork: late reports about a finished turn that keep coming are no fault of the conversation. What was read is kept,
+        // the rest arrives with the ordinary reads, and a diagnostic says so. Anything unsafe in the tail still fails closed.
+        if result.is_err()
+            && self
+                .provider
+                .as_ref()
+                .is_some_and(CodexProvider::completed_tail_not_quiet)
+        {
+            let reports = tail.len();
+            self.persist_completed_accounting_tail(tail, false)?;
+            let state = self.state.as_mut().ok_or_else(|| {
+                DurableRunnerError::invalid("Codex provider has not been prepared")
+            })?;
+            let payload = json!({
+                "provider": state.config.provider,
+                "code": "completed_turn_accounts_not_quiet",
+                "severity": "warning",
+                "providerTurnId": state.active_provider_turn_id.as_ref().or(state.completed_provider_turn_id.as_ref()),
+                "reportsRead": reports,
+                "message": "Usage reports kept coming after the turn completed; the rest is read as it arrives.",
+            });
+            state.push_event(NormalizedProviderEvent {
+                event_type: "harness.diagnostic".to_owned(),
+                priority: EventPriority::P1,
+                payload,
+            })?;
+            return self.save_state();
+        }
         self.persist_completed_accounting_tail(tail, result.is_err())?;
         result.map_err(|error| {
             DurableRunnerError::invalid(format!(
@@ -6488,8 +6620,11 @@ impl CodexCommandExecutor {
                         .state
                         .as_ref()
                         .is_some_and(|state| goal_continues_after_turn(state, goal_remains_active));
+                    // Fork: an unsafe tail still ends this process, but only after the turn's end below is written. The accounts
+                    // stay before that end in the event order, because the controller settles the run's usage at it.
+                    let mut unsafe_tail = None;
                     if terminal_event_type.as_deref() == Some("turn.completed") && !run_continues {
-                        self.retain_completed_accounting_tail()?;
+                        unsafe_tail = self.retain_completed_accounting_tail().err();
                     }
                     let working_now = self
                         .provider
@@ -6727,6 +6862,10 @@ impl CodexCommandExecutor {
                         self.save_state()?;
                     } else {
                         self.unsaved_frame_state.set(true);
+                    }
+                    // Fork: the end is saved; now the unsafe tail counts.
+                    if let Some(error) = unsafe_tail {
+                        return Err(error);
                     }
                     if reconciliation_required {
                         break;

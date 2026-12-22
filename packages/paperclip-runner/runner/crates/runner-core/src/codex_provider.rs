@@ -1016,6 +1016,8 @@ pub struct CodexProvider {
     last_receive_timed_out: bool,
     /// Diagnostic only: when the provider last wrote a stdout line.
     last_stdout_at: Option<std::time::Instant>,
+    /// Fork: the last read of a completed turn's late reports ended because they kept coming, not because one was unsafe.
+    completed_tail_not_quiet: bool,
     /// Fork: bounds every request of the command that started this provider; cleared when that command ends.
     start_deadline: Option<std::time::Instant>,
 }
@@ -1515,6 +1517,7 @@ impl CodexProvider {
             last_stdout_at: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
+            completed_tail_not_quiet: false,
             start_deadline,
         };
         let mut stage = ProviderStartupStage::Initialize;
@@ -1794,10 +1797,16 @@ impl CodexProvider {
         Ok(true)
     }
 
+    /// Fork: late reports of the completed turn kept coming during the last drain; nothing unsafe was among those read.
+    pub(crate) fn completed_tail_not_quiet(&self) -> bool {
+        self.completed_tail_not_quiet
+    }
+
     pub(crate) fn drain_completed_turn_tail_for_warm_attachment(
         &mut self,
     ) -> (Vec<(String, Value)>, Result<(), LocalRunnerError>) {
         let mut accounting = Vec::new();
+        self.completed_tail_not_quiet = false; // Fork: set where the read ends only because reports kept coming.
         let result = (|| {
             let Some(completed_turn_id) = self
                 .completed_turn_authority
@@ -1823,21 +1832,30 @@ impl CodexProvider {
             let mut drained = 0usize;
             loop {
                 if std::time::Instant::now() >= deadline {
+                    self.completed_tail_not_quiet = true; // Fork: every frame read so far was history.
                     return Err(LocalRunnerError::invalid(
                         "Codex warm run attachment tail did not become quiescent",
+                    ));
+                }
+                // Fork: checked before the next read, not after it: the caller may go on, so no frame may be read and dropped.
+                if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
+                    self.completed_tail_not_quiet = true;
+                    return Err(LocalRunnerError::invalid(
+                        "Codex warm run attachment tail exceeded its bounded frame limit",
                     ));
                 }
                 match self.poll()? {
                     Some(CodexProviderEvent::Notification { method, params }) => {
                         quiet_since = None;
                         drained = drained.saturating_add(1);
-                        if drained > WARM_ATTACHMENT_TAIL_DRAIN_LIMIT {
-                            return Err(LocalRunnerError::invalid(
-                                "Codex warm run attachment tail exceeded its bounded frame limit",
-                            ));
-                        }
-                        let names_other_turn = notification_turn_id(&params)
-                            .is_some_and(|turn_id| turn_id != completed_turn_id);
+                        // Fork: usage of an older turn this Runner has settled itself is history too: it can still be on its
+                        // way when the next turn ends.
+                        let names_other_turn =
+                            notification_turn_id(&params).is_some_and(|turn_id| {
+                                turn_id != completed_turn_id
+                                    && !(method == "paperclip/resumeUsageSnapshot"
+                                        && self.settled_provider_turn_ids.contains(turn_id))
+                            });
                         // A notification about the settled turn is history. Only
                         // a new turn means something is live; a provider request
                         // or process exit has its own fail-closed arm below.
