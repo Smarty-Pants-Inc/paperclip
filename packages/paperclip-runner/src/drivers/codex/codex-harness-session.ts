@@ -84,9 +84,12 @@ export class CodexHarnessSession
 {
   #deferredNotificationPump = false;
   #reconcileRetryAbort = new AbortController();
+  readonly #collaborationModes: readonly ("default" | "plan")[] | undefined;
 
-  constructor(input: CodexSessionStateInput) {
+  /** `collaborationModes`, Fork: the modes the harness has, whatever mode this session was opened in. */
+  constructor(input: CodexSessionStateInput & { collaborationModes?: readonly ("default" | "plan")[] }) {
     super(input);
+    this.#collaborationModes = input.collaborationModes;
     this.transport.setServerRequestHandler((request) =>
       handleServerRequest(this, request),
     );
@@ -279,11 +282,11 @@ export class CodexHarnessSession
       input.requestedCollaborationMode &&
       input.requestedCollaborationMode !== effectiveCollaborationMode
     ) {
-      // Fork: the session never changes its mode, so this refusal is final.
-      throw new NativeTurnStartRefusedError(
-        `collaboration_mode_mismatch: requested ${input.requestedCollaborationMode}, effective ${effectiveCollaborationMode}`,
-        { kind: "collaboration_mode", requested: input.requestedCollaborationMode },
-      );
+      const mismatch = `collaboration_mode_mismatch: requested ${input.requestedCollaborationMode}, effective ${effectiveCollaborationMode}`;
+      // Fork: final only for a harness that has no such mode. One that has it was opened in another, and a new start opens it right.
+      if (this.#collaborationModes?.includes(input.requestedCollaborationMode) === false)
+        throw new NativeTurnStartRefusedError(mismatch, { kind: "collaboration_mode", requested: input.requestedCollaborationMode });
+      throw new Error(mismatch);
     }
     if (dispositionOnlyRecovery) {
       // Prevent a second submission in this process. The resulting accepted

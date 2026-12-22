@@ -29,6 +29,7 @@ describe("a start that can never succeed as asked", () => {
 
   it.each([
     ["a transport that failed while asking for the plan mode", "planning_mode_unsupported: installed Codex app-server did not expose a usable native plan collaboration mode (Error: PRP Codex transport is closed)", "planning_mode_unsupported"],
+    ["a session that could plan but was opened in the other mode", "collaboration_mode_mismatch: requested plan, effective default", "native_session_interrupted"],
     ["an interrupted session", "collaboration transport lost", "native_session_interrupted"],
   ])("control: %s keeps its own recovery", (_name, message, code) => {
     expect(nativeTurnStartRefusalMessage(new Error(message))).toBeNull();

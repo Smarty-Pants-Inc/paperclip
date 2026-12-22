@@ -1,3 +1,6 @@
+import { and, eq } from "drizzle-orm";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
+
 /**
  * Fork: a run whose start was refused for a reason that never gets better by itself: the task's mode, or another setting
  * of the turn, that this agent's provider cannot do. Nothing was sent to the provider. It is a final answer of that
@@ -18,6 +21,14 @@ const NO_PLAN_MODE = /planning_mode_unsupported: (?:Codex reported no model for 
 const PROVIDER_REFUSED_PLAN = /Pi base (?:supports default collaboration mode only|does not implement plan)|Cursor Cloud native plan\/reasoning override is unsupported/;
 /** contracts/native-execution.ts and runtime-host.ts: planning with the computer's own provider login. */
 const PRECONFIGURED_PLAN = /^preconfigured ACPX read-only execution is not supported\b/;
+
+/** Nothing of a refused start reached the provider, so the task's conversation is as the run found it: a Retry goes on in
+ * it, unless the refused run was itself asked for a new one. */
+export async function refusedStartKeepsSession(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<boolean> {
+  const [run] = await db.select({ errorCode: heartbeatRuns.errorCode, status: heartbeatRuns.status, context: heartbeatRuns.contextSnapshot })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
+  return run?.status === "failed" && run.errorCode === NATIVE_TURN_START_REFUSED && run.context?.forceFreshSession !== true;
+}
 
 /** The plain reason of a refused start, or null when the failure is anything else. */
 export function nativeTurnStartRefusalMessage(error: unknown, depth = 0): string | null {
