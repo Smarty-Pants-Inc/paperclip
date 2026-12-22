@@ -6,7 +6,7 @@ import type {
   IssueThreadInteractionResult,
 } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
-import { pgTable, uuid, text, timestamp, jsonb, index, uniqueIndex } from "drizzle-orm/pg-core";
+import { boolean, pgTable, uuid, text, timestamp, jsonb, index, uniqueIndex } from "drizzle-orm/pg-core";
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
@@ -52,6 +52,18 @@ export const issueThreadInteractions = pgTable(
     resolvedByAgentId: uuid("resolved_by_agent_id").references(() => agents.id),
     resolvedByRunId: uuid("resolved_by_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
     resolvedByUserId: text("resolved_by_user_id"),
+    /** The person a main agent answered this card for (the owner's own switch); the resolver user stays empty then. */
+    resolvedForUserId: text("resolved_for_user_id"),
+    /** How the card was resolved when it is not the resolver itself: `relayed_human_decision` for the relay of a person's own reply. */
+    resolutionSource: text("resolution_source"),
+    /** Set by the asker when the card is made: only the person's own click answers it, never an agent for them. */
+    ownClickRequired: boolean("own_click_required").notNull().default(false),
+    /**
+     * The person whose own card this was when it was made, written once by the server then, with the state its task had
+     * (server owner-answer-record.ts). Empty when it was nobody's own, or when another place made it.
+     */
+    recordedForUserId: text("recorded_for_user_id"),
+    recordedTaskState: text("recorded_task_state"),
     payload: jsonb("payload").$type<IssueThreadInteractionPayload>().notNull(),
     result: jsonb("result").$type<IssueThreadInteractionResult>(),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),

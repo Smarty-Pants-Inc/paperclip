@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import { and, eq } from "drizzle-orm";
-import { budgetIncidents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { approvals, budgetIncidents, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
@@ -9,10 +9,13 @@ import {
   resolveApprovalSchema,
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
-import { conflict, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { approvalTasksBefore, makeRecordedApproval, withoutOwnerRecord } from "../services/owner-answer-record.js";
+import { approvalFromPlainSite, evaluateOwnerPrimaryAgentAnswer } from "../services/owner-primary-agent-answers.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
-import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
+import { attentionHandledDetails, attentionHandledFor, ownerPrimaryAgentHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
+import { logActivityAfterCommit } from "../services/activity-log.js";
 import { validate } from "../middleware/validate.js";
 import { logger } from "../middleware/logger.js";
 import {
@@ -32,7 +35,7 @@ import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-pa
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
-    ...approval,
+    ...withoutOwnerRecord(approval),
     payload: redactEventPayload(approval.payload) ?? {},
   };
 }
@@ -51,6 +54,25 @@ function isStatusOnlyRecoveryContext(contextSnapshot: unknown) {
  * may have no other waiting path left, so its assignee is woken to choose one.
  * Approve, reject and cancel share these.
  */
+/**
+ * Who decided: a person, or a person's own primary agent deciding for them. The activity rows and wakes name the agent
+ * then, never the user "board".
+ */
+type ApprovalDecisionActor =
+  | { actorType: "user"; actorId: string }
+  | { actorType: "agent"; actorId: string; agentId: string; runId: string; forUserId: string };
+
+/** "For P" on every follow-on record of a decision a person's own primary agent made for them. */
+function decisionForDetails(actor: ApprovalDecisionActor) {
+  return actor.actorType === "agent" ? { answeredForUserId: actor.forUserId } : {};
+}
+
+function decisionActivityActor(actor: ApprovalDecisionActor) {
+  return actor.actorType === "agent"
+    ? { actorType: "agent" as const, actorId: actor.agentId, agentId: actor.agentId, runId: actor.runId }
+    : { actorType: "user" as const, actorId: actor.actorId };
+}
+
 function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatService>) {
   const issueApprovalsSvc = issueApprovalService(db);
   const issuesSvc = issueService(db);
@@ -80,7 +102,7 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
     linkedIssues: Awaited<ReturnType<typeof issueApprovalsSvc.listIssuesForApproval>>;
     lostIssueIds: Set<string>;
     alreadyWoken?: { agentId: string; issueId: string } | null;
-    requestedByUserId: string;
+    requestedBy: ApprovalDecisionActor;
   }) {
     for (const issue of input.linkedIssues) {
       if (!input.lostIssueIds.has(issue.id) || !issue.assigneeAgentId) continue;
@@ -101,9 +123,10 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
             approvalStatus: input.approvalStatus,
             issueId: issue.id,
             ...approvalReviewPathContext(input.approvalId),
+            ...decisionForDetails(input.requestedBy),
           },
-          requestedByActorType: "user",
-          requestedByActorId: input.requestedByUserId,
+          requestedByActorType: input.requestedBy.actorType,
+          requestedByActorId: input.requestedBy.actorId,
           contextSnapshot: {
             source: `approval.${input.approvalStatus}`,
             approvalId: input.approvalId,
@@ -117,12 +140,12 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
 
         await logActivity(db, {
           companyId: input.companyId,
-          actorType: "user",
-          actorId: input.requestedByUserId,
+          ...decisionActivityActor(input.requestedBy),
           action: "approval.review_path_wakeup_queued",
           entityType: "approval",
           entityId: input.approvalId,
           details: {
+            ...decisionForDetails(input.requestedBy),
             approvalStatus: input.approvalStatus,
             issueId: issue.id,
             assigneeAgentId: issue.assigneeAgentId,
@@ -136,12 +159,12 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
         );
         await logActivity(db, {
           companyId: input.companyId,
-          actorType: "user",
-          actorId: input.requestedByUserId,
+          ...decisionActivityActor(input.requestedBy),
           action: "approval.review_path_wakeup_failed",
           entityType: "approval",
           entityId: input.approvalId,
           details: {
+            ...decisionForDetails(input.requestedBy),
             approvalStatus: input.approvalStatus,
             issueId: issue.id,
             assigneeAgentId: issue.assigneeAgentId,
@@ -290,7 +313,7 @@ export async function cancelApprovalAndNotify(input: {
     alreadyWoken: primaryReviewPathWakeCovered && approval.requestedByAgentId && primaryIssueId
       ? { agentId: approval.requestedByAgentId, issueId: primaryIssueId }
       : null,
-    requestedByUserId: userId,
+    requestedBy: { actorType: "user", actorId: userId },
   });
   return { approval, issueId: primaryIssueId };
 }
@@ -302,7 +325,10 @@ export function approvalRoutes(
   const router = Router();
   router.param("id", async (req, res, next, id) => {
     try {
-      if (!(await canActorReadApproval(db, req.actor, id))) {
+      // An agent's first read of an approval names the agent's own company: a row of another company is never fetched,
+      // and its id reads as not found. A person's read is by id, as before.
+      const agentCompanyId = req.actor.type === "agent" ? req.actor.companyId?.trim() || null : undefined;
+      if (agentCompanyId === null || !(await canActorReadApproval(db, req.actor, id, agentCompanyId))) {
         res.status(404).json({ error: "Approval not found" });
         return;
       }
@@ -348,8 +374,12 @@ export function approvalRoutes(
       : null;
   }
 
-  async function requireApprovalAccess(req: Request, id: string) {
-    const approval = await svc.getById(id);
+  /**
+   * The approval, when the actor may reach its company. With `companyId` (an agent's own company), the read names that
+   * company, so no row of another company is fetched; a person's read is by id, as before.
+   */
+  async function requireApprovalAccess(req: Request, id: string, companyId?: string) {
+    const approval = companyId ? await svc.getByIdInCompany(companyId, id) : await svc.getById(id);
     if (!approval || !hasCompanyAccess(req, approval.companyId)) {
       return null;
     }
@@ -381,7 +411,8 @@ export function approvalRoutes(
         contextSnapshot: heartbeatRuns.contextSnapshot,
       })
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId))
+      // Read in the approval's company only: a run of another company was never this check's, and is not fetched.
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)))
       .then((rows) => rows[0] ?? null);
     if (!run || run.companyId !== companyId || run.agentId !== req.actor.agentId) return true;
     if (!isStatusOnlyRecoveryContext(run.contextSnapshot)) return true;
@@ -434,7 +465,12 @@ export function approvalRoutes(
     }
 
     const actor = getActorInfo(req);
-    const approval = await svc.create(companyId, {
+    // Whose approval it is gets recorded only here, for a plain one with a linked task. One that carries a marker of the
+    // tool gateway or a record review is never plain, so it has no record, and gets none when it is sent in again without it.
+    const tasksBefore = uniqueIssueIds.length > 0
+      && approvalFromPlainSite({ type: approvalInput.type, payload: approvalInput.payload })
+      ? await approvalTasksBefore(db, companyId, uniqueIssueIds) : null;
+    const approvalValues = {
       ...approvalInput,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
       // Fork: the authenticated submitting agent is the requester; callers cannot choose another agent's identity.
@@ -445,14 +481,20 @@ export function approvalRoutes(
       decidedByUserId: null,
       decidedAt: null,
       updatedAt: new Date(),
-    }, "submitted");
-
-    if (uniqueIssueIds.length > 0) {
-      await issueApprovalsSvc.linkManyForApproval(approval.id, uniqueIssueIds, {
-        agentId: actor.agentId,
-        userId: actor.actorType === "user" ? actor.actorId : null,
-      });
-    }
+    };
+    const make = async (service: Pick<typeof svc, "create">, links: Pick<typeof issueApprovalsSvc, "linkManyForApproval">) => {
+      const made = await service.create(companyId, approvalValues, "submitted");
+      if (uniqueIssueIds.length > 0) {
+        await links.linkManyForApproval(made.id, uniqueIssueIds, {
+          agentId: actor.agentId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+        });
+      }
+      return made;
+    };
+    const approval = tasksBefore
+      ? await makeRecordedApproval(db, companyId, tasksBefore, (tx) => make(approvalService(tx), issueApprovalService(tx)))
+      : await make(svc, issueApprovalsSvc);
 
     await logActivity(db, {
       companyId,
@@ -477,20 +519,120 @@ export function approvalRoutes(
     res.json(issues);
   });
 
-  router.post("/approvals/:id/approve", validate(resolveApprovalSchema), async (req, res) => {
-    assertBoard(req);
-    const id = req.params.id as string;
-    const found = await requireApprovalAccess(req, id);
-    if (!found) {
-      res.status(404).json({ error: "Approval not found" });
-      return;
+  /**
+   * Who may decide an approval. A person with board access, as today. An agent only when it is a person's own primary
+   * agent deciding a `request_board_approval` (not a record review) or an `approve_ceo_strategy` that is that
+   * person's, with their own switch on, in a run their own chat message started (see owner-primary-agent-answers).
+   * Every other agent is refused as today. The whole check runs again under the approval's row lock.
+   */
+  async function authorizeApprovalDecision(req: Request, res: any, id: string) {
+    if (req.actor.type !== "agent") {
+      assertBoard(req);
+      const found = await requireApprovalAccess(req, id);
+      if (!found) {
+        res.status(404).json({ error: "Approval not found" });
+        return null;
+      }
+      await assertMayResolveApproval(db, req, found);
+      const decider: ApprovalDecisionActor = { actorType: "user", actorId: req.actor.userId ?? "board" };
+      return { found, owner: null, decider, decidedBy: req.actor.userId ?? "board" } as const;
     }
-    await assertMayResolveApproval(db, req, found);
-    await refuseBudgetOverrideDecision(found, "approve");
-    const decidedByUserId = req.actor.userId ?? "board";
+    // The read names the agent's own company, as the route's id check does: an approval of another company is never
+    // fetched. Then the company check holds for an agent exactly as for a person
+    // (requireApprovalAccess: assertCompanyAccess, which for an agent acting for a person also needs that person's
+    // active, non-viewer membership there). A status-only recovery run may not decide it, as it may not make one.
+    const agentCompanyId = req.actor.companyId?.trim();
+    const found = agentCompanyId ? await requireApprovalAccess(req, id, agentCompanyId) : null;
+    if (!found) {
+      assertBoard(req);
+      res.status(404).json({ error: "Approval not found" });
+      return null;
+    }
+    if (!(await assertApprovalMutationAllowedByRunContext(req, res, found.companyId))) return null;
+    const card = { sourceKind: "approval" as const, approval: found };
+    const outcome = await evaluateOwnerPrimaryAgentAnswer(db, { actor: req.actor, companyId: found.companyId, card });
+    if (outcome.kind === "not_applicable") {
+      assertBoard(req);
+      return null;
+    }
+    if (outcome.kind === "refused") {
+      res.status(outcome.status).json({ error: outcome.message, code: outcome.code, details: { code: outcome.code, ...outcome.details } });
+      return null;
+    }
+    const owner = outcome;
+    const beforeDecision = async (locked: typeof found, database: Db) => {
+      const again = await evaluateOwnerPrimaryAgentAnswer(database, {
+        actor: req.actor,
+        companyId: found.companyId,
+        card: { sourceKind: "approval", approval: locked },
+        lock: true,
+      });
+      if (again.kind === "refused") throw forbidden(again.message, { code: again.code, ...again.details });
+      if (again.kind !== "eligible" || again.forUserId !== owner.forUserId) {
+        throw forbidden("This approval is no longer one this agent may decide for the person", { code: "board_access_required" });
+      }
+    };
+    const decider: ApprovalDecisionActor = { actorType: "agent", actorId: owner.agentId, agentId: owner.agentId, runId: owner.runId,
+      forUserId: owner.forUserId };
+    return {
+      found,
+      owner: { ...owner, beforeDecision },
+      decider,
+      decidedBy: { agentId: owner.agentId, runId: owner.runId, forUserId: owner.forUserId },
+    } as const;
+  }
+
+  type AuthorizedApprovalDecision = NonNullable<Awaited<ReturnType<typeof authorizeApprovalDecision>>>;
+
+  /** Capture the receipt before the decision. Only a person's own click logs after the decision commits. */
+  async function decisionRecord(
+    { found, owner, decider }: AuthorizedApprovalDecision,
+    userId: string | null | undefined,
+    outcome: "approved" | "rejected" | "revision_requested",
+    note?: string | null,
+  ) {
+    if (!owner) return { handledFor: await approvalHandledFor(found.id, userId), hooks: null };
+    const handledFor = await ownerPrimaryAgentHandledFor(db, found.companyId, { sourceKind: "approval", sourceId: found.id },
+      { agentId: owner.agentId, forUserId: owner.forUserId });
+    const afterWrite = async (tx: Db, decided: typeof approvals.$inferSelect) => {
+      const linkedIssues = outcome === "approved"
+        ? await issueApprovalService(tx).listIssuesForApproval(decided.id, { companyId: decided.companyId })
+        : [];
+      await logActivityAfterCommit(tx, {
+        companyId: decided.companyId,
+        ...decisionActivityActor(decider),
+        action: `approval.${outcome}`,
+        entityType: "approval",
+        entityId: decided.id,
+        details: {
+          type: decided.type,
+          ...(outcome === "approved" ? {
+            requestedByAgentId: decided.requestedByAgentId,
+            linkedIssueIds: linkedIssues.map(issue => issue.id),
+          } : {}),
+          answeredForUserId: owner.forUserId,
+          originCommentId: owner.originCommentId,
+          ownerAudienceReason: owner.audienceReason,
+          resolverAuthorizationReason: "allow_owner_primary_agent",
+          ...attentionHandledDetails(handledFor, outcome, { reason: note }),
+        },
+      });
+    };
+    return { handledFor, hooks: { beforeDecision: owner.beforeDecision, afterWrite } };
+  }
+
+  router.post("/approvals/:id/approve", validate(resolveApprovalSchema), async (req, res) => {
+    const id = req.params.id as string;
+    const authorized = await authorizeApprovalDecision(req, res, id);
+    if (!authorized) return;
+    await refuseBudgetOverrideDecision(authorized.found, "approve");
+    const { decider } = authorized;
     // Who the card was for, read before the decision (PAP-749 plan §6).
-    const handledFor = await approvalHandledFor(id, req.actor.userId);
-    const { approval, applied } = await svc.approve(id, decidedByUserId, req.body.decisionNote);
+    const { handledFor, hooks } = await decisionRecord(authorized, req.actor.userId, "approved");
+    const { approval, applied } = hooks
+      ? await svc.decideForPerson(authorized.found.companyId, id, "approved", authorized.decidedBy as Exclude<typeof authorized.decidedBy, string>,
+        req.body.decisionNote, hooks)
+      : await svc.approve(id, authorized.decidedBy as string, req.body.decisionNote);
 
     if (applied) {
       const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
@@ -501,24 +643,29 @@ export function approvalRoutes(
         ? approvalReviewPathContext(approval.id)
         : null;
 
-      await logActivity(db, {
-        companyId: approval.companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
-        action: "approval.approved",
-        entityType: "approval",
-        entityId: approval.id,
-        details: {
-          type: approval.type,
-          requestedByAgentId: approval.requestedByAgentId,
-          linkedIssueIds,
-          ...attentionHandledDetails(handledFor, "approved"),
-        },
-      });
+      // An agent's decision for a person wrote its activity inside the decision's transaction.
+      if (!hooks) {
+        await logActivity(db, {
+          companyId: approval.companyId,
+          ...decisionActivityActor(decider),
+          action: "approval.approved",
+          entityType: "approval",
+          entityId: approval.id,
+          details: {
+            type: approval.type,
+            requestedByAgentId: approval.requestedByAgentId,
+            linkedIssueIds,
+            ...attentionHandledDetails(handledFor, "approved"),
+          },
+        });
+      }
 
       let primaryReviewPathWakeCovered = false;
       if (approval.requestedByAgentId) {
         try {
+          // Named for the deciding agent when a person's own primary agent decided: like any agent's wake, it is
+          // admitted by the agent-interaction delivery rules when its run is claimed, and a refusal there stays the
+          // agent's (agent-interaction-delivery.ts); it is never sent again as a person's wake.
           const wakeRun = await heartbeat.wakeup(approval.requestedByAgentId, {
             source: "automation",
             triggerDetail: "system",
@@ -530,9 +677,10 @@ export function approvalRoutes(
               issueId: primaryIssueId,
               issueIds: linkedIssueIds,
               ...(primaryReviewPathContext ?? {}),
+              ...decisionForDetails(decider),
             },
-            requestedByActorType: "user",
-            requestedByActorId: req.actor.userId ?? "board",
+            requestedByActorType: decider.actorType,
+            requestedByActorId: decider.actorId,
             contextSnapshot: {
               source: "approval.approved",
               approvalId: approval.id,
@@ -548,8 +696,7 @@ export function approvalRoutes(
 
           await logActivity(db, {
             companyId: approval.companyId,
-            actorType: "user",
-            actorId: req.actor.userId ?? "board",
+            ...decisionActivityActor(decider),
             action: "approval.requester_wakeup_queued",
             entityType: "approval",
             entityId: approval.id,
@@ -557,6 +704,7 @@ export function approvalRoutes(
               requesterAgentId: approval.requestedByAgentId,
               wakeRunId: wakeRun?.id ?? null,
               linkedIssueIds,
+              ...decisionForDetails(decider),
             },
           });
         } catch (err) {
@@ -570,14 +718,14 @@ export function approvalRoutes(
           );
           await logActivity(db, {
             companyId: approval.companyId,
-            actorType: "user",
-            actorId: req.actor.userId ?? "board",
+            ...decisionActivityActor(decider),
             action: "approval.requester_wakeup_failed",
             entityType: "approval",
             entityId: approval.id,
             details: {
               requesterAgentId: approval.requestedByAgentId,
               linkedIssueIds,
+              ...decisionForDetails(decider),
               error: err instanceof Error ? err.message : String(err),
             },
           });
@@ -593,7 +741,7 @@ export function approvalRoutes(
         alreadyWoken: primaryReviewPathWakeCovered && approval.requestedByAgentId && primaryIssueId
           ? { agentId: approval.requestedByAgentId, issueId: primaryIssueId }
           : null,
-        requestedByUserId: req.actor.userId ?? "board",
+        requestedBy: decider,
       });
     }
 
@@ -601,38 +749,41 @@ export function approvalRoutes(
   });
 
   router.post("/approvals/:id/reject", validate(resolveApprovalSchema), async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
-    const found = await requireApprovalAccess(req, id);
-    if (!found) {
-      res.status(404).json({ error: "Approval not found" });
-      return;
-    }
-    await assertMayResolveApproval(db, req, found);
-    await refuseBudgetOverrideDecision(found, "reject");
-    const decidedByUserId = req.actor.userId ?? "board";
-    const handledFor = await approvalHandledFor(id, req.actor.userId);
-    const { approval, applied } = await svc.reject(id, decidedByUserId, req.body.decisionNote);
+    const authorized = await authorizeApprovalDecision(req, res, id);
+    if (!authorized) return;
+    await refuseBudgetOverrideDecision(authorized.found, "reject");
+    const { decider } = authorized;
+    const { handledFor, hooks } = await decisionRecord(authorized, req.actor.userId, "rejected", req.body.decisionNote);
+    const { approval, applied } = hooks
+      ? await svc.decideForPerson(authorized.found.companyId, id, "rejected", authorized.decidedBy as Exclude<typeof authorized.decidedBy, string>,
+        req.body.decisionNote, hooks)
+      : await svc.reject(id, authorized.decidedBy as string, req.body.decisionNote);
 
     if (applied) {
       const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
-      await logActivity(db, {
-        companyId: approval.companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
-        action: "approval.rejected",
-        entityType: "approval",
-        entityId: approval.id,
-        details: { type: approval.type, ...attentionHandledDetails(handledFor, "rejected", { reason: req.body.decisionNote }) },
-      });
+      // An agent's decision for a person wrote its activity inside the decision's transaction.
+      if (!hooks) {
+        await logActivity(db, {
+          companyId: approval.companyId,
+          ...decisionActivityActor(decider),
+          action: "approval.rejected",
+          entityType: "approval",
+          entityId: approval.id,
+          details: {
+            type: approval.type,
+            ...attentionHandledDetails(handledFor, "rejected", { reason: req.body.decisionNote }),
+          },
+        });
+      }
       await queueAdditionalApprovalReviewPathWakes({
         approvalId: approval.id,
         approvalStatus: approval.status,
         companyId: approval.companyId,
         linkedIssues,
         lostIssueIds: lostReviewIssueIds,
-        requestedByUserId: req.actor.userId ?? "board",
+        requestedBy: decider,
       });
     }
 
@@ -643,30 +794,29 @@ export function approvalRoutes(
     "/approvals/:id/request-revision",
     validate(requestApprovalRevisionSchema),
     async (req, res) => {
-      assertBoard(req);
       const id = req.params.id as string;
-      const found = await requireApprovalAccess(req, id);
-      if (!found) {
-        res.status(404).json({ error: "Approval not found" });
-        return;
-      }
-      await assertMayResolveApproval(db, req, found);
-      const decidedByUserId = req.actor.userId ?? "board";
-      const handledFor = await approvalHandledFor(id, req.actor.userId);
-      const approval = await svc.requestRevision(id, decidedByUserId, req.body.decisionNote);
+      const authorized = await authorizeApprovalDecision(req, res, id);
+      if (!authorized) return;
+      const { decider } = authorized;
+      const { handledFor, hooks } = await decisionRecord(authorized, req.actor.userId, "revision_requested", req.body.decisionNote);
+      const approval = hooks
+        ? await svc.requestRevision(id, authorized.decidedBy, req.body.decisionNote,
+          { ...hooks, companyId: authorized.found.companyId })
+        : await svc.requestRevision(id, authorized.decidedBy, req.body.decisionNote);
 
-      await logActivity(db, {
-        companyId: approval.companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
-        action: "approval.revision_requested",
-        entityType: "approval",
-        entityId: approval.id,
-        details: {
-          type: approval.type,
-          ...attentionHandledDetails(handledFor, "revision_requested", { reason: req.body.decisionNote }),
-        },
-      });
+      if (!hooks) {
+        await logActivity(db, {
+          companyId: approval.companyId,
+          ...decisionActivityActor(decider),
+          action: "approval.revision_requested",
+          entityType: "approval",
+          entityId: approval.id,
+          details: {
+            type: approval.type,
+            ...attentionHandledDetails(handledFor, "revision_requested", { reason: req.body.decisionNote }),
+          },
+        });
+      }
 
       res.json(redactApprovalPayload(approval));
     },

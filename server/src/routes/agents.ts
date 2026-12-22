@@ -13,6 +13,7 @@ import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { readTaskPanelActivations } from "../services/plugin-task-panels.js";
 import { enqueueNativeRuntimeResponse } from "../services/native-runtime/native-runtime-response-delivery.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
+import { conversationInteractionResponderAllowed } from "../services/issue-thread-interaction-resolution.js";
 import { durableNativeResponsesEnabled } from "../services/native-runtime/native-command-delivery.js";
 import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
@@ -4912,7 +4913,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Fork: another person's inbox view needs the same inbox:read grant as GET /agents/me/inboxes/:userId, and is logged the same
     // way. The agent's responsible user (the person its run acts for) keeps reading their own view with no grant and no row.
     const grantRead = !isAgentsResponsibleUser(req, query.userId);
-    if (grantRead) await authorizeAgentInboxRead(db, access, req, req.actor.companyId, query.userId);
+    const inboxReadReason = grantRead ? await authorizeAgentInboxRead(db, access, req, req.actor.companyId, query.userId) : undefined;
     const issuesSvc = issueService(db);
     const rows = await issuesSvc.list(req.actor.companyId, {
       readCondition: await issueReadSqlCondition(db, req.actor),
@@ -4934,7 +4935,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     const visibleRows = rows.filter((_, index) => decisions[index]?.allowed);
     const body = await issueAttentionVisibilityService(db).redactRows(req.actor, req.actor.companyId, visibleRows);
-    if (grantRead) await recordAgentInboxRead(db, req, req.actor.companyId, query.userId, body.length);
+    if (grantRead) await recordAgentInboxRead(db, req, req.actor.companyId, query.userId, body.length, inboxReadReason);
     res.json(body);
   });
 
@@ -8612,6 +8613,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
       // Answering or approving what another person's primary agent asks directs it: theirs to do.
       await assertMayControlPrimaryAgent(req, { id: existing.agentId, companyId: existing.companyId });
+      // A question in a person's own chat is that person's alone to answer or dismiss, on the run as on its card.
+      const questionIssueId = existing.issueId ?? readRunIssueId(existing.contextSnapshot);
+      if (pendingRequest.resolverPolicy === "human_only" && req.actor.source !== "local_implicit" && questionIssueId) {
+        const [chat] = await db
+          .select({ conversationAgentId: issuesTable.conversationAgentId, conversationUserId: issuesTable.conversationUserId })
+          .from(issuesTable)
+          .where(and(eq(issuesTable.id, questionIssueId), eq(issuesTable.companyId, existing.companyId)))
+          .limit(1);
+        if (chat && !conversationInteractionResponderAllowed(chat, req.actor.userId)) {
+          throw forbidden("Only the conversation owner can respond to chat interactions");
+        }
+      }
       // Kind and turn are read only from the server-persisted PRP event. Body
       // values are deliberately ignored so a caller cannot downgrade an
       // approval into a human-only question or move a response across turns.

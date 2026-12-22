@@ -53,7 +53,7 @@ export function hireApprovalService(db: Db, effects: LifecycleEffects) {
       }
       if (approvalId) {
         const result = await resolveApproval(approvalId, status, userId, note, tx,
-          status === "approved" ? row => prepareRunner(row.payload) : undefined);
+          status === "approved" ? row => prepareRunner(row.payload) : undefined, undefined, companyId);
         approval = result.approval;
         applied = result.applied;
       } else if (status === "approved") {

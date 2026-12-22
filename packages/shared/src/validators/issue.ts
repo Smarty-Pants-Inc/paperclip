@@ -2297,6 +2297,8 @@ export const requestItemVerdictsResultItemSchema = z
     resolvedByUserId: z.string().trim().min(1).max(255).nullable().optional(),
     resolvedByAgentId: z.string().guid().nullable().optional(),
     resolvedByRunId: z.string().guid().nullable().optional(),
+    /** The person a primary agent gave this item's verdict for (their own switch on). */
+    resolvedForUserId: z.string().trim().min(1).max(255).nullable().optional(),
     resolvedAt: z.union([z.string().datetime(), z.date()]),
     commentId: z.string().guid().nullable().optional(),
   })
@@ -2504,6 +2506,8 @@ const createIssueThreadInteractionCommon = {
   resolverPolicy: issueThreadInteractionResolverPolicySchema.optional(),
   addresseeAgentId: z.string().guid().nullable().optional(),
   addresseeUserId: z.string().trim().min(1).nullable().optional(),
+  /** Set by the asker: only the person's own click answers this card, never a main agent answering for them. No route clears it. */
+  ownClickRequired: z.boolean().optional(),
 };
 
 // Validate dual representations on creation, not when reading historical rows.
