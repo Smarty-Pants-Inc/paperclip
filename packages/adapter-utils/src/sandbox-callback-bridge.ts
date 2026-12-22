@@ -1114,15 +1114,19 @@ export async function startSandboxCallbackBridgeWorker(input: {
     return listedReservation.reserve(BRIDGE_LISTED_REQUEST_COPIES * bytes);
   };
   // Fork: a poll that is given up on, by this worker's time limit or by the command's own, may still bring its copies: its
-  // share stays held until the runner has settled. Until then the polls bring names alone, so a provider that never
-  // answers holds one share for each worker, not one for each poll.
+  // share stays held until the runner has settled and its answer is decoded. Until then the polls bring names alone, so a
+  // provider that never answers holds one share for each worker, not one for each poll. A poll that is used gives its share
+  // back in the same step in which the worker takes a smaller one for what came.
   let copyingPoll = false;
   const pollWithText = () => {
     if (!input.client.listJsonFilesWithText || copyingPoll || !holdListed(BRIDGE_LISTED_REQUEST_MAX_COUNT * BRIDGE_LISTED_REQUEST_READ_BYTES)) return null;
     const held = listedReservation;
     listedReservation = createBridgeBodyReservation();
     copyingPoll = true;
-    return input.client.listJsonFilesWithText(directories.requestsDir, () => { copyingPoll = false; held.release(); });
+    let users = 2; // The runner, and whoever decodes or takes its answer.
+    const done = () => { if (--users === 0) held.release(); };
+    const listed = input.client.listJsonFilesWithText(directories.requestsDir, () => { copyingPoll = false; done(); });
+    return { listed, taken: done, givenUp: () => void listed.then(done, done) };
   };
 
   // Fork: `listed` is the request's text as the poll brought it, with the time that poll began.
@@ -1695,20 +1699,23 @@ export async function startSandboxCallbackBridgeWorker(input: {
         let fileNames: string[];
         const listedText = new Map<string, string>(); // Fork: small requests' text, from the same poll.
         const polledAt = Date.now();
+        const poll = pollWithText(); // Fork
         try {
           // Fork: the poll may copy requests only when the shared body budget has room for the most it can bring. Without
           // room it brings the names alone, and each request is measured and admitted by itself, as before.
           const listed = await withTimeout(
-            pollWithText() ?? input.client.listJsonFiles(directories.requestsDir).then(names => names.map((name): { name: string; text?: string } => ({ name }))),
+            poll?.listed ?? input.client.listJsonFiles(directories.requestsDir).then(names => names.map((name): { name: string; text?: string } => ({ name }))),
             iterationTimeoutMs,
             "Sandbox callback bridge list requests",
           );
           fileNames = listed.map(({ name }) => name);
           for (const { name, text } of listed) if (text !== undefined) listedText.set(name, text);
           // Fork: from here only what came stays reserved, until the next poll.
+          poll?.taken();
           if (!holdListed([...listedText.values()].reduce((bytes, text) => bytes + Buffer.byteLength(text), 0))) listedText.clear();
           consecutivePollFailures = 0;
         } catch (error) {
+          poll?.givenUp(); // Fork
           listedReservation.release(); // Fork
           if (stopping) {
             break;

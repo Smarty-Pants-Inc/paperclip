@@ -260,15 +260,16 @@ describe("what a request on the file bridge costs in commands", () => {
     expect(printed).toBeLessThan(8 * 1024 * 4 / 3 + 100);
   });
 
-  // Given up on by the worker's own time limit, then also by the command's; the runner's answer comes later than both.
-  it("a poll that is given up on keeps its share of the budget until its command has ended, and the polls until then bring names alone", async () => {
+  // Given up on by the worker's own time limit, and then also by the command's; the runner's answer comes later than both.
+  it.each([["the worker", 30_000], ["the worker and then by its command's own limit", 600]])("a poll that is given up on by %s keeps its share of the budget until its command has ended, and the polls until then bring names alone", async (_by, timeoutMs) => {
     const { createCommandManagedSandboxCallbackBridgeQueueClient, startSandboxCallbackBridgeWorker } = await import("./sandbox-callback-bridge.js");
     const { getBridgeBodyReservedBytesForTest } = await import("./http2-bridge-server.js");
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-given-up-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const share = 6 * 4 * (8 * 1024 + 1), held = getBridgeBodyReservedBytesForTest();
     let begun = 0, ended = 0, names = 0, late = 0;
-    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: root, shellCommand: "sh", timeoutMs: 600,
+    const decoded: number[] = [];
+    const real = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: root, shellCommand: "sh", timeoutMs,
       runner: { execute: async (input) => {
         const args = [...(input.args ?? [])], copies = args.at(-1)!.includes("taken=0");
         if (copies) { begun += 1; args.push(`${args.pop()}\nexec sleep 3`); } else if (args.at(-1)!.includes("basename")) names += 1;
@@ -276,6 +277,11 @@ describe("what a request on the file bridge costs in commands", () => {
         if (copies) { ended += 1; late = Math.max(late, getBridgeBodyReservedBytesForTest() - held); }
         return result;
       } } });
+    const client = { ...real, listJsonFilesWithText: async (queue: string, end?: () => void) => {
+      const files = await real.listJsonFilesWithText!(queue, end);
+      decoded.push(getBridgeBodyReservedBytesForTest() - held);
+      return files;
+    } };
     const worker = await startSandboxCallbackBridgeWorker({ client, queueDir: path.join(root, "queue"), iterationTimeoutMs: 300, watchdogTimeoutMs: 60_000,
       authorizeRequest: () => null, handleRequest: async () => ({ status: 200 }) });
     expect(await until(() => begun === 1)).toBe(true);
@@ -285,8 +291,38 @@ describe("what a request on the file bridge costs in commands", () => {
     // Its answer arrives with the share still held; after it the next poll copies again.
     expect(await until(() => begun === 2)).toBe(true);
     expect([ended, late]).toEqual([1, share]);
+    // A late answer that is still decoded, for nobody, has its share for that as well.
+    expect(decoded).toEqual(timeoutMs === 600 ? [] : [share]);
     await worker.stop({ drainTimeoutMs: 100 });
     expect(await until(() => ended === begun && getBridgeBodyReservedBytesForTest() === held)).toBe(true);
+  }, 60_000);
+
+  it("a poll's share is held while its text is decoded, and what the worker keeps of it is reserved from then on", async () => {
+    const { createCommandManagedSandboxCallbackBridgeQueueClient, startSandboxCallbackBridgeWorker } = await import("./sandbox-callback-bridge.js");
+    const { getBridgeBodyReservedBytesForTest } = await import("./http2-bridge-server.js");
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-share-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const queue = path.join(root, "queue"), share = 6 * 4 * (8 * 1024 + 1), held = getBridgeBodyReservedBytesForTest();
+    const request = JSON.stringify({ id: "one", method: "GET", path: "/api/issues/one", query: "", headers: {}, body: "", createdAt: new Date().toISOString() });
+    const real = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: root, shellCommand: "sh",
+      runner: { execute: (input) => run(input.command, input.args ?? [], input) } });
+    const decoded: number[] = [], serving: number[] = [];
+    const client = { ...real, listJsonFilesWithText: async (folder: string, end?: () => void) => {
+      const files = await real.listJsonFilesWithText!(folder, end);
+      if (files.some(({ text }) => text)) decoded.push(getBridgeBodyReservedBytesForTest() - held);
+      return files;
+    } };
+    await mkdir(path.join(queue, "requests"), { recursive: true });
+    await writeFile(path.join(queue, "requests", "one.json"), request);
+    const worker = await startSandboxCallbackBridgeWorker({ client, queueDir: queue, authorizeRequest: () => null,
+      handleRequest: async () => { serving.push(getBridgeBodyReservedBytesForTest() - held); return { status: 200 }; } });
+    expect(await until(() => serving.length === 1)).toBe(true);
+    expect(decoded).toEqual([share]);
+    expect(serving[0]).toBeGreaterThanOrEqual(6 * request.length);
+    expect(serving[0]).toBeLessThan(share);
+    await worker.stop({ drainTimeoutMs: 1_000 });
+    expect(await until(() => getBridgeBodyReservedBytesForTest() === held)).toBe(true);
   }, 60_000);
 
   // The real script prints the queue, and then its shell ends with an error, or never ends and is stopped at the time limit.
