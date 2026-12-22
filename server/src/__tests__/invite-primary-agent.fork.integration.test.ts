@@ -1201,8 +1201,9 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect((await accept(who, token, agent.id)).body.primaryAgent.bound).toBe(true);
   });
 
-  it("does not deadlock a plain claim with a pending named invite for the same person", async () => {
+  it.each(["named", "plain"])("does not deadlock a plain claim with a pending %s invite for the same person", async kind => {
     const one = await pending();
+    if (kind === "plain") await db.update(invites).set({ primaryAgentId: null, primaryAgentNamedByUserId: null }).where(eq(invites.id, one.id));
     const plain = await invite(admin(one.c), one.c, {});
     const sent: Promise<number>[] = [];
     await db.transaction(async tx => {
@@ -1211,7 +1212,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
       sent.push(accept(one.who, plain.body.token).then(r => r.status));
       await expect.poll(async () => (await db.execute(sql`select 1 from pg_locks
         where not granted and relation = 'principal_permission_grants'::regclass`)).length, { timeout: 15_000 }).toBe(1);
-      sent.push(accept(one.who, one.token, one.agent.id).then(r => r.status));
+      sent.push(accept(one.who, one.token, kind === "named" ? one.agent.id : undefined).then(r => r.status));
       await waitForClaims(1);
     });
     const statuses = await Promise.all(sent);

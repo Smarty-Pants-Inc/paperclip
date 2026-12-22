@@ -4153,10 +4153,9 @@ export function accessRoutes(
       });
       const publications: ActivityPublication[] = [];
       let approvedNow = false;
-      // Both fresh claims and replays lock the person before writing a request.
+      // On a named invite, fresh claims and replays lock the person before writing a request.
       const lockPerson = async (tx: Db) => {
-        if (!actorRequestingUserId) return;
-        await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, actorRequestingUserId)).for("no key update");
+        if (binding) await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, binding.userId)).for("no key update");
       };
       const complete = async (tx: Db, row: typeof joinRequests.$inferSelect) => {
         if (requestType !== "human") return row;
@@ -4189,7 +4188,11 @@ export function accessRoutes(
           if (active) throw conflict("You already belong to this company");
           await notifyRetentionWork(tx, "join_request");
           await lockPerson(tx as unknown as Db);
-          if (existingHumanJoinRequest) return complete(tx as unknown as Db, existingHumanJoinRequest);
+          if (existingHumanJoinRequest) {
+            // A replay writes the request before the membership. Reusing one must lock in that order too.
+            await tx.select({ id: joinRequests.id }).from(joinRequests).where(eq(joinRequests.id, existingHumanJoinRequest.id)).for("update");
+            return complete(tx as unknown as Db, existingHumanJoinRequest);
+          }
 
           const insert = tx
             .insert(joinRequests)
