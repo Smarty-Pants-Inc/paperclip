@@ -908,7 +908,7 @@ export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: Au
   }
   return db.select({ id: issues.id }).from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId),
-      owner ? beyondOwnerRule(actor) : issuePrivacyCondition(actor)))
+      owner ? beyondOwnerRule(await withRunLinkThread(db, actor)) : issuePrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
 }
 
@@ -1335,7 +1335,8 @@ export function memberIssueReadSqlCondition(userId: SQL): SQL<boolean> {
 }
 
 /** The predicate and the key used to share its results must come from the same read. */
-export async function issueListReadAccess(db: AuthorizationDb, actor: AuthorizationActor) {
+export async function issueListReadAccess(db: AuthorizationDb, reader: AuthorizationActor) {
+  const actor = await withRunLinkThread(db, reader);
   const generation = actor.companyId ? await readOwnerPrimaryGeneration(db, actor, actor.companyId) : null;
   const readCondition = generation !== null
     ? sql<boolean>`(${issues.companyId} = ${actor.companyId} and ${beyondOwnerRule(actor)})`
