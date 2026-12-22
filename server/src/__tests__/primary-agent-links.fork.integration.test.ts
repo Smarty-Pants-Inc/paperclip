@@ -430,7 +430,48 @@ type Answer = { status: number; body: any };
     expect([(await halfOf(one, ids.admin1, ids.acorn, ids.cy)).state, (await halfOf(two, ids.admin2, ids.bluebird, ids.cy2)).state]).toEqual(["open", "open"]);
   }, 120_000);
 
+  /** Both switches together are changed more often in this file than an hour allows. What was changed before counts as long ago. */
+  async function nextHour() {
+    await one.db.$client.unsafe("update primary_agent_link_audit_events set created_at = created_at - interval '2 hours'");
+  }
+
+  it("saves of a switch in the same moment count each real change once, and nothing else", async () => {
+    const cy = await halfOf(one, ids.admin1, ids.acorn, ids.cy);
+    const generation = async () => (await halfOf(one, ids.admin1, ids.acorn, ids.cy)).stopGeneration;
+    const kinds = [
+      { event: "kill_switch_changed", save: (on: boolean) => setGeneral(one, ids.admin1, { primaryAgentLinksStopped: on }), rest: false },
+      { event: "links_enabled_changed", save: (on: boolean) => setGuard(one, ids.admin1, on), rest: true },
+    ];
+    for (const { event, save, rest } of kinds) {
+      expect((await save(rest)).status).toBe(200);
+      await nextHour();
+      const changes = async () => (await one.db.$client.unsafe(
+        "select reason from primary_agent_link_audit_events where company_id = $1 and event = $2 and created_at > now() - interval '1 hour' order by created_at", [ids.acorn, event],
+      ) as unknown as Array<{ reason: string }>).map((row) => row.reason);
+      const before = await generation();
+      // Ten saves of the same new value, then ten that set it back: two changes. Beside them, saves that name no switch.
+      for (const on of [!rest, rest]) {
+        const saved = await Promise.all([...Array.from({ length: 10 }, () => save(on)),
+          ...Array.from({ length: 5 }, (_, n) => setGeneral(one, ids.admin1, { censorUsernameInLogs: n % 2 === 0 }))]);
+        expect(new Set(saved.map((res) => res.status))).toEqual(new Set([200]));
+      }
+      const word = (on: boolean) => on ? "on" : "off";
+      expect({ event, changes: await changes(), generations: await generation() - before })
+        .toEqual({ event, changes: [word(!rest), word(rest)], generations: 2 });
+      // Saves of both values mixed: whatever order they take, every counted change follows its opposite.
+      const mixed = await Promise.all(Array.from({ length: 20 }, (_, n) => save(n % 2 === 0)));
+      expect(new Set(mixed.map((res) => res.status))).toEqual(new Set([200]));
+      expect((await save(rest)).status).toBe(200);
+      const all = await changes();
+      expect(all.filter((reason, n) => reason !== (n % 2 === 0 ? word(!rest) : word(rest)))).toEqual([]);
+      expect(await generation() - before).toBe(all.length);
+    }
+    await nextHour();
+    expect(cy.id).toBe((await halfOf(one, ids.admin1, ids.acorn, ids.cy)).id);
+  }, 120_000);
+
   it("a saved off survives an older build's save, a damaged neighbour and a save in the same moment", async () => {
+    await nextHour();
     const seen = async () => [
       (await call(one, "GET", "/api/instance/settings/general", asSession(ids.admin1))).body?.primaryAgentLinksStopped ?? false,
       (await call(one, "GET", "/api/instance/settings/experimental", asSession(ids.admin1))).body?.enablePrimaryAgentLinks,

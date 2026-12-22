@@ -574,11 +574,15 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     throw new Error("Failed to initialize instance settings row");
   }
 
-  /** The two switches of links, asked for where they are needed: the settings page and the links themselves. Never cached. */
-  async function readLinkSwitches(runner: Pick<Db, "select"> = db): Promise<LinkSwitches> {
-    const [row] = await runner.select({
+  /**
+   * The two switches of links, asked for where they are needed: the settings page and the links themselves. Never cached.
+   * A save that names a switch locks the row with this read, so of saves in the same moment each sees what the one before it wrote.
+   */
+  async function readLinkSwitches(runner: Pick<Db, "select"> = db, lock = false): Promise<LinkSwitches> {
+    const query = runner.select({
       primaryAgentLinksStopped: instanceSettings.primaryAgentLinksStopped, primaryAgentLinksEnabled: instanceSettings.primaryAgentLinksEnabled,
     }).from(instanceSettings).where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+    const [row] = lock ? await query.for("update") : await query;
     return row ?? { primaryAgentLinksStopped: false, primaryAgentLinksEnabled: false };
   }
 
@@ -660,7 +664,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
 
     updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
       const save = async (runner: InstanceSettingsWriteDb) => {
-      const current = { ...await getOrCreateRow(runner), ...await readLinkSwitches(runner) };
+      const current = await getOrCreateRow(runner);
       const consumers = Object.hasOwn(patch, "executionMode")
         ? await lockHeldNativeSettingsConsumers(runner as Db) : undefined;
       const storedGeneral = normalizeGeneralSettings(current.general);
@@ -672,6 +676,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         normalizeGeneralSettings({ ...storedGeneral, ...patch }),
         operatorDefaults,
       );
+      const switchesBefore = Object.hasOwn(patch, "primaryAgentLinksStopped") ? await readLinkSwitches(runner, true) : null;
       const now = new Date();
       const [updated] = await runner
         .update(instanceSettings)
@@ -696,11 +701,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       if (Object.hasOwn(patch, "executionMode")) {
         await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
       }
-      const linksWereStopped = current.primaryAgentLinksStopped;
-      const linksStopped = (updated ?? current).primaryAgentLinksStopped;
+      const linksStopped = patch.primaryAgentLinksStopped === true;
       const linkSwitchHook = primaryAgentLinkSettingsSwitchHook();
       linkSwitch = null;
-      if (linksWereStopped !== linksStopped && linkSwitchHook) {
+      if (switchesBefore && switchesBefore.primaryAgentLinksStopped !== linksStopped && linkSwitchHook) {
         await linkSwitchHook(runner as Db, { kind: "kill_switch", on: linksStopped });
         linkSwitch = { kind: "kill_switch", on: linksStopped };
       }
@@ -728,7 +732,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           });
         }
       }
-      const current = { ...await getOrCreateRow(), ...await readLinkSwitches() };
+      const current = await getOrCreateRow();
       // Guarded Cloud flags stay absent from the row unless chosen, so the
       // read-time catalog default keeps applying (see stripCloudCatalogDefaultEchoes).
       const currentView = projectExperimental(current);
@@ -752,7 +756,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       delete nextExperimental.enablePrimaryAgentLinks;
       const linksGuard = typeof patch.enablePrimaryAgentLinks === "boolean" ? { primaryAgentLinksEnabled: patch.enablePrimaryAgentLinks } : {};
       const now = new Date();
-      const nextView = projectExperimental({ ...current, ...linksGuard, experimental: { ...nextExperimental } });
+      const nextView = projectExperimental({ ...current, experimental: { ...nextExperimental } });
       const [updated] = await db.transaction(async tx => {
         const consumers = Object.hasOwn(patch, "enableManagedSandboxOnly") ||
           currentView.enableManagedSandboxOnly !== nextView.enableManagedSandboxOnly
@@ -790,6 +794,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           await notifyNativeWorkspaceFinalization(tx);
         }
         await notifyToolConnectionHealth(tx, "*");
+        const switchesBefore = typeof patch.enablePrimaryAgentLinks === "boolean" ? await readLinkSwitches(tx, true) : null;
         const rows = await tx
           .update(instanceSettings)
           .set({
@@ -803,8 +808,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         const settings = toInstanceSettings(row, projectExperimental(row));
         const linkSwitchHook = primaryAgentLinkSettingsSwitchHook();
         linkSwitch = null;
-        if ((currentView.enablePrimaryAgentLinks === true) !== (settings.experimental.enablePrimaryAgentLinks === true)
-          && linkSwitchHook) {
+        if (switchesBefore && linkSwitchHook
+          && (projectExperimental({ ...current, ...switchesBefore }).enablePrimaryAgentLinks === true) !== (settings.experimental.enablePrimaryAgentLinks === true)) {
           linkSwitch = { kind: "links_enabled", on: settings.experimental.enablePrimaryAgentLinks === true };
           await linkSwitchHook(tx as unknown as Db, linkSwitch);
         }
