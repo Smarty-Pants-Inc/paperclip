@@ -49,8 +49,8 @@ describe("main agent hand-over acceptance", () => {
     await db.insert(companyMemberships).values(principals.map(p => ({ ...p, status: "active", membershipRole: "member" })));
     await db.insert(principalPermissionGrants).values(principals.map(p => ({ ...p, permissionKey: "tasks:assign" })));
     await db.insert(userCompanyPreferences).values([
-      { companyId, userId: owner, primaryAgentId: main, primaryAgentInitialized: true },
-      { companyId, userId: other, primaryAgentId: otherMain, primaryAgentInitialized: true },
+      { companyId, userId: owner, primaryAgentId: main, primaryAgentInitialized: true, primaryAgentHandover: "wait" },
+      { companyId, userId: other, primaryAgentId: otherMain, primaryAgentInitialized: true, primaryAgentHandover: "wait" },
     ]);
     await db.insert(heartbeatRuns).values(workers.map(({ id, person, run }) => ({
       id: run, companyId, agentId: id, status: "running", responsibleUserId: person,

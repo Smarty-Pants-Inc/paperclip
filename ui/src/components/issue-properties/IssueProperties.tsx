@@ -2980,6 +2980,17 @@ export function IssueProperties({
             )}
           </PropertyRow>
         ) : null}
+        {issue.handedOverAt && issue.handedOverByAgentId ? (
+          <PropertyRow label="Handed over" wrap>
+            <span className="min-w-0 text-sm">
+              <Link to={`/agents/${issue.handedOverByAgentId}`} className="hover:underline">
+                {agentName(issue.handedOverByAgentId) ?? "An agent"}
+              </Link>
+              {issue.handedOverByUserId ? ` for ${actualUserLabel(issue.handedOverByUserId) ?? "a person"}` : ""}
+              <span className="text-muted-foreground">{` on ${formatDateTime(issue.handedOverAt)}`}</span>
+            </span>
+          </PropertyRow>
+        ) : null}
         {issue.startedAt && (
           <PropertyRow label="Started">
             <span

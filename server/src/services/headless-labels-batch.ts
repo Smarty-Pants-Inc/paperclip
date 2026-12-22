@@ -56,6 +56,7 @@ import {
 } from "./headless-common.js";
 import { assignmentLabels, PRIMARY_AGENT_HANDOVER_WAIT_LABEL } from "../lib/primary-agent-handover.js";
 import { authorizationService } from "./authorization.js";
+import { logPrimaryAgentHandover } from "./primary-agent-handover-activity.js";
 import {
   assertSchemaExists,
   formatBlocksAsFencedJson,
@@ -526,6 +527,7 @@ export async function createBatchIssuesPlan(
           createdByUserId: actor.agentId ? null : actor.userId,
           createdByProfile: actor.actorProfile,
           responsibleUserId: actor.responsibleUserId,
+          ...hold?.issueFields,
           kvLabels: unifiedBatchTaskKv,
           schemaBlocks: task.blocks,
           resultSchemaRef: cfg.resultSchemaRef,
@@ -618,6 +620,8 @@ export async function createBatchIssuesPlan(
         publications,
         { redactor: activityRedactor },
       );
+      if (hold) await logPrimaryAgentHandover(tx as unknown as Db, { companyId, issueId: inserted!.id, identifier,
+        assigneeAgentId: cfg.assigneeAgentId!, handover: hold }, publications);
 
       pendingEvents.push({
         issueId: inserted!.id,

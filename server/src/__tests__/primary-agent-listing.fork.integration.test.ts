@@ -62,11 +62,11 @@ if (!support.supported) console.warn(`Primary agent listing tests unavailable: $
   it("is shown by default, and the person alone hides it from everyone else and shows it again", async () => {
     const c = await company();
     expect((await request(app(signedIn(c.id, "bea"))).get(`/api/companies/${c.id}/primary-agent/me`).expect(200)).body)
-      .toEqual({ companyId: c.id, userId: "bea", primaryAgentId: c.bea.id, initialized: true, listed: true });
+      .toEqual({ companyId: c.id, userId: "bea", primaryAgentId: c.bea.id, initialized: true, listed: true, handover: "start" });
     expect(await listedTo(c.id, "ann")).toContain(c.bea.id);
 
     const hidden = await setListing(c.id, signedIn(c.id, "bea"), { listed: false }).expect(200);
-    expect(hidden.body).toEqual({ companyId: c.id, userId: "bea", primaryAgentId: c.bea.id, initialized: true, listed: false });
+    expect(hidden.body).toEqual({ companyId: c.id, userId: "bea", primaryAgentId: c.bea.id, initialized: true, listed: false, handover: "start" });
     // Off the list for every other person; the others stay listed.
     expect(await listedTo(c.id, "ann")).not.toContain(c.bea.id);
     expect(await listedTo(c.id, "ann")).toContain(c.cy.id);

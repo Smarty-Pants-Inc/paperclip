@@ -50,6 +50,7 @@ import {
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { assignmentLabels, isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
 import { authorizationService } from "../services/authorization.js";
+import { logPrimaryAgentHandover } from "../services/primary-agent-handover-activity.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   addChannelMember,
@@ -1133,12 +1134,13 @@ export function headlessChannelsSchemasRoutes(
           nextAssigneeAgentId !== undefined && nextAssigneeAgentId !== locked.assigneeAgentId;
         // Fork: do not turn a headless edit into implicit acceptance.
         const hold = assigneeChanging ? await authorizationService(tx).parkPrimaryAgentHandover({
-          actor: req.actor, companyId: locked.companyId, agentId: nextAssigneeAgentId,
+          actor: req.actor, companyId: locked.companyId, agentId: nextAssigneeAgentId, task: locked,
         }) : null;
         if (isWaitingPrimaryAgentHandover(locked) && (assigneeChanging || statusChanging || labelPatch !== undefined)) {
           throw forbidden("Accept or withdraw the hand-over before changing this task.");
         }
-        if (hold) nextStatus = hold.status;
+        if (hold?.status) nextStatus = hold.status;
+        Object.assign(updates, hold?.issueFields);
         if ((statusChanging || assigneeChanging) && locked.claimTokenHash !== null) {
           const claimToken = extractClaimToken(
             typeof b.claimToken === "string" ? b.claimToken : undefined,
@@ -1273,6 +1275,9 @@ export function headlessChannelsSchemasRoutes(
           },
           publications,
         );
+        if (hold) await logPrimaryAgentHandover(tx as unknown as Db, { companyId: locked.companyId, issueId: locked.id,
+          identifier: saved!.identifier, assigneeAgentId: saved!.assigneeAgentId!, handover: hold,
+          runId: req.actor.runId }, publications);
 
         let lastCursor: string | undefined;
         const identifier = saved!.identifier ?? saved!.id;

@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assignmentLabels, isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
 import { authorizationService } from "./authorization.js";
+import { logPrimaryAgentHandover } from "./primary-agent-handover-activity.js";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import {
   activityLog,
@@ -196,7 +197,7 @@ export async function assignTask(
     // Fork: neither force nor the normal backlog promotion implies acceptance.
     if (isWaitingPrimaryAgentHandover(issue)) throw forbidden("Accept or withdraw the hand-over first.");
     const hold = await authorizationService(tx).parkPrimaryAgentHandover({
-      actor: buildAuthActorFromHeadless(actor), companyId: issue.companyId, agentId: resolvedAgentId,
+      actor: buildAuthActorFromHeadless(actor), companyId: issue.companyId, agentId: resolvedAgentId, task: issue,
     });
     const now = new Date();
     const clearingLease = hasActiveWork(issue);
@@ -219,7 +220,7 @@ export async function assignTask(
       .update(issues)
       .set({
         assigneeAgentId: resolvedAgentId,
-        ...(hold && { kvLabels: assignmentLabels(issue.kvLabels, hold) }),
+        ...(hold && { ...hold.issueFields, kvLabels: assignmentLabels(issue.kvLabels, hold) }),
         assigneeUserId: null,
         status: nextStatus,
         ...(clearingLease
@@ -263,6 +264,8 @@ export async function assignTask(
         forcedLeaseClear: clearingLease,
       },
     });
+    if (hold) await logPrimaryAgentHandover(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+      identifier: issue.identifier, assigneeAgentId: resolvedAgentId!, handover: hold });
 
     const events: BoardEventView[] = [];
     const assignEvent = await appendBoardEvent(tx, {
@@ -489,7 +492,7 @@ export async function handoffTask(
 
     if (isWaitingPrimaryAgentHandover(issue)) throw forbidden("Accept or withdraw the hand-over first.");
     const hold = assigneeChanging ? await authorizationService(tx).parkPrimaryAgentHandover({
-      actor: buildAuthActorFromHeadless(actor), companyId: issue.companyId, agentId: nextAssigneeAgentId,
+      actor: buildAuthActorFromHeadless(actor), companyId: issue.companyId, agentId: nextAssigneeAgentId, task: issue,
     }) : null;
     const nextStatus: IssueStatus = hold?.status ?? input.status ?? "todo";
     const now = new Date();
@@ -522,6 +525,7 @@ export async function handoffTask(
         status: nextStatus,
         channelId: finalChannel ? finalChannel.id : issue.channelId,
         ...(labelsChanged || hold ? { kvLabels: assignmentLabels(nextKvLabels, hold) } : {}),
+        ...hold?.issueFields,
         assigneeAgentId: nextAssigneeAgentId,
         assigneeUserId: nextAssigneeUserId,
         ...(input.priority !== undefined ? { priority: input.priority } : {}),
@@ -576,6 +580,8 @@ export async function handoffTask(
         assigneeAgentId: nextAssigneeAgentId,
       },
     });
+    if (hold) await logPrimaryAgentHandover(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+      identifier: issue.identifier, assigneeAgentId: nextAssigneeAgentId!, handover: hold });
 
     const events: BoardEventView[] = [];
     const handoffEvent = await appendBoardEvent(tx, {

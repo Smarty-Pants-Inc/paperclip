@@ -55,10 +55,13 @@ import {
   type HeadlessActorContext,
   buildAuthActorFromHeadless,
 } from "./headless-common.js";
-import { assignmentLabels } from "../lib/primary-agent-handover.js";
+import { assignmentLabels, type PrimaryAgentHandover } from "../lib/primary-agent-handover.js";
 import { authorizationService } from "./authorization.js";
+import { logPrimaryAgentHandover } from "./primary-agent-handover-activity.js";
 
 export interface CoalescedChannelPostInput {
+  /** Fork: set while the post is checked, never by a caller. */
+  handover?: PrimaryAgentHandover | null;
   actor: HeadlessActorContext;
   channelPath: string;
   requestedStatus: IssueStatus;
@@ -136,7 +139,7 @@ async function prevalidateChannelPostItem(
     actor: buildAuthActorFromHeadless(item.actor), companyId, agentId: assigneeAgentId,
   });
 
-  entry.item = { ...item, requestedStatus: hold?.status ?? item.requestedStatus,
+  entry.item = { ...item, handover: hold, requestedStatus: hold?.status ?? item.requestedStatus,
     mergedKvLabels: assignmentLabels(item.mergedKvLabels, hold) };
   return {
     entry,
@@ -423,6 +426,7 @@ async function runCoalescedChannelPostsBatch(
             createdByUserId: item.actor.agentId ? null : item.actor.userId,
             createdByProfile: item.actor.actorProfile,
             responsibleUserId: item.actor.responsibleUserId,
+            ...item.handover?.issueFields,
             kvLabels: item.mergedKvLabels,
             schemaBlocks: item.validatedBlocks,
             resultSchemaRef: item.resolvedResultSchemaRef,
@@ -484,6 +488,10 @@ async function runCoalescedChannelPostsBatch(
       await logActivitiesBatch(tx as unknown as Db, activityInputs, publications, {
         redactor: activityRedactor,
       });
+      for (const pi of preparedIssues) {
+        if (pi.entry.item.handover) await logPrimaryAgentHandover(tx as unknown as Db, { companyId, issueId: pi.newIssueId,
+          identifier: pi.identifier, assigneeAgentId: pi.assigneeAgentId!, handover: pi.entry.item.handover }, publications);
+      }
 
       const eventInputs: AppendBoardEventInput[] = [];
       const lastEventIndexByItem: number[] = [];

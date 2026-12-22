@@ -2243,17 +2243,21 @@ export function buildHostServices(
         }
         await assertPluginMayWriteConversation(existing, actorUserId);
         const assigneeAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : existing.assigneeAgentId;
+        let handoverActor: Awaited<ReturnType<typeof assertPluginOriginMayControlAgent>>;
+        let handoverWaits: boolean | undefined;
         if (isWaitingPrimaryAgentHandover(existing) && (assigneeAgentId !== existing.assigneeAgentId
           || (patch.status !== undefined && patch.status !== existing.status) || patch.kvLabels || patch.kvLabelsPatch)) {
           throw forbidden("Accept or withdraw the hand-over before changing this task.");
         }
         if (assigneeAgentId !== existing.assigneeAgentId && typeof assigneeAgentId === "string") {
           const actor = await assertPluginOriginMayControlAgent(companyId, assigneeAgentId, "tasks:assign", actorUserId);
-          const hold = actor && await authorization.parkPrimaryAgentHandover({ actor, companyId, agentId: assigneeAgentId });
-          if (hold) {
+          handoverActor = actor;
+          const hold = actor && await authorization.parkPrimaryAgentHandover({ actor, companyId, agentId: assigneeAgentId, task: existing });
+          if (hold?.status) {
             patch.status = hold.status;
             patch.kvLabelsPatch = { ...(patch.kvLabelsPatch as Record<string, string>), ...hold.kvLabels };
           }
+          handoverWaits = hold ? hold.status === "backlog" : undefined;
         }
         if (patch.assigneeAdapterOverrides !== undefined || assigneeAgentId !== existing.assigneeAgentId) {
           // Omission carries the saved override to a new assignee; an explicit clear does not.
@@ -2265,6 +2269,7 @@ export function buildHostServices(
           ...(patch as any),
           actorAgentId,
           actorUserId,
+          ...(handoverWaits === undefined ? {} : { primaryAgentHandover: { actor: handoverActor, waits: handoverWaits } }),
         })) as Issue;
         await logPluginActivity({
           companyId,

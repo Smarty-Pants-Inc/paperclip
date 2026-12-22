@@ -1,6 +1,6 @@
 import { and, eq, isNotNull, ne, type SQL } from "drizzle-orm";
 import { agentMemberships, agents, authUsers, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
-import type { PrimaryAgentPreference } from "@paperclipai/shared";
+import type { PrimaryAgentHandoverChoice, PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
@@ -107,7 +107,7 @@ export function primaryAgentService(db: Db) {
     const row = await db.query.userCompanyPreferences.findFirst({ where: preferenceWhere(companyId, userId) });
     return {
       companyId, userId, primaryAgentId: row?.primaryAgentId ?? null, initialized: row?.primaryAgentInitialized ?? false,
-      listed: row?.primaryAgentListed ?? true,
+      listed: row?.primaryAgentListed ?? true, handover: row?.primaryAgentHandover ?? "start",
     };
   }
   return {
@@ -131,6 +131,30 @@ export function primaryAgentService(db: Db) {
           companyId, actorType: "user", actorId: userId, action: "primary_agent.listing_updated",
           // Company-visible, like the other preference records: whose row and the new choice, never the agent.
           entityType: "user_preference", entityId: userId, details: { listed },
+        });
+        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
+      });
+      if (result.publication) publishActivity(result.publication);
+      return result.preference;
+    },
+    /**
+     * The person's own choice for work that somebody else's agent gives their primary agent. It decides the next
+     * hand-over only: a task that waits goes on waiting, and one that runs goes on running.
+     */
+    async setHandover(companyId: string, userId: string, handover: PrimaryAgentHandoverChoice) {
+      const result = await db.transaction(async tx => {
+        const txDb = tx as unknown as Db;
+        await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
+        // A hand-over reads this row FOR SHARE, so it sees the choice from before or after this change, never between.
+        const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        if ((locked?.primaryAgentHandover ?? "start") === handover) {
+          return { preference: await primaryAgentService(txDb).get(companyId, userId), publication: null };
+        }
+        await tx.update(userCompanyPreferences).set({ primaryAgentHandover: handover, updatedAt: new Date() })
+          .where(preferenceWhere(companyId, userId));
+        const { publication } = await persistActivity(txDb, {
+          companyId, actorType: "user", actorId: userId, action: "primary_agent.handover_updated",
+          entityType: "user_preference", entityId: userId, details: { handover },
         });
         return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
       });

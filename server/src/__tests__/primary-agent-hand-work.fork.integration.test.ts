@@ -103,8 +103,8 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
         adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false } }, status: "idle" },
     ]);
     await db.insert(userCompanyPreferences).values([
-      { companyId, userId: personQ, primaryAgentId: mainAgentM, primaryAgentInitialized: true },
-      { companyId, userId: personR, primaryAgentId: secondMainAgentM2, primaryAgentInitialized: true },
+      { companyId, userId: personQ, primaryAgentId: mainAgentM, primaryAgentInitialized: true, primaryAgentHandover: "wait" },
+      { companyId, userId: personR, primaryAgentId: secondMainAgentM2, primaryAgentInitialized: true, primaryAgentHandover: "wait" },
     ]);
     await db.insert(companyMemberships).values([
       { companyId, principalType: "agent", principalId: ordinaryAgentH, status: "active", membershipRole: "member" },

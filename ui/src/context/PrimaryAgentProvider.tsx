@@ -31,7 +31,7 @@ export function PrimaryAgentProvider({ children }: { children: ReactNode }) {
       await client.cancelQueries({ queryKey: key });
       if (!account.isCurrentAccount()) return;
       const previous = client.getQueryData<PrimaryAgentPreference>(key);
-      const optimistic = { companyId: choice.companyId, userId: choice.userId, primaryAgentId: choice.agentId, initialized: true, listed: previous?.listed ?? true };
+      const optimistic = { companyId: choice.companyId, userId: choice.userId, primaryAgentId: choice.agentId, initialized: true, listed: previous?.listed ?? true, handover: previous?.handover ?? "start" as const };
       client.setQueryData<PrimaryAgentPreference>(key, optimistic);
       return { previous, optimistic: client.getQueryData(key), optimisticRevision: client.getQueryState(key)?.dataUpdateCount, account };
     },

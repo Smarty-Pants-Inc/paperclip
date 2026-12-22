@@ -53,7 +53,8 @@ import {
   evaluateAssigneeProjectStorageCompatibility,
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
-import { assignmentLabels, isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
+import { assignmentLabels, isWaitingPrimaryAgentHandover, type PrimaryAgentHandover } from "../lib/primary-agent-handover.js";
+import { logPrimaryAgentHandover } from "./primary-agent-handover-activity.js";
 import { type AuthorizationActor, authorizationService, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
@@ -12342,14 +12343,16 @@ export function issueService(db: Db) {
           return withRelations;
         }
 
+        let handover: PrimaryAgentHandover | null = null;
         // Fork: apply the transition only to a new row, after deduplication and
         // after child placement has resolved its status and structured labels.
         if (assignmentActor && !issueData.conversationAgentId) {
           const hold = await authorizationService(tx).parkPrimaryAgentHandover({
             actor: assignmentActor, companyId, agentId: issueData.assigneeAgentId,
           });
-          if (hold) issueData.status = hold.status;
+          if (hold?.status) issueData.status = hold.status;
           issueData.kvLabels = assignmentLabels(issueData.kvLabels, hold);
+          handover = hold;
         }
         if (issueData.status === "done" && requiredQualityReview(issueData.executionPolicy)) {
           throw unprocessable("A new task with required quality review cannot start completed", { code: "required_quality_review_incomplete" });
@@ -12804,6 +12807,9 @@ export function issueService(db: Db) {
           titleNeedsGeneration,
           originRunId: issueData.originRunId ?? actorRunId ?? null,
           responsibleUserId,
+          // Fork: a hand-over's own person and record win over anything the caller sent.
+          handedOverByAgentId: null, handedOverByUserId: null, handedOverAt: null,
+          ...handover?.issueFields,
           requestDepth: clampIssueRequestDepth(issueData.requestDepth),
           originKind: issueData.originKind ?? "manual",
           goalId: resolveIssueGoalId({
@@ -12854,6 +12860,8 @@ export function issueService(db: Db) {
         await notifyIssueAttentionRetentionWork(tx, { companyId, issueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
         const [issue] = await tx.insert(issues).values(values).returning();
+        if (handover) await logPrimaryAgentHandover(tx as unknown as Db, { companyId, issueId: issue.id,
+          identifier: issue.identifier, assigneeAgentId: issue.assigneeAgentId!, handover, runId: actorRunId });
         emitTaskCreatedAfterCommit(issue);
         await attachOwnedDraftImages(tx, issue, issue.description, { userId: issueData.createdByUserId, agentId: issueData.createdByAgentId });
         if (issue.visibility === "private" && !inheritedPrivateSubtree && issueData.createdByAgentId) {
@@ -13305,6 +13313,8 @@ export function issueService(db: Db) {
         actorRunId?: string | null;
         actorRunStopId?: string | null;
         actorUserId?: string | null;
+        /** Fork: an agent gives the task to another person's main agent. `waits` is what the caller decided on. */
+        primaryAgentHandover?: { actor: AuthorizationActor | undefined; waits: boolean };
         workflowControlledAssignment?: boolean;
         expectedPersonalProjectResponsibleUserId?: string;
         companyGuard?: string;
@@ -13414,6 +13424,7 @@ export function issueService(db: Db) {
         actorRunId,
         actorRunStopId,
         actorUserId,
+        primaryAgentHandover,
         workflowControlledAssignment,
         expectedPersonalProjectResponsibleUserId,
         companyGuard,
@@ -14008,6 +14019,25 @@ export function issueService(db: Db) {
         }
         const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
+        // Fork: decide the hand-over on the locked task. The assignee, the person it answers to and the record are one write.
+        // The record and the person are never a caller's to send.
+        delete patch.handedOverByAgentId; delete patch.handedOverByUserId; delete patch.handedOverAt;
+        let handover: PrimaryAgentHandover | null = null;
+        if (primaryAgentHandover?.actor && assigneeChanged) {
+          handover = await authorizationService(tx).parkPrimaryAgentHandover({
+            actor: primaryAgentHandover.actor, companyId: receiptExisting.companyId,
+            agentId: patch.assigneeAgentId ?? null, task: receiptExisting,
+          });
+          if (!handover || (handover.status === "backlog") !== primaryAgentHandover.waits) {
+            throw conflict("What happens to work given to this main agent changed meanwhile. Read the task again and retry.", {
+              code: "primary_agent_handover_changed",
+            });
+          }
+          Object.assign(patch, handover.issueFields);
+        } else if (assigneeChanged && receiptExisting.handedOverAt) {
+          // Given on in the ordinary way: the hand-over is over. Its activity record stays.
+          Object.assign(patch, { handedOverByAgentId: null, handedOverByUserId: null, handedOverAt: null });
+        }
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           if (receiptExisting.assigneeAgentId) {
@@ -14145,6 +14175,8 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (handover) await logPrimaryAgentHandover(tx as unknown as Db, { companyId: updated.companyId, issueId: updated.id,
+          identifier: updated.identifier, assigneeAgentId: updated.assigneeAgentId!, handover, runId: primaryAgentHandover?.actor?.runId });
         // A hiring manager's retirement of the new assignee cannot interleave (see the helper). It runs after
         // the write, so a caller that locked the task row first (an agent's PATCH with a comment) keeps one order.
         if (updated.assigneeAgentId && updated.assigneeAgentId !== receiptExisting.assigneeAgentId) {

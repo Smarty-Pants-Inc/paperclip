@@ -17650,11 +17650,12 @@ export function issueRoutes(
 
       // Fork: restoring a closed task's assignment must not reset its status or terminal timestamps.
       // Only agents acting for a person can originate a waiting hand-over.
-      const reassignWaitsForPrimaryAgentAcceptance = assigneeWillChange && !isClosedIssueStatus(nextStatus)
+      const primaryAgentHandover = assigneeWillChange && !isClosedIssueStatus(nextStatus)
         && !!authenticatedActorResponsibleUserId(req)?.trim()
-        && await authorizationService(db).primaryAgentAssignmentNeedsAcceptance({
-          actor: req.actor, companyId: existing.companyId, agentId: nextAssigneeAgentId,
-        });
+        ? await authorizationService(db).parkPrimaryAgentHandover({
+          actor: req.actor, companyId: existing.companyId, agentId: nextAssigneeAgentId, task: existing,
+        }) : null;
+      const reassignWaitsForPrimaryAgentAcceptance = primaryAgentHandover?.status === "backlog";
       // Fork: a waiting hand-over stays parked in backlog instead of waking the main agent.
       if (reassignWaitsForPrimaryAgentAcceptance) {
         updateFields.status = "backlog";
@@ -18007,6 +18008,9 @@ export function issueRoutes(
         ...(updateFields.parentId !== undefined ? { parentDepthPolicy } : {}),
         ...(expectedParentId !== undefined ? { expectedParentId } : {}),
         workspaceSelectionActor: req.actor,
+        // Fork: decided again under the task's lock, where the person, the assignee and the record are one write.
+        ...(primaryAgentHandover
+          ? { primaryAgentHandover: { actor: req.actor, waits: reassignWaitsForPrimaryAgentAcceptance } } : {}),
         expectedExecutionPolicy:
           expectedExecutionPolicy === undefined && req.body.executionPolicy !== undefined && req.actor.type !== "board"
             ? existing.executionPolicy ?? null
