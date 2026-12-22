@@ -205,17 +205,19 @@ export function issueRunPresenceService(
         ? heartbeat.buildRunOutputSilences(silenceInputs)
         : Promise.all(silenceInputs.map((run) => heartbeat.buildRunOutputSilence(run)))),
     ]);
+    // Fork: a value of its own, so that the generic call below does not widen the type of a row.
+    const runs = rows.map((run, index) => {
+      const appearance = resolveAgentAppearance(run.agentAppearance, run.agentId);
+      return {
+        ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
+        agentAppearance: appearance,
+        avatarUrl: agentAvatarUrl(appearance, 512),
+        execution: projections.get(run.id) ?? null,
+        outputSilence: silences[index]!,
+      };
+    });
     return {
-      runs: await withSaveWaitStage(db, issue.companyId, rows.map((run, index) => {
-        const appearance = resolveAgentAppearance(run.agentAppearance, run.agentId);
-        return {
-          ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
-          agentAppearance: appearance,
-          avatarUrl: agentAvatarUrl(appearance, 512),
-          execution: projections.get(run.id) ?? null,
-          outputSilence: silences[index]!,
-        };
-      })), // Fork: the wait for the save of the turn before
+      runs: await withSaveWaitStage(db, issue.companyId, runs), // Fork: the wait for the save of the turn before
       projections,
     };
   }
@@ -246,7 +248,8 @@ export function issueRunPresenceService(
     ]);
     if (!agent) return null;
 
-    const [decoratedRun] = await withSaveWaitStage(db, issue.companyId, [heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id })]);
+    const decorated = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
+    const [decoratedRun] = await withSaveWaitStage(db, issue.companyId, [decorated]); // Fork: the same
     return {
       ...decoratedRun,
       execution,
