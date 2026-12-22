@@ -421,7 +421,6 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: ingressTransport.ingress,
-                    runnerJustLaunched: true, // Fork
                     onStateChange: (state, failureCode) => {
                       void effectiveOnLog?.(
                         "stderr",
