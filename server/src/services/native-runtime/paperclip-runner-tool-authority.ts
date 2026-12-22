@@ -162,7 +162,7 @@ import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
 import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
-import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { assertAgentChatAddressee, issueThreadInteractionService } from "../issue-thread-interactions.js"; // Fork: the chat addressee rule.
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
@@ -5047,6 +5047,9 @@ export class PaperclipRunnerToolAuthority {
             ).map(response => response.interactionId);
           }
         } catch {}
+        // Fork: optional user addressee. Chat ownership is checked here; the service checks membership and task access.
+        const addresseeUserId = input.addresseeUserId === undefined ? undefined : requiredString(input.addresseeUserId);
+        assertAgentChatAddressee(context.issue, addresseeUserId);
         const interaction = await issueThreadInteractionService(tx).create(context.issue, {
           kind,
           idempotencyKey,
@@ -5057,6 +5060,7 @@ export class PaperclipRunnerToolAuthority {
               ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, { ...this.binding, joinedReportOnly: true }) } : {}),
           title: requiredString(input.title),
           summary: prompt,
+          ...(addresseeUserId === undefined ? {} : { addresseeUserId }), // Fork
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
           continuationPolicy: requiredString(input.continuationPolicy),
           payload: {
@@ -5072,7 +5076,7 @@ export class PaperclipRunnerToolAuthority {
             } : {}),
           },
         } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
-        { replayAcceptedInteractionIds, requireAcceptedReplay,
+        { replayAcceptedInteractionIds, requireAcceptedReplay, requireMemberAddressee: true, // Fork: requireMemberAddressee
           // A run's questions on a task each stay answerable, as the other question paths keep them; a newer card
           // never expires an older one. A confirmation still replaces its own earlier draft.
           ...(kind === "ask_user_questions" ? { supersedePendingSiblingInteractions: false } : {}) });
@@ -5103,6 +5107,7 @@ export class PaperclipRunnerToolAuthority {
         publication = activity.publication;
         return { interaction, disposition: "applied" };
       };
+    // Fork: an agent reads a refused call as its message alone, so the addressee refusals carry their code there.
     const result = await this.#withMutationReceipt(
       "request_human_input", idempotencyKey, input, receiptOnly ? null : apply,
       { ...(callId ? { callId } : {}), beforeReceiptReplay: async (tx, context) => {
@@ -5112,7 +5117,7 @@ export class PaperclipRunnerToolAuthority {
           await apply(tx, context, true);
         }
       } },
-    );
+    ).catch((error: unknown) => { throw withAddresseeRefusalCode(error); });
     if (publication) publishActivity(publication);
     return result;
   }
@@ -5464,6 +5469,16 @@ export class PaperclipRunnerToolAuthority {
     }
     return envelope;
   }
+}
+
+const ADDRESSEE_REFUSAL_CODES = new Set(["interaction_addressee_task_private", "interaction_addressee_user_unavailable", "interaction_chat_addressee_mismatch"]);
+
+/** Fork: put a named person's refusal code in the words the agent reads, as assigned tools do ("code: message"). */
+function withAddresseeRefusalCode(error: unknown): unknown {
+  if (!(error instanceof HttpError)) return error;
+  const { code } = record(error.details);
+  if (typeof code !== "string" || !ADDRESSEE_REFUSAL_CODES.has(code)) return error;
+  return new HttpError(error.status, `${code}: ${error.message}`, error.details);
 }
 
 function requiredString(value: unknown): string {
