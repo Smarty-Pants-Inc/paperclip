@@ -103,7 +103,7 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
         openSession: async input => endingSlowly(await (await backend).openSession(input)),
         recoverSession: async (session, recovery) => {
           const recovered = await (await backend).recoverSession!(session, recovery);
-          return recovered.recovered ? { ...recovered, session: endingSlowly(recovered.session) } : recovered;
+          return recovered.session ? { ...recovered, session: endingSlowly(recovered.session) } : recovered;
         },
       };
     } });
