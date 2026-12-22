@@ -98,18 +98,18 @@ describeEmbeddedPostgres("whether a chat Send would steer (sendWouldSteer) agree
     expect(observed).toEqual({ readStatus: 200, sendWouldSteer: true, sendStatus: 201, steered: true });
   }, 60_000);
 
-  it("a carried opening of several messages: false, and the Send is not steered", async () => {
+  it("a carried opening of several messages: true, and the Send is steered", async () => {
     const f = await seed();
     const [a, b] = [randomUUID(), randomUUID()];
     await ctx.db.insert(issueComments).values([a, b].map((id, index) => ({ id, companyId: f.companyId, issueId: f.issueId,
       authorType: "user" as const, authorUserId: f.userId, body: `opening ${index}`, createdAt: new Date(Date.now() - 90_000 + index) })));
-    // A run the two-message opening batch woke, which has already replied once: the batch still finishes on its own.
+    // A run the two-message opening batch woke, which has already replied once: a later Send still joins it.
     await ctx.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, taskId: f.issueId,
       wakeCommentId: a, wakeCommentIds: [a, b], carriedQuestionCommentIds: [a, b] } }).where(eq(heartbeatRuns.id, f.runId));
     await ctx.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
       authorAgentId: f.agentId, createdByRunId: f.runId, body: "On the first one: done.", createdAt: new Date(Date.now() - 30_000) });
     const observed = await readThenSend(f);
-    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: false, sendStatus: 201, steered: false });
+    expect(observed).toEqual({ readStatus: 200, sendWouldSteer: true, sendStatus: 201, steered: true });
   }, 60_000);
 
   it("a /new waiting in the queue: false, and the Send is not steered", async () => {
