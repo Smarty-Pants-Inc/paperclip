@@ -9,7 +9,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
+import { activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -298,6 +298,35 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
       expect(t.crashed.resultJson).toHaveProperty("executionCancellation");
       expect((await t.holds()).some(h => h.evidence.piCutDecisionId)).toBe(false);
     }
+  }, 120_000);
+
+  realProcessIt("two waiting tasks stay covered until the cut's one follow-up reaches the board", async () => {
+    const dependents = [randomUUID(), randomUUID()];
+    const t = await task("cut", undefined, async ({ db, companyId, issueId, owner }) => {
+      await db.insert(issues).values(dependents.map(id => ({ id, companyId, title: "Wait for March",
+        status: "blocked", responsibleUserId: owner })));
+      await db.insert(issueRelations).values(dependents.map(relatedIssueId => ({ companyId, issueId, relatedIssueId, type: "blocks" })));
+    });
+    const service = issueService(t.db);
+    const checkCovered = async () => {
+      expect(await t.runs()).toHaveLength(2);
+      const roots = await service.listBlockerAttentionRoots(t.companyId, { status: "blocked" });
+      const attention = await service.listBlockerAttention(t.companyId, roots);
+      for (const id of dependents) expect.soft(attention.get(id)).toMatchObject({ state: "covered", reason: "active_dependency" });
+      expect.soft((await t.cards()).map(card => card.sourceKind)).not.toContain("blocker_attention");
+    };
+    await checkCovered();
+    await t.settle();
+    await checkCovered();
+    // No delivery pass yet. Read again after the interval that exposed the false card.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 90_000);
+      await checkCovered();
+    } finally { vi.useRealTimers(); }
+    expect(await t.recover("cut")).toHaveLength(3);
+    expect(await board(t)).toHaveLength(1);
+    expect((await t.cards()).map(card => card.sourceKind)).toContain("recovery_action");
   }, 120_000);
 
   realProcessIt("the cut does not wake the parent as blocker stalled", async () => {
