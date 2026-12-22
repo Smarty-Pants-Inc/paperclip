@@ -1,8 +1,9 @@
-import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, not, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { inspectStagedRunAttachmentHeader, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
+import { noRetainedExecutionPredicate } from "../pre-dispatch-execution-evidence.js";
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
@@ -221,7 +222,10 @@ export function samePreTurnWriter(expected: unknown, current: Awaited<ReturnType
 async function firstFailedStart(db: Reader, binding: Task, pin: Record<string, unknown>, receiverId?: string) {
   const attempts = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
-    eq(boundRunIssueIdSql(), binding.issueId), receiverId ? ne(heartbeatRuns.id, receiverId) : undefined))
+    eq(boundRunIssueIdSql(), binding.issueId), receiverId ? ne(heartbeatRuns.id, receiverId) : undefined,
+    // A cancelled queue entry without any execution is not a failed start.
+    // Exclude it before the limit, both at the press and on the worker.
+    not(and(eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.runnerInstanceId), noRetainedExecutionPredicate())!)))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
   // At the press, stop scanning failed starts at the last success. Its
   // publication can still be in flight. On the worker it MUST be the pin.
