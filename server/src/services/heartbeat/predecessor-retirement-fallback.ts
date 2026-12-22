@@ -4,6 +4,7 @@ import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from 
 import { persistActivity } from "../activity-log.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
+import { transferRetryAfterMs } from "../native-runtime/transfer-refusal.fork.js";
 import {
   findNativePredecessorRetirementUnproven, readPredecessorRetirementFallback, REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA,
   type PredecessorRetirementFallback, type ReplaceBeforeReuseMarker,
@@ -66,8 +67,10 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
     await persistActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "native-runtime",
       action: "environment.lease_replacement_requested", entityType: "heartbeat_run", entityId: run.id, runId: run.id,
       details: { reason: failure.code, predecessorRunId: failure.predecessorRunId, providerLeaseIds: replacedProviderLeaseIds } });
+    // Fork: retain only the worker's bounded delay on a verified bootstrap refusal.
+    const delay = transferRetryAfterMs(failure);
     return { version: 1 as const, providerWorkStarted: false as const, predecessorRunId: failure.predecessorRunId,
-      replacedProviderLeaseIds, ...(current.runtimeMode === "native" && !beforeProviderTurn &&
+      ...(delay !== undefined ? { transferRetryAfterMs: delay } : {}), replacedProviderLeaseIds, ...(current.runtimeMode === "native" && !beforeProviderTurn &&
         retirement?.predecessorRunId && retirement.providerLeaseId ? { cause: retirement.code } : {}) };
   });
 }

@@ -26,6 +26,7 @@ import {
   reusableSandboxLeaseIsIdle,
   reusableSandboxNotKeptAfterReplacementSql,
   reusableSandboxReplacementPlan,
+  reusableSandboxBackupState,
   type ReusableSandboxReplacementPlan,
   jitteredResumeRetryDelayMs,
   nextResumeRetryBaseDelayMs,
@@ -2544,6 +2545,8 @@ function createSandboxEnvironmentDriver(
               db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
               executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType, cause: error,
               providerCannotStart: idleStartWaitSpent,
+              // Fork: a failed resume cannot waive the outstanding writer's save.
+              unretiredOwnerRunId: unretiredOwner?.predecessorRunId,
             });
             if (!replacementPlan) {
               throw new ReusableSandboxResumeError({
@@ -2555,16 +2558,17 @@ function createSandboxEnvironmentDriver(
             replacementReason = "resume_failed";
           }
           if (!providerLease && replacementReason !== "resume_failed") {
-            if (
-              input.adapterType === "paperclip_runner" &&
-              !await verifyRecoverableNativeHarnessBackup({ db, companyId: reusableLease.companyId,
-                stamp: reusableLease.metadata?.nativeHarnessBackup, providerLeaseId: reusableLease.providerLeaseId }) &&
+            // Fork: an expired reply is not authority to destroy the only
+            // copy of a newer turn, even when an older save verifies.
+            const backup = input.adapterType === "paperclip_runner"
+              ? await reusableSandboxBackupState(db, reusableLease, unretiredOwner?.predecessorRunId) : "current";
+            if (backup === "unsaved_owner" || (backup === "unavailable" &&
               !(process.env.PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT === "true" && (input.warmRunnerIdleTimeoutMs ?? 0) > 0 &&
                 await import("./native-runtime/native-session-executor.js").then(({ verifyRecoverableWarmNativeCheckpoint }) =>
                   verifyRecoverableWarmNativeCheckpoint({ db, companyId: input.companyId, environmentId: input.environment.id,
                     agentId: input.agentId, issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId,
                     currentRunId: input.heartbeatRunId, leaseId: reusableLease.id, providerLeaseId: reusableLease.providerLeaseId! }))
-                  .catch(() => false))
+                  .catch(() => false)))
             ) {
               throw new RunnerHarnessBackupUnavailableError(
                 reusableLease.providerLeaseId,
