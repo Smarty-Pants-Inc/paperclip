@@ -181,7 +181,7 @@ import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
-import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
+import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, assertMaySetReservedRuns, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -5085,6 +5085,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       rollbackConfig.runtimeConfig,
       existing.runtimeConfig,
     );
+    assertMaySetReservedRuns(req, rollbackConfig.runtimeConfig, existing.runtimeConfig); // Fork
     const rollbackAdapterType = assertKnownAdapterType(
       typeof rollbackConfig.adapterType === "string"
         ? rollbackConfig.adapterType
@@ -5325,6 +5326,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const hiredAgentId = setupAgentId ?? randomUUID();
     const requestedHireConfig = (hireInput.adapterConfig ?? {}) as Record<string, unknown>;
     assertProviderTraceSettingTransition(req, hireInput.runtimeConfig);
+    assertMaySetReservedRuns(req, hireInput.runtimeConfig); // Fork
     assertNoAgentAdapterConfigMutation(req, requestedHireConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, hireInput.adapterType ?? "process", requestedHireConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, hireInput.adapterType ?? "process", Object.keys(requestedHireConfig).length > 0);
@@ -5732,6 +5734,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       await assertCloudTrialInferenceEligible(db, companyId);
     }
     assertProviderTraceSettingTransition(req, createInput.runtimeConfig);
+    assertMaySetReservedRuns(req, createInput.runtimeConfig); // Fork
     assertNoAgentAdapterConfigMutation(req, requestedCreateConfig);
     assertNoAgentLocalAdapterHostCommandMutation(req, createInput.adapterType ?? "process", requestedCreateConfig, await callerUsesAiConnectionPool(req, companyId));
     assertNoAgentProcessAdapterMutation(req, createInput.adapterType ?? "process", Object.keys(requestedCreateConfig).length > 0);
@@ -6588,6 +6591,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         existing.runtimeConfig,
       );
       requestedRuntimeConfig = req.actor.source === "mcp_oauth" ? { ...existing.runtimeConfig, ...runtimeConfig } : runtimeConfig;
+      assertMaySetReservedRuns(req, requestedRuntimeConfig, existing.runtimeConfig); // Fork: what will be saved, not only what was sent.
       const wasCloudTrial = (existing.runtimeConfig as Record<string, unknown> | null)?.cloudTrialInference === true;
       if (requestedRuntimeConfig.cloudTrialInference === true && !wasCloudTrial) {
         await assertCloudTrialInferenceEligible(db, existing.companyId);

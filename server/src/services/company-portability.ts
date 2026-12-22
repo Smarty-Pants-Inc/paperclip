@@ -67,6 +67,7 @@ import {
   ROUTINE_TRIGGER_SIGNING_MODES,
   deriveProjectUrlKey,
   envConfigSchema,
+  isReservedRunsValue,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
   issueCommentPresentationSchema,
@@ -776,6 +777,8 @@ type ImportBehaviorOptions = {
   mode?: ImportMode;
   sourceCompanyId?: string | null;
   pauseAutomations?: boolean;
+  /** Fork: the caller may not set reserved places (maySetReservedRuns), so leave out those in the package. "agent_safe" always does. */
+  dropReservedRuns?: boolean;
   /** Runs before writes when the import would create agents; throws to refuse. */
   assertCanCreateAgents?: () => Promise<void>;
   /** Runs before writes with the existing agents a replace would overwrite; throws to refuse. */
@@ -1342,7 +1345,7 @@ function parseFiniteNumberLike(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, existingRuntimeConfig?: Record<string, unknown>) {
+function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, dropReservedRuns: boolean, existingRuntimeConfig?: Record<string, unknown>) {
   const next = clonePortableRecord(runtimeConfig) ?? {};
   delete next.modelProfiles;
   const heartbeat = isPlainRecord(next.heartbeat) ? { ...next.heartbeat } : {};
@@ -1351,6 +1354,10 @@ function sanitizeImportedAgentRuntimeConfig(runtimeConfig: unknown, existingRunt
     const existingHeartbeat = isPlainRecord(existingRuntimeConfig.heartbeat) ? existingRuntimeConfig.heartbeat : {};
     heartbeat.maxConcurrentRuns = existingHeartbeat.maxConcurrentRuns ?? AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
   }
+  // Fork: reserved places come with a bundle only for a caller who may set them; an agent that has some keeps them.
+  if (dropReservedRuns || !isReservedRunsValue(heartbeat.reservedRuns)) delete heartbeat.reservedRuns;
+  const savedReservedRuns = isPlainRecord(existingRuntimeConfig?.heartbeat) ? existingRuntimeConfig.heartbeat.reservedRuns : undefined;
+  if (heartbeat.reservedRuns === undefined && isReservedRunsValue(savedReservedRuns)) heartbeat.reservedRuns = savedReservedRuns;
   next.heartbeat = heartbeat;
   if (isPlainRecord(next.debug)) {
     const debug = { ...next.debug };
@@ -5886,7 +5893,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             reportsTo: null,
             adapterType: normalizedAdapter.adapterType,
             adapterConfig: normalizedAdapter.adapterConfig,
-            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig, existingImportAgent?.runtimeConfig),
+            runtimeConfig: sanitizeImportedAgentRuntimeConfig(manifestAgent.runtimeConfig, mode === "agent_safe" || options?.dropReservedRuns === true, existingImportAgent?.runtimeConfig),
             budgetMonthlyCents: manifestAgent.budgetMonthlyCents,
             permissions: manifestAgent.permissions,
             metadata: manifestAgent.metadata,

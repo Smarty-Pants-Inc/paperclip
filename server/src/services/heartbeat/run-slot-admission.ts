@@ -1,6 +1,6 @@
 import { agents, companies, companyMemberships, heartbeatRuns, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, inArray, notInArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, notInArray, or, sql, type SQL } from "drizzle-orm";
 import {
   externalOverlapSubqueriesSql,
   extractSingleSqlRow,
@@ -9,7 +9,7 @@ import {
 } from "../../modules/external-agents/index.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { serverRunLimit } from "./server-run-limit.js";
-import { maxConcurrentRunsSql } from "./timer-policy.js";
+import { maxConcurrentRunsSql, reservedRunsSql } from "./timer-policy.js";
 
 export { serverRunLimit };
 
@@ -47,10 +47,18 @@ export function serverRunHasRoomSql(limit: number) {
   ) as server_running)`;
 }
 
-export async function serverRunAtCapacity(db: Pick<Db, "execute">): Promise<boolean> {
+// Fork: with a queued run's id, whether the server is full for that run: one of its agent's reserved places is room too.
+export function serverRunAtCapacitySql(limit: number, runId?: string) {
+  const room = serverRunHasRoomSql(limit);
+  if (runId === undefined) return sql`select not ${room} as at_capacity`;
+  return sql`select not (case when ${room} then true else exists (select 1 from ${heartbeatRuns}
+    where ${heartbeatRuns.id} = ${runId} and ${reservedPlaceFreeSql()}) end) as at_capacity`;
+}
+
+export async function serverRunAtCapacity(db: Pick<Db, "execute">, runId?: string): Promise<boolean> {
   const limit = serverRunLimit();
   if (limit === null) return false;
-  const [row] = await db.execute<{ at_capacity: boolean }>(sql`select not ${serverRunHasRoomSql(limit)} as at_capacity`);
+  const [row] = await db.execute<{ at_capacity: boolean }>(serverRunAtCapacitySql(limit, runId));
   return row.at_capacity;
 }
 
@@ -95,10 +103,7 @@ export function reservedRunSql() {
   // Keep the indexed issue ID typed. Older snapshots may have a malformed
   // issueId, and all populated bindings must still agree exactly below.
   const contextId = canonicalExecutionUuid(sql`${r.contextSnapshot} ->> 'issueId'`);
-  const notSuperseded = sql`coalesce(${r.resultJson} -> 'configurationSupersession', 'null'::jsonb) in ('null'::jsonb, '{}'::jsonb)`;
-  // A member's own agent's run parked for a configuration change and re-queued as the same run (state 'ready',
-  // configuration-supersession.ts) stays reserved; a receipt in any other state does not.
-  const readyAgain = sql`${r.resultJson} #>> '{configurationSupersession,state}' = 'ready'`;
+  const { notSuperseded, readyAgain } = supersessionSql(); // Fork: shared with reservedPlaceFreeSql.
   return sql<boolean>`(${r.status} = 'queued'
     and ((${memberOwnAgentSql(r.companyId, r.agentId)} and (${notSuperseded} or ${readyAgain}))
       or (${notSuperseded} and exists (select 1 from ${i}
@@ -107,6 +112,43 @@ export function reservedRunSql() {
         and ${i.id} = coalesce(${r.issueId}, ${r.nativeIssueId}, ${contextId})
         and (${r.issueId} is null or ${r.issueId} = ${i.id}) and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${i.id})
         and (${r.contextSnapshot} ->> 'issueId' is null or ${r.contextSnapshot} ->> 'issueId' = ${i.id}::text)))))`;
+}
+
+function supersessionSql() {
+  const r = heartbeatRuns;
+  return {
+    notSuperseded: sql`coalesce(${r.resultJson} -> 'configurationSupersession', 'null'::jsonb) in ('null'::jsonb, '{}'::jsonb)`,
+    // A member's own agent's run parked for a configuration change and re-queued as the same run (state 'ready',
+    // configuration-supersession.ts) stays reserved; a receipt in any other state does not.
+    readyAgain: sql`${r.resultJson} #>> '{configurationSupersession,state}' = 'ready'`,
+  };
+}
+
+/**
+ * Fork: correlated to heartbeatRuns: a queued run whose agent has a free reserved place. A server admin gives an agent a
+ * number of places (`runtimeConfig.heartbeat.reservedRuns`); while fewer of the agent's runs are running, its next run
+ * passes the server run limit. Unlike a run of reservedRunSql it counts toward that limit, passes no other limit (this
+ * process's owned-run limit and its start ramp hold for it), and is admitted under the server's admission lock, where the
+ * running runs are counted once more. Without a number nothing is counted. `freeSince` asks for a place that no
+ * finished run of the agent gave back after that time.
+ */
+export function reservedPlaceFreeSql(freeSince?: Date) {
+  const r = heartbeatRuns;
+  const { notSuperseded, readyAgain } = supersessionSql();
+  const settled = freeSince ? sql` and not exists (select 1 from ${r} as ended where ended.company_id = ${agents.companyId}
+      and ended.agent_id = ${agents.id} and ended.finished_at > ${freeSince.toISOString()}::timestamptz)` : sql.empty();
+  return sql<boolean>`(${r.status} = 'queued' and (${notSuperseded} or ${readyAgain}) and exists (select 1 from ${agents}
+    where ${agents.id} = ${r.agentId} and ${agents.companyId} = ${r.companyId} and case when ${reservedRunsSql()} > 0
+      then (select count(*) from ${r} as own where own.company_id = ${agents.companyId} and own.agent_id = ${agents.id}
+        and own.status = 'running') < ${reservedRunsSql()}${settled} else false end))`;
+}
+
+/** Fork: of these queued runs, the ones the server run limit does not hold now. */
+export async function readRunIdsPassingServerLimit(db: Pick<Db, "select">, runIds: string[], placeFreeSince?: Date) {
+  if (runIds.length === 0) return new Set<string>();
+  const rows = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .where(and(inArray(heartbeatRuns.id, runIds), or(reservedRunSql(), reservedPlaceFreeSql(placeFreeSince))));
+  return new Set(rows.map(({ id }) => id));
 }
 
 export async function readReservedRunIds(db: Pick<Db, "select">, runIds: string[]) {
@@ -204,5 +246,7 @@ export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">
   if ((await readReservedRunIds(tx, [run.id])).has(run.id)) return;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
   // A separate READ COMMITTED statement sees claims committed while we waited.
-  if (await serverRunAtCapacity(tx)) throw new ServerRunSlotsFull("The server has no free run slots.");
+  // Fork: a full server still has room for a run with a reserved place; its agent's running runs are counted in this
+  // statement, under the lock.
+  if (await serverRunAtCapacity(tx, run.id)) throw new ServerRunSlotsFull("The server has no free run slots.");
 }
