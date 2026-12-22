@@ -40,6 +40,11 @@ export interface InstanceGeneralSettings {
   executionMode?: InstanceExecutionMode;
   /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
   reasoningDisplayDefault?: ReasoningDisplay;
+  /**
+   * Kill switch for links between a person's primary agents in two companies. `true` stops every link on
+   * this server in both directions while it is set; absent or `false` means off.
+   */
+  primaryAgentLinksStopped?: boolean;
 }
 
 export interface InstanceExperimentalSettings {
@@ -163,6 +168,11 @@ export interface InstanceExperimentalSettings {
    * instances, which have no trusted cloud tenant path.
    */
   enableOwnerInstanceAdmin: boolean;
+  /**
+   * Guard for links between a person's primary agents in two companies. Off (absent): no link can be made,
+   * and every link is paused as if the kill switch were on. Present only when on.
+   */
+  enablePrimaryAgentLinks?: boolean;
   /**
    * Kill switch for the sandbox duplex command-stream bridge. Default off. The
    * host reads this per run before it selects the callback bridge transport.
