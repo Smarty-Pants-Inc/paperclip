@@ -1091,11 +1091,11 @@ async function assertAgentNamedAddresseeAllowed(
   const actor = interactionAddresseeActor(userId);
   // Every page and answer route lets a signed-in person into their own companies only, an instance admin too, while the
   // decisions here allow an instance admin everywhere. A card for one from another company could never be answered.
+  // An instance admin who belongs to no company at all stays allowed, as before.
   if (actor.source !== "local_implicit") {
-    const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
-      eq(companyMemberships.companyId, issue.companyId), eq(companyMemberships.principalType, "user"),
-      eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
-    if (!member) {
+    const memberships = await tx.select({ companyId: companyMemberships.companyId, status: companyMemberships.status })
+      .from(companyMemberships).where(and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId)));
+    if (memberships.length > 0 && !memberships.some(({ companyId, status }) => companyId === issue.companyId && status === "active")) {
       throw unprocessable("The person in addresseeUserId is not an active member of this company, so they could never answer. No card was made.",
         { code: "interaction_addressee_user_unavailable" });
     }
