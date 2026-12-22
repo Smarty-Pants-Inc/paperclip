@@ -10,6 +10,7 @@ import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { STORAGE_FAILURE_CLEANUP_MS } from "../storage/failure-cleanup.js";
 import { retainedRecoveryAncestor } from "./recovery-run-ancestry.js";
+import { WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
 export const REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS = 7 * 86400_000;
@@ -230,7 +231,26 @@ async function explicitlyRetired(tx: Tx, row: Snapshot) {
   return !!receipt;
 }
 
-async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, signal?: AbortSignal) {
+/** Leaves a transaction that has changed nothing yet: this compressed replacement must restore before it counts. */
+class RestoreFirst extends Error {
+  constructor(readonly save: Snapshot) { super("workspace_save_restore_first"); }
+}
+/** The proof is about these stored bytes and this list. Every later check reads the bytes again. */
+const restoreKey = (save: Snapshot) => `${save.id}:${save.sha256}:${save.manifestDigest}`;
+
+async function passes(storage: StorageService, save: Snapshot, role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
+  const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
+  try {
+    await verifyRetentionSnapshot(storage, save, role, signal);
+    return true;
+  } catch (error) {
+    signal?.throwIfAborted();
+    logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
+    return false;
+  }
+}
+
+async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restored: Map<string, { passed: boolean }>, signal?: AbortSignal) {
   if (unpublished(row)) return true;
   const retired = await explicitlyRetired(tx, row);
   // Older generations can already be tombstones. Walk the ledger, not just
@@ -249,23 +269,18 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, signal
     )`,
   )).for("share");
   if (!retired && !successors.length) return false;
-  const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
-  async function verified(save: Snapshot, role: "candidate" | "successor") {
-    try {
-      await verifyRetentionSnapshot(storage, save, role, signal);
-      return true;
-    } catch (error) {
-      signal?.throwIfAborted();
-      logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
-      return false;
-    }
-  }
   // A missing HEAD can hide historical versions. Never interpret it as
   // evidence that an all-versions delete is harmless.
-  if (!await verified(row, "candidate")) return false;
+  if (!await passes(storage, row, "candidate", signal)) return false;
   if (retired) return true;
   for (const successor of successors) {
-    if (!await explicitlyRetired(tx, successor) && await verified(successor, "successor")) return true;
+    if (await explicitlyRetired(tx, successor)) continue;
+    if (successor.format !== WORKSPACE_ARCHIVE_FORMAT) {
+      const proof = restored.get(restoreKey(successor));
+      if (!proof) throw new RestoreFirst(successor);
+      if (!proof.passed) continue;
+    }
+    if (await passes(storage, successor, "successor", signal)) return true;
   }
   return false;
 }
@@ -289,12 +304,16 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   let after: string | null = null;
   let scanning = false;
   let rescanRequested = false;
+  // A restore can take many seconds, and every save on the server can start a pass. So its answer, a refusal too,
+  // holds for the saves that this replacement releases until the usual retry is due.
+  const restored = new Map<string, { passed: boolean; until: number }>();
   async function tick(signal?: AbortSignal) {
     scanning = true;
     const failures = new Map<string, number>();
     try {
     const at = now(), result = { checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false };
     if (mode === "off") return result;
+    for (const [key, proof] of restored) if (proof.until <= at.getTime()) restored.delete(key);
     if (dryRun && after === null) previewStartedAt = at;
     const wouldClaim: { companyId: string; snapshotId: string }[] = [];
     const afterFilter = after ? sql`${executionWorkspaceSnapshots.id} > ${after}::uuid` : undefined;
@@ -360,19 +379,31 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       .orderBy(asc(candidates.id))
       .limit(batch + 1);
     result.truncated = rows.length > batch;
+    // The restore runs between two transactions, so that the workspace's next save, which updates the row that
+    // canRelease locks, does not wait for it.
+    const transact = async <T>(work: (tx: Tx) => Promise<T>): Promise<T> => {
+      for (;;) {
+        try { return await db.transaction(work); }
+        catch (error) {
+          if (!(error instanceof RestoreFirst)) throw error;
+          restored.set(restoreKey(error.save), { passed: await passes(options.storage, error.save, "restore", signal),
+            until: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
+        }
+      }
+    };
     for (const candidate of rows.slice(0, batch)) {
       signal?.throwIfAborted(); result.checked++; after = candidate.id;
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
       const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed);
       try {
-        const claimed = await db.transaction(async tx => {
+        const claimed = await transact(async tx => {
           const read = tx.select().from(snapshot).where(scope);
           const [row] = await (dryRun ? read : read.for("update"));
           if (!row || row.status === "deleted") return null;
           const pin = await pinned(tx, row);
           if (!dryRun && !(pin && row.status === "committed")
-            && !await canRelease(tx, options.storage, row, signal)) {
+            && !await canRelease(tx, options.storage, row, restored, signal)) {
             await restoreCommitted(tx, row);
             return null;
           }
@@ -411,7 +442,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         if (!claimed) continue;
         // New readers cannot adopt a delete_requested record. Recheck all
         // durable references immediately before any irreversible object I/O.
-        const deleted = await db.transaction(async tx => {
+        const deleted = await transact(async tx => {
           const [current] = await tx.select().from(snapshot).where(scope).for("update");
           if (!current || current.status !== "delete_requested" || (current.deleteAfter && current.deleteAfter > at)) return false;
           const uploads = Array.isArray(current.metadata?.uploads) ? current.metadata.uploads : [];
@@ -426,7 +457,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
           }
           // Keep the claim and the verified successor locked through object I/O.
-          if (!await canRelease(tx, options.storage, current, signal)) {
+          if (!await canRelease(tx, options.storage, current, restored, signal)) {
             await restoreCommitted(tx, current);
             return false;
           }

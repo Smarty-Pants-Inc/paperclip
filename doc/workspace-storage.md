@@ -514,8 +514,8 @@ covers each path, type, mode, link, and the size and hash of the expanded file.
 **This build reads the second format and does not write it.** The capture has an
 option for it, `compressFiles`, which nothing in the product passes and no
 setting turns on. Do not enable writes until every server, controller and
-cleanup worker runs both this reader and a cleanup check that verifies a
-compressed replacement by restoring it. After the first such save, do not go
+cleanup worker runs both this reader and the cleanup that restores a compressed
+replacement before it counts (below). After the first such save, do not go
 back to a build without this reader: it refuses the save with
 `remote_workspace_archive_invalid_header`.
 
@@ -541,14 +541,18 @@ published save needs a readable committed descendant in the same workspace
 or an explicit owner retirement receipt. Deleting a workspace, losing its
 pointer or retiring an unfinished upload is not such a receipt.
 
-**Cleanup accepts only v1 for published saves.** It never deletes a published
-v2 (compressed) save, even after owner retirement, and never counts one as
-proof that an older save can be deleted. Publishing v2 can still mark a v1
-save as superseded. If v2 is its only replacement and the owner has not
-retired the v1 save, cleanup returns the v1 save to committed without a
-deadline when it comes due. In a v1 → v2 → v1 chain, the last v1 can still
-release the first. Cleanup verifies the stored replacement object, not each
-file, both at claim and again before deletion.
+**Before a replaced save is deleted, cleanup reads its replacement from the
+store and verifies it,** both at claim and again before deletion, with both rows
+locked. For a v1 replacement that proves the stored object, not each file. **A
+compressed (v2) replacement counts only when it also restores.** Cleanup restores
+it with the code of any other restore, into a scratch folder under the server's
+temporary directory, and removes that again. It does so without a lock, because
+it can take many seconds and the workspace's next save updates the same row. The
+checks under the lock then have to find the very bytes that were restored. If it
+does not restore, for whatever reason, the older save returns to committed
+without a deadline. A worker keeps the answer for 15 minutes, a refusal too, and
+then tries again. The scratch folder holds the decrypted archive and the expanded
+files together, and a restore still leaves 256 MiB of the disk free.
 
 Unproven legacy cleanup claims return to committed without a deadline.
 Retention uses committed producer notifications and actual deadlines;
