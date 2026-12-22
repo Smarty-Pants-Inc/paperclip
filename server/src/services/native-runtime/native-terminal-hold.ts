@@ -3,6 +3,9 @@ import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeR
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
+import { hasPendingLinkedApproval } from "../issue-approvals.js";
+import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { issueThreadInteractions } from "@paperclipai/db";
 
 /**
  * A native run that stops before it finishes on its assignee's open task leaves a terminal hold. The system owns
@@ -182,6 +185,15 @@ export function systemHeldNativeTerminalHoldCondition() {
 export function piCutWatchdog() {
   return and(eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
     sql`${issueRecoveryActions.evidence}->>'piCutDecisionId' is not null`)!;
+}
+
+// A linked approval or interaction need not change the task's status version.
+export async function piCutDecisionPending(db: Db, companyId: string, issueId: string) {
+  if (await hasPendingLinkedApproval(db, companyId, issueId)) return true;
+  const [pending] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
+  return Boolean(pending);
 }
 
 export async function appliedPiCutDecision(db: Db, binding: RunBinding, decisionId: unknown) {
