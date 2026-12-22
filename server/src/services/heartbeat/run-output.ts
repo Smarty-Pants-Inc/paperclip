@@ -533,8 +533,9 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     completeNativeLog = async () => {
       if (writer.store !== "s3_segments" || (run.runtimeMode !== "native" && !nativeExporter)) return true;
       let timer: NodeJS.Timeout | undefined;
-      // Compares the log's last event with the run's newest exportable row, and writes what is missing.
-      const completing = getNativeExporter(true).then(exporter => exporter.recover()).then(() => runLogStore.flush!(writer));
+      // Compares the log's last event with the run's newest exportable row, and writes what is missing. The close that follows
+      // waits for admitted bytes itself, and leaves the log open when a write failed.
+      const completing = getNativeExporter(true).then(exporter => exporter.recover());
       try {
         await Promise.race([completing, new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => reject(new Error("native_run_log_completion_timeout")), NATIVE_LOG_COMPLETION_MS);
