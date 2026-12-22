@@ -132,6 +132,20 @@ export class NativeSessionDiagnostics {
     return seen;
   }
 
+  private closeSettledSeen = false;
+
+  /** Fork: the transport's own receipt that a close ended in good order and its settled checkpoint is saved (onCloseSettled). */
+  closeSettled(): void {
+    this.closeSettledSeen = true;
+  }
+
+  /** Fork: whether such a receipt arrived since it was last taken, once. */
+  takeCloseSettled(): boolean {
+    const seen = this.closeSettledSeen;
+    this.closeSettledSeen = false;
+    return seen;
+  }
+
   /** The transport closed for a reason no owner gave (it lost its Runner), so its session is no longer live. */
   transportClosedItself(): boolean {
     return this.selfClosed;
