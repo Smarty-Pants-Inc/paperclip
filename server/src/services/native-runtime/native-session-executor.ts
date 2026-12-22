@@ -1715,7 +1715,8 @@ async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
   });
 }
 
-// Fork: when this process closed each conversation's warm session with proof, by the database it belongs to, newest last.
+// Fork: when this process closed each conversation's warm session with proof, or let it go because its Runner or box was
+// proven gone, by the database it belongs to, newest last.
 // A session that closes at the end of its own turn (its agent files could not be saved while warm, or the turn failed or was
 // cancelled) closes before its run settles, and the settlement clears the coordinator field the close is recorded in. So such
 // a close is remembered here and recorded when a waiting run asks this process for the session. The waiting run names the
@@ -2789,6 +2790,7 @@ async function closeIdleWarmNativeSessions(input: {
             providerLeaseId: entry.providerLeaseId ?? null, reason: input.reason, ...warmCloseFailureFields(error) },
           "warm native session's Runner or sandbox is gone; released its owner");
           forgetWarmNativeSession(sessionId, entry);
+          rememberProvenWarmOwnerClose(entry); // Fork: as after an idle close
           closed += 1;
           return;
         }
@@ -12518,6 +12520,8 @@ function armWarmNativeSessionIdleTimer(
               providerLeaseId: current.providerLeaseId ?? null },
             "warm native session's Runner or sandbox is gone; released its owner");
             forgetWarmNativeSession(sessionId, current);
+            // Fork: a run that waits for this owner on another server is told so when it asks, and goes on from the newest save.
+            rememberProvenWarmOwnerClose(current);
             return;
           }
           if (repeated && (current.idleCloseRetries ?? 0) >= WARM_IDLE_CLOSE_MAX_RETRIES) {

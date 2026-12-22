@@ -6,6 +6,7 @@ import { currentControllerBootId } from "./controller-process-identity.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { nativeRunHasNoProviderWork } from "./native-runtime/native-session-resume.js";
 import { nativeSandboxNeverLaunched } from "./native-runtime/native-restart-recovery.js";
+import { obsoleteBoxHoldsWarmSession, ownBoxStillNew } from "./native-runtime/obsolete-box-owner.fork.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { finishedSecretWriteCount } from "./secrets.js";
@@ -1991,6 +1992,8 @@ function createSandboxEnvironmentDriver(
     for (const lease of input.leases) {
       if (reusableIds.has(lease.id)) continue;
       if (!reusableLeaseCanBeCleanedUp(lease)) continue;
+      // Fork: a warm session is saved from this box first, by whichever server holds it.
+      if (await obsoleteBoxHoldsWarmSession(db, lease)) continue;
       await destroyReusableSandboxLease({
         environment: input.environment,
         lease,
@@ -2739,7 +2742,11 @@ function createSandboxEnvironmentDriver(
           // generation even when the provider repeats the old reboot receipt.
           ...(providerLease && reusableLease?.metadata?.handledProcessRestartKey
             ? { handledProcessRestartKey: reusableLease.metadata.handledProcessRestartKey } : {}),
-          sandboxLeaseAcquisition: providerLease
+          // Fork: a run that waited for its session's owner takes its own, still new box as a first one.
+          sandboxLeaseAcquisition: providerLease && reusableLease?.heartbeatRunId === input.heartbeatRunId
+              && await ownBoxStillNew(db, { companyId: input.companyId, runId: input.heartbeatRunId, leaseId: reusableLease.id })
+            ? { outcome: "created" }
+            : providerLease
             ? { outcome: "resumed", ...sandboxRestartMetadata(providerLease) }
             : reusableLease?.providerLeaseId
               ? {

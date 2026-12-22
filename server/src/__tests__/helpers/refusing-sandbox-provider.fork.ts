@@ -1,9 +1,10 @@
 // Fork: a stand-in sandbox provider at the plug-in worker's RPC edge. Everything on this side of that edge is the
 // product: queue, leases, workspace, executor, Runner, controller journal and saves. The boxes are real too: each has
 // its own network namespace, files and runnerd. The provider can refuse one named file transfer, as it does with 429.
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { createRequire } from "node:module";
 import { chmod, cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
@@ -149,6 +150,14 @@ function killAll(pid: number) {
   }
 }
 
+/** The Runners alive on the network of this box. */
+function runnersOf(pid: number): number {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  return !own || own === network(process.pid) ? 0 : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
+}
+
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean) {
   const files = join(root, "files");
   await mkdir(files, { recursive: true });
@@ -186,7 +195,7 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), async stop() {
+  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -244,6 +253,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH", defaultCapabilityRunnerdBinary());
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
+  let made = 0;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
@@ -326,7 +336,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
-      boxes.set(providerLeaseId, await startBox(join(root, `b${boxes.size}`), tls, () => provider.answers()));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers()));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
@@ -392,6 +402,39 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   registerAssignedMcpGateway(db, createToolGatewayService(db));
   const heartbeat = heartbeatService(db, { pluginWorkerManager });
 
+  const others: ChildProcess[] = [];
+  /** Another server on the same database, storage and provider: a process of its own, with its own disk. */
+  async function otherServer() {
+    const own = join(root, `server${others.length}`);
+    await mkdir(join(own, "home"), { recursive: true });
+    const child = fork(join(import.meta.dirname, "../fixtures/server-process.fork.ts"), { stdio: ["ignore", "inherit", "inherit", "ipc"],
+      serialization: "advanced", execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
+      env: { ...process.env, PAPERCLIP_HOME: join(own, "home"),
+        PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller"), NODE_EXTRA_CA_CERTS: join(root, "c"),
+        SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
+    others.push(child);
+    const asked = new Map<number, (error?: string) => void>();
+    let ask = 0;
+    await new Promise<void>((resolve, reject) => {
+      child.once("exit", code => reject(new Error(`The other server stopped (${code})`)));
+      child.on("message", (message: any) => {
+        if (message.ready) return resolve();
+        if (message.asked) return asked.get(message.asked)?.(message.error);
+        void call(message.plugin, message.method, message.params).then(value => ({ value }),
+          error => ({ error: { code: error?.code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: String(error?.message ?? error) } }))
+          .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
+      });
+    });
+    return {
+      child,
+      /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
+      wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => new Promise<void>((resolve, reject) => {
+        asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
+        child.send({ ask, wake });
+      }),
+    };
+  }
+
   const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
     .orderBy(asc(heartbeatRuns.createdAt));
   const drain = async () => {
@@ -404,11 +447,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       contextSnapshot: { issueId, taskId: issueId } });
     return drain();
   };
-  const say = async (body: string, context: Record<string, unknown> = {}) => {
+  const say = async (body: string, context: Record<string, unknown> = {}, wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => Promise<unknown> = heartbeat.wakeup) => {
     // The person's words reopen the finished task, as the board's own route does.
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner, body }).returning();
-    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+    await wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
       contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", ...context } });
     return comment!;
@@ -416,7 +459,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, heartbeat, pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, runs, drain, wake, say, model,
+  return { db, heartbeat, pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
     async upgradePack() {
       await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
       const successor = await sealPack(join(root, "successor"), shared, pack);
@@ -428,11 +471,22 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
+    /** The conversation's own file in each box, in the order the boxes were made; also of a box that is gone. */
+    histories: () => Promise.all(Array.from({ length: made }, async (_, n) => {
+      const files = join(root, `b${n}`, "files");
+      const path = (await readdir(files, { recursive: true })).find(name => name.endsWith("pi-sessions/model/session.jsonl"));
+      return path ? readFile(join(files, path), "utf8") : null;
+    })),
     /** How often these words reached the model. */
     heard: async (words: string) => (await model()).filter(e => e.event === "turn" && e.text!.includes(words)).length,
     holds: () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)),
     async close() {
       provider.refuse = () => false;
+      for (const child of others) if (child.exitCode === null && child.signalCode === null) {
+        const ended = new Promise(resolve => child.once("exit", resolve));
+        child.kill("SIGKILL");
+        await ended;
+      }
       await heartbeat.drainActiveRunExecutions();
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup", forceStopUnsettled: true } as never).catch(() => undefined);
       for (const box of boxes.values()) await box.stop();
