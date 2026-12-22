@@ -276,6 +276,13 @@ const preDispatchSourceStatement = preparedStatement((db: Db) =>
     .prepare("native_predispatch_source_issue"),
 );
 
+function mayHaveFailedBeforeDispatch(run: Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "errorCode" | "resultJson">) {
+  const recovery = parseObject(run.resultJson?.executionRecovery);
+  return recovery.providerWorkStarted !== true && (recovery.providerWorkStarted === false ||
+    hasNativePreDispatchFailureRecord(run.resultJson) ||
+    run.runtimeMode === "native" && REMOTE_PROVIDER_PRE_LAUNCH_FAILURES.has(run.errorCode ?? ""));
+}
+
 /** Issue-release hook: settle proved Pi input, park input from a failed start, or save
  * a manual Pause's unanswered input for Resume. */
 export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
@@ -287,17 +294,33 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // Serialize issue ownership without blocking a run event writer's FK KEY SHARE.
     const [issue] = await tx.select().from(issues).where(and(eq(issues.id, source.issueId!),
       eq(issues.companyId, scope.companyId))).for("no key update");
-    // With routed Stops, the task's queued wakes come before the run (THE RULE's order).
+    if (!issue) return;
+    // Keep the task lock across this check: another handback must take it too.
+    // Don't decide Stop/Pause from an unlocked run. Only rule out a finished
+    // non-cancellation with neither bootstrap evidence nor passive input.
     if (crossProcessWorkEnabled()) {
-      const [owner] = await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
-      if (owner) await lockQueuedStopWakes(tx, { companyId: scope.companyId, agentId: owner.agentId, issueId: source.issueId! });
+      const [owner] = await tx.select({
+        agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+        runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode,
+        resultJson: sql<Record<string, unknown>>`jsonb_build_object(
+          'executionRecovery', ${heartbeatRuns.resultJson}->'executionRecovery',
+          'nativePreDispatchFailure', ${heartbeatRuns.resultJson}->'nativePreDispatchFailure')`,
+      }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
+      if (!owner) return;
+      if (owner.finishedAt && (["succeeded", "interrupted", "timed_out"].includes(owner.status) ||
+          owner.status === "failed" && !mayHaveFailedBeforeDispatch(owner))) {
+        const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+          .where(pendingParkedInputCondition(issue, { companyId: scope.companyId, agentId: owner.agentId })).limit(1);
+        if (!pending) return;
+      }
+      // With routed Stops, the task's queued wakes come before the run (THE RULE's order).
+      await lockQueuedStopWakes(tx, { companyId: scope.companyId, agentId: owner.agentId, issueId: issue.id });
     }
     const [row] = await tx.select({ run: heartbeatRuns, config: agents.adapterConfig }).from(heartbeatRuns)
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, scope.companyId)))
       .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)))
       .for("update", { of: heartbeatRuns });
-    if (!issue || !row || row.config.provider !== "pi_rpc") return;
+    if (!row || row.config.provider !== "pi_rpc") return;
     if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
     const result = parseObject(row.run.resultJson);
     const stop = parseObject(result.personStop);
@@ -312,7 +335,6 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     const contextSnapshot = parseObject(row.run.contextSnapshot);
     // Bootstrap failure is unconsumed input, not a failed delivery. Keep the
     // stock execution-evidence fence: a setup error label alone proves nothing.
-    const recovery = parseObject(result.executionRecovery);
     const inheritedProcess = typeof row.run.runnerProfileJson?.inheritedProcessIdentityRunId === "string";
     // A native run whose remote provider pack could not be verified, prepared or matched fails after its executor
     // claimed it, so it carries no pre-dispatch record (run-completion writes one only for unclaimed runs). These
@@ -321,10 +343,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // event ID. Its person input was never sent, so it is parked like a failed start's. Without this, a newer
     // message's run became the task's new execution path, the failed run's hold resolved as restored, and the failed
     // message was never answered or offered Retry.
-    const claimedNativeFailure = row.run.runtimeMode === "native" && row.run.status === "failed"
-      && REMOTE_PROVIDER_PRE_LAUNCH_FAILURES.has(row.run.errorCode ?? "");
-    const preDispatch = pauseStopped || recovery.providerWorkStarted !== true &&
-      (recovery.providerWorkStarted === false || hasNativePreDispatchFailureRecord(result) || claimedNativeFailure) &&
+    const preDispatch = pauseStopped || mayHaveFailedBeforeDispatch(row.run) &&
       !row.run.sessionIdAfter && (inheritedProcess || !row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt) &&
       !(await hasNativeExecutionStartEvidence(tx, row.run)) &&
       !(await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(

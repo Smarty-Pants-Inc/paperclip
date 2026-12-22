@@ -1,4 +1,4 @@
-import { and, count, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { agentTaskSessions, controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
@@ -7,7 +7,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { deriveTaskKey } from "./run-preparation.js";
-import { memberOwnAgentSql, readReservedRunIds } from "./run-slot-admission.js";
+import { memberOwnAgentSql, readReservedRunIds, reservedRunSql } from "./run-slot-admission.js";
 import { shouldResetTaskSessionForWake } from "./run-state.js";
 import { logger } from "../../middleware/logger.js";
 
@@ -85,7 +85,7 @@ function createProcessRunDispatch(db: Db) {
   const memberOwnDeadlines = new Map<string, number>();
   const affinityDeadlines = new Map<string, { at: number; hint: string }>();
   const deadlineListeners = new Set<() => void>();
-  let claims: Promise<unknown> = Promise.resolve();
+  let claims: Promise<void> | null = null;
   let settlements = 0;
   let capacityOverflow = false;
   let rampTimer: ReturnType<typeof setTimeout> | undefined;
@@ -135,18 +135,24 @@ function createProcessRunDispatch(db: Db) {
     rampTimer.unref?.();
   }
 
-  async function atCapacity(limit: number, controllerBootId = bootId) {
-    const [row] = await db.select({ owned: count() }).from(heartbeatRuns)
-      .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(heartbeatRuns.runtimeMode, "native")))
-      // A member's own agent's runs do not count toward the limit (memberOwnAgentSql).
-      .where(and(sql`${heartbeatRuns.status} = 'running'`,
-        sql`not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)}`, or(
-        and(eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.controllerBootId, controllerBootId)),
-        and(eq(heartbeatRuns.runtimeMode, "native"), sql`coalesce(${nativeRunFinalizations.controllerBootId},
-          ${heartbeatRuns.controllerProcess}->>'bootId') = ${controllerBootId}`),
-      )));
-    return row.owned >= limit;
+  // A finalization is unique by run ID. Probe it only for a running native run,
+  // retaining the controller-process fallback for both absent and null owners.
+  async function atCapacity(limit: number, controllerBootId = bootId, candidateId?: string) {
+    const r = heartbeatRuns, f = nativeRunFinalizations;
+    const full = sql`exists (select 1 from ${r}
+      where ${r.status} = 'running' and not ${memberOwnAgentSql(r.companyId, r.agentId)}
+        and case ${r.runtimeMode}
+          when 'legacy' then ${r.controllerBootId} = ${controllerBootId}::uuid
+          when 'native' then coalesce((select ${f.controllerBootId} from ${f}
+            where ${f.runId} = ${r.id} and ${f.companyId} = ${r.companyId}),
+            ${r.controllerProcess}->>'bootId') = ${controllerBootId}
+          else false end
+      offset ${limit - 1}::bigint)`;
+    // NULL means reserved: skip the count and run outside the serial claim chain.
+    const check = candidateId === undefined ? full : sql`case when exists (select 1 from ${r}
+      where ${r.id} = ${candidateId} and ${reservedRunSql()}) then null else ${full} end`;
+    const [row] = await db.execute<{ full: boolean | null }>(sql`select ${check} as full`);
+    return row.full;
   }
 
   return {
@@ -154,7 +160,11 @@ function createProcessRunDispatch(db: Db) {
     capped: cap !== null,
     async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
       if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
-      const reserved = (await readReservedRunIds(db, [scope.id])).has(scope.id);
+      // Keep the separate reservation read for the entire lifetime of a
+      // configured ramp. A primary agent and a chat follow different rules
+      // there. Only combine on an idle, unramped lane, before any await.
+      const combine = ramp === null && claims === null;
+      const reserved = !combine && (await readReservedRunIds(db, [scope.id])).has(scope.id);
       const memberOwnKey = `${scope.companyId}:${scope.id}`; // Fork: the deadline below belongs to one run of one company.
       // Fork: a member-own-agent run rides the active start ramp too; other
       // reserved runs still pass, and a member-own run passes the cap once the
@@ -170,7 +180,7 @@ function createProcessRunDispatch(db: Db) {
         if (ramp !== null && result !== null && result !== undefined) startsSinceBoot++;
         return { full: false as const, result };
       }
-      const next = claims.then(async () => {
+      const next = (claims ?? Promise.resolve()).then(async () => {
         if (!canClaim()) return { full: false as const, result: null };
         const hint = JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId });
         const now = Date.now();
@@ -208,7 +218,9 @@ function createProcessRunDispatch(db: Db) {
         const rampFull = binding && startsSinceBoot >= rampEffectiveLimit(step!);
         // Fork: the ramp never widens the owned cap. Runs this boot took over fill it without a start of
         // their own; a member-own run passes the cap, as it does without a ramp.
-        if (rampFull || (!memberOwn && await atCapacity(cap))) {
+        const full = rampFull || (!memberOwn && await atCapacity(cap, bootId, combine ? scope.id : undefined));
+        if (full === null) return "reserved" as const;
+        if (full) {
           if (settlements !== generation) wakeScope(hint);
           else if (rampFull) {
             // Fork: a step that passes while this check is in flight must wake
@@ -235,8 +247,16 @@ function createProcessRunDispatch(db: Db) {
         }
         return { full: false as const, result };
       });
-      claims = next.then(() => undefined, () => undefined);
-      return next;
+      // Release only this link; a later claim may already have taken the tail.
+      // A combined reserved result is possible only without a ramp. Run it
+      // outside the serial chain, just like a separately checked reservation.
+      const release = () => { if (claims === tail) claims = null; };
+      const tail = next.then(release, release);
+      claims = tail;
+      const outcome = await next;
+      return outcome === "reserved"
+        ? { full: false as const, result: canClaim() ? await attempt() : null }
+        : outcome;
     },
     settled() {
       if (cap === null) return;

@@ -7913,3 +7913,8 @@ html[data-design-proposal-theme] .agent-markdown-name-field [data-slot="input"],
 .unified-label-dot {
   background-color: var(--ul-dot);
 }
+
+/* Ours: a page in the browser's back/forward memory stays hidden until its owner is known (lib/kept-page-owner.ts). */
+html[data-kept-page] * {
+  visibility: hidden !important;
+}
