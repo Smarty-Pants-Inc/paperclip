@@ -22349,6 +22349,8 @@ export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'if test -f "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then umask 077; install -d -m 0700 "$2"; mv -- "$1" "$3"; ' +
   'elif test ! -e "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3"; then :; ' +
   'elif test -f "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3" && command -v cmp >/dev/null 2>&1 && cmp -s "$1" "$3"; then rm -f -- "$1"; ' +
+  // Fork: neither the live state nor its archive is here. Nothing was moved.
+  'elif test ! -e "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then exit 4; ' +
   'else exit 1; fi; base64 < "$3"';
 
 // Fork: keep ordinary rotations on the existing script. A collision may need
@@ -22396,7 +22398,8 @@ export async function archiveRemoteRunnerAuthorityState(input: {
     if (resolved) return resolved;
   }
   if (result.exitCode !== 0 || result.timedOut) {
-    throw new Error("runner_remote_authority_archive_failed");
+    throw Object.assign(new Error("runner_remote_authority_archive_failed"),
+      { runnerStateAbsent: result.exitCode === 4 && !result.timedOut });
   }
   try {
     return record(
@@ -26417,6 +26420,9 @@ async function createRunnerdBackendWithinSessionClaim(
   // checkpoint. The verified backup is reused by the restore, so files are
   // hashed once.
   let retiredSourceBackup: VerifiedHarnessBackup | null = null;
+  // Fork: where an earlier start put the retired control plane, while this start brings the save into a new sandbox. The
+  // root has none then, and the save must not be older than that one.
+  let committedRotationRoot: string | undefined;
   const retiredSourceBackupAuthorized = async (): Promise<boolean> => {
     const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
     const sessionId = nativeSessionKey(input.execution);
@@ -26441,8 +26447,9 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerInstanceId: input.runnerInstanceId,
     });
     if (!backup) throw new Error("runner_harness_backup_unavailable");
-    const cursorConflict = nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root,
-      controllerState: runnerControlPlane?.store.state });
+    const cursorConflict = nativeHarnessBackupCursorConflict(committedRotationRoot
+      ? { backupRoot: backup.root, stateRoot: committedRotationRoot }
+      : { backupRoot: backup.root, stateRoot: root, controllerState: runnerControlPlane?.store.state });
     // Ours (T11c): typed, so no same-run replacement or automatic successor follows a proven stale backup.
     if (cursorConflict) throw new NativeCheckpointResumeRefusedError("stale_backup", cursorConflict);
     // Record provenance BEFORE copying. A failure during copy/inspection must
@@ -27485,13 +27492,25 @@ async function createRunnerdBackendWithinSessionClaim(
     remoteCommandRunner && remoteStateDirectory && remoteSessionRoot
       // Fork: the server, not the sandbox file, supplies the admitted run.
       ? async (archive: { archiveKey: string; priorIdentity?: DurableRecoveryIdentity }) => {
-          const archivedState = await archiveRemoteRunnerAuthorityState({
+          const putAside = () => archiveRemoteRunnerAuthorityState({
             runner: remoteCommandRunner,
             remoteStateDirectory,
             remoteSessionRoot,
             archiveKey: archive.archiveKey,
             priorIdentity: archive.priorIdentity,
             current: { db: input.db, execution: input.execution },
+          });
+          const archivedState = await putAside().catch(async (error: unknown) => {
+            // Fork: an earlier start committed this rotation and then failed, and this start has a new sandbox that holds
+            // nothing of it. Bring the save in and read it first, as a first rotation does. Anywhere else the answer stands.
+            if ((error as { runnerStateAbsent?: unknown } | null)?.runnerStateAbsent !== true || !prepareExternalRunnerState
+              || !["created", "replacement"].includes(sandboxLeaseAcquisition?.outcome ?? "")) throw error;
+            committedRotationRoot = resolve(root, "authority-epochs", `epoch-${archive.archiveKey}`);
+            try { await prepareExternalRunnerState(); } finally { committedRotationRoot = undefined; }
+            const state = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory }).catch(() => null);
+            if (state?.lifecycle !== "suspended"
+              || REMOTE_RUNNER_IDENTITY_FIELDS.some(field => state[field] !== archive.priorIdentity?.[field])) throw error;
+            return putAside();
           });
           // A resumed rotation never prepared the host before this move, so
           // the launch's host preparation must find the state here.

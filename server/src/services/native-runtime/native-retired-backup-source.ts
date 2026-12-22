@@ -90,7 +90,9 @@ export async function retiredSourceAuthorizesNativeBackupRestore(db: Db, input: 
     const previous = predecessors[0];
     if (stamp && stamp.manifestSha256 !== input.manifestSha256 && previous?.heartbeatRunId && lease.heartbeatRunId &&
         lease.issueId && previous.issueId === lease.issueId && stamp.normalizedSessionId === input.normalizedSessionId &&
-        stamp.runnerInstanceId === input.manifest.runnerInstanceId && await settledRestoreHoldRetiresSource(db, lease)) {
+        stamp.runnerInstanceId === input.manifest.runnerInstanceId
+        // Also when the follower's box was given up since: its end is confirmed as well, and the proof below is the same.
+        && (destroyed || obsoleteStopped || await settledRestoreHoldRetiresSource(db, lease))) {
       const final = readNativeHarnessBackupStamp(previous.metadata?.nativeHarnessBackup, lease.providerLeaseId!);
       if (!final || final.sessionScopeSha256 !== stamp.sessionScopeSha256 || final.manifestSha256 !== input.manifestSha256 ||
           Date.parse(final.completedAt) <= Date.parse(stamp.completedAt)) return false;
