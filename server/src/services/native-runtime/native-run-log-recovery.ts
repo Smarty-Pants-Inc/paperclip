@@ -203,7 +203,8 @@ export async function recoverSettledNativeRunLog(
     } catch (error) {
       failure ??= error;
     } finally {
-      const summary = await store.finalize(handle, { computeDigest });
+      // Fork: a log that still lacks events is not closed.
+      const summary = await store.finalize(handle, failure ? { leaveOpen: true } : { computeDigest });
       if (summary.bytes === null) failure ??= new Error("native_run_log_recovery_incomplete");
       if (!failure && summary.bytes !== null) {
         signal.throwIfAborted();

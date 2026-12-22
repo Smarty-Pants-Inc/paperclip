@@ -1,8 +1,8 @@
 import { notifyActiveRunSilence } from "../live-run-recovery-notifications.js";
 import { retryThroughStorageOutage, storageOutageWaitFor } from "../../storage/storage-unavailable.js";
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, exists, gt, isNotNull, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/index.js";
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
 import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
@@ -12,7 +12,7 @@ import { logger } from "../../middleware/logger.js";
 import { isRunLogStoreType, type RunLogFinalizeSummary, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
 import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk, sanitizeStructuredRunEventContent } from "./run-log.js";
 import { publishRunSpanBatches, runSpanIndexForWriter } from "./run-span-index.js";
-import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
+import { createNativeRunLogExporter, nativeRunLogPrefixCursor, nativeRunLogSourceWhere, runLogFailureCode } from "../native-runtime/native-run-log-export.js";
 import { NATIVE_RUN_SPAN_EVENT_TYPE, NATIVE_RUN_SPAN_SCHEMA } from "../native-runtime/native-run-trace.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
@@ -28,10 +28,13 @@ const MAX_SPAN_EVENTS_PER_RECORD = 32;
 const SPAN_RECORD_BYTE_LIMIT = 256 * 1024;
 export const ACTIVE_RUN_OUTPUT_PROGRESS_FLUSH_INTERVAL_MS = 60 * 1000;
 export const ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5 * 1000;
-/** Fork: after a failure, the export of native events is tried again at the first event past this wait, which doubles up to the maximum. */
+/**
+ * Fork: after a failure to open it, the export of native events is tried again at the first event past this wait. The wait doubles
+ * each time. Each try can read the whole saved log, so there are few, and one more at the end of the run.
+ */
 const NATIVE_LOG_RETRY_MS = 1_000;
-const MAX_NATIVE_LOG_RETRY_MS = 5 * 60_000;
-/** Fork: how long the end of a run may wait for events that its log still lacks. Past it, the log stays open. */
+const NATIVE_LOG_RETRIES = 6;
+/** Fork: how much longer the end of a run may take to write events that its log still lacks. Past it, the log stays open. */
 const NATIVE_LOG_COMPLETION_MS = 30_000;
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -216,6 +219,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
   let deferredLogRecovery: Promise<void> | null = null;
   // Until begin() has opened the export, only a log without native events is known to be whole.
   let completeNativeLog = async () => handle?.store !== "s3_segments" || run.runtimeMode !== "native";
+  let reopenShortNativeLog = async () => {};
   const flushOutputProgress = async (opts?: { force?: boolean }) => {
     if (progressWrite) {
       await progressWrite;
@@ -387,8 +391,12 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
             currentUser: currentUserRedactionOptions,
           })
         : compactRunLogChunk(redactCurrentUserText(chunk, currentUserRedactionOptions));
-      if (stream === "stdout") stdoutExcerpt = appendExcerpt(stdoutExcerpt, sanitizedChunk);
-      if (stream === "stderr") stderrExcerpt = appendExcerpt(stderrExcerpt, sanitizedChunk);
+      const excerpted = () => {
+        if (stream === "stdout") stdoutExcerpt = appendExcerpt(stdoutExcerpt, sanitizedChunk);
+        if (stream === "stderr") stderrExcerpt = appendExcerpt(stderrExcerpt, sanitizedChunk);
+      };
+      // Fork: an event that the log refuses can be exported again later, and must not stand in the excerpt twice.
+      if (!source) excerpted();
       const ts = new Date().toISOString();
 
       outputSeq += 1;
@@ -409,6 +417,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           ? (await runLogStore.enqueue(handle, event)).committed
           : runLogStore.append(handle, event);
       }
+      if (source) excerpted();
       const recorded = committed.then(async (appendedBytes) => {
         persistedLogBytes += appendedBytes;
         outputProgressState.pending = {
@@ -485,6 +494,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           .catch(reportRecordingFailure);
       }) : recorded;
     };
+    const nativeExport = new AbortController();
     const openNativeExporter = async () => {
       if (input.runtimeLogSecretValues?.length) {
         const registry = createRunSecretRedactionRegistry(db);
@@ -498,12 +508,14 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         redactChunks: (chunk) => canonicalNativeRunLogRedactionForms(chunk, {
           redactIdentity: identityRedactor.redact, currentUser: currentUserRedactionOptions,
         }),
+        signal: nativeExport.signal,
       });
       return createNativeRunLogExporter({
         db,
         companyId: run.companyId,
         runId,
         afterCursor,
+        signal: nativeExport.signal,
         enqueue: (cursor, chunk) =>
           appendIdentityRedactedLog(
             "stdout",
@@ -515,35 +527,45 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       });
     };
     let nativeExporter: ReturnType<typeof openNativeExporter> | undefined;
-    let nativeExporterRetryAt = Infinity;
-    let nativeExporterRetryMs = NATIVE_LOG_RETRY_MS;
+    let nativeExporterFailures = 0;
+    let nativeExporterFailedAt: number | undefined;
     // Fork: one failure must not end the log for the rest of the run. The exporter opened later first writes the events that
     // the log lacks, from their committed rows.
-    const getNativeExporter = (retryNow = false) => {
-      if (nativeExporter && !(nativeExporterRetryAt < Infinity && (retryNow || Date.now() >= nativeExporterRetryAt)))
-        return nativeExporter;
-      nativeExporterRetryAt = Infinity;
+    const getNativeExporter = (atRunEnd = false) => {
+      const tryAgain = nativeExporterFailedAt !== undefined && (atRunEnd || (nativeExporterFailures <= NATIVE_LOG_RETRIES &&
+        Date.now() >= nativeExporterFailedAt + NATIVE_LOG_RETRY_MS * 2 ** (nativeExporterFailures - 1)));
+      if (nativeExporter && !tryAgain) return nativeExporter;
+      nativeExporterFailedAt = undefined;
       const opening = nativeExporter = openNativeExporter();
       opening.catch(() => {
-        nativeExporterRetryAt = Date.now() + nativeExporterRetryMs;
-        nativeExporterRetryMs = Math.min(nativeExporterRetryMs * 2, MAX_NATIVE_LOG_RETRY_MS);
+        nativeExporterFailures++;
+        nativeExporterFailedAt = Date.now();
       });
       return opening;
     };
+    let lastLoggedEvent: number | undefined;
     completeNativeLog = async () => {
       if (writer.store !== "s3_segments" || (run.runtimeMode !== "native" && !nativeExporter)) return true;
       let timer: NodeJS.Timeout | undefined;
       // Compares the log's last event with the run's newest exportable row, and writes what is missing. The close that follows
       // waits for admitted bytes itself, and leaves the log open when a write failed.
-      const completing = getNativeExporter(true).then(exporter => exporter.recover());
+      const completing = getNativeExporter(true).then(async exporter => {
+        await exporter.recover();
+        return exporter.lastEvent();
+      });
       try {
-        await Promise.race([completing, new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error("native_run_log_completion_timeout")), NATIVE_LOG_COMPLETION_MS);
+        lastLoggedEvent = await Promise.race([completing, new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            const late = new Error("native_run_log_completion_timeout");
+            nativeExport.abort(late);
+            reject(late);
+          }, NATIVE_LOG_COMPLETION_MS);
         })]);
         return true;
       } catch (err) {
         completing.catch(() => undefined);
-        logger.warn({ err, runId }, "Run log persistence is incomplete: the log lacks committed events at the run's end and stays open");
+        logger.warn({ failure: runLogFailureCode(err), runId },
+          "Run log persistence is incomplete: the log lacks committed events at the run's end and stays open");
         await appendRunEvent(currentRun, {
           eventType: "lifecycle",
           stream: "system",
@@ -556,6 +578,24 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         clearTimeout(timer);
       }
     };
+    reopenShortNativeLog = async () => {
+      if (lastLoggedEvent === undefined) return;
+      await db.update(heartbeatRuns).set({
+        logBytes: null, logSha256: null,
+        // A reference to the closed log's end cannot be read without its size, so the row gets the text itself.
+        ...(excerptAttemptId ? { stdoutExcerpt: storedExcerpt(stdoutExcerpt), stderrExcerpt: storedExcerpt(stderrExcerpt), logExcerptRef: null } : {}),
+      }).where(and(
+        eq(heartbeatRuns.id, runId),
+        eq(heartbeatRuns.companyId, run.companyId),
+        eq(heartbeatRuns.logRef, writer.logRef),
+        isNotNull(heartbeatRuns.logBytes),
+        runLogContentNotDeletedSql,
+        exists(db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
+          .where(and(nativeRunLogSourceWhere(run.companyId, runId), gt(heartbeatRunEvents.seq, lastLoggedEvent)))),
+      )).catch((err: unknown) => {
+        logger.warn({ failure: runLogFailureCode(err), runId }, "Could not check a closed run log for a late event");
+      });
+    };
     if (handle.store === "s3_segments" && run.runtimeMode === "native") {
       const recovering = getNativeExporter().then(exporter => exporter.recover());
       if (input.deferNativeLogRecovery) deferredLogRecovery = recovering.catch(reportRecordingFailure);
@@ -566,7 +606,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     // ordinary legacy output.
     const onPersistedNativeLog = handle.store === "s3_segments"
       ? (cursor: number, chunk: string) =>
-          getNativeExporter().then((exporter) => exporter.record(cursor, chunk)).catch(reportRecordingFailure)
+          getNativeExporter().then((exporter) => exporter.record(cursor, chunk)).catch(async (err: unknown) => {
+            await reportRecordingFailure(err);
+            // The event can have been committed while the log closed, or after it.
+            await reopenShortNativeLog();
+          })
       : undefined;
     const onAdapterMeta = async (meta: AdapterInvocationMeta) => {
       meta = identityRedactor.redact(meta);
@@ -683,6 +727,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     };
   }
 
+  // Redact again on read: a secret registered after a chunk was appended
+  // (a tool's result) is hidden before the excerpt is persisted.
+  const storedExcerpt = (excerpt: string) =>
+    runOutputWithheld.has(identityRedactor) ? WITHHELD_RUN_OUTPUT : identityRedactor.redact(excerpt);
+
   return {
     begin,
     get handle() {
@@ -699,6 +748,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
      * and digest are then null in the run's row, and the next read of the ended run writes the rest (readRecoverableRunLog).
      */
     completeNativeLog: () => completeNativeLog(),
+    /**
+     * Fork: call after the run's row got the closed log's size. If an event was committed since the log was completed, the row gives
+     * the size up again, so that the next read of the log adds the event.
+     */
+    reopenShortNativeLog: () => reopenShortNativeLog(),
     // A preparation retry opens a new writer, even on the same run. Drain this attempt before
     // releasing its authority. A refused hand-back can still enter failRun; don't close twice.
     async closeDeferredAttempt(store: Pick<RunLogStore, "finalize">) {
@@ -713,13 +767,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       await flushOutputProgress({ force: true });
     },
     // Finalization awaits I/O and can receive more output before persisting excerpts.
-    // Redact again on read: a secret registered after a chunk was appended
-    // (a tool's result) is hidden before the excerpt is persisted.
     get stdoutExcerpt() {
-      return runOutputWithheld.has(identityRedactor) ? WITHHELD_RUN_OUTPUT : identityRedactor.redact(stdoutExcerpt);
+      return storedExcerpt(stdoutExcerpt);
     },
     get stderrExcerpt() {
-      return runOutputWithheld.has(identityRedactor) ? WITHHELD_RUN_OUTPUT : identityRedactor.redact(stderrExcerpt);
+      return storedExcerpt(stderrExcerpt);
     },
   };
 }

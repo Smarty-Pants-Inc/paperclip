@@ -115,6 +115,23 @@ function matchesPublishedEvent(source: unknown, published: unknown) {
   return nativeSha256(published) === nativeSha256(matchPublishedImageOmissions(source, published));
 }
 
+/** Fork: JSON text can hold a number that reads as Infinity, and the canonical form writes that like null. Such a record is no proof. */
+function isComparableObject(value: unknown): value is Record<string, unknown> {
+  const finite = (part: unknown): boolean => typeof part === "number" ? Number.isFinite(part)
+    : !part || typeof part !== "object" || Object.values(part).every(finite);
+  return !!value && typeof value === "object" && !Array.isArray(value) && finite(value);
+}
+
+/**
+ * Fork: all that a failure of a run's log may say in a server log or to an operator. The text of a database or storage error can
+ * hold row contents or a signed address.
+ */
+export function runLogFailureCode(error: unknown): string {
+  const { name, code, message } = Object(error) as { name?: unknown; code?: unknown; message?: unknown };
+  if (typeof message === "string" && /^[a-z][a-z0-9_]{1,100}$/.test(message)) return message;
+  return [name, code].filter(part => typeof part === "string" && /^\w{1,60}$/.test(part)).join(":") || "unknown";
+}
+
 /** Recover a compactor omission contained within one source-backed JSON string.
  * Retained properties may have any order: JSONB does not retain writer ordering.
  * Reconstruct the complete envelope, prove the exact compactor output, and then
@@ -217,20 +234,16 @@ export function createNativeRunLogCoverageVerifier(
       envelope = restored;
     }
     if (envelope?.type !== "paperclip.prp.event") return;
-    let event: PrpEvent;
-    if (options?.redactChunks) {
-      // Fork: redaction can lengthen a string past the event schema's limit, so a saved record need not pass the schema. The
-      // comparison below, of the complete record with its redacted source event, is the proof.
-      if (!envelope.event || typeof envelope.event !== "object" || Array.isArray(envelope.event)) throw unproven();
+    let event: PrpEvent | undefined;
+    try {
+      const parsed = validatePrpEvent(envelope.event);
+      if (parsed.ok) event = parsed.event;
+    } catch { /* Decided below. */ }
+    if (!event) {
+      // Fork: redaction can lengthen a string past the event schema's limit. For such a record the comparison below, of the
+      // complete record with its redacted source event, is the proof.
+      if (!options?.redactChunks || !isComparableObject(envelope.event)) throw unproven();
       event = envelope.event as PrpEvent;
-    } else {
-      try {
-        const parsed = validatePrpEvent(envelope.event);
-        if (!parsed.ok) throw unproven();
-        event = parsed.event;
-      } catch {
-        throw unproven();
-      }
     }
     expected ??= await next();
     if (
@@ -396,6 +409,8 @@ export function createNativeRunLogExporter(input: {
   };
   return {
     recover: () => serialized(() => replay()),
+    /** Fork: the row number of the last event given to the log. */
+    lastEvent: () => cursor,
     async record(sourceCursor: number, chunk: string) {
       if (!Number.isSafeInteger(sourceCursor) || sourceCursor < 1)
         throw new Error("invalid_native_run_log_cursor");

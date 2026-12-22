@@ -178,24 +178,32 @@ generic stdout, stderr, and raw provider traces are not reconstructed from event
 rows. The control ACK and sparse checkpoint formats remain unchanged.
 
 The end of a native run compares the log's last event with the run's newest
-exportable row before it closes the log. Missing events are written first, within
-30 seconds. If that fails, the log stays open, its size and digest stay null in the
-run's row, and a `native_log_short_at_run_end` lifecycle event says so; the next
-read of the log completes it. A closed log whose size and digest match its row is
-therefore whole. While a run goes on, an export that failed is tried again at a
-later event, after one second at first and at most every five minutes.
+exportable row before it closes the log. Missing events are written first. That can
+add at most 30 seconds to the waits for storage that the end of a run already has.
+If it fails, the log stays open, its size and digest stay null in the run's row, and
+a `native_log_short_at_run_end` lifecycle event says so. A recovery that fails also
+leaves the log open. The next read of the log completes it. An event that commits
+while the log closes, or after it, takes the size and digest out of the row again,
+so the next read adds that event too. The run's row is the authority: a log is whole
+when the row has its size. A closed journal alone does not say that.
+
+While a run goes on, an export that failed to start is tried again at a later event.
+The wait is one second and doubles, for at most six tries, because each try can read
+the whole saved log.
 
 A saved record is proved by comparing the complete record with its redacted source
 row. It need not pass the event schema itself, because a redaction mark can be
 longer than the value it replaces.
 
-`node server/dist-runtime/repair-run-log.mjs RUN_ID...` is for ended runs whose log
-was closed short by an earlier release. It proves the saved events against their rows
-and prints how many are missing, without a change. With `--apply` it adds them at the
-end of the log and records the new size and digest. It never changes a stored byte
-or an event row, and refuses a log that it cannot prove. Run it with the server's own
-environment. It needs no restart: a server process reads a cached log head again when
-the run's row records a longer log.
+`node server/dist-runtime/repair-run-log.mjs --company COMPANY_ID RUN_ID...` is for
+ended runs whose log was closed short by an earlier release, or was left open. It
+proves the saved events against their rows and prints how many are missing. It then
+changes neither the log nor the run. With `--apply` it adds the missing events at the
+end of the log and records the new size and digest. It never changes a stored byte or
+an event row, and refuses a log that it cannot prove. It reads the log at most four
+times. If it stops halfway, run it again. Run it with the server's own environment.
+It needs no restart: a server process reads a cached log head again when the run's
+row records a longer log.
 
 Recovery runs before native execution reconnects. If the run settled before its
 archive finished, the normal log API, issue preview, or feedback reader can repair
