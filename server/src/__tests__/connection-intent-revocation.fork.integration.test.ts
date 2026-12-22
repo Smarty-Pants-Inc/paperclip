@@ -11,11 +11,12 @@ import {
   toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { createRuntimeToolsToken } from "../runtime-tools-token.js";
+import { buildPaperclipRuntimeMcpServers } from "../services/heartbeat/run-preparation.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
 describe("connection-intent tool grants on a company-wide install", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
-  const originalSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+  const originalSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET, originalApiUrl = process.env.PAPERCLIP_API_URL;
   const read = "read_notes";
   const write = "add_note";
   const entries: string[] = [];
@@ -39,11 +40,14 @@ describe("connection-intent tool grants on a company-wide install", () => {
   beforeAll(async () => {
     process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
     server = await startRunnerApiTestServer({ deploymentMode: "local_trusted" });
+    process.env.PAPERCLIP_API_URL = server.apiUrl;
     await new Promise<void>(resolve => notes.listen(0, "127.0.0.1", resolve));
   }, 120_000);
   afterAll(async () => {
     await new Promise<void>(resolve => notes.close(() => resolve()));
     await server?.close();
+    if (originalApiUrl === undefined) delete process.env.PAPERCLIP_API_URL;
+    else process.env.PAPERCLIP_API_URL = originalApiUrl;
     if (originalSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
     else process.env.PAPERCLIP_AGENT_JWT_SECRET = originalSecret;
   });
@@ -129,12 +133,29 @@ describe("connection-intent tool grants on a company-wide install", () => {
       const answer = await request("/api/tool-gateway/tools/call", { tool: tool.name, parameters: {} }, own);
       return { listed: names.includes(catalogEntryId), answer };
     };
+    // A real run's own MCP server: a gateway bound to the profile of what the run was assigned, and to nothing else.
+    const run = async () => {
+      const [mcp] = await buildPaperclipRuntimeMcpServers({
+        db, runId, agent: (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!,
+      });
+      if (!mcp) return null;
+      const send = async (method: string, params: Record<string, unknown>) => (await request(new URL(mcp.url).pathname,
+        { jsonrpc: "2.0", id: 1, method, params }, { authorization: `Bearer ${mcp.token}` })).body;
+      const names = (await send("tools/list", {})).result.tools.map((entry: { name: string }) => entry.name) as string[];
+      return { names, call: (name: string) => send("tools/call", { name: names.find(own => own.endsWith(`:${name.replace("_", "-")}`)) ?? name, arguments: {} }) };
+    };
     const archive = () => request(`/api/tool-profiles/${profileId}`, { status: "archived" }, {}, "PATCH");
     const disable = () => request(`/api/tool-profiles/${profileId}`, { status: "disabled" }, {}, "PATCH");
     const unbind = () => request(`/api/companies/${companyId}/tools/profiles/${profileId}/unbind`, { targetType: "agent", targetId: agentId });
     const remove = () => request(`/api/tool-profiles/${profileId}`, { force: true }, {}, "DELETE");
+    const exclude = async () => {
+      const [entry] = await db.select().from(toolProfileEntries).where(and(
+        eq(toolProfileEntries.profileId, profileId), eq(toolProfileEntries.catalogEntryId, catalogEntryId),
+      ));
+      return request(`/api/tool-profile-entries/${entry!.id}`, { effect: "exclude" }, {}, "PATCH");
+    };
     const revoke = () => request(`/api/tool-connections/${connectionId}/grants/${grantId}`, undefined, {}, "DELETE");
-    return { companyId, connectionId, agentId, catalogEntryId, profileId, grantId, policies, granted, call, askFirstEntryId, callAskFirst, fresh, archive, disable, unbind, remove, revoke };
+    return { companyId, connectionId, agentId, catalogEntryId, profileId, grantId, policies, granted, call, askFirstEntryId, callAskFirst, fresh, run, archive, disable, unbind, remove, exclude, revoke };
   }
 
   for (const action of ["archive", "disable", "unbind", "remove"] as const) {
@@ -210,13 +231,8 @@ describe("connection-intent tool grants on a company-wide install", () => {
   for (const way of ["unbind", "disabled", "archived", "exclude"] as const) {
     it(`neither lists nor completes the tool in a fresh session after ${way}`, async () => {
       const f = await fixture();
-      if (way === "unbind") expect(await f.unbind()).toMatchObject({ status: 200 });
-      else if (way === "exclude") {
-        const [entry] = await server.db.select().from(toolProfileEntries).where(and(
-          eq(toolProfileEntries.profileId, f.profileId), eq(toolProfileEntries.catalogEntryId, f.catalogEntryId),
-        ));
-        expect(await request(`/api/tool-profile-entries/${entry!.id}`, { effect: "exclude" }, {}, "PATCH")).toMatchObject({ status: 200 });
-      } else expect(await request(`/api/tool-profiles/${f.profileId}`, { status: way }, {}, "PATCH")).toMatchObject({ status: 200 });
+      if (way === "unbind" || way === "exclude") expect(await f[way]()).toMatchObject({ status: 200 });
+      else expect(await request(`/api/tool-profiles/${f.profileId}`, { status: way }, {}, "PATCH")).toMatchObject({ status: 200 });
       const before = reads;
       const after = await f.fresh();
       expect.soft(after.listed).toBe(false);
@@ -224,6 +240,40 @@ describe("connection-intent tool grants on a company-wide install", () => {
       expect.soft(reads).toBe(before);
     });
   }
+
+  // A real run is bound to a gateway that serves only the run's own assignment profile, never the grant's profile.
+  it("lists and completes in a run's own gateway while the grant stands", async () => {
+    const run = (await (await fixture()).run())!;
+    expect(run.names).toContainEqual(expect.stringMatching(/:read-notes$/));
+    const before = reads;
+    expect(await run.call(read)).toMatchObject({ result: { isError: false } });
+    expect(reads).toBe(before + 1);
+  });
+
+  for (const way of ["archive", "disable", "unbind", "remove", "exclude"] as const) {
+    it(`refuses the run's own gateway after ${way}, and offers the tool to no later run`, async () => {
+      const f = await fixture();
+      const run = (await f.run())!;
+      expect(await run.call(read)).toMatchObject({ result: { isError: false } });
+      expect(await f[way]()).toMatchObject({ status: 200 });
+      const before = reads;
+      expect((await run.call(read)).error).toBeDefined();
+      const next = await f.run();
+      expect(next?.names.some(name => name.endsWith(":read-notes")) ?? false).toBe(false);
+      expect(reads).toBe(before);
+    });
+  }
+
+  it("leaves another company's grant alone, whichever way a grant is ended", async () => {
+    const other = await fixture();
+    for (const way of ["archive", "disable", "unbind", "remove", "exclude", "revoke"] as const) {
+      const f = await fixture();
+      expect(await f[way]()).toMatchObject({ status: 200 });
+      expect((await f.policies()).filter(row => row.policyType === "allow")).toEqual([]);
+      expect(await other.policies()).toEqual(other.granted);
+      expect(await other.call()).toMatchObject({ status: 200, body: { status: "completed" } });
+    }
+  });
 
   it("keeps the grant when only an unrelated binding is removed", async () => {
     const f = await fixture();
@@ -273,10 +323,7 @@ describe("connection-intent tool grants on a company-wide install", () => {
 
   it("only retires the affected tool when an include becomes an exclude", async () => {
     const f = await fixture();
-    const [entry] = await server.db.select().from(toolProfileEntries).where(and(
-      eq(toolProfileEntries.profileId, f.profileId), eq(toolProfileEntries.catalogEntryId, f.catalogEntryId),
-    ));
-    expect(await request(`/api/tool-profile-entries/${entry!.id}`, { effect: "exclude" }, {}, "PATCH")).toMatchObject({ status: 200 });
+    expect(await f.exclude()).toMatchObject({ status: 200 });
     expect(await f.call()).toMatchObject({ status: 403, body: { reasonCode: "low_trust_default_deny" } });
     expect(await f.policies()).toEqual(f.granted.filter(row => row.policyType === "require_approval"));
   });

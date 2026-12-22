@@ -772,7 +772,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       const profile = await getProfileRow(profileId, undefined, tx);
       await assertProfileEntryInputs(tx, profile.companyId, [input]);
       await lockProfileEntryReferences(tx, profile.companyId, [input]);
-      const [locked] = await tx.select().from(toolProfiles).where(eq(toolProfiles.id, profile.id)).for("no key update"); // Fork: sync exclusions against the locked grant.
+      const [locked] = await tx.select().from(toolProfiles).where(and(eq(toolProfiles.companyId, profile.companyId), eq(toolProfiles.id, profile.id))).for("no key update"); // Fork: sync exclusions against the locked grant.
       const [row] = await db
         .insert(toolProfileEntries)
         .values({
@@ -828,7 +828,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
       };
       await assertProfileEntryInputs(tx, existing.companyId, [next]);
       await lockProfileEntryReferences(tx, existing.companyId, [next]);
-      const [profile] = await tx.select().from(toolProfiles).where(eq(toolProfiles.id, existing.profileId)).for("no key update"); // Fork: use the locked grant for cleanup.
+      const [profile] = await tx.select().from(toolProfiles).where(and(eq(toolProfiles.companyId, existing.companyId), eq(toolProfiles.id, existing.profileId))).for("no key update"); // Fork: use the locked grant for cleanup.
       const [row] = await db
         .update(toolProfileEntries)
         .set({
