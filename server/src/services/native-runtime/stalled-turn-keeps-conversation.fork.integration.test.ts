@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
+import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issueComments,
   issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, processAlive, realProcessIt,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
@@ -16,12 +17,15 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { instanceSettingsRoutes } from "../../routes/instance-settings.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { heartbeatService } from "../heartbeat.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
 import { readProcessStartedAt } from "../hot-restart.js";
-import { detachNativeSessionsForRestart, scopedRunnerdStateRoot, verifyStoppedNativeSessionForAutomaticReplacement } from "./native-session-executor.js";
+import { detachNativeSessionsForRestart, restoreRemoteSuspendedRunnerCheckpoint, scopedRunnerdStateRoot, verifyStoppedNativeSessionForAutomaticReplacement } from "./native-session-executor.js";
 import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRegistration } from "./native-runner-checkpoint.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { reconcileSafeNativeReplacements } from "./native-safe-replacement.js";
@@ -213,8 +217,11 @@ child.on('exit', code => process.exit(code ?? 0));
     });
     app.use("/api", agentRoutes(db));
     app.use("/api", instanceSettingsRoutes(db));
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
     app.use(errorHandler);
     const stop = (runId: string, userId: string) => request(app).post(`/api/heartbeat-runs/${runId}/cancel`).set("x-person", userId).send({})
+      .then(response => response);
+    const move = (userId: string, status: string) => request(app).patch(`/api/issues/${issueId}`).set("x-person", userId).send({ status })
       .then(response => response);
     const setting = (patch: Record<string, boolean>) => request(app).patch("/api/instance/settings/experimental").set("x-person", avery).send(patch)
       .then(response => response);
@@ -234,6 +241,26 @@ child.on('exit', code => process.exit(code ?? 0));
         contextSnapshot: { issueId, taskId: issueId, commentId: written!.id, wakeCommentId: written!.id, source: "issue.comment",
           wakeReason: "issue_commented" } });
       return written!;
+    }
+    /** The same message through the comment route itself, on a server that only serves pages: another process runs the
+     * agents. The route saves the message, moves the task and admits its run; it starts none. */
+    async function commentOnPage(userId: string, body: string) {
+      const role = { PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: "api" };
+      const before = Object.fromEntries(Object.keys(role).map(key => [key, process.env[key]]));
+      Object.assign(process.env, role);
+      closeProcessRunAdmission(); // As such a server does when it starts (index.ts).
+      try {
+        const response = await request(app).post(`/api/issues/${issueId}/comments`).set("x-person", userId).send({ body });
+        expect(response.status, JSON.stringify(response.body)).toBe(201);
+        await waitForCondition("the message's wake is saved", async () => (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}::text like ${`%${response.body.id}%`}`))).length > 0, 20_000);
+        // After it saved the wake, the route's own service looks once for a run to start. It must still be the page's then.
+        await new Promise(done => setTimeout(done, 1_500));
+        return response.body as { id: string };
+      } finally {
+        resetProcessRunAdmissionForTests();
+        for (const [key, value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
     }
     /** Another agent's comment on the task, with the wake that the comment route gives the assignee. */
     async function agentComment(body: string) {
@@ -366,7 +393,7 @@ child.on('exit', code => process.exit(code ?? 0));
     tasks.push({ close });
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, first: first!, drain, runs, read,
       /** The provider's own conversation, as the task's first run saved it. */
-      thread: (first?.runnerProfileJson?.sessionCheckpoint as { sessionId: string } | undefined)?.sessionId, issue, eventsOf, comment, stop, hold, opened,
+      thread: (first?.runnerProfileJson?.sessionCheckpoint as { sessionId: string } | undefined)?.sessionId, issue, eventsOf, comment, commentOnPage, move, stop, hold, opened,
       openTurn, quiet, workers, agentComment, stateDirectories, serverGoes, serverComes, setting, delivered, tool, toolEvents, say, endTurn, newSessionLine, working, handBack: (ids: string[]) => writeFile(returned, JSON.stringify(ids)),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
@@ -729,6 +756,68 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.runs()).toHaveLength(3);
   });
 
+  scenario("the page's own comment route leaves the hold to the message's run, also while the system still saves the stopped run's files", async () => {
+    const t = await task();
+    const { run } = await heldTask(t);
+    // Written, not lived: the system's save of the files of a run whose box is kept. It is a second record of the same run.
+    await t.db.insert(issueRecoveryActions).values({ companyId: t.companyId, sourceIssueId: t.issueId, kind: "active_run_watchdog", ownerType: "system",
+      returnOwnerAgentId: t.agentId, cause: "native_continuation_requires_reconciliation", fingerprint: `native-workspace:${run}`, status: "resolved",
+      outcome: "blocked", resolvedAt: new Date(), nextAction: "Paperclip saves the files of this run.",
+      evidence: { runId: run, automaticRecovery: { policy: "preserve_without_replay_v1", runId: run, replay: "blocked" } } });
+    await t.hold();
+    const message = await t.commentOnPage(t.avery, "Please go on.");
+    t.working.push(t.drain());
+    const next = await t.opened("the message's run has an open turn");
+    await expectSameConversation(t, next);
+    expect(await t.delivered(message.id)).toEqual([next]);
+    expect(await t.db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId),
+      eq(issueRecoveryActions.cause, "stalled_conversation_kept")))).toMatchObject([{ status: "resolved", outcome: "restored" }]);
+    expect(await t.runs()).toHaveLength(3);
+  });
+
+  scenario("a person who moves the held task themselves, with no message, still ends the hold", async () => {
+    const t = await task();
+    await heldTask(t);
+    expect((await t.move(t.avery, "todo")).status).toBe(200);
+    expect(await activeHolds(t)).toEqual([]);
+  });
+
+  scenario("the box of a stalled run is opened again for the run that goes on, on the proof of its stop and on nothing less", async () => {
+    const t = await task();
+    const { run } = await heldTask(t);
+    const [environment] = await t.db.insert(environments).values({ name: `Box ${run}`, driver: "sandbox" }).returning();
+    const remoteCwd = `/home/user/.paperclip-workspaces/${randomUUID()}`;
+    const [lease] = await t.db.insert(environmentLeases).values({ companyId: t.companyId, environmentId: environment!.id, issueId: t.issueId,
+      heartbeatRunId: run, status: "released", provider: "box", providerLeaseId: "kept-box", metadata: { remoteCwd } }).returning();
+    // The next run's own way in: the server writes the saved commands of the stopped run back, then reads the Runner's state in the box.
+    const previous = (await t.read(run)).runnerProfileJson!.nativeExecutionInput as unknown as NativeExecutionInput;
+    const state = await readFile(join(t.stateDirectories.get(run)!, "runner", "runner-state.json"));
+    const enter = async (box = "kept-box") => {
+      const root = join(tmpdir(), t.companyId, randomUUID());
+      (await loadNativeRunnerCheckpoint(t.db, previous.binding))!.restoreSessionDirectory(root);
+      await rm(join(root, "runner"), { recursive: true, force: true });
+      await restoreRemoteSuspendedRunnerCheckpoint({ db: t.db, execution: { ...previous, binding: { ...previous.binding, runId: randomUUID() } },
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", providerKey: "box", environmentId: environment!.id, leaseId: lease!.id, remoteCwd,
+          runner: { execute: async () => ({ exitCode: 0, timedOut: false, stderr: "", stdout: state.toString("base64") }) },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: box } } as never }, root);
+      return JSON.parse(await readFile(join(root, "plugin-runner-state.json"), "utf8")) as Record<string, unknown>;
+    };
+    expect(await enter()).toMatchObject({ runId: run, lifecycle: "suspended" });
+    const refused = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+    await expect(enter("another-box")).rejects.toThrow(refused);
+    const settlement = (await t.read(run)).resultJson!.stallTurnStop as { settlement: object };
+    for (const change of [sql`jsonb_set(${heartbeatRuns.resultJson}, '{stallTurnStop,settlement,settled}', 'false')`,
+      sql`${heartbeatRuns.resultJson} #- '{stallTurnStop,settlement}'`]) {
+      await t.db.update(heartbeatRuns).set({ resultJson: change }).where(eq(heartbeatRuns.id, run));
+      await expect(enter()).rejects.toThrow(refused);
+      await t.db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{stallTurnStop,settlement}', ${JSON.stringify(settlement.settlement)}::jsonb)` })
+        .where(eq(heartbeatRuns.id, run));
+    }
+    await t.db.update(nativeRunFinalizations).set({ leaseOwner: "a controller", leaseExpiresAt: sql`now() - interval '1 minute'` })
+      .where(eq(nativeRunFinalizations.runId, run));
+    await expect(enter()).rejects.toThrow(refused);
+  });
+
   /** Every record of the conversation of these runs (all runs so far): their rows and events, what the Runner's controller
    * and the backup saved for them, and the files in the session's own state directory. */
   async function conversationRecords(t: Task, only?: string[]) {
@@ -1070,6 +1159,28 @@ child.on('exit', code => process.exit(code ?? 0));
     expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
     expect(await activeHolds(t)).toEqual([]);
     expect(await t.runs()).toHaveLength(3);
+  });
+
+  scenario("a message that comes while nothing says yet how the stop ended is looked at again when the stop's time is over", async () => {
+    const t = await task();
+    const { run } = await heldTask(t);
+    // Written, not lived: the server went a moment after the cancellation.
+    await t.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} #- '{stallTurnStop,settlement}'`, finishedAt: sql`now()` })
+      .where(eq(heartbeatRuns.id, run));
+    await t.db.update(issueRecoveryActions).set({ cause: "stalled_stop_unsettled", evidence: sql`${issueRecoveryActions.evidence} - 'stalledConversation'` })
+      .where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    const message = await t.commentOnPage(t.avery, "Please go on.");
+    const saved = and(eq(agentWakeupRequests.companyId, t.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      sql`${agentWakeupRequests.payload}::text like ${`%${message.id}%`}`);
+    const [wake] = await t.db.select().from(agentWakeupRequests).where(saved);
+    expect(wake?.payload).toMatchObject({ executionWait: { reason: "execution_settling" } });
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_stop_unsettled" }]);
+    // Its one check, half a minute after it was saved, comes too early. Nothing else happens on the task that could wake it.
+    await t.db.update(agentWakeupRequests).set({ updatedAt: sql`now() - interval '31 seconds'` }).where(saved);
+    const again: number[] = [];
+    await t.heartbeat.resumeExecutionWaitComments({ companyId: t.companyId, requestId: wake!.id, onDeferredDeadline: at => again.push(at) });
+    expect(again).toEqual([(await t.read(run)).finishedAt!.getTime() + 3 * 60_000]);
+    expect(await t.runs()).toHaveLength(2);
   });
 
   scenario("a message from someone else that was steered into the stalled turn does not make the conversation theirs", async () => {

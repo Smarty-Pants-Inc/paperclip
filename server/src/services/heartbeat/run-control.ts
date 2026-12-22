@@ -1,4 +1,4 @@
-import { RUN_STALLED_CODE } from "../native-runtime/kept-restart-source.fork.js";
+import { RUN_STALLED_CODE, stalledStopOverBy } from "../native-runtime/kept-restart-source.fork.js";
 import { settleStalledHold } from "../stalled-turn.fork.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
@@ -1663,6 +1663,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (!sourceId || !isUuidLike(sourceId)) continue;
       const run = await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;
+      // Fork: a server that went during a stalled run's stop leaves no event behind that wakes this message.
+      const stopOverBy = stalledStopOverBy(run);
+      if (stopOverBy !== null && stopOverBy > Date.now()) scope.onDeferredDeadline?.(stopOverBy);
       if (canContinueCancelledRun(run)) {
         await resumeSavedComments(wake.companyId, wake.id).catch(err => {
           scope.onError?.(err);

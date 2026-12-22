@@ -141,12 +141,27 @@ export async function keepStalledConversation(tx: Pick<Db, "select" | "update">,
 }
 const STALL_HOLD_DELIVERY = "stall_hold_message";
 
-/** A stalled run's stop is still under way: whether its conversation can go on is not decided yet, so a message waits. The
- * bound is above every wait of that stop, for a server that went in between. */
-export function stalledStopUnderWay(run: { status: string; errorCode: string | null; finishedAt: Date | null; resultJson: Record<string, unknown> | null }, hold: Record<string, unknown>) {
-  return stoppedAsStalled(run) && !hold.stalledConversation && record(record(run.resultJson?.stallTurnStop).settlement).settled !== false
-    && run.finishedAt !== null && Date.now() - run.finishedAt.getTime() < 3 * 60_000;
+type StoppedRun = { status: string; errorCode: string | null; finishedAt: Date | null; resultJson: Record<string, unknown> | null };
+/** When a stalled run's stop is over in any case: above every wait of that stop, for a server that went in between. Null
+ * for any other run, and once the run says how its stop ended. */
+export function stalledStopOverBy(run: StoppedRun): number | null {
+  return stoppedAsStalled(run) && run.finishedAt !== null && !record(run.resultJson?.stallTurnStop).settlement ? run.finishedAt.getTime() + STALLED_STOP_BOUND_MS : null;
 }
+const STALLED_STOP_BOUND_MS = 3 * 60_000;
+
+/** A stalled run's stop is still under way: whether its conversation can go on is not decided yet, so a message waits. Until
+ * the run says how its stop ended, that holds for each record of the run. A proven stop then still has its point to pin,
+ * on its own hold: any other record of the run, such as the save of its files, has no part in that. */
+export function stalledStopUnderWay(run: StoppedRun, action: { cause: string; evidence: Record<string, unknown> }) {
+  const pinning = stoppedAsStalled(run) && (STALL_HOLD_CAUSES as readonly string[]).includes(action.cause) && !action.evidence.stalledConversation
+    && record(record(run.resultJson?.stallTurnStop).settlement).settled === true && run.finishedAt !== null
+    ? run.finishedAt.getTime() + STALLED_STOP_BOUND_MS : null;
+  return (stalledStopOverBy(run) ?? pinning ?? 0) > Date.now();
+}
+
+/** A stalled run whose stop is proven: the Runner settled its shutdown, or the provider itself ended the turn. */
+export const stalledStopProven = (run: Pick<StoppedRun, "status" | "errorCode" | "resultJson">) =>
+  stoppedAsStalled(run) && record(record(run.resultJson?.stallTurnStop).settlement).settled === true;
 
 /** Whether this message was admitted to go on in the conversation of the stalled run before it. */
 export async function stalledConversationKeptFor(db: Pick<Db, "select">, input: { companyId: string; runId: string; userId: string; commentId: string }) {

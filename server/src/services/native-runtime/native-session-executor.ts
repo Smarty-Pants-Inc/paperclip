@@ -10691,7 +10691,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     }
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
-    stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower";
+    // Fork: so is a stalled run, whose Runner was ended.
+    stoppedFollowerOwner = ["stopped_follower", "refused_turn_follower", "stalled_stop"].includes(retained.admittedBy);
     state = await readRemoteRunnerState({ runner: target.runner,
       stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
   }

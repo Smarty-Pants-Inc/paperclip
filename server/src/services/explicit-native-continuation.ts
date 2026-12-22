@@ -470,7 +470,7 @@ export async function admitExplicitNativeContinuation(input: {
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
     if (adapterExecutionControls.has(run.id)
       // Fork: a stalled run's hold does not say yet whether its conversation goes on.
-      || stalledStopUnderWay(run, action.evidence)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
+      || stalledStopUnderWay(run, action)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
     // Fork: a server that went during such a stop left the run's coordinator open, and nothing else closes it. Past that
     // stop's bound no controller comes back for it: a preview does not wait for it, and the committing call closes it.
     const stalledStopOver = run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE;
