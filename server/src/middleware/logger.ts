@@ -1,5 +1,6 @@
 import pino from "pino";
 import { newPrivateRootsDisabled } from "../services/new-private-root.js";
+import { postgresErrorCode } from "../services/transient-lock-contention.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
@@ -77,7 +78,22 @@ function prettyTransport() {
 // unchanged: its message, stack, causes and every own enumerable field. That
 // serializer is not bounded.
 // Read pino's serializer when an error is logged, not when this module loads.
-const errorSerializer = boundedErrorSerializer((error: unknown) => pino.stdSerializers.err(error as Error));
+// With tasks.privacy set, a database error is logged without its words: it quotes the values of the failed statement, such
+// as a task's title, and work after a request (a run's summary of its task) logs it too.
+const errorSerializer = boundedErrorSerializer((error: unknown) => {
+  if (!isDatabaseError(error) || !newPrivateRootsDisabled()) return pino.stdSerializers.err(error as Error);
+  const { name, ...rest } = contentFreeErrorCause(error);
+  return { type: name, message: "Database request failed", ...rest };
+});
+
+function isDatabaseError(error: unknown): boolean {
+  for (let value = error, depth = 0; value && typeof value === "object" && depth < 4; depth += 1) {
+    const { name, message, cause } = value as { name?: unknown; message?: unknown; cause?: unknown };
+    if (name === "PostgresError" || (typeof message === "string" && message.includes("Failed query:"))) return true;
+    value = cause;
+  }
+  return false;
+}
 
 export const logger = isProduction
   ? pino({
@@ -151,10 +167,11 @@ function contentFreeErrorCause(error: unknown): { name: string; code?: string | 
   if (!error || typeof error !== "object") return { name: "Error" };
   const record = error as { name?: unknown; message?: unknown; code?: unknown; stack?: unknown };
   const name = typeof record.name === "string" && record.name ? record.name : "Error";
-  const code = typeof record.code === "string" || typeof record.code === "number" ? record.code : undefined;
+  const code = typeof record.code === "string" || typeof record.code === "number" ? record.code
+    : newPrivateRootsDisabled() ? postgresErrorCode(error) ?? undefined : undefined;
   // The frames come only from what follows the stack's exact "<name>: <message>" header. A message can span lines
   // (a database error quotes its bound parameters, such as a comment's text) and a line of it can even look like a
-  // frame, so a stack that does not start with that exact header keeps no frames at all. Causes are never read.
+  // frame, so a stack that does not start with that exact header keeps no frames at all. A cause gives only a database code.
   const message = typeof record.message === "string" ? record.message : "";
   const header = message ? `${name}: ${message}` : name;
   let frames = "";

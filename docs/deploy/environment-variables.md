@@ -256,8 +256,10 @@ Daytona snapshot for future leases.
   with a title, a description or a move; send any other edit without it. A plan
   that was half made when the key was set is finished by sending it again
   without the private marks and with no other change; the sub-tasks that exist
-  stay as they are. While the key is set, a failed request on these routes is
-  logged and reported without its text.
+  stay as they are. While the key is set, every accepted plan is saved whole or
+  not at all, and a failed request on these routes is logged and reported without
+  its text. The log also keeps only the type, code and stack frames of a database
+  error, except where a log line quotes the error in words of its own.
 
 Unknown keys are logged and ignored, so one list can be rolled across a fleet
 of mixed app versions, and retired keys (like `instance.heartbeats`, whose

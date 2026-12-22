@@ -109,6 +109,9 @@ describe("private work across concurrent requests and restarts", () => {
     await writeFile(join(home, "master.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
     database = await startEmbeddedPostgresTestDatabase("paperclip-private-races-");
     db = createDb(database.connectionString);
+    // How long a session waits before it looks for a deadlock: time for a case to close the circle, also on a slow machine.
+    await db.execute(sql`alter system set deadlock_timeout = '3s'`);
+    await db.execute(sql`select pg_reload_conf()`);
     port = await freePort();
     server = await startServerProcess(database.connectionString, home, port, undefined, { PAPERCLIP_MAX_CHILD_TASKS_PER_PARENT: "1" });
     owner = await signUp(server, "author", password);
@@ -157,15 +160,16 @@ describe("private work across concurrent requests and restarts", () => {
       return id;
     };
     for (const key of ["correction", "failure", "session", "agent", "outside", "original", "finished", "handover", ...Object.keys(planChanges), "foreign",
-      "watchdog", "chain", "after"]) {
+      "watchdog", "chain", "after", "plain-session", "plain-run", "plain-person", "plain-channel"]) {
       const status = key === "chain" || key === "after" ? "todo" : "backlog";
-      const drafts: Draft[] = [1, 2].map(n => ({ title: `${key} part ${n}`, status, ...privateMark }));
+      const drafts: Draft[] = [1, 2].map(n => ({ title: `${key} part ${n}`, status, ...(key.startsWith("plain") ? {} : privateMark) }));
+      if (key === "plain-channel") drafts[1]!.channel = "source/later";
       if (key === "failure") drafts.push({ title: "Final part", status: "backlog", ...privateMark, assigneeAgentId: other });
       if (key === "handover") Object.assign(drafts[1]!, { status: "in_progress", assigneeAgentId: messenger,
         executionPolicy: { monitor: { nextCheckAt: "2040-01-01T00:00:00.000Z" } } });
       if (key === "stage") drafts[0]!.executionPolicy = reviewBy(randomUUID());
       const p = await plan(`Prepare ${key}`, drafts, watched[key] ? await source(key) : undefined);
-      const first = await send(p, drafts, key === "agent" || key === "handover" ? agentSend : api);
+      const first = await send(p, drafts, ["agent", "handover", "plain-run", "plain-person"].includes(key) ? agentSend : api);
       ok(first, 422);
       expect((await claim(p))?.childIssueIds, `${key}: ${JSON.stringify(first.body)}`).toHaveLength(1);
       partial[key] = p;
@@ -202,6 +206,20 @@ describe("private work across concurrent requests and restarts", () => {
           (${gate.pid} = any(pg_blocking_pids(pid)) or ${waiting} = any(pg_blocking_pids(pid)))`)).length > 0);
     } finally { await gate.release(); }
     return Promise.all([a, b]);
+  }
+  /** Ends the server's transaction by a real deadlock: it waits for `lock`, and then this session asks for a table it holds. */
+  async function deadlocked(lock: SQL, table: string, start: () => Promise<Reply>) {
+    const { answer } = await db.transaction(async tx => {
+      const [session] = await tx.execute(sql`select pg_backend_pid() as pid`);
+      // This session never looks for a deadlock, so PostgreSQL ends the server's transaction.
+      await tx.execute(sql`set local deadlock_timeout = '1h'`);
+      await tx.execute(lock);
+      const answer = start();
+      await waitForBlocker(db, Number((session as { pid: number }).pid));
+      await tx.execute(sql`lock table ${sql.identifier(table)} in exclusive mode`);
+      return { answer };
+    });
+    return answer;
   }
   const opening = (id: string) => () => api("PATCH", `/projects/${id}`, publish);
   const work = (id: string) => advisory(`agent-work:${id}`);
@@ -468,6 +486,67 @@ describe("private work across concurrent requests and restarts", () => {
     ok(await api("PATCH", `/projects/${closed}`, { ...privateMark, description: "Our own words" }), 200);
     ok(await send(p, unmarked(p)), 200);
   }, 60_000);
+
+  it("N28 a deadlock logs its code and no text, in the request and in the work after a task's run", async () => {
+    const title = `text-${randomUUID()}`;
+    const path = `${companyPath()}/issues`;
+    const from = server.log.length;
+    const body = { title, description: `About ${title}`, projectId: closed, ...privateMark };
+    const refused = await deadlocked(row("projects", closed), "issues", () => api("POST", path, body));
+    expect(refused.status).toBe(500);
+    expect.soft((await requestLog(server, from, "POST", path, 500)).errorContext.code).toBe("40P01");
+    // The server writes a summary of the task when its run ends. End that write by a deadlock too.
+    // Only this task's summary waits for the case, not one that another task's run writes meanwhile.
+    await db.transaction(async tx => {
+      await tx.execute(sql.raw(`create function hold_summary() returns trigger language plpgsql as $$
+        begin
+          if position('${title}' in new.body) > 0 then perform pg_advisory_xact_lock(hashtextextended('${title}', 0)); end if;
+          return new;
+        end $$`));
+      await tx.execute(sql`create trigger hold_summary before insert on document_revisions for each row execute function hold_summary()`);
+    });
+    try {
+      const made = await deadlocked(advisory(title), "documents", () => api("POST", path, { ...body, status: "todo", assigneeAgentId: agent }));
+      const { id } = ok(made, 201);
+      const line = await server.readLog(from, text => text.includes("failed to refresh issue continuation summary") && text.includes(id));
+      console.info("Text in the summary's log line:", line.includes(title));
+      expect.soft(JSON.parse(line).err.code).toBe("40P01");
+      expect(server.log.slice(from).filter(text => text.includes(title)).length, "lines with the task's text").toBe(0);
+    } finally { await db.execute(sql`drop function hold_summary() cascade`); }
+  }, 60_000);
+
+  it("N29 a plan without a private mark is whole too, and one half made before the key is finished by anyone who may send it", async () => {
+    const fresh = await plan("Two steps", [{ title: "First step", status: "backlog" }, { title: "Second step", status: "backlog", projectId: closed }]);
+    expect((await deadlocked(row("projects", closed), "issues", () => send(fresh))).status).toBe(500);
+    console.info("Plan without a mark after a deadlock:", (await claim(fresh))?.status ?? "no claim", (await childrenOf(fresh)).length, "children");
+    expect.soft(await claim(fresh)).toBeUndefined();
+    expect.soft(await childrenOf(fresh)).toHaveLength(0);
+
+    const signedIn = await server.api(null, "POST", "/auth/sign-in/email", { email: owner.email, password });
+    ok(signedIn, 200);
+    const cookie = signedIn.setCookie.map(v => v.split(";")[0]).join("; ");
+    const session: Api = (...args) => server.api(cookie, ...args);
+    const half = partial["plain-session"]!;
+    const before = await claim(half);
+    ok(await send(half, half.children.map(c => ({ ...c, title: c.title + " changed" })), session), 409);
+    expect(await claim(half)).toEqual(before);
+    for (const [name, p, by] of [["a new sign-in, fresh", fresh, session], ["a new sign-in", half, session],
+      ["the agent's next run", partial["plain-run"]!, agentSend], ["a person, after an agent's run", partial["plain-person"]!, api]] as const) {
+      const first = (await claim(p))?.childIssueIds[0];
+      const result = await send(p, p.children, by);
+      console.info("Plan without a mark, sent again by", name, result.status);
+      expect.soft(result.status, `${name}: ${JSON.stringify(result.body)}`).toBe(200);
+      expect.soft(result.body.childIssueIds ?? [], name).toHaveLength(2);
+      if (first) expect.soft(result.body.childIssueIds?.[0], name).toBe(first);
+    }
+    // Its second child names a channel that is still to be made under a private one: make it, then send the same plan.
+    const filed = partial["plain-channel"]!;
+    ok(await send(filed, filed.children, session), 422);
+    await create("channels", { path: "source/later" });
+    const result = await send(filed, filed.children, session);
+    expect.soft(result.status, JSON.stringify(result.body)).toBe(200);
+    if (result.status === 200) expect((await read(result.body.childIssueIds[1])).visibility).toBe("private");
+  }, 90_000);
 
   // The agent waits on a local HTTP response so the session is opened against a live run.
   async function gatewayWrites(name: string, failure: string) {

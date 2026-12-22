@@ -11901,23 +11901,21 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!sourceIssue) throw notFound("Source issue not found");
 
-      // With tasks.privacy set, a plan that asks for a private child, or asked for one when it was claimed, is written whole:
-      // a refusal or any other failure leaves the plan as it was. Its locks come first, in the order one create takes them.
+      // With tasks.privacy set, a plan is written whole: a refusal or any other failure leaves it as it was, and one half made
+      // before can be finished by anyone who may send it. Its locks come first, in the order one create takes them.
       if (!data.inOneTransaction && newPrivateRootsDisabled()) {
-        const [claim] = await db.select({ drafts: issuePlanDecompositions.requestedChildren, made: issuePlanDecompositions.childIssueIds })
+        const [claim] = await db.select({ made: issuePlanDecompositions.childIssueIds })
           .from(issuePlanDecompositions).where(and(eq(issuePlanDecompositions.companyId, sourceIssue.companyId),
             eq(issuePlanDecompositions.sourceIssueId, sourceIssue.id),
             eq(issuePlanDecompositions.acceptedPlanRevisionId, data.acceptedPlanRevisionId)));
-        if ([...data.children, ...(claim?.drafts ?? [])].some((child) => child.visibility === "private")) {
-          const waiting = data.children.slice(normalizeIssuePlanDecompositionChildIds(claim?.made).length);
-          const agentIds = [...new Set(waiting.map((child) => child.assigneeAgentId).filter((id): id is string => Boolean(id)))].sort();
-          return db.transaction(async (tx) => {
-            await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, sourceIssue.companyId)).for("no key update");
-            for (const agentId of agentIds) await lockAgentWork(tx as unknown as Db, sourceIssue.companyId, agentId);
-            await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${sourceIssue.companyId}`}, 0))`);
-            return issueService(tx as unknown as Db).decomposeAcceptedPlan(sourceIssueId, { ...data, inOneTransaction: true });
-          });
-        }
+        const waiting = data.children.slice(normalizeIssuePlanDecompositionChildIds(claim?.made).length);
+        const agentIds = [...new Set(waiting.map((child) => child.assigneeAgentId).filter((id): id is string => Boolean(id)))].sort();
+        return db.transaction(async (tx) => {
+          await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, sourceIssue.companyId)).for("no key update");
+          for (const agentId of agentIds) await lockAgentWork(tx as unknown as Db, sourceIssue.companyId, agentId);
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${sourceIssue.companyId}`}, 0))`);
+          return issueService(tx as unknown as Db).decomposeAcceptedPlan(sourceIssueId, { ...data, inOneTransaction: true });
+        });
       }
 
       const requestFingerprint =
