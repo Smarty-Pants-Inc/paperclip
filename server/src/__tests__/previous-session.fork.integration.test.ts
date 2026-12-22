@@ -4,7 +4,7 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
-import { mkdir, mkdtemp, open, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +12,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { activityLog, agents, companyMemberships, createDb, instanceUserRoles, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, createDb, nativeHarnessBackups, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { waitForCondition } from "./helpers/native-restart.js";
@@ -147,6 +147,9 @@ createInterface({ input: process.stdin }).on('line', async line => {
       error: { code: 'provider_turn_lost_on_restore', recoverable: true, message: 'The previous Pi turn was lost when its process stopped.' } };
     send({ id, result: { thread: { id: threadId, sessionId: threadId,
       turns: [...(last && last.id !== turnId ? [last] : []), ...(turnId ? [{ id: turnId, status: 'inProgress' }] : [])] } } });
+  } else if (method === 'turn/steer') {
+    record({ kind: 'steer', threadId });
+    send({ id, result: { turnId } });
   } else if (method === 'turn/start') {
     turnId = randomUUID();
     writeFileSync(saved('turn'), JSON.stringify({ id: turnId, status: 'inProgress', items: [] }));
@@ -218,13 +221,19 @@ describe("previous session on a fresh native turn", () => {
   type Server = { child: ChildProcess; exited: Promise<void>; output: string[]; ready: boolean };
   let server: Server | undefined;
 
+  const running = new Set<Server>();
   async function start() {
+    const port = await freePort();
+    origin = "http://127.0.0.1:" + port;
+    env.PORT = String(port);
+    env.PAPERCLIP_PUBLIC_URL = origin;
     const child = spawn(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"), join(serverRoot, "src/index.ts")],
       { cwd: serverRoot, stdio: ["ignore", "pipe", "pipe"], env });
     const output: string[] = [];
     const exited = new Promise<void>(resolve => { child.once("exit", () => resolve()).once("error", () => resolve()); });
     // Owned from here on. A start that fails ends its server before the test goes on.
     const started: Server = server = { child, exited, output, ready: false };
+    running.add(started);
     let timer: NodeJS.Timeout | undefined;
     await new Promise<void>((resolve, reject) => {
       timer = setTimeout(() => reject(new Error("The server was not ready by the deadline")), READY_MS);
@@ -242,6 +251,7 @@ describe("previous session on a fresh native turn", () => {
   async function kill(target = server) {
     target?.child.kill("SIGKILL");
     await target?.exited;
+    if (target) running.delete(target);
     if (server === target) server = undefined;
   }
 
@@ -254,22 +264,20 @@ describe("previous session on a fresh native turn", () => {
     await writeFile(join(root, "provider"), standIn(root), { mode: 0o755 });
     const [port, runnerPort] = await Promise.all([freePort(), freePort()]);
     const certificate = await writeLoopbackSandboxPlugin(join(root, "plugin"), join(root, "boxes"), runnerPort);
-    // The Runner of the sandbox, on a port that is free here. Its next start fails when the file "port-taken" is there: it gets the
-    // port that the server already holds. Each start is counted.
+    // Each sandbox can use the same real loopback port, one run at a time. Record the
+    // pid before exec so the test can distinguish loss of the controller from loss of runnerd.
     execFileSync("cc", ["-x", "c", "-o", join(root, "runnerd"), "-"], { input: `#include <stdio.h>\n#include <string.h>\n#include <unistd.h>
       int main(int argc, char **argv) {
         for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--listen-port") == 0) {
-          int taken = unlink(${JSON.stringify(join(root, "port-taken"))}) == 0;
-          argv[i + 1] = taken ? "${port}" : "${runnerPort}";
-          FILE *starts = fopen(${JSON.stringify(join(root, "runner-starts"))}, "a");
-          if (!starts) return 126;
-          fputs(taken ? "port taken\\n" : "started\\n", starts);
-          fclose(starts);
+          argv[i + 1] = "${runnerPort}";
+          FILE *pid = fopen(${JSON.stringify(join(root, "runner-pid"))}, "w");
+          if (!pid) return 126;
+          fprintf(pid, "%d", getpid());
+          fclose(pid);
         }
         execv(${JSON.stringify(defaultCapabilityRunnerdBinary())}, argv);
         return 127;
       }` });
-    await writeFile(join(root, "runner-starts"), "");
     await writeFile(join(root, "master.key"), randomBytes(32).toString("base64"), { mode: 0o600 });
     // A sandbox's task directory is saved to object storage.
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
@@ -285,6 +293,7 @@ describe("previous session on a fresh native turn", () => {
     }), { mode: 0o600 });
     // The next server process gets the same secrets, home and port, as the same installation does.
     env = {
+      PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS: new URL(database.connectionString).host,
       PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: certificate, TMPDIR: process.env.TMPDIR, HOME: root, NODE_ENV: "test",
       PAPERCLIP_HOME: root, PAPERCLIP_CONFIG: join(root, "config.json"), PAPERCLIP_INSTANCE_ID: "previous-session",
       PAPERCLIP_RUNNER_STATE_DIR: join(root, "state"), CODEX_HOME: join(root, "codex"), OPENAI_API_KEY: "fixture-key",
@@ -302,7 +311,10 @@ describe("previous session on a fresh native turn", () => {
     await start();
     firstUser = await signUp("First");
     secondUser = await signUp("Second");
-    await db.insert(instanceUserRoles).values({ userId: firstUser.id, role: "instance_admin" }).onConflictDoNothing();
+    const bootstrap = execFileSync(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"),
+      join(serverRoot, "../packages/db/scripts/create-auth-bootstrap-invite.ts"), "--config", join(root, "config.json"), "--base-url", origin],
+      { encoding: "utf8", env });
+    await accept(bootstrap.split(/\s+/).find(part => part.startsWith("http"))!, firstUser);
     await api("PATCH", "/instance/settings/experimental", { enableNativeRunner: true });
     await api("POST", "/plugins/install", { packageName: join(root, "plugin"), isLocalPath: true });
   }, 300_000);
@@ -319,11 +331,11 @@ describe("previous session on a fresh native turn", () => {
       await rm(path);
       await waiting.close();
     }
-    await rm(join(root, "port-taken"), { force: true });
+
   });
 
   afterAll(async () => {
-    await kill();
+    for (const child of running) await kill(child);
     // A Runner outlives its server. Every one that is left has a sandbox of this file in its command.
     if (root) spawnSync("pkill", ["-KILL", "-f", root]);
     storage.server.closeAllConnections();
@@ -349,6 +361,12 @@ describe("previous session on a fresh native turn", () => {
     expect(response.status, method + " " + path).toBeLessThan(300);
     return response.json() as Promise<T>;
   }
+  async function accept(url: string, person: Person) {
+    const path = "/invites/" + new URL(url, origin).pathname.split("/").at(-1) + "/accept";
+    const response = await fetch(origin + "/api" + path, { method: "POST", headers: { cookie: person.cookie, origin, "content-type": "application/json" },
+      body: JSON.stringify({ requestType: "human" }) });
+    expect(response.ok, "accept invitation").toBe(true);
+  }
   const seen = async () => (await readFile(join(root, "provider.jsonl"), "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line) as ProviderRecord);
   const records = async (id: string) => {
     const own = (await seen()).filter(record => record.run === id);
@@ -368,9 +386,10 @@ describe("previous session on a fresh native turn", () => {
   }
 
 
-  async function company(provider: Provider | "legacy" = "pi_rpc") {
+  async function company(provider: Provider | "legacy" = "pi_rpc", chat = false) {
     const companyId = (await api("POST", "/companies", { name: "Bridge inspection" })).id;
-    await db.insert(companyMemberships).values({ companyId, principalId: secondUser.id, principalType: "user", status: "active", membershipRole: "member" });
+    const invite = await api<{ inviteUrl: string }>("POST", "/companies/" + companyId + "/invites", { allowedJoinTypes: "human", humanRole: "operator" });
+    await accept(invite.inviteUrl, secondUser);
     const environment = await api("POST", "/companies/" + companyId + "/environments", { name: "Inspection " + companyId, driver: "sandbox", config: { provider: "loopback" } });
     const native = (provider: Provider) => ({ adapterType: "paperclip_runner", defaultEnvironmentId: environment.id,
       adapterConfig: { provider, lifecycleMode: "per_turn", ...(provider === "codex" ? { model: "test-model" } : { model: "example/model", piRpcThinkingLevel: "low" }) } });
@@ -379,12 +398,17 @@ describe("previous session on a fresh native turn", () => {
     await writeFile(command, `#!${process.execPath}
 console.log(JSON.stringify({ role: "meta", type: "session.resume_hint", session_id: require("node:crypto").randomUUID() }));
 console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." }));\n`, { mode: 0o755 });
-    const agentId = randomUUID(), issueId = randomUUID();
-    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active",
-      ...(provider === "legacy" ? { adapterType: "kimi_local", adapterConfig: { command, cwd: root, engine: "cli" } } : native(provider)),
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } }, permissions: {} });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Inspect the bridge", status: "in_progress", priority: "medium",
-      assigneeAgentId: agentId, responsibleUserId: firstUser.id, createdByUserId: firstUser.id });
+    const agent = async (name: string) => {
+      const id = randomUUID();
+      await db.insert(agents).values({ id, companyId, name, role: "engineer", status: "active",
+        ...(provider === "legacy" ? { adapterType: "kimi_local", adapterConfig: { command, cwd: root, engine: "cli" } } : native(provider)),
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } }, permissions: {} });
+      return id;
+    };
+    const agentId = await agent("Worker");
+    const issueId = chat ? (await api("POST", "/companies/" + companyId + "/chats/" + agentId, {})).id
+      : (await api("POST", "/companies/" + companyId + "/issues", { title: "Inspect the bridge", status: "done", priority: "medium",
+        assigneeAgentId: agentId, workspaceSelection: { kind: "task_directory" } })).id;
     const runs = (issueId: string) => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId)))
       .orderBy(asc(heartbeatRuns.createdAt));
     const events = (runId: string, eventType: string) => db.select({ message: heartbeatRunEvents.message, payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
@@ -407,11 +431,15 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
         if (status === "succeeded" && row.holder === id) return false;
         return (await events(id, "lifecycle")).some(event => event.message === "task.run.measured" && event.payload?.outcome === status);
       }, STEP_MS);
+      if (row!.run.status !== "succeeded") console.info("ended", { status: row!.run.status, phase: row!.run.nativePhase, code: row!.run.errorCode,
+        disposition: await disposition(row!.run.id), reason: (row!.run.resultJson?.remoteRunnerRecovery as { reason?: string } | undefined)?.reason });
       expect(row!.run.status, row!.run.error ?? "run").toBe("succeeded");
+      const run = await api<{ status: string }>("GET", "/heartbeat-runs/" + row!.run.id);
+      expect(run.status).toBe("succeeded");
       return row!.run;
     }
 
-    const comment = (body: string, person = firstUser) => api("POST", "/issues/" + issueId + "/comments", { body, reopen: true }, person);
+    const comment = (body: string, person = firstUser) => api("POST", "/issues/" + issueId + "/comments", { body, ...(chat ? { clientRequestId: randomUUID() } : { reopen: true }) }, person);
     const audits = (runId: string) => db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.runId, runId),
       eq(activityLog.action, "previous_session.redacted_viewed")));
     const backups = (runId: string) => db.select().from(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.runId, runId)));
@@ -431,7 +459,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       if (provider !== "pi_rpc") await db.update(agents).set(native("pi_rpc")).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
       return first;
     }
-    return { companyId, agentId, issueId, audits, backups, firstTurn, runs, events, disposition, comment, reset, ended };
+    return { companyId, agentId, issueId, agent, native, audits, backups, firstTurn, runs, events, disposition, comment, reset, ended };
   }
 
   it.each(["pi_rpc", "legacy"] as const)("another person's first input after %s", async provider => {
@@ -447,7 +475,234 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       reader: after.opens[0]!.tools!.includes(tool), instruction: input.includes(tool), offer: !!next.runnerProfileJson?.previousSessionRead,
       audits: (await c.audits(next.id)).length };
     console.info("fresh input", { provider, first: first.id, next: next.id, ...observed });
+    expect(input.includes("No previous session is available to this run. Continue from the task's current state.")).toBe(true);
     expect(observed).toEqual({ previousRun: false, otherValues: 0, reader: false, instruction: false, offer: false, audits: 0 });
+  }, CASE_MS);
+
+  /** The tool results that the provider's saved conversation holds. */
+  const conversation = async (threadId: string) => (await readFile(join(root, "transcripts", `${threadId}.jsonl`), "utf8")).split("\n")
+    .filter(line => line.includes('"role":"toolResult"')).join("\n");
+  async function verifyPages(c: Company, firstId: string, runId: string) {
+    const { inputs, opens, reads, requests, unexpected, finishes } = await records(runId);
+    const { markers } = await records(firstId);
+    expect(opens.map(row => [row.method, row.offered])).toEqual([["thread/start", true]]);
+    expect(inputs).toHaveLength(1);
+    expect(inputs[0]!.raw!.includes("Read your previous session (runs: " + firstId + ") with " + tool)).toBe(true);
+    expect(unexpected).toHaveLength(0);
+    expect(finishes).toHaveLength(1);
+    expect(requests.map(row => row.args)).toEqual([{ limit: 2 }, { offset: 2 }]);
+    expect(new Set(requests.map(row => row.callId)).size).toBe(2);
+    expect(reads.map(row => row.callId)).toEqual(requests.map(row => row.callId));
+    expect(reads[0]!.result).toMatchObject({ entries: [{ role: "user" }, { role: "assistant", text: markers!.first }], nextOffset: 2 });
+    expect(reads[1]!.result).toEqual({ entries: [{ role: "assistant", text: markers!.second }, { role: "assistant", text: "Span inspected." }], nextOffset: null });
+    const saved = await conversation(opens[0]!.threadId!);
+    const audit = await c.audits(runId);
+    expect(audit).toHaveLength(2);
+    for (const row of audit) {
+      expect(row).toMatchObject({ actorType: "agent", actorId: c.agentId, entityId: firstId, runId });
+      expect(row.details).toEqual({ rawPayloadRevealed: false });
+    }
+    for (const marker of [markers!.first!, markers!.second!]) {
+      expect(inputs[0]!.raw!.includes(marker)).toBe(false);
+      expect(saved.split(marker)).toHaveLength(2);
+      expect(JSON.stringify(audit).includes(marker)).toBe(false);
+    }
+    return opens[0]!.threadId;
+  }
+
+  // The next server has completed its startup sweep while the first still owns this turn.
+  // PostgreSQL stops the read after admission, before any page can be returned.
+  async function holdBackups() {
+    let release!: () => void, locked!: () => void;
+    const until = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { locked = resolve; });
+    const held = db.transaction(async tx => {
+      await tx.execute(sql`lock table native_harness_backups in access exclusive mode`);
+      locked();
+      await until;
+    });
+    await Promise.race([ready, held]);
+    return {
+      waiting: () => waitForCondition("the backup query to block", async () => (await db.execute(sql`select 1 from pg_locks
+        where not granted and relation = 'native_harness_backups'::regclass and mode = 'AccessShareLock'`)).length > 0, STEP_MS),
+      async release() { release(); await held; },
+    };
+  }
+
+  type Company = Awaited<ReturnType<typeof company>>;
+  const owner = async (c: Company) => (await db.select().from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, c.companyId), eq(nativeRunFinalizations.issueId, c.issueId)))
+    .orderBy(asc(nativeRunFinalizations.createdAt))).at(-1)!;
+
+  async function takeover(c: Company, stop: "pending" | "received" | "between") {
+    const first = await c.firstTurn(), a = server!;
+    const ask = await gate("ask-0"), later = stop === "pending" ? undefined : await gate(stop === "received" ? "got-0" : "ask-2");
+    await c.comment("Check the second span.");
+    await ask.reached;
+    const run = (await c.runs(c.issueId)).at(-1)!;
+    const before = await owner(c);
+    expect(before.runId).toBe(run.id);
+    expect(before.controllerPid).toBe(a.child.pid);
+    expect(run.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: run.id });
+    await start();
+    const b = server!;
+    const lock = later ? undefined : await holdBackups();
+    try {
+      await ask.remove();
+      if (later) await later.reached;
+      else await lock!.waiting();
+      const prior = await records(run.id);
+      expect(prior.requests).toHaveLength(1);
+      expect(prior.reads).toHaveLength(later ? 1 : 0);
+      expect(prior.inputs[0]!.raw!.includes(first.id)).toBe(true);
+      expect((await owner(c)).controllerBootId).toBe(before.controllerBootId);
+      const runner = Number(await readFile(join(root, "runner-pid"), "utf8"));
+      expect(runner).toBeGreaterThan(1);
+      expect(prior.processes[0]!.runner).toBe(runner);
+      expect(a.child.exitCode).toBeNull();
+      expect(b.child.exitCode).toBeNull();
+      await kill(a);
+      process.kill(runner, 0);
+      process.kill(prior.processes[0]!.pid!, 0);
+      console.info("at cut", { stop, run: run.id, a: a.child.pid, b: b.child.pid, runner, parent: prior.processes[0]!.runner, generation: before.controllerGeneration });
+    } finally {
+      await lock?.release();
+      await later?.remove();
+    }
+    const finished = await c.ended(c.issueId, 2);
+    const after = await records(run.id), now = await owner(c);
+    console.info("takeover", { run: finished.id, generation: now.controllerGeneration, disposition: await c.disposition(run.id),
+      opens: after.opens.map(entry => entry.method), results: after.reads.map(entry => entry.result.nextOffset ?? entry.result.code ?? "end"),
+      audits: (await c.audits(run.id)).length });
+    expect(b.child.exitCode).toBeNull();
+    expect(finished.id).toBe(run.id);
+    expect(now.controllerGeneration).toBeGreaterThan(before.controllerGeneration);
+    expect(now.controllerPid).toBe(b.child.pid);
+    expect(now.controllerBootId).not.toBe(before.controllerBootId);
+    expect((await c.runs(c.issueId)).map(row => row.id)).toEqual([first.id, run.id]);
+    const thread = await verifyPages(c, first.id, run.id);
+    if (stop !== "pending") return;
+    await c.comment("READ-ANYWAY, then go on.");
+    const ordinary = await c.ended(c.issueId, 3);
+    expect(ordinary.nativeSessionId).toBe(finished.nativeSessionId);
+    expect(ordinary.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    const resumed = await records(ordinary.id);
+    expect(resumed.opens.map(row => [row.method, row.threadId, row.offered])).toEqual([["thread/resume", thread, false]]);
+    expect(resumed.reads.map(row => row.result)).toMatchObject([{ success: false }]);
+    expect(JSON.stringify(resumed.reads)).toContain("Paperclip did not authorize tool " + tool + " for this run");
+    expect(await c.audits(ordinary.id)).toHaveLength(0);
+  }
+  it.each(["pending", "received", "between"] as const)(
+    "a running peer takes over: %s", async stop => { await takeover(await company(), stop); }, CASE_MS);
+
+  it("checks the whole conversation after a second person joined it", async () => {
+    const c = await company();
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    await c.comment("Here is the inspection sheet.", secondUser);
+    const mixed = await c.ended(c.issueId, 2);
+    expect(mixed.responsibleUserId).toBe(secondUser.id);
+    expect(mixed.nativeSessionId).toBe(first.nativeSessionId);
+    await c.reset();
+    await c.comment("Look at the sheet.");
+    const current = await c.ended(c.issueId, 3), after = await records(current.id);
+    expect(current.responsibleUserId).toBe(firstUser.id);
+    expect(after.inputs).toHaveLength(1);
+    const raw = after.inputs[0]!.raw!;
+    console.info("mixed history", { run: current.id, oldId: raw.includes(mixed.id), reader: after.opens[0]!.offered });
+    expect(raw.includes(first.id) || raw.includes(mixed.id) || raw.includes(first.nativeSessionId!)).toBe(false);
+    expect(raw.includes("No previous session is available to this run. Continue from the task's current state.")).toBe(true);
+    expect(after.opens.map(entry => entry.offered)).toEqual([false]);
+    expect(current.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    expect(await c.audits(current.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it("rechecks the person if a second person's comment joins before the first read", async () => {
+    const c = await company(), first = await c.firstTurn(), ask = await gate("ask-0");
+    await c.comment("Check the second span.");
+    await ask.reached;
+    const live = (await c.runs(c.issueId)).at(-1)!;
+    expect(live.responsibleUserId).toBe(firstUser.id);
+    expect(live.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: live.id });
+    await c.comment("Here is the inspection sheet.", secondUser);
+    await waitForCondition("the second person's accepted steer", async () =>
+      (await c.runs(c.issueId)).find(row => row.id === live.id)?.responsibleUserId === secondUser.id, STEP_MS);
+    await ask.remove();
+    const finished = await c.ended(c.issueId, 2), after = await records(finished.id);
+    expect(finished.id).toBe(live.id);
+    expect(after.inputs[0]!.raw!.includes(first.id)).toBe(true);
+    expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "not_yours",
+      message: "No previous session is available to this run. Continue from the task's current state." }]);
+    expect(await c.audits(finished.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it("keeps a same-person legacy reference without a native record", async () => {
+    const c = await company("legacy"), first = await c.firstTurn();
+    await c.comment("Inspect the second span.");
+    const next = await c.ended(c.issueId, 2), after = await records(next.id);
+    expect(after.inputs[0]!.raw!.includes("there is no native session record. Previous runs: " + first.id)).toBe(true);
+    expect(after.opens.map(row => row.offered)).toEqual([true]);
+    expect(after.reads.map(row => row.result.code)).toEqual(["no_backup"]);
+    expect(await c.audits(next.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it.each(["agent", "task", "generation"] as const)("no reader across a different %s", async boundary => {
+    const c = await company("pi_rpc", boundary === "generation");
+    const first = await c.firstTurn();
+    let target = c.issueId;
+    if (boundary === "agent") {
+      const other = await c.agent("Second worker");
+      await api("PATCH", "/issues/" + target, { assigneeAgentId: other, status: "todo" });
+    } else if (boundary === "task") {
+      target = (await api("POST", "/companies/" + c.companyId + "/issues", {
+        title: "Inspect another bridge", status: "todo", assigneeAgentId: c.agentId, workspaceSelection: { kind: "task_directory" },
+      })).id;
+    } else {
+      await c.comment("/new");
+      await c.ended(target, 2); // The reset command itself has no provider input.
+      await c.comment("Inspect a different span.");
+    }
+    const next = await c.ended(target, boundary === "task" ? 1 : boundary === "generation" ? 3 : 2);
+    if (boundary === "generation") expect(next.contextSnapshot?.conversationSessionGeneration).toBe(1);
+    if (boundary === "agent") expect(next.agentId).not.toBe(first.agentId);
+    if (boundary === "task") expect(next.issueId).not.toBe(first.issueId);
+    const seen = await records(next.id);
+    expect(seen.inputs).toHaveLength(1);
+    expect(seen.opens.map(item => item.offered)).toEqual([false]);
+    expect(seen.inputs[0]!.raw!.includes(first.id)).toBe(false);
+    expect(seen.inputs[0]!.raw!.includes(tool)).toBe(false);
+    expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    expect(await c.audits(next.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it("withholds a registered value, keeping the adjacent clean message", async () => {
+    const c = await company(), first = await c.firstTurn();
+    const markers = (await records(first.id)).markers!;
+    // Register a synthetic marker only after it reached the original transcript. The next
+    // launch resolves the reference and populates the server's own output registry.
+    const secret = await api("POST", "/companies/" + c.companyId + "/secrets", { name: "Sample marker", key: "BRIDGE_MARKER", value: markers.first });
+    await api("PATCH", "/agents/" + c.agentId, { adapterConfig: { ...c.native("pi_rpc").adapterConfig, env: {
+      BRIDGE_MARKER: { type: "secret_ref", secretId: secret.id, version: "latest" },
+    } } });
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2), { reads } = await records(next.id);
+    expect(JSON.stringify(reads).includes(markers.first!)).toBe(false);
+    expect(JSON.stringify(reads).includes(markers.second!)).toBe(true);
+    expect(await c.audits(next.id)).toHaveLength(reads.length);
+    const events = await api("GET", "/heartbeat-runs/" + next.id + "/events?limit=500");
+    expect(JSON.stringify(events).includes(markers.first!)).toBe(false);
+    expect(JSON.stringify(events).includes(markers.second!)).toBe(true);
+  }, CASE_MS);
+
+  it("reports the unsupported format of a sealed Codex turn", async () => {
+    const c = await company("codex"), first = await c.firstTurn();
+    expect(first.driverKind).toBe("codex_app_server");
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2), after = await records(next.id);
+    expect(after.inputs[0]!.raw!.includes("its saved format is not supported. Previous runs: " + first.id)).toBe(true);
+    expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "unsupported_format",
+      message: "Your previous session exists but cannot be opened because its saved format is not supported." }]);
+    expect(await c.audits(next.id)).toHaveLength(0);
   }, CASE_MS);
 
   it("reads two pages of its own sealed session", async () => {
@@ -456,6 +711,6 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     const next = await c.ended(c.issueId, 2), after = await records(next.id);
     console.info("control", { first: first.id, next: next.id, opens: after.opens.length, reader: after.opens[0]?.offered,
       results: after.reads.map(item => item.result.code ?? item.result.nextOffset), audits: (await c.audits(next.id)).length });
-    expect(after.reads.map(item => item.result.nextOffset)).toEqual([2, null]);
+    await verifyPages(c, first.id, next.id);
   }, CASE_MS);
 });
