@@ -92,6 +92,37 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     expect((await opens()).slice(1)).toEqual([`${kept ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
   }, 60_000);
 
+  realProcessIt.each(["task", "detail"].flatMap(route => ["before press", "before claim", "started"].map(order => ({ route, order }))))(
+    "a $route Retry crosses only an unstarted cancellation: $order", async ({ route, order }) => {
+    const { db, companyId, agentId, owner } = box.current();
+    const { issueId, runId, prior } = await lostUpload(owner, 1, true);
+    const browser = await openBoard(owner, true);
+    const release = await occupySlot();
+    const cancel = () => db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "cancelled",
+      invocationSource: "automation", contextSnapshot: { issueId }, finishedAt: new Date(),
+      errorCode: order === "before press" ? "issue_closed_before_start" : "issue_dependencies_blocked",
+      startedAt: order === "started" ? new Date() : null });
+    if (order === "before press") await cancel();
+    if (route === "task") await browser.post(`/api/issues/${issueId}/retry`)
+      .send({ idempotencyKey: randomUUID(), observedRunId: runId }).expect(202);
+    else await browser.post(`/api/agents/${agentId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual",
+      reason: "retry_failed_run", failedRunId: runId, payload: { issueId }, idempotencyKey: randomUUID() }).expect(202);
+    const queued = (await runs(issueId)).at(-1)!;
+    expect(queued.status).toBe("queued");
+    if (order !== "before press") await cancel();
+    await release();
+    await drain();
+    const next = (await runs(issueId)).find(run => run.id === queued.id)!;
+    if (order === "started") {
+      expect(next).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+      expect(await opens()).toHaveLength(1);
+    } else {
+      expect(next).toMatchObject({ status: "succeeded", nativeSessionId: prior.nativeSessionId });
+      expect((await opens()).slice(1)).toEqual([`thread/resume:thread-${prior.nativeSessionId}`]);
+      box.checkRetryWriter(queued, prior);
+    }
+  }, 60_000);
+
   realProcessIt.each(["task", "detail"].flatMap(route => ["B then A", "A only", "B after claim", "B answer", "B before failure"].map(order => ({ route, order }))))(
     "a queued manual $route Retry checks the authors on its shared account: $order", async ({ route, order }) => {
     const { db, companyId, agentId, owner, commenter, grantId, heartbeat } = box.current();
