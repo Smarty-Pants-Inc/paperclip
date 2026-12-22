@@ -3,6 +3,8 @@ import { assertSupportSessionMayMintCredentials, isCloudSupportSession, SUPPORT_
 import { Router, type Request, type Response } from "express";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { JsonRpcCallError, readHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
+import { newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { agents, companies, toolApplications, toolCallEvents, toolConnections, toolInvocations, toolRuntimeSlots } from "@paperclipai/db";
 import {
   humanizeConnectionDisplayName,
@@ -21,7 +23,9 @@ import { forbidden, HttpError } from "../errors.js";
 import { accessService } from "../services/index.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
-import { logger } from "../middleware/logger.js";
+import { readCallTextVisibility, withheldSummary, withheldText } from "../services/tool-access/activity/call-text-visibility.js";
+import { TOOL_CALL_REFUSAL_REASON_CODES } from "../services/tool-call-refusals.js";
+import { logger, logPluginMessage } from "../middleware/logger.js";
 
 const TOOL_ACTIVITY_EVENT_TYPES = [
   "call_completed",
@@ -305,51 +309,107 @@ function toolActivityAction(eventType: string): string {
   return `tool_gateway.${eventType}`;
 }
 
-function normalizedAuditOutcome(
-  eventType: string,
-  outcome: string,
-  decision: string | null,
-) {
-  if (eventType === "approval_requested") return "asked_first";
-  if (decision === "defer_runtime") return "waiting";
-  if (eventType === "call_denied" || outcome === "denied" || decision === "deny") return "blocked";
-  if (eventType === "call_failed" || ["failure", "timeout", "cancelled"].includes(outcome)) return "failed";
-  if (eventType === "call_completed" || eventType === "approval_resolved" || outcome === "success" || decision === "allow") return "allowed";
-  return "unknown";
-}
+/**
+ * A call event's outcome on its audit line, read once in SQL so that the line and the outcome filter agree.
+ * A failed call reads "failed" unless its reason is a refusal (a policy's, or the content guard's) stored with deny:
+ * failures stored before the policy's real decision was recorded carry deny with a provider's reason.
+ */
+const auditOutcomeSql = sql<string>`case
+  when ${toolCallEvents.eventType} = 'approval_requested' then 'asked_first'
+  when ${toolCallEvents.decision} = 'defer_runtime' then 'waiting'
+  when ${toolCallEvents.eventType} = 'call_failed'
+    and not (coalesce(${toolCallEvents.decision} = 'deny', false)
+      and coalesce(${inArray(toolCallEvents.reasonCode, [...TOOL_CALL_REFUSAL_REASON_CODES])}, false)) then 'failed'
+  when ${toolCallEvents.eventType} = 'call_denied' or ${toolCallEvents.outcome} = 'denied' or ${toolCallEvents.decision} = 'deny' then 'blocked'
+  when ${toolCallEvents.eventType} = 'call_failed' or ${toolCallEvents.outcome} in ('failure', 'timeout', 'cancelled') then 'failed'
+  when ${toolCallEvents.eventType} in ('call_completed', 'approval_resolved') or ${toolCallEvents.outcome} = 'success'
+    or ${toolCallEvents.decision} = 'allow' then 'allowed'
+  else 'unknown'
+end`;
+
+const AUDIT_OUTCOME_FILTERS: Record<string, string> = {
+  allowed: "allowed",
+  blocked: "blocked",
+  denied: "blocked",
+  asked_first: "asked_first",
+  approval: "asked_first",
+  waiting: "waiting",
+  deferred: "waiting",
+  failed: "failed",
+};
 
 function outcomeCondition(outcome: string) {
-  if (outcome === "allowed") {
-    return or(
-      eq(toolCallEvents.eventType, "call_completed"),
-      and(eq(toolCallEvents.eventType, "approval_resolved"), eq(toolCallEvents.outcome, "success")),
-      eq(toolCallEvents.decision, "allow"),
-    );
-  }
-  if (outcome === "blocked" || outcome === "denied") {
-    return or(
-      eq(toolCallEvents.eventType, "call_denied"),
-      eq(toolCallEvents.outcome, "denied"),
-      eq(toolCallEvents.decision, "deny"),
-    );
-  }
-  if (outcome === "asked_first" || outcome === "approval") {
-    return eq(toolCallEvents.eventType, "approval_requested");
-  }
-  if (outcome === "waiting" || outcome === "deferred") {
-    return eq(toolCallEvents.decision, "defer_runtime");
-  }
-  if (outcome === "failed") {
-    return and(
-      or(
-        eq(toolCallEvents.eventType, "call_failed"),
-        inArray(toolCallEvents.outcome, ["failure", "timeout", "cancelled"]),
-      ),
-      sql`${toolCallEvents.decision} is distinct from 'defer_runtime'`,
-    );
-  }
-  return null;
+  const normalized = Object.hasOwn(AUDIT_OUTCOME_FILTERS, outcome) ? AUDIT_OUTCOME_FILTERS[outcome] : null;
+  return normalized ? sql`(${auditOutcomeSql}) = ${normalized}` : null;
 }
+
+/**
+ * A call refused by a policy before such a call had its own line: only its denied invocation (and the policy's
+ * decision row, which is not a call) was stored. Its line is read from that invocation, with the same fields as a
+ * call_denied line. A policy test or a smoke check stores no invocation, so neither shows here.
+ */
+function refusalLine(invocation: typeof toolInvocations.$inferSelect) {
+  return {
+    row: {
+      id: invocation.id,
+      companyId: invocation.companyId,
+      eventType: "call_denied",
+      outcome: "denied",
+      actorType: invocation.actorType,
+      actorId: invocation.actorId,
+      agentId: invocation.agentId,
+      runId: invocation.runId,
+      issueId: invocation.issueId,
+      gatewayId: invocation.gatewayId,
+      applicationId: invocation.applicationId,
+      connectionId: invocation.connectionId,
+      invocationId: invocation.id,
+      actionRequestId: null,
+      toolName: invocation.toolName,
+      decision: invocation.policyDecision,
+      matchedPolicyIds: invocation.matchedPolicyIds,
+      reasonCode: invocation.errorCode,
+      argumentsSummary: invocation.argumentsSummary,
+      requestSummary: null,
+      resultSummary: null,
+      latencyMs: null,
+      errorCode: null,
+      errorMessage: invocation.errorMessage,
+      metadata: {
+        applicationKey: invocation.applicationKey,
+        catalogEntryId: invocation.catalogEntryId,
+        upstreamToolName: invocation.upstreamToolName,
+        providerType: invocation.providerType,
+        riskLevel: invocation.riskLevel,
+      },
+      createdAt: invocation.createdAt,
+    } satisfies AuditCallRow,
+    invocationId: invocation.id,
+    invocationAgentId: invocation.agentId,
+    invocationIssueId: invocation.issueId,
+    invocationApplicationId: invocation.applicationId,
+    invocationConnectionId: invocation.connectionId,
+    invocationToolName: invocation.toolName,
+    invocationStatus: invocation.status,
+    invocationPolicyDecision: invocation.policyDecision,
+    invocationApprovalState: invocation.approvalState,
+    invocationArgumentsSummary: invocation.argumentsSummary,
+    invocationResultSummary: invocation.resultSummary,
+    invocationResultSizeBytes: invocation.resultSizeBytes,
+    invocationErrorCode: invocation.errorCode,
+    invocationErrorMessage: invocation.errorMessage,
+    invocationStartedAt: invocation.startedAt,
+    invocationCompletedAt: invocation.completedAt,
+    normalizedOutcome: "blocked",
+  };
+}
+
+/** What an audit line reads from a call event. */
+type AuditCallRow = Pick<typeof toolCallEvents.$inferSelect,
+  | "id" | "companyId" | "eventType" | "outcome" | "actorType" | "actorId" | "agentId" | "runId" | "issueId" | "gatewayId"
+  | "applicationId" | "connectionId" | "invocationId" | "actionRequestId" | "toolName" | "decision" | "matchedPolicyIds"
+  | "reasonCode" | "argumentsSummary" | "requestSummary" | "resultSummary" | "latencyMs" | "errorCode" | "errorMessage"
+  | "metadata" | "createdAt">;
 
 function sendGatewayError(res: import("express").Response, err: unknown) {
   if (res.destroyed) return;
@@ -369,7 +429,12 @@ function sendGatewayError(res: import("express").Response, err: unknown) {
     res.status(err.status).json({ error: err.message, ...details });
     return;
   }
-  logger.error({ err }, "Tool gateway request failed");
+  if (readHostCallPolicyRefusal(err) === "settings_operator_managed" && newPrivateRootsDisabled()) {
+    res.status(403).json({ code: "settings_operator_managed", message: "This action is disabled by the hosting operator." });
+    return;
+  }
+  if (err instanceof JsonRpcCallError) logPluginMessage(logger, { err }, "Tool gateway request failed");
+  else logger.error({ err }, "Tool gateway request failed");
   res.status(500).json({ error: "Internal server error" });
 }
 
@@ -921,9 +986,10 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
       // connection names first, then OR those matched IDs with direct matches on
       // the event type, tool name, and reason code so paginating stays honest.
       let matchedAgentIds: string[] = [];
+      let matchedAppIds: string[] = [];
       let matchedConnectionIds: string[] = [];
-      if (searchRaw) {
-        const like = `%${searchRaw.replace(/[%_\\]/g, (ch) => `\\${ch}`)}%`;
+      const like = searchRaw ? `%${searchRaw.replace(/[%_\\]/g, (ch) => `\\${ch}`)}%` : null;
+      if (searchRaw && like) {
         const [matchAgents, matchApps, matchConnections] = await Promise.all([
           db.select({ id: agents.id }).from(agents)
             .where(and(eq(agents.companyId, companyId), ilike(agents.name, like))),
@@ -933,7 +999,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
             .where(and(eq(toolConnections.companyId, companyId), ilike(toolConnections.name, like))),
         ]);
         matchedAgentIds = matchAgents.map((r) => r.id);
-        const matchedAppIds = matchApps.map((r) => r.id);
+        matchedAppIds = matchApps.map((r) => r.id);
         matchedConnectionIds = matchConnections.map((r) => r.id);
         if (matchedAppIds.length > 0) {
           const appConnections = await db
@@ -989,6 +1055,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           invocationErrorMessage: toolInvocations.errorMessage,
           invocationStartedAt: toolInvocations.startedAt,
           invocationCompletedAt: toolInvocations.completedAt,
+          normalizedOutcome: auditOutcomeSql,
         })
         .from(toolCallEvents)
         .leftJoin(
@@ -1001,6 +1068,53 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         .where(and(...conditions))
         .orderBy(desc(toolCallEvents.createdAt), desc(toolCallEvents.id))
         .limit(limit + 1);
+
+      // Refusals stored before a refused call wrote its own line (see refusalLine). A refusal that has its
+      // call_denied line is read from that line only, so each call stands once.
+      const outcomeFilterTarget = outcomeFilter && outcomeWhere ? AUDIT_OUTCOME_FILTERS[outcomeFilter] : null;
+      let refusals: ReturnType<typeof refusalLine>[] = [];
+      if (!outcomeFilterTarget || outcomeFilterTarget === "blocked") {
+        const refusalConditions = [
+          eq(toolInvocations.companyId, companyId),
+          inArray(toolInvocations.status, ["denied", "rate_limited"]),
+          inArray(toolInvocations.policyDecision, ["deny", "rate_limited"]),
+          sql`not exists (select 1 from ${toolCallEvents} where ${toolCallEvents.invocationId} = ${toolInvocations.id}
+            and ${toolCallEvents.eventType} = 'call_denied')`,
+        ];
+        if (windowStartedAt) refusalConditions.push(gte(toolInvocations.createdAt, windowStartedAt));
+        if (cursor) {
+          refusalConditions.push(or(
+            lt(toolInvocations.createdAt, cursor.createdAt),
+            and(eq(toolInvocations.createdAt, cursor.createdAt), lt(toolInvocations.id, cursor.id)),
+          )!);
+        }
+        if (gatewayFilter) refusalConditions.push(eq(toolInvocations.gatewayId, gatewayFilter));
+        if (appFilter) {
+          refusalConditions.push(or(
+            eq(toolInvocations.applicationId, appFilter),
+            eq(toolInvocations.connectionId, appFilter),
+          )!);
+        }
+        if (agentFilter) refusalConditions.push(eq(toolInvocations.agentId, agentFilter));
+        if (like) {
+          const searchClauses = [
+            sql`'call_denied' ilike ${like}`,
+            ilike(toolInvocations.toolName, like),
+            ilike(toolInvocations.errorCode, like),
+            ilike(toolInvocations.upstreamToolName, like),
+          ];
+          if (matchedAgentIds.length > 0) searchClauses.push(inArray(toolInvocations.agentId, matchedAgentIds));
+          if (matchedAppIds.length > 0) searchClauses.push(inArray(toolInvocations.applicationId, matchedAppIds));
+          if (matchedConnectionIds.length > 0) searchClauses.push(inArray(toolInvocations.connectionId, matchedConnectionIds));
+          refusalConditions.push(or(...searchClauses)!);
+        }
+        refusals = (await db
+          .select()
+          .from(toolInvocations)
+          .where(and(...refusalConditions))
+          .orderBy(desc(toolInvocations.createdAt), desc(toolInvocations.id))
+          .limit(limit + 1)).map(refusalLine);
+      }
 
       let lifecycleConnectionIds: string[] | undefined;
       if (gatewayFilter || outcomeFilter) {
@@ -1029,6 +1143,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
       });
       const candidates = [
         ...page.map((item) => ({ kind: "call" as const, id: item.row.id, createdAt: item.row.createdAt, item })),
+        ...refusals.map((item) => ({ kind: "call" as const, id: item.row.id, createdAt: item.row.createdAt, item })),
         ...lifecycleEvents.map((item) => ({ kind: "lifecycle" as const, id: item.id, createdAt: item.createdAt, item })),
       ].sort((a, b) => {
         const byTime = b.createdAt.getTime() - a.createdAt.getTime();
@@ -1069,6 +1184,11 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         ? await db.select({ id: toolApplications.id, name: toolApplications.name }).from(toolApplications)
           .where(and(eq(toolApplications.companyId, companyId), inArray(toolApplications.id, allApplicationIds)))
         : [];
+      // A reader that does not hold a call's connection gets its hash, size and outcome, not its text (call-text-visibility.ts).
+      const mayReadText = await readCallTextVisibility(db, {
+        companyId, actor: req.actor,
+        connectionIds: visible.flatMap((item) => item.kind === "call" ? [item.item.row.connectionId ?? item.item.invocationConnectionId] : []),
+      });
       const agentsById = new Map(agentRows.map((row) => [row.id, row]));
       const applicationsById = new Map(applicationRows.map((row) => [row.id, row]));
       const connectionsById = new Map(connectionRows.map((row) => [row.id, row]));
@@ -1117,6 +1237,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         const agentId = row.agentId ?? item.invocationAgentId;
         const connectionId = row.connectionId ?? item.invocationConnectionId;
         const connection = connectionId ? connectionsById.get(connectionId) ?? null : null;
+        const textVisible = mayReadText({ connectionId, agentId });
         const applicationId = row.applicationId ?? item.invocationApplicationId ?? connection?.applicationId ?? null;
         const application = applicationId ? applicationsById.get(applicationId) ?? null : null;
         const rawToolName = row.toolName ?? item.invocationToolName;
@@ -1140,11 +1261,11 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           decision: row.decision,
           matchedPolicyIds: row.matchedPolicyIds,
           reasonCode: row.reasonCode,
-          argumentsSummary: row.argumentsSummary ?? row.requestSummary,
-          resultSummary: row.resultSummary,
+          argumentsSummary: textVisible ? row.argumentsSummary ?? row.requestSummary : withheldSummary(row.argumentsSummary ?? row.requestSummary),
+          resultSummary: textVisible ? row.resultSummary : withheldSummary(row.resultSummary),
           latencyMs: row.latencyMs,
           errorCode: row.errorCode,
-          errorMessage: row.errorMessage,
+          errorMessage: textVisible ? row.errorMessage : withheldText(row.errorMessage),
         };
         return {
           id: row.id,
@@ -1167,7 +1288,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           connectionDisplayName: connection ? humanizeConnectionDisplayName(connection) : null,
           toolDisplayName: rawToolName ? humanizeConnectionDisplayName(rawToolName) : null,
           lifecycleType: null as ToolConnectionLifecycleEventType | null,
-          normalizedOutcome: normalizedAuditOutcome(row.eventType, row.outcome, row.decision),
+          normalizedOutcome: item.normalizedOutcome,
           invocation: item.invocationId && item.invocationToolName && item.invocationStatus && item.invocationApprovalState
             ? {
                 id: item.invocationId,
@@ -1175,11 +1296,11 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
                 status: item.invocationStatus,
                 policyDecision: item.invocationPolicyDecision,
                 approvalState: item.invocationApprovalState,
-                argumentsSummary: item.invocationArgumentsSummary,
-                resultSummary: item.invocationResultSummary,
+                argumentsSummary: textVisible ? item.invocationArgumentsSummary : withheldSummary(item.invocationArgumentsSummary),
+                resultSummary: textVisible ? item.invocationResultSummary : withheldSummary(item.invocationResultSummary),
                 resultSizeBytes: item.invocationResultSizeBytes,
                 errorCode: item.invocationErrorCode,
-                errorMessage: item.invocationErrorMessage,
+                errorMessage: textVisible ? item.invocationErrorMessage : withheldText(item.invocationErrorMessage),
                 startedAt: item.invocationStartedAt,
                 completedAt: item.invocationCompletedAt,
               }

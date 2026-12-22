@@ -193,7 +193,7 @@ cannot start reports that result instead of claiming it was queued.
 
 When a task is assigned to the current human, the message composer defaults to
 the latest agent that assigned it to them. If no assignment is available, it uses
-the latest other commenter, or leaves the recipient empty. A manual recipient
+the latest other commenter, or keeps the current assignee. A manual recipient
 choice stays selected while task data refreshes.
 
 The composer assignee picker shows up to five recent choices for the company,

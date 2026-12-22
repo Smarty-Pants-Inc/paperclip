@@ -14,8 +14,10 @@ import { Textarea } from "./ui/textarea";
 
 export function boardContinuationHold(issue: Issue) {
   const action = issue.activeRecoveryAction;
+  const personChatHold = action?.ownerType === "user" && issue.conversationAgentId != null
+    && action.ownerUserId != null && action.ownerUserId === issue.conversationUserId;
   if (!action || action.companyId !== issue.companyId || action.sourceIssueId !== issue.id
-    || action.kind !== "active_run_watchdog" || action.ownerType !== "board"
+    || action.kind !== "active_run_watchdog" || (action.ownerType !== "board" && !personChatHold)
     || action.cause !== "native_continuation_requires_reconciliation"
     || !["active", "escalated"].includes(action.status) || ["done", "cancelled"].includes(issue.status)) return null;
   const { evidence } = action;
@@ -42,13 +44,16 @@ export function ContinuationHoldNotice({ hold, canResolve, onRecorded, className
   className?: string;
 }) {
   const { action, agentId, runId, stoppedChannel, canContinue } = hold;
+  const personOwned = action.ownerType === "user";
   return (
-    <section aria-label="Board decision needed" className={cn("flex flex-wrap items-center gap-3 rounded-lg bg-muted p-3 text-sm", className)}>
+    <section aria-label={personOwned ? "Task on hold for you" : "Board decision needed"} className={cn("flex flex-wrap items-center gap-3 rounded-lg bg-muted p-3 text-sm", className)}>
       <div className="min-w-0 flex-1 basis-64 break-words">
-        <p className="font-medium">This task needs a board decision</p>
-        <p>{action.nextAction} {stoppedChannel
-          ? "A board member must check the run, then close the task or request the remaining work in the original channel."
-          : "A board member must check what the agent did before work can continue."}</p>
+        <p className="font-medium">{personOwned ? "This task needs your attention" : "This task needs a board decision"}</p>
+        <p>{action.nextAction} {personOwned
+          ? "Check what the agent did before work can continue."
+          : stoppedChannel
+            ? "A board member must check the run, then close the task or request the remaining work in the original channel."
+            : "A board member must check what the agent did before work can continue."}</p>
       </div>
       {canResolve && agentId && runId && (
         <div className="flex flex-wrap items-center gap-2">

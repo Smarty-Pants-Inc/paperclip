@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { ChevronDown, ChevronRight, Eye } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
@@ -113,12 +114,14 @@ export function useOtherPrimaryAgents(companyId: string | null, userId: string |
 export const AGENT_NAME_FIXED_REASON = "This Smarty's name is fixed.";
 
 /**
- * True when the agent is someone's main agent, so its name cannot be changed here (an instance admin can).
- * It knows the viewer's own main agent and the listed ones; the server refuses a rename of any other
- * main agent with the same reason.
+ * A signed-in viewer cannot rename a main agent, even as an instance admin. The implicit local board
+ * may rename its own only while nobody else holds it. The agent detail's `nameFixed` is the server's own answer
+ * that the viewer's rename would be refused, and covers a main agent its person took off the SMARTIES list; an
+ * agent record without it (one written from a list or an update) falls back to the listed ones. The server also
+ * checks every rename.
  */
 export function useAgentNameFixed(
-  agent: Pick<Agent, "id" | "companyId"> | null | undefined,
+  agent: (Pick<Agent, "id" | "companyId"> & { nameFixed?: boolean }) | null | undefined,
   options?: { enabled?: boolean },
 ): boolean {
   const active = Boolean(agent) && (options?.enabled ?? true);
@@ -131,14 +134,16 @@ export function useAgentNameFixed(
   });
   const userId = active ? session.data?.user?.id ?? session.data?.session?.userId ?? null : null;
   const others = useOtherPrimaryAgents(companyId, userId);
+  const isOwn = Boolean(agent) && own?.primaryAgentId === agent?.id;
   const access = useQuery({
     queryKey: queryKeys.access.currentBoardAccess,
     queryFn: () => accessApi.getCurrentBoardAccess(),
-    enabled: active,
+    enabled: active && isOwn,
   });
   if (!active || !agent) return false;
-  if (access.data?.source === "local_implicit" || access.data?.isInstanceAdmin) return false;
-  return own?.primaryAgentId === agent.id || (others.data ?? []).some(entry => entry.agentId === agent.id);
+  const fixedByAnother = agent.nameFixed === true || (others.data ?? []).some(entry => entry.agentId === agent.id);
+  if (!isOwn) return fixedByAnother;
+  return fixedByAnother || !access.isSuccess || access.data?.source !== "local_implicit";
 }
 
 /**
@@ -153,6 +158,8 @@ export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds
   const open = openProp ?? openState;
   const setOpen = onOpenChange ?? setOpenState;
   const [expanded, setExpanded] = useState(false);
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-primary-agents");
   const primary = usePrimaryAgentPresentation(companyId);
   const others = useOtherPrimaryAgents(companyId, userId);
   const rows = useMemo(() => {
@@ -168,6 +175,16 @@ export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds
   if (!own && rows.length === 0 && !loading && !others.isError) return null;
   const shown = expanded ? rows : rows.slice(0, OTHER_PRIMARY_AGENTS_VISIBLE);
   const hidden = rows.length - shown.length;
+  // Fork: while restored names are held, the section keeps one loading row for each row it is about to
+  // show, so nothing below it moves when they arrive. Only the number of rows is used, never a name.
+  const heldRows = (own || primary?.loading ? 1 : 0) + (others.isPending ? 1 : 0) + shown.length
+    + (rows.length > OTHER_PRIMARY_AGENTS_VISIBLE ? 1 : 0);
+  if (holdSavedPaint) return <SidebarSection label="Smarties" collapsible={{ open, onOpenChange: setOpen }}>
+    <div role="status" aria-label="Loading Smarties">
+      {Array.from({ length: Math.max(1, heldRows) }, (_, index) =>
+        <div key={index} className="mx-4 flex h-8 items-center gap-2.5" aria-hidden><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-24" /></div>)}
+    </div>
+  </SidebarSection>;
   return <SidebarSection label="Smarties" collapsible={{ open, onOpenChange: setOpen }}>
     {own ? <SidebarNavItem className="design-sidebar-item font-semibold !text-foreground" to={`/chats/${encodeURIComponent(agentRouteRef(own))}`}
       label={own.name} iconNode={<AgentAvatar agent={own} size={16} />}

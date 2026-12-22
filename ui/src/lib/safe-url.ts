@@ -25,6 +25,13 @@ export function safeNavigableUrl(value: unknown): string | null {
   }
 }
 
+/** A pasted image must not contact another origin just by loading a draft or displaying a message. */
+export function localImageUrl(src: string): string | null {
+  const url = safeNavigableUrl(src);
+  return url && typeof window !== "undefined" && new URL(url, document.baseURI).origin === window.location.origin
+    ? url : null;
+}
+
 export function safeExternalHttpUrl(value: unknown): string | null {
   const safe = safeNavigableUrl(value);
   return safe && hasScheme(safe) ? safe : null;

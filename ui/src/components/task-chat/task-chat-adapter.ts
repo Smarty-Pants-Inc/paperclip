@@ -87,6 +87,17 @@ export function isConversationSessionStartComment(
   );
 }
 
+/** The reason the server wrote into a "New session" notice: its "Conversation" section's "Reason" row. */
+function sessionStartReason(comment: IssueChatComment): string | null {
+  for (const section of comment.metadata?.sections ?? []) {
+    if (section.title !== "Conversation") continue;
+    for (const row of section.rows) {
+      if (row.type === "key_value" && row.label === "Reason" && row.value.trim()) return row.value.trim();
+    }
+  }
+  return null;
+}
+
 export function commentsToTaskChatItems(
   comments: IssueChatComment[],
   ctx: TaskChatAdapterContext = {},
@@ -116,11 +127,13 @@ export function commentsToTaskChatItems(
     if (comment.deletedAt) continue;
     if (isConversationSessionStartComment(comment)) {
       const resetAt = comment.authorType === "user" ? comment.conversationAnchorAt : null;
+      const reason = comment.authorType === "system" ? sessionStartReason(comment) : null;
+      const started = `This reply started a new conversation: the agent does not have the earlier one in front of it.${reason ? ` Reason: ${reason}.` : ""}`;
       items.push({ id: comment.id, kind: "marker", variant: "session_start", label: "New session",
         detail: comment.authorType === "system"
           ? lostFilesSessions.has(comment.id)
-            ? "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace."
-            : "This reply started a new conversation: the agent does not have the earlier one in front of it. Your earlier messages are still here."
+            ? `${started} Your earlier messages are still here; files the stopped run did not save or push were not brought into this workspace.`
+            : `${started} Your earlier messages are still here.`
           : "Earlier messages and files are still available.", createdAtIso: new Date(resetAt ?? comment.createdAt).toISOString() });
       continue;
     }
@@ -194,6 +207,7 @@ export function commentsToTaskChatItems(
       ...(comment.schemaBlocks && comment.schemaBlocks.length > 0 ? { schemaBlocks: comment.schemaBlocks } : {}),
       agent: effectiveAgentId(comment) ? ctx.agentMap?.get(effectiveAgentId(comment)!) ?? { id: effectiveAgentId(comment)! } : undefined,
       text: comment.body,
+      ...(kind === "human" && comment.metadata?.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
       ...(comment.questionReceipt ? { questionReceipt: comment.questionReceipt } : {}),
       origin: comment.origin ?? "comment",
       chatMessage: comment.metadata?.chatMessage,

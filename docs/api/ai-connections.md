@@ -29,9 +29,12 @@ for the required operator assignment and verified SSH provider pack.
   The line is display-only. Do not put secrets in it. The creation POST does
   not accept this field. The board does not accept Google codes for these accounts.
 - `GET /api/companies/{companyId}/ai-connections/{connectionId}/agy/status`
-  returns `{ signedIn, creditsOff }`. `signedIn` is true for exit zero and
-  false for a failed CLI check. It is `null` if the Linux user bus is present
-  and status cannot be checked reliably. `creditsOff` checks only the two saved
+  returns `{ signedIn, creditsOff }`, and `reason` when `signedIn` is `null`.
+  `signedIn` is true when `agy login --status` exits zero and false when it exits 1.
+  It is `null`, with `reason: "session_bus"`, if the Linux user bus is present
+  and status cannot be checked reliably, and `null`, with
+  `reason: "status_unanswered"`, if the check timed out or ended any other way.
+  `creditsOff` checks only the two saved
   preferences, not a running session. Google’s CLI can omit its default `false`
   at startup. A `false` result means the files do not confirm both settings,
   not that the agent can spend credits. No CLI output or credentials are returned.

@@ -1,4 +1,5 @@
 import { textAsUuid } from "../database-id-filter.js";
+import { failedToolCallDecision } from "./tool-call-refusals.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
@@ -23,6 +24,7 @@ import { McpSkillVerificationError, mcpSkillContentBytes, mcpSkillManifestFile, 
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
+import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
@@ -327,6 +329,7 @@ import {
   hashToolValue,
   readSignedToolArgumentsPayload,
   resolveToolActionSigningSecret,
+  RESULT_TEXT_NOT_KEPT,
   signToolArguments,
   maskProviderSecrets,
   providerSecretValues,
@@ -339,6 +342,7 @@ import {
   validateToolContent,
   verifyToolArgumentsSignature,
 } from "./tool-content-guards.js";
+import { connectionHoldsOtherPartyData } from "./tool-access/activity/call-text-visibility.js";
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
 import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
 
@@ -464,6 +468,8 @@ export interface ConnectedMcpGatewayMetadata {
   annotations: Record<string, unknown>;
   /** MCP Apps view declaration, when the tool renders a `ui://` view. */
   ui?: McpAppToolUi | null;
+  /** The connection holds another party's data: a stored result of it keeps no text (call-text-visibility.ts). */
+  holdsOtherPartyData?: true;
   risk: {
     level: string;
     isReadOnly: boolean;
@@ -474,6 +480,11 @@ export interface ConnectedMcpGatewayMetadata {
 }
 
 /** MCP Apps: a tool whose `_meta.ui.visibility` omits "model" is callable only from its view. */
+/** A result of this tool keeps no text when stored: its connection holds another party's data (call-text-visibility.ts). */
+function keepsNoResultText(tool: ToolGatewayDescriptor): boolean {
+  return asRecord(tool.providerMetadata)?.holdsOtherPartyData === true;
+}
+
 export function isModelVisibleTool(tool: ToolGatewayDescriptor): boolean {
   return mcpAppToolVisibleToModel(asRecord(tool.providerMetadata)?.ui as McpAppToolUi | null | undefined);
 }
@@ -652,9 +663,11 @@ export interface RunToolBinding {
 }
 
 type RunCatalogCandidate = { id: string; connectionId: string; toolName: string };
+/** An approved result that nothing keeps, held in memory for its agent until `expiresAt` (epoch ms). */
+type UnkeptResult = { value: unknown; expiresAt: number };
 
 type ExecuteGatewayToolInput = (
-  | { runTarget: RunToolBinding & { ref: string; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
+  | { runTarget: RunToolBinding & { ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
   | { runTarget?: never; tool: string }
 ) & {
   signal?: AbortSignal;
@@ -1597,7 +1610,7 @@ interface ToolDiscoveryScope {
   companyId: string;
   agentId: string;
   runId: string;
-  agentChecked: Map<string, Promise<void>>;
+  agentChecked: Map<string, Promise<boolean>>;
   runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null }>>;
   capturedIdentity: Map<string, Promise<{ identityContextId?: string; responsibleUserId?: string | null } | null>>;
   guestBotConnection: Map<string, Promise<string | null>>;
@@ -1852,6 +1865,31 @@ export function createToolGatewayService(
   // Authorization links can contain one-time codes. Keep them briefly in memory;
   // persist only the redacted request and execution identifiers for recovery.
   const upstreamHandoffs = new Map<string, { pending: ToolUpstreamPending; expires: number }>();
+  // An approved call runs when a person approves it, so its result has no caller then. On a connection that holds another
+  // party's data nothing keeps that result's text: it waits here, in memory only and briefly, for the agent that made
+  // the call, which collects it once by making the same call again (deliveredInvocationResult). What waits is the cut
+  // that a kept result's repeat gets (storedInvocationResult), never the whole result.
+  const unkeptResults = new McpResultCache<unknown>(256, () => Date.now(), 32 * 1024 * 1024, 2 * 1024 * 1024);
+  const UNKEPT_RESULT_TTL_MS = 15 * 60_000;
+  const unkeptResultHolds = new Map<string, { timer: ReturnType<typeof setTimeout>; expiresAt: number }>();
+  /** Holds a result for its agent until `expiresAt`, and lets it go then, collected or not: no later read is needed to drop it.
+   *  A result put back after a refused collection keeps the end of its first hold. */
+  function holdUnkeptResult(invocationId: string, value: unknown, expiresAt = Date.now() + UNKEPT_RESULT_TTL_MS) {
+    clearTimeout(unkeptResultHolds.get(invocationId)?.timer);
+    unkeptResultHolds.delete(invocationId);
+    const remainingMs = expiresAt - Date.now();
+    if (remainingMs <= 0) {
+      unkeptResults.delete(invocationId);
+      return;
+    }
+    unkeptResults.set(invocationId, value, remainingMs);
+    const timer = setTimeout(() => {
+      unkeptResultHolds.delete(invocationId);
+      unkeptResults.delete(invocationId);
+    }, remainingMs);
+    timer.unref?.();
+    unkeptResultHolds.set(invocationId, { timer, expiresAt });
+  }
   // A server's "try again" state, returned on the next identical call. It is
   // in memory: after a restart the server simply asks again.
   // MCP Apps view documents can reach MCP_APP_MAX_HTML_BYTES; larger results are not cached.
@@ -2586,6 +2624,7 @@ export function createToolGatewayService(
   }>, includeHashes = false, policyOnly = false): ToolGatewayDescriptor[] {
     const connectionMetaById = new Map<string, {
       namespace: string;
+      holdsOtherPartyData: boolean;
       exposable: boolean;
       onDemandTools: boolean;
       resolveDefinition: ReturnType<typeof createConnectionToolDefinitionResolver>;
@@ -2601,6 +2640,7 @@ export function createToolGatewayService(
             connectionId: connection.id, transport: connection.transport, connectionName: connection.name,
             config: connection.config, applicationKey: application.applicationKey, applicationName: application.name,
           }),
+          holdsOtherPartyData: connectionHoldsOtherPartyData(connection),
           exposable:
             connection.transport === "mcp_remote"
             || connection.transport === "local_stdio"
@@ -2669,6 +2709,7 @@ export function createToolGatewayService(
           outputSchema,
           annotations,
           ui: catalogEntry.uiMeta ?? null,
+          ...(meta.holdsOtherPartyData ? { holdsOtherPartyData: true as const } : {}),
           risk: {
             level: catalogEntry.riskLevel,
             isReadOnly: catalogEntry.isReadOnly,
@@ -2725,12 +2766,13 @@ export function createToolGatewayService(
     companyId: string,
     agentId: string,
     runId?: string | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const scope = matchingToolDiscoveryScope(db, { companyId, agentId, runId });
     return cachedInToolDiscoveryScope(scope, scope?.agentChecked ?? null, `${companyId}\0${agentId}`, async () => {
       const [agent] = await db
         .select({
           companyId: agents.companyId,
+          permissions: agents.permissions,
         })
         .from(agents)
         .where(eq(agents.id, agentId))
@@ -2743,6 +2785,7 @@ export function createToolGatewayService(
           "agent_not_found",
         );
       }
+      return agentPermissionsAreLowTrust(companyId, agent.permissions);
     });
   }
 
@@ -3433,8 +3476,11 @@ export function createToolGatewayService(
       "pending" | "success" | "failure" | "denied" | "timeout" | "cancelled";
     toolName: string;
     policyDecision?:
-      "allow" | "deny" | "require_approval" | "defer_runtime" | null;
+      "allow" | "deny" | "require_approval" | "rate_limited" | "defer_runtime" | null;
     reasonCode?: string | null;
+    matchedPolicyIds?: string[] | null;
+    /** The named gateway the call came through, in the row's own column (the audit's gateway scope reads it). */
+    gatewayId?: string | null;
     argumentsSummary?: ReturnType<typeof summarizeToolValue> | null;
     resultSummary?: ReturnType<typeof summarizeToolValue> | null;
     detectorMetadata?: PromptInjectionDetectorMetadata;
@@ -3460,13 +3506,14 @@ export function createToolGatewayService(
       agentId: input.session.agentId,
       issueId: input.session.issueId,
       runId: input.session.runId,
+      gatewayId: input.gatewayId ?? null,
       applicationId: input.tool?.applicationId ?? null,
       connectionId: input.tool?.connectionId ?? null,
       catalogEntryId: input.tool?.catalogEntryId ?? null,
       toolName: input.toolName,
       decision: input.policyDecision ?? null,
       reasonCode: input.reasonCode ?? null,
-      matchedPolicyIds: [],
+      matchedPolicyIds: input.matchedPolicyIds ?? [],
       requestHash: input.argumentsSummary?.sha256 ?? null,
       requestSummary: input.argumentsSummary ?? null,
       resultHash: input.resultSummary?.sha256 ?? null,
@@ -4491,7 +4538,7 @@ export function createToolGatewayService(
     mode: string;
     run: { responsibleUserId: string | null; invocationSource: string | null };
     verifiedRows: {
-      agent: { companyId: string; agentId: string };
+      agent: { companyId: string; agentId: string; lowTrust: boolean };
       run: {
         id: string;
         companyId: string;
@@ -4918,7 +4965,7 @@ export function createToolGatewayService(
     if (!session.identityContextId) session.responsibleUserId = run.responsibleUserId;
     if (agentResult.status === "rejected") throw agentResult.reason;
     const verifiedRows: VerifiedRunToolBinding["verifiedRows"] = {
-      agent: { companyId: binding.companyId, agentId: binding.agentId },
+      agent: { companyId: binding.companyId, agentId: binding.agentId, lowTrust: agentResult.value },
       run: {
         id: binding.runId,
         companyId: binding.companyId,
@@ -5055,11 +5102,37 @@ export function createToolGatewayService(
     return discoveryCodec(options.toolActionSigningSecret?.trim() || resolveToolActionSigningSecret(), session, "operation");
   }
 
+  // Fork: only a descriptor this gateway prepared for this run can renew a direct name.
+  // Neither the descriptor nor its identity is taken from the caller's arguments.
+  const directBindings = new WeakMap<ToolGatewayDescriptor, RunToolBinding & {
+    projectId: string | null; originalRef: string; catalogEntryId: string; connectionId: string;
+    name: string; digest: string; identityContextId: string | null; responsibleUserId: string | null; ref: string;
+  }>();
+
   async function verifyRunTool(
-    session: ToolGatewaySession, target: RunToolBinding & { ref: string }, signal?: AbortSignal, call?: { parameters?: unknown },
+    session: ToolGatewaySession, target: RunToolBinding & { ref: string; preparedDirect?: ToolGatewayDescriptor }, signal?: AbortSignal, call?: { parameters?: unknown },
   ) {
     const verified = await verifyRunToolBinding(session, target);
-    const reference = readRunToolReference(referenceCodec(session), target.ref);
+    const codec = referenceCodec(session);
+    let ref = target.ref;
+    const direct = target.preparedDirect && directBindings.get(target.preparedDirect);
+    if (direct && direct.originalRef === ref && direct.companyId === target.companyId && direct.agentId === target.agentId &&
+        direct.runId === target.runId && direct.issueId === target.issueId && direct.projectId === session.projectId &&
+        // The run changes hands when the provider accepts another person's message, before the model has read it. A call
+        // the model makes for the first person must not go out with the second person's access: it is refused as before.
+        direct.responsibleUserId === (session.responsibleUserId ?? null)) {
+      const identityContextId = session.identityContextId ?? null;
+      if (identityContextId !== direct.identityContextId) {
+        const [current] = await resolveRunCandidates(session, target, [direct.catalogEntryId], "discovery", signal, verified);
+        if (!current || current.connectionId !== direct.connectionId || current.name !== direct.name)
+          throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+        if (operationDigest(current) !== direct.digest)
+          throw new ToolGatewayHttpError(409, "Action changed. Search again before calling it.", "tool_definition_changed");
+        Object.assign(direct, { identityContextId, ref: runToolReference(codec, current) });
+      }
+      ref = direct.ref;
+    }
+    const reference = readRunToolReference(codec, ref);
     if (!reference) throw new ToolGatewayHttpError(400, "Search again for this action", "run_tool_reference_invalid");
     const [tool] = await resolveRunCandidates(session, target, [reference.catalogEntryId], call ? "invocation" : "discovery", signal, verified);
     if (!tool) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
@@ -5087,10 +5160,13 @@ export function createToolGatewayService(
     prewarmedDecisionCache?: ToolAccessDecisionCache,
   ): Promise<ToolGatewayDescriptor[]> {
     signal?.throwIfAborted();
-    const [, connectionTools, agentTools] = await Promise.all([
-      session.agentId && !agentVerified
+    // The agent's trust classification decides the low-trust default deny, so it is read even when the
+    // caller already verified the agent (the read is cached per discovery scope).
+    void agentVerified;
+    const [agentLowTrust, connectionTools, agentTools] = await Promise.all([
+      session.agentId
         ? measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId))
-        : Promise.resolve(),
+        : Promise.resolve(false),
       preloadedConnectionTools ?? connectionToolsForContext(session),
       connectionsOnly ? [] : toolsForAgent(session.companyId, session.agentId, session.runId),
     ]);
@@ -5112,7 +5188,7 @@ export function createToolGatewayService(
           ...verified,
           ...seedRows,
           // assertAgentInCompany above verified this agent is in the company.
-          ...(session.agentId ? { agent: { companyId: session.companyId, agentId: session.agentId } } : {}),
+          ...(session.agentId ? { agent: { companyId: session.companyId, agentId: session.agentId, lowTrust: agentLowTrust } } : {}),
         });
       }
       const decisions = await measureRunPhase("connectors.discovery.policy", () => decideToolsForListing(
@@ -7820,8 +7896,7 @@ export function createToolGatewayService(
       );
     const settings = rows.some(row => getAppDefinitionForApplicationKey(row.applicationKey)?.experimentalFeatureKey)
       ? await instanceSettingsService(db).getExperimental() : undefined;
-    return rows.filter(row => !settings || isConnectorFeatureEnabled(getAppDefinitionForApplicationKey(row.applicationKey), settings))
-      .map(row => row.connection);
+    return rows.filter(row => !settings || isConnectorFeatureEnabled(getAppDefinitionForApplicationKey(row.applicationKey), settings));
   }
 
   async function callRemoteConnectionProtocol(input: {
@@ -8243,7 +8318,26 @@ export function createToolGatewayService(
       callerHeaders: input.callerHeaders,
     });
     await assertGatewayTokenAction(session, input.method);
-    const connections = await fullyAssignedMcpConnections(session);
+    const assignedConnections = await fullyAssignedMcpConnections(session);
+    const connections = session.agentId
+      ? (await Promise.all(assignedConnections.map(async ({ connection, applicationKey }) =>
+          (await basePolicyService.lowTrustConnectionContextAllowed({
+            companyId: session.companyId,
+            agentId: session.agentId,
+            connectionId: connection.id,
+            applicationId: connection.applicationId,
+            applicationKey,
+            providerType: connection.transport === "local_stdio" ? "mcp_local_stdio" : "mcp_remote_http",
+            connectionTransport: connection.transport,
+            heartbeatRunId: session.runId,
+            issueId: session.issueId,
+            projectId: session.projectId,
+            gatewayId: session.gatewayId ?? null,
+          }))
+            ? connection
+            : null,
+        ))).filter((connection): connection is NonNullable<typeof connection> => connection !== null)
+      : assignedConnections.map(({ connection }) => connection);
     if (input.method === "resources/list") {
       const resources = [] as Array<Record<string, unknown>>;
       for (const connection of connections) {
@@ -11893,7 +11987,8 @@ export function createToolGatewayService(
     };
   }
   /** One scope per executed call: the native-provider branch notes the values it hands over inside `run`, and `mask` is the stored
-   *  result summary's mask (the run's registered values plus those). Used at every site that stores a result summary. */
+   *  result summary's mask (the run's registered values plus those). Used at every site that stores a result summary; each of those
+   *  sites also keeps no result text for a connection that holds another party's data (`keepNoText`, call-text-visibility.ts). */
   function handedOverScope() {
     const values: string[] = [];
     return {
@@ -12004,6 +12099,7 @@ export function createToolGatewayService(
       const result = connectedMcpExecution.result;
       resultValidation = await validateToolContent({
         maskSummary: await handed.mask(args.session), withholdShapeDigest: handed.handedAny(),
+        keepNoText: keepsNoResultText(args.tool),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -12040,7 +12136,7 @@ export function createToolGatewayService(
         eventType: "call_failed",
         outcome: status === 504 ? "timeout" : "failure",
         toolName: args.tool.name,
-        policyDecision: status === 504 ? "defer_runtime" : "deny",
+        policyDecision: failedToolCallDecision(reasonCode, status === 504),
         reasonCode,
         ...failedCallEventError(err, reasonCode),
         argumentsSummary: args.argumentsSummary,
@@ -12070,7 +12166,7 @@ export function createToolGatewayService(
         details: {
           source: "test",
           invocationId: args.invocationId,
-          decision: status === 504 ? "defer_runtime" : "deny",
+          decision: failedToolCallDecision(reasonCode, status === 504),
           reasonCode,
           tool: args.tool.name,
           ...toolAuditMetadata(args.tool),
@@ -12324,11 +12420,57 @@ export function createToolGatewayService(
     );
   }
 
+  /**
+   * What a repeated approved call returns: the cut of its result held for it (unkeptResults), or else the stored one. Only the
+   * call's own run, or the run woken to take its run's outcomes, gets the held result, and it gets it once: `held` is set
+   * when the caller took it, and a caller that then fails its own checks puts it back until the same end (`holdUnkeptResult`).
+   */
+  async function deliveredInvocationResult(session: ToolGatewaySession, invocation: typeof toolInvocations.$inferSelect,
+    actionRequestId: string): Promise<{ result: unknown; held?: UnkeptResult }> {
+    if (unkeptResults.get(invocation.id) === undefined || !(await runMayTakeHeldResult(session, invocation, actionRequestId))) {
+      return { result: storedInvocationResult(invocation) };
+    }
+    const held = takeUnkeptResult(invocation.id);
+    return held === undefined ? { result: storedInvocationResult(invocation) } : { result: held.value, held };
+  }
+
+  /** The call's own run, or a run woken for its outcome: by the outcome delivery of that run (tool-action-delivery.ts,
+   *  `sourceRunId`), or by the accepted approval itself (routes/issues.ts, `toolAction.actionRequestId`). */
+  async function runMayTakeHeldResult(session: ToolGatewaySession, invocation: typeof toolInvocations.$inferSelect, actionRequestId: string) {
+    if (!session.runId || !session.agentId || session.agentId !== invocation.agentId) return false;
+    if (session.runId === invocation.runId) return true;
+    if (!invocation.runId) return false;
+    const [wake] = await db.select({ id: agentWakeupRequests.id }).from(heartbeatRuns)
+      .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
+        eq(agentWakeupRequests.companyId, session.companyId), eq(agentWakeupRequests.agentId, session.agentId)))
+      .where(and(eq(heartbeatRuns.id, session.runId), eq(heartbeatRuns.companyId, session.companyId),
+        eq(heartbeatRuns.agentId, session.agentId),
+        or(and(sql`${agentWakeupRequests.payload}->>'sourceRunId' = ${invocation.runId}`,
+          sql`${agentWakeupRequests.idempotencyKey} like 'tool-action-response:%'`),
+        sql`${agentWakeupRequests.payload}->'toolAction'->>'actionRequestId' = ${actionRequestId}`)))
+      .limit(1);
+    return Boolean(wake);
+  }
+
+  /** The held result and the end of its hold, taken out of the hold. */
+  function takeUnkeptResult(invocationId: string): UnkeptResult | undefined {
+    const value = unkeptResults.get(invocationId);
+    const hold = unkeptResultHolds.get(invocationId);
+    unkeptResults.delete(invocationId);
+    clearTimeout(hold?.timer);
+    unkeptResultHolds.delete(invocationId);
+    return value === undefined ? undefined : { value, expiresAt: hold?.expiresAt ?? Date.now() };
+  }
+
   function storedInvocationResult(
     invocation: typeof toolInvocations.$inferSelect,
   ): unknown {
     const summary = invocation.resultSummary?.summary;
-    if (typeof summary !== "string") return null;
+    return typeof summary === "string" ? resultOfSummaryText(summary) : null;
+  }
+
+  /** A result as its summary's text gives it: whole when it fits the summary, else the cut text. */
+  function resultOfSummaryText(summary: string): unknown {
     try {
       return JSON.parse(summary);
     } catch {
@@ -12917,8 +13059,10 @@ export function createToolGatewayService(
                 "approved_execution_unsupported",
               );
             })();
+      const maskSummary = await handed.mask(session);
       const resultValidation = await validateToolContent({
-        maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
+        maskSummary, withholdShapeDigest: handed.handedAny(),
+        keepNoText: keepsNoResultText(tool),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -12934,6 +13078,10 @@ export function createToolGatewayService(
           githubCode ?? "tool_execution_failed",
           connectedToolErrorDetails(connectedMcpExecution, resultRecord),
         );
+      }
+      // Its text is not stored: hold it for the agent that made the call before the call reads as done (unkeptResults).
+      if (keepsNoResultText(tool)) {
+        holdUnkeptResult(invocation.id, resultOfSummaryText(summarizeToolValue(resultValidation.auditValue, maskSummary).summary));
       }
       const now = new Date();
       await db
@@ -13005,7 +13153,7 @@ export function createToolGatewayService(
         eventType: "call_failed",
         outcome: "failure",
         toolName: tool.name,
-        policyDecision: "deny",
+        policyDecision: failedToolCallDecision(reasonCode, false),
         reasonCode,
         ...failedCallEventError(error, reasonCode),
         argumentsSummary,
@@ -13221,7 +13369,7 @@ export function createToolGatewayService(
     if (actionRequest.status === "executed") {
       return {
         matched: true as const,
-        result: storedInvocationResult(invocation),
+        ...(await deliveredInvocationResult(input.session, invocation, actionRequest.id)),
         invocationId: invocation.id,
       };
     }
@@ -13235,7 +13383,7 @@ export function createToolGatewayService(
       if (settled?.status === "executed" && settledInvocation) {
         return {
           matched: true as const,
-          result: storedInvocationResult(settledInvocation),
+          ...(await deliveredInvocationResult(input.session, settledInvocation, actionRequest.id)),
           invocationId: invocation.id,
         };
       }
@@ -13250,7 +13398,13 @@ export function createToolGatewayService(
         actionRequest,
         invocation,
       });
-      return { matched: true as const, result, invocationId: invocation.id };
+      // This caller ran the approved call or waited for it. A result whose text is not stored goes out by the single take
+      // (deliveredInvocationResult), whichever overlapping caller ran it: another caller may have taken it already.
+      const [settledInvocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, invocation.id)).limit(1);
+      if (!settledInvocation?.resultSummary?.redactedFields?.includes(RESULT_TEXT_NOT_KEPT)) {
+        return { matched: true as const, result, invocationId: invocation.id };
+      }
+      return { matched: true as const, ...(await deliveredInvocationResult(input.session, settledInvocation, actionRequest.id)), invocationId: invocation.id };
     }
     return null;
   }
@@ -14032,7 +14186,14 @@ export function createToolGatewayService(
       const codec = referenceCodec(session);
       return tools.map(tool => {
         const { versionHash: _version, schemaHash: _schema, operationDescription: _description, requiredInstructions: _guidance, ...descriptor } = tool;
-        return { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool) };
+        const action = { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool) };
+        if (tool.catalogEntryId && tool.connectionId) directBindings.set(action, {
+          companyId: input.companyId, agentId: input.agentId, issueId: input.issueId, runId: input.runId, projectId: session.projectId,
+          originalRef: action.ref, ref: action.ref, catalogEntryId: tool.catalogEntryId, connectionId: tool.connectionId,
+          name: tool.name, digest: action.operationDigest, identityContextId: session.identityContextId ?? null,
+          responsibleUserId: session.responsibleUserId ?? null,
+        });
+        return action;
       });
     },
 
@@ -14641,6 +14802,21 @@ export function createToolGatewayService(
         // recordInvocation inserted this row already terminal (denied or
         // rate_limited), so this is its only completion boundary.
         void emitConnectionInvoked(db, invocationId);
+        await writeToolCallEvent({
+          invocationId,
+          session,
+          eventType: "call_denied",
+          outcome: "denied",
+          toolName: tool.name,
+          policyDecision: accessDecision.decision,
+          reasonCode: accessDecision.reasonCode,
+          matchedPolicyIds: accessDecision.matchedPolicyIds,
+          gatewayId: session.gatewayId ?? null,
+          errorMessage: accessDecision.explanation,
+          argumentsSummary: argumentValidation.summary,
+          metadata: { source: "test" },
+          tool,
+        });
         await writeAudit({
           session,
           companyId: input.companyId,
@@ -15557,9 +15733,15 @@ export function createToolGatewayService(
           let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
           if (input.runTarget || publication) {
-            await assertReviewedToolAccess(session, tool, effectiveParameters, {
-              sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
-            });
+            try {
+              await assertReviewedToolAccess(session, tool, effectiveParameters, {
+                sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
+              });
+            } catch (error) {
+              // This caller may not have the result after all: a held result stays for its run.
+              if ("held" in replay && replay.held !== undefined) holdUnkeptResult(replay.invocationId, replay.held.value, replay.held.expiresAt);
+              throw error;
+            }
           }
           if (publication) {
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
@@ -16120,6 +16302,22 @@ export function createToolGatewayService(
           // recordInvocation inserted this row already terminal (denied or
           // rate_limited), so this is its only completion boundary.
           void emitConnectionInvoked(db, invocationId);
+          // The call's line in the audit (the policy's decision row is not a call).
+          await writeToolCallEvent({
+            invocationId,
+            session,
+            eventType: "call_denied",
+            outcome: "denied",
+            toolName: tool.name,
+            policyDecision: accessDecision.decision,
+            reasonCode: accessDecision.reasonCode,
+            matchedPolicyIds: accessDecision.matchedPolicyIds,
+            gatewayId: session.gatewayId ?? null,
+            errorMessage: accessDecision.explanation,
+            argumentsSummary: effectiveArgumentsSummary,
+            metadata: virtualToolName ? { virtualToolName, targetToolName: tool.name } : null,
+            tool,
+          });
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -16269,6 +16467,8 @@ export function createToolGatewayService(
           // A value a native provider handed over (1Password) is registered for this run (when the session has one) before its result gets here,
           // and noted for this call either way: the stored summary masks it, whatever shape the result gives it (a bare text, not only a JSON member).
           maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
+          // A connection that holds another party's data keeps only the result's hash, size and outcome (call-text-visibility.ts).
+          keepNoText: keepsNoResultText(tool),
           value: result,
           direction: "result",
           sensitiveMode: "redact",
@@ -16478,7 +16678,7 @@ export function createToolGatewayService(
           eventType: status === 504 ? "call_failed" : "call_failed",
           outcome: status === 504 ? "timeout" : "failure",
           toolName: tool.name,
-          policyDecision: isDeferred ? "defer_runtime" : "deny",
+          policyDecision: failedToolCallDecision(reasonCode, isDeferred),
           reasonCode,
           ...failedCallEventError(normalizedError, reasonCode),
           argumentsSummary: effectiveArgumentsSummary,
@@ -16506,7 +16706,7 @@ export function createToolGatewayService(
             : "tool_gateway.call_failed",
           details: {
             invocationId,
-            decision: isDeferred ? "defer_runtime" : "deny",
+            decision: failedToolCallDecision(reasonCode, isDeferred),
             reasonCode,
             tool: tool.name,
             virtualToolName,
@@ -16637,6 +16837,20 @@ export function createToolGatewayService(
         // recordInvocation inserted this row already terminal (denied or
         // rate_limited), so this is its only completion boundary.
         void emitConnectionInvoked(db, invocationId);
+        await writeToolCallEvent({
+          invocationId,
+          session: sessionLike,
+          eventType: "call_denied",
+          outcome: "denied",
+          toolName: tool.name,
+          policyDecision: accessDecision.decision,
+          reasonCode: accessDecision.reasonCode,
+          matchedPolicyIds: accessDecision.matchedPolicyIds,
+          gatewayId: sessionLike.gatewayId ?? null,
+          errorMessage: accessDecision.explanation,
+          argumentsSummary: argumentValidation.summary,
+          tool,
+        });
         await writeAudit({
           session: sessionLike,
           companyId: input.runContext.companyId,
@@ -16784,7 +16998,7 @@ export function createToolGatewayService(
           eventType: "call_failed",
           outcome: status === 504 ? "timeout" : "failure",
           toolName: tool.name,
-          policyDecision: status === 504 ? "defer_runtime" : "deny",
+          policyDecision: failedToolCallDecision(reasonCode, status === 504),
           reasonCode,
           ...failedCallEventError(err, reasonCode),
           argumentsSummary: argumentValidation.summary,
@@ -16803,7 +17017,7 @@ export function createToolGatewayService(
           action: "tool_gateway.call_failed",
           details: {
             invocationId,
-            decision: "deny",
+            decision: failedToolCallDecision(reasonCode, status === 504),
             reasonCode,
             tool: input.tool,
             ...toolAuditMetadata(tool),
