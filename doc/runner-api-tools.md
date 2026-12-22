@@ -206,8 +206,10 @@ The server remembers, per run, which GET answers it saved. This saves work in tw
   page, `savedAt` gives the time when the file was saved, and `guidance` says how to
   get the current state. So all pages belong to one state.
 - **The same bytes again.** A fresh read whose size, SHA-256 and content type equal
-  a file that the run saved names that file. Nothing is uploaded, and the company
-  reservation is given back. The run is still charged for the read, because the
+  a file that the run saved names that file. First the server reads the stored file
+  whole and compares its SHA-256. If the file is missing or damaged, or cannot be
+  checked within 10 seconds, the answer is saved as a new file. Otherwise nothing is
+  uploaded, and the company reservation is given back. The run is still charged for the read, because the
   server made the whole answer again. Files under `runner-api/keep/` are compared
   only with each other.
 

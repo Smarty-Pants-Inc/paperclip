@@ -267,6 +267,25 @@ it.each(["object deleted", "record deleted", "bytes changed", "object cut short"
   expect(answers(commentsPath(fixture.issueId))).toBe(2);
 });
 
+it.each(["every byte", "the last byte"])("never sends a fresh first page on to a damaged file (%s changed)", async damage => {
+  const fixture = await server.fixture();
+  await addComments(fixture, ["l".repeat(120_000)]);
+  const before = await readComments(fixture.authority, fixture.issueId, 0);
+  const expected = await storedBytes(before.artifact!.artifactId);
+  const [saved] = await savedReads(fixture.companyId);
+  // The size stays the same, and no page or download has met the damage yet.
+  const kept = damage === "every byte" ? 0 : expected.length - 1;
+  await writeFile(storedPath(saved!.objectKey), Buffer.concat([expected.subarray(0, kept), Buffer.alloc(expected.length - kept, "x")]));
+  const first = await readComments(fixture.authority, fixture.issueId, 0);
+  expect(first).toMatchObject({ ok: true, artifact: { sha256: before.artifact!.sha256 } });
+  expect((await storedBytes(first.artifact!.artifactId)).equals(expected)).toBe(true);
+  expect(first.artifact!.artifactId).not.toBe(before.artifact!.artifactId);
+  const rest = await readOn(fixture.authority, fixture.issueId, first);
+  expect(Buffer.from([first, ...rest].map(page => page.data).join("")).equals(expected)).toBe(true);
+  expect(rest.every(page => page.savedAt)).toBe(true);
+  expect(answers(commentsPath(fixture.issueId))).toBe(2);
+});
+
 it.runIf(process.platform === "linux")("saves a new file after a download has found the saved one damaged", async () => {
   const fixture = await server.fixture();
   await addComments(fixture, ["f".repeat(60_000)]);

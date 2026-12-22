@@ -127,7 +127,7 @@ import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
-import { bodyIdentity, pieceDigests, RunnerApiSavedAnswers, SAVED_FILE_TIMEOUT_MS, type SavedAnswerFile } from "./runner-api-saved-answers.fork.js";
+import { bodyIdentity, pieceDigests, RunnerApiSavedAnswers, SAVED_FILE_TIMEOUT_MS, storedFileIsWhole, type SavedAnswerFile } from "./runner-api-saved-answers.fork.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
@@ -2551,14 +2551,17 @@ export class PaperclipRunnerToolAuthority {
     };
   }
 
-  /** Fork: the record and the stored object are both still there, with the size and checksum they were saved with. */
+  /**
+   * Fork: the record is still there, and every stored byte is the one that was saved. A fresh first page sends its caller
+   * to this file for the rest, so the size alone is not enough. A file that cannot be checked in time is saved again.
+   */
   async #savedFileStands(storage: StorageService, file: SavedAnswerFile): Promise<boolean> {
     try {
       const { artifactId, byteSize, sha256 } = file.artifact;
-      const [asset, object] = await Promise.all([assetService(this.db).getById(artifactId),
-        storage.headObject(this.binding.companyId, file.objectKey, { signal: AbortSignal.timeout(SAVED_FILE_TIMEOUT_MS) })]);
-      return asset?.companyId === this.binding.companyId && asset.objectKey === file.objectKey && asset.byteSize === byteSize
-        && asset.sha256 === sha256 && object.exists && (object.contentLength ?? byteSize) === byteSize;
+      const asset = await assetService(this.db).getById(artifactId);
+      if (asset?.companyId !== this.binding.companyId || asset.objectKey !== file.objectKey || asset.byteSize !== byteSize || asset.sha256 !== sha256) return false;
+      const signal = AbortSignal.timeout(SAVED_FILE_TIMEOUT_MS);
+      return await storedFileIsWhole(() => storage.getObject(this.binding.companyId, file.objectKey, { signal }), { byteSize, sha256 }, signal);
     } catch { return false; }
   }
 

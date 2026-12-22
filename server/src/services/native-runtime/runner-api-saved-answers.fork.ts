@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
+import type { Readable } from "node:stream";
 import type { RunnerApiResponseBody } from "./runner-api-response.js";
 
 // Fork-only. What one run has already saved, so that a later page of the same read is cut from that file, and a repeated
@@ -53,6 +54,28 @@ export async function pieceDigests(body: RunnerApiResponseBody): Promise<Buffer>
   }
   if (rest.length) digests.push(digest(rest));
   return Buffer.concat(digests);
+}
+
+/** Reads the stored file once, keeps none of it, and stops at the first byte too many or when the signal ends the wait. */
+export async function storedFileIsWhole(open: () => Promise<{ stream: Readable }>, saved: { byteSize: number; sha256: string }, signal: AbortSignal): Promise<boolean> {
+  let stream: Readable | undefined;
+  const ended = new Promise<boolean>(resolve => {
+    signal.addEventListener("abort", () => { stream?.destroy(); resolve(false); }, { once: true });
+  });
+  const read = async () => {
+    stream = (await open()).stream;
+    stream.on("error", () => undefined); // An error after the wait has ended must not become an uncaught one.
+    if (signal.aborted) { stream.destroy(); return false; }
+    const hash = createHash("sha256");
+    let length = 0;
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      length += chunk.length;
+      if (length > saved.byteSize) return false;
+      hash.update(chunk);
+    }
+    return length === saved.byteSize && hash.digest("hex") === saved.sha256;
+  };
+  return Promise.race([read().catch(() => false), ended]);
 }
 
 export class RunnerApiSavedAnswers {
