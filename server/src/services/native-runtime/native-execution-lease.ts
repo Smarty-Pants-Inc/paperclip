@@ -8,6 +8,7 @@ import { OPERATOR_ATTESTED_CONTROLLER_HOST } from "./native-controller-host-reco
 import { NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
 import type { NativeExecutionBinding } from "./native-active-runs.js";
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
+import { logger } from "../../middleware/logger.js";
 import { recordMissedLeaseRenewal } from "../server-metrics.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { holdControllerInstanceForLeaseWrite } from "../controller-instance-lease.js";
@@ -512,6 +513,8 @@ async function renewNativeSessionExecutionLeaseDeadline(
   // Use the existing private pool; application queries must not consume the
   // remote controller's short renewal window. The timeout cancels actual SQL.
   let confirmedDeadline = 0;
+  // Fork: why nothing was renewed, for the log line of a missed renewal.
+  let refusal: RenewalRefusal = "expired";
   const [updated] = await livenessDb(input.db).transaction(async tx => {
     await tx.execute(sql`select set_config('statement_timeout', ${`${statementTimeoutMs}ms`}, true)`);
     const owner = and(
@@ -532,13 +535,13 @@ async function renewNativeSessionExecutionLeaseDeadline(
       // wait for intake's KEY SHARE on the coordinator or its lock on the run.
       const [locked] = await tx.select({ id: nativeRunFinalizations.runId })
         .from(nativeRunFinalizations).where(owner).for("no key update");
-      if (!locked) return [];
+      if (!locked) { refusal = "not_found"; return []; }
     } else {
       await lockNativeExecutionLeaseForReacquire(tx, input);
     }
     // Several run controllers: a boot that a sibling fenced renews nothing,
     // and a renewal keeps its boot from being fenced (holdControllerInstanceForLeaseWrite).
-    if (crossProcess && !await holdControllerInstanceForLeaseWrite(tx, controller.bootId)) return [];
+    if (crossProcess && !await holdControllerInstanceForLeaseWrite(tx, controller.bootId)) { refusal = "fenced"; return []; }
     // The database extends from UPDATE time. Exclude connection/lock waits,
     // but conservatively include UPDATE/commit response time without assuming
     // that this server's wall clock agrees with the database's clock.
@@ -555,7 +558,7 @@ async function renewNativeSessionExecutionLeaseDeadline(
         controllerGeneration: input.reacquire?.controllerGeneration })))
       .returning({ runId: nativeRunFinalizations.runId });
   });
-  if (!updated) throw new Error("native_session_lease_lost");
+  if (!updated) throw new Error("native_session_lease_lost", { cause: refusal });
   return confirmedDeadline;
 }
 
@@ -579,6 +582,8 @@ type RenewalState = {
   nextRenewAt: number; intervalMs: number; ttlMs: number;
   /** Renews alone (not in a shared batch) after its own renewal failed where others succeeded. */
   solo: boolean;
+  /** Tries since the last renewal, and when the running one began (`performance.now()`). */
+  tries: number; tryStartedAt: number;
   /** Settles one renewal attempt of `binding` from its batch outcome. */
   renew(outcome: BatchOutcome, binding: RenewalInput): Promise<RenewalResult>;
 };
@@ -593,6 +598,20 @@ function retryableRenewalError(error: unknown) {
     if (code === "57014" || code === "40P01") return true;
   }
   return false;
+}
+
+/** Fork: why a renewal found nothing to extend. "expired" also covers a row that changed under this owner. */
+type RenewalRefusal = "not_found" | "fenced" | "expired";
+
+function missedRenewalReason(error: unknown): string {
+  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
+    if (typeof cause === "string") return cause;
+    const code = (cause as { code?: unknown }).code;
+    if (code === "57014") return "cancelled";
+    if (code === "40P01") return "deadlock";
+    if (typeof code === "string") return `error ${code}`;
+  }
+  return "error";
 }
 
 // Preparation and execution share one renewal. Each caller releases its own
@@ -636,7 +655,7 @@ const RENEWAL_BATCH_RETRY_MS = 1_000;
 /** A batch still running after this long no longer holds back the next one. */
 const RENEWAL_BATCH_STALLED_MS = 15_000;
 
-type BatchOutcome = { renewed: number } | { lost: true } | { alone: true } | { failed: unknown };
+type BatchOutcome = { renewed: number } | { lost: RenewalRefusal } | { alone: true; skipped?: boolean } | { failed: unknown };
 
 type BatchRow = { state: RenewalState; binding: RenewalInput };
 
@@ -673,11 +692,11 @@ async function renewNativeExecutionLeaseBatch(db: Db, rows: BatchRow[]): Promise
     for (const row of rows) {
       const isLive = lockedRows.get(row.binding.runId);
       // Not locked: missing, another owner's, or busy. The single path decides.
-      if (isLive === undefined) outcomes.set(row.state, { alone: true });
-      else if (fencedBoots?.has(row.binding.controller.bootId)) outcomes.set(row.state, { lost: true });
+      if (isLive === undefined) outcomes.set(row.state, { alone: true, skipped: true });
+      else if (fencedBoots?.has(row.binding.controller.bootId)) outcomes.set(row.state, { lost: "fenced" });
       else if (isLive) live.push(row);
       // A lapsed local lease may be taken back only under the run row lock.
-      else outcomes.set(row.state, reacquires(row.binding) ? { alone: true } : { lost: true });
+      else outcomes.set(row.state, reacquires(row.binding) ? { alone: true } : { lost: "expired" });
     }
     if (live.length === 0) return;
     const renewed = await tx.execute<{ run_id: string }>(sql`
@@ -697,7 +716,7 @@ async function renewNativeExecutionLeaseBatch(db: Db, rows: BatchRow[]): Promise
       outcomes.set(row.state, renewedIds.has(row.binding.runId) ? { renewed: sampledAt + row.state.ttlMs }
         // A local lease that lapsed between the lock and the update may still
         // be taken back; only the single path can decide that.
-        : reacquires(row.binding) ? { alone: true } : { lost: true });
+        : reacquires(row.binding) ? { alone: true } : { lost: "expired" });
     }
   });
   return outcomes;
@@ -765,7 +784,10 @@ export async function renewNativeExecutionLeasesNow(db: Db): Promise<void> {
 
 function startRenewalBatches(db: Db, schedule: RenewalSchedule, due: RenewalState[]) {
   const now = performance.now();
-  for (const state of due) { state.busy = true; state.nextRenewAt = now + state.intervalMs; }
+  for (const state of due) {
+    state.busy = true; state.nextRenewAt = now + state.intervalMs;
+    state.tries += 1; state.tryStartedAt = now;
+  }
   const flush = now;
   schedule.flushing = flush;
   const batches: Promise<unknown>[] = [];
@@ -862,27 +884,41 @@ export function startNativeSessionExecutionLeaseRenewal(input: RenewalInput): Na
       if (advanced !== false || state!.input !== binding) return;
       lose(error);
     };
+    // Fork: one line for a try that renewed nothing, or only after the row was busy. Until it ends, a lease that is
+    // running out leaves no other trace: a cancelled try is retried, and a skipped row is not an error.
+    const report = (why: string, skipped: boolean, renewedAlone = false) => {
+      if (state!.references === 0) return;
+      const now = performance.now();
+      const line = { runId: state!.input.runId, try: state!.tries, why, skipped, waitedMs: Math.round(now - state!.tryStartedAt),
+        leaseLeftMs: Math.round(state!.confirmedDeadline - now) };
+      if (renewedAlone) logger.info(line, "native execution lease renewed late: its row was busy");
+      else logger.warn(line, "native execution lease renewal missed");
+    };
     const renew = async (outcome: BatchOutcome, binding: RenewalInput): Promise<RenewalResult> => {
       let retrySoon = false, moreSql = false;
       try {
         if (state!.lost) return "settled";
         if ("renewed" in outcome) { renewed(outcome.renewed); return "renewed"; }
-        if ("lost" in outcome) { moreSql = true; await failed(new Error("native_session_lease_lost"), binding); return "failed"; }
+        if ("lost" in outcome) { moreSql = true; report(outcome.lost, false); await failed(new Error("native_session_lease_lost"), binding); return "failed"; }
         if ("failed" in outcome && retryableRenewalError(outcome.failed)) {
           // A cancelled shared statement says nothing about any one lease:
           // extend nothing and retry soon. Each run's own deadline still
           // detaches it if renewals keep failing.
           retrySoon = true;
+          report(missedRenewalReason(outcome.failed), false);
           state!.nextRenewAt = Math.min(state!.nextRenewAt, performance.now() + RENEWAL_BATCH_RETRY_MS);
           return "settled";
         }
         // Renew alone: the single path decides this row, and when the batch
         // failed for another reason, a bad row costs only its own run.
         moreSql = true;
+        const skipped = "alone" in outcome && outcome.skipped === true;
         return await renewNativeSessionExecutionLeaseDeadline({ ...binding, leaseTtlMs: ttlMs,
           reacquire: reacquires(binding) ? { controllerGeneration: binding.controllerGeneration! } : undefined })
-          .then((confirmed): RenewalResult => { renewed(confirmed); state!.solo = false; return "renewed"; },
-            async (error: unknown): Promise<RenewalResult> => { await failed(error, binding); return "failed"; });
+          .then((confirmed): RenewalResult => { if (skipped) report("busy", skipped, true);
+            renewed(confirmed); state!.solo = false; return "renewed"; },
+            async (error: unknown): Promise<RenewalResult> => { report(missedRenewalReason(error), skipped);
+              await failed(error, binding); return "failed"; });
       } finally {
         state!.busy = false;
         // A tick that passed while this attempt was in flight is skipped, as
@@ -899,13 +935,14 @@ export function startNativeSessionExecutionLeaseRenewal(input: RenewalInput): Na
     const confirmedDeadline = input.confirmedDeadline ?? performance.now() + ttlMs;
     const adopt = (confirmed: number) => {
       if (state!.lost || confirmed <= state!.confirmedDeadline) return;
+      state!.tries = 0;
       clearTimeout(state!.deadline);
       state!.confirmedDeadline = confirmed;
       state!.deadline = deadline(confirmed - performance.now());
     };
     state = { input, references: 1, pending: Promise.resolve(), busy: false, lost: null,
       deadline: deadline(confirmedDeadline - performance.now()), confirmedDeadline, loss: Promise.resolve(), adopt,
-      nextRenewAt: performance.now() + intervalMs, intervalMs, ttlMs, solo: false, renew };
+      nextRenewAt: performance.now() + intervalMs, intervalMs, ttlMs, solo: false, tries: 0, tryStartedAt: performance.now(), renew };
     owners.set(input.leaseOwner, state);
     schedule.leases.add(state);
     scheduleRenewals(input.db, schedule);
