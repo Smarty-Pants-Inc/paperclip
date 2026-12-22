@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { beforeAll } from "vitest";
 import { CLOUD_RUNTIME_IDENTITY_AUDIENCE, CLOUD_RUNTIME_IDENTITY_ISSUER, CLOUD_RUNTIME_IDENTITY_JWS_TYPE } from "../services/cloud-runtime-identity.js";
 import { prepareMaintenanceRuntime } from "./helpers/maintenance/runtime-build.js";
+import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { startMaintenanceServer, withMaintenanceProvider } from "./helpers/maintenance/server-harness.js";
 import {
   describeMaintenanceDatabase,
@@ -372,6 +373,12 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
         const company = await server.api<{ id: string }>("POST", "/companies", { name: "Drain activation" });
         await server.api("PATCH", "/instance/settings/experimental", { enableExternalObjects: true });
         await server.advance(30_000); await server.settled();
+        // A fast skill-package upload's deferred controller-lease stamp can fire
+        // during the advance above under the fake clock; let its lease holding
+        // check and the following idle check (controller-instance-lease.ts)
+        // settle before opening the idle-drain window.
+        await server.advance(30_000); await server.settled();
+        await server.advance(30_000); await server.settled();
         await fixture.$client.unsafe(`create or replace function maintenance_hold_issue() returns trigger language plpgsql as $$begin
           if new.title = 'First write during idle drain' then perform pg_advisory_xact_lock(913701); end if;
           return new; end$$`);
@@ -703,9 +710,8 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
     const companyId = randomUUID(), agentId = randomUUID();
     const pair = generateKeyPairSync("ed25519");
     const publicJwk = { ...pair.publicKey.export({ format: "jwk" }), kid: "maintenance-routine-key", use: "sig", alg: "EdDSA" };
-    const storageRequests: string[] = [];
-    const storage = createServer((req, res) => { storageRequests.push(req.url!); res.statusCode = 500; res.end("Unexpected S3 request in routine fixture"); });
-    await withMaintenanceProvider(storage, async origin => {
+    const storage = createMaintenanceS3Boundary();
+    await withMaintenanceProvider(storage.server, async origin => {
       const fixture = createDb(databaseUrl, { maxConnections: 1 });
       let runtime: Awaited<ReturnType<typeof startMaintenanceServer>> | undefined;
       try {
@@ -716,6 +722,13 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
         const server = runtime = await startMaintenanceServer(databaseUrl, { clock: true, suppressed: true,
         cloud: { jwks: JSON.stringify({ keys: [publicJwk] }), s3Origin: origin, standby: false } });
         await server.settled();
+        const startupStorage = storage.snapshot();
+        expect(startupStorage.errors).toEqual([]);
+        expect(startupStorage.requests.length).toBeGreaterThan(0);
+        for (const req of startupStorage.requests) {
+          expect(req.status).toBeLessThan(300);
+          expect(req.path.startsWith(`/maintenance-test/${companyId}/skill-packages/`)).toBe(true);
+        }
         const routine = await server.api<{ id: string }>("POST", `/companies/${companyId}/routines`, {
           title: "Ordinary projected routine", assigneeAgentId: agentId, concurrencyPolicy: "always_enqueue",
         });
@@ -761,10 +774,12 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
         expect(cancelHold!.status).toBe("released");
         const [executions] = await fixture.$client`select count(*)::integer as count from heartbeat_runs where company_id=${companyId}`;
         expect(executions!.count).toBe(0);
-        expect(storageRequests).toEqual([]);
+        const postSettleStorage = storage.snapshot();
+        expect(postSettleStorage.errors).toEqual([]);
+        expect(postSettleStorage.requests.slice(startupStorage.requests.length)).toEqual([]);
         await writeFile(path.join(server.directory, "routine-measurement.json"), JSON.stringify({
           phase: "ordinary-routine-service-completion-during-drain", completionBoundary: "actual issueService.update with runtime-owned DB; excludes redundant route projection hook", companyId, routineId: routine.id, runId: run.id,
-          before, drained, projected, restoredRun, cancelled, restored, cancelHold, executions: executions!.count, storageRequests,
+          before, drained, projected, restoredRun, cancelled, restored, cancelHold, executions: executions!.count, storageRequests: postSettleStorage.requests,
           suppression: "PAPERCLIP_IN_WORKTREE; actual production policy", frames: server.proxy.frames,
         }, null, 2));
       } finally {

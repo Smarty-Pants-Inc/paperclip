@@ -1,4 +1,5 @@
-import { uiStyle } from "@/lib/ui-refresh";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { Badge } from "@/components/ui/badge";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useMemo } from "react";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
@@ -148,6 +149,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
           }
 
           const Icon = item.icon;
+          const count = item.badge != null && item.badge > 99 ? "99+" : item.badge;
           return (
             <NavLink
               key={item.label}
@@ -167,11 +169,16 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
                 <>
                   <span className="relative inline-flex items-center justify-center">
                     <Icon className={cn(uiStyle("h-(--sz-18px) w-(--sz-18px)", "size-5"), isActive && "stroke-(length:--sw-2_3)")} />
-                    {item.badge != null && item.badge > 0 && (
+                    {item.badge != null && item.badge > 0 && (uiRefresh ? (
+                      <Badge variant="ghost" aria-hidden="true" data-slot="mobile-nav-badge"
+                        className="mobile-tab-badge pointer-events-none absolute -top-1 left-full -translate-x-2 count-unread count-compact">
+                        {count}
+                      </Badge>
+                    ) : (
                       <span aria-hidden="true" data-slot="mobile-nav-badge" className="mobile-tab-badge pointer-events-none absolute -top-1.5 left-3 tabular-nums">
-                        {item.badge > 99 ? "99+" : item.badge}
+                        {count}
                       </span>
-                    )}
+                    ))}
                   </span>
                   <span className="truncate">{item.label}</span>
                 </>

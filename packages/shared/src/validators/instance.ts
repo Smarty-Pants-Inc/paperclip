@@ -90,6 +90,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableRecords: z.boolean().default(false),
   enableDecisions: z.boolean().default(false),
   enableFastResponses: z.boolean().default(false),
+  enableDecisionPrioritization: z.boolean().default(false),
   enableGoalsSidebarLink: z.boolean().default(false),
   enableServerInfoDebugView: z.boolean().default(false),
   enablePaperclipDeveloperMode: z.boolean().default(false),
@@ -116,6 +117,9 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableWorktreeRunExecution: z.boolean().default(false),
   enableInteractiveDecisionViews: z.boolean().default(false),
   enableCodeMode: z.boolean().default(false),
+  // Not a flag: the agents that are principals' agents, set by the instance operator (no product UI).
+  // Unset (absent or null) keeps every member's main agent in the sidebar list.
+  principalAgentIds: z.array(z.string().uuid()).max(100).nullable().optional(),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),
 }).strict();

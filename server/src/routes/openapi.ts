@@ -78,10 +78,12 @@ import {
   CHARACTER_STATES,
   agentAppearanceSchema,
   setAgentAvatarSchema,
+  updatePrimaryAgentListingSchema,
   createAgentSchema,
   createAgentHireSchema,
   updateAgentSchema,
   updatePrimaryAgentSchema,
+  primaryAgentMessageSchema,
   updateAgentPermissionsSchema,
   updateAgentPermissionGrantSchema,
   updateAgentInteractionPermissionsSchema,
@@ -198,12 +200,14 @@ import {
   importProviderCostsSchema,
   adjustCostSchema,
   // Sidebar
+  upsertCompanySidebarPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
   // Announcements
   announcementIdSchema,
   announcementSchema,
+  currentAnnouncementQuerySchema,
   dismissAnnouncementSchema,
   // Execution workspaces
   reconcileExecutionWorkspaceBranchSchema,
@@ -1512,7 +1516,8 @@ const mcpSkillsBoardOperations = [
 ] as const;
 
 // These operations require a board connection manager, not delegated agent access.
-const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean() }).strict();
+const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean(),
+  reason: z.enum(["session_bus", "status_unanswered", "credits_on", "credits_unconfirmed"]).optional() }).strict();
 const agyBoardOperations = [
   ["get", "/api/companies/{companyId}/ai-connections/agy", "List available Gemini assignments and accounts you manage",
     z.array(z.object({
@@ -1557,6 +1562,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/attention/run-history",
   "GET /api/companies/{companyId}/attention/summary",
   "GET /api/companies/{companyId}/attention/tasks",
+  "POST /api/companies/{companyId}/attention/prioritization/reset",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
@@ -1598,7 +1604,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/projects/{id}/git-authorization",
   "DELETE /api/issues/{id}/documents/{key}",
   "GET /api/companies/{companyId}/decisions",
-  "GET /api/cloud/stacks",
   "GET /api/companies/{companyId}/cloud-inference/status",
   "POST /api/companies/{companyId}/cloud-inference/migrate",
   "POST /api/companies/{companyId}/cloud-inference/telemetry",
@@ -1630,7 +1635,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/workspace-preferences/me",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
-  "GET /api/companies/{companyId}/primary-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
@@ -1732,6 +1736,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
   "PUT /api/companies/{companyId}/primary-agents/{userId}",
+  "PUT /api/companies/{companyId}/primary-agent/me/listing",
 ]);
 
 const CREATED_OPERATIONS = new Set([
@@ -1811,6 +1816,16 @@ function operationKey(method: string, path: string) {
 
 function isVoiceSessionOperation(path: string) { return /^\/api\/companies\/\{companyId\}\/voice-(sessions|callbacks|phone|history)(?:\/|$)/.test(path); }
 
+/** Board operations that only a person signed in through the browser may call: a board key is refused too. */
+const SESSION_BOUND_OPERATIONS = new Set([
+  "PUT /api/companies/{companyId}/primary-agent/me/listing",
+]);
+
+/** A sentence added to an operation's registered description, kept apart so a change to that registration merges cleanly. */
+const OPERATION_DESCRIPTION_NOTES: Record<string, string> = {
+  "GET /api/companies/{companyId}/primary-agents": " A person who took their primary agent off this list (PUT /api/companies/{companyId}/primary-agent/me/listing) is left out of it for everyone else.",
+};
+
 function isBoardOnlyOperation(method: string, path: string) {
   if (isVoiceSessionOperation(path)) return true;
   const key = operationKey(method, path);
@@ -1840,6 +1855,7 @@ function resolveOperationAuthLevel(
   if (AGENT_SETUP_TOKEN_OPERATIONS.has(key)) return "agent_setup_token";
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
+  if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
@@ -1950,10 +1966,12 @@ function applyDocumentFixups(document: any): any {
                 ? { actor: "board_or_agent" }
                 : { actor: "public" };
 
-      if (isVoiceSessionOperation(path)) {
+      if (isVoiceSessionOperation(path) || SESSION_BOUND_OPERATIONS.has(operationKey(method, path))) {
         operation.security = [{[BOARD_SESSION_AUTH_SCHEME]: []}];
         operation["x-paperclip-authorization"] = {actor: "board", sessionBound: true};
       }
+      const descriptionNote = OPERATION_DESCRIPTION_NOTES[operationKey(method, path)];
+      if (descriptionNote) operation.description = `${operation.description ?? ""}${descriptionNote}`;
 
       const key = operationKey(method, path);
       // The setup token is only ever valid or not (401); it has no permissions to be refused.
@@ -2139,22 +2157,28 @@ registry.registerPath({
           )
           .optional(),
         serverInfo: healthServerInfoSchema.optional(),
+        processRole: z.enum(["all", "web", "worker"]).optional(),
+        bootId: z.string().optional(),
+        pid: z.number().int().optional(),
       }),
     ),
     // The database-unreachable body still carries version and commit so
     // deployment tooling can verify the running build during an outage;
-    // serverInfo rides only on full-details (board/agent) responses.
+    // serverInfo and process identity ride only on full-details (board/agent) responses.
     503: {
       description: "Service unavailable",
       content: {
         "application/json": {
           schema: z.object({
             status: z.literal("unhealthy"),
-            version: z.string(),
-            serverVersion: z.string(),
+            version: z.string().optional(),
+            serverVersion: z.string().optional(),
             commit: z.string().nullable(),
             error: z.literal("database_unreachable"),
             serverInfo: healthServerInfoSchema.optional(),
+            processRole: z.enum(["all", "web", "worker"]).optional(),
+            bootId: z.string().optional(),
+            pid: z.number().int().optional(),
           }),
         },
       },
@@ -2193,22 +2217,6 @@ registry.registerPath({
 });
 
 // ─── Companies ───────────────────────────────────────────────────────────────
-
-registry.registerPath({
-  method: "get",
-  path: "/api/cloud/stacks",
-  tags: ["cloud"],
-  summary: "List the current Cloud tenant user's stacks",
-  responses: {
-    200: r.ok(),
-    403: r.forbidden,
-    404: r.notFound,
-    429: { description: "Paperclip Cloud is rate limiting portfolio reads (code cloud_portfolio_rate_limited). Retry-After, when present, gives whole seconds from 1 to 300. Not cached." },
-    502: r.serverError,
-    503: r.serverError,
-    500: r.serverError,
-  },
-});
 
 const cloudTrialInferenceStatusSchema = z.object({
   enabled: z.boolean(),
@@ -4145,6 +4153,7 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Get an agent",
+  description: "The agent's detail. For a caller who may read its configuration, nameFixed is true when the agent is live and an active member of the company holds it as their primary agent, listed in GET /api/companies/{companyId}/primary-agents or not: PATCH refuses to rename it for anyone but an instance admin.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -4593,7 +4602,7 @@ registry.registerPath({
     params: z.object({ companyId: z.string(), type: z.string() }),
     query: z.object({
       provider: z
-        .enum(["codex", "acpx", "opencode", "pi_rpc", "claude_managed", "aws_agentcore", "openrouter"])
+        .enum(["codex", "acpx", "opencode", "pi_rpc", "claude_managed", "aws_agentcore", "openrouter", "boundless"])
         .optional(),
       environmentId: z.string().optional(),
       refresh: z.string().optional(),
@@ -4836,6 +4845,16 @@ registry.registerPath({
   description: "Requires Agent Chat to be enabled. Returns accessible conversations in the company, ordered by most recent activity. Each agent has one conversation per user.",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap",
+  tags: ["issues"],
+  summary: "Get an agent chat's initial bootstrap by company issue prefix",
+  description: "User-only read-only bootstrap for a hard load of /:companyPrefix/chats/:agentRef. Resolves the company by URL issuePrefix, the agent (restricted view), the user's conversation issue (if any), and its chat-bootstrap payload in one round trip. Returns 404 when the prefix does not match an accessible company or the agent/conversation is unreadable. Private, no-store.",
+  request: { params: z.object({ companyPrefix: z.string(), agentRef: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({
@@ -7050,7 +7069,7 @@ registry.registerPath({
       activitySince: z.string().datetime().optional(),
       activityUntil: z.string().datetime().optional(),
       queue: z.string().min(1).optional(),
-      sort: z.enum(["activity", "decide"]).optional(),
+      sort: z.enum(["activity", "decide", "priority"]).optional(),
       cursor: z.string().min(1).optional(),
       limit: z.coerce.number().int().min(1).max(100).optional(),
     }),
@@ -7089,6 +7108,21 @@ for (const [projection, responseSchema] of [
     responses: { 200: r.ok(responseSchema), 401: r.unauthorized, 403: r.forbidden },
   });
 }
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/attention/prioritization/reset",
+  tags: ["inbox"],
+  summary: "Reset learned /decisions prioritization profile and cached scores",
+  description:
+    "Requires a board user with company access. Clears the requesting user's learned /decisions priority profile and deletes their cached personalized attention scores for this company.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: {
+    200: r.ok(z.object({ ok: z.literal(true) })),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
@@ -7792,9 +7826,9 @@ registry.registerPath({
   summary: "Update sidebar preferences for company",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(upsertSidebarOrderPreferenceSchema),
+    body: jsonBody(upsertCompanySidebarPreferenceSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict },
 });
 
 registry.registerPath({
@@ -7844,6 +7878,7 @@ const primaryAgentPreferenceResponse = z.object({
   userId: z.string(),
   primaryAgentId: z.string().uuid().nullable(),
   initialized: z.boolean(),
+  listed: z.boolean(),
 });
 
 for (const method of ["get", "put"] as const) {
@@ -7873,7 +7908,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/primary-agents",
   tags: ["agents"],
   summary: "List other people's primary agents",
-  description: "For the sidebar's read-only list. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key and agent credentials are refused.",
+  description: "For the sidebar's read-only list, and for a primary agent that addresses another person's primary agent. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. When the instance operator has set experimental.principalAgentIds, only listed agents are returned. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key is refused. An agent may read it only when it is the current primary agent of an active member of the company, with a standard credential; every other agent is refused with 403, whoever it acts for. An agent is never given conversationIssueId (always null): it addresses a person's primary agent by the person, with POST /api/companies/{companyId}/primary-agents/{userId}/messages.",
   request: { params: z.object({ companyId: z.string().uuid() }) },
   responses: {
     200: r.ok(z.array(z.object({
@@ -7884,6 +7919,29 @@ registry.registerPath({
     }))),
     401: r.unauthorized,
     403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/primary-agents/{userId}/messages",
+  tags: ["agents"],
+  summary: "Message another person's primary agent",
+  description: "For a primary agent only: the current primary agent of an active member of the company, in its own running task run, with a standard credential. Every other agent and every person is refused with 403. The server finds the named person's current primary agent and that person's chat with it (it opens the chat when there is none), posts the text there as the sending agent's message, and wakes the receiving agent as for a comment. The person is found whether or not their primary agent is listed by GET /api/companies/{companyId}/primary-agents. The answer names neither the receiving agent nor the chat. The checks of a message in another agent's chat apply: the run's own task must not be private, the receiving agent's interaction settings, the comment permission and the shared cross-issue run cap. A retry with the same idempotencyKey and text returns the first receipt with 200 and no second message or wake; the same key with other text is refused with 409. 404 means the person has no primary agent in this company.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), userId: z.string() }),
+    body: jsonBody(primaryAgentMessageSchema),
+  },
+  responses: {
+    200: r.ok(z.object({ userId: z.string(), commentId: z.string().uuid(), replayed: z.literal(true) })),
+    201: { ...r.ok(z.object({ userId: z.string(), commentId: z.string().uuid(), replayed: z.literal(false) })), description: "Message saved" },
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+    429: r.tooManyRequests,
   },
 });
 
@@ -7908,6 +7966,25 @@ registry.registerPath({
   },
 });
 
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agent/me/listing",
+  tags: ["agents"],
+  summary: "Show or hide my primary agent in other people's SMARTIES list",
+  description: "The person's own switch, for their own row in this company: listed false keeps their primary agent off the list that GET /api/companies/{companyId}/primary-agents gives everyone else. The default is listed. Only the person, signed in (a browser session, or a Cloud workspace session that is not a support login) and an active member of the company, may set it, and only for themself: agents, board keys, assistant connections and the implicit local board are refused with 403, and no route sets it for another person, an instance admin included. Hidden changes nothing else: the agent keeps its owner, its conversation and its messages, and the person still sees it as their own. The choice stays with the person when their primary agent changes. A change is recorded as activity primary_agent.listing_updated, naming the person and the new choice, not the agent.",
+  request: {
+    params: z.object({ companyId: z.string().uuid() }),
+    body: jsonBody(updatePrimaryAgentListingSchema),
+  },
+  responses: {
+    200: r.ok(primaryAgentPreferenceResponse),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
 // ─── Announcements ───────────────────────────────────────────────────────────
 
 const announcementResponseHeaders = {
@@ -7919,9 +7996,11 @@ registry.registerPath({
   path: "/api/announcements/current",
   tags: ["announcements"],
   summary: "Get the current user's eligible announcement",
-  description: "Returns null for dismissed, disabled, unavailable, expired or incompatible content. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  description: "Returns null for dismissed, disabled, unavailable, expired, incompatible or ineligible content. Apps promotions require a company where the caller has created a real task. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  request: { query: currentAnnouncementQuerySchema },
   responses: {
     200: { ...r.ok(announcementSchema.nullable()), headers: announcementResponseHeaders },
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     500: r.serverError,
@@ -8051,6 +8130,7 @@ registry.registerPath({
   path: "/api/instance/settings",
   tags: ["instance"],
   summary: "Get instance settings",
+  description: "Only instance admins receive experimental.principalAgentIds, which can span companies.",
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
@@ -8085,7 +8165,7 @@ registry.registerPath({
   path: "/api/instance/settings/experimental",
   tags: ["instance"],
   summary: "Get experimental instance settings",
-  description: `${EXPERIMENTAL_SETTINGS_PAGE} Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
+  description: `${EXPERIMENTAL_SETTINGS_PAGE} Only instance admins receive principalAgentIds. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
   responses: { 200: r.ok(), 401: r.unauthorized },
 });
 
@@ -8094,7 +8174,7 @@ registry.registerPath({
   path: "/api/instance/settings/experimental",
   tags: ["instance"],
   summary: "Update experimental instance settings",
-  description: `${EXPERIMENTAL_SETTINGS_PAGE} Requires instance-admin access or a trusted Cloud stack admin. Operator-hidden settings and Cloud-managed feature restrictions still apply. This does not grant access to other instance administration operations. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
+  description: `${EXPERIMENTAL_SETTINGS_PAGE} Requires instance-admin access or a trusted Cloud stack admin. Only instance admins can read or change principalAgentIds. Operator-hidden settings and Cloud-managed feature restrictions still apply. This does not grant access to other instance administration operations. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
   request: { body: jsonBody(patchInstanceExperimentalSettingsSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });

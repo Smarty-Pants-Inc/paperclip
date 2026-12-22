@@ -10,9 +10,15 @@ export function isAssignmentRefusal(code: unknown): code is AssignmentRefusal {
   return code === PROJECT_ACCESS_DENIED || code === "low_trust_boundary_mismatch";
 }
 
+export type ProjectAccessDeniedReason = "low_trust_boundary" | "private_project";
+
 /** Carries a safe, typed setup failure without changing the authorization decision. */
 export class ProjectAccessDeniedError extends HttpError {
-  constructor(readonly projectId: string) {
-    super(403, "Project is outside this low-trust boundary.");
+  constructor(
+    readonly projectId: string,
+    message = "Project is outside this low-trust boundary.",
+    readonly reason: ProjectAccessDeniedReason = "low_trust_boundary",
+  ) {
+    super(403, message);
   }
 }

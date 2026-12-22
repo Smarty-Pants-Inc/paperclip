@@ -24,10 +24,12 @@ import {
   type AttentionDetailImage,
   type AttentionItem,
   type AttentionProjectRef,
+  type AttentionSubject,
   type AttentionWorkspaceRef,
   type IssueReviewPolicy,
 } from "@paperclipai/shared";
 import { firstApprovalIssueId } from "./approval-visibility.js";
+import { issueStatusProjectionFields } from "./issue-display-status.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
@@ -51,6 +53,9 @@ export type IssueSummaryRow = {
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
   conversationAgentId?: string | null;
+  conversationUserId?: string | null;
+  executionWorkspaceId?: string | null;
+  statusProjection?: Pick<AttentionSubject, "displayStatus" | "unblockDescriptor">;
   createdAt: Date;
   updatedAt: Date;
   project: AttentionProjectRef | null;
@@ -455,6 +460,9 @@ export async function materializeAndReadQueueAndTriage(
   readDb: Db,
   companyId: string,
   items: AttentionItem[],
+  options?: {
+    preloadedTriageRows?: Array<typeof decisionTriage.$inferSelect>;
+  },
 ): Promise<{
   queueRows: QueueMembershipRow[];
   triageRows: Array<typeof decisionTriage.$inferSelect>;
@@ -469,11 +477,13 @@ export async function materializeAndReadQueueAndTriage(
     decisionQueueItems.sourceId,
     items,
   );
-  const triagePredicate = groupedSourcePredicate(
-    decisionTriage.sourceKind,
-    decisionTriage.sourceId,
-    items,
-  );
+  const triagePredicate = options?.preloadedTriageRows
+    ? undefined
+    : groupedSourcePredicate(
+        decisionTriage.sourceKind,
+        decisionTriage.sourceId,
+        items,
+      );
   const prCandidateIssueIds = [
     ...new Set(items.map(attentionSeedIssueId).filter((id): id is string => Boolean(id))),
   ];
@@ -514,12 +524,14 @@ export async function materializeAndReadQueueAndTriage(
       return found;
     })(),
     queryQueueMemberships(readDb, companyId, queuePredicate),
-    triagePredicate
-      ? readDb
-          .select()
-          .from(decisionTriage)
-          .where(and(eq(decisionTriage.companyId, companyId), triagePredicate))
-      : Promise.resolve([]),
+    options?.preloadedTriageRows
+      ? Promise.resolve(options.preloadedTriageRows)
+      : triagePredicate
+        ? readDb
+            .select()
+            .from(decisionTriage)
+            .where(and(eq(decisionTriage.companyId, companyId), triagePredicate))
+        : Promise.resolve([]),
   ]);
 
   const queueByKey = new Map(seededQueues.map((row) => [row.key, row]));
@@ -601,6 +613,8 @@ export async function issueSummaryMap(
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
+        executionWorkspaceId: issues.executionWorkspaceId,
         createdAt: issues.createdAt,
         updatedAt: issues.updatedAt,
       })
@@ -625,6 +639,9 @@ export async function issueSummaryMap(
       assigneeAgentId: issues.assigneeAgentId,
       assigneeUserId: issues.assigneeUserId,
       conversationAgentId: issues.conversationAgentId,
+      conversationUserId: issues.conversationUserId,
+      executionWorkspaceId: issues.executionWorkspaceId,
+      ...issueStatusProjectionFields(),
       createdAt: issues.createdAt,
       updatedAt: issues.updatedAt,
       projectId: projects.id,
@@ -652,6 +669,9 @@ export async function issueSummaryMap(
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,
     conversationAgentId: row.conversationAgentId,
+    conversationUserId: row.conversationUserId,
+    executionWorkspaceId: row.executionWorkspaceId,
+    statusProjection: { displayStatus: row.displayStatus, unblockDescriptor: row.unblockDescriptor },
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     project: row.projectId && row.projectName ? {

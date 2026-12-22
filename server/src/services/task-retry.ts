@@ -24,6 +24,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
+import { beforeCapTurn, refuseCapRetry, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
@@ -396,6 +397,11 @@ function admitTaskRetry(input: TaskRetryRequest) {
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
     }
+    // An automatic Retry acts on behalf of the user, but isn't a new
+    // request from that user. A direct click or comment still is.
+    if (input.initiatedBy && input.initiatedBy !== "person_comment" && await refuseCapRetry(db, latest)) {
+      return { requestId: null, accepted: false, stale: true, observedRunId: latest.id, chatActionId: undefined };
+    }
     const provider = parseObject(parseObject(latest.runnerProfileJson?.nativeExecutionInput).provider);
     const startupModelRefused = issue.conversationAgentId === latest.agentId && latest.nativeIssueId === issue.id &&
       isPiChatStartupModelRejection(latest, typeof provider.kind === "string" ? provider.kind : null,
@@ -477,7 +483,16 @@ function admitTaskRetry(input: TaskRetryRequest) {
       return { requestId: canonicalId ?? finalizeId, accepted: true, stale: false, observedRunId: latest.id,
         chatActionId: undefined, ...(finalizing ? { finalizeRunId: latest.id } : {}) };
     }
-    const busy = ["queued", "running", "scheduled_retry"].includes(latest.status);
+    // An unreserved cap can still stand down without doing any work. It
+    // cannot stand in for an accepted Retry, even if it has been claimed.
+    const withdraw = !active && beforeCapTurn(latest) && latest.issueId === issue.id &&
+      ["queued", "running", "scheduled_retry"].includes(latest.status);
+    if (withdraw) {
+      const held = await withdrawCapForRetry(db, latest);
+      if (!held) return { requestId: null, accepted: false, stale: true, observedRunId: latest.id, chatActionId: undefined };
+      Object.assign(latest, held);
+    }
+    const busy = !withdraw && ["queued", "running", "scheduled_retry"].includes(latest.status);
     if (!busy) {
       await preserveTaskRemoteWorkspaceWriter(db, issue.companyId, issue.id);
       // Historical deadline failures can predate their preservation record.

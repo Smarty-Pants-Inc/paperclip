@@ -21,7 +21,8 @@
  * (a new action after a Retry or another failure) wakes again.
  *
  * A wake that did not reach the agent is retried, boundedly. A refusal
- * (wake-on-demand off, agent paused) is retried after ten minutes. A stall whose
+ * (wake-on-demand off, agent paused) is retried when that gate changes or
+ * after ten minutes; a broken reporting chain waits for its backoff. A stall whose
  * runs failed (the keyed wake's run or a resource-wait retry carrying it) is
  * retried with a doubling wait and given up after MAX_FAILED_STALL_DELIVERIES
  * failed runs; the stall stays listed on the waiter's page. A waiter whose last
@@ -31,12 +32,14 @@
  */
 import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Placeholder } from "drizzle-orm";
 import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import type { BlockerStallGate, StallTarget } from "../issue-recovery-notifications.js";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
   type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
 import { REFUSED_ASSIGNMENT_POLICY, isAssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
+import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { authorizationService } from "../authorization.js";
 import { preparedStatements } from "../prepared-statements.js";
 import { awaitingWorkspaceAdoption } from "../workspace-recovery-source.js";
@@ -121,7 +124,7 @@ type StallFilter = { companyId?: string | null; issueId?: string | null; issueId
 /** The stalled issues matching `filter` and the recovery action each one waits on. */
 async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PASS, includeMaker = true) {
   if (filter.issueIds && filter.issueIds.length === 0) return [];
-  return db.select({
+  const selectColumns = {
     actionId: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
     kind: issueRecoveryActions.kind, cause: issueRecoveryActions.cause, status: issueRecoveryActions.status,
     ownerType: issueRecoveryActions.ownerType, nextAction: issueRecoveryActions.nextAction,
@@ -130,33 +133,67 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
     makerRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'makerRunId'`,
     issueId: issues.id, identifier: issues.identifier, title: issues.title, issueStatus: issues.status, parentId: issues.parentId,
     projectId: issues.projectId, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
-  }).from(issueRecoveryActions)
-    .innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(
-      filter.companyId ? eq(issueRecoveryActions.companyId, filter.companyId) : undefined,
-      filter.issueId ? eq(issueRecoveryActions.sourceIssueId, filter.issueId) : undefined,
-      filter.issueIds ? inArray(issueRecoveryActions.sourceIssueId, [...filter.issueIds]) : undefined,
-      filter.afterActionId ? gt(issueRecoveryActions.id, filter.afterActionId) : undefined,
-      notInArray(issues.status, TERMINAL_ISSUE_STATUSES),
-      or(
-        includeMaker ? and(eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.ownerType, "agent"),
-          eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issues.status, "blocked"),
-          eq(issueRecoveryActions.returnOwnerAgentId, issues.assigneeAgentId),
-          sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`) : undefined,
-        and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+  };
+  const latestActionCondition = sql`not exists (select 1 from ${issueRecoveryActions} newer
+    where newer.company_id = ${issueRecoveryActions.companyId}
+      and newer.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and newer.created_at > ${issueRecoveryActions.createdAt})`;
+
+  // Split the two branches so PostgreSQL can use `issue_recovery_actions_active_source_uq`
+  // for open actions and drive the resolved-blocked branch from `issues` (`status = 'blocked'`)
+  // + `issue_recovery_actions_company_source_status_idx` instead of scanning all historical
+  // resolved `issue_recovery_actions` rows.
+  const [activeStalls, resolvedBlockedStalls] = await Promise.all([
+    db.select(selectColumns)
+      .from(issueRecoveryActions)
+      .innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.companyId, issueRecoveryActions.companyId)))
+      .where(and(
+        filter.companyId ? eq(issueRecoveryActions.companyId, filter.companyId) : undefined,
+        filter.issueId ? eq(issueRecoveryActions.sourceIssueId, filter.issueId) : undefined,
+        filter.issueIds ? inArray(issueRecoveryActions.sourceIssueId, [...filter.issueIds]) : undefined,
+        filter.afterActionId ? gt(issueRecoveryActions.id, filter.afterActionId) : undefined,
+        notInArray(issues.status, TERMINAL_ISSUE_STATUSES),
+        sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+        or(
+          includeMaker ? and(eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.ownerType, "agent"),
+            eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issues.status, "blocked"),
+            eq(issueRecoveryActions.returnOwnerAgentId, issues.assigneeAgentId),
+            sql`${issueRecoveryActions.evidence}->>'routingPolicy' = ${REFUSED_ASSIGNMENT_POLICY}`) : undefined,
           // A final board refusal is not a request to the old maker via a parent edge.
-          sql`${issueRecoveryActions.evidence}->>'routingPolicy' is distinct from ${REFUSED_ASSIGNMENT_POLICY}`,
-          or(eq(issueRecoveryActions.ownerType, "board"), eq(issueRecoveryActions.status, "escalated"))),
-        and(resolvedBoardStall(), eq(issues.status, "blocked")),
-      ),
-      // Only the issue's latest action describes its current state.
-      sql`not exists (select 1 from ${issueRecoveryActions} newer
-        where newer.company_id = ${issueRecoveryActions.companyId}
-          and newer.source_issue_id = ${issueRecoveryActions.sourceIssueId}
-          and newer.created_at > ${issueRecoveryActions.createdAt})`,
-    ))
-    .orderBy(issueRecoveryActions.id)
-    .limit(limit);
+          and(sql`${issueRecoveryActions.evidence}->>'routingPolicy' is distinct from ${REFUSED_ASSIGNMENT_POLICY}`,
+            or(eq(issueRecoveryActions.ownerType, "board"), eq(issueRecoveryActions.status, "escalated"))),
+        ),
+        latestActionCondition,
+      ))
+      .orderBy(issueRecoveryActions.id)
+      .limit(limit),
+    db.select(selectColumns)
+      .from(issues)
+      .innerJoin(issueRecoveryActions, and(
+        eq(issueRecoveryActions.companyId, issues.companyId),
+        eq(issueRecoveryActions.sourceIssueId, issues.id),
+      ))
+      .where(and(
+        filter.companyId ? eq(issues.companyId, filter.companyId) : undefined,
+        filter.issueId ? eq(issues.id, filter.issueId) : undefined,
+        filter.issueIds ? inArray(issues.id, [...filter.issueIds]) : undefined,
+        filter.afterActionId ? gt(issueRecoveryActions.id, filter.afterActionId) : undefined,
+        eq(issues.status, "blocked"),
+        resolvedBoardStall(),
+        latestActionCondition,
+      ))
+      .orderBy(issueRecoveryActions.id)
+      .limit(limit),
+  ]);
+
+  if (resolvedBlockedStalls.length === 0) return activeStalls;
+  if (activeStalls.length === 0) return resolvedBlockedStalls;
+  const merged = new Map<string, (typeof activeStalls)[number]>();
+  for (const row of activeStalls) merged.set(row.actionId, row);
+  for (const row of resolvedBlockedStalls) merged.set(row.actionId, row);
+  return [...merged.values()]
+    .sort((a, b) => (a.actionId < b.actionId ? -1 : a.actionId > b.actionId ? 1 : 0))
+    .slice(0, limit);
 }
 
 type StallRow = Awaited<ReturnType<typeof readStalls>>[number];
@@ -341,13 +378,43 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
   return currentMakerStall(db, current, issueId, agentId, runId);
 }
 
+// Start from the released agent or workspace, not every recovery action in
+// the company. The worker rechecks both ends before delivering each pair.
+export async function loadStallWaiterPage(db: Db, companyId: string, gate: BlockerStallGate, cursor?: string) {
+  const limit = 25;
+  const [waiter, blocker] = cursor?.split(":") ?? [];
+  const rows = await db.execute<{ waiterId: string; blockerId: string }>(sql`
+    select w.id as "waiterId", b.id as "blockerId" from issues w
+    cross join lateral (
+      select child.id from issues child where child.company_id = w.company_id and child.parent_id = w.id
+      union
+      select r.issue_id from issue_relations r where r.company_id = w.company_id
+        and r.type = 'blocks' and r.related_issue_id = w.id
+    ) b
+    where w.company_id = ${companyId}::uuid and w.hidden_at is null and w.assignee_agent_id is not null
+      and w.status in ('todo', 'in_progress', 'in_review', 'blocked')
+      and ${"agentId" in gate ? sql`w.assignee_agent_id = ${gate.agentId}::uuid`
+        : sql`w.execution_workspace_id = ${gate.workspaceId}::uuid`}
+      and ${waiter && blocker ? sql`(w.id, b.id) > (${waiter}::uuid, ${blocker}::uuid)` : sql`true`}
+      and exists (select 1 from issue_recovery_actions a where a.company_id = w.company_id
+        and a.source_issue_id = b.id and (a.status = 'escalated' or (a.owner_type = 'board'
+          and (a.status = 'active' or (a.status = 'resolved' and a.outcome = 'blocked')))))
+    order by w.id, b.id limit ${limit}`);
+  const last = rows.at(-1);
+  return { rows, next: last && rows.length === limit ? `${last.waiterId}:${last.blockerId}` : undefined };
+}
+
 export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
-  opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number } = {}) {
+  opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number; stallTarget?: StallTarget } = {}) {
   const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, retryAt: null as number | null };
   const retryAt = (at: number) => { result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at); };
   const maxStalls = opts.maxStalls ?? MAX_STALLS_PER_PASS;
   let stalled: StallRow[];
-  if (opts.issueId) {
+  const target = opts.stallTarget;
+  if (target) {
+    if (!opts.companyId) return result;
+    stalled = await readStalls(db, { companyId: opts.companyId, issueId: target.blockerId }, 1, false);
+  } else if (opts.issueId) {
     // The per-issue sweep checks the issue itself and its own children and
     // blockers, so a stalled dependency that this sweep never visits (for
     // example an unassigned blocker) still reaches the waiting issue.
@@ -383,10 +450,20 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     }
     return agentAcceptsWakes.get(agentId)!;
   };
+  // A targeted gate release may scan several waiters (for example one workspace),
+  // so check invokability per agent.
+  const gateInvokable = new Map<string, boolean>();
+  const gateAgentCanWake = async (agentId: string) => {
+    if (!gateInvokable.has(agentId)) {
+      const [agent] = await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, opts.companyId!)));
+      gateInvokable.set(agentId, !!agent && parseHeartbeatPolicy(agent).wakeOnDemand && (await evaluateAgentInvokabilityFromDb(db, agent)).invokable);
+    }
+    return gateInvokable.get(agentId)!;
+  };
 
   for (const stall of stalled) {
     result.stalls += 1;
-    const cursorKey = `${stall.actionId}:${opts.issueId ?? "*"}`;
+    const cursorKey = `${stall.actionId}:${target ? `gate:${target.waiterId}` : opts.issueId ?? "*"}`;
     let after = waiterCursors.get(cursorKey) ?? null;
     let scanned = 0;
     for (;;) {
@@ -394,11 +471,13 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         stall, after, onlyIssueId:
           // A waiter's own sweep wakes only that waiter for its children and
           // blockers; the stalled issue's own pass covers all of its waiters.
-          opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null,
+          target ? target.waiterId : opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null,
       });
       const maker = stall.ownerType === "agent" && stall.status === "active";
       const waiters = maker ? await makerWaiter(db, stall) : await page.statement.execute(page.values);
       for (const waiter of waiters) {
+        if (target && ("agentId" in target.gate ? target.gate.agentId !== waiter.assigneeAgentId
+          : target.gate.workspaceId !== waiter.executionWorkspaceId)) continue;
         const idempotencyKey = issueBlockerStalledWakeKey({ waiterIssueId: waiter.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId });
         // (company_id, payload->>'issueId') is indexed; the key narrows to this stall.
         // A delivered or pending wake ends it. A refused one (wake-on-demand off,
@@ -408,7 +487,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // retried after a doubling wait, and not after MAX_FAILED_STALL_DELIVERIES.
         const [prior] = await db.select({
           delivered: sql<boolean>`coalesce(bool_or(${inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES)}), false)`,
-          lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})`,
+          lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})::text`,
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
@@ -433,7 +512,23 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           failed?.lastAt ? new Date(failed.lastAt).getTime() : 0);
         if (lastAttemptAt > 0) {
           const dueAt = lastAttemptAt + REFUSED_WAKE_RETRY_MS * 2 ** Math.max(0, failedRuns - 1);
-          if (dueAt > Date.now()) {
+          // Absence of a failed run does not prove refusal: a timeout or a
+          // person's Stop also leaves no failed run. Only a matching skipped
+          // agent request that never started can use an early agent release,
+          // and only when the agent can take wakes now: a broken reporting
+          // chain keeps its backoff instead of skipping again on every release.
+          let refused = false;
+          if (dueAt > Date.now() && !failedRuns && target && "agentId" in target.gate) {
+            const [last] = await db.select({ status: agentWakeupRequests.status, reason: agentWakeupRequests.reason,
+              runId: agentWakeupRequests.runId, agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, stall.companyId), eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
+            )).orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)).limit(1);
+            refused = last?.agentId === target.gate.agentId && last.status === "skipped" && last.runId === null &&
+              (last.reason === "agent.not_invokable" || last.reason === "heartbeat.wakeOnDemand.disabled") &&
+              await gateAgentCanWake(target.gate.agentId);
+          }
+          if (dueAt > Date.now() && !refused) {
             result.alreadyWoken += 1;
             retryAt(dueAt);
             continue;
@@ -454,6 +549,13 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           continue;
         }
         if (!(await acceptsWakes(waiter.assigneeAgentId!))) {
+          result.deferred += 1;
+          retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
+          continue;
+        }
+        // A targeted release is not a new refusal: when the reporting chain
+        // cannot run, defer before admission so no refusal is saved for it.
+        if (target && !(await gateAgentCanWake(waiter.assigneeAgentId!))) {
           result.deferred += 1;
           retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
           continue;
@@ -491,7 +593,32 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
               recoveryActionKind: readable ? stall.kind : null, recoveryActionStatus: stall.status, detailsWithheld: !readable },
           });
           result.woken += 1;
-        } catch {
+        } catch (error) {
+          // A save of the skipped request is a known refusal, not a failed
+          // enqueue. Compare database timestamps, not the worker's clock. Use
+          // the receipt id admission carried out of its own save, so a newer
+          // refusal for the same waiter cannot set this attempt's backoff.
+          const details = error && typeof error === "object" && "details" in error ? error.details : null;
+          const refusalRequestId = details && typeof details === "object" && !Array.isArray(details)
+            && typeof (details as Record<string, unknown>).requestId === "string"
+            ? (details as Record<string, unknown>).requestId as string : null;
+          const [savedSkip] = await db.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests)
+            .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
+              eq(agentWakeupRequests.agentId, waiter.assigneeAgentId!), eq(agentWakeupRequests.status, "skipped"),
+              eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
+              isNull(agentWakeupRequests.runId),
+              // Keep the exact receipt predicate: without an id, never attribute
+              // another skipped request to this failed enqueue.
+              refusalRequestId ? eq(agentWakeupRequests.id, refusalRequestId) : sql`false`,
+              prior?.lastRequestedAt
+                ? sql`${agentWakeupRequests.requestedAt} > ${prior.lastRequestedAt}::timestamptz` : undefined))
+            .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
+          if (savedSkip) {
+            result.deferred += 1;
+            retryAt(savedSkip.requestedAt.getTime() + REFUSED_WAKE_RETRY_MS);
+            continue;
+          }
           // The next sweep retries: no wake row with this key exists yet.
           result.failed += 1;
         }

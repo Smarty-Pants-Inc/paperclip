@@ -155,6 +155,21 @@ export interface WakeQueueTransaction {
   }): Promise<DeferredWakeCandidate | null>;
   /** Sets `status = 'failed'` guarded by the current `deferred_issue_execution` status. */
   failDeferredWake(input: { companyId: string; wakeId: string; agentId: string; now: Date }): Promise<boolean>;
+  /**
+   * Input a run handed back unsent (not a new person's act): why it is no longer current, or null to admit it. Null
+   * for any other wake. Read under the task lock; a refusal keeps the wake saved, neither promoted nor cancelled.
+   */
+  handedBackInputRefusal?(input: {
+    companyId: string; issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>; activePauseHold: boolean;
+  }): Promise<string | null>;
+  /**
+   * A saved wake that holds a stopped run's undelivered input for its author, rechecked as its turn comes: the
+   * candidate without a question the person withdrew while it waited, `"withdrawn"` when nothing else is left, or null
+   * when the row is no longer saved. The candidate itself for any other wake.
+   */
+  recheckSavedStoppedInput?(input: {
+    companyId: string; issueId: string; candidate: DeferredWakeCandidate; now: Date;
+  }): Promise<DeferredWakeCandidate | "withdrawn" | null>;
   getPauseHoldFacts(input: {
     companyId: string;
     issueId: string;
@@ -430,6 +445,8 @@ export interface WakeAdmissionReader {
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
       durableActor?: { type: string | null; id: string | null };
+      /** Matches only a wake this user requested whose saved comments are all this user's (one person's input per turn). */
+      onePersonAuthorId?: string;
     },
   ): Promise<ExistingDeferredWake | null>;
 }

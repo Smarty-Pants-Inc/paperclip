@@ -3,7 +3,8 @@
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import {
   buildAgentMentionHref,
   buildSkillMentionHref,
@@ -34,6 +35,8 @@ import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
 import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
 import { getLastComposerEffort } from "../../lib/recent-composer-effort";
 import type { ComposerRunSettings } from "./composer-run-settings";
+
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
 
 // The session lookup never answers on its own; tests set the account directly.
 vi.mock("../../api/auth", async (importOriginal) => {
@@ -196,6 +199,10 @@ vi.mock("../../context/EditorAutocompleteContext", () => ({
 let container: HTMLDivElement;
 let root: Root | null = null;
 let originalRangeRect: typeof Range.prototype.getBoundingClientRect;
+
+beforeAll(async () => {
+  await loadMarkdownEditor();
+});
 
 beforeEach(() => {
   localStorage.clear();
@@ -441,7 +448,11 @@ describe("phone composer row", () => {
 
 describe("TaskChatComposer", () => {
   describe("plain HTTP without randomUUID", () => {
-    beforeEach(() => {
+    beforeAll(async () => {
+  await loadMarkdownEditor();
+});
+
+beforeEach(() => {
       vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
     });
     afterEach(() => vi.unstubAllGlobals());
@@ -4262,7 +4273,7 @@ describe("TaskChatComposer", () => {
 
       flushSync(() => staging?.click());
       expect(staging?.getAttribute("data-selected")).toBe("true");
-      expect(staging?.className.split(" ")).toContain("bg-foreground/5");
+      expect(staging?.className.split(" ")).toContain("bg-selected");
     });
 
     it("hides Skip when the takeover already provides a request-changes path", () => {

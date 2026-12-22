@@ -5,6 +5,7 @@ import { notifyNativeEnvironmentSettlement } from "./native-environment-settleme
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { withoutCleanupVerification } from "./cleanup-verification-proof.js";
 import { withEnvironmentLeaseController } from "./environment-lease-controller.js";
@@ -108,12 +109,35 @@ export async function attachSandboxCreation(db: Db, id: string, scope: { company
   }));
 }
 
-export async function assertEnvironmentCompanyBinding(db: Db, environmentId: string, companyId: string): Promise<void> {
-  const [environment] = await db.select({ id: environments.id }).from(environments)
-    .where(eq(environments.id, environmentId)).for("update");
-  if (!environment) throw new Error("Sandbox creation environment no longer exists");
-  const bindings = await db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
-    .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId)));
+export async function assertEnvironmentCompanyBinding(
+  db: Db,
+  environmentId: string,
+  companyId: string,
+  options?: { inTransaction?: boolean },
+): Promise<void> {
+  let envExists: boolean;
+  let bindings: Array<{ companyId: string }>;
+  if (options?.inTransaction) {
+    // Only pipeline when the caller already supplies a single transaction
+    // connection so environments FOR UPDATE executes strictly before the
+    // built_in_managed_resources read on the same backend.
+    const [envRows, bindingRows] = await Promise.all([
+      db.select({ id: environments.id }).from(environments)
+        .where(eq(environments.id, environmentId)).for("update"),
+      db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
+        .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId))),
+    ]);
+    envExists = Boolean(envRows[0]);
+    bindings = bindingRows;
+  } else {
+    const [environment] = await db.select({ id: environments.id }).from(environments)
+      .where(eq(environments.id, environmentId)).for("update");
+    envExists = Boolean(environment);
+    if (!envExists) throw new Error("Sandbox creation environment no longer exists");
+    bindings = await db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
+      .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId)));
+  }
+  if (!envExists) throw new Error("Sandbox creation environment no longer exists");
   if (bindings.length && !bindings.some(binding => binding.companyId === companyId)) {
     throw forbidden("The selected environment belongs to another company.", { code: "environment_company_mismatch" });
   }
@@ -1632,12 +1656,16 @@ export function environmentService(db: Db) {
         );
       }
       const prepareLeaseWrite = async (tx: DbTransaction, lockAllocation: (tx: DbTransaction) => Promise<void>) => {
-        if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
-          companyId: input.companyId, runId: input.heartbeatRunId,
-        });
-        if (input.assertCompanyBinding) {
-          await assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId);
-        } else if (values.provider && values.providerLeaseId) {
+        await Promise.all([
+          input.heartbeatRunId
+            ? notifyNativeEnvironmentSettlement(tx, { companyId: input.companyId, runId: input.heartbeatRunId })
+            : undefined,
+          input.assertCompanyBinding
+            ? assertEnvironmentCompanyBinding(tx as unknown as Db, input.environmentId, input.companyId, { inTransaction: true })
+            : undefined,
+          input.replacesReusableLeaseId ? notifyChatInboundWakeNotices(tx, { companyId: input.companyId }) : undefined,
+        ]);
+        if (!input.assertCompanyBinding && values.provider && values.providerLeaseId) {
           // Take the FK's key share before the allocation. Cleanup and bound attachment already hold
           // the environment FOR UPDATE; taking these in reverse deadlocks at the insert.
           await tx.select({ id: environments.id }).from(environments)
@@ -1650,7 +1678,6 @@ export function environmentService(db: Db) {
           ? db.transaction(async (tx) => {
               await prepareLeaseWrite(tx, lockAllocation);
               if (input.replacesReusableLeaseId) {
-                await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
                 const retired = await tx
                   .update(environmentLeases)
                   .set({
@@ -1697,9 +1724,13 @@ export function environmentService(db: Db) {
                 }
                 const handoff = createReusableLeaseHandoff(retired[0]!, { ...values, id: replacementLeaseId! });
                 values.metadata = { ...values.metadata, reusableLeasePredecessor: handoff };
-                await tx.update(environmentLeases).set({ metadata: {
-                  ...retired[0]!.metadata, reusableLeaseSuccessor: handoff,
-                } }).where(eq(environmentLeases.id, retired[0]!.id));
+                const [, insertedRows] = await Promise.all([
+                  tx.update(environmentLeases).set({ metadata: {
+                    ...retired[0]!.metadata, reusableLeaseSuccessor: handoff,
+                  } }).where(eq(environmentLeases.id, retired[0]!.id)),
+                  tx.insert(environmentLeases).values(values).returning(),
+                ]);
+                return insertedRows[0] ?? null;
               }
               if (input.reusesReusableLeaseId) {
                 const [previous] = await tx.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
@@ -1807,12 +1838,17 @@ export function environmentService(db: Db) {
               sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${options.expectedState.pendingCleanupAttemptId}`)
           : undefined);
         const [previous] = await tx.select({ companyId: environmentLeases.companyId, issueId: environmentLeases.issueId,
+          workspaceId: environmentLeases.executionWorkspaceId,
           heartbeatRunId: environmentLeases.heartbeatRunId, status: environmentLeases.status,
           cleanupStatus: environmentLeases.cleanupStatus, releasedAt: environmentLeases.releasedAt,
           creationOperationId: sql<string | null>`${environmentLeases.metadata}->>'creationOperationId'`,
         }).from(environmentLeases).where(condition).for("update");
         if (!previous) return null;
         await notifyEnvironmentCleanup(tx, { companyId: previous.companyId, runId: previous.heartbeatRunId ?? undefined, leaseId: id });
+        if (previous.workspaceId && ["active", "pending_cleanup", "retained"].includes(previous.status) &&
+            ["released", "expired", "failed"].includes(status)) {
+          await notifyStallGateRelease(tx, previous.companyId, { workspaceId: previous.workspaceId });
+        }
         if (previous.heartbeatRunId && (previous.status !== status ||
             (options?.cleanupStatus !== undefined && previous.cleanupStatus !== options.cleanupStatus) ||
             (status !== "retained" && !previous.releasedAt))) {

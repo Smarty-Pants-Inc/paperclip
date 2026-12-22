@@ -17,7 +17,7 @@ import {
   type PaperclipQuestionSet,
 } from "../../vendor/paperclip-runner/index.js";
 import { logger } from "../../middleware/logger.js";
-import { PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_UNMASKABLE, providerInputFailureCode, providerInputRedactor } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_UNMASKABLE, providerInputFailureCode, providerInputRedactor } from "../provider-input-redaction.js";
 import { unprocessable } from "../../errors.js";
 import { logActivity } from "../activity-log.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
@@ -340,12 +340,27 @@ export async function deliverNativeQuestionResponse(
     );
     return "queued";
   } catch (error) {
+    if (commandPayloadTooLarge(error)) {
+      // The same combined answers will never fit one runner command: retrying cannot succeed.
+      logger.warn(
+        { reason: PROVIDER_INPUT_ANSWER_TOO_LARGE, runId: run.id, interactionId: interaction.id },
+        "native question response not sent: the combined answers exceed one runner command",
+      );
+      throw new Error(PROVIDER_INPUT_ANSWER_TOO_LARGE);
+    }
     logger.warn(
       { err: error, runId: run.id, interactionId: interaction.id },
       "native question response remains durable for session recovery",
     );
     return "pending";
   }
+}
+
+function commandPayloadTooLarge(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const value = error as { code?: unknown; message?: unknown };
+  return value.code === "command_payload_too_large"
+    || (typeof value.message === "string" && value.message.includes("command_payload_too_large"));
 }
 
 async function deliverNativeQuestionResponseDurably(

@@ -58,7 +58,9 @@ export function awaitingWorkspaceAdoption(source: "restore" | "restore_or_export
     workspaceRecoveryActionEligible(),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
     sql`${issueRecoveryActions.evidence}->>'runId' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
-    source === "restore" ? restore : or(restore, inArray(issueRecoveryActions.cause, workspaceExportCauses)),
+    // Match the adoption index predicate even when PostgreSQL plans without bind values.
+    source === "restore" ? restore : or(restore,
+      sql`${issueRecoveryActions.cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted')`),
   )!;
 }
 

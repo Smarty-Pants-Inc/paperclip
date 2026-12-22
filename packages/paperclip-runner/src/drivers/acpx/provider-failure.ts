@@ -125,7 +125,11 @@ const SESSION_ACCESS_AUTHENTICATION = new RegExp([
 ].map(pattern => pattern.source).join("|"), "i");
 
 const SESSION_ACCESS_PERMISSION =
-  /\b403\b|forbidden|(?:permission|access|authorization) denied|not authorized|insufficient permissions?|organization does not allow/i;
+  /\b403\b|forbidden|(?:permission|access|authorization) denied|not authorized|insufficient permissions?|organization (?:does not allow|has disabled)/i;
+
+const CREDIT_BALANCE_TOO_LOW = /\bcredit balance is too low\b/i;
+const OWN_CREDIT_BALANCE_TOO_LOW = /^\s*(?:your )?credit balance is too low\b/i;
+const STARTUP_AUTHENTICATION_FAILED = /^\s*authentication failed\b/i;
 
 function sessionAccessCategory(failure: AcpxTerminalSessionFailure | undefined): ProviderFailure["category"] | undefined {
   if (failure?.category !== "access") return undefined;
@@ -139,16 +143,41 @@ function ownMissingLoginCategory(ownMessage: boolean, message: string): Provider
   return ownMessage && /\bnot logged in\b|\bplease run \/login\b/i.test(message) ? "authentication" : undefined;
 }
 
+function untypedProviderCategory(
+  phase: ProviderFailure["phase"],
+  ownMessage: boolean,
+  status: unknown,
+  message: string,
+  sessionFailure: AcpxTerminalSessionFailure | undefined,
+): ProviderFailure["category"] | undefined {
+  if (sessionFailure) return undefined;
+  if (status === 400 && CREDIT_BALANCE_TOO_LOW.test(message)) return "quota_exhausted";
+  if (ownMessage && OWN_CREDIT_BALANCE_TOO_LOW.test(message)) return "quota_exhausted";
+  if (phase === "startup" && STARTUP_AUTHENTICATION_FAILED.test(message)) return "authentication";
+  return undefined;
+}
+
 /**
  * AIR's `limit` category also covers context, turn and configured budget
  * limits. Only an exhausted account allowance is a provider limit; the
  * provider's own title distinguishes it.
  */
+const SESSION_QUOTA_LIMIT_QUALIFIER =
+  /(?:(?:org|organization|team|workspace|account|plan)(?:(?:'|’)s)?|monthly|weekly|daily|hourly|annual|yearly|extra|billing|subscription|spend(?:ing)?|usage|credit|allowance|quota|session|\d+-(?:hour|day|minute|week|month))/;
+
+const SESSION_QUOTA_EXHAUSTED = new RegExp([
+  /no available quota/.source,
+  /usage limit/.source,
+  String.raw`you(?:'|’)ve hit your (?:(?:[\w-]+ )|(?:${SESSION_QUOTA_LIMIT_QUALIFIER.source} ){1,4})?limit\b`,
+  /out of (?:extra )?usage/.source,
+  /quota (?:limit )?exceeded/.source,
+].join("|"), "i");
+
 function sessionLimitCategory(failure: AcpxTerminalSessionFailure | undefined): ProviderFailure["category"] | undefined {
   if (failure?.category !== "limit") return undefined;
   const text = [failure.title, failure.details].filter(value => typeof value === "string").join("\n");
   if (/\brate[- ]limit/i.test(text)) return "rate_limit";
-  if (/no available quota|usage limit|you(?:'|’)ve hit your (?:\w+ )?limit|out of (?:extra )?usage|quota (?:limit )?exceeded/i.test(text)) {
+  if (SESSION_QUOTA_EXHAUSTED.test(text) || CREDIT_BALANCE_TOO_LOW.test(text)) {
     return "quota_exhausted";
   }
   return undefined;
@@ -167,6 +196,46 @@ function sessionModelCategory(agent: string, failure: AcpxTerminalSessionFailure
 }
 
 /**
+ * Deterministic account refusals from Antigravity's own launch checks. Their
+ * error code, never their text, says the same run can never succeed until the
+ * person fixes the account (sign-in or billing mode), so a same-run retry would
+ * only repeat the refusal.
+ */
+const ACCOUNT_REFUSAL_DETAILS = new Map<string, { category: ProviderFailure["category"]; message: string }>([
+  ["AGY_CREDITS_NOT_OFF", {
+    category: "permission",
+    message: "Google Antigravity requires credits to be turned off in the signed-in account's settings (useG1Credits and userSettings.useAiCredits). Turn them off, then Retry.",
+  }],
+  ["AGY_SIGN_IN_REQUIRED", {
+    category: "authentication",
+    message: "Google Antigravity sign-in is required on this host. Sign in to the signed-in Google account again, then Retry.",
+  }],
+]);
+
+/** Reads a closed Antigravity account-refusal code from the error or its causes. */
+export function antigravityAccountRefusalCode(error: unknown, depth = 0): string | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  if (typeof value.code === "string" && ACCOUNT_REFUSAL_DETAILS.has(value.code)) return value.code;
+  const rejection = record(record(value.runnerCommandResult).result);
+  const rejectionCode = record(rejection.sidecarRejection).code;
+  if (typeof rejectionCode === "string" && ACCOUNT_REFUSAL_DETAILS.has(rejectionCode)) return rejectionCode;
+  const providerCode = record(rejection.providerFailure).providerCode;
+  if (typeof providerCode === "string" && ACCOUNT_REFUSAL_DETAILS.has(providerCode)) return providerCode;
+  const providerFailureCode = record(value.providerFailure).providerCode;
+  if (typeof providerFailureCode === "string" && ACCOUNT_REFUSAL_DETAILS.has(providerFailureCode)) return providerFailureCode;
+  const causeCode = antigravityAccountRefusalCode(value.cause, depth + 1);
+  if (causeCode) return causeCode;
+  if (Array.isArray(value.errors)) {
+    for (const item of value.errors.slice(0, 3)) {
+      const code = antigravityAccountRefusalCode(item, depth + 1);
+      if (code) return code;
+    }
+  }
+  return null;
+}
+
+/**
  * `ownMessage` keeps an error's own message when it carries no ACP error. Use
  * it only where every rejection belongs to the provider: a failed terminal
  * result or a provider session ensure. `sessionFailure` adds the provider's
@@ -174,6 +243,16 @@ function sessionModelCategory(agent: string, failure: AcpxTerminalSessionFailure
  */
 export function acpxProviderFailure(error: unknown, agent: string, phase: ProviderFailure["phase"],
   environment: NodeJS.ProcessEnv = {}, ownMessage = false, sessionFailure?: AcpxTerminalSessionFailure): ProviderFailure | null {
+  // A deterministic Antigravity account refusal is typed by its closed code alone, before any message is read: the
+  // sidecar's session.open answer passes the bare refusal, which has no ACP error and no own message here.
+  if (agent === "antigravity") {
+    const refusalCode = antigravityAccountRefusalCode(error);
+    const refusal = refusalCode ? ACCOUNT_REFUSAL_DETAILS.get(refusalCode) : undefined;
+    if (refusal && refusalCode) {
+      return createProviderFailure({ provider: "antigravity", phase, message: refusal.message,
+        providerCode: refusalCode, category: refusal.category, environment });
+    }
+  }
   const acp = acpError(error);
   const data = record(acp?.data);
   const detail = record(data.error);
@@ -208,6 +287,7 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
     ?? sessionAccessCategory(sessionFailure)
     ?? sessionLimitCategory(sessionFailure)
     ?? sessionModelCategory(agent, sessionFailure)
+    ?? untypedProviderCategory(phase, ownMessage, status, message, sessionFailure)
     ?? ownMissingLoginCategory(ownMessage, message);
   return createProviderFailure({ provider: agent === "claude" ? "anthropic" : agent === "codex" ? "openai" : agent,
     phase, message, httpStatus: status, providerCode: code, requestId: data.request_id, category, environment });

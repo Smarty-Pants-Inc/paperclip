@@ -148,7 +148,15 @@ function consumedInteractionResponseExists(companyId: string, issueId: string, r
           AND response_reply.deleted_at IS NULL AND length(btrim(response_reply.body)) > 0
           AND response_reply.created_at >= response_read.created_at
           -- Prose shown beside a card is display only: it is no reply to the answer.
-          AND coalesce(response_reply.client_request_id, '') NOT LIKE ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'})
+          AND coalesce(response_reply.client_request_id, '') NOT LIKE ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
+          -- A saved native final replies only if that final was written after the read.
+          -- A final written before the read and saved after it does not answer.
+          AND (coalesce(response_reply.client_request_id, '') NOT LIKE 'native-final:%' OR EXISTS (
+            SELECT 1 FROM heartbeat_run_events reply_final
+            WHERE reply_final.company_id = response_read.company_id AND reply_final.run_id = consuming_run.id
+              AND reply_final.event_type = 'item.completed' AND reply_final.seq > response_read.seq
+              AND response_reply.client_request_id = 'native-final:' || consuming_run.id::text || ':'
+                || coalesce(reply_final.payload #>> '{prpEvent,itemId}', reply_final.payload #>> '{prpEvent,payload,itemId}'))))
       ${agentId ? sql`AND consuming_run.agent_id = ${agentId}` : sql``})`;
 }
 

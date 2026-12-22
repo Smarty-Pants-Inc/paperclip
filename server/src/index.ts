@@ -1,6 +1,7 @@
 import { markServerEnvironment, setRemoteCommandEnvironmentReporter } from "@paperclipai/adapter-utils/remote-command-environment";
 import { installManagedSandboxFloor } from "./services/managed-sandbox-host-floor.js";
 import { takeOnePasswordProviderToken } from "./secrets/onepassword-token.js";
+import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import { finishServerReplacements } from "@paperclipai/adapter-utils/server-git-replace";
 import { tailscaleNetworks } from "./services/connectors/tailscale/network.js";
 import { agentSetupProgressService } from "./services/agent-setup-progress.js";
@@ -22,6 +23,7 @@ import { registerNativeRuntimeResponseDelivery } from "./services/native-runtime
 import { registerNativeCommandTopics } from "./services/native-runtime/native-command-delivery.js";
 import { registerBoardQueuedCommentSteering } from "./modules/wake-queue/index.js";
 import { attentionRetentionService, registerAttentionRetentionWork } from "./services/attention-retention.js";
+import { registerDecisionPrioritizationWork } from "./services/decision-prioritization.js";
 import { registerRoutineExecutionStatusWork } from "./services/routine-execution-status-work.js";
 import { routineExecutionStatusService } from "./services/routine-run-status.js";
 import { registerMergeConfirmationWork } from "./services/merged-pr-confirmation-work.js";
@@ -108,7 +110,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
 import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
   registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
-import { createInstanceScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
+import { createInstanceScanLease, createRecoverableScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
 import { registerPeerEndpoint, resolveControllerInternalUrl } from "./services/peer-ipc.js";
 import { registerPeerRunControlHandler } from "./services/heartbeat/run-control.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
@@ -173,6 +175,7 @@ import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
+import { PROCESS_PROFILE_DIR_ENV, startProcessProfileTrigger } from "./process-profile-trigger.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
 import {
@@ -345,6 +348,66 @@ function initializeRuntimeConfigConsumers(config: ReturnType<typeof loadConfig>)
   }
   if (process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE === undefined) {
     process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = config.secretsMasterKeyFilePath;
+  }
+}
+
+const LOCAL_BOARD_USER_ID = "local-board";
+const LOCAL_BOARD_USER_EMAIL = "local@paperclip.local";
+const LOCAL_BOARD_USER_NAME = "Local user";
+
+export async function ensureLocalTrustedBoardPrincipal(db: any): Promise<void> {
+  const now = new Date();
+  const existingUser = await db
+    .select({ id: authUsers.id })
+    .from(authUsers)
+    .where(eq(authUsers.id, LOCAL_BOARD_USER_ID))
+    .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+
+  if (!existingUser) {
+    await db.insert(authUsers).values({
+      id: LOCAL_BOARD_USER_ID,
+      name: LOCAL_BOARD_USER_NAME,
+      email: LOCAL_BOARD_USER_EMAIL,
+      emailVerified: true,
+      image: null,
+      createdAt: now,
+      updatedAt: now,
+    }).onConflictDoNothing();
+  }
+
+  const role = await db
+    .select({ id: instanceUserRoles.id })
+    .from(instanceUserRoles)
+    .where(and(eq(instanceUserRoles.userId, LOCAL_BOARD_USER_ID), eq(instanceUserRoles.role, "instance_admin")))
+    .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+  if (!role) {
+    await db.insert(instanceUserRoles).values({
+      userId: LOCAL_BOARD_USER_ID,
+      role: "instance_admin",
+    }).onConflictDoNothing();
+  }
+
+  const companyRows = await db.select({ id: companies.id }).from(companies);
+  for (const company of companyRows) {
+    const membership = await db
+      .select({ id: companyMemberships.id })
+      .from(companyMemberships)
+      .where(
+        and(
+          eq(companyMemberships.companyId, company.id),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, LOCAL_BOARD_USER_ID),
+        ),
+      )
+      .then((rows: Array<{ id: string }>) => rows[0] ?? null);
+    if (membership) continue;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: LOCAL_BOARD_USER_ID,
+      status: "active",
+      membershipRole: "owner",
+    }).onConflictDoNothing();
   }
 }
 
@@ -528,66 +591,6 @@ async function startServerWithDatabaseTeardown(
     }
   }
 
-  const LOCAL_BOARD_USER_ID = "local-board";
-  const LOCAL_BOARD_USER_EMAIL = "local@paperclip.local";
-  const LOCAL_BOARD_USER_NAME = "Local user";
-  
-  async function ensureLocalTrustedBoardPrincipal(db: any): Promise<void> {
-    const now = new Date();
-    const existingUser = await db
-      .select({ id: authUsers.id })
-      .from(authUsers)
-      .where(eq(authUsers.id, LOCAL_BOARD_USER_ID))
-      .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-  
-    if (!existingUser) {
-      await db.insert(authUsers).values({
-        id: LOCAL_BOARD_USER_ID,
-        name: LOCAL_BOARD_USER_NAME,
-        email: LOCAL_BOARD_USER_EMAIL,
-        emailVerified: true,
-        image: null,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-  
-    const role = await db
-      .select({ id: instanceUserRoles.id })
-      .from(instanceUserRoles)
-      .where(and(eq(instanceUserRoles.userId, LOCAL_BOARD_USER_ID), eq(instanceUserRoles.role, "instance_admin")))
-      .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-    if (!role) {
-      await db.insert(instanceUserRoles).values({
-        userId: LOCAL_BOARD_USER_ID,
-        role: "instance_admin",
-      });
-    }
-  
-    const companyRows = await db.select({ id: companies.id }).from(companies);
-    for (const company of companyRows) {
-      const membership = await db
-        .select({ id: companyMemberships.id })
-        .from(companyMemberships)
-        .where(
-          and(
-            eq(companyMemberships.companyId, company.id),
-            eq(companyMemberships.principalType, "user"),
-            eq(companyMemberships.principalId, LOCAL_BOARD_USER_ID),
-          ),
-        )
-        .then((rows: Array<{ id: string }>) => rows[0] ?? null);
-      if (membership) continue;
-      await db.insert(companyMemberships).values({
-        companyId: company.id,
-        principalType: "user",
-        principalId: LOCAL_BOARD_USER_ID,
-        status: "active",
-        membershipRole: "owner",
-      });
-    }
-  }
-  
   let db;
   let pluginMigrationDb;
   let embeddedPostgres: EmbeddedPostgresInstance | null = null;
@@ -1057,6 +1060,7 @@ async function startServerWithDatabaseTeardown(
   // The process-wide duplex route ceiling (stock 128) by env: a server with many awake agents must not drop runs to the
   // file bridge (route_busy). Unset or invalid = the stock default (the manager validates it).
   const pluginWorkerManager = createPluginWorkerManager({ maxConcurrentDuplexRoutes: Number(process.env.PAPERCLIP_MAX_CONCURRENT_DUPLEX_ROUTES) || null });
+  registerDbPluginWorkerManager(db as any, pluginWorkerManager);
   const heartbeat = mayOwnRuns && config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;
@@ -1267,6 +1271,11 @@ async function startServerWithDatabaseTeardown(
   });
   // A failed startup closes the listener without the ordered shutdown path.
   server.once("close", () => eventLoopStallMonitor.stop());
+  // Where the processor time and heap go, on the operator's request: off unless
+  // the operator names a directory; no signal and no port (process-profile-trigger.ts).
+  const processProfileTrigger = startProcessProfileTrigger({ dir: process.env[PROCESS_PROFILE_DIR_ENV],
+    log: (message, fields) => logger.info({ processProfile: fields }, message) });
+  server.once("close", () => processProfileTrigger.stop());
   // The factory publishes the verified numeric endpoint on listening. Native
   // recovery must never fall back to a configured/public URL if it is absent.
   resolveLocalRuntimeApiUrl();
@@ -1911,6 +1920,8 @@ async function startServerWithDatabaseTeardown(
     let lastTerminalWorkspaceSkipLogAt = 0;
     const terminalWorkspaceWorker = registerTerminalWorkspaceWork(deliveryWork, {
       ...terminalWorkspaces,
+      localFolderWork: config.taskDirectoryRetentionEnabled,
+      scanLease: crossProcessWork ? createRecoverableScanLease(db, "terminal_workspaces") : undefined,
       terminalWorkspaceWorkSettled: (hints, options) => {
         terminalWorkspaces.terminalWorkspaceWorkSettled?.(hints, options);
         gitRestorePointWorker.issuesChanged();
@@ -2085,13 +2096,26 @@ async function startServerWithDatabaseTeardown(
         try { await work(); }
         catch (err) { logger.error({ err, startupRecoveryPass: name }, "startup recovery pass failed; its queue retries on its own schedule"); }
       };
+      // An API peer can enqueue after the one-shot fresh run scan. Subscribe before
+      // unrelated recovery passes can hold up those commits. Adoption is complete;
+      // the same worker still checks the dispatch lease and all admission gates.
+      const canDispatch = () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped;
+      let earlyQueue: ReturnType<typeof heartbeat.registerQueuedRunDispatchWork> | undefined;
+      if (crossProcessRunStarts) {
+        trackHeartbeatSchedulerWork(pass("QueuedRunDispatch", async () => {
+          earlyQueue = heartbeat.registerQueuedRunDispatchWork(deliveryWork, canDispatch);
+          try { await earlyQueue.ready; }
+          finally { setStartupQueuedRunPassPending(false); }
+        }));
+      }
       await pass("ResidualRecovery", () => heartbeat.registerResidualRecoveryWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
     // Report-only ownership reconciliation (durable ownership plan, Phase 1).
     // Its first pass runs in the background so it never delays readiness.
       void registerOwnershipReconciliationWork(db as any, deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
-      { enabled: async () => !(await heartbeat.resolveSchedulingSuppression()).suppressed }).ready
+      { enabled: async () => !(await heartbeat.resolveSchedulingSuppression()).suppressed,
+        scanLease: crossProcessWork ? createRecoverableScanLease(db, "ownership_report") : undefined }).ready
       .catch(err => logger.warn({ err }, "ownership reconciliation report pass failed"));
       await pass("ActiveRunSilence", () => heartbeat.registerActiveRunSilenceWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
@@ -2109,8 +2133,8 @@ async function startServerWithDatabaseTeardown(
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
       () => budgetResumeDelivery.prepareChatRetry).ready);
       await pass("RunDispatch", async () => {
-        const work = heartbeat.registerRunDispatchWork(deliveryWork,
-          () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+        // Keep scheduled retry promotion here, after deferred receipts and provider limits.
+        const work = heartbeat.registerRunDispatchWork(deliveryWork, canDispatch, earlyQueue);
         idleDeadlineOwners.retries = bindIdleDeadlineOwner(work.retries.reconciliationSnapshot, readIdleRetrySchedule,
           snapshot => ({ coverage: { kind: "scheduled_retries", runIds: snapshot.runIds, wakeIds: snapshot.wakeIds }, issueWaits: snapshot.issueWaits }));
         try { await work.ready; }
@@ -2255,6 +2279,10 @@ async function startServerWithDatabaseTeardown(
       });
       await step("attention_retention", () => registerAttentionRetentionWork(deliveryWork, attentionRetentionService(db as any),
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
+      await step("decision_prioritization", () => {
+        const work = registerDecisionPrioritizationWork(deliveryWork, db as any);
+        return Promise.all([work.scoringWorker.ready, work.distillationWorker.ready]);
+      });
     };
 
     const startHeartbeatScheduler = () => {

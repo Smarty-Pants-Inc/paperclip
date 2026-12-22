@@ -514,12 +514,31 @@ async function renewNativeSessionExecutionLeaseDeadline(
   let confirmedDeadline = 0;
   const [updated] = await livenessDb(input.db).transaction(async tx => {
     await tx.execute(sql`select set_config('statement_timeout', ${`${statementTimeoutMs}ms`}, true)`);
+    const owner = and(
+      eq(nativeRunFinalizations.runId, input.runId),
+      eq(nativeRunFinalizations.companyId, input.companyId),
+      eq(nativeRunFinalizations.issueId, input.issueId),
+      eq(nativeRunFinalizations.leaseOwner, input.leaseOwner),
+      eq(nativeRunFinalizations.attempt, input.attempt),
+      eq(nativeRunFinalizations.controllerBootId, controller.bootId),
+      eq(nativeRunFinalizations.controllerPid, controller.pid),
+      eq(nativeRunFinalizations.controllerProcessStartedAt, controller.processStartedAt),
+    );
     // Check expiry after acquiring the row lock. An UPDATE alone can evaluate
     // its predicate before waiting and revive an owner that expired in the wait.
-    await lockNativeExecutionLeaseForReacquire(tx, input);
+    const crossProcess = crossProcessWorkEnabled();
+    if (crossProcess && !input.reacquire) {
+      // A live-only extension changes no identity and never reads the run. Don't
+      // wait for intake's KEY SHARE on the coordinator or its lock on the run.
+      const [locked] = await tx.select({ id: nativeRunFinalizations.runId })
+        .from(nativeRunFinalizations).where(owner).for("no key update");
+      if (!locked) return [];
+    } else {
+      await lockNativeExecutionLeaseForReacquire(tx, input);
+    }
     // Several run controllers: a boot that a sibling fenced renews nothing,
     // and a renewal keeps its boot from being fenced (holdControllerInstanceForLeaseWrite).
-    if (crossProcessWorkEnabled() && !await holdControllerInstanceForLeaseWrite(tx, controller.bootId)) return [];
+    if (crossProcess && !await holdControllerInstanceForLeaseWrite(tx, controller.bootId)) return [];
     // The database extends from UPDATE time. Exclude connection/lock waits,
     // but conservatively include UPDATE/commit response time without assuming
     // that this server's wall clock agrees with the database's clock.
@@ -532,23 +551,8 @@ async function renewNativeSessionExecutionLeaseDeadline(
         leaseExpiresAt: sql`clock_timestamp() + (${leaseTtlMs} * interval '1 millisecond')`,
         updatedAt: sql`clock_timestamp()`,
       })
-      .where(
-        and(
-          eq(nativeRunFinalizations.runId, input.runId),
-          eq(nativeRunFinalizations.companyId, input.companyId),
-          eq(nativeRunFinalizations.issueId, input.issueId),
-          eq(nativeRunFinalizations.leaseOwner, input.leaseOwner),
-          eq(nativeRunFinalizations.attempt, input.attempt),
-          eq(nativeRunFinalizations.controllerBootId, controller.bootId),
-          eq(nativeRunFinalizations.controllerPid, controller.pid),
-          eq(
-            nativeRunFinalizations.controllerProcessStartedAt,
-            controller.processStartedAt,
-          ),
-          nativeExecutionLeaseHeldCondition({ remote: !input.reacquire,
-            controllerGeneration: input.reacquire?.controllerGeneration }),
-        ),
-      )
+      .where(and(owner, nativeExecutionLeaseHeldCondition({ remote: !input.reacquire,
+        controllerGeneration: input.reacquire?.controllerGeneration })))
       .returning({ runId: nativeRunFinalizations.runId });
   });
   if (!updated) throw new Error("native_session_lease_lost");
@@ -648,6 +652,7 @@ async function renewNativeExecutionLeaseBatch(db: Db, rows: BatchRow[]): Promise
     // Lock first, then read the expiry from the locked row version. A row that
     // another writer holds is skipped and renews alone, so one busy run cannot
     // hold the whole batch until its statement timeout.
+    const crossProcess = crossProcessWorkEnabled();
     const locked = await tx.execute<{ run_id: string; live: boolean }>(sql`
       with requested(run_id, company_id, issue_id, lease_owner) as (values ${values(rows, false)})
       select f.run_id::text as run_id, coalesce(f.lease_expires_at > clock_timestamp(), false) as live
@@ -655,13 +660,13 @@ async function renewNativeExecutionLeaseBatch(db: Db, rows: BatchRow[]): Promise
       join requested q on f.run_id = q.run_id and f.company_id = q.company_id
         and f.issue_id = q.issue_id and f.lease_owner = q.lease_owner
       order by f.run_id
-      for update of f skip locked`);
+      ${crossProcess ? sql`for no key update` : sql`for update`} of f skip locked`);
     const lockedRows = new Map<string, boolean>();
     for (const row of (locked as unknown as Array<{ run_id: string; live: boolean }> | undefined) ?? []) {
       lockedRows.set(row.run_id, row.live);
     }
     // Several run controllers: as on the single path, under the row locks.
-    const fencedBoots = crossProcessWorkEnabled()
+    const fencedBoots = crossProcess
       ? await fencedLeaseBoots(tx, rows.filter(row => lockedRows.has(row.binding.runId))) : undefined;
     const sampledAt = performance.now();
     const live: BatchRow[] = [];

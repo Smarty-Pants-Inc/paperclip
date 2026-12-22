@@ -22,8 +22,8 @@ import { nativeSessionScopeDigestIsBusy } from "./native-session-executor.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { NativeHarnessBackupExpirationScope } from "../native-harness-backup-expiration-notifications.js";
-import { deleteRetiredNativeHarnessBackup, durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
-import { retireObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
+import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
+import { isObsoleteNativeHarnessBackup } from "./native-harness-backup-retention.js";
 import type { StorageService } from "../../storage/types.js";
 import { releaseExpiredNativeProviderArtifactRun } from "./native-provider-artifacts.js";
 
@@ -303,12 +303,13 @@ export function nativeHarnessBackupExpirationService(
   let durableBackupCursor: string | null = null;
   let checkpointsEnumerated = false;
 
-  async function expireDurableBackups(options: {
-    closedBefore: Date; dryRun: boolean; maxEntries: number; maxRemovals: number; shouldContinue: () => boolean;
+  // Age and supersession are not proof of a complete, independently readable copy.
+  // Report from the database only, even for rows retired by a previous release.
+  async function reportDurableBackups(options: {
+    closedBefore: Date; maxEntries: number; shouldContinue: () => boolean;
   }, result: NativeHarnessBackupExpirationResult) {
-    const storage = defaults.storage ?? durableNativeHarnessStorage();
-    if (!storage) return;
     const candidates = await db.select({ id: nativeHarnessBackups.id, scopeDigest: nativeHarnessBackups.scopeDigest,
+      manifestSha256: nativeHarnessBackups.manifestSha256, updatedAt: nativeHarnessBackups.updatedAt,
       companyId: nativeHarnessBackups.companyId, runId: nativeHarnessBackups.runId, survivingRunId: heartbeatRuns.id,
       sessionId: heartbeatRuns.nativeSessionId, status: nativeHarnessBackups.status })
       .from(nativeHarnessBackups).leftJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId))
@@ -322,53 +323,32 @@ export function nativeHarnessBackupExpirationService(
     { closedBefore: options.closedBefore, checkpoint: true });
     let processed = 0;
     for (const candidate of candidates) {
-      if (!options.shouldContinue() || processed++ >= options.maxEntries || result.expired >= options.maxRemovals) {
+      if (!options.shouldContinue() || processed++ >= options.maxEntries) {
         result.truncated = true; return;
       }
       durableBackupCursor = candidate.id;
+      result.checked++;
+      if (candidate.status === "retired") {
+        result.skipped.already_retired = (result.skipped.already_retired ?? 0) + 1;
+        continue;
+      }
       if (candidate.survivingRunId && !candidate.sessionId) continue;
-      if (assessments.get(candidate.id)?.reason) continue;
       try {
-        const retired = candidate.status === "retired" || await db.transaction(async tx => {
-          if (["pending", "superseded"].includes(candidate.status)) {
-            const obsolete = await retireObsoleteNativeHarnessBackup(tx, { ...candidate,
-              closedBefore: options.closedBefore, dryRun: options.dryRun });
-            if (obsolete) result.candidates++;
-            return obsolete && !options.dryRun;
-          }
-          if (!candidate.survivingRunId) {
-            result.candidates++;
-            if (options.dryRun) return false;
-            await tx.update(nativeHarnessBackups).set({ status: "retired", updatedAt: new Date() })
-              .where(eq(nativeHarnessBackups.id, candidate.id));
-            return true;
-          }
-          const blocker = await sessionRetentionBlocker(tx, { scopeDigest: candidate.scopeDigest, checkpoint: true,
-            closedBefore: options.closedBefore,
-            identity: { runId: candidate.runId, normalizedSessionId: candidate.sessionId!, environmentLeaseId: null } });
-          if ("reason" in blocker) return false;
-          const [recent] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
-            eq(nativeHarnessBackups.companyId, blocker.companyId), eq(nativeHarnessBackups.scopeDigest, candidate.scopeDigest),
+        if (candidate.status === "pending" || candidate.status === "superseded") {
+          if (await isObsoleteNativeHarnessBackup(db, candidate, options.closedBefore)) result.candidates++;
+          continue;
+        }
+        if (candidate.survivingRunId) {
+          if (assessments.get(candidate.id)?.reason) continue;
+          const [recent] = await db.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+            eq(nativeHarnessBackups.companyId, candidate.companyId), eq(nativeHarnessBackups.scopeDigest, candidate.scopeDigest),
             gte(nativeHarnessBackups.createdAt, options.closedBefore))).limit(1);
-          if (recent) return false;
-          result.candidates++;
-          if (options.dryRun) return false;
-          await notifyExternalConversationSettlement(tx, { companyId: blocker.companyId });
-          await tx.update(nativeRunFinalizations).set({ controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1` })
-            .where(inArray(nativeRunFinalizations.runId, blocker.runIds));
-          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${blocker.companyId}:${candidate.scopeDigest}`}, 0))`);
-          const cleared = await tx.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, blocker.companyId),
-            eq(agentTaskSessions.agentId, blocker.agentId), or(inArray(agentTaskSessions.lastRunId, blocker.runIds),
-              sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${candidate.sessionId}`))).returning({ id: agentTaskSessions.id });
-          result.clearedTaskSessions += cleared.length;
-          await tx.update(nativeHarnessBackups).set({ status: "retired", updatedAt: new Date() }).where(and(
-            eq(nativeHarnessBackups.companyId, blocker.companyId), eq(nativeHarnessBackups.scopeDigest, candidate.scopeDigest)));
-          return true;
-        });
-        if (retired && !options.dryRun && await deleteRetiredNativeHarnessBackup(db, storage, candidate.id, AbortSignal.timeout(60_000))) result.expired++;
+          if (recent) continue;
+        }
+        result.candidates++;
       } catch (err) {
         result.failed++;
-        logger.warn({ err, backupId: candidate.id }, "durable native harness backup expiration skipped an object");
+        logger.warn({ err, backupId: candidate.id }, "could not assess durable native harness backup");
       }
     }
     durableBackupCursor = null;
@@ -834,7 +814,7 @@ export function nativeHarnessBackupExpirationService(
       if (result.truncated) return result;
       checkpointsEnumerated = true;
     }
-    await expireDurableBackups(pass, result);
+    await reportDurableBackups(pass, result);
     if (!result.truncated) checkpointsEnumerated = false;
     return result;
   }
@@ -865,7 +845,7 @@ export function nativeHarnessBackupExpirationService(
             if (retryFailedPage) failedPass();
             retryFailedPage = false;
           }
-          if (result.checkpointCandidates || result.failed) logger.info(result, "startup native checkpoint expiration");
+          if (result.checked || result.checkpointCandidates || result.failed) logger.info(result, "startup native checkpoint expiration");
         } catch (err) {
           // Candidate-query failures need the same finite startup budget as
           // per-row failures; the shared coordinator otherwise retries forever.

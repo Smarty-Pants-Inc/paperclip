@@ -114,19 +114,32 @@ export const AGENT_NAME_FIXED_REASON = "This Smarty's name is fixed.";
 
 /**
  * True when the agent is someone's main agent, so its name cannot be changed here (an instance admin can).
- * It knows the viewer's own main agent and the listed ones; the server refuses a rename of any other
- * main agent with the same reason.
+ * The agent detail's `nameFixed` is the server's own answer, and covers a main agent its person took off the
+ * SMARTIES list; an agent record without it (one written from a list or an update) falls back to the viewer's
+ * own main agent and the listed ones.
  */
-export function useAgentNameFixed(agent: Pick<Agent, "id" | "companyId"> | null | undefined): boolean {
-  const companyId = agent?.companyId ?? null;
+export function useAgentNameFixed(
+  agent: (Pick<Agent, "id" | "companyId"> & { nameFixed?: boolean }) | null | undefined,
+  options?: { enabled?: boolean },
+): boolean {
+  const active = Boolean(agent) && (options?.enabled ?? true);
+  const companyId = active ? agent?.companyId ?? null : null;
   const own = usePrimaryAgentPresentation(companyId);
-  const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
-  const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
+  const session = useQuery({
+    queryKey: queryKeys.auth.session,
+    queryFn: () => authApi.getSession(),
+    enabled: active,
+  });
+  const userId = active ? session.data?.user?.id ?? session.data?.session?.userId ?? null : null;
   const others = useOtherPrimaryAgents(companyId, userId);
-  const access = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
-  if (!agent) return false;
+  const access = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: active,
+  });
+  if (!active || !agent) return false;
   if (access.data?.source === "local_implicit" || access.data?.isInstanceAdmin) return false;
-  return own?.primaryAgentId === agent.id || (others.data ?? []).some(entry => entry.agentId === agent.id);
+  return agent.nameFixed === true || own?.primaryAgentId === agent.id || (others.data ?? []).some(entry => entry.agentId === agent.id);
 }
 
 /**

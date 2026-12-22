@@ -119,6 +119,8 @@ export interface InstanceExperimentalSettings {
   enableDecisions: boolean;
   /** Show company connection settings and allow contextual fast-response acknowledgements. */
   enableFastResponses: boolean;
+  /** Personalized /decisions prioritization using a daily learned textual profile and the Decision Model. */
+  enableDecisionPrioritization: boolean;
   enableGoalsSidebarLink: boolean;
   enableServerInfoDebugView: boolean;
   /** Shows internal Paperclip maintainer tools and observability links. */
@@ -186,6 +188,12 @@ export interface InstanceExperimentalSettings {
    * runs actually execute inside the preview. Ignored outside a worktree.
    */
   enableWorktreeRunExecution: boolean;
+  /**
+   * Not a flag. The ids of the principals' agents, set by the instance operator
+   * (no product UI). When set, the sidebar lists another person's main agent
+   * only if it is listed; unset (absent or null) keeps every member's main agent.
+   */
+  principalAgentIds?: string[] | null;
   /**
    * Allow agents to attach sandboxed interactive HTML/JS review and decision
    * surfaces (`request_decision_view`) to task decisions. Agents only receive

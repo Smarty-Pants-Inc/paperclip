@@ -29,6 +29,7 @@ import {
   savedResultRetryPendingJoinedSql,
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
+import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-runtime/native-tool-call-limit.js";
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
@@ -184,7 +185,9 @@ export async function loadLatestInterruptionRuns(
     "personStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
+    "finalizationReasonCode" jsonb,
     "providerFailure" jsonb,
+    "providerAccountRefusal" jsonb,
     "setupCommandFailure" jsonb,
     "workspaceRestoreFailure" jsonb,
     "workspaceRestoreRecovery" jsonb,
@@ -210,7 +213,7 @@ export async function loadLatestInterruptionRuns(
       eq(statusDecisions.companyId, heartbeatRuns.companyId),
       eq(statusDecisions.issueId, reqIssue.id),
       eq(statusDecisions.runId, heartbeatRuns.id),
-      eq(statusDecisions.reasonCode, NATIVE_AGENT_BLOCKER_HANDOFF_CODE),
+      inArray(statusDecisions.reasonCode, [NATIVE_AGENT_BLOCKER_HANDOFF_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, CAP_START_REFUSED]),
       sql`${statusDecisions.applicationState} = 'applied'`,
     ))
     .limit(1)
@@ -371,7 +374,10 @@ export async function loadLatestInterruptionRuns(
           'dispatched', coalesce(${rjCol("nativeCancellation")}->'dispatched' = 'true'::jsonb, false),
           'intentAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'intentAuditId'`, 160)},
           'acknowledgementAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'acknowledgementAuditId'`, 160)}),
+        'finalizationReasonCode', ${boundedJsonString(rjCol("finalizationReasonCode"), 80)},
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
+        -- The typed account refusal that ended the run, beside its first failure: the account repair reads it first.
+        'providerAccountRefusal', ${rjCol("providerAccountRefusal")},
         'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
         'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
         'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")},

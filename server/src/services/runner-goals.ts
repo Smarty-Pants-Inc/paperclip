@@ -22,6 +22,7 @@ import type {
 import { queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
 import { dispatchLiveRunnerGoalControl } from "./runner-goal-control-broker.js";
 import { publishLiveEvent } from "./live-events.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "scheduled_retry", "running"] as const;
 const OPEN_ACTION_STATUSES = ["pending", "delivering", "delivered"] as const;
@@ -374,13 +375,28 @@ export function runnerGoalService(
     };
   }
 
-  async function projection(
+  type ProjectionOptions = {
+    knownIssue?: { id: string; companyId: string; assigneeAgentId: string | null };
+  };
+
+  /**
+   * Every statement in `readProjection` is a read-only select, so a replay after
+   * a dropped pooled connection (for example `write EPIPE`) is safe.
+   */
+  function projection(
     companyId: string,
     issueId: string,
     requestedAgentId?: string | null,
-    options?: {
-      knownIssue?: { id: string; companyId: string; assigneeAgentId: string | null };
-    },
+    options?: ProjectionOptions,
+  ): Promise<RunnerGoalProjection | null> {
+    return retryIdempotentDatabaseOperation(() => readProjection(companyId, issueId, requestedAgentId, options));
+  }
+
+  async function readProjection(
+    companyId: string,
+    issueId: string,
+    requestedAgentId?: string | null,
+    options?: ProjectionOptions,
   ): Promise<RunnerGoalProjection | null> {
     const knownIssue = options?.knownIssue;
     if (knownIssue && knownIssue.id === issueId && knownIssue.companyId === companyId) {
@@ -865,8 +881,11 @@ export async function applyRunnerGoalPrpEvent(
       const prior = owners.find((run) => run.id === priorRunId);
       const next = owners.find((run) => run.id === nextRunId);
       const priorGoal = storedGoal(session);
-      // Fork: a blocked or pending task can finish a comment turn without checkout. Advance only the empty session stub.
-      const goalLessCompletion = event.eventType === "turn.completed" && session.goalJson === null &&
+      // Fork: a blocked or pending task can finish a comment turn without checkout. Advance only a session stub with no
+      // goal in progress: an empty one, or one whose goal is complete, which stays on view (as for a running task below).
+      // A turn that ends failed is published with its accepted result too (native-task-session-publication.ts).
+      const goalLessCompletion = (event.eventType === "turn.completed" || event.eventType === "turn.failed")
+        && (session.goalJson === null || priorGoal?.status === "complete") &&
         payload.awaitingProviderTurn !== true && !asRecord(payload.sessionGoals) &&
         (issue?.status === "blocked" || issue?.status === "todo");
       const currentFreshSession = issue?.executionRunId === nextRunId &&

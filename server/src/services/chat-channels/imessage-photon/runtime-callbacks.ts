@@ -45,6 +45,12 @@ export function createPhotonRuntimeCallbacks(db: Db, options: PhotonRuntimeOptio
         if (!hasWork) throw new Error("Photon conversation has no active agent work");
       }
       await db.transaction(async (tx) => {
+        // The row lock below only guards the attention recovery write. Typing
+        // runs beside the first message's wake admission, whose receipt
+        // authorization takes this row FOR SHARE NOWAIT, so take no lock
+        // unless the endpoint is in attention. The locked read re-checks.
+        const [seen] = await tx.select({ status: chatEndpoints.status }).from(chatEndpoints).where(eq(chatEndpoints.id, endpointId));
+        if (seen?.status !== "attention") return;
         const current = await runtimeCallbackEndpoint(tx, endpointId, context, ["attention"]);
         if (!current) return;
         const connection = await tx.select().from(toolConnections).where(eq(toolConnections.id, current.connectionId)).then((rows) => rows[0]);

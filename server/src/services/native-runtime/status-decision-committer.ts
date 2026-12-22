@@ -45,6 +45,7 @@ import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
 import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
+import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -71,6 +72,7 @@ import {
 } from "@paperclipai/db";
 import {
   heldByAnotherRun,
+  NATIVE_RESPONSE_WAKE_WAITING_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   REVIEW_DETAILS_MAX_CHARS,
   REVIEW_PROMPT_MAX_CHARS,
@@ -79,6 +81,8 @@ import {
   type NativeStatusEffect,
 } from "./status-arbiter.js";
 import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
+import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
+import { readInterruptedPreparationReply } from "./interrupted-preparation-reply.fork.js";
 import { nativeSha256 } from "./canonical.js";
 import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import {
@@ -111,12 +115,15 @@ import {
 } from "../activity-log.js";
 import { emitAgentTaskCompleted, emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry, materializeNativeProviderCapacityRetry,
-  materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
+  materializeNativeToolCallLimitContinuation, materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-tool-call-limit.js";
+import { executionRetryAccounting, executionRetryAttemptCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
-import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
+import { NATIVE_PROVIDER_OVERLOADED_CODE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { restoreHeldOnClosedCards } from "../steered-wake-release.js";
 
 export class NativeStatusRaceError extends Error {
   readonly code = "native_status_race" as const;
@@ -638,6 +645,14 @@ async function validateGovernanceGate(
   return approval.id;
 }
 
+/** Compare without rewriting either post. A fence or an indented paragraph can contain code:
+ * keep leading whitespace throughout that answer rather than guess where the code ends. */
+function boardReplyForComparison(body: string): string {
+  const mayContainCode = /```|~~~|(?:^|\n[ \t]*\r?\n)(?: {4}| {0,3}\t)/.test(body);
+  if (mayContainCode) return body.trimEnd().split(/\r?\n/).map(line => line.trimEnd()).join("\n");
+  return body.trim().split(/\r?\n/).map(line => line.trim()).join("\n");
+}
+
 /** The body addComment stores for an agent's comment: links on an invented host relativized and the current user's
  * name censored as configured (issues.ts addComment). */
 async function storedAgentCommentBody(db: Db, companyId: string, body: string): Promise<string> {
@@ -971,8 +986,10 @@ async function materializeDecisionEffect(input: {
   if (effect.kind === "schedule_retry") {
     failAt("continuation_materialization", input.failpoint);
     if (effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE || effect.cause === NATIVE_TOOL_RECEIPT_LIMIT_CODE
-        || effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE || effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE) {
+        || effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE || effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
+        || effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE) {
       const materialize = effect.cause === NATIVE_PROVIDER_OVERLOADED_CODE ? materializeNativeProviderCapacityRetry
+        : effect.cause === NATIVE_TOOL_CALL_LIMIT_CODE ? materializeNativeToolCallLimitContinuation
         : effect.cause === NATIVE_ENVIRONMENT_BLOCKER_CODE ? materializeNativeEnvironmentBlockerRetry
           : effect.cause === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE ? materializeNativeAgentBlockerContinuation
             : materializeNativeToolReceiptLimitContinuation;
@@ -981,18 +998,21 @@ async function materializeDecisionEffect(input: {
         issueId: input.issue.id, runId: input.runId, agentId: effect.agentId,
       });
       return { effectKind: effect.kind, targetType: "heartbeat_run", targetId: retryId,
-        payload: { cause: effect.cause, summary: effect.summary } };
+        ...(!retryId ? { deliveryState: "skipped" as const } : {}), payload: { cause: effect.cause, summary: effect.summary } };
     }
     let retrySummary = effect.summary;
     let turnSubmitted = false;
     let providerOutputObserved = false;
     let sourceTurnCompleted = false;
     let sourceTurnId: string | null = null;
+    // Fork: a failed run in a tool-call-cap chain hands its count on, so the next cap stop does not start again at 1.
+    let capAccounting: ExecutionRetryAccounting | null = null;
     if (effect.cause === "native_run_failed") {
       const [run] = await input.tx.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, effect.agentId), eq(heartbeatRuns.nativeIssueId, input.issue.id),
       )).limit(1);
+      if (run && executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0) capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
         // PaperclipControlPlanePort commits these only after validating the
         // run/session/source binding. Session/checkpoint existence is NOT a
@@ -1054,6 +1074,7 @@ async function materializeDecisionEffect(input: {
       contextSnapshot: {
         nativeStatusRetry: { cause: effect.cause, summary: retrySummary, sourceRunId: input.runId, sourceTurnId,
           turnSubmitted, providerOutputObserved, sourceTurnCompleted },
+        ...(capAccounting ? { executionRetryAccounting: capAccounting } : {}),
       },
     });
     return {
@@ -1144,6 +1165,7 @@ async function materializeDecisionEffect(input: {
         updatedAt: new Date(),
       })
       .where(eq(issueThreadInteractions.id, interaction.id));
+    await restoreHeldOnClosedCards(input.tx as Db, { companyId: input.companyId, cardId: interaction.id });
     const cause = "attention_expired";
     const recovery = await issueRecoveryActionService(
       input.tx,
@@ -1238,11 +1260,7 @@ async function materializeDecisionEffect(input: {
       .where(
         and(
           eq(agentWakeupRequests.companyId, input.companyId),
-          inArray(agentWakeupRequests.status, [
-            "queued",
-            "deferred_issue_execution",
-            "claimed",
-          ]),
+          sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution', 'claimed')`,
           sql`coalesce(
           ${agentWakeupRequests.payload} ->> 'issueId',
           ${agentWakeupRequests.payload} ->> 'taskId',
@@ -1291,6 +1309,9 @@ async function materializeDecisionEffect(input: {
             interactionRows.map((row) => row.id),
           ),
         );
+      for (const row of interactionRows) {
+        await restoreHeldOnClosedCards(input.tx as Db, { companyId: input.companyId, cardId: row.id });
+      }
     }
     const [existingRun] = await input.tx
       .select({ resultJson: heartbeatRuns.resultJson, status: heartbeatRuns.status })
@@ -1866,6 +1887,7 @@ export async function commitNativeStatusDecision(input: {
   requireMonitorDelivery?: NativeMonitorDelivery;
   requirePreservedMonitorWait?: NativePreservedMonitorWait;
   requireSupersededMonitorWait?: NativeSupersededMonitorWait;
+  requirePendingCapQuestionId?: string;
   requireNoPendingChildCompletion?: NativeChildCompletionRecipient;
   requireReassessmentSource?: {
     phase: string; resultId: string; assessmentId: string; decisionId: string | null; agentId: string;
@@ -1891,8 +1913,10 @@ export async function commitNativeStatusDecision(input: {
   if (reasonCode === "native_provider_model_rejected" && !input.requireModelRejectionOwner) {
     throw new Error("native_model_rejection_owner_required");
   }
-  if ((reasonCode.startsWith("native_provider_overloaded") || reasonCode === "native_run_failed_continuation_exhausted"
+  if ((reasonCode.startsWith("native_provider_overloaded") || reasonCode === PROVIDER_POLICY_REFUSAL
+      || reasonCode === "native_run_failed_continuation_exhausted"
       || reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
+      || reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE
       || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE || reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
       || reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE || reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE) && !input.requireProviderFailureOwner) {
     throw new Error("native_provider_failure_owner_required");
@@ -1950,6 +1974,8 @@ export async function commitNativeStatusDecision(input: {
     completedTask = null;
     const [originRun] = await tx.select({
       agentId: heartbeatRuns.agentId,
+      scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
       responsibleUserId: heartbeatRuns.responsibleUserId,
     }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
@@ -2273,6 +2299,16 @@ export async function commitNativeStatusDecision(input: {
         throw error;
       }
     }
+    if (input.requirePendingCapQuestionId) {
+      // Dismissal takes this same issue lock. If it went first there was no
+      // committed wait for its callback to wake; arbitrate the report again.
+      const [pending] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId),
+        eq(issueThreadInteractions.id, input.requirePendingCapQuestionId), eq(issueThreadInteractions.status, "pending"),
+        isNull(issueThreadInteractions.dismissedAt),
+      ));
+      if (!pending) throw new NativeStatusRaceError();
+    }
     // Recheck under the parent status lock: a child can finish between the
     // finalizer's read and this commit. Re-arbitrate instead of discarding its wake.
     if (input.requireNoPendingChildCompletion && await hasPendingNativeChildCompletion(
@@ -2280,6 +2316,10 @@ export async function commitNativeStatusDecision(input: {
     )) throw new NativeStatusRaceError();
     if (input.requireModelRejectionOwner || input.requireProviderFailureOwner) {
       const owner = (input.requireProviderFailureOwner ?? input.requireModelRejectionOwner)!;
+      if ((reasonCode === NATIVE_TOOL_CALL_LIMIT_CODE || reasonCode === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE) &&
+          await hasQueuedChatRequest(tx, { companyId: input.companyId, issueId: issue.id, agentId: owner.agentId })) {
+        throw new NativeStatusRaceError();
+      }
       // A successor can claim execution without changing statusVersion. Keep
       // this new blocking authority behind the same locked issue snapshot.
       if (issue.executionRunId && issue.executionRunId !== input.runId) throw new NativeStatusRaceError();
@@ -2615,24 +2655,41 @@ export async function commitNativeStatusDecision(input: {
         { agentId: planWait.source.agentId, runId: input.runId }, undefined, tx,
       );
     }
-    if (boardResponseWait && reasonCode === "board_response_waiting") {
+    let boardReply: Awaited<ReturnType<typeof readInterruptedPreparationReply>> =
+      reasonCode === "board_response_waiting" ? boardResponseWait : null;
+    // The interrupted preparation lane can owe a reply, not a new wait or wake.
+    if (reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress" &&
+        !input.decision.effects.length && coordinator.resultId &&
+        originRun?.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON) {
+      try {
+        boardReply = await readInterruptedPreparationReply(tx as unknown as Db, issue, {
+          runId: input.runId, agentId: originRun.agentId, attempt: originRun.scheduledRetryAttempt, resultId: coordinator.resultId,
+        });
+      } catch (error) {
+        if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
+        throw error;
+      }
+    }
+    if (boardReply) {
       // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
       // comment is the answer (addComment reuses only an identical body, and the masked body differs). It is
       // compared as addComment stored it, after the same link and name changes.
       // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its values.
-      const storedAnswer = await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardResponseWait.sourceReplyText);
+      const storedAnswer = boardReplyForComparison(
+        await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardReply.sourceReplyText),
+      );
       const postedAsWritten = (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
         eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
         eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
-        eq(issueComments.authorAgentId, boardResponseWait.source.agentId),
+        eq(issueComments.authorAgentId, boardReply.source.agentId),
         isNull(issueComments.deletedAt),
-      ))).find(comment => comment.body === storedAnswer);
+      ))).some(comment => boardReplyForComparison(comment.body) === storedAnswer);
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
       if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
         input.issueId,
-        boardResponseWait.replyText,
-        { agentId: boardResponseWait.source.agentId, runId: input.runId },
+        boardReply.replyText,
+        { agentId: boardReply.source.agentId, runId: input.runId },
         undefined,
         tx,
       );

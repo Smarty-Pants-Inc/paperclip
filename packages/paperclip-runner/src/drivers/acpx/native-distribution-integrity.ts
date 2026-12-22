@@ -52,6 +52,10 @@ const STORE_RECORD = "verified.json";
 const STORE_SCHEMA = "paperclip.native-acpx-verified-store.v1";
 const SOURCE_SCHEMA = "paperclip.native-acpx-verified-source.v1";
 export const NATIVE_ACPX_BOOTSTRAP_NAME = BOOTSTRAP;
+// The launcher builders repeat these values as literals, because their source is compiled into a self-contained launcher.
+export const NATIVE_ACPX_EXECUTABLE_CHANGED_CODE = "ERR_ACPX_UNVERIFIED_EXECUTABLE";
+export const NATIVE_ACPX_EXECUTABLE_CHANGED_MESSAGE = "Native ACPX executable changed before spawn";
+export const NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX = "PAPERCLIP_ACPX_BOOTSTRAP_REFUSAL ";
 /** Optional absolute directory for the runner-owned verified closure store. */
 export const NATIVE_ACPX_STORE_ROOT_ENV = "PAPERCLIP_ACPX_NATIVE_STORE_ROOT";
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -465,14 +469,17 @@ async function readVerifiedStore(storeDirectory: string, entries: NativeAcpxDist
     }
     const distribution = join(storeDirectory, "distribution");
     let intact = true;
-    await boundedEach(entries, NATIVE_STAT_CONCURRENCY, async (entry, index) => {
-      const info = await lstat(entryPath(distribution, entry), { bigint: true });
-      if (!info.isFile() || info.nlink !== 1n || info.uid !== runnerUid() || (info.mode & 0o7777n) !== (entry.executable ? 0o500n : 0o400n)
-        || !identityMatches(info, identities[index])) intact = false;
-    });
     // The store's guard is small and fully derivable, so it is compared byte
-    // for byte on every launch rather than trusted from the record.
-    return intact && await storeGuardIntact(join(distribution, GUARD), storeModuleGuard(distribution, entries)) ? identities : "invalid";
+    // for byte on every launch in parallel with entry stat verification.
+    const [, guardIntact] = await Promise.all([
+      boundedEach(entries, NATIVE_STAT_CONCURRENCY, async (entry, index) => {
+        const info = await lstat(entryPath(distribution, entry), { bigint: true });
+        if (!info.isFile() || info.nlink !== 1n || info.uid !== runnerUid() || (info.mode & 0o7777n) !== (entry.executable ? 0o500n : 0o400n)
+          || !identityMatches(info, identities[index])) intact = false;
+      }),
+      storeGuardIntact(join(distribution, GUARD), storeModuleGuard(distribution, entries)),
+    ]);
+    return intact && guardIntact ? identities : "invalid";
   } catch {
     return "invalid";
   }
@@ -835,10 +842,11 @@ function nativeBootstrap(executable: string, executableDigest: string, args: str
     // Hash the exact descriptor that is spawned against the pinned digest. The
     // store's recorded identity is not trusted for this: a same-user process
     // can rewrite it. Fixed 4 MiB chunks keep a large executable out of memory.
-    'const opened=fs.fstatSync(fd,{bigint:true});if(!opened.isFile()||opened.nlink!==1n)throw new Error("Native ACPX executable changed before spawn");',
+    'const refuse=()=>{const error=new Error("Native ACPX executable changed before spawn");error.code="ERR_ACPX_UNVERIFIED_EXECUTABLE";throw error;};',
+    'const opened=fs.fstatSync(fd,{bigint:true});if(!opened.isFile()||opened.nlink!==1n)refuse();',
     'const executableHash=require("node:crypto").createHash("sha256");const chunk=Buffer.allocUnsafe(4194304);let offset=0;for(let read;(read=fs.readSync(fd,chunk,0,chunk.length,offset))>0;offset+=read)executableHash.update(chunk.subarray(0,read));',
     'const hashed=fs.fstatSync(fd,{bigint:true});',
-    `if(BigInt(offset)!==opened.size||["dev","ino","size","mtimeNs","ctimeNs","nlink"].some(key=>hashed[key]!==opened[key])||executableHash.digest("hex")!==${JSON.stringify(executableDigest)})throw new Error("Native ACPX executable changed before spawn");`,
+    `if(BigInt(offset)!==opened.size||["dev","ino","size","mtimeNs","ctimeNs","nlink"].some(key=>hashed[key]!==opened[key])||executableHash.digest("hex")!==${JSON.stringify(executableDigest)})refuse();`,
     'const stdio=guarded?[0,1,2,5,6,7,8]:[0,1,2]; const childExecutable=process.platform==="linux"?"/proc/self/fd/"+stdio.length:executable;stdio.push(fd);',
     `const child=spawn(childExecutable,${JSON.stringify(args)},{env,cwd:process.cwd(),shell:false,detached:false,stdio});fs.closeSync(fd);`,
     // A guarded Node launcher has a pending filesystem read on its guardian

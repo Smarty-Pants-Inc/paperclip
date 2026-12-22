@@ -332,6 +332,19 @@ async function createMcpConnectionWithTools(
       expect(allGh.length).toBeGreaterThan(0);
       expect(allSpeko.map((t) => t.upstreamToolName)).toEqual(["call_my_phone"]);
 
+      const gateway = createToolGatewayService(db, { toolActionSigningSecret: "scope-test" });
+      const sessionToken = (await gateway.createSession(session)).token;
+      const search = (query: string) => gateway.searchRunTools({ ...session, sessionToken, query, limit: 20 });
+      const companion = allGh.find(t => t.upstreamToolName === "publish_artifact")!;
+      await db.delete(toolCatalogEntries).where(eq(toolCatalogEntries.id, companion.catalogEntryId!));
+      expect((await search("publish_artifact")).tools.map(t => t.name)).toEqual([companion.name]);
+      const github = await search("GitHub");
+      expect(github.tools.map(tool => tool.name).sort()).toEqual(allGh.map(tool => tool.name).sort());
+      const voice = await search("Speko");
+      expect(voice.tools.map(tool => tool.name)).toEqual(allSpeko.map(tool => tool.name));
+      await expect(gateway.readRunToolSchema({ ...session, sessionToken, ref: voice.tools[0]!.ref, schemaOffset: 0 }))
+        .resolves.toMatchObject({ name: allSpeko[0]!.name });
+
       // Filtered to only the MCP connection: neither GitHub nor Speko returns tools.
       const onlyMcp = new Set([mcp.connection.id]);
       const selectSpy = vi.spyOn(db, "select");
@@ -361,7 +374,7 @@ async function createMcpConnectionWithTools(
       }
 
       // Filtered to matching connection IDs: returns identical descriptors to unfiltered.
-      expect(await githubBotToolsForSession(db, session, new Set([ghConn.id]))).toEqual(allGh);
+      expect(await githubBotToolsForSession(db, session, new Set([ghConn.id]))).toEqual(await githubBotToolsForSession(db, session));
       expect(await spekoToolsForSession(db, session, new Set([spekoConn.id]))).toEqual(allSpeko);
     } finally {
       unregisterVoice();
@@ -433,7 +446,16 @@ async function createMcpConnectionWithTools(
         return {
           result: catalog.result.result,
           catalogKeys: catalog.queries.filter(q => q.query.includes('from "tool_catalog_entries"'))
-            .map(q => q.params.find(Array.isArray) ?? "*").sort(),
+            .map(q => {
+              // A scoped catalog read can bind a prefix array or inclusive UUID bounds.
+              const prefixes = [...q.query.matchAll(/"tool_connections"\."id" >= \$(\d+) and "tool_connections"\."id" <= \$(\d+)/g)]
+                .map(([, lo, hi]) => {
+                  const low = q.params[Number(lo) - 1];
+                  const prefix = typeof low === "string" && /^([0-9a-f]{8})-0000-0000-0000-000000000000$/.exec(low)?.[1];
+                  return prefix && q.params[Number(hi) - 1] === `${prefix}-ffff-ffff-ffff-ffffffffffff` ? prefix : "invalid range";
+                });
+              return prefixes.length ? prefixes : q.params.find(Array.isArray) ?? "*";
+            }).sort(),
           policyKeys: catalog.result.queries.filter(q => q.query.includes('from "tool_policies"'))
             .map(q => q.params[0]),
           elapsedMs,

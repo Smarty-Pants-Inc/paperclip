@@ -2,8 +2,10 @@ import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
-import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE } from "./native-provider-failure.js";
+import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+  NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
 import { planNotProducedDecision } from "./plan-mode-status.js";
@@ -303,9 +305,18 @@ export function arbitrateNativeStatus(input: {
   executionReviewStageStarts?: boolean;
   /** Re-derived from the committed runner terminal and pinned execution identity. */
   providerModelRejected?: boolean;
+  providerPolicyRefused?: boolean;
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
   toolReceiptLimitStopped?: boolean;
+  /** Fork: the run's turn carries the Runner's verified pi_tool_call_limit_reached notice. */
+  toolCallLimitStopped?: boolean;
+  /** The same turn tried to wait without a pending wait after hitting the cap. */
+  externalWaitRefusedAfterCap?: boolean;
+  /** Fork: consecutive tool-call-limit continuations this run already is (0 for a first run). */
+  toolCallLimitContinuationCount?: number;
+  /** Fork: the reported blocker's reason is one only a person can resolve (credential, permission, policy, budget). */
+  toolCallLimitBlockerNeedsPerson?: boolean;
   /** The current owner's blocked report names a system-owned environment or tool outage. */
   environmentBlocker?: boolean;
   agentBlockerRecoverable?: boolean;
@@ -388,6 +399,20 @@ export function arbitrateNativeStatus(input: {
     reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
     effects: [{ kind: "release_checkout" }],
   };
+  if (input.providerPolicyRefused && input.terminalState === "failed") {
+    // Never repeat the refused prompt, replace an existing block, or take a task out of review.
+    const action = "The provider refused the task's text. Change the text or the model, then start a fresh session.";
+    const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
+      || input.priorIssueStatus === "in_review";
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: preserve ? "preserve" : "blocked",
+      toStatus: preserve ? input.priorIssueStatus : "blocked",
+      reasonCode: PROVIDER_POLICY_REFUSAL,
+      unblockDescriptor: preserve ? null : { owner: "board", action },
+      effects: preserve ? [{ kind: "release_checkout" }] : [{ kind: "bind_blocker", owner: "board", action }],
+    };
+  }
   if (input.providerModelRejected && input.terminalState === "failed" &&
       input.nativeReviewOutcome !== "stale" && input.nativeReviewOutcome !== "resolved") {
     if (input.nativeReviewOutcome === "pending") {
@@ -454,6 +479,58 @@ export function arbitrateNativeStatus(input: {
         { kind: "schedule_retry", cause: NATIVE_TOOL_RECEIPT_LIMIT_CODE, summary: "Continue the task in a fresh session.", agentId: input.agentId },
         ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
       ],
+    };
+  }
+  // Fork: the Pi driver's per-run tool-call cap stopped the run before the task was finished. Paperclip continues
+  // the task on the same session. An external wait requires a later refused finish on that turn, not just a cap.
+  // A blocker for a person or another agent still binds below.
+  const toolCallLimitBlocker = input.assessment.blocker;
+  // An agent that obeys the cap's refusal ends its turn with a plain reply. The Runner then synthesizes a done
+  // result whose only evidence is that reply (provider:<provider>:agent-message, provider_backend.rs terminal_events);
+  // after the cap that is unfinished work, never a completion. A real paperclip_finish cites its own evidence.
+  const runnerFallbackDone = input.assessment.reportedDisposition === "done"
+    && input.assessment.criterionAssessments.length > 0
+    && input.assessment.criterionAssessments.every(criterion => criterion.evidenceRefs.length > 0
+      && criterion.evidenceRefs.every(evidence => /^provider:[a-z0-9_]+:agent-message$/u.test(evidence.ref)));
+  const toolCallLimitUnfinished = runnerFallbackDone || (input.assessment.reportedDisposition === "blocked"
+    ? Boolean(toolCallLimitBlocker) && !toolCallLimitBlocker!.ownerUserId && !input.toolCallLimitBlockerNeedsPerson
+      && !(toolCallLimitBlocker!.ownerAgentId && toolCallLimitBlocker!.ownerAgentId !== input.agentId)
+      && (["agent", "system", "unspecified", undefined].includes(toolCallLimitBlocker!.ownerKind)
+        || (toolCallLimitBlocker!.ownerKind === "external" && input.externalWaitRefusedAfterCap === true))
+    : input.assessment.reportedDisposition === "yielded" ? !input.assessment.continuation
+      : input.terminalState !== "succeeded" && input.assessment.reportedDisposition !== "done"
+        && input.assessment.reportedDisposition !== "needs_review");
+  // A report that asks a person for an actionable review keeps that request: the review card is made below, never a retry.
+  if (input.toolCallLimitStopped && toolCallLimitUnfinished && input.assessment.attentionRequests.length === 0
+    && !input.nativeReviewOutcome && !input.governanceGate &&
+      !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
+      input.priorIssueStatus === "in_progress") {
+    if (input.hasQueuedChatRequest || input.hasPendingChildCompletion) {
+      // The incoming request or child report owns its own delivery. Do not put a retry ahead of it.
+      return {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        reasonCode: input.hasQueuedChatRequest ? NATIVE_BLOCKER_SUPERSEDED_BY_QUEUED_REQUEST_CODE : "native_child_completion_pending",
+        unblockDescriptor: null, effects: [{ kind: "release_checkout" }],
+      };
+    }
+    if ((input.toolCallLimitContinuationCount ?? 0) < NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS) {
+      return {
+        policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        reasonCode: NATIVE_TOOL_CALL_LIMIT_CODE, unblockDescriptor: null,
+        effects: [
+          { kind: "schedule_retry", cause: NATIVE_TOOL_CALL_LIMIT_CODE, summary: "Continue the task on the same session.", agentId: input.agentId },
+          ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
+        ],
+      };
+    }
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "blocked", toStatus: "blocked",
+      reasonCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+      unblockDescriptor: { owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION },
+      effects: [{ kind: "bind_blocker", owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION }],
     };
   }
   if (input.nativeReviewOutcome) {

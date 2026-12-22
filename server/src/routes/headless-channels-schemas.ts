@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   and,
   asc,
@@ -66,6 +67,7 @@ import {
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
+import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
 import {
   buildChannelViews,
@@ -209,6 +211,22 @@ function isRestrictedBoardKeyRequest(req: Request): boolean {
           !req.actor.keyScopes.actions.some((a) => a.trim() === "*")),
     )
   );
+}
+
+/**
+ * The canonical comment route takes a UUID as the request id. A client that
+ * sends a readable id keeps its retry safety: the id is carried over as a UUID
+ * derived from it, so the same id always names the same saved comment.
+ */
+function canonicalClientRequestId(readableId: string): string {
+  const bytes = createHash("sha256")
+    .update(`issue-comment-client-request-id:${readableId}`)
+    .digest()
+    .subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export function headlessChannelsSchemasRoutes(
@@ -561,10 +579,6 @@ export function headlessChannelsSchemasRoutes(
         req.body && typeof req.body === "object"
           ? (req.body as Record<string, unknown>)
           : {};
-      const hasNonUuidClientRequestId =
-        typeof b.clientRequestId === "string" &&
-        b.clientRequestId.trim().length > 0 &&
-        !isUuidLike(b.clientRequestId.trim());
       const hasHeadlessBody =
         b.labels !== undefined ||
         b.blocks !== undefined ||
@@ -573,8 +587,7 @@ export function headlessChannelsSchemasRoutes(
         b.afterCommentId !== undefined ||
         b.internal !== undefined ||
         b.idempotencyKey !== undefined ||
-        (b.text !== undefined && b.body === undefined) ||
-        hasNonUuidClientRequestId;
+        (b.text !== undefined && b.body === undefined);
       const hasCanonicalOnlyBody =
         b.kvLabels !== undefined ||
         b.schemaBlocks !== undefined ||
@@ -590,6 +603,20 @@ export function headlessChannelsSchemasRoutes(
       const hasProfileHeader = Boolean(req.header("x-paperclip-actor-profile"));
       const isExplicitHeadless = hasHeadlessBody || hasProfileHeader;
 
+      // The route is chosen by what the request asks for, never by the shape of
+      // its request id. A comment that goes to the canonical route is judged
+      // there, including whom it wakes, so a readable id is handed over as a UUID.
+      const handToCanonicalRoute = () => {
+        if (
+          typeof b.clientRequestId === "string" &&
+          b.clientRequestId.trim().length > 0 &&
+          !isUuidLike(b.clientRequestId.trim())
+        ) {
+          b.clientRequestId = canonicalClientRequestId(b.clientRequestId.trim());
+        }
+        next();
+      };
+
       let targetIssue: Awaited<ReturnType<typeof resolveIssueCommentTarget>>;
       try {
         targetIssue = await resolveIssueCommentTarget(
@@ -597,7 +624,7 @@ export function headlessChannelsSchemasRoutes(
           req.params.id as string,
         );
       } catch {
-        next();
+        handToCanonicalRoute();
         return;
       }
 
@@ -607,7 +634,7 @@ export function headlessChannelsSchemasRoutes(
           (!hasCanonicalOnlyBody && targetIssue.channelId !== null));
       const isRestrictedKey = isRestrictedBoardKeyRequest(req);
       if (!isHeadless && !isRestrictedKey) {
-        next();
+        handToCanonicalRoute();
         return;
       }
 
@@ -623,7 +650,7 @@ export function headlessChannelsSchemasRoutes(
         actor,
       );
       if (!isHeadless) {
-        next();
+        handToCanonicalRoute();
         return;
       }
 
@@ -1207,6 +1234,11 @@ export function headlessChannelsSchemasRoutes(
           .set(updates)
           .where(eq(issues.id, locked.id))
           .returning();
+
+        // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
+        if (locked.channelId && locked.visibility !== "private" && saved!.visibility === "private") {
+          await recordTaskContentWithdrawn(tx, { companyId: locked.companyId, issueIds: [saved!.id] });
+        }
 
         if (locked.channelId) {
           await tx

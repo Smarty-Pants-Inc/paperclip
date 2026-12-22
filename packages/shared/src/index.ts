@@ -227,6 +227,8 @@ export type {
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
+  AttentionPriorityScore,
+  AttentionPrioritizationMeta,
   AttentionSourceKind,
   AttentionStale,
   AttentionStaleReason,
@@ -255,7 +257,8 @@ export {
   DECISION_HISTORY_OUTCOME_FILTERS,
   DECISION_HISTORY_SCOPES,
 } from "./types/attention.js";
-export { onboardingWelcomeQuestionPayload, questionSetToAskUserQuestionsPayload } from "./question-set.js";
+// Fork: export the stored-only closed stamp for switched-off custom answers.
+export { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, normalizeAskUserQuestionsPayloadForStorage, onboardingWelcomeQuestionPayload, questionSetToAskUserQuestionsPayload } from "./question-set.js";
 export type {
   DecisionQueue,
   DecisionQueueItem,
@@ -320,7 +323,9 @@ export {
   LOW_TRUST_REVIEW_PRESET,
   LOW_TRUST_REVIEW_PRESET_VERSION,
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
   LOW_TRUST_TOOL_CLASSES,
+  isLowTrustPullRequestProposalToolAllowed,
   type TrustPreset,
   type LowTrustToolClass,
   type LowTrustOutputPromotionTarget,
@@ -477,6 +482,7 @@ export {
   ISSUE_HARNESS_KINDS,
   MAX_ISSUE_REQUEST_DEPTH,
   MAX_AGENT_TASK_HIERARCHY_DEPTH,
+  CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT,
   SUMMARY_SLOT_SCOPE_KINDS,
   SUMMARY_SLOT_KEYS,
   SUMMARY_SLOT_STATUSES,
@@ -1968,6 +1974,7 @@ export {
 
 export {
   sidebarOrderPreferenceSchema,
+  upsertCompanySidebarPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
 } from "./validators/sidebar-preferences.js";
@@ -3216,9 +3223,10 @@ export {
   type GitHubVerificationCheckCode,
 } from "./types/github-app-setup.js";
 export * from "./decision-models.js";
-export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference } from "./primary-agent.js";
+export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference, primaryAgentMessageSchema, type PrimaryAgentMessage } from "./primary-agent.js";
 
 export * from "./agent-avatar-upload.js";
+export { updatePrimaryAgentListingSchema, type UpdatePrimaryAgentListing } from "./primary-agent-listing.js";
 
 export type { DotBinding, DotInvitation, DotConnection, DotPairing } from "./dot-invitations.js";
 export {

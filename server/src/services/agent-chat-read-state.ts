@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
 import { agents, issueComments, issueReadStates, issues, type Db } from "@paperclipai/db";
-import { isUuidLike, normalizeAgentUrlKey } from "@paperclipai/shared";
+import { isUuidLike, normalizeAgentUrlKey, type IssueDisplayStatus } from "@paperclipai/shared";
+import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { markdownToPlainText } from "chat";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -239,6 +240,12 @@ export async function listConversationsWithReadState(
     previews.get(row.issue.id) ?? null));
 }
 
+export type ProjectedConversationIssue = Omit<IssueRow, "claimTokenHash"> & {
+  claimTokenHash: null;
+  displayStatus: IssueDisplayStatus;
+  externalConversationState: "active" | "waiting" | null;
+};
+
 export type ResolvedConversationByAgentRef =
   | { status: "not_found" }
   | { status: "ambiguous" }
@@ -246,6 +253,7 @@ export type ResolvedConversationByAgentRef =
       status: "found";
       agent: { id: string; name: string; companyId: string; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown };
       conversation: (IssueRow & ConversationReadStateFields) | null;
+      projectedIssue?: ProjectedConversationIssue | null;
       readable: boolean;
     };
 
@@ -256,9 +264,10 @@ export async function getConversationByAgentRefWithReadState(
     userId: string;
     agentRef: string;
     readCondition: SQL<boolean>;
+    includeIssueProjections?: boolean;
   },
 ): Promise<ResolvedConversationByAgentRef> {
-  const { companyId, userId, readCondition } = input;
+  const { companyId, userId, readCondition, includeIssueProjections = false } = input;
   const raw = input.agentRef.trim();
   if (raw.length === 0) return { status: "not_found" };
 
@@ -326,6 +335,11 @@ export async function getConversationByAgentRefWithReadState(
       latestMessageBody: newestMessage.body,
       previewRegistryRunCount: previewRegistry.runCount,
       previewRegistrySnapshots: previewRegistry.snapshots,
+      ...(includeIssueProjections
+        ? {
+            displayStatus: sql<IssueDisplayStatus | null>`case when ${issues.id} is null then null else (${issueDisplayStatusSql()}) end`,
+          }
+        : {}),
     })
     .from(matchedAgents)
     .leftJoin(
@@ -357,7 +371,24 @@ export async function getConversationByAgentRefWithReadState(
   const agent = { id: row.agentId, name: row.agentName, companyId: row.agentCompanyId, adapterType: row.agentAdapterType,
     adapterConfig: row.agentAdapterConfig as unknown, runtimeConfig: row.agentRuntimeConfig as unknown };
   if (!row.issue?.id) {
-    return { status: "found", agent, conversation: null, readable: false };
+    return {
+      status: "found",
+      agent,
+      conversation: null,
+      ...(includeIssueProjections ? { projectedIssue: null } : {}),
+      readable: false,
+    };
+  }
+
+  let projectedIssue: ProjectedConversationIssue | undefined;
+  if (includeIssueProjections) {
+    const { claimTokenHash: _claimTokenHash, ...publicIssue } = row.issue;
+    projectedIssue = {
+      ...publicIssue,
+      claimTokenHash: null,
+      displayStatus: (row as { displayStatus?: IssueDisplayStatus | null }).displayStatus ?? (row.issue.status as IssueDisplayStatus),
+      externalConversationState: null,
+    };
   }
 
   const previews = row.readable
@@ -370,5 +401,6 @@ export async function getConversationByAgentRefWithReadState(
     readable: Boolean(row.readable),
     conversation: attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt,
       previews.get(row.issue.id) ?? null),
+    ...(includeIssueProjections ? { projectedIssue } : {}),
   };
 }

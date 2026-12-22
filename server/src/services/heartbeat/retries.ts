@@ -1,4 +1,7 @@
+import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
+import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -547,6 +550,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       workspaceWait?: StrandedWorkspaceRetry;
     },
   ) {
+    if (await refuseCapRetry(db, run)) {
+      return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: CAP_START_MESSAGE };
+    }
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
@@ -2272,7 +2278,7 @@ export async function querySharedWorkspaceHolder(db: Db, input: {
       issues,
       and(
         eq(issues.companyId, heartbeatRuns.companyId),
-        sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+        eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)),
       ),
     )
     .where(
@@ -2285,7 +2291,7 @@ export async function querySharedWorkspaceHolder(db: Db, input: {
         or(sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= ${staleCutoff.toISOString()}::timestamptz`,
           runOwnerFenceHeldSql()),
         eq(issues.projectWorkspaceId, input.projectWorkspaceId),
-        ne(sql`${issues.id}::text`, input.excludeIssueId),
+        isCanonicalUuid(input.excludeIssueId) ? ne(issues.id, input.excludeIssueId) : undefined,
         ...(input.honorIsolatedWorkspaceModes
           ? [
               or(
@@ -2334,7 +2340,7 @@ export async function queryExecutionWorkspaceHolder(db: Db, input: {
         eq(issues.executionWorkspaceId, input.executionWorkspaceId),
         or(
           eq(issues.executionRunId, heartbeatRuns.id),
-          sql`${issues.id}::text = coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`,
+          eq(issues.id, textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`)),
         ),
       ),
     )

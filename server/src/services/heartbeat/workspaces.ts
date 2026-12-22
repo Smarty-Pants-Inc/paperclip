@@ -18,7 +18,7 @@ export { materializeManagedProjectWorkspace } from "../managed-repository-checko
 import { sql } from "drizzle-orm";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
-import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
+import { AI_AUTH_ENV_KEYS, managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
 import { SHARED_AUDIENCE_KEY, type SharedAudienceCarry, type SharedAudienceRecord } from "../managed-ai-session-personal-use.js";
 import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
 import {
@@ -798,6 +798,27 @@ export function isWorkspaceValidationFailure(
     typeof maybe.resultJson === "object" &&
     !Array.isArray(maybe.resultJson),
   );
+}
+
+/**
+ * Resolve the persisted run error code for a `WorkspaceValidationFailure`.
+ * Deterministic ownership or plugin capability rejections carry their own
+ * non-retryable codes instead of generic `workspace_validation_failed`.
+ */
+export function resolveWorkspaceValidationErrorCode(
+  failure: WorkspaceValidationFailureLike,
+): string {
+  const reason = readNonEmptyString(failure.resultJson.reason);
+  if (reason === "plugin_workspace_owner_mismatch") {
+    return "plugin_workspace_owner_mismatch";
+  }
+  if (
+    reason === "plugin_workspace_strategy_unsupported" ||
+    reason === "plugin_workspace_services_unsupported"
+  ) {
+    return "configuration_incomplete";
+  }
+  return failure.code;
 }
 
 export function isWorkspaceValidationFailedRun(
@@ -2137,6 +2158,11 @@ export function resolveRuntimeSessionParamsForWorkspace(input: {
 const SESSION_AI_CREDENTIAL_IDENTITY_KEY = "paperclipAiCredentialIdentity";
 
 const SESSION_CONFIGURED_MODEL_KEY = "__paperclipConfiguredModel";
+export const SESSION_OMITTED_CATALOG_KEY = "__paperclipOmittedCatalogDigest";
+
+export function sessionCatalogDigest(models: readonly unknown[]) {
+  return createHash("sha256").update(stableStringifyForFingerprint(models)).digest("hex");
+}
 
 const SESSION_CONFIG_FINGERPRINT_KEY = "__paperclipConfigFingerprint";
 
@@ -2152,9 +2178,12 @@ const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
 const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
 
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  "__paperclipConnectionSources",
+  "__paperclipConnectionSourceRunId",
   SESSION_NOTICE_OWED_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
+  SESSION_OMITTED_CATALOG_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
   SESSION_CONFIG_CATEGORIES_KEY,
@@ -2195,6 +2224,12 @@ type EffectiveRunWorkspaceConfigCategory =
   (typeof EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORIES)[number];
 
 export type EffectiveRunSessionConfigMetadata = {
+  /** Server-only comparison evidence for Pi, independent of tool access and the session fingerprint. */
+  connectionSources?: Record<string, string>;
+  /** Before hashes were recorded, keep the original evidence cutoff across publications. */
+  connectionSourceRunId?: string;
+  /** Comparison only: the precise model list this writer left out of the fingerprint. */
+  omittedCatalogDigest?: string;
   aiCredentialIdentity?: string;
   /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
   sharedAudience?: SharedAudienceCarry;
@@ -2414,12 +2449,14 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
 
   let restored: T | null = null;
   let reuseFailure: string | null = null;
+  let reuseCause: unknown;
   try {
     restored = (await input.restoreExistingWorkspace?.()) ?? null;
   } catch (error) {
     if (isWorkspaceValidationFailure(error)) {
       throw error;
     }
+    reuseCause = error;
     reuseFailure = formatInheritedExecutionWorkspaceReuseFailure({
       reason: "inherited_workspace_reuse_failed",
       issueRef: input.issueRef,
@@ -2442,7 +2479,9 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
       });
   }
 
-  if (reuseFailure) throw new Error(reuseFailure);
+  if (reuseFailure) {
+    throw new Error(reuseFailure, reuseCause !== undefined ? { cause: reuseCause } : undefined);
+  }
   if (!restored) {
     throw new Error(
       "Expected restored execution workspace after reuse fallback handling",
@@ -2925,10 +2964,32 @@ export function buildSessionConfigCategoryValues(input: {
   } satisfies Record<EffectiveRunSessionConfigCategory, unknown>;
 }
 
+// Fork: the managed launcher clears inherited credentials with blank values.
+// Freeze the original writer's keys (8b07c495). Extending the launch list
+// must not rotate sessions or change the fingerprint saved for rollback.
+const LEGACY_FINGERPRINTED_AI_AUTH_PLACEHOLDER_KEYS: ReadonlySet<string> = new Set([
+  "COPILOT_GITHUB_TOKEN",
+  "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_CODEX_PROVIDERS",
+  "PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  "GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_GENAI_USE_VERTEXAI",
+  "GEMINI_HOME", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_ACCESS_TOKEN", "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
+  "HERMES_HOME", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE",
+  "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+  "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY", "GROK_API_KEY",
+  "GROQ_API_KEY", "OPENCODE_API_KEY", "CODEX_HOME", "GROK_HOME", "CLAUDE_CONFIG_DIR", "OPENCODE_AUTH_JSON",
+  "OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "PAPERCLIP_OPENCODE_PROVIDERS", "PAPERCLIP_PI_PROVIDERS",
+  "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "XAI_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+]);
+
 export async function buildEffectiveRunSessionConfigMetadata(input: {
   adapterType: string;
   effectiveAdapterConfig: Record<string, unknown>;
   managedAiHome?: string;
+  /** Read compatibility only for sessions written by 6ab380dc. */
+  retainExpandedAuthPlaceholders?: boolean;
   managedInstructions?: { entryFile: string; contentHash: string | null } | null;
   retainManagedInstructionPaths?: boolean;
   agentRuntimeConfig: unknown;
@@ -2957,6 +3018,17 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     ...(input.managedInstructions.contentHash !== null ? { contentHash: input.managedInstructions.contentHash } : {}),
   } : await resolveInstructionsConfigFingerprintMetadata(input.effectiveAdapterConfig);
   const effectiveAdapterConfig = { ...managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome) };
+  // Fork: change only the managed session comparison copy, never the runtime env.
+  if (input.managedAiHome) {
+    const env = { ...parseObject(effectiveAdapterConfig.env) };
+    for (const key of AI_AUTH_ENV_KEYS) {
+      if (env[key] !== "" || LEGACY_FINGERPRINTED_AI_AUTH_PLACEHOLDER_KEYS.has(key)) continue;
+      if (input.retainExpandedAuthPlaceholders &&
+          (key === "BOUNDLESS_API_KEY" || key === "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT")) continue;
+      delete env[key];
+    }
+    effectiveAdapterConfig.env = env;
+  }
   // Migration 0443 cleared the stored per_turn creation default from native
   // agents. Fingerprint an unset lifecycle as that stored value so clearing it
   // keeps saved task sessions and their provider history. An explicit change
@@ -3311,12 +3383,18 @@ export function attachPaperclipSessionMetadataToSessionParams(
   if (configuredModel) next[SESSION_CONFIGURED_MODEL_KEY] = configuredModel;
   if (configMetadata) {
     if (configMetadata.aiCredentialIdentity) next[SESSION_AI_CREDENTIAL_IDENTITY_KEY] = configMetadata.aiCredentialIdentity;
+    if (configMetadata.omittedCatalogDigest) next[SESSION_OMITTED_CATALOG_KEY] = configMetadata.omittedCatalogDigest;
+    else delete next[SESSION_OMITTED_CATALOG_KEY];
     next[SESSION_CONFIG_FINGERPRINT_KEY] = configMetadata.fingerprint;
     next[SESSION_CONFIG_FINGERPRINT_VERSION_KEY] = configMetadata.version;
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
     next[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY] =
       configMetadata.categoryFingerprints;
     // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
+    delete next.__paperclipConnectionSources;
+    delete next.__paperclipConnectionSourceRunId;
+    if (configMetadata.connectionSources) next.__paperclipConnectionSources = configMetadata.connectionSources;
+    else if (configMetadata.connectionSourceRunId) next.__paperclipConnectionSourceRunId = configMetadata.connectionSourceRunId;
     delete next[SESSION_NOTICE_OWED_KEY];
     if (configMetadata.noticeOwed?.length) next[SESSION_NOTICE_OWED_KEY] = [...configMetadata.noticeOwed];
   }

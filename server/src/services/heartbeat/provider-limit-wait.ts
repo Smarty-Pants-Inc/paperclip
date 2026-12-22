@@ -81,7 +81,7 @@ async function probeGeminiQuota(db: Db, agent: Agent, run: HeartbeatRun, binding
     userId: run.responsibleUserId, adapterType: agent.adapterType, model: config.model,
     runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding });
   const metadata = aiConnectionMetadataSchema.parse(connection.config.ai);
-  if (!supportsAiConnectionUsage(metadata.provider, metadata.method, metadata.agyOsUser)) return null;
+  if (!supportsAiConnectionUsage(metadata.provider, metadata.method, metadata.routing, metadata.agyOsUser)) return null;
   const usage = await service.probeUsage(run.companyId, run.responsibleUserId, connection.id, grant.id);
   const wait = geminiQuotaWait(usage, new Date());
   if (!wait || !grant.providerTenant?.name) return null;

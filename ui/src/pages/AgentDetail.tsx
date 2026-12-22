@@ -6,11 +6,12 @@ import { grokBotApi } from "@/api/grokBot";
 import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
 import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrimaryAgentControl";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
+import { SmartiesListingControl } from "@/components/primary-agent/SmartiesListingControl";
 import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
 import { AppLogo } from "@/pages/apps/AppLogo";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { ProviderFailureNotice } from "@/components/ProviderFailureNotice";
 import {
   AI_PROVIDER_PLUGIN_HARNESSES,
@@ -161,7 +162,6 @@ import {
 import { ResponsibleUserDenialNotice } from "../components/ResponsibleUserDenialNotice";
 import { RunWorkspaceRecoverySurface } from "../components/RunWorkspaceRecoverySurface";
 import { RunnerInspector } from "../components/RunnerInspector";
-import { HoneycombRunLink } from "../components/HoneycombRunLink";
 import { PluginSlotMount, usePluginSlots } from "@/plugins/slots";
 import {
   ProviderTraceStatusBadge,
@@ -382,7 +382,6 @@ function agentViewDescription(view: AgentDetailView, name: string): string | nul
 }
 
 const AI_PROVIDER_PLUGIN_HARNESS_SET = new Set<string>(AI_PROVIDER_PLUGIN_HARNESSES);
-const AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS = 30_000;
 
 export function agentDetailHeaderAiAccountsQueryOptions(input: {
   companyId: string | null | undefined;
@@ -391,9 +390,7 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
   adapterConfig?: Record<string, unknown> | null;
   aiBinding: AiRuntimeConnectionBinding | undefined;
   isRedirectingToDefaultTab: boolean;
-  listAiConnections?: typeof aiConnectionsApi.list;
 }) {
-  const listAiConnections = input.listAiConnections ?? aiConnectionsApi.list;
   const harnessType = input.adapterType ? agentHarnessType(input.adapterType, input.adapterConfig ?? undefined) : null;
   const canMatchManagedHarness = Boolean(
     !input.isRedirectingToDefaultTab
@@ -405,13 +402,9 @@ export function agentDetailHeaderAiAccountsQueryOptions(input: {
     && (input.aiBinding.mode === "shared" || input.aiBinding.mode === "delegated")
     && input.aiBinding.method === "api_key",
   );
-  return {
-    queryKey: ["ai-connections", input.companyId ?? "__none__"] as const,
-    queryFn: () => listAiConnections(input.companyId!),
+  return aiConnectionsQueryOptions(input.companyId, {
     enabled: canMatchManagedHarness,
-    staleTime: AGENT_DETAIL_HEADER_AI_ACCOUNTS_STALE_TIME_MS,
-    refetchOnWindowFocus: false as const,
-  };
+  });
 }
 
 export function AgentDetail() {
@@ -501,6 +494,11 @@ export function AgentDetail() {
   // termination, and a terminated agent's short name resolves to no agent.
   const agentRefConfirmed = agentQuery.isSuccess && !agentQuery.isFetching
     && (agentQuery.isFetchedAfterMount || !agentQuery.isStale);
+  const canonicalTab = activeView === "run-detail" ? "overview" : activeView;
+  const agentRouteCanonical = agentRefConfirmed
+    && !isRedirectingToDefaultTab
+    && routeAgentRef === canonicalAgentRef
+    && (urlRunId ? true : urlTab === agentDetailSegment(canonicalTab));
   const handleLegacyTabChange = useCallback((next: string) => {
     if (!prepareAgentNavigation()) return;
     navigate(`/agents/${canonicalAgentRef || routeAgentRef}/${next}`);
@@ -679,7 +677,7 @@ export function AgentDetail() {
   );
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const nameFixed = useAgentNameFixed(agent);
+  const nameFixed = useAgentNameFixed(agent, { enabled: agentRouteCanonical });
   const headerUpdate = useMutation({
     mutationFn: ({ target, patch }: { target: AgentDetailRecord; patch: Record<string, unknown> }) =>
       agentsApi.update(target.id, patch, resolvedCompanyId ?? undefined),
@@ -1108,7 +1106,7 @@ export function AgentDetail() {
               />
             )}
             <PrimaryAgentCrownButton agent={agent} />
-            <AssignPrimaryAgentControl agent={agent} />
+            <AssignPrimaryAgentControl agent={agent} enabled={agentRouteCanonical} />
             <AgentPausePill state={showPausePill ? pauseState : undefined} />
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
@@ -1355,7 +1353,8 @@ export function AgentDetail() {
       )}
 
       {activeView === "instructions" && (
-        <div><PromptsTab
+        <div><SmartiesListingControl agent={agent} />
+        <PromptsTab
           agent={agent}
           companyId={resolvedCompanyId ?? undefined}
           showSaveNotice={false}
@@ -3621,9 +3620,6 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   const canUseProviderTrace =
     boardAccess?.source === "local_implicit" ||
     boardAccess?.isInstanceAdmin === true;
-  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
-  const paperclipDeveloperMode =
-    experimentalSettings?.enablePaperclipDeveloperMode === true;
   const runToolbarSlotsResult = usePluginSlots({
     slotTypes: ["toolbarButton"],
     entityType: "run",
@@ -3633,7 +3629,6 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
   const runToolbarSlots = runToolbarSlotsResult?.errorMessage
     ? []
     : (runToolbarSlotsResult?.slots ?? []);
-  const hasPluginHoneycombRunLink = runToolbarSlots.some((slot) => slot.id === "honeycomb-run-link");
   const canRerunWithProviderTrace = canUseProviderTrace && supportsRawProviderTrace(adapterType, adapterConfig);
   const { data: providerTraceRows } = useQuery({
     queryKey: queryKeys.providerTraceMetadata(run.companyId, [run.id]),
@@ -3913,22 +3908,9 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
                     entityType: "run",
                     entityId: run.id,
                   }}
-                  fallback={
-                    slot.id === "honeycomb-run-link" ? (
-                      <HoneycombRunLink
-                        runId={run.id}
-                        enabled={paperclipDeveloperMode && canUseProviderTrace}
-                      />
-                    ) : null
-                  }
+                  fallback={null}
                 />
               ))}
-              {!hasPluginHoneycombRunLink ? (
-                <HoneycombRunLink
-                  runId={run.id}
-                  enabled={paperclipDeveloperMode && canUseProviderTrace}
-                />
-              ) : null}
               {canRerunWithProviderTrace && !["queued", "running"].includes(run.status) ? (
                 <Button
                   variant="ghost"

@@ -1,7 +1,9 @@
-import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
+import { textAsUuid } from "../../database-id-filter.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -32,6 +34,7 @@ import {
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { preserveNativeFailedWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
+import { settleStoppedSshWorkspace } from "../native-runtime/stopped-ssh-workspace.js";
 import { NativeWorkspaceFinalizationBusyError } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
 import { isProviderAccessRecoverySuppressed } from "../ai-auth-failure.js";
@@ -169,7 +172,8 @@ import {
 } from "../budgets.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { deriveCommentId } from "../../modules/run-dispatch/index.js";
-import { WakeQueueApplicationError, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
+import { WakeQueueApplicationError, returnedWakeCardClose, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
+import { saveReturnedCardClose } from "../steered-wake-release.js";
 import { isUuidLike } from "@paperclipai/shared";
 import {
   type ProviderResourceDisposition,
@@ -828,7 +832,7 @@ const budgetStopRecordedSql = sql`nullif(${heartbeatRuns.resultJson}->'startupCa
 
 /** The same durable fence protects both individual Stop and budget fan-out.
  * It records intent only; provider termination still needs its own receipt. */
-function runCancellationFenceSql(input: {
+export function runCancellationFenceSql(input: {
   cancellation: ReturnType<typeof requestedRunCancellation>;
   errorCode: string;
   attribution?: Pick<Record<string, unknown>, "cancelledByActorType" | "cancelledByUserId">;
@@ -867,6 +871,43 @@ function runCancellationFenceSql(input: {
 }
 
 /** Run control binds cancellation, resource release, and saved-input resumption. */
+const releaseSourceRunStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
+      errorCode: heartbeatRuns.errorCode,
+      livenessState: heartbeatRuns.livenessState,
+      resultJson: sql<Record<string, unknown>>`jsonb_build_object(
+        'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
+        'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
+      )`,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, sql.placeholder("runId")),
+      eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+    ))
+    .prepare("heartbeat_run_control_release_source"),
+);
+
+const releaseCompletedRunStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      id: heartbeatRuns.id,
+      status: heartbeatRuns.status,
+      startedAt: heartbeatRuns.startedAt,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
+      contextTaskId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'taskId'`,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, sql.placeholder("runId")),
+      eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+    ))
+    .prepare("heartbeat_run_control_release_completed"),
+);
+
 export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunControlDependencies) {
   const {
     getRun,
@@ -944,6 +985,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           await preserveNativeFailedWorkspace(db, cancelledRun, { allowPreterminal: true });
+          await settleStoppedSshWorkspace(db, cancelledRun, activeRunExecutions.has(input.runId));
           deferral = null;
           break;
         } catch (error) {
@@ -1481,7 +1523,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } });
     }
     const deliveryPayload = response ? { ...payload } : withQueuedCommentIdsInWakePayload(payload, commentIds);
+    // A wake that gave a person's held messages back carries their card's close (a cancel or withdrawal).
+    const close = response ? null : returnedWakeCardClose(payload);
     delete deliveryPayload.queuedCommentInterrupt;
+    // The messages' run is a run of the person's messages, which a stopped task may start; it does not present the close. Before it is made,
+    // the close gets its own wake, as the serving release's close had: keyed as that wake was, so it is saved once, and deferred, so it runs after
+    // the messages' run. If the messages' run is not made, the returned wake keeps the close too: two owners at worst, never none.
+    if (close) await db.transaction(async tx => {
+      const [returned] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, queueId),
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"))).for("update");
+      if (returned) await saveReturnedCardClose(tx as unknown as Db, returned, "issue.queued_comment_interrupt");
+    });
     await enqueueWakeup(wake.agentId, {
       source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
       payload: deliveryPayload, contextSnapshot: response
@@ -1566,7 +1618,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.onError?.(err); logger.warn({ err, requestId: retry.id }, "Task retry dispatch deferred");
       });
     }
-    const waits = await db.select({ wake: agentWakeupRequests })
+    const waits = await db.select({
+      id: agentWakeupRequests.id,
+      companyId: agentWakeupRequests.companyId,
+      agentId: agentWakeupRequests.agentId,
+      issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
+    })
       .from(agentWakeupRequests)
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
         sql`${issues.id} = ${wakeupPayloadIssueUuidSql}`,
@@ -1577,7 +1634,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         exists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, issues.companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
         executionBlockerPredicate(),
-      ))), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      ))), sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
         eq(agentWakeupRequests.requestedByActorType, "user"),
         sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
@@ -1585,8 +1642,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         notInArray(issues.status, ["done", "cancelled"])))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const seen = new Set<string>();
-    for (const { wake } of waits) {
-      const issueId = String(wake.payload?.issueId);
+    for (const wake of waits) {
+      const issueId = String(wake.issueId);
       if (seen.has(issueId)) continue;
       seen.add(issueId);
       // Advance the cursor even for invalid evidence so one damaged task cannot
@@ -1624,17 +1681,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       deferredPostCommitEffects?: WakeQueuePostCommitEffect[] } = {},
   ) {
     try {
-      const [source] = await db.select({
-        errorCode: heartbeatRuns.errorCode,
-        livenessState: heartbeatRuns.livenessState,
-        resultJson: sql<Record<string, unknown>>`jsonb_build_object(
-          'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
-          'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
-        )`,
-        issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
-      }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
-      ));
+      const [source] = await releaseSourceRunStatement(db).execute({
+        runId: run.id,
+        companyId: run.companyId,
+      });
       if (isUuidLike(source?.issueId)) await requeueNativePreDispatchInput(db, run);
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,
@@ -1656,16 +1706,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (conversationId && isUuidLike(conversationId)) await (await import("../chat-completion-delivery.js"))
         .releaseHeldChatCompletionReports(db, { companyId: run.companyId, conversationId })
         .catch(err => logger.warn({ err, runId: run.id }, "held chat completion report release deferred to its lease"));
-      const [completed] = await db.select({
-        id: heartbeatRuns.id,
-        status: heartbeatRuns.status,
-        startedAt: heartbeatRuns.startedAt,
-        nativeIssueId: heartbeatRuns.nativeIssueId,
-        contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
-        contextTaskId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'taskId'`,
-      }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
-      ));
+      const [completed] = await releaseCompletedRunStatement(db).execute({
+        runId: run.id,
+        companyId: run.companyId,
+      });
       const issueId = readNonEmptyString(completed?.contextIssueId)
         ?? readNonEmptyString(completed?.contextTaskId) ?? completed?.nativeIssueId;
       if (completed?.status === "succeeded" && issueId) {
@@ -1701,7 +1745,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         issues,
         and(
           eq(issues.companyId, companyId),
-          sql`${issues.id}::text = ${runIssueId}`,
+          eq(issues.id, textAsUuid(runIssueId)),
         ),
       )
       .where(
@@ -1739,16 +1783,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         issues,
         and(
           eq(issues.companyId, companyId),
-          sql`${issues.id}::text = ${wakeIssueId}`,
+          eq(issues.id, textAsUuid(wakeIssueId)),
         ),
       )
       .where(
         and(
           eq(agentWakeupRequests.companyId, companyId),
-          inArray(agentWakeupRequests.status, [
-            "queued",
-            "deferred_issue_execution",
-          ]),
+          sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`,
           sql`${agentWakeupRequests.runId} is null`,
           sql`${effectiveProjectId} = ${projectId}`,
         ),
@@ -1771,10 +1812,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         .where(
           and(
             eq(agentWakeupRequests.companyId, scope.companyId),
-            inArray(agentWakeupRequests.status, [
-              "queued",
-              "deferred_issue_execution",
-            ]),
+            sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`,
             sql`${agentWakeupRequests.runId} is null`,
           ),
         )
@@ -1787,10 +1825,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           and(
             eq(agentWakeupRequests.companyId, scope.companyId),
             eq(agentWakeupRequests.agentId, scope.scopeId),
-            inArray(agentWakeupRequests.status, [
-              "queued",
-              "deferred_issue_execution",
-            ]),
+            sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution')`,
             sql`${agentWakeupRequests.runId} is null`,
           ),
         )
@@ -2623,7 +2658,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             unsettled.push({ runId, agentId, reason: "turn_deferred", error: undefined });
             return null;
           }
-          if (firstPass && await keepQueuedRunForCompanyPause(db, runId, reason, stop)) return null;
+          if (firstPass && await keepQueuedRunForPause(db, runId, reason, stop)) return null;
           const [before] = firstPass ? await db.select({ runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
             controllerBootId: heartbeatRuns.controllerBootId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)) : [];
           // A run's status alone is no proof of its Stop: only an error after

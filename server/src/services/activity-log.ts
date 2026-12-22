@@ -172,9 +172,16 @@ export async function resolveResponsibleUserIdForActivity(db: ActivityDb, input:
   return readNonEmptyString(company?.defaultResponsibleUserId);
 }
 
+// Fork: audit rows that are saved but never sent to live sockets. A run page lists provider traces every 3 seconds while the
+// run is queued or running, and each list call writes one of these rows. Sent live, each row reaches every open page of the
+// company, and each page then refetches the company list. The row stays as it was; the activity feed shows it on its next fetch.
+const ROW_ONLY_ACTIVITY_ACTIONS: ReadonlySet<string> = new Set(["provider_trace.metadata_listed"]);
+
 export function publishActivity(publication: ActivityPublication) {
   const finish = beginRunPhase("execution.realtime");
   try {
+    // Fork: see ROW_ONLY_ACTIVITY_ACTIONS. No plugin event maps to this action, so there is nothing else to send.
+    if (typeof publication.payload.action === "string" && ROW_ONLY_ACTIVITY_ACTIONS.has(publication.payload.action)) return;
     if (isDashboardActivity(publication.payload.entityType)) {
       // The company bus carries only an invalidation. Each viewer fetches their own data.
       publishLiveEvent({
@@ -193,23 +200,52 @@ export function publishActivity(publication: ActivityPublication) {
   } finally { finish(); }
 }
 
-async function prepareActivityRow(
-  db: ActivityDb,
-  input: LogActivityInput,
-  redactor?: ActivityDetailsRedactor,
-) {
-  const rawDetails = input.authorization
+function buildRawActivityDetails(input: LogActivityInput): Record<string, unknown> | null {
+  return input.authorization
     ? {
         ...input.details,
         permissionDecision: input.authorization,
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
     : (input.details ?? null);
-  const redactedDetails = redactor
-    ? redactor(rawDetails)
-    : await redactActivityDetails(db, rawDetails);
-  const responsibleUserId = await resolveResponsibleUserIdForActivity(db, input);
-  return { input, redactedDetails, responsibleUserId };
+}
+
+async function prepareActivityRows(
+  db: ActivityDb,
+  inputs: readonly LogActivityInput[],
+  options?: PersistActivityOptions,
+) {
+  if (inputs.length === 0) return [];
+  const rawDetailsList = inputs.map(buildRawActivityDetails);
+  const needsRedactor = rawDetailsList.some((raw) => raw !== null);
+  const [redactor, responsibleUserIds] = await Promise.all([
+    needsRedactor
+      ? (options?.redactor
+          ? Promise.resolve(options.redactor)
+          : createActivityDetailsRedactor(db))
+      : Promise.resolve<ActivityDetailsRedactor | null>(null),
+    Promise.all(inputs.map((input) => resolveResponsibleUserIdForActivity(db, input))),
+  ]);
+  return inputs.map((input, index) => {
+    const rawDetails = rawDetailsList[index]!;
+    if (rawDetails !== null && !redactor) {
+      throw new Error("Activity details redactor is required for non-null activity details");
+    }
+    return {
+      input,
+      redactedDetails: rawDetails === null ? null : redactor!(rawDetails),
+      responsibleUserId: responsibleUserIds[index]!,
+    };
+  });
+}
+
+async function prepareActivityRow(
+  db: ActivityDb,
+  input: LogActivityInput,
+  options?: PersistActivityOptions,
+) {
+  const [prepared] = await prepareActivityRows(db, [input], options);
+  return prepared!;
 }
 
 async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInput) {
@@ -314,11 +350,7 @@ export async function persistActivity(
   receipt?: { id: string },
   options?: PersistActivityOptions,
 ) {
-  const prepared = await prepareActivityRow(
-    db,
-    input,
-    options?.redactor,
-  );
+  const prepared = await prepareActivityRow(db, input, options);
   const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
@@ -377,10 +409,7 @@ export async function logActivitiesBatch(
     return single ? [single] : [];
   }
 
-  const redactor = options?.redactor ?? (await createActivityDetailsRedactor(db));
-  const preparedRows = await Promise.all(
-    inputs.map((input) => prepareActivityRow(db, input, redactor)),
-  );
+  const preparedRows = await prepareActivityRows(db, inputs, options);
 
   const activityIds = crossProcessWorkEnabled() ? preparedRows.map(() => randomUUID()) : undefined;
   const insertBatch = async (runner: Db) => {

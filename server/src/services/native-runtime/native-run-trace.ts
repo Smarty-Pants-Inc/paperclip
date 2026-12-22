@@ -245,6 +245,7 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "lastInvalidatedAgoMs",
   "lastInvalidatedBy",
   "lifecycleMode",
+  "method",
   "missReason",
   "mode",
   "observabilityMode",

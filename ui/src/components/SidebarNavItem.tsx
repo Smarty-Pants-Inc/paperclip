@@ -128,9 +128,10 @@ export function SidebarNavItem({
           )}
         </span>
       )}
-      {hasBadge && (
+      {badge != null && (
         <Badge variant="ghost"
-          aria-label={badgeLabel ? `${badge} ${badgeLabel}` : undefined}
+          hidden={!hasBadge}
+          aria-label={hasBadge && badgeLabel ? `${badge} ${badgeLabel}` : undefined}
           className={cn(
             "ml-auto px-1.5 leading-none",
             badgeTone === "danger"
@@ -140,7 +141,7 @@ export function SidebarNavItem({
                 : uiStyle("bg-primary text-primary-foreground", "count-unread"),
           )}
         >
-          {badge}
+          {hasBadge ? badge : null}
         </Badge>
       )}
     </NavLink>

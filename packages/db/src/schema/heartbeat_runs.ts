@@ -28,6 +28,10 @@ export const workspaceRestoreFailureCodesSql = sql.join(
   sql`, `,
 );
 
+// Migration 0597 sets this table's autovacuum_analyze_scale_factor to 1.0 (a storage parameter, which the schema
+// cannot express): every event allocation updates a run row, and an automatic ANALYZE of this table costs seconds of
+// CPU because it evaluates each partial-index predicate and index expression on 30,000 sampled rows. See
+// docs/performance/heartbeat-runs-analyze-frequency.md.
 export const heartbeatRuns = pgTable(
   "heartbeat_runs",
   {
@@ -372,6 +376,13 @@ export const heartbeatRuns = pgTable(
       .on(table.id)
       .where(sql`${table.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'`)
       .concurrently(),
+    // The ownership reconciler lists held interrupted preparations by id on every pass. Without this the
+    // listing walks the run history in id order. With it, the listing reads only candidates: legacy runs still
+    // marked as preparing, held or already settled. Their number grows with interruptions, not with history.
+    heldInterruptedPreparationIdx: index("heartbeat_runs_held_interrupted_preparation_idx")
+      .on(table.id)
+      .where(sql`${table.status} in ('interrupted', 'failed') AND ${table.runtimeMode} = 'legacy' AND ${table.runtimeModeResolvedAt} IS NULL AND ${table.executionStage} = 'preparing'`)
+      .concurrently(),
     wakeCommentIdsGinIdx: index("heartbeat_runs_wake_comment_ids_gin_idx")
       .using("gin", sql`(${table.contextSnapshot} -> 'wakeCommentIds')`)
       .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'wakeCommentIds') = 'array'`)
@@ -398,6 +409,10 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.agentId)
       .where(sql`${table.costAccountingPending} = true`)
       .concurrently(),
+    companyLateReceiptPendingIdx: index("heartbeat_runs_company_late_receipt_pending_idx")
+      .on(table.companyId, table.agentId)
+      .where(sql`(${table.usageJson}->>'accountingLateReceiptPending') = 'true'`)
+      .concurrently(),
     companyRetryOfActiveIdx: index("heartbeat_runs_company_retry_of_active_idx")
       .on(table.companyId, table.retryOfRunId)
       .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
@@ -421,6 +436,29 @@ export const heartbeatRuns = pgTable(
         table.agentId,
         table.createdAt.desc().nullsFirst(),
         table.id.desc().nullsFirst(),
+      )
+      .concurrently(),
+    companyIdAgentResponsibleUserIdx: index("heartbeat_runs_company_id_agent_responsible_user_idx")
+      .on(
+        table.agentId,
+        table.companyId,
+        table.id,
+        table.responsibleUserId,
+      )
+      .concurrently(),
+    // Partial indexes for run-secret-redaction lookups so prepareRedactorForIssues
+    // and valuesForIssue only touch runs that actually have registered secrets,
+    // avoiding TOAST detoasts of context_snapshot on normal runs.
+    companyCtxIssueSecretRedactionsIdx: index("heartbeat_runs_company_ctx_issue_secret_redactions_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'issueId')`)
+      .where(
+        sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
+      )
+      .concurrently(),
+    companyLegacyIssueSecretRedactionsIdx: index("heartbeat_runs_company_legacy_issue_secret_redactions_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} -> 'paperclipIssue' ->> 'id')`)
+      .where(
+        sql`CASE WHEN jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(${table.contextSnapshot} -> 'paperclipSecretRedactions') > 0 ELSE false END`,
       )
       .concurrently(),
   }),

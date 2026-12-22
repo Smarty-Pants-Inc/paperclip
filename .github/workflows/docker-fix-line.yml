@@ -1,11 +1,9 @@
 name: Docker fix-line
 
 on:
-  push:
-    branches: [fix-line]
-  # Build a CI image for a branch before it merges. Dispatch only works for a
-  # workflow file on the default branch, so this file lives there too. The push
-  # trigger above is read from the pushed branch's own copy and is unchanged.
+  # Images are built by hand only, for a named candidate or a dated test, never
+  # at every landing: each build stores another image. Dispatch only works for a
+  # workflow file on the default branch, so this file lives there too.
   workflow_dispatch:
     inputs:
       ref:
@@ -15,14 +13,12 @@ on:
 
 jobs:
   build-and-push:
-    if: github.repository == 'Smarty-Pants-Inc/paperclip' && (github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/fix-line')
+    if: github.repository == 'Smarty-Pants-Inc/paperclip' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    # One push build at a time, and only the newest waiting fix-line tip: a tip
-    # that a newer push replaces before its build starts gets no image (dispatch
-    # one when needed). Each dispatch keeps its own group.
+    # Each dispatch keeps its own group.
     concurrency:
-      group: ${{ github.event_name == 'push' && 'docker-fix-line-push' || format('docker-fix-line-dispatch-{0}', github.run_id) }}
+      group: docker-fix-line-dispatch-${{ github.run_id }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -32,12 +28,12 @@ jobs:
       - name: Checkout event commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+          ref: ${{ inputs.ref }}
           fetch-depth: 2
           persist-credentials: false
 
-      # The full SHA of what was checked out: the pushed commit on a push, the
-      # resolved dispatch ref otherwise. Everything below tags and labels with it.
+      # The full SHA of what was checked out: the resolved dispatch ref.
+      # Everything below tags and labels with it.
       - name: Resolve source commit
         id: source
         run: |
@@ -45,6 +41,18 @@ jobs:
           sha="$(git rev-parse HEAD)"
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not resolve a full commit SHA."; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # Only a build of the current fix-line tip refreshes the shared cache, as
+      # the landing build did; a branch or older commit never writes it.
+      - name: Check for the fix-line tip
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          tip="$(gh api "repos/${GITHUB_REPOSITORY}/branches/fix-line" --jq .commit.sha)" || tip=
+          if [[ "$tip" == "$SOURCE_SHA" ]]; then echo 'fix_line_tip=true' >> "$GITHUB_OUTPUT"; fi
 
       - name: Compute tool cache epoch
         id: tools-epoch
@@ -189,13 +197,14 @@ jobs:
               mirrors = ["mirror.gcr.io"]
 
       # Even a cache-only export can unpack the compiler and Cargo layers.
-      # Limit that work to native changes, or an unavailable push base. This
-      # only selects the extra export; BuildKit checks all inputs on every build.
+      # Limit that work to native changes against the tip's first parent (the
+      # previous tip), or an unavailable parent. This only selects the extra
+      # export; BuildKit checks all inputs on every build.
       - name: Check native Runner inputs
         id: native
-        if: github.event_name == 'push'
+        if: steps.tip.outputs.fix_line_tip == 'true'
         env:
-          BASE: ${{ github.event.before }}
+          BASE: HEAD^
         run: |
           if ! git diff --quiet "$BASE" HEAD -- Dockerfile .dockerignore \
             packages/paperclip-runner/{runner,rust-toolchain.toml,acpx-profiles.json,antigravity-distributions.json} \
@@ -266,9 +275,9 @@ jobs:
           printf '::notice title=Fix-line image verified::%s %s\n' "$SOURCE_SHA" "$DIGEST"
 
       # Reuse the same builder and inputs after verification; export no release image.
-      # Push builds only: a dispatched branch never writes the shared cache.
+      # Fix-line tip builds only: a branch or older commit never writes the shared cache.
       - name: Export build cache
-        if: github.event_name == 'push'
+        if: steps.tip.outputs.fix_line_tip == 'true'
         uses: *build-action
         continue-on-error: true
         env: *cache-env

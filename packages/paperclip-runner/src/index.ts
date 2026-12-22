@@ -62,6 +62,8 @@ export {
   inspectUnclaimedBootstrapState,
   type PrpWireConnection,
   type PrpWireAttachment,
+  type PrpAuthStage,
+  type PrpAuthProgress,
   type TransportCloseReason,
   type RunnerProcessConnection,
   type RunnerProcessLaunchSpec,
@@ -115,6 +117,7 @@ export {
   NativeEnvironmentProbeCleanupError,
   NativeEnvironmentProbeInterruptedError,
   runnerCodexDynamicToolsFit,
+  rejectedInitialCatalogCommand,
   defaultCapabilityRunnerdBinary,
   defaultCapabilityRunnerdBinaryAsync,
   readRunnerdArtifactBinding,
@@ -131,6 +134,7 @@ export {
   type RunnerApplicationFrontier,
   type RunnerdStartupStep,
 } from "./live/runnerd-codex-transport.js";
+export { selectRunnerDirectTools } from "./live/direct-tool-selection.js";
 export * from "./live/workspace-file-reference.js";
 export { readLinuxProcessStartedAt, type LinuxProcessStartOptions } from "./live/linux-process-start.js";
 export * from "./protocol/replay-contract.js";

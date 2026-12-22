@@ -1,5 +1,5 @@
 import { registerPhotonRemovalOwner, createPhotonRemovalDelegate } from "./chat-channels/imessage-photon/company-retirement.js";
-import { preparedStatement } from "./prepared-statements.js";
+import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 import { createPhotonConnectorAccess, createPhotonExternalRuntimeOwner, stagePhotonExternalConfiguration } from "./chat-channels/imessage-photon/external-runtime.js";
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
@@ -52,6 +52,7 @@ import { createGitHubWebhookScope, githubWebhookCanRecoverRevokedInstallation } 
 import { createGitHubWebhookAuthentication, retryableGitHubWebhookResponse } from "./chat-channels/github/webhook-authentication.js";
 import { createSlackWebhookCallbacks } from "./chat-channels/slack/webhook-callbacks.js";
 import { createGitHubWebhookEvents } from "./chat-channels/github/webhook-events.js";
+import { githubReviewSweep } from "./chat-channels/github/review-sweep.js";
 import { createSlackTaskStartResolution } from "./chat-channels/slack/task-start-resolution.js";
 import { createSlackBoardMessages } from "./chat-channels/slack/board-messages.js";
 import { PROVIDER_LABELS, CAPABILITIES } from "./chat-channels/provider-catalog.js";
@@ -63,7 +64,8 @@ import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProvid
 import { createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
 import { createTeamsRoutes } from "./chat-channels/microsoft-teams/routes.js";
 import type { LiveInboundMessage } from "./chat-channels/runtime-types.js";
-import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
+import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, openGlobalDeliveryIds, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
+import { chatConversationColumnsWithoutGuidance } from "./chat-channels/conversation-columns.js";
 import { createChatMessageLifecycle } from "./chat-channels/inbound/lifecycle.js";
 import { createChatConversationDeliveryQueue } from "./chat-channels/inbound/conversation-queue.js";
 
@@ -546,6 +548,32 @@ export function matchesExpectedRuntimeContext(
   return true;
 }
 
+export const runtimeCallbackEndpointLockStatements = preparedStatements<
+  "no key update" | "share",
+  any,
+  DbTransaction
+>((tx, lockMode) =>
+  tx
+    .select()
+    .from(chatEndpoints)
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .for(lockMode)
+    .prepare(`chat_runtime_callback_endpoint_${lockMode === "share" ? "share" : "no_key_update"}`),
+);
+
+export const runtimeCallbackConnectionStatement = preparedStatement<any, DbTransaction>((tx) =>
+  tx
+    .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
+    .from(toolConnections)
+    .where(
+      and(
+        eq(toolConnections.companyId, sql.placeholder("companyId")),
+        eq(toolConnections.id, sql.placeholder("connectionId")),
+      ),
+    )
+    .prepare("chat_runtime_callback_connection"),
+);
+
 const endpointRecordStatement = preparedStatement((db) =>
   db
     .select({
@@ -843,33 +871,49 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointId: string,
     context: LifecycleRuntimeFence,
     allowedStatuses: EndpointRow["status"][],
+    lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
   ): Promise<EndpointRow | null> {
-    const endpoint = await tx
-      .select()
-      .from(chatEndpoints)
-      .where(eq(chatEndpoints.id, endpointId))
-      // Serialize endpoint mutations without taking the stronger row lock
-      // that conflicts with the Chat SDK state table's endpoint foreign-key
-      // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
-      // provider callback on another pooled connection.
-      .for("no key update")
-      .then((rows) => rows[0] ?? null);
+    const usePrepared = supportsPreparedStatements(tx);
+    const lockMode = lockOptions?.lockMode ?? "no key update";
+    const endpoint =
+      lockOptions?.lockedEndpoint && lockOptions.lockedEndpoint.id === endpointId
+        ? lockOptions.lockedEndpoint
+        : usePrepared
+          ? await runtimeCallbackEndpointLockStatements(tx, lockMode)
+              .execute({ endpointId })
+              .then((rows: EndpointRow[]) => rows[0] ?? null)
+          : await tx
+              .select()
+              .from(chatEndpoints)
+              .where(eq(chatEndpoints.id, endpointId))
+              // Serialize endpoint mutations without taking the stronger row lock
+              // that conflicts with the Chat SDK state table's endpoint foreign-key
+              // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
+              // provider callback on another pooled connection. Read-only callback
+              // fences can pass lockMode: "share" so concurrent webhooks/wakeups on
+              // the same endpoint do not serialize behind each other.
+              .for(lockMode)
+              .then((rows) => rows[0] ?? null);
     if (
       !endpoint ||
       !allowedStatuses.includes(endpoint.status) ||
       runtimeGeneration(endpoint.setup) !== context.generation
     )
       return null;
-    const connection = await tx
-      .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
-      .from(toolConnections)
-      .where(
-        and(
-          eq(toolConnections.companyId, endpoint.companyId),
-          eq(toolConnections.id, endpoint.connectionId),
-        ),
-      )
-      .then((rows) => rows[0]);
+    const connection = usePrepared
+      ? await runtimeCallbackConnectionStatement(tx)
+          .execute({ companyId: endpoint.companyId, connectionId: endpoint.connectionId })
+          .then((rows: Array<{ refs: typeof toolConnections.$inferSelect["credentialSecretRefs"]; healthStatus: typeof toolConnections.$inferSelect["healthStatus"] }>) => rows[0])
+      : await tx
+          .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
+          .from(toolConnections)
+          .where(
+            and(
+              eq(toolConnections.companyId, endpoint.companyId),
+              eq(toolConnections.id, endpoint.connectionId),
+            ),
+          )
+          .then((rows) => rows[0]);
     if (
       (isLeasedChatEndpoint(endpoint) && endpoint.status === "attention" && connection?.healthStatus === "failed") ||
       credentialFingerprint(connection?.refs ?? []) !== context.credentialFingerprint
@@ -1024,7 +1068,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     normalizedLifecycleWithRuntimeFence, MAX_ERROR_TEXT,
   });
 
-  const { handleGitHubWebhookEvent } = createGitHubWebhookEvents(db, { processMessage, recordLifecycleDelivery: (...args) => recordLifecycleDelivery(...args), githubAutomaticMessages, githubIssueMessages, fetchImpl, runtimeCallbackEndpoint });
+  const { handleGitHubWebhookEvent, startGitHubAutomaticReview } = createGitHubWebhookEvents(db, { processMessage, recordLifecycleDelivery: (...args) => recordLifecycleDelivery(...args), githubAutomaticMessages, githubIssueMessages, fetchImpl, runtimeCallbackEndpoint });
+  // The review sweep starts a missed review on the path a pull_request delivery takes.
+  const githubReviewSweeper = githubReviewSweep(db, { fetchImpl, start: async (endpoint, event) => {
+    const endpointRuntime = await runtimeFor(endpoint);
+    const runtimeContext = runtimeContexts.get(endpointRuntime as object);
+    return runtimeContext ? startGitHubAutomaticReview(endpoint, event, endpointRuntime, runtimeContext) : false;
+  } });
 
   const { authenticateGitHubWebhook } = createGitHubWebhookAuthentication(db, { endpointRecord, runtimeContextForRecord, withCredentialMutationLease, resolveCredentials, reconcileGitHubWebhookRepository, stageGitHubWebhookIngress, processGitHubWebhookIngress, githubIngressAcceptedResponse, scheduleMessageProcessing, backgroundMessageTasks, redactError, get githubWebhookAuthenticationBarrier() { return options.githubWebhookAuthenticationBarrier; }, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
   const { inspectSlackWebhookScope, recordSlackWebhookCallback } = createSlackWebhookCallbacks(db, { resolveCredentials, runtimeCallbackEndpoint, getWebhookPublicBaseUrl, scheduleMessageProcessing, slackRegistration: { notifyVerified: (endpointId) => slackRegistration.notifyVerified(endpointId) } });
@@ -1826,7 +1876,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         const rebound = await db
           .select({
-            conversation: chatConversations,
+            conversation: chatConversationColumnsWithoutGuidance,
             issueId: chatConversations.issueId,
             resourceId: chatConversations.resourceId,
             assigneeAgentId: issues.assigneeAgentId,
@@ -2451,7 +2501,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             })
             .onConflictDoNothing();
           conversation = await taskTx
-            .select()
+            .select(chatConversationColumnsWithoutGuidance)
             .from(chatConversations)
             .where(
               and(
@@ -3447,8 +3497,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         .from(chatDeliveries)
         .where(
           and(
+            onlyDeliveryId ? eq(chatDeliveries.id, onlyDeliveryId) : inArray(chatDeliveries.id, openGlobalDeliveryIds()),
             sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.provider = 'agentmail')`,
-            onlyDeliveryId ? eq(chatDeliveries.id, onlyDeliveryId) : undefined,
             notInArray(chatDeliveries.eventKind, [
               "reaction_added",
               "reaction_removed",
@@ -3884,6 +3934,8 @@ return {
     registerInteractionContinuationWork,
     registerGitHubReviewCheckWork: githubReviewCheckService(db, fetchImpl).registerCheckWork,
     registerGitHubReleaseWork: githubReleaseService(db, fetchImpl).register,
+    registerGitHubReviewSweepWork: githubReviewSweeper.register,
+    processGitHubReviewSweep: (now?: number) => githubReviewSweeper.tick(now),
     registerGitHubTerminalResponseWork: githubResponseCommentService(db, fetchImpl).registerTerminalResponseWork,
     registerGitHubAcknowledgementWork: githubResponseCommentService(db, fetchImpl).registerAcknowledgementWork,
     registerTerminalConfirmationWork,

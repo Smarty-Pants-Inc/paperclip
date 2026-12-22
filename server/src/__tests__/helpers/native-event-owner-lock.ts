@@ -1,0 +1,63 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseSync } from "vite";
+import { expect } from "vitest";
+
+// KEY SHARE excludes FOR UPDATE, not a plain UPDATE of these non-key columns.
+// Keep the list of controller identity writers closed. A new writer must lock the
+// coordinator in the same transaction before it can change the boot or generation.
+type Node = { type: string; start: number; end: number; [key: string]: unknown };
+const root = resolve(import.meta.dirname, "../..");
+const identity = /\b(controllerBootId|controllerGeneration)\b/;
+
+export function assertNativeEventOwnerLocks() {
+  const writers = new Set<string>();
+  for (const file of readdirSync(root, { recursive: true, encoding: "utf8" })) {
+    if (!file.endsWith(".ts") || file.endsWith(".test.ts") || file.includes("__tests__")) continue;
+    const source = readFileSync(join(root, file), "utf8");
+    if (!/nativeRunFinalizations|native_run_finalizations/.test(source)) continue;
+    for (const [, changes] of source.matchAll(/update\s+(?:"?native_run_finalizations"?|\$\{nativeRunFinalizations\})(?:\s+\w+)?\s+set\s+([^;`]*?)(?:\bfrom\b|\bwhere\b|[;`])/gi)) {
+      expect(changes, file).not.toMatch(/\bcontroller_(?:generation|boot_id)\s*=/i);
+    }
+    if (!identity.test(source) || !/\.(?:update|insert)\(\s*nativeRunFinalizations\s*\)/.test(source)) continue;
+    const { program, errors } = parseSync(file, source);
+    expect(errors, file).toHaveLength(0);
+    const text = (node: Node) => source.slice(node.start, node.end).replace(/\s+/g, "");
+    function visit(node: Node, transaction?: Node) {
+      if (node.type === "CallExpression") {
+        const callee = (node.callee as Node).type === "MemberExpression" ? text(node.callee as Node) : "";
+        if (callee.endsWith(".transaction")) transaction = node;
+        const upsert = callee.includes(".insert(nativeRunFinalizations)") && callee.endsWith(".onConflictDoUpdate");
+        if (upsert || callee.endsWith(".update(nativeRunFinalizations).set")) {
+          const arg = (node.arguments as Node[])[0]!;
+          const values = upsert ? (arg.properties as Node[]).find(p => text(p.key as Node) === "set")!.value as Node : arg;
+          expect(values.type, file).toBe("ObjectExpression");
+          const changesOwner = (values.properties as Node[]).some(p => identity.test(text((p.key ?? p) as Node)));
+          if (changesOwner) {
+            const name = file.split(/[\\/]/).pop()!;
+            writers.add(name);
+            expect(transaction, file).toBeDefined();
+            const before = source.slice(transaction!.start, node.start).replace(/\s+/g, "");
+            if (name === "native-harness-backup-expiration.ts") {
+              expect(before).toMatch(/awaitsessionRetentionBlocker\(tx,\{[^;]*checkpoint:true/);
+              expect(source.replace(/\s+/g, "")).toMatch(/constfinalizationQuery=tx\.select\([^;]*\.from\(nativeRunFinalizations\)[^;]*;constfinalizations=await\(input\.checkpoint\?finalizationQuery\.for\("update"\)/);
+            } else {
+              const locked = /awaittx\.select\([^;]*\.(?:from|innerJoin)\(nativeRunFinalizations[,)]([^;]*)\.for\("update"(?:,\{skipLocked:true\})?\)/;
+              expect(locked.test(before), `missing coordinator FOR UPDATE in ${file}`).toBe(true);
+            }
+          }
+        }
+      }
+      for (const value of Object.values(node)) {
+        for (const child of Array.isArray(value) ? value : [value]) {
+          if (typeof child?.type === "string") visit(child, transaction);
+        }
+      }
+    }
+    visit(program as unknown as Node);
+  }
+  expect([...writers].sort()).toEqual([
+    "native-finalization-reconciler.ts", "native-harness-backup-expiration.ts",
+    "native-restart-recovery.ts", "native-session-executor.ts",
+  ]);
+}

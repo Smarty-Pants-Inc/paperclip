@@ -302,9 +302,9 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 6))).toMatchObject({ disposition: "duplicate" });
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 8))).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 8 });
     expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 8 });
-    // A gap removes the cursor, so the event that fills it recounts.
+    // A gap keeps the cursor below it, so the event that fills it walks the events after it.
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 10))).toMatchObject({ highestContiguousSourceSeq: 8 });
-    expect((await readRun(runId)).nativeSourceCursors).toEqual({});
+    expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 8 });
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 9))).toMatchObject({ highestContiguousSourceSeq: 10 });
     expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 10 });
     expect((await readEvents(runId)).map(row => row.sourceSeq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 10, 9]);
@@ -458,8 +458,9 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const { result, statements } = await batch;
     expect(statements[0]).toMatch(/^with snapshot_run as /);
     expect(statements[1]).toMatch(/^begin/i);
+    // The other writer stored 2 and 3 before the batch took the lock, so 1..3 are stored when 2 is replayed.
     expect(result.map(receipt => [receipt.disposition, receipt.row.seq, receipt.highestContiguousSourceSeq]))
-      .toEqual([["duplicate", 2, 2], ["duplicate", 3, 3], ["committed", 4, 4]]);
+      .toEqual([["duplicate", 2, 3], ["duplicate", 3, 3], ["committed", 4, 4]]);
     expect((await readEvents(runId)).map(row => [row.seq, row.sourceSeq])).toEqual([[1, 1], [2, 2], [3, 3], [4, 4]]);
     expect(await readRun(runId)).toMatchObject({ nextEventSeq: 5, nativeSourceCursors: { "native-writer": 4 } });
   });
@@ -830,7 +831,8 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       await holder;
       const { result, statements } = await appended;
       expect(result).toMatchObject({ disposition: "duplicate", row: { seq: 1, sourceSeq: 1 } });
-      expect(statements.some(text => /^select \* from heartbeat_run_events/.test(text))).toBe(true);
+      // The lock read's snapshot missed the replay, so the locked path looked it up again after the lock.
+      expect(statements.some(text => /^select existing\.\*, .* from \(select \* from heartbeat_run_events where /.test(text))).toBe(true);
       expect(wakes).toEqual([]);
     } finally { unsubscribe(); }
     expect((await readEvents(runId)).map(row => row.seq)).toEqual([1]);

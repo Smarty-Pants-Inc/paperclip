@@ -35,9 +35,9 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
   let vectors: FakeVector[] = [];
   const actor = { type: "board" as const, userId: "trace-search-test-user", isInstanceAdmin: true };
 
-  const passage = (run: string, seq: string, text: string): FakeVector => ({
+  const passage = (run: string, seq: string, text: string, extra: FakeVector["metadata"] = {}): FakeVector => ({
     key: `${run}#${seq}`,
-    metadata: { run_id: run, agent_id: agentId, role: "tool_result", ts_start: Date.UTC(2026, 11, 15, 12), text },
+    metadata: { run_id: run, agent_id: agentId, role: "tool_result", ts_start: Date.UTC(2026, 11, 15, 12), text, ...extra },
   });
   const search = async (limit = 10) => callSearchTraces(db, { companyId, runId: runs.caller },
     actor, { query: "harbor compass notes", mode: "bm25", limit }) as {
@@ -108,6 +108,80 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     expect(result.outcome).toBeUndefined();
     expect(result.results?.map(hit => hit.entry_id).sort()).toEqual(
       [`${runs.quoting}#1`, `${runs.quoting}#2`, `${runs.quoting}#3.1`, `${runs.quoting}#4`, `${runs.quoting}#5`]);
+  });
+
+  describe("encoded and projected values", () => {
+    const value = "red/blue";
+    const encode = (text: string, layers: number) => {
+      for (let i = 0; i < layers; i++) text = encodeURIComponent(text);
+      return text;
+    };
+    const base64 = Buffer.from(value).toString("base64");
+    const split = (gap: string) => base64.slice(0, 4) + gap + base64.slice(4);
+    const register = (...values: string[]) => createRunOutputSecretStore(db).registerAll(companyId, runs.caller, values);
+
+    afterEach(async () => {
+      // Only this block registers on the caller. Don't leave a role or agent name registered for other searches.
+      await db.update(schema.heartbeatRuns).set({ contextSnapshot: null }).where(eq(schema.heartbeatRuns.id, runs.caller));
+    });
+
+    it("withholds unresolved percent escapes even without registered values, but allows four clean layers", async () => {
+      vectors = [passage(runs.quoting, "1", encode("safe/path", 5)), passage(runs.quoting, "2", encode("safe/path", 4))];
+      expect((await search()).results?.map(hit => hit.entry_id)).toEqual([vectors[1]!.key]);
+    });
+
+    it.each([
+      ["two percent layers", encode(value, 2)],
+      ["four percent layers", encode(value, 4)],
+      ["Base64 split by CRLF", split("\r\n")],
+      ["Base64 split by percent-encoded CRLF", split("%0D%0A")],
+      ["Base64 split by literal JSON escapes", split("\\r\\n")],
+      ["plain text split by a newline", value.slice(0, 3) + "\n" + value.slice(3)],
+    ])("withholds a value from another run: %s", async (_kind, form) => {
+      vectors = [passage(runs.quoting, "1", `harbor ${form} end`), passage(runs.quoting, "2", "clean harbor note")];
+      expect((await search()).results?.map(hit => hit.entry_id)).toEqual(vectors.map(hit => hit.key));
+      await register(value);
+      expect((await search()).results?.map(hit => hit.entry_id)).toEqual([vectors[1]!.key]);
+    });
+
+    it("screens all seven returned fields including the resolved agent name and the text after own-run masking", async () => {
+      const [named, linked] = await db.insert(schema.agents).values([REGISTRY_VALUE, "Link Agent"].map(name => ({
+        companyId, name, adapterType: "codex_local",
+      }))).returning();
+      const [own, byName, byLink, byRun, byKey] = await db.insert(schema.heartbeatRuns).values(
+        [agentId, named.id, linked.id, agentId, agentId].map(id => ({
+          companyId, agentId: id, status: "succeeded", scopeKind: "company" as const,
+        })),
+      ).returning();
+      await createRunOutputSecretStore(db).registerAll(companyId, own.id, [SHORT_VALUE]);
+      const stamp = Date.UTC(2026, 5, 18, 19, 41, 6);
+      const clean = "clean harbor note";
+      const masked = `prefix${REDACTED_EVENT_VALUE}suffix`;
+      // Only the entry ID contains this suffix with its sequence. The run suffix alone is below the edge floor.
+      const keySuffix = `${byKey.id.slice(-6)}#5`;
+      vectors = [
+        passage(own.id, "1", `prefix${SHORT_VALUE}suffix`),
+        passage(byName.id, "2", clean, { agent_id: named.id }),
+        passage(byLink.id, "3", clean, { agent_id: linked.id }),
+        passage(byRun.id, "4", clean),
+        passage(byKey.id, "5", clean),
+        passage(runs.quoting, "6", clean, { role: "tool_call" }),
+        passage(runs.quoting, "7", clean, { ts_start: stamp }),
+        passage(runs.quoting, "8", clean),
+        passage(own.id, "9", `harbor ${SHORT_VALUE} end`),
+      ];
+      const controls = [
+        { entry_id: vectors[7]!.key, text: clean },
+        { entry_id: vectors[8]!.key, text: `harbor ${REDACTED_EVENT_VALUE} end` },
+      ];
+      expect((await search()).results).toMatchObject([
+        { text: masked }, { agent: named.name }, { link: expect.stringContaining(linked.id) },
+        { run_id: byRun.id }, { entry_id: expect.stringContaining(keySuffix) },
+        { role: "tool_call" }, { ts: new Date(stamp).toISOString() }, ...controls,
+      ]);
+      await register(masked, named.name, linked.id, byRun.id, keySuffix, "tool_call", new Date(stamp).toISOString());
+      expect((await search()).results).toMatchObject(controls);
+    });
   });
 
   // Every case in this block needs both values registered on other runs. They are registered here, not inside a

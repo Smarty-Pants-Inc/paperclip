@@ -3,8 +3,8 @@ import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { continueFreshInTransaction, sourceRunPersonOwnedReason, type FreshContinuationResult } from "../fresh-continuation-fallback.js";
 import { canContinueRecoveryRunAutomatically, continuationCauseIsSystemOwned } from "../continuation-cause.js";
-import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { isOrdinaryCompanyPauseStop } from "../governance-pause-stop.js";
+import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { continuationActivityMessage, type AssignedWorkFacts, type ViolationReason } from "./assigned-work-invariant.js";
 
 type SweepTask = { companyId: string; issueId: string; latestRun: AssignedWorkFacts["latestRun"] };

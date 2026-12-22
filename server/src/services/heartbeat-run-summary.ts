@@ -792,8 +792,12 @@ function chooseHeartbeatRunResponse(input: {
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
-  const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
-    !isStructuredSemanticResultText(finalAgentText) && !holdsWholeLines(existingText, finalAgentText) &&
+  const comparableFinal = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
+    !isStructuredSemanticResultText(finalAgentText);
+  // Only this resolver proves that a saved comment holds the final. Keep the exact event
+  // on reuse so a later input handback need not repeat that comparison on stored text.
+  const existingHoldsFinal = comparableFinal && holdsWholeLines(existingText, finalAgentText);
+  const finalOutsideExisting = comparableFinal && !existingHoldsFinal &&
     !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
@@ -805,6 +809,7 @@ function chooseHeartbeatRunResponse(input: {
       decision: decision("existing_issue_comment", {
         commentAction: "reuse",
         commentId: answerComment.id,
+        sourceEventId: input.finalAgentMessage?.sourceEventId,
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
       }),
     };
@@ -815,6 +820,7 @@ function chooseHeartbeatRunResponse(input: {
       decision: decision("existing_issue_comment", {
         commentAction: "reuse",
         commentId: input.existingComment.id,
+        sourceEventId: existingHoldsFinal ? input.finalAgentMessage?.sourceEventId : null,
         reasonCodes: ["explicit_non_progress_comment_precedence"],
       }),
     };

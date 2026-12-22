@@ -17,6 +17,7 @@ import {
   companies,
   companyMemberships,
   companySecrets,
+  companySecretVersions,
   userSecretDefinitions,
   connectionGrants,
   connectionGrantMembers,
@@ -33,7 +34,6 @@ import {
   aiConnectionMetadataSchema,
   aiSubscriptionNeedsIsolatedLogin,
   isAiConnectionCompatible,
-  supportsAiConnectionUsage,
   type AiConnectionBinding,
   type AiConnectionAttribution,
   type AiConnectionMetadata,
@@ -114,41 +114,33 @@ export function aiConnectionService(db: Db) {
     userId: string,
     _agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
-    const [accounts, defaults, members, owners] =
-      await Promise.all([
-        rows(companyId),
-        db
-          .select()
-          .from(aiProviderDefaults)
-          .where(
-            and(
-              eq(aiProviderDefaults.companyId, companyId),
-              eq(aiProviderDefaults.userId, userId),
-            ),
-          ),
-        db
-          .select()
-          .from(connectionGrantMembers)
-          .where(eq(connectionGrantMembers.companyId, companyId)),
-        db
-          .select({ id: authUsers.id, name: authUsers.name })
-          .from(authUsers)
-          .innerJoin(
-            companyMemberships,
-            and(
-              eq(companyMemberships.principalId, authUsers.id),
-              eq(companyMemberships.companyId, companyId),
-              eq(companyMemberships.principalType, "user"),
-            ),
-          ),
-      ]);
+    const [accounts, defaults, members, owners] = await Promise.all([
+      rows(companyId),
+      db.select({ grantId: aiProviderDefaults.grantId }).from(aiProviderDefaults)
+        .where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId))),
+      db.select({ grantId: connectionGrantMembers.grantId, subjectType: connectionGrantMembers.subjectType, subjectId: connectionGrantMembers.subjectId })
+        .from(connectionGrantMembers)
+        .innerJoin(connectionGrants, and(eq(connectionGrants.companyId, connectionGrantMembers.companyId), eq(connectionGrants.id, connectionGrantMembers.grantId), eq(connectionGrants.kind, "organization")))
+        .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.connectionPurpose, "ai")))
+        .where(eq(connectionGrantMembers.companyId, companyId)),
+      db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers)
+        .innerJoin(companyMemberships, and(eq(companyMemberships.principalId, authUsers.id), eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"))),
+    ]);
+    const membersByGrantId = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
+    for (const member of members) {
+      const bucket = membersByGrantId.get(member.grantId);
+      if (bucket) bucket.push(member);
+      else membersByGrantId.set(member.grantId, [member]);
+    }
+    const defaultGrantIds = new Set(defaults.map((d) => d.grantId));
+    const ownerNames = new Map(owners.map((owner) => [owner.id, owner.name]));
     return accounts.flatMap(({ connection, grant }) => {
       const metadata = aiConnectionMetadataSchema.safeParse(
         connection.config.ai,
       );
       if (!metadata.success) return [];
       const needsReconnect = aiSubscriptionNeedsIsolatedLogin(connection.config);
-      if (!canUseCredential(grant, userId, members.filter((m) => m.grantId === grant.id)))
+      if (!canUseCredential(grant, userId, membersByGrantId.get(grant.id) ?? []))
         return [];
       return [
         {
@@ -169,9 +161,9 @@ export function aiConnectionService(db: Db) {
             grant.kind === "user" ? ("personal" as const) : ("shared" as const),
           ownerUserId: grant.subjectUserId ?? undefined,
           ownerName:
-            owners.find((owner) => owner.id === grant.subjectUserId)?.name ??
+            (grant.subjectUserId ? ownerNames.get(grant.subjectUserId) : undefined) ??
             (grant.subjectUserId === userId ? "You" : "Account owner"),
-          isDefault: defaults.some((d) => d.grantId === grant.id),
+          isDefault: defaultGrantIds.has(grant.id),
           status:
             grant.status === "revoked"
               ? ("revoked" as const)
@@ -258,7 +250,7 @@ export function aiConnectionService(db: Db) {
       row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) {
       return { ...empty, status: "unavailable", errorCode: "connection_unavailable", message: "Reconnect or enable this AI connection before checking usage." };
     }
-    if (metadata.provider === "google" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+    if (!accountUsageSupported(metadata, companyId) || (metadata.provider === "google" && !metadata.routing)) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "", { db, companyId }) };
     }
     const value = await credential(row);
@@ -808,6 +800,7 @@ export function aiConnectionService(db: Db) {
         )
           throw forbidden("Login target mismatch");
       }
+      let lockedGrant: typeof connectionGrants.$inferSelect | undefined;
       if (reconnect) {
         const [current] = await tx
           .select()
@@ -820,6 +813,7 @@ export function aiConnectionService(db: Db) {
           current.updatedAt.getTime() > attemptStartedAt.getTime()
         )
           throw unprocessable("The connection changed. Start reconnect again.");
+        lockedGrant = current;
       }
       let secretId = reconnect?.grant.credentialSecretRefs.find(
         (r) => r.configPath === "ai.credential",
@@ -839,12 +833,37 @@ export function aiConnectionService(db: Db) {
         if (!privateSlot) secretId = undefined;
       }
       if (!verifiedCredential) { secretId = undefined; }
-      else if (secretId)
-        await secrets.rotate(
-          secretId,
-          { value: verifiedCredential },
-          { userId },
-        );
+      else if (secretId) {
+        // Compare the stored credential fingerprint, never the secret itself. Saving the same
+        // credential again leaves its version and session epoch untouched.
+        const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion, status: companySecrets.status })
+          .from(companySecrets)
+          .where(and(eq(companySecrets.companyId, companyId), eq(companySecrets.id, secretId)))
+          .for("update");
+        const [version] = secret
+          ? await tx.select({
+              status: companySecretVersions.status,
+              fingerprintSha256: companySecretVersions.fingerprintSha256,
+              revokedAt: companySecretVersions.revokedAt,
+            })
+            .from(companySecretVersions)
+            .where(and(
+              eq(companySecretVersions.secretId, secretId),
+              eq(companySecretVersions.version, secret.latestVersion),
+            ))
+          : [];
+        const fingerprint = createHash("sha256").update(verifiedCredential).digest("hex");
+        const currentVersionUsable = version?.status === "current"
+          && version.revokedAt === null
+          && version.fingerprintSha256 === fingerprint;
+        const activeUnrevokedGrant = lockedGrant?.status === "active" && lockedGrant.revokedAt === null;
+        if (!activeUnrevokedGrant || secret?.status !== "active" || !currentVersionUsable)
+          await secrets.rotate(
+            secretId,
+            { value: verifiedCredential },
+            { userId },
+          );
+      }
       else if (input.ownership === "personal") {
         const [existingDefinition] = await tx.select().from(userSecretDefinitions)
           .where(and(eq(userSecretDefinitions.companyId, companyId), eq(userSecretDefinitions.key, `ai_${grantId.replaceAll("-", "_")}`)));

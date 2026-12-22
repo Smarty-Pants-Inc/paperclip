@@ -1,3 +1,5 @@
+import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
+import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
@@ -338,6 +340,9 @@ function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | 
   if (!run || run.status !== "failed" || run.agentId !== issue.assigneeAgentId
       || (run.errorCode !== PROJECT_ACCESS_DENIED && !historical)) return undefined;
   const detail = run.resultJson?.projectAccessDenied;
+  if (detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project") {
+    return undefined;
+  }
   return detail && typeof detail === "object" && "projectId" in detail && typeof detail.projectId === "string"
     ? detail.projectId : null;
 }
@@ -439,6 +444,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     run.agentId === issue.assigneeAgentId &&
     noBlockingWaitForAcceptedCard,
   );
+  if (run.status === "cancelled" && run.errorCode === CAP_START_REFUSED && issue.status === "blocked" &&
+      run.agentId === issue.assigneeAgentId && !hasOwnRetryWait)
+    return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" };
   if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry && !livePiStoppedAcceptedCard)
     return issue.status === "blocked" && input.agentBlockerNeedsPerson
       ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;
@@ -708,6 +716,11 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       || (issue.status === "blocked" && Boolean(issue.unblockDescriptor)),
     actionEvidence: action?.evidence,
   })) return base;
+  if (issue.status === "blocked" && !issue.conversationAgentId && run.status === "failed" && run.runtimeMode === "native" &&
+      run.nativeIssueId === issue.id && run.agentId === issue.assigneeAgentId &&
+      run.resultJson?.finalizationReasonCode === PROVIDER_POLICY_REFUSAL && isPiPolicyRefusal(providerFailure)) {
+    return { ...base, state: "failed", canRetry: false };
+  }
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
 }
 

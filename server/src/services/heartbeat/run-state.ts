@@ -13,9 +13,10 @@ import {
   lateralSummaryResultColumns,
 } from "./run-list-lateral.js";
 import { deriveTaskKey } from "./run-preparation.js";
-import { sqlPositiveIntLiteral } from "../../database-id-filter.js";
+import { isCanonicalUuid, sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
+import { taskSessionLinkReplaceable } from "../native-runtime/native-task-session-publication.js";
 import fs from "node:fs/promises";
 import {
   and,
@@ -1969,14 +1970,25 @@ export function createHeartbeatRunState(db: Db) {
     lastRunId: string | null;
     lastError: string | null;
     expectedSession?: Pick<typeof agentTaskSessions.$inferSelect, "id" | "lastRunId">;
+    /** Write only over the stub this run's own turns created, never insert: a Reset Sessions or a newer run wins. */
+    ownedStubOf?: { runId: string; startedAt: Date | null };
   }) {
     return db.transaction(async (tx) => {
-      const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
+      const [issue] = isCanonicalUuid(input.taskKey)
+        ? await tx.select().from(issues).where(and(eq(issues.id, input.taskKey), eq(issues.companyId, input.companyId))).for("update")
+        : [];
       if (isConversation(issue)) {
         const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId)) : [];
         if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
       }
-    const existing = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey))).then((rows) => rows[0] ?? null);
+    const sessionRow = tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey)));
+    const existing = await (input.ownedStubOf ? sessionRow.for("update") : sessionRow).then((rows) => rows[0] ?? null);
+    // The stub's turn source names its run (runner-goals.ts), as for the native task session publications.
+    const owner = input.ownedStubOf;
+    if (owner && (!existing || !issue || !existing.goalSourceId?.endsWith(`:${owner.runId}`)
+        || (issue.executionRunId && issue.executionRunId !== owner.runId)
+        || !await taskSessionLinkReplaceable(tx, existing.lastRunId, { companyId: input.companyId, agentId: input.agentId,
+          issueId: issue.id, runId: owner.runId, startedAt: owner.startedAt }))) return null;
     // Failure completion may advance the session it read, not recreate it after
     // Reset Sessions or take it back from a different run. Updates below target
     // the original row id, so a concurrent delete also wins.
@@ -2063,8 +2075,8 @@ export function createHeartbeatRunState(db: Db) {
     }
 
     return db.transaction(async (tx) => {
-      if (opts?.taskKey && opts.expectedRunId) {
-        const [issue] = await tx.select().from(issues).where(sql`${issues.id}::text = ${opts.taskKey}`).for("update");
+      if (opts?.taskKey && opts.expectedRunId && isCanonicalUuid(opts.taskKey)) {
+        const [issue] = await tx.select().from(issues).where(eq(issues.id, opts.taskKey)).for("update");
         if (isConversation(issue)) {
           const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, opts.expectedRunId));
           if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return 0;

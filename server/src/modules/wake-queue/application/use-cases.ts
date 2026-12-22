@@ -160,19 +160,30 @@ async function runReleaseDrain(
   const preservedWakeIds: string[] = [];
 
   while (true) {
-    const candidate = await ports.transaction.findNextDeferredWake({
+    const next = await ports.transaction.findNextDeferredWake({
       companyId: run.companyId, issueId: issue.id,
       ...(preservedWakeIds.length ? { excludedWakeIds: preservedWakeIds } : {}),
     });
-    if (!candidate) break;
-    if (processedWakeIds.has(candidate.id)) {
+    if (!next) break;
+    if (processedWakeIds.has(next.id)) {
       throw new WakeQueueApplicationError(
         "deferred_wake_not_advanced",
         "Deferred wake queue read the same wake id twice; the row did not leave the deferred status",
-        { companyId: run.companyId, issueId: issue.id, wakeId: candidate.id },
+        { companyId: run.companyId, issueId: issue.id, wakeId: next.id },
       );
     }
-    processedWakeIds.add(candidate.id);
+    processedWakeIds.add(next.id);
+
+    // A stopped person's saved input is rechecked as its turn comes: a question they withdrew is not replayed.
+    const rechecked = await ports.transaction.recheckSavedStoppedInput?.({ companyId: run.companyId, issueId: issue.id,
+      candidate: next, now: input.now }) ?? next;
+    if (rechecked === "withdrawn") {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: next.id, agentId: next.agentId,
+        reason: "The person withdrew the saved question before its turn", now: input.now });
+      continue;
+    }
+    if (!rechecked) continue;
+    const candidate = rechecked;
 
     if (candidate.authorizedRunRetryId === null) {
       await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
@@ -366,6 +377,15 @@ async function runReleaseDrain(
       });
       if (!normalized) continue;
       workingCandidate = normalized;
+    }
+
+    // Input a run handed back unsent is offered only while the task's current authority admits it. A refusal keeps
+    // it saved for the next pass: neither promoted nor cancelled.
+    if (await ports.transaction.handedBackInputRefusal?.({ companyId: run.companyId, issueId: issue.id,
+      agentId: workingCandidate.agentId, wakeId: workingCandidate.id, payload: workingCandidate.payload,
+      activePauseHold: pauseHold.activePauseHold })) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
     }
 
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
@@ -639,7 +659,7 @@ async function runReleaseRecoveryTail(
   // and for a paused agent escalated the issue to `blocked`. The periodic sweep
   // already stands down for operator cancels; this keeps release consistent.
   const operatorStopped = run.status === "cancelled" && run.operatorStopped === true;
-  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || operatorStopped || Boolean(
+  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || run.automaticRecoveryRefused || operatorStopped || Boolean(
     issue.conversationAgentId && issue.conversationUserId &&
     issue.conversationState === "waiting" && issue.status === "in_review"
   );
@@ -916,6 +936,8 @@ export type AdmitWakeBehindIssueExecutionInput = {
   /** Tracks which runs are still live in this process, for the zombie-run filter. */
   liveRunExecutions: { has(id: string): boolean };
   wakeCommentId: string | null;
+  /** The agent keeps each turn's input to one person: a deferred comment joins only this person's own saved wake. */
+  onePersonAuthorId?: string | null;
   forceFreshSession: boolean;
   contextSnapshot: Record<string, unknown>;
   source: string;
@@ -1051,6 +1073,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
+            ...(input.onePersonAuthorId ? { onePersonAuthorId: input.onePersonAuthorId } : {}),
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
                   durableActor: {

@@ -7,6 +7,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 import { persistActivity } from "./activity-log.js";
+import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
@@ -44,19 +45,32 @@ export async function persistRunReference(
   companyId: string,
   runId: string,
   value: RemoteWorkspaceRunReference,
+  lockedRun?: {
+    profile: Record<string, unknown> | null;
+    issueId: string | null;
+  },
 ) {
-  const [run] = await tx.select({
-    profile: heartbeatRuns.runnerProfileJson,
-    nativeIssueId: heartbeatRuns.nativeIssueId,
-    issueId: heartbeatRuns.issueId,
-    contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
-  }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
-  if (!run) throw new Error("remote_workspace_run_missing");
+  let profile: Record<string, unknown> | null;
+  let resolvedIssueId: string | null;
+  if (lockedRun) {
+    profile = lockedRun.profile;
+    resolvedIssueId = lockedRun.issueId;
+  } else {
+    const [run] = await tx.select({
+      profile: heartbeatRuns.runnerProfileJson,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      issueId: heartbeatRuns.issueId,
+      contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
+    }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
+    if (!run) throw new Error("remote_workspace_run_missing");
+    profile = run.profile;
+    resolvedIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextIssueId === "string" ? run.contextIssueId : null);
+  }
   await notifyCancelledWorkspacePreservation(tx, { companyId, runId });
-  await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...run.profile, remoteWorkspace: value }, updatedAt: new Date() })
+  await tx.update(heartbeatRuns).set({ runnerProfileJson: { ...profile, remoteWorkspace: value }, updatedAt: new Date() })
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-  return run.nativeIssueId ?? run.issueId ?? (typeof run.contextIssueId === "string" ? run.contextIssueId : null);
+  return resolvedIssueId;
 }
 
 /** The caller retains execution admission and provider ownership; this owns file authority. */
@@ -106,6 +120,7 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
   }
   const at = new Date();
   const released: RemoteWorkspaceAuthority = { ...authority, dirty: false, writerRunId: null };
+  if (input.wakeWaiters !== false) await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
   const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: released,
     [UNCHANGED_BASELINE_KEY]: { ...proof.baseline, releasedAt: at.toISOString() } }, updatedAt: at })
     .where(eq(executionWorkspaces.id, workspace.id)).returning();

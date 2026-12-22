@@ -28,7 +28,7 @@ type ExperimentalSettings = z.infer<typeof instanceExperimentalSettingsSchema>;
  * (activation timestamps, numeric tuning values) are excluded.
  */
 export type InstanceFeatureKey = {
-  [K in keyof ExperimentalSettings]: ExperimentalSettings[K] extends boolean ? K : never;
+  [K in keyof ExperimentalSettings]-?: ExperimentalSettings[K] extends boolean ? K : never;
 }[keyof ExperimentalSettings];
 
 export interface FeatureCatalogEntry {
@@ -358,6 +358,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     description:
       "Allow short acknowledgements while agents begin work. Configure them in Settings → Connections.",
     tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableDecisionPrioritization: {
+    title: "Personalized Decisions Prioritization",
+    description:
+      "Prioritize /decisions for each user using a daily learned preference profile and the company Decision Model. Requires a Decision Model in Settings → Connections.",
+    tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
   },
