@@ -214,6 +214,11 @@ export async function preparedContextSnapshot(db: Db, context: Record<string, un
   }
   if (!context.executionContinuation && !wake?.executionContinuation) return context;
   const projection = await maskedProjection(db, scope);
+  // Fork: the wake carries the run's own envelope a second time, for the prompt. The row keeps that envelope once.
+  if (wake && context.executionContinuation) {
+    const { executionContinuation: _saved, ...rest } = wake;
+    wake = rest;
+  }
   return { ...context,
     ...(context.executionContinuation ? { executionContinuation: projectContinuation(projection, context.executionContinuation) } : {}),
     ...(wake ? { paperclipWake: projection.value(wake) } : {}),
