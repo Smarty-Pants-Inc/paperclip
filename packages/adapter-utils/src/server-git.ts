@@ -468,9 +468,9 @@ async function sortSettings(repository: ServerRepository, settings: readonly Rep
   return { overrides, removed };
 }
 
-/** Fork: removes the oldest entries until the folder keeps to its total limit. `added`, the newest one, goes last.
+/** Fork: removes the oldest entries until the folder keeps to its total limit. `added`, if a file was just added, goes last.
  * Anything that is not a file, or is larger than a settings file can be, is not kept. */
-async function keepSavedToLimit(root: string, added: string): Promise<void> {
+async function keepSavedToLimit(root: string, added: string | null): Promise<void> {
   const remove = (file: string) => fs.rm(file, { recursive: true, force: true });
   const kept: { file: string; size: number; mtimeMs: number }[] = [];
   let bytes = 0;
@@ -505,10 +505,11 @@ export async function saveFirstCopy(file: string): Promise<boolean> {
     if (stats && Date.now() - stats.mtimeMs > SAVED_SETTINGS_DAYS * 24 * 60 * 60 * 1000) await fs.rm(path.join(root, name), { force: true });
   }
   const copy = path.join(root, createHash("sha256").update(file).digest("hex"));
-  await fs.writeFile(copy, content, { flag: "wx", mode: 0o600 }).catch((error: NodeJS.ErrnoException) => {
+  const isAdded = await fs.writeFile(copy, content, { flag: "wx", mode: 0o600 }).then(() => true, (error: NodeJS.ErrnoException) => {
     if (error.code !== "EEXIST") throw error;
+    return false;
   });
-  await keepSavedToLimit(root, copy);
+  await keepSavedToLimit(root, isAdded ? copy : null);
   return true;
 }
 

@@ -98,6 +98,20 @@ describe("the folder of saved Git settings (fork)", () => {
     });
   }, 180_000);
 
+  maintenanceTest("removes the oldest copy, not a newer one, when a repository whose copy is the oldest is cleaned again", async ({ databaseUrl, expect }) => {
+    await withServer(databaseUrl, async ({ saved, workspace }) => {
+      // The folder grew past the limit before there was one, and its oldest copy is of this repository.
+      const repository = await workspace();
+      const later = await leaveCopies(saved, FILES, 16);
+      const own = path.join(saved, nameFor(repository.config));
+      await writeFile(own, "first version", { mode: 0o600 });
+      const when = new Date(Date.now() - 48 * HOUR_MS);
+      await utimes(own, when, when);
+      expect((await repository.readiness()).git).not.toBeNull();
+      expect((await read(saved)).names.sort()).toEqual([...later].sort());
+    });
+  }, 180_000);
+
   maintenanceTest("counts the lock files set aside there, and keeps none that is larger than a settings file can be", async ({ databaseUrl, expect }) => {
     await withServer(databaseUrl, async ({ saved, workspace }) => {
       // A stopped process left its lock file behind in each repository, long enough ago to be set aside.
