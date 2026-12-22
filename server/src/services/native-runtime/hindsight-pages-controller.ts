@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
+import { safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
 import { hindsightPagesPublisherInvocation, loadHindsightPagesProgram, type HindsightPagesMode, type HindsightPagesProgram } from "./hindsight-pages-publisher-program.js";
 
 /** The one first-input line of every run with Pages: constant (cache-friendly), no digests, no claim of success. */
@@ -88,7 +89,7 @@ class Guest {
       obj = JSON.parse(result.stdout.trim().split("\n").pop() ?? "") as Record<string, unknown>;
       if (!obj || typeof obj !== "object") throw new Error("no_output");
     } catch (error) { // a lost or unreadable reply is never success; the next readback settles it
-      obj = { ok: false, error: `no_reply:${error instanceof Error ? error.message.slice(0, 80) : "unknown"}` };
+      obj = { ok: false, error: `no_reply:${safeErrorCauseCode(error)}` }; // never its message: a provider's can hold anything
     }
     return { ok: obj.ok === true, obj, ms: Date.now() - started, readback: (obj.readback ?? null) as Readback | null,
       error: typeof obj.error === "string" ? obj.error : obj.ok === true ? null : "failed" };
@@ -160,9 +161,9 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   if (!loaded) return finish(null, "record_unreadable");
   let record = loaded.record;
   const owner = { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope };
-  const sameOwner = record !== null && record.owner.agentId === owner.agentId && record.owner.scope === owner.scope
+  // An isolated box starts over: only a retire that proves it empty, with no reader or publisher left, lifts the mark.
+  const sameOwner = record !== null && !record.isolated && record.owner.agentId === owner.agentId && record.owner.scope === owner.scope
     && typeof record.lease8 === "string";
-  if (record?.isolated) return finish(null, `box_isolated:${record.isolated}`, record);
   const currentLease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
   if (currentLease8.length !== 8) return finish(null, "lease_id_unusable", record ?? undefined);
 
@@ -329,8 +330,9 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
   if (record && record.unconfirmedRuns.length > 0) { await isolate(record, "records_unconfirmed"); return "box_isolated:records_unconfirmed"; }
   let previous = record?.epoch ?? 0, epoch = Math.max(maxEpoch, previous) + 1;
   let retired = await guest.call("retire", [previous, epoch]);
-  if (retired.error === "epoch_cas" && typeof retired.obj.epoch === "number" && retired.obj.epoch > previous) {
-    // The box holds an epoch no record here knows (a lost record): retire from it; the epoch still only rises.
+  if (retired.error === "epoch_cas" && typeof retired.obj.epoch === "number" && retired.obj.epoch !== previous) {
+    // The box holds another epoch than the record (a lost record, or a retire that never reached the box): retire from the
+    // box's; the epoch still only rises.
     previous = retired.obj.epoch; epoch = Math.max(epoch, previous + 1);
     retired = await guest.call("retire", [previous, epoch]);
   }
@@ -343,6 +345,41 @@ async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRec
   }
   await store.save(fresh);
   return fresh;
+}
+
+/** The server's own way to take the pages off a box when the publisher did not: a short shell command that needs nothing
+ * of the publisher but its folder. It deletes the pages instead of closing the folder, whose mode a late recover or retire of
+ * the publisher would open again; without the pages such a command finds nothing to select. The publisher's epoch and lock
+ * stay. The folder is root's, so another user goes through sudo. Exit 0 only when a second look finds nothing left. */
+const CLEAR_SCRIPT = `d=${HINDSIGHT_PAGES_BASE}; [ -e "$d" ] || exit 0; s="sudo -n"; [ -O "$d" ] && s=
+pages() { $s find "$d" -mindepth 1 -maxdepth 1 ! -name .epoch ! -name .lock "$@"; }
+pages -exec rm -rf -- {} + && left=$(pages) && [ -z "$left" ]`;
+const CLEAR_TIMEOUT_MS = 10_000, CLEAR_FIRST_PAUSE_MS = 1_000, CLEAR_LONGEST_PAUSE_MS = 5_000;
+/** How long one attempt to start waits for a box that must first lose pages. The server tries a start three times at most, so a
+ * silent box holds a run's place for about ten minutes in all. An object, so that a test can shorten it. */
+export const HINDSIGHT_PAGES_LONGEST_WAIT = { ms: 3 * 60_000 };
+
+/** The box may still hold pages this run must not read: its turn must not begin. */
+export class HindsightPagesNotClearedError extends Error {
+  readonly code = "hindsight_pages_not_cleared";
+  constructor() { super("The sandbox did not answer, so memory pages this agent may no longer read could not be removed from it."); this.name = "HindsightPagesNotClearedError"; }
+}
+
+/** After a guard that could not vouch for the box: tries until no page is left on it. The turn waits for that, in its own run
+ * and conversation. Past the longest wait it throws, and the start ends as one whose box answers no command.
+ * `assertWaiting` throws as soon as the run is stopped or lost. */
+async function clearHindsightPages(runner: PagesGuestRunner, assertWaiting: () => Promise<void>, onWaiting: () => void): Promise<void> {
+  const started = Date.now();
+  for (let pause = CLEAR_FIRST_PAUSE_MS; ; pause = Math.min(pause * 2, CLEAR_LONGEST_PAUSE_MS)) {
+    try {
+      const done = await runner.execute({ command: "/bin/sh", args: ["-c", CLEAR_SCRIPT], timeoutMs: CLEAR_TIMEOUT_MS, bypassSession: true });
+      if (done.exitCode === 0 && !done.timedOut) return;
+    } catch { /* no answer is no proof: asked again */ }
+    if (pause === CLEAR_FIRST_PAUSE_MS) onWaiting();
+    await assertWaiting();
+    if (Date.now() - started >= HINDSIGHT_PAGES_LONGEST_WAIT.ms) throw new HindsightPagesNotClearedError();
+    await new Promise(resolve => setTimeout(resolve, pause));
+  }
 }
 
 /** Before a run's first input: a box that held another agent's or entitlement's pages is retired (wiped) first, so no turn
@@ -439,7 +476,7 @@ export const HINDSIGHT_PAGES_GATEWAY_CALL_MS = 45_000;
 function withGatewayDeadline<T>(call: Promise<T>, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`gateway_timeout:${what.slice(0, 60)}`)), HINDSIGHT_PAGES_GATEWAY_CALL_MS);
+    timer = setTimeout(() => reject(Object.assign(new Error(`gateway_timeout:${what.slice(0, 60)}`), { code: "gateway_timeout" })), HINDSIGHT_PAGES_GATEWAY_CALL_MS);
     timer.unref?.();
   });
   return Promise.race([call, late]).finally(() => clearTimeout(timer));
@@ -598,11 +635,11 @@ async function entitledPagesTools(input: Pick<Parameters<typeof prepareHindsight
   gateway: GatewayLike | null): Promise<PagesEntitlement> {
   const runId = input.binding.runId;
   const end = async (opened: Awaited<ReturnType<OpenPagesGateway>>) => opened?.close().catch(error =>
-    input.log.warn({ hindsightPages: { runId }, err: error }, "hindsight_pages.gateway_close_failed"));
+    input.log.warn({ hindsightPages: { runId, reason: safeErrorCauseCode(error) } }, "hindsight_pages.gateway_close_failed"));
   const opening = input.openGateway?.();
   let own: Awaited<ReturnType<OpenPagesGateway>> = null;
   try { if (opening) own = await withGatewayDeadline(opening, "open"); } catch (error) {
-    input.log.warn({ hindsightPages: { runId, reason: reason(error) } }, "hindsight_pages.gateway_not_opened");
+    input.log.warn({ hindsightPages: { runId, reason: safeErrorCauseCode(error) } }, "hindsight_pages.gateway_not_opened");
     void opening?.then(end, () => undefined);
     return { tools: null, binding: null, close: async () => {} };
   }
@@ -635,6 +672,8 @@ export async function prepareHindsightPagesTurnInput(input: {
   /** True once this run builds a new first input; false when it does not (a reattach that adopts its turn). Publication,
    * which can switch generations, waits for it; the guard does not. */
   newTurn?: Promise<boolean>;
+  /** Throws once this run may not begin its turn any more: a first input that still waits for its box then waits no longer. */
+  assertWaiting: () => Promise<void>;
 }): Promise<string | null> {
   const skip = (skipped: string, detail: Record<string, unknown> = {}) => // Every return without Pages says why, in one controller line (no token, no page data).
     (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
@@ -659,7 +698,7 @@ export async function prepareHindsightPagesTurnInput(input: {
   // first. With no page tools left (or an unreadable listing), a box that still holds pages is wiped, and nothing published.
   const boxKey = `${environmentId}:${box}`, guardStarted = Date.now(), scope = !tools ? "unknown" : tools.toolSets.length ? tools.scope : "none";
   const timing: { wait_ms?: number; read_ms?: number; box_ms?: number } = {};
-  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(async () => {
+  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).catch(() => undefined).then(async () => {
     timing.wait_ms = Date.now() - guardStarted;
     if (typeof program === "string") return program;
     if (tools && scope !== tools.scope) { // listed, with no page tools: a box with no record has nothing of ours to wipe
@@ -668,9 +707,19 @@ export async function prepareHindsightPagesTurnInput(input: {
       if (!record) return null;
     }
     return guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope, timing });
-  }).catch(error => `guard:${reason(error)}`);
+  }).catch(error => `guard:${safeErrorCauseCode(error)}`).then(async refused => {
+    // A refusal says the box may hold anything, whoever asked: no turn begins on it before the pages are gone.
+    if (refused) await clearHindsightPages(runner, input.assertWaiting, () => {
+      const waiting = { runId: input.binding.runId, box, refused };
+      input.log.warn({ hindsightPages: waiting }, "hindsight_pages.waiting_for_box");
+      void Promise.resolve().then(() => input.onEvent?.({ eventType: "hindsight_pages.waiting_for_box", level: "warn", payload: waiting,
+        message: "Waiting for the computer to answer: memory pages this agent may no longer read must be removed from it before the agent starts" })).catch(() => undefined);
+    });
+    return refused;
+  });
+  guarded.catch(() => void reading.then(entitlement => entitlement.close())); // stopped or given up while it waited: nothing will be published
   pagesGuardsByBox.set(boxKey, guarded);
-  void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
+  void guarded.catch(() => undefined).then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
   if (tools && tools.toolSets.length === 0) return (await guarded, skip(known?.binding || input.openGateway ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike }));
   // Another harness on this box (an agent moved off Pi) is guarded the same way, but gets no line and publishes nothing.
   if (input.providerKind !== "pi_rpc") return (await guarded, skip("provider_kind", { providerKind: input.providerKind }));
@@ -678,7 +727,8 @@ export async function prepareHindsightPagesTurnInput(input: {
   // Publication: one per box at a time, held until its staging settles, so a recover never prunes a stage in flight.
   const previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve();
   const published = previous.then(() => input.newTurn ?? true).then(async newTurn => {
-    if (refused || typeof program === "string") return unavailableStart(box, refused ?? "unavailable");
+    // A box isolated by an earlier run is empty by now: the publication may take it into use again, behind the turn.
+    if ((refused && !refused.startsWith("box_isolated:")) || typeof program === "string") return unavailableStart(box, refused ?? "unavailable");
     if (!newTurn) return unavailableStart(box, "no_new_turn");
     const { tools, binding } = known ?? await reading; // behind the turn when it began without them
     if (!tools || !binding || tools.toolSets.length === 0) return unavailableStart(box, tools ? "no_page_tool_pair" : "gateway_unavailable");
@@ -690,7 +740,7 @@ export async function prepareHindsightPagesTurnInput(input: {
   void settled.then(() => { if (pagesStartsByBox.get(boxKey) === settled) pagesStartsByBox.delete(boxKey); });
   void Promise.all([reading, settled]).then(([entitlement]) => entitlement.close());
   const report = async (receipt: PagesReceipt) => {
-    const fields = { runId: input.binding.runId, agentId, leaseId, ...receipt, ...(known ? {} : { without_line: true }) };
+    const fields = { runId: input.binding.runId, agentId, leaseId, ...receipt, ...(known && !refused ? {} : { without_line: true }) };
     input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
     const recorded = await Promise.resolve().then(() => input.onEvent?.({ eventType: "hindsight_pages.receipt", level: receipt.published ? "info" : "warn",
       message: receipt.published ? `Hindsight Pages published: ${receipt.published}` : `Hindsight Pages not published (${receipt.unavailable})`,
