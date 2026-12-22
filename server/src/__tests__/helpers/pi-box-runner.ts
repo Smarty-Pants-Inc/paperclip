@@ -15,7 +15,7 @@ export function boxRunner(box: { pid: number }): CommandManagedRuntimeRunner {
           // checkpoint command. Use the requested literal exclusions.
           await mkdir(file.targetPath, { recursive: true });
           const archive = execFileSync("tar", ["--no-wildcards", ...(file.exclude ?? []).map(name => `--exclude=./${name}`),
-            "-cf", "-", "-C", file.sourcePath, "."], { maxBuffer: 16 * 1024 * 1024 });
+            "-cf", "-", "-C", file.sourcePath, "."], { maxBuffer: 80 * 1024 * 1024 });
           execFileSync("tar", ["-xf", "-", "-C", file.targetPath], { input: archive });
           bytesTransferred += archive.length;
         } else await cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory", verbatimSymlinks: true });
