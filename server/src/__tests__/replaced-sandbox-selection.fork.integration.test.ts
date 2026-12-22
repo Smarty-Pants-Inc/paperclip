@@ -51,7 +51,8 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
     "held files", "owner ends", "keep during cleanup", "turn after save", "turn after the run's end", "no save", "lease taken, saved", "lease taken, unsaved", "run back, saved", "run back, unsaved",
     "two servers", "in use at the last moment, saved", "in use at the last moment, unsaved",
     "taken over, never started, unsaved", "taken over, never started, saved", "taken over, never started, not replaced",
-    "taken over twice, never started, unsaved", "taken over twice, never started, not replaced"] as const)("next message: %s", async mode => {
+    "taken over twice, never started, unsaved", "taken over twice, never started, not replaced",
+    "taken over twice, never started, saved midway, unsaved"] as const)("next message: %s", async mode => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const db = createDb(fixture.current.temporary.connectionString);
     const svc = environmentService(db);
@@ -123,7 +124,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
       await writeFile(join(backupRoot, "runner", "runner-state.json"), "{}");
       // A replaced box is destroyed only when its session was saved after the last turn. Then nothing is lost with it.
       const saved = ["destroy", "held files", "owner ends", "keep during cleanup", "failed", "lease taken, saved", "run back, saved", "two servers", "in use at the last moment, saved", "taken over, never started, saved"].includes(mode);
-      if (mode === "turn after save") {
+      if (mode === "turn after save" || mode.includes("saved midway")) {
         // The session was saved while its run went on. The run's next turn is only in the box.
         await db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
       }
@@ -319,7 +320,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
         expect(await box()).toEqual({ state: "destroyed", destroyCalls: 1 });
         return;
       }
-      if (mode.startsWith("turn after") || mode === "no save" || mode.endsWith("never started, unsaved")) {
+      if (mode.startsWith("turn after") || mode === "no save" || (mode.startsWith("taken over") && mode.endsWith(", unsaved"))) {
         for (let sweep = 0; sweep < 3; sweep += 1) await heartbeat.sweepPendingCleanupLeases();
         // Stopped, with its disk: a stop can be taken back. It does not run on, and it is not tried for ever.
         expect(await box()).toEqual({ state: "stopped", destroyCalls: 0 });
