@@ -55,8 +55,8 @@ interface BreadcrumbProviderProps {
 const BreadcrumbContext = createContext<BreadcrumbContextValue | null>(null);
 const EMPTY_BREADCRUMBS: Breadcrumb[] = [];
 
-/** True only when the cached auth session names a signed-in person. */
-function useCachedSessionHasUser(client: QueryClient | null | undefined): boolean {
+/** The person the cached auth session names, or null when it names nobody. */
+function useCachedSessionUserId(client: QueryClient | null | undefined): string | null {
   const subscribe = useCallback((listener: () => void) => {
     if (!client) return () => {};
     return client.getQueryCache().subscribe(listener);
@@ -65,9 +65,9 @@ function useCachedSessionHasUser(client: QueryClient | null | undefined): boolea
     subscribe,
     () => {
       const state = client?.getQueryState<{ user?: { id?: string }; session?: { userId?: string } } | null>(queryKeys.auth.session);
-      return Boolean(state?.data?.user?.id ?? state?.data?.session?.userId);
+      return state?.data?.user?.id ?? state?.data?.session?.userId ?? null;
     },
-    () => false,
+    () => null,
   );
 }
 
@@ -107,8 +107,8 @@ export function buildDocumentTitle(breadcrumbs: Breadcrumb[], companyName?: stri
 export function BreadcrumbProvider({ children, companyName }: BreadcrumbProviderProps) {
   const client = useContext(QueryClientContext);
   const sessionUnverified = useUnverifiedSession(client);
-  const sessionHasUser = useCachedSessionHasUser(client);
-  const [wasUnverified, setWasUnverified] = useState(false);
+  const sessionUserId = useCachedSessionUserId(client);
+  const [restoredFor, setRestoredFor] = useState<string | null>(null);
   const [breadcrumbs, setBreadcrumbsState] = useState<Breadcrumb[]>([]);
   const [breadcrumbToolbar, setBreadcrumbToolbarState] = useState<ReactNode | null>(null);
   const [breadcrumbPanelControl, setBreadcrumbPanelControlState] =
@@ -132,16 +132,16 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
   }, []);
 
   useEffect(() => {
-    if (sessionUnverified) setWasUnverified(true);
-  }, [sessionUnverified]);
-  // Fork: a restored saved session hides every page crumb and the organization name until the live
-  // identity read verifies it; in a declared outage they show as before. If that read signs the person out
-  // instead, keep the crumbs hidden and drop them so the sign-in page title
-  // never inherits the previous page's saved text.
-  const signedOutAfterRestore = wasUnverified && !sessionHasUser;
+    if (sessionUnverified && sessionUserId) setRestoredFor(sessionUserId);
+  }, [sessionUnverified, sessionUserId]);
+  // Fork: crumbs and the organization name of a restored session stay hidden while its identity answer is
+  // pending and the server is reachable; in a declared outage they show as before. When the answer names
+  // nobody, or another person, the restored person's crumbs are dropped, so neither the sign-in page nor
+  // the next account's page title inherits them.
+  const leftRestoredAccount = restoredFor !== null && sessionUserId !== restoredFor;
   // The crumbs shown in an outage stay shown on recovery; crumbs set after it wait like any page.
   const holdSavedPaint = useHoldUnverifiedSavedPaint(client, [companyName ?? "", ...breadcrumbs.map(crumb => crumb.label)].join("\u0000"));
-  const hideSavedChrome = holdSavedPaint || signedOutAfterRestore;
+  const hideSavedChrome = holdSavedPaint || leftRestoredAccount;
   const visibleBreadcrumbs = hideSavedChrome ? EMPTY_BREADCRUMBS : breadcrumbs;
   const visibleCompanyName = hideSavedChrome ? null : companyName;
 
@@ -150,8 +150,10 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
   }, [visibleBreadcrumbs, visibleCompanyName]);
 
   useEffect(() => {
-    if (signedOutAfterRestore && breadcrumbs.length > 0) setBreadcrumbsState([]);
-  }, [signedOutAfterRestore, breadcrumbs.length]);
+    if (!leftRestoredAccount) return;
+    setBreadcrumbsState([]);
+    if (sessionUserId) setRestoredFor(null);
+  }, [leftRestoredAccount, sessionUserId]);
 
   return (
     <BreadcrumbContext.Provider

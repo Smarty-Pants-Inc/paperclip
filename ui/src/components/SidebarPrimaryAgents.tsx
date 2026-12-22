@@ -150,22 +150,13 @@ export function useAgentNameFixed(
  * conversation the viewer may read. A person with no main agent gets no bold row:
  * none is invented.
  */
-export function SidebarPrimaryAgents(props: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
-  const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-primary-agents");
-  // Fork: held restored names show the section's own loading rows, so the links below do not jump
-  // when the rows arrive.
-  if (holdSavedPaint) return <SidebarSection label="Smarties" collapsible={{ open: props.open ?? true, onOpenChange: props.onOpenChange ?? (() => {}) }}>
-    <div className="mx-4 flex h-8 items-center gap-2.5" role="status" aria-label="Loading Smarties"><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-24" /></div>
-  </SidebarSection>;
-  return <SidebarPrimaryAgentsContent {...props} />;
-}
-
-function SidebarPrimaryAgentsContent({ companyId, userId, agents, unreadAgentIds, open: openProp, onOpenChange }: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds, open: openProp, onOpenChange }: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
   const [openState, setOpenState] = useState(true);
   const open = openProp ?? openState;
   const setOpen = onOpenChange ?? setOpenState;
   const [expanded, setExpanded] = useState(false);
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-primary-agents");
   const primary = usePrimaryAgentPresentation(companyId);
   const others = useOtherPrimaryAgents(companyId, userId);
   const rows = useMemo(() => {
@@ -181,6 +172,14 @@ function SidebarPrimaryAgentsContent({ companyId, userId, agents, unreadAgentIds
   if (!own && rows.length === 0 && !loading && !others.isError) return null;
   const shown = expanded ? rows : rows.slice(0, OTHER_PRIMARY_AGENTS_VISIBLE);
   const hidden = rows.length - shown.length;
+  // Fork: while restored names are held, the section keeps one loading row for each row it is about to
+  // show, so nothing below it moves when they arrive. Only the number of rows is used, never a name.
+  if (holdSavedPaint) return <SidebarSection label="Smarties" collapsible={{ open, onOpenChange: setOpen }}>
+    <div role="status" aria-label="Loading Smarties">
+      {Array.from({ length: Math.max(1, (own ? 1 : 0) + shown.length + (rows.length > OTHER_PRIMARY_AGENTS_VISIBLE ? 1 : 0)) }, (_, index) =>
+        <div key={index} className="mx-4 flex h-8 items-center gap-2.5" aria-hidden><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-24" /></div>)}
+    </div>
+  </SidebarSection>;
   return <SidebarSection label="Smarties" collapsible={{ open, onOpenChange: setOpen }}>
     {own ? <SidebarNavItem className="design-sidebar-item font-semibold !text-foreground" to={`/chats/${encodeURIComponent(agentRouteRef(own))}`}
       label={own.name} iconNode={<AgentAvatar agent={own} size={16} />}
