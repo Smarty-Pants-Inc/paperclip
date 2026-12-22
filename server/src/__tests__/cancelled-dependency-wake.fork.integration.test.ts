@@ -95,9 +95,10 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
       const operation = { companyId, executionWorkspaceId: workspace!.id, issueId: blockerId };
       await h.db.insert(workspaceOperations).values({ ...operation, phase: "worktree_prepare", status: "succeeded",
         startedAt: new Date(Date.now() - 60_000) });
-      return async (status: "succeeded" | "failed") => {
+      return async (status: "succeeded" | "failed", passes = 1) => {
         await h.db.insert(workspaceOperations).values({ ...operation, phase: "workspace_finalize", status, startedAt: new Date() });
-        await heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId, source: "workspace.finalize" });
+        await Promise.all(Array.from({ length: passes }, () =>
+          heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId, source: "workspace.finalize" })));
         await heartbeat.drainActiveRunExecutions();
       };
     };
@@ -143,30 +144,54 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
     if (checked) expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
     expect.soft(await state()).toEqual(waiting);
     expect.soft(await resumes(cancelledId)).toEqual([]);
-    await endSave("succeeded");
+    // Two servers can end the same save.
+    await endSave("succeeded", 2);
     expect(await resumes(cancelledId)).toMatchObject(oneTurn);
     expect((await state()).cards).toEqual([]);
   });
 
+  it.each(["a person stopped its working run", "the board holds it"])("the end of the save leaves the task alone when %s", async why => {
+    const { companyId, issueId, blockerId, runs, resumes, cancelQueuedWake, openWorkspace } = await fixture({ status: "succeeded" });
+    const endSave = await openWorkspace();
+    const [working] = await runs();
+    const cancelledId = await cancelQueuedWake("issue_status_changed");
+    if (why === "the board holds it") {
+      await h.db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, ownerType: "board", kind: "active_run_watchdog",
+        cause: "provider_crash", fingerprint: "crash", nextAction: "Check the stopped run." });
+    } else {
+      // As the Stop route records it, on a run that still worked when the wake was cancelled.
+      await h.db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", finishedAt: new Date(),
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } }).where(eq(heartbeatRuns.id, working!.id));
+    }
+    await issueService(h.db).update(blockerId, { status: "done" });
+    await endSave("succeeded");
+    expect(await resumes(cancelledId)).toEqual([]);
+  });
+
+  it("still reaches the board at once when the dependency is cancelled", async () => {
+    const { blockerId, patch, resumes, cancelQueuedWake, strandedPass, state } = await fixture({ status: "succeeded" });
+    const cancelledId = await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
+    await patch(blockerId, { status: "cancelled" });
+    expect(await strandedPass()).toMatchObject({ escalated: 1 });
+    expect(await state()).toEqual(boardHold(cancelledId));
+    expect(await resumes(cancelledId)).toEqual([]);
+  });
+
   it.each([
-    { end: "is cancelled", limitMs: null },
     { end: "is done but its workspace save failed", limitMs: SYSTEM_RECOVERY_WORKING_BOUND_MS },
     { end: "is done but its wake was lost", limitMs: SETTLING_GRACE_MS },
-  ])("still reaches the board when the dependency $end", async ({ end, limitMs }) => {
-    const { blockerId, patch, resumes, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, state } = await fixture({ status: "succeeded" });
+  ])("still reaches the board after a limit when the dependency $end", async ({ limitMs }) => {
+    const { blockerId, resumes, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, state } = await fixture({ status: "succeeded" });
     const cancelledId = await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
-    if (limitMs === null) await patch(blockerId, { status: "cancelled" });
-    else {
-      const endSave = limitMs === SYSTEM_RECOVERY_WORKING_BOUND_MS ? await openWorkspace() : null;
-      // The service call alone, without the route, sends no wake.
-      await issueService(h.db).update(blockerId, { status: "done" });
-      await endSave?.("failed");
-      // The wait is limited: a check just before the limit still waits, and the next one after it does not.
-      await endedAgo(limitMs - 30_000);
-      expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
-      expect.soft(await state()).toEqual(waiting);
-      await endedAgo(limitMs);
-    }
+    const endSave = limitMs === SYSTEM_RECOVERY_WORKING_BOUND_MS ? await openWorkspace() : null;
+    // The service call alone, without the route, sends no wake.
+    await issueService(h.db).update(blockerId, { status: "done" });
+    await endSave?.("failed");
+    // A check just before the limit still waits, and the next one after it does not.
+    await endedAgo(limitMs - 30_000);
+    expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
+    expect.soft(await state()).toEqual(waiting);
+    await endedAgo(limitMs);
     expect(await strandedPass()).toMatchObject({ escalated: 1 });
     expect(await state()).toEqual(boardHold(cancelledId));
     expect(await resumes(cancelledId)).toEqual([]);
