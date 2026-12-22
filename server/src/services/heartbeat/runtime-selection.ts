@@ -1365,7 +1365,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const allowPiSettingsChange = input.session.settingsKept === true && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
       allowPiSettingsRecovery = allowPiSettingsChange ? true : undefined;
-      const updateNotice = [allowPiSettingsChange ? input.session.settingsNotice : null, instructionsUpdateNotice].filter(Boolean).join("\n\n");
+      const settingsChangeNotice = allowPiSettingsChange ? input.session.settingsNotice : null;
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
       allowPiInstructionRecovery = allowPiInstructionChange ? true : undefined;
       // The same authority for a session saved while this run's availability notice was in its connection instructions.
@@ -1421,9 +1421,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       }
       // Deliver the changed instructions once, in this turn: the session's saved
       // fingerprint takes the new instructions when this run settles.
-      if (updateNotice && nativeResumeCheckpoint
+      if ((settingsChangeNotice || instructionsUpdateNotice) && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
-        context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: updateNotice };
+        // Fork: the settings line has a field of its own. The compact turn carries it; an instructions edit still takes
+        // the full turn framing, whose history gives the conversation its answered messages again.
+        context.paperclipWake = { ...parseObject(context.paperclipWake),
+          ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
+          ...(instructionsUpdateNotice ? { agentInstructionsUpdate: instructionsUpdateNotice } : {}) };
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
         selectedNativeExecution = buildNativeExecutionWithCheckpoint(checkpointSelection);

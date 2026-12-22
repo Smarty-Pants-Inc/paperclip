@@ -102,6 +102,35 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(third.session?.changedCategories).toEqual([]);
   }, 120_000);
 
+  it.each([
+    ["a secret's new version", (t: Seeded) => t.rotate(), 'environment variable given a new value: "DEPLOY_TOKEN"'],
+    ["another model", (t: Seeded) => t.saveSettings({ model: "example/second" }), 'your model is now "example/second"'],
+    ["nothing", async () => undefined, null],
+  ] as const)("a message that was answered is not given again after a change: %s", async (_name, change, told) => {
+    const t = await seed();
+    t.gate.accepts = true;
+    const say = async (body: string) => {
+      const ran = await t.message(body);
+      expect(ran, body).not.toBeNull();
+      return ran!;
+    };
+    const first = await say("Count the green boxes.");
+    expectStarted(first, t.first);
+    expect(first.turn!.message).toContain("Count the green boxes.");
+    const changed = await change(t);
+    const value = _name.startsWith("a secret") ? changed as string : t.first;
+    const second = await say("Now the red ones.");
+    expectSameConversation(first, second, value);
+    expect(second.turn!.message).toContain("Now the red ones.");
+    expect.soft(second.turn!.message).not.toContain("Count the green boxes.");
+    expect(toldAbout(second)).toBe(told);
+    // Said once, and the third turn has neither of the two answered messages.
+    const third = await say("And the blue ones.");
+    expectSameConversation(second, third, value);
+    expect(toldAbout(third)).toBeNull();
+    expect(third.turn!.message).not.toMatch(/green boxes|red ones/);
+  }, 120_000);
+
   type App = Awaited<ReturnType<Seeded["connectApp"]>>;
   const SCHEMA = { type: "object", properties: { meeting_day: { type: "string" } } };
   const toolChanges: Record<string, { change: (t: Seeded, app: App) => Promise<unknown>; now: (names: string[], schemas: string[]) => void }> = {
