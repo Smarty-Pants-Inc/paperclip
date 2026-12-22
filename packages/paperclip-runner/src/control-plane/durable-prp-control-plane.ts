@@ -4657,6 +4657,42 @@ export class DurablePrpControlPlane {
     this.#store.save();
   }
 
+  /**
+   * Fork (pi_rpc): the driver command and the model of this run's queued run.attach, while no Runner was ever sent it. Null
+   * for every other journal: a delivered attachment, a warm or staged transition, or another provider.
+   */
+  unsentPiDriver(): { command: string; model: unknown } | null {
+    const unsent = this.#unsentPiAttachment();
+    return unsent && { command: unsent.command, model: unsent.model };
+  }
+
+  /**
+   * Fork (pi_rpc): name another driver in the queued run.attach that no Runner was ever sent, and in the template it was
+   * written from. Its command id, its place and every other field stay. Returns the attachment as it now stands.
+   */
+  renameUnsentPiDriver(command: string): { commandId: string; payload: Record<string, unknown> } | null {
+    this.#store.assertWritable();
+    const unsent = this.#unsentPiAttachment();
+    if (!unsent) return null;
+    const candidate = structuredClone(this.#store.state);
+    const attach = candidate.commands.find(entry => entry.commandId === unsent.commandId)!;
+    (attach.payload.provider as Record<string, unknown>).command = command;
+    const template = candidate.runAttachTemplate?.provider;
+    if (isRecord(template) && template.command === unsent.command) template.command = command;
+    this.#store.commit(candidate);
+    return { commandId: attach.commandId, payload: structuredClone(attach.payload) };
+  }
+
+  #unsentPiAttachment(): { commandId: string; command: string; model: unknown } | null {
+    const state = this.#store.state;
+    const attach = state.commands.at(-1);
+    const provider = attach?.payload.provider;
+    if (state.warmTransition || state.stagedRunAttachment || attach?.type !== "run.attach" || attach.status !== "pending"
+      || attach.payload.paperclipNextAuthority !== undefined || (state.commandDeliveryCounts[attach.commandId] ?? 0) !== 0
+      || !isRecord(provider) || provider.kind !== "pi_rpc" || typeof provider.command !== "string") return null;
+    return { commandId: attach.commandId, command: provider.command, model: provider.model ?? null };
+  }
+
   preparedLaunchConfigurationId(identity: DurableRecoveryIdentity): string | undefined {
     return this.#store.state.preparedLaunchConfigurations?.find(binding =>
       canonicalJson(binding.identity) === canonicalJson(identity))?.configurationId;

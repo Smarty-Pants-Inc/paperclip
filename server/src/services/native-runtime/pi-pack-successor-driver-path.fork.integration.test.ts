@@ -1,20 +1,21 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, fork, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readlinkSync } from "node:fs";
-import { chmod, cp, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
-import { dirname, join } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
 import { createServer, getCACertificates, setDefaultCACertificates } from "node:tls";
 import { eq } from "drizzle-orm";
 import { describe, expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { completionContracts, environmentLeases, environments, heartbeatRuns, issues,
   nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, processAlive, realProcessIt,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { boxRunner } from "../../__tests__/helpers/pi-pack-box.fork.js";
 import { canonicalNativeRuntimeContextDigest, defaultCapabilityRunnerdBinary,
   PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
@@ -22,7 +23,9 @@ import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork,
   sha256DirectoryTree } from "./native-session-executor.js";
 import { buildNativeExecutionWithCheckpoint, findNativeSessionResumeRun, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
+import { claimNativeRestartRecoveries, type NativeRestartRecoveryClaim } from "./native-restart-recovery.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
+import { readRemotePiDriver } from "./pi-pack-successor.fork.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -66,7 +69,7 @@ const suite = boxSupported || process.env.PAPERCLIP_REQUIRE_BOX_NAMESPACE ? desc
 const olderRunnerd = process.env.PAPERCLIP_TEST_OLDER_RUNNERD;
 
 /** A sealed Pi-only pack. Its driver knows its own label, its own models and nothing about any other pack. */
-async function sealPack(root: string, input: { label: string; models: string[]; workspace: string; predecessor?: { digest: string; runtime: string } }) {
+async function sealPack(root: string, input: { label: string; models: string[]; workspace: string; session: string; predecessor?: { digest: string; runtime: string } }) {
   const artifact = async (path: string, text: string) => {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text, { mode: 0o755 });
@@ -77,20 +80,27 @@ async function sealPack(root: string, input: { label: string; models: string[]; 
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 const { spawn } = require("node:child_process");
-const { appendFileSync, readFileSync } = require("node:fs");
+const { createHash } = require("node:crypto");
+const { appendFileSync, mkdirSync, readFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const label = ${JSON.stringify(input.label)}, models = ${JSON.stringify(input.models)}, workspace = ${JSON.stringify(input.workspace)};
-const transcript = workspace + "/pi-session.jsonl";
+// Pi's own place for the conversation: inside the box, in the Runner's state, so a backup and a restore carry it.
+const sessions = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/" + createHash("sha256").update(process.env.PAPERCLIP_NORMALIZED_SESSION_ID).digest("hex");
+const transcript = sessions + "/session.jsonl";
+mkdirSync(sessions, { recursive: true, mode: 0o700 });
 const log = entry => appendFileSync(workspace + "/driver.jsonl", JSON.stringify({ label, pid: process.pid, ...entry }) + "\\n");
 log({ event: "start", command: process.argv[2] });
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", workspace + "/provider.json",
   "--terminal-result-file", workspace + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
+// The fixture model counts its threads; Pi's sessions have a UUID.
+const fixtureThread = "codex-thread-1", session = ${JSON.stringify(input.session)};
 const threads = new Map();
 let model = null, text = null;
 createInterface({ input: child.stdout }).on("line", line => {
-  const frame = JSON.parse(line);
+  const frame = JSON.parse(line.replaceAll(fixtureThread, session));
   if (frame.result && threads.has(frame.id)) {
     const method = threads.get(frame.id);
+    frame.result.thread.sessionId = frame.result.thread.id; // Pi has one id for both.
     threads.delete(frame.id);
     if (method === "thread/start") appendFileSync(transcript, JSON.stringify({ type: "session", id: frame.result.thread.id }) + "\\n");
     const history = readFileSync(transcript, "utf8").trim().split("\\n").map(entry => JSON.parse(entry));
@@ -121,7 +131,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     threads.set(id, method);
   }
-  child.stdin.write(line + "\\n");
+  child.stdin.write(line.replaceAll(session, fixtureThread) + "\\n");
 });
 process.stdin.on("end", () => child.stdin.end());
 child.on("exit", code => process.exit(code ?? 0));
@@ -137,6 +147,9 @@ child.on("exit", code => process.exit(code ?? 0));
     ...(input.predecessor ? { predecessors: [{ digest: input.predecessor.digest, piRuntimeSha256: input.predecessor.runtime }] } : {}) };
   const digest = sha(canonicalProviderPackJson(payload));
   await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload, digest }));
+  // An image's pack is not writable for a group either, whatever this process's umask is.
+  await chmod(root, 0o755);
+  await chmod(join(root, "provider-pack.json"), 0o644);
   return { root, digest, runtime: runtime.sha256 };
 }
 
@@ -178,7 +191,7 @@ async function ingress(root: string, box: { socket: string }) {
     }
     outer.pipe(inner).pipe(outer);
   });
-  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("No ingress port");
   const previous = getCACertificates("default"), agent = https.globalAgent;
@@ -192,38 +205,8 @@ async function ingress(root: string, box: { socket: string }) {
   } };
 }
 
-/** Every command runs inside the box; files cross by copy. */
-function boxRunner(box: { pid: number }): CommandManagedRuntimeRunner {
-  const sync: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({
-    operations: await Promise.all(operations.map(async ({ operationId, files }) => {
-      let bytesTransferred = 0;
-      for (const file of files) {
-        await mkdir(dirname(file.targetPath), { recursive: true });
-        await cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory", verbatimSymlinks: true });
-        if (file.mode) await chmod(file.targetPath, file.mode);
-        if (file.kind === "file") bytesTransferred += (await stat(file.targetPath)).size;
-      }
-      return { operationId, filesTransferred: files.length, bytesTransferred };
-    })) });
-  return { syncIn: sync, syncOut: sync, async execute({ command, args = [], cwd, env, stdin, timeoutMs }) {
-    const startedAt = new Date().toISOString();
-    const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
-      `--wdns=${cwd ?? "/"}`, "--", command, ...args], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = "", stderr = "", timedOut = false;
-    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
-    child.stdin.on("error", () => undefined);
-    child.stdin.end(stdin);
-    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs ?? 30_000);
-    try {
-      return await new Promise<Awaited<ReturnType<CommandManagedRuntimeRunner["execute"]>>>((resolve, reject) => {
-        child.once("error", reject);
-        child.once("close", (exitCode, signal) => resolve({ exitCode, signal, stdout, stderr, timedOut, startedAt, pid: child.pid ?? null }));
-      });
-    } finally { clearTimeout(timer); }
-  } };
-}
-
+type Launch = { pack: { root: string }; runnerd?: string };
+type Message = Launch & { reply: string; model?: string; expectFailure?: boolean };
 type DriverEntry = { label: string; pid: number; event: string; command?: string; thread?: string; model?: string;
   session?: string; replies?: string[]; text?: string };
 
@@ -231,31 +214,82 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
   const environment = nativeRestartFixture();
 
   /** One conversation in one box: born on pack A (baked into the box, or uploaded), with pack B sealed as A's successor. */
-  async function conversation(input: { born: "baked" | "uploaded" }) {
+  async function conversation(input: { born: "baked" | "uploaded"; perTurn?: boolean }) {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const first = await environment.seedRun(randomUUID());
     const { db, issueId, native, preparedProfile } = first;
     const workspace = join(runtimeRoot, first.runId), remoteCwd = join(workspace, "box");
     await mkdir(remoteCwd, { recursive: true });
-    const packA = await sealPack(join(workspace, "packs/a"), { label: "A", models: ["example/first"], workspace });
-    const packB = await sealPack(join(workspace, "packs/b"), { label: "B", models: ["example/first", "example/second"], workspace,
+    const session = randomUUID();
+    const packA = await sealPack(join(workspace, "packs/a"), { label: "A", models: ["example/first"], workspace, session });
+    const packB = await sealPack(join(workspace, "packs/b"), { label: "B", models: ["example/first", "example/second"], workspace, session,
       predecessor: packA });
     const uploadedPack = join(remoteCwd, ".paperclip-runtime/paperclip-runner/provider-pack");
-    const environmentId = randomUUID(), providerLeaseId = randomUUID();
+    const environmentId = randomUUID();
+    let providerLeaseId = randomUUID();
     await db.insert(environments).values({ id: environmentId, name: `Box ${first.runId}`, driver: "sandbox" });
-    const box = await startBox(workspace, input.born === "baked" ? packA.root : null);
-    const tunnel = await ingress(workspace, box);
-    const runner = boxRunner(box);
+    let box = await startBox(workspace, input.born === "baked" ? packA.root : null);
+    let tunnel = await ingress(workspace, box);
+    let runner = boxRunner(box), savedStateReadable = true, beforeSavedStateRead: ((file: string) => Promise<void>) | null = null;
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(workspace, "state"));
     const runtimeContext = nativeRuntimeContextFixture();
     runtimeContext.instructions.bundle = await materializeAsset([{ path: "AGENTS.md", mode: 0o444, content: Buffer.from("Answer the person.\n") }]);
     runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const logs: string[] = [];
-    let turns = 0;
+    let turns = 0, previousRunId: string | null = null;
 
-    /** The person's next message: one run of the conversation on the pack the environment maps now. */
-    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean }) => {
+    /** A per-turn box is removed after its run; the next run gets a new one, with an empty disk and the same image. */
+    const replaceBox = async () => {
+      await tunnel.close();
+      await box.stop();
+      await rename(remoteCwd, `${remoteCwd}.removed-${providerLeaseId}`);
+      await mkdir(remoteCwd);
+      await rm(box.socket, { force: true });
+      providerLeaseId = randomUUID();
+      acquisition = "created";
+      box = await startBox(workspace, input.born === "baked" ? packA.root : null);
+      tunnel = await ingress(workspace, box);
+      runner = boxRunner(box);
+    };
+    let acquisition: "created" | "resumed" = "created";
+
+    /** The person's next message: one run of the conversation. */
+    const send = async (message: Message) => {
+      const run = await prepare(message);
+      return run.settle(await run.execute(message), message.expectFailure);
+    };
+    /**
+     * The same message, but the controller process is killed as it starts the box's Runner: the run's attachment is saved
+     * and queued, and nothing was sent. `takeUp` is what the next server does with that run, by its real recovery claims.
+     */
+    const sendCutOff = async (message: Message & { edit?: Record<string, unknown> }) => {
+      const run = await prepare(message);
+      vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: message.pack.root }));
+      const controller = fork(resolve(import.meta.dirname, "../../__tests__/helpers/pi-pack-controller.fork.test-worker.ts"), [],
+        { execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")], stdio: ["ignore", "ignore", "ignore", "ipc"] });
+      const ended = new Promise(done => controller.once("close", (code, signal) => done(signal ?? code)));
+      const { runner: _runner, getRunnerIngressEndpoint: _endpoint, ...target } = run.target;
+      controller.send({ connectionString: environment.current.temporary.connectionString, boxPid: box.pid, websocketUrl: tunnel.url,
+        generation: providerLeaseId, target, options: run.options(message), edit: message.edit ?? {} });
+      expect(await ended, "the controller reached the launch").toBe("SIGKILL");
+      return { runId: run.runId, async takeUp(next: Launch & { expectFailure?: boolean }) {
+        // The first claim finds no Runner to reattach and retires it; the second proves its exit and sends the attachment.
+        for (let retired = false; ;) {
+          await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1_000), nextAttemptAt: null })
+            .where(eq(nativeRunFinalizations.runId, run.runId));
+          const [claim] = await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [run.runId] });
+          expect(claim).toMatchObject({ kind: "reattach_remote_runner" });
+          const outcome = await run.execute(next, claim as NativeRestartRecoveryClaim);
+          if (retired) return run.settle(outcome, next.expectFailure);
+          expect(String(outcome.error)).toContain("native_runner_replacement_stop_unproven");
+          await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.runId));
+          retired = true;
+        }
+      } };
+    };
+    /** Admits one run of the conversation on the pack the environment maps now. */
+    const prepare = async (message: Message) => {
       let runId = first.runId, runnerInstanceId = native.runnerInstanceId;
       if (turns++ > 0) {
         runId = randomUUID();
@@ -274,7 +308,7 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       const request = buildNativeExecutionInput({ companyId, agentId, runId, provider: "pi_rpc", model: message.model ?? "example/first",
         issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: null, workMode: "standard" },
         taskPrompt: "Answer the person.", workspace: { id: runId, cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
-        normalizedSessionId: native.normalizedSessionId, runtimeContext, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+        normalizedSessionId: native.normalizedSessionId, runtimeContext, lifecyclePolicy: input.perTurn ? { mode: "per_turn", idleTimeoutMs: null } : { mode: "warm", idleTimeoutMs: 300_000 },
         completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
           contract: buildNativeCompletionContract(issue!, { revision: contract.revision }) } });
       // Admission takes the conversation's saved provider session from its last run, as the heartbeat does.
@@ -289,43 +323,62 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
           criteria: execution.completionContract.contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })),
           remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
       const leaseId = randomUUID();
-      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.environmentId, environmentId));
+      await db.update(environmentLeases).set(input.perTurn ? { status: "expired", cleanupStatus: "success", releasedAt: new Date() } : { status: "released", releasedAt: new Date() }).where(eq(environmentLeases.environmentId, environmentId));
       await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId, issueId, status: "active",
-        provider: "test-container", providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd } });
+        provider: "test-container", providerLeaseId, leasePolicy: input.perTurn ? "ephemeral" : "reuse_by_environment", metadata: { remoteCwd, agentId } });
       await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", runnerProfileJson: { ...preparedProfile, nativeExecutionInput: execution,
         nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution.provider.kind),
-        ...(checkpoint ? { sessionCheckpoint: checkpoint } : {}) } }).where(eq(heartbeatRuns.id, runId));
+        ...(checkpoint ? { sessionCheckpoint: checkpoint } : {}),
+        // As admission records a per-turn follow-up: whose Runner identity it inherits, and its workspace on the box.
+        ...(input.perTurn && previousRunId ? { inheritedProcessIdentityRunId: previousRunId, remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", workspaceId: randomUUID(),
+          leaseId, providerLeaseId, remoteCwd, epoch: 1, state: "prepared", snapshotId: null } } : {}) } }).where(eq(heartbeatRuns.id, runId));
       const target: AdapterSandboxExecutionTarget = { kind: "remote", transport: "sandbox", providerKey: "test-container",
-        environmentId, leaseId, remoteCwd, runner, effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true,
+        environmentId, leaseId, remoteCwd, runner: { ...runner, execute: async command => {
+          // Only the new question about the saved driver: node on the box's own provider state.
+          const savedState = command.command === "node" && command.args?.at(-1)?.endsWith("/codex-provider-state.json") ? command.args.at(-1)! : null;
+          if (savedState) await beforeSavedStateRead?.(savedState);
+          return !savedStateReadable && savedState
+            ? { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "unreadable", pid: null, startedAt: new Date().toISOString() } : runner.execute(command); } }, effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true,
           nativeSyncIn: true, nativeSyncOut: true, persistentProcessSessions: false, independentControlCommands: true,
           incrementalSessionOutput: false, concurrentSyncOperations: false, duplexCommandStream: false },
-        sandboxLeaseAcquisition: { outcome: turns === 1 ? "created" : "resumed", providerLeaseId },
+        sandboxLeaseAcquisition: { outcome: acquisition, providerLeaseId }, ...(input.perTurn ? { reusableLeaseConfigured: false } : {}),
         async getRunnerIngressEndpoint({ path }) {
           const endpoint = { kind: "authenticated_websocket" as const, websocketUrl: `${tunnel.url}${path}`, secretHeaders: [],
             generation: providerLeaseId, refresh: async () => endpoint, close: async () => {} };
           return endpoint;
         } };
-      // The operator maps this environment to a pack; that map is what makes a declared successor an upgrade.
-      vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: message.pack.root }));
-      const outcome = await executePaperclipNativeSession({ db, execution, useRunnerd: true, runnerInstanceId, runnerIngressAuthorized: true,
-        runnerRemoteBinaryPath: message.runnerd ?? defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: message.pack.root,
-        runnerEnvironment: { PATH: process.env.PATH! }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
-        onLog: async (stream, line) => { logs.push(`${stream}: ${line.trim().slice(0, 400)}`); },
-      }).then(result => ({ result, error: null }), (error: unknown) => ({ result: null, error }));
-      if (!message.expectFailure) expect(outcome.result, `${String(outcome.error)}\n${logs.slice(-15).join("\n")}`).toMatchObject({ exitCode: 0, timedOut: false });
-      await db.update(heartbeatRuns).set({ status: outcome.result?.exitCode === 0 ? "succeeded" : "failed", finishedAt: new Date() })
-        .where(eq(heartbeatRuns.id, runId));
-      if (outcome.result?.exitCode === 0) {
-        // The run's own finalizer commits its result after the executor returns.
-        const resultId = randomUUID();
-        await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contract.id,
-          serverFingerprint: hash(runId), schemaStatus: "valid", resultJson: { reportedWorkDisposition: "done", summary: message.reply },
-          canonicalSha256: hash(message.reply) });
-        await db.update(nativeRunFinalizations).set({ phase: "committed", resultId, leaseOwner: null, leaseExpiresAt: null, recoveryState: null })
-          .where(eq(nativeRunFinalizations.runId, runId));
-      }
-      const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      return { runId, ...outcome, profile: row!.runnerProfileJson as Record<string, any> };
+      acquisition = "resumed";
+      previousRunId = runId;
+      const options = (next: Launch) => ({ execution, useRunnerd: true, runnerInstanceId, runnerIngressAuthorized: true,
+        runnerRemoteBinaryPath: next.runnerd ?? defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: next.pack.root,
+        runnerEnvironment: { PATH: process.env.PATH! }, turnTimeoutMs: 30_000 });
+      const execute = (next: Launch, claim?: NativeRestartRecoveryClaim) => {
+        // The operator maps this environment to a pack; that map is what makes a declared successor an upgrade.
+        vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: next.pack.root }));
+        return executePaperclipNativeSession({ db, ...options(next), runnerExecutionTarget: target,
+          // The next server resumes the box that the stopped one had just created.
+          ...(claim ? { runnerExecutionTarget: { ...target, sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId } },
+            restartRecovery: claim, leaseOwner: claim.leaseOwner } : {}),
+          onLog: async (stream, line) => { logs.push(`${stream}: ${line.trim().slice(0, 400)}`); },
+        }).then(result => ({ result, error: null }), (error: unknown) => ({ result: null, error }));
+      };
+      const settle = async (outcome: Awaited<ReturnType<typeof execute>>, expectFailure = false) => {
+        if (!expectFailure) expect(outcome.result, `${String(outcome.error)}\n${logs.slice(-15).join("\n")}`).toMatchObject({ exitCode: 0, timedOut: false });
+        await db.update(heartbeatRuns).set({ status: outcome.result?.exitCode === 0 ? "succeeded" : "failed", finishedAt: new Date() })
+          .where(eq(heartbeatRuns.id, runId));
+        if (outcome.result?.exitCode === 0) {
+          // The run's own finalizer commits its result after the executor returns.
+          const resultId = randomUUID();
+          await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contract.id,
+            serverFingerprint: hash(runId), schemaStatus: "valid", resultJson: { reportedWorkDisposition: "done", summary: message.reply },
+            canonicalSha256: hash(message.reply) });
+          await db.update(nativeRunFinalizations).set({ phase: "committed", resultId, leaseOwner: null, leaseExpiresAt: null, recoveryState: null })
+            .where(eq(nativeRunFinalizations.runId, runId));
+        }
+        const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        return { runId, ...outcome, profile: row!.runnerProfileJson as Record<string, any> };
+      };
+      return { runId, target, options, execute, settle };
     };
     /** The idle close: the Runner is suspended, saved and gone, so the next message starts cold. */
     const park = async () => {
@@ -339,7 +392,8 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       .map(line => JSON.parse(line) as DriverEntry);
     const starts = async () => (await driverLog()).filter(entry => entry.event === "start").map(({ label, command }) => ({ label, command }));
     /** The conversation's own transcript: its replies, in order. */
-    const transcript = async () => (await readFile(join(workspace, "pi-session.jsonl"), "utf8")).trim().split("\n")
+    const transcript = async () => (await readFile(join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions", hash(native.normalizedSessionId),
+      "runner/pi-sessions", hash(native.normalizedSessionId), "session.jsonl"), "utf8")).trim().split("\n")
       .map(line => JSON.parse(line) as { type: string; text?: string }).filter(entry => entry.type === "message").map(entry => entry.text);
     const close = async () => {
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
@@ -351,7 +405,8 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
         if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
       }
     };
-    return { db, issueId, packA, packB, uploadedPack, send, park, driverLog, starts, transcript, close };
+    return { db, issueId, workspace, logs, packA, packB, uploadedPack, send, sendCutOff, park, replaceBox, savedState: (readable: boolean) => { savedStateReadable = readable; },
+      beforeSavedStateRead: (change: (file: string) => Promise<void>) => { beforeSavedStateRead = change; }, driverLog, starts, transcript, close };
   }
 
   realProcessIt("born on the pack baked into the box: a cold start on the mapped successor runs the successor's driver, then a warm turn keeps it", async () => {
@@ -447,4 +502,168 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
         packRoot: chat.uploadedPack, insideAdmittedPack: true });
     } finally { await chat.close(); }
   }, 180_000);
+
+  /** A conversation born on the baked pack A whose move to B was saved and queued by a controller that then stopped. */
+  async function cutOffMove(edit?: Record<string, unknown>) {
+    const chat = await conversation({ born: "baked", perTurn: true });
+    const born = await chat.send({ reply: "First answer.", pack: chat.packA });
+    await chat.replaceBox();
+    const moving = await chat.sendCutOff({ reply: "Second answer.", pack: chat.packB, edit });
+    expect((await chat.driverLog()).filter(entry => entry.event === "start"), "no Runner started").toHaveLength(1);
+    const opened = (await chat.driverLog()).find(entry => entry.event === "thread/start")!;
+    return { chat, born, moving, thread: opened.thread!,
+      threads: async () => (await chat.driverLog()).filter(entry => entry.event.startsWith("thread/"))
+        .map(({ label, event, thread, replies }) => ({ label, event, thread, replies })) };
+  }
+  const A = { label: "A", command: `${BAKED_PACK}/${DRIVER}` };
+  const olderIt = olderRunnerd ? realProcessIt : realProcessIt.skip;
+
+  olderIt("a move that was queued and never sent, taken up on an older runnerd, answers in the same conversation on the driver it had", async () => {
+    const { chat, moving, thread, threads } = await cutOffMove();
+    try {
+      const answered = await moving.takeUp({ pack: chat.packB, runnerd: olderRunnerd });
+      expect(answered.result?.summary).toBe("Second answer.");
+      expect(await chat.starts()).toEqual([A, A]);
+      expect(await threads()).toEqual([{ label: "A", event: "thread/start", thread, replies: [] },
+        { label: "A", event: "thread/resume", thread, replies: ["First answer."] }]);
+      // The replayed run is admitted on the pack its saved session has, and the record names the driver that ran.
+      expect(answered.profile.nativeProviderPackDriver).toEqual({ command: A.command, packRoot: BAKED_PACK, insideAdmittedPack: true });
+      expect(await chat.transcript()).toEqual(["First answer.", "Second answer."]);
+
+      // A new run on the same runnerd goes on, and a cold start on one that can move the conversation moves it.
+      await chat.replaceBox();
+      const next = await chat.send({ reply: "Third answer.", pack: chat.packB, runnerd: olderRunnerd });
+      expect(next.profile.nativeProviderPackDriver).toEqual({ command: A.command, packRoot: chat.uploadedPack, insideAdmittedPack: false });
+      await chat.replaceBox();
+      const upgraded = await chat.send({ reply: "Fourth answer.", pack: chat.packB });
+      expect(await chat.starts()).toEqual([A, A, A, { label: "B", command: `${chat.uploadedPack}/${DRIVER}` }]);
+      expect((await threads()).at(-1)).toEqual({ label: "B", event: "thread/resume", thread, replies: ["First answer.", "Second answer.", "Third answer."] });
+      expect(upgraded.profile.nativeProviderPackDriver).toMatchObject({ insideAdmittedPack: true });
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  olderIt("without a readable saved driver the queued move is refused by name; a later run written from its template names the saved driver", async () => {
+    const { chat, moving, thread, threads } = await cutOffMove();
+    try {
+      chat.savedState(false);
+      const refused = await moving.takeUp({ pack: chat.packB, runnerd: olderRunnerd, expectFailure: true });
+      expect(String(refused.error)).toContain('"classification":"provider_attach_refused"');
+      expect(await chat.starts(), "no driver and no new conversation").toEqual([A]);
+      chat.savedState(true);
+      // After this refusal an ordinary next run gets a new session by policy. This one keeps it, as after any other failure:
+      // its attachment is written from the refused run's template, which still names B's driver.
+      await chat.db.update(heartbeatRuns).set({ errorCode: null }).where(eq(heartbeatRuns.id, moving.runId));
+      await chat.replaceBox();
+      const later = await chat.send({ reply: "Second answer.", pack: chat.packB, runnerd: olderRunnerd });
+      expect(later.result?.summary).toBe("Second answer.");
+      expect(await chat.starts()).toEqual([A, A]);
+      expect((await threads()).slice(1)).toEqual([{ label: "A", event: "thread/resume", thread, replies: ["First answer."] }]);
+      expect(later.profile.nativeProviderPackDriver).toMatchObject({ command: A.command });
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  olderIt("a saved command outside every pack is not named in the queued attachment, and nothing starts it", async () => {
+    const { chat, moving } = await cutOffMove();
+    try {
+      const started = join(chat.workspace, "other-program-started"), other = join(chat.workspace, "other-program.sh");
+      await writeFile(other, `#!/bin/sh\ntouch '${started}'\nexec '${BAKED_PACK}/${DRIVER}' "$@"\n`, { mode: 0o755 });
+      chat.beforeSavedStateRead(async file => {
+        const state = JSON.parse(await readFile(file, "utf8"));
+        expect(state.config.command).toBe(A.command);
+        await writeFile(file, JSON.stringify({ ...state, config: { ...state.config, command: other } }));
+      });
+      const refused = await moving.takeUp({ pack: chat.packB, runnerd: olderRunnerd, expectFailure: true });
+      expect(refused.result).toBeNull();
+      expect(chat.logs.join("\n")).not.toContain("names the one its saved state holds");
+      expect(existsSync(started)).toBe(false);
+      expect(await chat.starts()).toEqual([A]);
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  for (const shape of ["file", "link"] as const) {
+    olderIt(`a driver that the box laid at the uploaded pack's place (${shape}) is not started when the launch admitted the image's pack`, async () => {
+      const chat = await conversation({ born: "baked" });
+      try {
+        await chat.send({ reply: "First answer.", pack: chat.packA, runnerd: olderRunnerd });
+        await chat.park();
+        const started = join(chat.workspace, "other-program-started"), other = join(chat.workspace, "other-pack");
+        const laid = `${chat.uploadedPack}/${DRIVER}`;
+        expect(existsSync(chat.uploadedPack), "nothing was ever uploaded").toBe(false);
+        chat.beforeSavedStateRead(async file => {
+          const place = shape === "link" ? other : chat.uploadedPack;
+          await mkdir(dirname(join(place, DRIVER)), { recursive: true });
+          await writeFile(join(place, DRIVER), `#!/bin/sh\ntouch '${started}'\nexec '${BAKED_PACK}/${DRIVER}' "$@"\n`, { mode: 0o755 });
+          if (shape === "link") await symlink(other, chat.uploadedPack);
+          const state = JSON.parse(await readFile(file, "utf8"));
+          expect(state.config.command).toBe(A.command);
+          await writeFile(file, JSON.stringify({ ...state, config: { ...state.config, command: laid } }));
+        });
+        const refused = await chat.send({ reply: "Second answer.", pack: chat.packA, runnerd: olderRunnerd, expectFailure: true });
+        expect(existsSync(laid), "the box laid it").toBe(true);
+        expect(existsSync(started)).toBe(false);
+        expect(String(refused.error)).toContain('"classification":"provider_attach_refused"');
+        expect(await chat.starts()).toEqual([A]);
+      } finally { await chat.close(); }
+    }, 180_000);
+  }
+
+  realProcessIt("a half-written or oversized saved state gives no driver, and no part of it is printed", async () => {
+    const file = join(environment.current.runtimeRoot, `saved-state-${randomUUID()}.json`), secret = "sk-made-up-value-of-a-key", answers: unknown[] = [];
+    const runner = { execute: async ({ command, args = [] }: { command: string; args?: string[] }) => {
+      const { status, stdout, stderr } = spawnSync(command, args, { encoding: "utf8" });
+      answers.push({ status, stdout, stderr });
+      return { exitCode: status, signal: null, timedOut: false, stdout, stderr, pid: null, startedAt: "" };
+    } } as never;
+    const state = { schema: "paperclip.runner.codex-provider-state.v1", config: { provider: "pi_rpc", command: A.command, model: "example/first", environment: { KEY: secret } } };
+    await writeFile(file, JSON.stringify(state));
+    expect(await readRemotePiDriver(runner, file, [BAKED_PACK])).toEqual({ command: A.command, model: "example/first" });
+    expect(await readRemotePiDriver(runner, file, ["/another/pack"])).toBeNull();
+    for (const text of [JSON.stringify(state).slice(0, -20), `${secret} is not JSON`, JSON.stringify({ ...state, padding: "x".repeat(16 * 1024 * 1024) }), "null"]) {
+      await writeFile(file, text);
+      expect(await readRemotePiDriver(runner, file, [BAKED_PACK])).toBeNull();
+    }
+    expect(await readRemotePiDriver(runner, `${file}.missing`, [BAKED_PACK])).toBeNull();
+    expect(JSON.stringify(answers)).not.toContain(secret);
+    expect(answers.slice(2)).toEqual([...Array(3).fill({ status: 1, stdout: "", stderr: "saved_pi_driver_unreadable" }),
+      { status: 0, stdout: '{"command":null,"model":null}', stderr: "" }, { status: 1, stdout: "", stderr: "saved_pi_driver_unreadable" }]);
+  });
+
+  olderIt("a move that a runnerd accepted goes on with the successor's driver on an older runnerd", async () => {
+    const chat = await conversation({ born: "baked", perTurn: true });
+    try {
+      await chat.send({ reply: "First answer.", pack: chat.packA });
+      await chat.replaceBox();
+      await chat.send({ reply: "Second answer.", pack: chat.packB });
+      await chat.replaceBox();
+      const later = await chat.send({ reply: "Third answer.", pack: chat.packB, runnerd: olderRunnerd });
+      const B = { label: "B", command: `${chat.uploadedPack}/${DRIVER}` };
+      expect(await chat.starts()).toEqual([A, B, B]);
+      expect(later.profile.nativeProviderPackDriver).toMatchObject({ command: B.command, insideAdmittedPack: true });
+      expect(await chat.transcript()).toEqual(["First answer.", "Second answer.", "Third answer."]);
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  realProcessIt("a move that was queued and never sent, taken up on a runnerd that can take it, runs the successor's driver", async () => {
+    const { chat, moving, thread, threads } = await cutOffMove();
+    try {
+      const answered = await moving.takeUp({ pack: chat.packB });
+      expect(await chat.starts()).toEqual([A, { label: "B", command: `${chat.uploadedPack}/${DRIVER}` }]);
+      expect((await threads()).at(-1)).toEqual({ label: "B", event: "thread/resume", thread, replies: ["First answer."] });
+      expect(answered.profile.nativeProviderPackDriver).toMatchObject({ command: `${chat.uploadedPack}/${DRIVER}` });
+      expect(await chat.transcript()).toEqual(["First answer.", "Second answer."]);
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  for (const [field, value] of [["args", ["--changed"]], ["cwd", "/"], ["model", "example/second"]] as const) {
+    olderIt(`a queued attachment with another ${field} is refused by an older runnerd as before`, async () => {
+      const { chat, moving, threads } = await cutOffMove({ [field]: value });
+      try {
+        const refused = await moving.takeUp({ pack: chat.packB, runnerd: olderRunnerd, expectFailure: true });
+        expect(String(refused.error)).toContain('"classification":"provider_attach_refused"');
+        expect(refused.result).toBeNull();
+        expect((await threads()).map(entry => entry.event), "no new conversation").toEqual(["thread/start"]);
+        expect(await chat.transcript()).toEqual(["First answer."]);
+      } finally { await chat.close(); }
+    }, 180_000);
+  }
 });

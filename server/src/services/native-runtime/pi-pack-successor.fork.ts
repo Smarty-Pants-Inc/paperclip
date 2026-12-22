@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
-import { canonicalProviderPackJson, providerPackProxy, type AdmittedProviderPackReceipt, type ProviderPackIdentity } from "./provider-pack-compatibility.js";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { canonicalProviderPackJson, providerPackProxy, type AdmittedProviderPackReceipt, type ProviderPackIdentity,
+  type ProviderPackInstallation } from "./provider-pack-compatibility.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import type { ProviderPackBinding } from "./remote-provider-pack-authority.js";
@@ -16,6 +19,39 @@ export type PiPackDriver = { command: string; packRoot: string; insideAdmittedPa
 /** runnerd's build metadata says whether a fresh run.attach may name a new driver command for a stopped Pi session. */
 export function readPiDriverCommandCapability(metadata: Record<string, unknown>): boolean {
   return Array.isArray(metadata.piRunAttachCapabilities) && metadata.piRunAttachCapabilities.includes("driver_command");
+}
+
+/** A Pi driver's place in every pack. */
+export const PI_PACK_DRIVER_PATH = "dist/cli/pi-rpc-command.sh";
+
+// Prints two fields, never the file: a provider state can be large and can hold a provider's credentials. An error of the
+// parser quotes the file, so a failed read says only that it failed. The size limit is the one of the common reader.
+const SAVED_PI_DRIVER_SCRIPT = `try{const f=require("node:fs"),d=f.openSync(process.argv[1],f.constants.O_RDONLY|f.constants.O_NOFOLLOW),t=f.fstatSync(d);
+if(!t.isFile()||t.size>16777216)throw 0;const s=JSON.parse(f.readFileSync(d,"utf8"));
+const c=s&&s.schema==="paperclip.runner.codex-provider-state.v1"&&s.config&&s.config.provider==="pi_rpc"?s.config:{};
+process.stdout.write(JSON.stringify({command:c.command??null,model:c.model??null}))}catch{process.stderr.write("saved_pi_driver_unreadable");process.exitCode=1}`;
+
+/** The pack roots whose driver this launch may start: the one it admitted, and a sealed pack in a place that the checked
+ * Runner reports as protected (the box image's: root's, no link, not writable), as admission asks of an installed pack. The
+ * box can write the uploaded root, so that one counts only when this launch admitted the pack in it. */
+export function trustedPiPackRoots(admittedRoot: string, inventory: readonly ProviderPackInstallation[]): string[] {
+  const sealed = ({ manifest }: ProviderPackInstallation) => {
+    const pack = manifest as Partial<ProviderPackIdentity> | null;
+    return !!pack?.payload?.pi_rpc && pack.digest === `sha256:${createHash("sha256").update(canonicalProviderPackJson(pack.payload)).digest("hex")}`;
+  };
+  return [admittedRoot, ...inventory.filter(pack => pack.immutable && sealed(pack)).map(({ root }) => root)];
+}
+
+/** The driver command and the model in a stopped Runner's own provider state on its box: what a Runner accepted last. Null
+ * when the state can't be read, or names anything but the driver of a pack in one of `packRoots`: the box can write that
+ * file, and the Runner starts what the attachment names. */
+export async function readRemotePiDriver(runner: Pick<CommandManagedRuntimeRunner, "execute">, statePath: string,
+  packRoots: readonly string[]): Promise<{ command: string; model: string | null } | null> {
+  const read = await runner.execute({ command: "node", args: ["-e", SAVED_PI_DRIVER_SCRIPT, statePath], bypassSession: true, timeoutMs: 10_000 });
+  if (read.exitCode !== 0 || read.timedOut) return null;
+  const { command, model } = JSON.parse(read.stdout) as { command: unknown; model: unknown };
+  return typeof command === "string" && packRoots.some(root => command === posix.join(root, PI_PACK_DRIVER_PATH))
+    ? { command, model: typeof model === "string" ? model : null } : null;
 }
 
 /** From the attachment runnerd accepted, and the root of the pack this run was admitted on. */
