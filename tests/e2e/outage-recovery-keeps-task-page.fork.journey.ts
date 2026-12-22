@@ -199,7 +199,7 @@ test("a held saved task is marked read only after it is painted in front", async
     await setBackground(true);
     releaseSession();
     await expect(content).toBeAttached({ timeout: 20_000 });
-    await expect(heading).toBeAttached();
+    await expect(content).not.toBeVisible();
     const releasedAt = Date.now();
     await expect.poll(() => Date.now() - releasedAt, { timeout: 10_000 }).toBeGreaterThan(3_000);
     expect(reads, "read receipts before the released task is painted").toEqual([]);
