@@ -51,4 +51,16 @@ export interface DashboardSummary {
     pausedProjects: number;
   };
   runActivity: DashboardRunActivityDay[];
+  // Fork: what is being worked on now, counted from run rows of this company only. Optional: an older server
+  // does not send it.
+  runs?: {
+    /** Runs in status `running`. */
+    running: number;
+    /** Agents with at least one of those runs. */
+    agentsRunning: number;
+    /** Runs in status `queued`. */
+    waiting: number;
+    /** The server's limit on runs at once, or null when none is set. */
+    limit: number | null;
+  };
 }

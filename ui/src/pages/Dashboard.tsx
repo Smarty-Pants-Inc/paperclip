@@ -22,6 +22,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { MetricCard } from "../components/MetricCard";
+import { DashboardWorkNow } from "../components/DashboardWorkNow";
 import { EmptyState } from "../components/EmptyState";
 import { StatusIcon } from "../components/StatusIcon";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
@@ -637,13 +638,9 @@ function DashboardContent() {
               value={data.agents.active + data.agents.running + data.agents.paused + data.agents.error}
               label="Agents Enabled"
               to="/agents"
-              description={
-                <span>
-                  {data.agents.running} running{", "}
-                  {data.agents.paused} paused{", "}
-                  {data.agents.error} errors
-                </span>
-              }
+              // Fork: what is being worked on now, on a phone too.
+              descriptionOnPhone
+              description={<DashboardWorkNow summary={data} />}
             />
             <MetricCard
               appearance={designSandbox ? "card" : "plain"}
