@@ -2829,6 +2829,12 @@ function renderPaperclipWakePromptBody(
       ? normalized.comments.filter((comment) => comment.id && comment.body.trim() && continuation.messages.some((message) =>
         message.id === comment.id && !message.deleted && message.body.trim() === comment.body.trim()))
       : [];
+    // Fork: recovery can append the interrupted request after the new one.
+    // Label them in the task's history order, not the wake's delivery order.
+    if (wakeCommentsInHistory.length > 1) {
+      const order = new Map(continuation.messages.map((message, index) => [message.id, index]));
+      wakeCommentsInHistory.sort((a, b) => order.get(a.id!)! - order.get(b.id!)!);
+    }
     const shownAbove = new Set<string>();
     for (const [index, comment] of wakeCommentsInHistory.entries()) {
       if (!comment.id) continue;

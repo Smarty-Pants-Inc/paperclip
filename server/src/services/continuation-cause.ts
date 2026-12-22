@@ -43,6 +43,8 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
   // An input only the person can shorten.
   "native_turn_prompt_exceeds_command_bound",
+  // Fork: a mode, or another setting of the turn, this agent's provider cannot do; it never gets better by itself.
+  "native_turn_start_refused",
   // Budget stops.
   "budget_blocked", "budget_hard_stop", "budget_exceeded",
   // Provider usage limits that wait (and resume) as designed.

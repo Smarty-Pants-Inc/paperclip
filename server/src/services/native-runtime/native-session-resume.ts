@@ -25,9 +25,11 @@ import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
+import { piModelRefusedBeforeTurn } from "./failed-before-provider-turn.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -563,11 +565,11 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
 async function isUnstartedInheritedFollowUp(
   db: Db,
   input: NativeSessionResumeSelection,
-  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null; supersededByFreshContinuation: boolean;
+  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null;
+    supersededByFreshContinuation: boolean;
     processPid: number | null; processGroupId: number | null; processStartedAt: Date | null;
-    runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
+    runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown; driverKind?: string } },
 ): Promise<boolean> {
-  if (run.supersededByFreshContinuation) return false;
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
@@ -575,6 +577,23 @@ async function isUnstartedInheritedFollowUp(
       record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  // A recorded continuation revokes the failed writer, not the predecessor's conversation.
+  // Only skip it to the exact inherited checkpoint (source fields and cursor checked above).
+  if (run.status === "failed" && identity.runId === run.id && identity.companyId === input.companyId
+    && identity.agentId === input.agentId && identity.issueId === input.issueId && checkpoint.cursor == null) {
+    // Fork: a pre-turn failure can still belong to a live or retrying coordinator.
+    const failed = await preTurnFailure(db, { ...input, runId: run.id });
+    if (failed) return failed.lease === null && (failed.phase === null || failed.phase === "terminal_failure")
+      && !(await nativeSessionProviderEvidence(db, [run.id], input.companyId)).has(run.id);
+  }
+  if (run.supersededByFreshContinuation) return false;
+  // Fork: the controller journal can exist without any provider work. Only
+  // pass over a proved refusal of this exact inherited checkpoint; the caller
+  // still compares both provider ids and the cursor against the writer.
+  if (!input.includeProgressBarrier && run.status === "failed" && identity.runId === run.id &&
+      identity.companyId === input.companyId && identity.issueId === input.issueId && identity.agentId === input.agentId &&
+      checkpoint.driverKind === "pi_rpc" && checkpoint.terminal == null && checkpoint.semanticResult == null &&
+      piModelRefusedBeforeTurn({ ...run, driverKind: run.runnerProfileJson.driverKind ?? null })) return true;
   // Upstream: a failed run that never opened its session left no provider work. Upstream takes this shortcut only for
   // a run with no process identity, its own session identity, no cursor and no controller recovery; any of those may
   // mean a turn started.
@@ -738,6 +757,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         nativeExecutionInput: unknown;
         sessionCheckpoint: unknown;
         nativeControllerRecovery: unknown;
+        driverKind?: string;
+        failedBeforeProviderTurn?: unknown;
         nativeProviderStateUnsaved?: unknown;
         nativeDeliveredAssignmentDigest?: unknown;
       }>`jsonb_build_object(
@@ -747,6 +768,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         'nativeControllerRecovery', ${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery',
         '${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}'
       ) || jsonb_strip_nulls(jsonb_build_object(
+        'driverKind', ${heartbeatRuns.driverKind},
+        'failedBeforeProviderTurn', ${heartbeatRuns.runnerProfileJson}->'failedBeforeProviderTurn',
         'nativeDeliveredAssignmentDigest', ${heartbeatRuns.runnerProfileJson}->'nativeDeliveredAssignmentDigest'
       ))`,
       // The wake, the canonical brief, and a session control run's markers only when present (it submitted no brief).
@@ -1318,6 +1341,21 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
   return moved !== null && matches({ ...previous, runtimeContext: moved } as typeof previous);
 }
 
+const PLAN_AND_WORK: ReadonlySet<string> = new Set(["standard", "planning"]);
+
+/**
+ * Fork: a Pi task keeps its conversation when it enters or leaves Plan mode. For Pi the mode is only the tools it is
+ * launched with (`pi-plan-environment.ts`), and Pi records tools taken away and given back in the conversation itself.
+ * Returns the saved input as if it had been written in the current mode. This permits a new launch to resume the
+ * saved conversation, never the reuse of a running Pi: that gate compares the exact inputs.
+ */
+export function savedPiInputInCurrentMode<T extends NativeExecutionInput>(saved: T, current: NativeExecutionInput): T {
+  if (saved.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || saved.binding.runId === current.binding.runId
+    || saved.binding.issueId !== current.binding.issueId || !("executionMode" in saved) || !("executionMode" in current)
+    || !PLAN_AND_WORK.has(saved.task.workMode) || !PLAN_AND_WORK.has(current.task.workMode)) return saved;
+  return { ...saved, task: { ...saved.task, workMode: current.task.workMode }, executionMode: current.executionMode };
+}
+
 /**
  * Rebind a completed prior run's provider checkpoint to a new heartbeat run.
  * The provider/driver session identity is retained, while every per-turn and
@@ -1384,9 +1422,12 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("provider_side_effect_pending", false, true); } catch { /* measuring only */ }
     return null;
   }
-  // A failed provider terminal remains the progress barrier, but its session
-  // is unusable. The builder starts fresh in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) {
+  // Fork: only the successor with the rechecked, stopped transport pin
+  // can read a failed terminal. This is never permission to replace it.
+  const acceptedTransport = input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED &&
+    input.previousRun[keptForSuccessor] === input.currentExecution.binding.runId &&
+    input.previousRun.supersededByFreshContinuation === true && input.currentExecution.provider.kind === "pi_rpc";
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !acceptedTransport) {
     try { warnRefusal("provider_terminal_failed", false, true); } catch { /* measuring only */ }
     return null;
   }
@@ -1479,6 +1520,7 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("execution_parse", "parseable", "invalid"); } catch { /* measuring only */ }
     return null;
   }
+  previousExecution = savedPiInputInCurrentMode(previousExecution, current);
   const providerMatches = nativeSessionProvidersMatch(previousExecution.provider, current.provider,
     input.previousRun.id !== current.binding.runId);
   if (
@@ -1558,7 +1600,7 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("remote_workspace_root", "assigned", "moved"); } catch { /* measuring only */ }
     return null;
   }
-  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true
+  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true || acceptedTransport
     ? ("same_session_only" as const)
     : !input.refreshTools && priorSemanticResult.reportedWorkDisposition === "yielded" &&
         priorContinuation.kind === "response_wake"

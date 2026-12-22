@@ -1,5 +1,5 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
-import { createCipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ import { loadConfig } from "../../config.js";
 import { getStorageService } from "../../storage/index.js";
 import { storageOutageWaitFor, waitOutStorageOutages } from "../../storage/storage-unavailable.js";
 import { observeStorageProgress } from "../../storage/request-stats.js";
+import { encryptFileOffThread } from "../../storage/file-crypto-pool.js";
 import { readNativeHarnessBackupStamp, verifyNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { captureNativeHarnessArchive, restoreNativeHarnessArchive, MAX_NATIVE_HARNESS_OBJECT_BYTES } from "./native-harness-backup-archive.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -215,14 +216,18 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
   try {
     const archive = join(scratch, "archive"), encrypted = join(scratch, "encrypted");
     await captureNativeHarnessArchive(input.root, archive, input.signal, input.maxArchiveBytes, providerArtifacts ? ["provider-artifacts"] : []);
-    const plaintext = await digest(archive, input.signal), iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv); cipher.setAAD(aad(binding));
-    await pipeline(createReadStream(archive), cipher, createWriteStream(encrypted, { flags: "wx", mode: 0o600 }), { signal: input.signal });
+    // One read of the private archive digests it, encrypts it and digests the
+    // stored bytes, on a worker thread. The tag stays in the wrapped key record.
+    const iv = randomBytes(12);
+    const sealed = await encryptFileOffThread({ source: archive, target: encrypted, detachTag: true, prefix: new Uint8Array(),
+      key, iv, aad: aad(binding) }, input.signal);
+    if (sealed.authTag?.length !== 16) fail("seal_invalid");
+    const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
     const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...(providerArtifacts ? { providerArtifacts } : {}),
       objectKey: `${binding.companyId}/native-harness-backups/${binding.scopeDigest}/${binding.id}.pchn`,
-      ...await digest(encrypted, input.signal),
+      sha256: sealed.sha256, byteSize: sealed.byteSize,
       material: createLocalEncryptedCipher("write").encrypt(JSON.stringify({ schema: SCHEMA, ...binding,
-        key: key.toString("base64"), iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), plaintext })) };
+        key: key.toString("base64"), iv: iv.toString("base64"), tag: Buffer.from(sealed.authTag!).toString("base64"), plaintext })) };
     if (ref.byteSize > MAX_NATIVE_HARNESS_OBJECT_BYTES) fail("size_limit_exceeded");
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);

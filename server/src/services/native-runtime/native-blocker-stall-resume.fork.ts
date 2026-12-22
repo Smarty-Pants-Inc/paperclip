@@ -25,7 +25,12 @@ type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "executionRunI
 /** Only a hand-back of the claim that consumed this exact named wait may
  * re-enter the stall check under a different failure code. */
 export function carriedStallWait(run: Run, owner: typeof nativeRunFinalizations.$inferSelect) {
-  if (run.contextSnapshot?.wakeReason !== ISSUE_BLOCKER_STALLED_WAKE_REASON || owner.attempt !== 0 ||
+  return run.contextSnapshot?.wakeReason === ISSUE_BLOCKER_STALLED_WAKE_REASON && carriedOwnerWait(owner);
+}
+
+/** Whether this failure hands back a claim that consumed a wait on a named owner, and still carries that wait. */
+export function carriedOwnerWait(owner: typeof nativeRunFinalizations.$inferSelect) {
+  if (owner.attempt !== 0 ||
       !(owner.failureCode === NATIVE_RESUME_PREPARATION_FAILED ||
         (owner.failureCode === NATIVE_AGENT_DIRECTORY_BUSY_WAIT && owner.failureDetail?.[FROM_SAME_RUN_CLAIM_KEY] === true))) return false;
   const prior = sameRunClaimOwnerWait(owner).waitingForOwner;

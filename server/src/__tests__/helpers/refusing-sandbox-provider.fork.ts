@@ -1,9 +1,10 @@
 // Fork: a stand-in sandbox provider at the plug-in worker's RPC edge. Everything on this side of that edge is the
 // product: queue, leases, workspace, executor, Runner, controller journal and saves. The boxes are real too: each has
 // its own network namespace, files and runnerd. The provider can refuse one named file transfer, as it does with 429.
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
+import { createRequire } from "node:module";
 import { chmod, cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
@@ -12,7 +13,7 @@ import { createServer, getCACertificates, setDefaultCACertificates } from "node:
 import { and, asc, desc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { environmentSyncErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environments, heartbeatRuns,
   issueComments, issueRecoveryActions, issues, plugins, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { canonicalProviderPackJson } from "../../services/native-runtime/remote-provider-pack-verification.js";
@@ -49,7 +50,7 @@ export const boxSupported = process.platform === "linux" && existsSync(defaultCa
 
 /** A sealed Pi pack. Only the model behind its driver is a stand-in: it keeps its conversation in the Runner's own
  * state directory, so an old conversation opens in a new box only when its files came along. */
-async function sealPack(root: string, shared: string) {
+async function sealPack(root: string, shared: string, previous?: string) {
   const artifact = async (path: string, text: string) => {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text, { mode: 0o755 });
@@ -59,9 +60,9 @@ async function sealPack(root: string, shared: string) {
   const productionLock = await artifact("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
-const { spawn } = require("node:child_process");
+${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -76,7 +77,10 @@ let thread = lines()[0]?.id;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
-  if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
+  if (frame.method === "turn/completed") {
+    write({ type: "message", message: { role: "assistant", content: "Checked." } });
+    appendFileSync(shared + "/answers", "answer\\n");
+  }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
 });
 createInterface({ input: process.stdin }).on("line", line => {
@@ -88,6 +92,10 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
+    if (existsSync(shared + "/hold-next-resume")) {
+      renameSync(shared + "/hold-next-resume", shared + "/held");
+      return;
+    }
     if (params.threadId !== thread) {
       const message = "pi_startup_refused: Pi requires a settled, complete owned session identity";
       process.stdout.write(JSON.stringify({ id, error: { code: -32000, message, data: { providerFailure: { schema: "paperclip.provider-failure.v1",
@@ -99,6 +107,10 @@ createInterface({ input: process.stdin }).on("line", line => {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before });
+    if (existsSync(shared + "/hold-next-turn")) {
+      renameSync(shared + "/hold-next-turn", shared + "/turn-held");
+      return;
+    }
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -108,12 +120,23 @@ child.on("exit", code => process.exit(code ?? 0));
   const piExecutable = await artifact("pi-runtime/cli.js", "// Pi\n");
   await artifact("pi-resources/addon.js", "// resources\n");
   const tree = (path: string) => ({ path, sha256: sha256DirectoryTree(join(root, path)) });
+  const prior = previous && JSON.parse(await readFile(join(previous, "provider-pack.json"), "utf8"));
   const payload = { compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pins: { nodeMinimum: "24.11.0" },
+    ...(prior ? { predecessors: [{ digest: prior.digest, piRuntimeSha256: prior.payload.pi_rpc.runtime.sha256 }] } : {}),
     runnerSourceRevision: "a".repeat(40), target: { platform: process.platform, architecture: process.arch },
     pi_rpc: { version: "fixture", runtime: tree("pi-runtime"), resources: tree("pi-resources") },
     artifacts: { nodeCommand, productionLock, piProxy, piExecutable }, distDigest: tree("dist").sha256 };
-  await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload,
-    digest: sha(canonicalProviderPackJson(payload)) }));
+  const digest = sha(canonicalProviderPackJson(payload));
+  await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload, digest }));
+  if (previous) {
+    await mkdir(`${root}.archives`);
+    const path = `${root}.archives/overlay.tar.zst`;
+    execFileSync("tar", ["--zstd", "-cf", path, "-C", root, "."]);
+    const bytes = await readFile(path);
+    await writeFile(`${root}.archive.json`, JSON.stringify({ schema: "paperclip-runner/provider-pack-archive/v2",
+      encoding: "tar+zstd", providerPackDigest: digest, files: [],
+      overlay: { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } }));
+  }
   return root;
 }
 
@@ -125,6 +148,14 @@ function killAll(pid: number) {
   for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && Number(id) !== pid && network(id) === own) {
     try { process.kill(Number(id), "SIGKILL"); } catch { /* already gone */ }
   }
+}
+
+/** The Runners alive on the network of this box. */
+function runnersOf(pid: number): number {
+  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
+  const own = network(pid);
+  return !own || own === network(process.pid) ? 0 : readdirSync("/proc").filter(id => /^\d+$/.test(id) && network(id) === own
+    && (() => { try { return readFileSync(`/proc/${id}/cmdline`, "utf8").split("\0")[0]!.endsWith("paperclip-runnerd"); } catch { return false; } })()).length;
 }
 
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }, answers: () => boolean) {
@@ -164,7 +195,7 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), async stop() {
+  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), runners: () => runnersOf(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -174,10 +205,11 @@ createServer(outer => {
   } };
 }
 type Box = Awaited<ReturnType<typeof startBox>>;
-type Transfer = { direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
+type Transfer = { providerLeaseId: string; direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
 
 /** Boat's own words, as its plug-in reports a transfer its storage answered with 429. It keeps no HTTP status. */
-export const refusal = (direction: "in" | "out") => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+  ...(retryAfterMs !== undefined ? { data: environmentSyncErrorData({ status: 429, retryAfterMs }) } : {}),
   message: `Boat signed ${direction === "in" ? "upload" : "download"} failed: the transfer was refused` });
 
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
@@ -221,25 +253,31 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH", defaultCapabilityRunnerdBinary());
 
   const boxes = new Map<string, Box>(), transfers: Transfer[] = [];
+  let made = 0;
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
-    answers: () => boolean } = { refuse: () => false, answers: () => true };
+    answers: (providerLeaseId: string) => boolean;
+    beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
+    refusePack?: (phase: "extract" | "reuse") => boolean;
+    retryAfterMs?: number;
+    resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
     return box;
   };
-  async function sync(box: Box, direction: "in" | "out", operations: { operationId: string; files: { sourcePath: string; targetPath: string;
+  async function sync(providerLeaseId: string, direction: "in" | "out", operations: { operationId: string; files: { sourcePath: string; targetPath: string;
     kind: string; mode?: number; exclude?: string[] }[]; postUploadCommands?: { command: string; cwd?: string; timeoutMs?: number }[] }[]) {
+    const box = boxOf(providerLeaseId);
     const done = [];
     for (const { operationId, files, postUploadCommands } of operations) {
       let bytesTransferred = 0;
       for (const file of files) {
-        const transfer = { direction, from: file.sourcePath, to: file.targetPath };
+        const transfer = { providerLeaseId, direction, from: file.sourcePath, to: file.targetPath };
         const refused = await provider.refuse(transfer);
         transfers.push({ ...transfer, at: Date.now(), refused });
-        if (refused) throw refusal(direction);
+        if (refused) throw refusal(direction, provider.retryAfterMs);
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
@@ -259,6 +297,12 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
     env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
     stdout: string; stderr: string; timedOut: boolean }> {
+    const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
+      : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
+    if (phase && provider.refusePack?.(phase)) return { exitCode: 2, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
+    if (args[2] === "paperclip-runner-authority-archive") {
+      await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
+    }
     const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
       `--wdns=${cwd ?? HOME}`, "--", command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
@@ -293,11 +337,16 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
-      boxes.set(providerLeaseId, await startBox(join(root, `b${boxes.size}`), tls, () => provider.answers()));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
       boxOf(id);
+      const unavailable = provider.resume?.();
+      if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
+      if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
+      if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
+      if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       return { providerLeaseId: id, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentReleaseLease") return undefined;
@@ -313,8 +362,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentRealizeWorkspace") return { cwd: HOME };
     if (method === "environmentExecute") return execute(boxOf(id), params);
-    if (method === "environmentSyncIn") return sync(boxOf(id), "in", params.operations);
-    if (method === "environmentSyncOut") return sync(boxOf(id), "out", params.operations);
+    if (method === "environmentSyncIn") return sync(id, "in", params.operations);
+    if (method === "environmentSyncOut") return sync(id, "out", params.operations);
     if (method === "environmentRunnerIngressEndpoint") return { kind: "authenticated_websocket", websocketUrl: `${boxOf(id).url}${params.path}`,
       secretHeaders: [], generation: id };
     throw new Error(`Unexpected provider call: ${method}`);
@@ -354,6 +403,39 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   registerAssignedMcpGateway(db, createToolGatewayService(db));
   const heartbeat = heartbeatService(db, { pluginWorkerManager });
 
+  const others: ChildProcess[] = [];
+  /** Another server on the same database, storage and provider: a process of its own, with its own disk. */
+  async function otherServer() {
+    const own = join(root, `server${others.length}`);
+    await mkdir(join(own, "home"), { recursive: true });
+    const child = fork(join(import.meta.dirname, "../fixtures/server-process.fork.ts"), { stdio: ["ignore", "inherit", "inherit", "ipc"],
+      serialization: "advanced", execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
+      env: { ...process.env, PAPERCLIP_HOME: join(own, "home"),
+        PAPERCLIP_RUNNER_STATE_DIR: join(own, "controller"), NODE_EXTRA_CA_CERTS: join(root, "c"),
+        SERVER_PROCESS_METHODS: JSON.stringify(supportedMethods) } });
+    others.push(child);
+    const asked = new Map<number, (error?: string) => void>();
+    let ask = 0;
+    await new Promise<void>((resolve, reject) => {
+      child.once("exit", code => reject(new Error(`The other server stopped (${code})`)));
+      child.on("message", (message: any) => {
+        if (message.ready) return resolve();
+        if (message.asked) return asked.get(message.asked)?.(message.error);
+        void call(message.plugin, message.method, message.params).then(value => ({ value }),
+          error => ({ error: { code: error?.code ?? PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: String(error?.message ?? error) } }))
+          .then(answer => { if (child.connected) child.send({ reply: message.call, ...answer }); });
+      });
+    });
+    return {
+      child,
+      /** This server takes the wake and runs its turn to the end; it keeps the session warm afterwards. */
+      wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => new Promise<void>((resolve, reject) => {
+        asked.set(++ask, error => error ? reject(new Error(error)) : resolve());
+        child.send({ ask, wake });
+      }),
+    };
+  }
+
   const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
     .orderBy(asc(heartbeatRuns.createdAt));
   const drain = async () => {
@@ -366,11 +448,11 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       contextSnapshot: { issueId, taskId: issueId } });
     return drain();
   };
-  const say = async (body: string, context: Record<string, unknown> = {}) => {
+  const say = async (body: string, context: Record<string, unknown> = {}, wakeup: (...wake: Parameters<typeof heartbeat.wakeup>) => Promise<unknown> = heartbeat.wakeup) => {
     // The person's words reopen the finished task, as the board's own route does.
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner, body }).returning();
-    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+    await wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
       contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", ...context } });
     return comment!;
@@ -378,14 +460,34 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** What reached the model: the conversations it opened, and each turn with the turns it already knew. */
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
-  return { db, heartbeat, pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, runs, drain, wake, say, model,
+  return { db, heartbeat, controller: join(root, "controller"), pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, otherServer, runs, drain, wake, say, model,
+    async upgradePack() {
+      await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
+      const successor = await sealPack(join(root, "successor"), shared, pack);
+      vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: successor }));
+      vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
+    },
+    holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
+    /** The conversation's own file in each box, in the order the boxes were made; also of a box that is gone. */
+    histories: () => Promise.all(Array.from({ length: made }, async (_, n) => {
+      const files = join(root, `b${n}`, "files");
+      const path = (await readdir(files, { recursive: true })).find(name => name.endsWith("pi-sessions/model/session.jsonl"));
+      return path ? readFile(join(files, path), "utf8") : null;
+    })),
     /** How often these words reached the model. */
     heard: async (words: string) => (await model()).filter(e => e.event === "turn" && e.text!.includes(words)).length,
     holds: () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)),
     async close() {
       provider.refuse = () => false;
+      for (const child of others) if (child.exitCode === null && child.signalCode === null) {
+        const ended = new Promise(resolve => child.once("exit", resolve));
+        child.kill("SIGKILL");
+        await ended;
+      }
       await heartbeat.drainActiveRunExecutions();
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup", forceStopUnsettled: true } as never).catch(() => undefined);
       for (const box of boxes.values()) await box.stop();
