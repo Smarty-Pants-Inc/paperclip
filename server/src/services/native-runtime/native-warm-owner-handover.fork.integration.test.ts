@@ -54,7 +54,8 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
   beforeAll(async () => { root = await mkdtemp(join(tmpdir(), "warm-owner-handover-")); });
   afterAll(async () => { state.storage = null; await rm(root, { recursive: true, force: true }); });
 
-  async function idleOwnerWithWaitingSuccessor(label: string, idleTimeoutMs: number) {
+  async function idleOwnerWithWaitingSuccessor(label: string, idleTimeoutMs: number,
+    turnEnd: "stays_warm" | "agent_files_unsaved" | "turn_failed" | "close_unproven" = "stays_warm") {
     const fixture = await environment.seedRun(label);
     const { companyId, agentId } = environment.current;
     const [contract] = await fixture.db.select().from(completionContracts).where(eq(completionContracts.issueId, fixture.issueId));
@@ -81,8 +82,10 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
     };
     state.transport = transport;
     const closeFailures: string[] = [];
+    const stop = { unconfirmed: turnEnd === "close_unproven" };
     transport.close = async () => {
       try {
+        if (stop.unconfirmed) throw new Error("fixture: the Runner's stop stayed unconfirmed");
         await runnerdRecoveryInternals.releaseRunnerProcessOwnership({ runnerSettled: false,
           checkpoint: state.checkpoint, release: async () => {}, forceKill: async () => {} });
       } catch (error) { closeFailures.push(String(error)); throw error; }
@@ -95,8 +98,11 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         sessionId: execution.session.normalizedSessionId }, backendKind: "mock", sourceInstanceId: fixture.native.runnerInstanceId });
       const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT,
         completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: execution.completionContract.contract.revision } };
-      await options.controlPlane.completeRun({ result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: fixture.native.turnId });
-      return { result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: fixture.native.turnId, normalizedSessionId: execution.session.normalizedSessionId,
+      const terminal = turnEnd === "turn_failed"
+        ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed" as const, runTerminalState: "failed" as const }
+        : CONTROL_PLANE_CONFORMANCE_TERMINAL;
+      await options.controlPlane.completeRun({ result, terminal, turnId: fixture.native.turnId });
+      return { result, terminal, turnId: fixture.native.turnId, normalizedSessionId: execution.session.normalizedSessionId,
         providerSessionId: "owner-session", driverKind: "codex_app_server", driverVersion: "fixture", nativeEventCount: 0, highestContiguousSourceSeq: 0, usage: null };
     });
     const environmentId = randomUUID();
@@ -115,15 +121,19 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
           : command.args?.[2] === "paperclip-runner-port-holders"
             ? { exitCode: 0, timedOut: false, stdout: `END\t0\t${createHash("sha256").digest("hex")}\n`, stderr: "" }
             : { exitCode: 1, timedOut: false, stdout: "", stderr: "" }, syncIn: async () => {} } } as never,
-      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => true, collectStopped: async () => {}, hasChanges: async () => false },
+      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => turnEnd !== "agent_files_unsaved", collectStopped: async () => {}, hasChanges: async () => false },
     });
-    expect(owner.exitCode).toBe(0);
-    expect(readNativeSessionIdleWork()).toBe("present");
+    if (turnEnd === "stays_warm" || turnEnd === "close_unproven") {
+      expect(owner.exitCode).toBe(0);
+      expect(readNativeSessionIdleWork()).toBe("present");
+    }
     await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId, agentId, seq: 1_000_000, eventType: "turn.completed",
       sourceInstanceId: fixture.native.runnerInstanceId, sourceEventId: `owner-terminal-${fixture.runId}`, sourceSeq: 1_000_000 });
     const ownerFinishedAt = new Date(Date.now() - 1_000);
     await fixture.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: ownerFinishedAt }).where(eq(heartbeatRuns.id, fixture.runId));
-    const [finalized] = await fixture.db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null })
+    const [finalized] = await fixture.db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null,
+      // As the finalizer's claim does (native-run-finalizer.ts): the settlement comes after a turn-end close and clears it.
+      failureDetail: null })
       .where(eq(nativeRunFinalizations.runId, fixture.runId)).returning();
     expect(finalized.resultId).not.toBeNull();
     const successorRunId = randomUUID(), successorRunner = randomUUID();
@@ -143,6 +153,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       status: "active", leasePolicy: "reuse_by_environment", provider: "fixture",
       providerLeaseId });
     const release = async () => {
+      stop.unconfirmed = false;
       await fixture.db.update(issues).set({ executionRunId: null, status: "done" }).where(eq(issues.id, fixture.issueId));
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
     };
@@ -213,6 +224,39 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         runId: randomUUID(), canReuse: async () => false })).toBeNull();
       expect(owner.closeFailures).toEqual([]);
       expect(await waiting.waitFromOtherController()).toBeNull();
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  // Fork: a session also closes at the end of its own turn: its agent files could not be saved while it was warm, or the
+  // turn failed. The close comes before the run's settlement, which clears the field a close is recorded in, so the
+  // waiting run found a live owner and no close, and waited out the idle timeout or its own ten minutes.
+  it.each(["agent_files_unsaved", "turn_failed"] as const)(
+    "tells another controller's waiting run that a session is closed when it closed at the end of its turn (%s)", async turnEnd => {
+    const owner = await idleOwnerWithWaitingSuccessor(`WARM-TURN-END-${turnEnd}`, 3_600_000, turnEnd);
+    const { waiting } = owner;
+    try {
+      expect(readNativeSessionIdleWork()).toBe("none");
+      expect(owner.closeFailures).toEqual([]);
+      expect(await waiting.waitFromOtherController()).toBeInstanceOf(Date);
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 5_000, interval: 100 });
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("does not call a session closed whose close it could not prove, however often the waiting run asks", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-CLOSE-UNPROVEN", 3_600_000, "close_unproven");
+    const { waiting } = owner;
+    try {
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await vi.waitFor(() => expect(owner.closeFailures).toHaveLength(1), { timeout: 10_000, interval: 50 });
+      // The waiting run's next re-check asks again, after the failed close.
+      await waiting.db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, waiting.successorRunId));
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await expect(vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 2_000, interval: 100 })).rejects.toThrow();
     } finally {
       await owner.release();
     }
