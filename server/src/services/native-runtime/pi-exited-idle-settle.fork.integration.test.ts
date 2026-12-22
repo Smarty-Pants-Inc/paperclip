@@ -89,7 +89,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
   realProcessIt.each(["hydration", "large backup", "torn history", "rewritten history", "appended history", "live runner journal", "live provider journal", "copied runner journal",
     "copied provider journal", "lost second archive", "changed turn", "changed thread", "regressed cursor",
     "other sandbox", "still running", "lost GET", "refused GET", "two lost GETs", "GET deadline", "GET changed runner", "GET changed provider",
-    "unconfirmed inspection", "unconfirmed syncOut", "unconfirmed syncOut with reset", "GET at suspend"])(
+    "before first GET runner", "before first GET provider", "unconfirmed inspection", "unconfirmed syncOut", "unconfirmed syncOut with reset", "GET at suspend"])(
     "the next turn respects the suspended cut: %s", async fault => {
       const boat = fault !== "other sandbox";
       const box = await conversation({ born: "uploaded", provider: boat ? "boat" : "test-container", separateController: true });
@@ -111,6 +111,14 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const execute = box.runner.execute.bind(box.runner), sync = box.runner.syncOut!.bind(box.runner);
         box.runner.execute = async request => {
           const script = request.args?.[1] ?? "";
+          if (!changed && fault.startsWith("before first GET") && script.includes("base64 <") &&
+              script.includes("runner-state.json") && script.includes("codex-provider-state.json")) {
+            const initial = await execute(request);
+            // Change only the bytes, after the initial inspection, before the first transfer.
+            await appendFile(join(state, fault.endsWith("runner") ? "runner-state.json" : "codex-provider-state.json"), "\n");
+            changed = true;
+            return initial;
+          }
           if (fault === "unconfirmed inspection" && !unconfirmed && script.includes("base64 <") &&
               script.includes("runner-state.json") && script.includes("codex-provider-state.json")) {
             unconfirmed++;
@@ -201,6 +209,13 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(paths).toHaveLength(0);
           expect(copied, proof).toEqual([]);
           expect(second.result?.exitCode, proof).toBe(0);
+        } else if (fault.startsWith("before first GET")) {
+          expect(changed).toBe(true);
+          expect(copied, proof).toEqual([]);
+          expect(proof).toContain("runner_warm_checkpoint_state_changed");
+          expect(second.error).toBeTruthy();
+          expect(log.filter(row => row.event === "turn/start")).toHaveLength(1);
+          expect(await box.transcript()).toEqual([reply]);
         } else if (["hydration", "large backup", "appended history", "lost GET", "refused GET", "unconfirmed inspection"].includes(fault)) {
           expect(unconfirmed).toBe(fault === "unconfirmed inspection" ? 1 : 0);
           expect(second.error, proof).toBeNull();

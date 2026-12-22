@@ -25481,6 +25481,13 @@ async function createRunnerdBackendWithinSessionClaim(
     verifySuspension: () => Promise<void>;
   } | undefined;
 
+  const idleHash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
+  const checkLive = async (runner: CommandManagedRuntimeRunner, stateDir: string, expected: IdleTurnCut, prefixBytes?: number) => {
+    const live = await runner.execute({ command: "sh", bypassSession: true, timeoutMs: 10_000,
+      args: ["-c", `set -eu; state_dir=$1; ${idleTurnCheck(expected, prefixBytes)}`, "paperclip-runner-idle-cut", stateDir] });
+    return live.exitCode === 0 && !live.timedOut;
+  };
+
   // A completed warm turn can already have a published custody copy. After a failed transfer, use it
   // instead of a second private copy only if it proves exactly the same cut. Never restore over the box:
   // the existing suspend-only relaunch reads its settled journals in place, not a previous generation.
@@ -25544,14 +25551,8 @@ async function createRunnerdBackendWithinSessionClaim(
     const providerPath = resolve(current, "runner", runnerProviderStateFilename(input.execution));
     const historyInput = { normalizedSessionId: identity.normalizedSessionId, providerSessionId, signal };
     const history = await savedPiHistory({ ...historyInput, root: current });
-    const hash = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
-    const cut = { sessionHash: hash(identity.normalizedSessionId), history: history.sha256,
-      runner: hash(before.runnerBytes), provider: hash(before.providerBytes) };
-    const checkLive = async (expected: IdleTurnCut, prefixBytes?: number) => {
-      const live = await remoteCommandRunner.execute({ command: "sh", bypassSession: true, timeoutMs: 10_000,
-        args: ["-c", `set -eu; state_dir=$1; ${idleTurnCheck(expected, prefixBytes)}`, "paperclip-runner-idle-cut", remoteStateDirectory] });
-      return live.exitCode === 0 && !live.timedOut;
-    };
+    const cut = { sessionHash: idleHash(identity.normalizedSessionId), history: history.sha256,
+      runner: idleHash(before.runnerBytes), provider: idleHash(before.providerBytes) };
     const recheck = async () => {
       if (!await verifyNativeHarnessBackupStampAsync(stamp, remote.providerLeaseId, signal, current)) return refuse("idle_save_archive_mismatch");
       const [saved] = compatibleNativeHarnessBackupManifests({ root, execution: input.execution,
@@ -25559,7 +25560,7 @@ async function createRunnerdBackendWithinSessionClaim(
       if (!saved || saved.manifest.completedAt !== stamp.completedAt ||
           canonicalJson(saved.manifest.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity)) return refuse("idle_save_manifest_mismatch");
       if ((await savedPiHistory({ ...historyInput, root: current })).sha256 !== cut.history ||
-          !await checkLive(cut)) return refuse("idle_save_live_cut_mismatch");
+          !await checkLive(remoteCommandRunner, remoteStateDirectory, cut)) return refuse("idle_save_live_cut_mismatch");
       const control = runnerControlPlane ? record(runnerControlPlane.store.state) : readRunnerdControlPlaneState(root);
       if (control.ackedSourceSeq !== runner.ackedSourceSeq ||
           !isSettledRemoteWarmControlState(withoutOwedRunnerClose(control), identity, conversation)) return refuse("idle_save_controller_mismatch");
@@ -25595,7 +25596,8 @@ async function createRunnerdBackendWithinSessionClaim(
             canonicalJson(stopped.providerSessionIdentity) !== canonicalJson(before.providerSessionIdentity) ||
             !await stampCurrent() || nativeHarnessBackupManifestSha256(readFileSync(resolve(current, "manifest.json"))) !== stamp.manifestSha256 ||
             (await savedPiHistory({ ...historyInput, root: current })).sha256 !== history.sha256 ||
-            !await checkLive({ ...cut, runner: hash(stopped.runnerBytes), provider: hash(stopped.providerBytes) }, history.bytes)) {
+            !await checkLive(remoteCommandRunner, remoteStateDirectory, { ...cut,
+              runner: idleHash(stopped.runnerBytes), provider: idleHash(stopped.providerBytes) }, history.bytes)) {
           throw new Error("runner_harness_state_mismatch: exited_idle_suspension_unproven");
         }
       },
@@ -26548,7 +26550,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   throw new Error("runner_harness_state_mismatch: checkpoint_identity_incomplete");
                 }
                 if (warm && verified.runnerState.runId !== warm.runId) throw new Error("runner_warm_checkpoint_owner_changed");
-                if (lostDownload && (checkpointable.runnerBytes !== verified.runnerBytes || checkpointable.providerBytes !== verified.providerBytes)) {
+                if (privateIdle && (checkpointable.runnerBytes !== verified.runnerBytes || checkpointable.providerBytes !== verified.providerBytes)) {
                   throw new Error("runner_warm_checkpoint_state_changed");
                 }
                 if (suspendedIdle && (!idleArchiveCut || !input.remoteWarmRecovery ||
@@ -26633,8 +26635,22 @@ async function createRunnerdBackendWithinSessionClaim(
                     const providerSessionId = verified.providerSessionIdentity.providerSessionId;
                     if (typeof providerSessionId !== "string") throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
                     const normalizedSessionId = nativeSessionKey(input.execution);
-                    const prefix = await savedPiHistory({ root: pendingRoot, normalizedSessionId, providerSessionId,
-                      signal: input.executionContext?.signal ?? new AbortController().signal });
+                    const historyInput = { normalizedSessionId, providerSessionId,
+                      signal: input.executionContext?.signal ?? new AbortController().signal };
+                    // After a lost GET both copies could show the same valid but
+                    // shorter history. Require the published prefix, and compare
+                    // the full transfer with the box even if publication lagged.
+                    const current = resolve(harnessBackupRoot(root), "current");
+                    const prior = lostDownload && await lstat(current).catch((error: NodeJS.ErrnoException) => {
+                      if (error.code !== "ENOENT") throw error;
+                      return null;
+                    }) ? await savedPiHistory({ ...historyInput, root: current }) : undefined;
+                    const prefix = await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: prior });
+                    if (lostDownload && (!verified.runnerBytes || !verified.providerBytes ||
+                        !await checkLive(activeRemoteRunner, remoteStateDirectory, { sessionHash: idleHash(normalizedSessionId),
+                          history: prefix.sha256, runner: idleHash(verified.runnerBytes), provider: idleHash(verified.providerBytes) }))) {
+                      throw new Error("runner_warm_checkpoint_state_changed");
+                    }
                     idleArchiveCut = { acknowledged: Number(verified.runnerState.ackedSourceSeq),
                       identity: idleIdentity(verified.runnerState, verified.providerSessionIdentity),
                       history: { normalizedSessionId, providerSessionId, prefix } };
