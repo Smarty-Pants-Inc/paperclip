@@ -1,6 +1,7 @@
 // Ours (fork-only): a question an agent raises on a person's own task can be answered only by a person when
 // the caller gives no resolver policy. The existing human_only policy applies; an agent's explicit anyone request
-// still wins and the created card and its activity row record that the caller asked for it. A question a person
+// by the route still wins and the created card and its activity row record that the caller asked for it (the
+// request_human_input tool offers no such choice for questions). A repeated create finds its card again. A question a person
 // asks, and a question on a task that belongs to no person, keep the default anyone answer policy. Real PostgreSQL,
 // the real request_human_input tool execute path, and the real issue routes; nothing is mocked.
 import { randomUUID } from "node:crypto";
@@ -122,7 +123,6 @@ describeEmbeddedPostgres("an agent's question on a person's task answers only to
     agent: AgentFixture;
     issueId: string;
     idempotencyKey: string;
-    resolverPolicy?: "anyone" | "not_creator" | "human_only";
   }) {
     const authority = new PaperclipRunnerToolAuthority(ctx.db, {
       companyId: input.companyId,
@@ -139,7 +139,6 @@ describeEmbeddedPostgres("an agent's question on a person's task answers only to
         title: "Which scope?",
         prompt: "Choose a scope.",
         continuationPolicy: "wake_assignee",
-        ...(input.resolverPolicy ? { resolverPolicy: input.resolverPolicy } : {}),
         payload: questionPayload,
       },
     }) as Promise<{ interaction: { id: string; effectiveResolverPolicy: string } }>;
@@ -205,6 +204,9 @@ describeEmbeddedPostgres("an agent's question on a person's task answers only to
       resolverPolicyProvenance: "inherited",
       createdByAgentId: asker.id,
     });
+    const [activity] = await activityRows(companyId, issueId);
+    expect(activity).toMatchObject({ agentId: asker.id, details: { interactionId: cardId, requestedResolverPolicy: "human_only",
+      effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "inherited" } });
   }, 60_000);
 
   it("(a) route: an agent's question on a task assigned to a person defaults to human_only; an agent's answer is refused and a person's is accepted", async () => {
@@ -250,48 +252,31 @@ describeEmbeddedPostgres("an agent's question on a person's task answers only to
     });
   }, 60_000);
 
-  it("(b) live tool: an explicit anyone request still wins and the card and activity row name the requesting agent", async () => {
-    const { companyId, userId } = await seedCompanyWithBoardAccess(ctx.db, "Live tool explicit anyone");
+  it.each(["the person is taken off the task", "the card is from a build whose default was anyone"] as const)(
+    "the same create request finds its card again when %s", async (change) => {
+    const { companyId, userId } = await seedCompanyWithBoardAccess(ctx.db, "Repeated create");
     const asker = await seedAgent(companyId, "Asker");
-    const peer = await seedAgent(companyId, "Peer");
-    const issueId = await seedIssue(companyId, { createdByUserId: userId, assigneeAgentId: asker.id });
-    await bindNativeRun(companyId, asker, issueId);
-    await addAgentRun(companyId, peer, issueId);
+    const issueId = await seedIssue(companyId, { createdByAgentId: asker.id, assigneeUserId: userId });
+    await addAgentRun(companyId, asker, null);
+    const create = (extra: Record<string, unknown> = {}) => request(routeApp(ctx.db, agentActor(companyId, asker) as never, issueRoutes))
+      .post(`/api/issues/${issueId}/interactions`)
+      .send({ kind: "ask_user_questions", idempotencyKey: "repeated", title: "Which scope?", continuationPolicy: "wake_assignee", payload: questionPayload, ...extra });
+    const first = await create();
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
 
-    const created = await askThroughLiveTool({
-      companyId,
-      agent: asker,
-      issueId,
-      idempotencyKey: "live-anyone",
-      resolverPolicy: "anyone",
-    });
-    expect(created.interaction).toMatchObject({
-      requestedResolverPolicy: "anyone",
-      effectiveResolverPolicy: "anyone",
-      resolverPolicyProvenance: "explicit",
-      createdByAgentId: asker.id,
-    });
-    const [activity] = await activityRows(companyId, issueId);
-    expect(activity).toMatchObject({
-      actorType: "agent",
-      actorId: asker.id,
-      agentId: asker.id,
-      details: {
-        interactionId: created.interaction.id,
-        requestedResolverPolicy: "anyone",
-        effectiveResolverPolicy: "anyone",
-        resolverPolicyProvenance: "explicit",
-        effectiveResolverPolicySource: "requested",
-      },
-    });
+    const leaves = change === "the person is taken off the task";
+    if (leaves) await ctx.db.update(issues).set({ assigneeUserId: null }).where(eq(issues.id, issueId));
+    else await ctx.db.update(issueThreadInteractions).set({ requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone" })
+      .where(eq(issueThreadInteractions.id, first.body.id));
 
-    const agentAnswer = await answerThroughRoute({
-      actor: agentActor(companyId, peer),
-      issueId,
-      interactionId: created.interaction.id,
-    });
-    expect({ status: agentAnswer.status, outcome: agentAnswer.body.status })
-      .toEqual({ status: 200, outcome: "answered" });
+    const again = await create();
+    expect({ status: again.status, id: again.body.id, policy: again.body.effectiveResolverPolicy })
+      .toEqual({ status: 201, id: first.body.id, policy: leaves ? "human_only" : "anyone" });
+    // Naming a policy, or asking something else under the same key, is still another request.
+    expect((await create({ resolverPolicy: "not_creator" })).status).toBe(409);
+    expect((await create({ title: "Another question" })).status).toBe(409);
+    expect(await ctx.db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId)))
+      .toEqual([{ id: first.body.id }]);
   }, 60_000);
 
   it("(b) route: an explicit anyone request still wins and the card and activity row name the requesting agent", async () => {

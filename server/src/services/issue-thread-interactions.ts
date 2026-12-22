@@ -711,10 +711,14 @@ function isEquivalentCreateRequest(
   input: CreateIssueThreadInteraction,
   actor: InteractionActor,
   defaultAddresseeUserId: string | null = null,
+  inheritedQuestionPolicy = false,
 ) {
   return (
     row.kind === input.kind &&
-    row.requestedResolverPolicy === input.resolverPolicy &&
+    // Fork: a question's default depends on who is on the task. The card keeps the one it was made with, so a
+    // request that names no policy still finds it after the person has left the task, or after an update.
+    (row.requestedResolverPolicy === input.resolverPolicy ||
+      (inheritedQuestionPolicy && row.resolverPolicyProvenance === "inherited")) &&
     (row.addresseeAgentId ?? null) === (input.addresseeAgentId ?? null) &&
     (row.addresseeUserId ?? defaultAddresseeUserId) === (input.addresseeUserId ?? defaultAddresseeUserId) &&
     row.continuationPolicy === input.continuationPolicy &&
@@ -5608,6 +5612,7 @@ export function issueThreadInteractionService(
           data.payload.secretProposal !== undefined,
         agentQuestionOnPersonTask,
       });
+      const inheritedQuestionPolicy = data.kind === "ask_user_questions" && !data.resolverPolicy;
       const normalizedData = {
         ...data,
         resolverPolicy: policy.requestedResolverPolicy,
@@ -5679,7 +5684,7 @@ export function issueThreadInteractionService(
           idempotencyKey: normalizedData.idempotencyKey,
         });
         if (existing) {
-          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) {
             if (!options.replayAcceptedInteractionIds?.includes(existing.id)) {
               throw conflict(
                 "Interaction idempotency key already exists for a different request",
@@ -5827,7 +5832,7 @@ export function issueThreadInteractionService(
             if (existing) {
               const acceptedReplay = await isEquivalentAcceptedReplay(tx as unknown as Db, existing, normalizedData, actor,
                 options.replayAcceptedInteractionIds, defaultAddresseeUserId);
-              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) && !acceptedReplay) {
+              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) && !acceptedReplay) {
                 throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
               }
               if (acceptedReplay) return { row: existing, supersededRows: [], reused: true };
@@ -6128,7 +6133,7 @@ export function issueThreadInteractionService(
           idempotencyKey: normalizedData.idempotencyKey,
         });
         if (!existing) throw error;
-        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) {
           throw conflict(
             "Interaction idempotency key already exists for a different request",
             {
