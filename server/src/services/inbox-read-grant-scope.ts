@@ -32,12 +32,6 @@ export function parseInboxReadScope(scope: unknown): InboxReadScope {
   return { kind: "user", userId };
 }
 
-/** For invite defaults, which are read leniently: a malformed inbox:read grant is dropped, never widened. */
-export function withoutMalformedInboxReadGrants<T extends { permissionKey: string; scope?: unknown }>(grants: T[]): T[] {
-  return grants.filter((grant) =>
-    grant.permissionKey !== INBOX_READ_PERMISSION || parseInboxReadScope(grant.scope).kind !== "malformed");
-}
-
 /** Refuses an inbox:read grant whose scope is malformed or names someone who is not an active member. */
 export async function assertInboxReadGrantScopes(
   db: Db,
