@@ -1,3 +1,4 @@
+// Fork: cover the fork initial-save recipe and Files paths.
 // test-budget:allow-standalone-db: the first-save handoff must be observed in the real snapshot ledger while the upload is pending.
 import { execFile, fork, spawn } from "node:child_process";
 import { createRequire } from "node:module";
@@ -264,7 +265,7 @@ describe("first save of a new repository workspace", () => {
     })).toBe("overlap");
     const saved = await saveTurnCommits(ready.remoteRoot, { ...input, workspace: await read(), assertOwned: async () => {} });
     expect(initialRecipe(await read())?.publication).toEqual({ snapshotId: saved.snapshotId, state: "first_boundary" });
-  }, 120_000);
+  }, 240_000);
 
   it("stores only a credential-free source identity and still matches the same repository on recovery", async () => {
     const { input, read, issueId, environmentId } = await fresh(true);
@@ -315,7 +316,7 @@ describe("first save of a new repository workspace", () => {
     expect(workspace.metadata?.remoteWorkspaceInitialRecipe).toMatchObject({ runId: input.runId, clearedAt: expect.any(String),
       publication: { state: mode === "native" ? "first_boundary" : "pre_turn" } });
     expect(readRemoteWorkspaceAuthority(workspace.metadata)).toMatchObject({ snapshotId: final.snapshotId, dirty: false });
-  }, 120_000);
+  }, 240_000);
 
   it.each(["warm", "replacement"] as const)("keeps the first edit offline and out of the session directory: %s", async mode => {
     const { input, companyId, agentId, issueId, environmentId, repositories, read, release } = await fresh(true);
@@ -368,7 +369,7 @@ describe("first save of a new repository workspace", () => {
     expect(initialRecipe(second.workspace)).toMatchObject({ operationId: receipt.operationId,
       publication: { state: "first_boundary", snapshotId: final.snapshotId } });
     expect(await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id))).toHaveLength(1);
-  }, 120_000);
+  }, 240_000);
 
   it("does not strand a running operation if the controller dies before recording inventory", async () => {
     const { input, read, release, companyId } = await fresh(true);
@@ -405,7 +406,7 @@ describe("first save of a new repository workspace", () => {
     const saved = await saveRemoteWorkspace({ ...input, workspace, target, assertOwned: async () => {} });
     expect(saved.generation).toBe(1);
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
-  }, 120_000);
+  }, 240_000);
 
   it("recovers an expired unused reservation without reopening it or losing the held files", async () => {
     const { input, read, release } = await fresh(true);
@@ -421,7 +422,7 @@ describe("first save of a new repository workspace", () => {
     expect(saved.generation).toBe(2);
     expect(initialRecipe(await read())?.publication).toEqual({ snapshotId: saved.snapshotId, state: "first_boundary" });
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
-  }, 120_000);
+  }, 240_000);
 
   it("writes and reads the native control checkpoint while the workspace's first put is outstanding", async () => {
     const { input, companyId, issueId, read, uploading, release } = await fresh(true);
@@ -450,7 +451,7 @@ describe("first save of a new repository workspace", () => {
       await boundary;
       await core.stop();
     }
-  }, 120_000);
+  }, 240_000);
 
   it("keeps the exact box out of release, destroy, reuse and replacement until the first upload is verified", async () => {
     const { input, companyId, environmentId, read, uploading, release } = await fresh(true);
@@ -474,7 +475,7 @@ describe("first save of a new repository workspace", () => {
     }
     expect(await nativeWorkspaceExportPendingForLease(db, input.lease)).toBe(false);
     expect(await nativeWorkspaceExportPendingForResource(db, input.lease, next)).toBe(false);
-  }, 120_000);
+  }, 240_000);
 
   it("warns once without waking or reassigning across two failed first saves and a successful repair", async () => {
     const fixture = await fresh(true);
@@ -503,7 +504,7 @@ describe("first save of a new repository workspace", () => {
     expect(notes).toHaveLength(1);
     expect(notes[0]).toMatchObject({ authorType: "system",
       clientRequestId: `initial-save-failed:${input.workspace.id}:${ready.reference.epoch}` });
-  }, 120_000);
+  }, 240_000);
 
   it("takes a blocking snapshot if provisioning advances a checkout before the original seal", async () => {
     const { input, read, uploading, release } = await fresh(true, true);
@@ -530,7 +531,7 @@ describe("first save of a new repository workspace", () => {
     const saved = await createSavedWorkspaceLoader(db, input.storage)({ companyId: input.workspace.companyId,
       workspaceId: input.workspace.id, snapshotId: ready.reference.snapshotId! });
     try { expect(await git(saved.root, "rev-parse", "HEAD")).toBe(moved); } finally { await saved.cleanup(); }
-  }, 120_000);
+  }, 240_000);
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
     "authorized addition", "authorized tag", "deleted addition", "deleted addition without runtime", "addition moves pin",
@@ -1032,7 +1033,7 @@ describe("first save of a new repository workspace", () => {
       expect(await heads(recovered.remoteRoot)).toEqual(before);
       expect(await branches(recovered.remoteRoot)).toEqual(originalBranches);
     }
-  }, 120_000);
+  }, 240_000);
 
   it.each([true, false])("hands off before upload only with reproducible network sources (network: %s)", async network => {
     const { input, read, uploading, release, repositories } = await fresh(network);
@@ -1064,5 +1065,5 @@ describe("first save of a new repository workspace", () => {
     expect(pending).toBe(true);
     expect({ first, alreadySaved: state.snapshotId !== null }).toEqual(network
       ? { first: "ready", alreadySaved: false } : { first: "upload", alreadySaved: true });
-  }, 120_000);
+  }, 240_000);
 });

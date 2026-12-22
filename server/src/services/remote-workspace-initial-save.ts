@@ -1,3 +1,4 @@
+// Fork: recipe-only restore points keep the first-save handoff and publication state.
 import { and, eq } from "drizzle-orm";
 import { executionWorkspaces, issueComments, issues, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
@@ -99,10 +100,11 @@ export function startInitialSave(db: Db, recipe: InitialRecipe, target: RemoteWo
 }
 
 /** Only the original writer's verified publication discharges the debt. */
-export function firstPublication(workspace: Workspace, current: RemoteWorkspaceAuthority, snapshotId: string, at: Date, preTurn: boolean) {
+export function firstPublication(workspace: Workspace, current: RemoteWorkspaceAuthority, snapshotId: string, at: Date,
+  preTurn: boolean, restorePoint?: "recipe") {
   const recipe = current.snapshotId === null ? initialRecipe(workspace) : null;
   if (!recipe?.sealedAt || recipe.publication || !recipeOwnsSource(recipe, current)) return {};
   if (preTurn && recipe.admittedAt) throw new Error("remote_workspace_publication_fenced");
   return { [INITIAL_RECIPE]: { ...recipe, clearedAt: at.toISOString(),
-    publication: { snapshotId, state: preTurn ? "pre_turn" : "first_boundary" } } };
+    publication: { snapshotId, state: preTurn ? "pre_turn" : "first_boundary", ...(restorePoint ? { restorePoint } : {}) } } };
 }

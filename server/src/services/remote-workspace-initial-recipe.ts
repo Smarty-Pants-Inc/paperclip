@@ -1,7 +1,8 @@
+// Fork: record and verify the sealed recipe restore point without an archive for an unchanged fresh workspace.
 import { createHash } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { executionWorkspaces, workspaceOperations, type Db } from "@paperclipai/db";
+import { executionWorkspaces, executionWorkspaceSnapshots, workspaceOperations, type Db } from "@paperclipai/db";
 import {
   readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource,
 } from "@paperclipai/shared";
@@ -20,7 +21,8 @@ const recipeSchema = z.object({
     branch: z.string().nullable(), commit: head, clean: z.literal(true) })).min(1),
   provisions: z.array(z.object({ index: z.number().int(), digest: z.string().regex(/^[a-f0-9]{64}$/), exitCode: z.literal(0).nullable() })),
   operationId: z.string().uuid().optional(), admittedAt: z.string().datetime().optional(), clearedAt: z.string().datetime().optional(),
-  publication: z.object({ snapshotId: z.string().uuid(), state: z.enum(["pre_turn", "first_boundary"]) }).optional(),
+  publication: z.object({ snapshotId: z.string().uuid(), state: z.enum(["pre_turn", "first_boundary"]),
+    restorePoint: z.literal("recipe").optional() }).optional(),
 }).strict();
 export type InitialRecipe = z.infer<typeof recipeSchema>;
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "companyId" | "id" | "metadata">;
@@ -28,6 +30,12 @@ type Commands = readonly (string | null | undefined)[];
 export const INITIAL_RECIPE = "remoteWorkspaceInitialRecipe";
 export const INITIAL_RESERVATION = "remote_workspace_initial_reservation";
 export const INITIAL_SOURCE_UNAVAILABLE = "remote_workspace_initial_source_unavailable";
+export const RECIPE_RESTORE_POINT_SCHEMA = "paperclip.remote-workspace-recipe-restore-point.v1";
+
+export function isRecipeRestorePoint(recipe: InitialRecipe | null, snapshotId: string | null) {
+  if (!recipe?.sealedAt || !snapshotId || !recipe.publication) return false;
+  return recipe.publication.snapshotId === snapshotId && recipe.publication.restorePoint === "recipe";
+}
 
 function networkOrigin(url: string) {
   try {
@@ -95,10 +103,26 @@ const exec = require('node:util').promisify(require('node:child_process').execFi
     })).stdout.trim();
     const commit = await git('rev-parse', '--verify', 'HEAD^{commit}');
     if (await git('remote', 'get-url', 'origin') !== entry.repoUrl ||
-        !(await git('for-each-ref', '--count=1', '--contains=HEAD', '--format=%(refname)', 'refs/remotes/origin/')) ||
-        (phase === 'checkout' && await git('status', '--porcelain=v1', '--untracked-files=normal'))) throw Error();
+        !(await git('for-each-ref', '--count=1', '--contains=HEAD', '--format=%(refname)', 'refs/remotes/origin/'))) throw Error();
+    if (phase === 'checkout') {
+      const changes = await git('status', '--porcelain=v1', '--untracked-files=all', '--ignored=matching');
+      if (changes.split('\n').filter(Boolean).some(line => !/^(?:\.paperclip-runtime|\.paperclip-repositories)(?:\/|$)/.test(line.slice(3)))) throw Error();
+    }
     const branch = await git('symbolic-ref', '--short', '-q', 'HEAD').catch(e => { if (e.code === 1) return null; throw e; });
     heads.push({ commit, branch });
+  }
+  if (phase === 'checkout') {
+    const entries = await fs.readdir(root);
+    if (!expected.some(entry => entry.path === '.')) {
+      const allowed = new Set(['.gitignore', '.paperclip-runtime', '.paperclip-repositories']);
+      if (entries.some(name => !allowed.has(name))) throw Error();
+      if (await fs.readFile(path.join(root, '.gitignore'), 'utf8') !== '/.paperclip-runtime/\n/.paperclip-repositories/\n') throw Error();
+    }
+    const reposRoot = path.join(root, '.paperclip-repositories');
+    const allowedTop = new Set(expected.filter(entry => entry.path.startsWith('.paperclip-repositories/'))
+      .map(entry => entry.path.split('/')[1]));
+    const present = await fs.readdir(reposRoot).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+    if (present.some(name => !allowedTop.has(name))) throw Error();
   }
   process.stdout.write(JSON.stringify(heads));
 })().catch(() => { process.exitCode = 1; });`;
@@ -130,6 +154,12 @@ export async function inspectInitialRepositories(target: RemoteWorkspaceTarget, 
 export async function provisionedCheckoutMismatch(recipe: InitialRecipe, target: RemoteWorkspaceTarget, root: string,
   source: RemoteWorkspaceSource, primaryId: string | null) {
   return checkoutMismatch(recipe, await inspectRepositories(target, root, source, primaryId, "provisioned", recipe));
+}
+
+/** The sealed recipe is still the whole workspace: every pin, clean, and no other file. */
+export async function recipeRestorePointMismatch(recipe: InitialRecipe, target: RemoteWorkspaceTarget, root: string,
+  source: RemoteWorkspaceSource, primaryId: string | null) {
+  return checkoutMismatch(recipe, await inspectRepositories(target, root, source, primaryId, "checkout", recipe));
 }
 
 export function newInitialRecipe(workspace: Workspace, issueId: string, authority: RemoteWorkspaceAuthority,
@@ -176,13 +206,25 @@ export async function sealInitialRecipe(db: Db, expected: InitialRecipe, checkou
     // Only the first reservation can get here. This transaction completes the reservation,
     // not the snapshot. Inventory is optional: treat it as abandoned until its reply commits.
     // A controller death must never leave a running operation that blocks loss recovery.
+    const [reservation] = await tx.execute(sql`select greatest(
+      coalesce((select max(${executionWorkspaceSnapshots.generation}) from ${executionWorkspaceSnapshots}
+        where ${executionWorkspaceSnapshots.companyId} = ${current.companyId}
+          and ${executionWorkspaceSnapshots.executionWorkspaceId} = ${workspace.id}), 0),
+      coalesce((select max(case when ${workspaceOperations.metadata}->>'generation' ~ '^[0-9]+$'
+        then (${workspaceOperations.metadata}->>'generation')::numeric else 0 end) from ${workspaceOperations}
+        where ${workspaceOperations.companyId} = ${current.companyId}
+          and ${workspaceOperations.executionWorkspaceId} = ${workspace.id}
+          and ${workspaceOperations.phase} = 'remote_workspace_snapshot'), 0)
+    ) as generation`);
+    const generation = Number(reservation?.generation) + 1;
+    if (!Number.isSafeInteger(generation) || generation < 1) throw new Error("remote_workspace_snapshot_generation_invalid");
     const [operation] = await tx.insert(workspaceOperations).values({ companyId: current.companyId,
       executionWorkspaceId: workspace.id, heartbeatRunId: current.runId, issueId: current.issueId,
-      phase: INITIAL_RESERVATION, status: "succeeded", finishedAt: new Date(), metadata: { epoch: current.epoch, generation: 1,
+      phase: INITIAL_RESERVATION, status: "succeeded", finishedAt: new Date(), metadata: { epoch: current.epoch, generation,
         inventory: { state: "abandoned", reason: "reply_unconfirmed" } } }).returning({ id: workspaceOperations.id });
     current.operationId = operation!.id;
     await beginWorkspaceSnapshot(tx as unknown as Db, { companyId: current.companyId, workspaceId: workspace.id,
-      operationId: current.operationId, runId: current.runId, epoch: current.epoch, parentSnapshotId: null, generation: 1 });
+      operationId: current.operationId, runId: current.runId, epoch: current.epoch, parentSnapshotId: null, generation });
     current.sealedAt = new Date().toISOString();
     const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, [INITIAL_RECIPE]: current },
       updatedAt: new Date() }).where(and(eq(executionWorkspaces.companyId, current.companyId), eq(executionWorkspaces.id, workspace.id))).returning();
@@ -194,7 +236,8 @@ export async function sealInitialRecipe(db: Db, expected: InitialRecipe, checkou
 export function pinnedInitialSource(recipe: InitialRecipe, source: RemoteWorkspaceSource, commands: Commands,
   primaryId: string | null): RemoteWorkspaceSource {
   const requested = provisions(commands);
-  if (!recipe.sealedAt || recipe.publication || requested.length !== recipe.provisions.length ||
+  if (!recipe.sealedAt || (recipe.publication && recipe.publication.restorePoint !== "recipe")
+    || requested.length !== recipe.provisions.length ||
     recipe.provisions.some((p, i) => p.exitCode !== 0 || requested[i]?.index !== p.index || requested[i]?.digest !== p.digest)) {
     throw new Error(INITIAL_SOURCE_UNAVAILABLE);
   }

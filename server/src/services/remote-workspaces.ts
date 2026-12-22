@@ -1,14 +1,17 @@
+// Fork: recipe-only restore points clone over https with managed GitHub access, a pinned fetch and a Files scratch bound.
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
 import { firstPublication, joinInitialSave, reportInitialSaveFailure, startInitialSave } from "./remote-workspace-initial-save.js";
-import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, initialRecipe, inspectInitialRepositories, checkoutMismatch, provisionedCheckoutMismatch, newInitialRecipe,
-  pinnedInitialSource, recipeOwnsSource, sealInitialRecipe, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
+import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, RECIPE_RESTORE_POINT_SCHEMA, initialRecipe,
+  inspectInitialRepositories, checkoutMismatch, provisionedCheckoutMismatch, recipeRestorePointMismatch, isRecipeRestorePoint,
+  newInitialRecipe, pinnedInitialSource, recipeOwnsSource, sealInitialRecipe, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, statfs } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readFile, readdir, rm, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
@@ -28,7 +31,9 @@ import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { createGitRemoteAuthProvider } from "./git-credentials.js";
+import { createGitRemoteAuthProvider, gitHubRepositoryHint, isGitHubHttpsRemoteUrl, resolveGitHubApiCredential,
+  resolveManagedGitHubCredential } from "./git-credentials.js";
+import { secretService } from "./secrets.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
@@ -626,10 +631,11 @@ export async function prepareRemoteWorkspace(input: {
     || input.lease.companyId !== input.workspace.companyId || input.lease.heartbeatRunId !== input.runId) throw new Error("remote_workspace_binding_mismatch");
   await input.assertOwned?.();
   const resumeSetup = awaitingRecoverySetup(input.workspace, initial);
-  const initialSetup = !initial.snapshotId || resumeSetup;
+  const recipeRestore = Boolean(initial.snapshotId && !resumeSetup && isRecipeRestorePoint(initialRecipe(input.workspace), initial.snapshotId));
+  const initialSetup = !initial.snapshotId || resumeSetup || recipeRestore;
   const commands = [initialSetup ? input.provisionCommand : null, input.runtimeProvisionCommand];
   const priorRecipe = initialSetup ? initialRecipe(input.workspace) : null;
-  const recovering = priorRecipe?.sealedAt && priorRecipe.epoch !== initial.epoch ? priorRecipe : null;
+  const recovering = priorRecipe?.sealedAt && (priorRecipe.epoch !== initial.epoch || recipeRestore) ? priorRecipe : null;
   const source = input.source ?? initial.source;
   let checkout = source;
   if (recovering) {
@@ -672,7 +678,7 @@ export async function prepareRemoteWorkspace(input: {
     retiredOperationIds = retiredResult.value;
   }
   if (!sameAllocation) {
-    if (initial.snapshotId) {
+    if (initial.snapshotId && !recipeRestore) {
       let step: RemoteWorkspaceRestoreStep = "snapshot_lookup";
       try {
         const retiredCheckPromise = migration === null && !initial.dirty
@@ -864,12 +870,13 @@ export async function prepareRemoteWorkspace(input: {
     if (current.dirty && current.location && (current.location.environmentId !== input.lease.environmentId
       || current.location.providerLeaseId !== input.lease.providerLeaseId || current.location.leaseId !== input.lease.id
       || current.location.remoteCwd !== remoteRoot)) throw new Error("remote_workspace_authority_changed");
-    const authority: RemoteWorkspaceAuthority = { ...current, dirty: true, location: { environmentId: input.lease.environmentId!,
-      leaseId: input.lease.id, providerLeaseId: input.lease.providerLeaseId!, remoteCwd: remoteRoot } };
+    const authority: RemoteWorkspaceAuthority = { ...current, ...(recipeRestore ? { snapshotId: null } : {}), dirty: true,
+      location: { environmentId: input.lease.environmentId!, leaseId: input.lease.id,
+        providerLeaseId: input.lease.providerLeaseId!, remoteCwd: remoteRoot } };
     // Files published here equal the saved version only when this preparation
     // started from a clean saved version and added nothing to it. Later writes
     // (provisioning, runner commands, saves) leave their own durable records.
-    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null
+    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null && !recipeRestore
       && current.snapshotId === initial.snapshotId && recoveredFiles.length === 0
       && ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository))
       ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: authority.epoch, runId: input.runId, snapshotId: initial.snapshotId } : undefined;
@@ -883,9 +890,17 @@ export async function prepareRemoteWorkspace(input: {
       metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id, ...extraLeaseMetadata },
       updatedAt: new Date(),
     }).where(eq(environmentLeases.id, lease.id)).returning();
-    const recipe = eligible && checked && taskId && !current.location && !current.dirty && !current.snapshotId
-      && workspace.status === "active" && workspace.mode === "isolated_workspace" && !workspace.metadata?.[INITIAL_RECIPE]
+    const recipe = (eligible && checked && taskId && !current.location && !current.dirty && !current.snapshotId
+      && workspace.status === "active" && workspace.mode === "isolated_workspace" && !workspace.metadata?.[INITIAL_RECIPE])
+      || (recipeRestore && checked && taskId && workspace.status === "active" && workspace.mode === "isolated_workspace")
       ? newInitialRecipe(workspace, taskId, authority, checked, commands) : null;
+    if (recipeRestore && initial.snapshotId) {
+      await tx.update(executionWorkspaceSnapshots).set({ status: "superseded",
+        deleteAfter: new Date(Date.now() + 7 * 86400_000), updatedAt: new Date() }).where(and(
+        eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
+        eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+        eq(executionWorkspaceSnapshots.id, initial.snapshotId), eq(executionWorkspaceSnapshots.status, "committed")));
+    }
     const [savedWorkspace] = await tx.update(executionWorkspaces).set({ cwd: remoteRoot, providerRef: remoteRoot,
       metadata: { ...workspace.metadata, remoteWorkspace: authority, [UNCHANGED_BASELINE_KEY]: unchangedBaseline,
         ...(recipe ? { [INITIAL_RECIPE]: recipe } : {}),
@@ -931,7 +946,7 @@ export async function prepareRemoteWorkspace(input: {
     // originals. Per-run setup must instead see every checkout, at journal index 1.
     if (resumeSetup && !additions.length) throw new Error("remote_workspace_provision_unverified");
     if (!resumeSetup) await provision(additions.length ? [input.provisionCommand] : commands);
-    if (!initial.snapshotId) {
+    if (!initial.snapshotId || recipeRestore) {
       const pending = initialRecipe(prepared.workspace);
       const reprovisioned = commands.some(command => command?.trim());
       const mismatch = pending && reprovisioned
@@ -1114,6 +1129,118 @@ export async function committedRemoteWorkspaceFinalSave(db: Db, input: { company
     savedAt: row.snapshot.updatedAt.toISOString() };
 }
 
+/**
+ * A fresh task whose whole workspace is still the sealed recipe needs no archive or upload:
+ * the recipe is the restore point. Any extra file or moved/clean checkout falls back to the full save.
+ */
+async function publishRecipeRestorePoint(input: {
+  db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
+  assertOwned: () => Promise<void>; boundary: string; stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
+  projectWorkspaceId?: string | null;
+}, expected: RemoteWorkspaceAuthority, saveStarted: number) {
+  if (input.stoppedWriter || (input.boundary !== "final" && input.boundary !== "initial")) return null;
+  const [fresh] = await input.db.select().from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, input.workspace.id)));
+  const recipe = fresh ? initialRecipe(fresh) : null;
+  const current = readRemoteWorkspaceAuthority(fresh?.metadata);
+  if (!fresh || !recipe?.sealedAt || !recipe.admittedAt || recipe.publication || recipe.runId !== input.runId
+    || !recipe.operationId || !current || current.epoch !== expected.epoch || current.writerRunId !== input.runId
+    || current.snapshotId !== null || !recipeOwnsSource(recipe, current)) return null;
+  const operationId = recipe.operationId;
+  const [pending] = await input.db.select({ snapshot: executionWorkspaceSnapshots, operation: workspaceOperations })
+    .from(executionWorkspaceSnapshots)
+    .innerJoin(workspaceOperations, and(
+      eq(workspaceOperations.id, executionWorkspaceSnapshots.sourceOperationId),
+      eq(workspaceOperations.companyId, executionWorkspaceSnapshots.companyId),
+      eq(workspaceOperations.executionWorkspaceId, executionWorkspaceSnapshots.executionWorkspaceId)))
+    .where(and(
+      eq(executionWorkspaceSnapshots.companyId, input.workspace.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspace.id),
+      eq(executionWorkspaceSnapshots.sourceOperationId, operationId),
+      eq(executionWorkspaceSnapshots.status, "pending"),
+      eq(workspaceOperations.heartbeatRunId, input.runId),
+      eq(workspaceOperations.phase, INITIAL_RESERVATION),
+      eq(workspaceOperations.status, "succeeded")));
+  if (!pending || pending.operation.metadata?.epoch !== current.epoch) return null;
+  const target = requireRemoteWorkspaceTarget(input.target);
+  await input.assertOwned();
+  const mismatch = await recipeRestorePointMismatch(recipe, target, current.location!.remoteCwd, current.source,
+    input.projectWorkspaceId ?? null);
+  if (mismatch) return null;
+  await input.assertOwned();
+  const at = new Date();
+  const digest = createHash("sha256").update(JSON.stringify({ schema: RECIPE_RESTORE_POINT_SCHEMA,
+    repositories: recipe.repositories, provisions: recipe.provisions, seedId: recipe.seedId })).digest("hex");
+  return input.db.transaction(async tx => {
+    const issueId = await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, recipe.issueId);
+    const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
+    const latestAuthority = readRemoteWorkspaceAuthority(workspace.metadata);
+    const latestRecipe = initialRecipe(workspace);
+    await input.stoppedWriter?.assertBinding(tx as unknown as Db);
+    if (issueId !== recipe.issueId || !latestAuthority || latestAuthority.epoch !== expected.epoch
+      || latestAuthority.writerRunId !== input.runId || latestAuthority.snapshotId !== null
+      || !latestRecipe?.sealedAt || latestRecipe.publication || !recipeOwnsSource(latestRecipe, latestAuthority)
+      || latestRecipe.operationId !== operationId) throw new Error("remote_workspace_publication_fenced");
+    const [operation] = await tx.select().from(workspaceOperations).where(and(
+      eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+      eq(workspaceOperations.id, operationId))).for("update");
+    const [snapshot] = await tx.select().from(executionWorkspaceSnapshots).where(and(
+      eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+      eq(executionWorkspaceSnapshots.id, pending.snapshot.id))).for("update");
+    if (!operation || operation.phase !== INITIAL_RESERVATION || operation.status !== "succeeded"
+      || operation.heartbeatRunId !== input.runId || operation.issueId !== issueId
+      || !snapshot || snapshot.status !== "pending" || snapshot.sourceOperationId !== operation.id
+      || snapshot.objectKey !== null || snapshot.byteSize !== null || snapshot.key !== null) {
+      throw new Error("remote_workspace_publication_fenced");
+    }
+    const authority: RemoteWorkspaceAuthority = { ...latestAuthority, snapshotId: snapshot.id,
+      dirty: input.boundary !== "final", writerRunId: input.boundary !== "final" ? input.runId : null };
+    const restorePoint = { schema: RECIPE_RESTORE_POINT_SCHEMA, sourceOperationId: operation.id,
+      recipeEpoch: latestRecipe.epoch, recipeRunId: latestRecipe.runId, recordedAt: at.toISOString() };
+    const [committed] = await tx.update(executionWorkspaceSnapshots).set({ status: "committed", sha256: digest,
+      manifestDigest: digest, metadata: { ...(object(snapshot.metadata)), recipeRestorePoint: restorePoint },
+      updatedAt: at }).where(and(
+      eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+      eq(executionWorkspaceSnapshots.id, snapshot.id), eq(executionWorkspaceSnapshots.status, "pending"),
+      isNull(executionWorkspaceSnapshots.objectKey), isNull(executionWorkspaceSnapshots.byteSize),
+      isNull(executionWorkspaceSnapshots.key))).returning({ id: executionWorkspaceSnapshots.id });
+    if (!committed) throw new Error("remote_workspace_publication_fenced");
+    await tx.update(workspaceOperations).set({ phase: "remote_workspace_snapshot", status: "succeeded",
+      finishedAt: at, updatedAt: at, metadata: { ...(object(operation.metadata)), boundary: input.boundary,
+        epoch: latestAuthority.epoch, generation: snapshot.generation, parentSnapshotId: snapshot.parentSnapshotId,
+        initialStage: { ...(object(operation.metadata)), status: operation.status,
+          startedAt: operation.startedAt.toISOString() },
+        snapshotId: snapshot.id, sha256: digest, recipeRestorePoint: restorePoint,
+        saveTiming: saveTimingRecord({ startedAt: saveStarted }, "succeeded", at),
+        exportCleanup: { ...latestAuthority.location!, state: "cleaned" } } })
+      .where(eq(workspaceOperations.id, operation.id));
+    await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
+    if (input.boundary === "final") {
+      await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
+      await wakeWorkspaceBusyWaitersInTx(tx as unknown as Db, { companyId: workspace.companyId, runId: input.runId,
+        contextSnapshot: null, scheduledRetryReason: null, now: at });
+    }
+    const repositories = (latestAuthority.source.repositories ?? []).map(repository => {
+      const pin = latestRecipe.repositories.find(item => item.path === repository.relativePath && item.repositoryId === repository.id);
+      return pin ? { ...repository, pinnedCommit: pin.commit } : repository;
+    });
+    await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,
+      remoteWorkspaceSnapshotRepositories: { snapshotId: snapshot.id, repositories },
+      ...firstPublication(workspace, latestAuthority, snapshot.id, at, false, "recipe"),
+    }, updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));
+    await persistRunReference(tx, workspace.companyId, input.runId,
+      reference(workspace.id, authority, input.boundary === "final" ? "saved" : "prepared"));
+    await persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
+      action: "workspace.snapshot_recipe_restore_point", entityType: "execution_workspace", entityId: workspace.id,
+      runId: input.runId, details: { snapshotId: snapshot.id, generation: snapshot.generation,
+        epoch: latestAuthority.epoch, boundary: input.boundary } });
+    return { snapshotId: snapshot.id, generation: snapshot.generation, sha256: digest, savedAt: at.toISOString() };
+  });
+}
+
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
@@ -1140,6 +1267,9 @@ export async function saveRemoteWorkspace(input: {
     }
   }
   await input.assertOwned();
+  const restored = await publishRecipeRestorePoint({ ...input, boundary, projectWorkspaceId: input.workspace.projectWorkspaceId },
+    expected, saveStarted);
+  if (restored) return restored;
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
@@ -1481,6 +1611,202 @@ const SAVED_WORKSPACE_FILE_LIMITS: SavedWorkspaceFileLimits = {
 };
 let savedWorkspaceFileOpen = 0, savedWorkspaceFileReservedBytes = 0;
 
+/** Fork: count files in the private clone scratch without following links. */
+async function recipeScratchBytes(root: string): Promise<number> {
+  let total = 0;
+  const pending = [root];
+  while (pending.length) {
+    const directory = pending.pop()!;
+    let entries;
+    try { entries = await readdir(directory, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) pending.push(full);
+      else if (entry.isFile()) {
+        try { total += (await lstat(full)).size; } catch { /* The file was replaced while counting. */ }
+      }
+    }
+  }
+  return total;
+}
+
+function recipeTooLarge() {
+  return unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+}
+
+/** Fork: run one git step for a recipe clone and stop its whole process group when scratch grows past the bound. */
+function recipeGit(args: string[], options: { cwd: string; env: Record<string, string>; timeoutMs: number;
+  signal?: AbortSignal; scratchRoot: string; maxBytes: number }): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) { reject(options.signal.reason ?? new DOMException("Aborted", "AbortError")); return; }
+    const child = spawn("git", args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32" });
+    let stdout = "", stderr = "", settled = false, failure: Error | null = null, checking = false;
+    const kill = () => {
+      try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL"); else child.kill("SIGKILL"); }
+      catch { /* Already closed. */ }
+    };
+    const stop = (error: Error) => { if (settled || failure) return; failure = error; kill(); };
+    const abort = () => stop(new Error("remote_workspace_snapshot_unavailable"));
+    const timeout = setTimeout(() => stop(new Error("remote_workspace_snapshot_unavailable")), options.timeoutMs);
+    const monitor = setInterval(() => {
+      if (settled || failure || checking) return;
+      checking = true;
+      void recipeScratchBytes(options.scratchRoot).then(bytes => {
+        if (!settled && !failure && bytes > options.maxBytes) stop(recipeTooLarge());
+      }).catch(() => {}).finally(() => { checking = false; });
+    }, 10);
+    const finish = (error: Error | null, value?: { stdout: string; stderr: string }) => {
+      if (settled) return;
+      settled = true; clearTimeout(timeout); clearInterval(monitor);
+      options.signal?.removeEventListener("abort", abort);
+      if (error) reject(error); else resolve(value!);
+    };
+    options.signal?.addEventListener("abort", abort, { once: true });
+    child.stdout.on("data", chunk => { if (stdout.length < 65_536) stdout += String(chunk); });
+    child.stderr.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-8192); });
+    child.on("error", () => stop(new Error("remote_workspace_snapshot_unavailable")));
+    child.on("close", async code => {
+      if (settled) return;
+      clearInterval(monitor);
+      if (failure) { finish(failure); return; }
+      try { if (await recipeScratchBytes(options.scratchRoot) > options.maxBytes) { finish(recipeTooLarge()); return; } }
+      catch { /* Fall through to the command result. */ }
+      if (code === 0) finish(null, { stdout, stderr });
+      else { const error = new Error("remote_workspace_snapshot_unavailable") as Error & { recipeStderr?: string };
+        error.recipeStderr = stderr; finish(error); }
+    });
+  });
+}
+
+/** Fork: public recipe URLs are reduced to a credential-free https origin when sealed. */
+function recipeCloneUrl(value: string) {
+  let url: URL;
+  try { url = new URL(value); } catch {
+    throw unprocessable("Recipe repository URL must use https", { code: "remote_workspace_url_refused" });
+  }
+  if (url.protocol !== "https:" || !url.hostname || url.username || url.password || url.search || url.hash) {
+    throw unprocessable("Recipe repository URL must use https", { code: "remote_workspace_url_refused" });
+  }
+  return value;
+}
+
+function recipeCheckoutPath(value: string) {
+  if (value === ".") return "";
+  if (!value || value.length > 4096 || /[\\\u0000-\u001f\u007f]/.test(value) || value.startsWith("/")
+    || value.startsWith("~") || /^[a-z][a-z0-9+.-]*:/i.test(value)
+    || value.split("/").some(part => !part || part === "." || part === "..")) {
+    throw new Error("remote_workspace_snapshot_unavailable");
+  }
+  return value;
+}
+
+function recipeGitEnv(root: string, repoUrl: string, authHeader?: string): Record<string, string> {
+  const config: Array<[string, string]> = [
+    ["http.followRedirects", "false"],
+    ["protocol.allow", "never"],
+    ["protocol.https.allow", "always"],
+    ["credential.helper", ""],
+  ];
+  if (authHeader) config.push([`http.${new URL(repoUrl).origin}/.extraHeader`, authHeader]);
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "", HOME: root, LANG: "C", LC_ALL: "C",
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+    GIT_ALLOW_PROTOCOL: "https", GIT_OPTIONAL_LOCKS: "0",
+    GIT_CONFIG_COUNT: String(config.length),
+  };
+  config.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
+  if (process.env.GIT_SSL_CAINFO) env.GIT_SSL_CAINFO = process.env.GIT_SSL_CAINFO;
+  return env;
+}
+
+/** Fork: take the repository-aware managed GitHub read grant for one private recipe repository. */
+async function recipeGitHubToken(db: Db, recipe: InitialRecipe, repoUrl: string, signal?: AbortSignal): Promise<string | undefined> {
+  if (!isGitHubHttpsRemoteUrl(repoUrl)) return undefined;
+  const repository = gitHubRepositoryHint(repoUrl);
+  const [run] = await db.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, recipe.companyId), eq(heartbeatRuns.id, recipe.runId))).limit(1);
+  let agentId: string | null = run?.agentId ?? null;
+  let responsibleUserId = run?.responsibleUserId === "local-board" ? null : run?.responsibleUserId ?? null;
+  if (!run) {
+    const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId, responsibleUserId: issues.responsibleUserId })
+      .from(issues).where(and(eq(issues.companyId, recipe.companyId), eq(issues.id, recipe.issueId))).limit(1);
+    agentId = issue?.assigneeAgentId ?? null;
+    responsibleUserId = issue?.responsibleUserId === "local-board" ? null : issue?.responsibleUserId ?? null;
+  }
+  signal?.throwIfAborted();
+  const managed = await resolveManagedGitHubCredential(db, secretService(db), recipe.companyId, {
+    issueId: recipe.issueId, heartbeatRunId: recipe.runId, agentId, responsibleUserId,
+    ...(repository ? { repository } : {}),
+  }).catch(() => null);
+  if (managed?.configured) return managed.credential?.token || undefined;
+  const legacy = await resolveGitHubApiCredential(db, recipe.companyId).catch(() => null);
+  return legacy?.source === "company_secret" ? legacy.token : undefined;
+}
+
+function recipeGitHubAccessError(pin: { path: string; url: string }) {
+  const repository = gitHubRepositoryHint(pin.url) ?? pin.url;
+  return unprocessable(`Repository ${repository} at ${pin.path} needs GitHub access to open this saved version`,
+    { code: "github_access_required" });
+}
+
+function recipeGitAuthFailure(error: unknown) {
+  const stderr = typeof (error as { recipeStderr?: unknown })?.recipeStderr === "string"
+    ? (error as { recipeStderr: string }).recipeStderr : "";
+  return /authentication failed|could not read username|could not read password|repository not found|permission denied|not accessible|HTTP 40[13]|returned error: 40[13]/i.test(stderr);
+}
+
+/** Fork: fetch only each pinned commit over https, with the token kept out of argv and the URL. */
+async function checkoutRecipeRestorePoint(db: Db, recipe: InitialRecipe, scratch: string, root: string,
+  maxBytes: number, signal?: AbortSignal) {
+  const pins = recipe.repositories.map(pin => ({ ...pin, relative: recipeCheckoutPath(pin.path),
+    url: recipeCloneUrl(pin.repoUrl) }));
+  if (new Set(pins.map(pin => pin.path)).size !== pins.length) throw new Error("remote_workspace_snapshot_unavailable");
+  pins.sort((a, b) => (a.relative === "" ? -1 : b.relative === "" ? 1 : a.relative.localeCompare(b.relative)));
+  await mkdir(root, { recursive: true });
+  const tokens = new Map<string, string | undefined>();
+  for (const pin of pins) {
+    signal?.throwIfAborted();
+    const target = pin.relative ? path.join(root, ...pin.relative.split("/")) : root;
+    const within = path.relative(root, target);
+    if (within.startsWith("..") || path.isAbsolute(within)) throw new Error("remote_workspace_snapshot_unavailable");
+    await mkdir(path.dirname(target), { recursive: true });
+    if (pin.branch !== null && (!pin.branch || pin.branch.startsWith("-") || /[\\\u0000-\u001f\u007f]/.test(pin.branch))) {
+      throw new Error("remote_workspace_snapshot_unavailable");
+    }
+    const github = isGitHubHttpsRemoteUrl(pin.url);
+    let token: string | undefined;
+    if (github) {
+      const hint = gitHubRepositoryHint(pin.url) ?? pin.url;
+      if (!tokens.has(hint)) tokens.set(hint, await recipeGitHubToken(db, recipe, pin.url, signal));
+      token = tokens.get(hint);
+    }
+    const authHeader = token
+      ? `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` : undefined;
+    const env = recipeGitEnv(root, pin.url, authHeader);
+    const options = { cwd: root, env, signal, scratchRoot: scratch, maxBytes };
+    try {
+      await recipeGit(["init", "--quiet", target], { ...options, timeoutMs: 30_000 });
+      await recipeGit(["-C", target, "remote", "add", "origin", pin.url], { ...options, timeoutMs: 30_000 });
+      await recipeGit(["-C", target, "fetch", "--depth", "1", "origin", pin.commit], { ...options, timeoutMs: 120_000 });
+      const checkout = pin.branch !== null
+        ? ["-C", target, "checkout", "--quiet", "-B", pin.branch, pin.commit]
+        : ["-C", target, "checkout", "--quiet", "--detach", pin.commit];
+      await recipeGit(checkout, { ...options, timeoutMs: 60_000 });
+      const { stdout } = await recipeGit(["-C", target, "rev-parse", "HEAD"], { ...options, timeoutMs: 30_000 });
+      if (stdout.trim() !== pin.commit) throw new Error("remote_workspace_snapshot_unavailable");
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      if (github && recipeGitAuthFailure(error)) throw recipeGitHubAccessError(pin);
+      throw new Error("remote_workspace_snapshot_unavailable");
+    }
+  }
+}
+
 export function createSavedWorkspaceLoader(db: Db, storage: StorageService = getStorageService(), options: {
   limits?: Partial<SavedWorkspaceFileLimits>; availableBytes?: () => Promise<bigint>;
 } = {}) {
@@ -1498,14 +1824,38 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     const [row] = await db.select().from(executionWorkspaceSnapshots).where(and(eq(executionWorkspaceSnapshots.companyId, input.companyId),
       eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspaceId), eq(executionWorkspaceSnapshots.id, input.snapshotId),
       eq(executionWorkspaceSnapshots.status, "committed")));
-    const saved = row ? await getWorkspaceSnapshot(db, input) : null;
     input.signal?.throwIfAborted();
-    if (!saved) throw new Error("remote_workspace_snapshot_unavailable");
-    if (saved.byteSize > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+    if (!row) throw new Error("remote_workspace_snapshot_unavailable");
+    const marker = object(row.metadata?.recipeRestorePoint);
+    let recipe: InitialRecipe | null = null;
+    if (row.objectKey === null && row.byteSize === null && row.key === null && row.sha256 !== null
+        && row.manifestDigest === row.sha256 && marker.schema === RECIPE_RESTORE_POINT_SCHEMA) {
+      const [workspace] = await db.select({ companyId: executionWorkspaces.companyId, id: executionWorkspaces.id,
+        metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId))).limit(1);
+      input.signal?.throwIfAborted();
+      let current: InitialRecipe | null = null;
+      try { current = workspace ? initialRecipe(workspace) : null; } catch { current = null; }
+      const digest = current && createHash("sha256").update(JSON.stringify({ schema: RECIPE_RESTORE_POINT_SCHEMA,
+        repositories: current.repositories, provisions: current.provisions, seedId: current.seedId })).digest("hex");
+      if (current && isRecipeRestorePoint(current, input.snapshotId) && digest === row.sha256
+          && marker.sourceOperationId === current.operationId && marker.recipeEpoch === current.epoch
+          && marker.recipeRunId === current.runId) recipe = current;
+    }
+    const saved = recipe ? null : await getWorkspaceSnapshot(db, input);
+    input.signal?.throwIfAborted();
+    if (!saved && !recipe) throw new Error("remote_workspace_snapshot_unavailable");
+    if (saved && saved.byteSize > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+    // Fork: reserve maxArchiveBytes for a recipe clone too, and stop it at the same bound.
     // Decryption can hold ciphertext, plaintext, and its atomic publication at
     // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = 3 * saved.byteSize + limits.maxEntries * 16 * 1024;
-    if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
+    const reservation = saved ? 3 * saved.byteSize + limits.maxEntries * 16 * 1024
+      : recipe ? limits.maxArchiveBytes : 0;
+    if (savedWorkspaceFileOpen >= limits.maxOpen) {
+      throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
+    }
+    if (reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
+      if (recipe) throw recipeTooLarge();
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }
     savedWorkspaceFileOpen++; savedWorkspaceFileReservedBytes += reservation;
@@ -1527,11 +1877,16 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
       }
       input.signal?.throwIfAborted();
       scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-files-"));
-      const archive = path.join(scratch, "archive.pcws"), root = path.join(scratch, "files");
-      await loadWorkspaceSnapshotArchive({ storage, reference: saved, targetPath: archive, signal: input.signal, temporaryParent: scratch });
-      await restoreRemoteWorkspaceArchive({ archivePath: archive, targetDir: root, expectedManifestDigest: saved.manifestDigest,
+      const root = path.join(scratch, "files");
+      if (recipe) {
+        await checkoutRecipeRestorePoint(db, recipe, scratch, root, limits.maxArchiveBytes, input.signal);
+        return { root, savedAt: row.updatedAt.toISOString(), cleanup };
+      }
+      const archive = path.join(scratch, "archive.pcws");
+      await loadWorkspaceSnapshotArchive({ storage, reference: saved!, targetPath: archive, signal: input.signal, temporaryParent: scratch });
+      await restoreRemoteWorkspaceArchive({ archivePath: archive, targetDir: root, expectedManifestDigest: saved!.manifestDigest,
         signal: input.signal, maxEntries: limits.maxEntries, maxManifestBytes: limits.maxManifestBytes });
-      return { root, savedAt: row!.updatedAt.toISOString(), cleanup };
+      return { root, savedAt: row.updatedAt.toISOString(), cleanup };
     } catch (error) {
       try { await cleanup(); } catch {
         logger.warn({ workspaceId: input.workspaceId }, "Failed to remove saved workspace extraction; capacity remains reserved");
