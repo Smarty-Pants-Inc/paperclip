@@ -102,15 +102,14 @@ function assertConfigurationFields(data: AgentConfigurationPatch) {
 
 /**
  * A person's primary agent keeps its name once it is live: the check runs under the agent row lock taken above
- * (choosing a primary takes the same lock), so no rename can slip past a concurrent choice. Only an instance admin,
- * taken from the authenticated request, may rename one. A hire still waiting for approval, or still in setup, has
- * no live name yet.
+ * (choosing a primary takes the same lock), so no rename can slip past a concurrent choice. Signed-in admins
+ * are subject to the same check. A hire waiting for approval or still in setup has no live name yet.
  */
 async function assertPrimaryNameKept(tx: Db, current: typeof agents.$inferSelect, nextName: string | undefined) {
   if (typeof nextName !== "string" || nextName === current.name) return;
   if (!agentNameIsLive(current)) return;
   const authority = currentNameAuthority();
   if (authority.anyPrimary) return;
-  // A person who named the agent may do so only while nobody else holds it as their primary (checked under this lock).
+  // An owner exception (local board or onboarding) never overrides another active owner's choice.
   if (await agentHasActivePrimaryOwner(tx, current.companyId, current.id, authority.ownerUserId ?? undefined)) throw forbidden("This Smarty's name is fixed.");
 }

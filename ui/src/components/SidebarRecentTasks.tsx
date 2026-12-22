@@ -1,3 +1,4 @@
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Archive, MoreHorizontal, Pencil, RefreshCw } from "lucide-react";
@@ -75,6 +76,19 @@ function errorMessage(error: unknown, fallback: string) {
 }
 
 export function SidebarRecentTasks({
+  companyId,
+  liveIssueIds,
+}: {
+  companyId: string | null | undefined;
+  liveIssueIds: ReadonlySet<string>;
+}) {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-recent-tasks");
+  if (holdSavedPaint) return null;
+  return <SidebarRecentTasksContent companyId={companyId} liveIssueIds={liveIssueIds} />;
+}
+
+function SidebarRecentTasksContent({
   companyId,
   liveIssueIds,
 }: {

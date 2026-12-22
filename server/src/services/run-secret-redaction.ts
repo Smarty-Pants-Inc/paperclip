@@ -8,6 +8,7 @@ import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { secretOutputForms } from "./agent-identity-redaction.js";
 import { readRunFailureCause, withoutSqlStatementText } from "@paperclipai/shared";
+import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 
 /**
  * A run row's `error` without SQL statement text. Rows saved before run errors
@@ -291,9 +292,14 @@ async function scrubRunTaskTitles(
   // update is atomic on the row and takes no run lock, so it cannot deadlock
   // with title writers that lock the task before its run.
   for (const value of [...values].filter(Boolean).sort((left, right) => right.length - left.length)) {
-    await db.update(issues)
-      .set({ title: sql`replace(${issues.title}, ${value}, ${REDACTED_EVENT_VALUE})`, updatedAt: new Date() })
-      .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds), sql`strpos(${issues.title}, ${value}) > 0`));
+    // Fork: the title that held the secret is withdrawn with it, in the same transaction.
+    await db.transaction(async (tx) => {
+      const scrubbed = await tx.update(issues)
+        .set({ title: sql`replace(${issues.title}, ${value}, ${REDACTED_EVENT_VALUE})`, updatedAt: new Date() })
+        .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds), sql`strpos(${issues.title}, ${value}) > 0`))
+        .returning({ id: issues.id });
+      await recordTaskContentWithdrawn(tx, { companyId, issueIds: scrubbed.map((row) => row.id) });
+    });
   }
 }
 

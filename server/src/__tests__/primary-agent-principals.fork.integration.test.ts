@@ -75,7 +75,7 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     expect(JSON.stringify(listed.body)).not.toContain(setupMade.id);
   });
 
-  it("refuses a rename of a primary agent for its owner and for another member, allows an instance admin, and leaves a non-primary agent alone", async () => {
+  it("refuses a rename of a primary agent for its owner, for another member and for an instance admin, and leaves a non-primary agent alone", async () => {
     const c = await company(["owner-o", "member-m"]);
     await person("owner-o", "Olive Owner"); await person("member-m", "Max Member");
     const primary = await hire(c, "Olive's main agent", "owner-o");
@@ -90,10 +90,11 @@ if (!support.supported) console.warn(`Primary agent principals tests unavailable
     expect(await nameOf(primary.id)).toBe("Olive's main agent");
     // The same value is not a rename.
     expect((await patch(actor(c, "owner-o"), primary.id, "Olive's main agent")).status).toBe(200);
-    // An instance admin may.
+    // An instance admin is refused too: the name is fixed for everyone.
     const admin = await patch(actor(c, "root-r", { isInstanceAdmin: true, memberships: [] }), primary.id, "Renamed by admin");
-    expect(admin.status, JSON.stringify(admin.body)).toBe(200);
-    expect(await nameOf(primary.id)).toBe("Renamed by admin");
+    expect(admin.status, JSON.stringify(admin.body)).toBe(403);
+    expect(JSON.stringify(admin.body)).toContain("name is fixed");
+    expect(await nameOf(primary.id)).toBe("Olive's main agent");
     // An agent nobody has as primary is renamed as before.
     expect((await patch(actor(c, "member-m"), other.id, "Side agent 2")).status).toBe(200);
     expect(await nameOf(other.id)).toBe("Side agent 2");
