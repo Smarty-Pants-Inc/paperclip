@@ -806,6 +806,8 @@ export async function loadNativeUnclaimedBootstrapCheckpoint(
 export async function nativeRunnerNeverAuthenticated(
   db: Pick<Db, "select">, binding: Binding,
   identity: Pick<DurableRecoveryIdentity, "runId" | "normalizedSessionId" | "runnerInstanceId">,
+  // Fork: a retired attachment has no prepare/open pair.
+  opening: "prepare" | "attach" = "prepare",
 ): Promise<boolean> {
   try {
     if (binding.runId !== identity.runId) return false;
@@ -813,12 +815,12 @@ export async function nativeRunnerNeverAuthenticated(
       eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
       eq(nativeRunnerCheckpoints.runId, binding.runId))).limit(MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 4);
     const extraParts = rows.some(row => row.part === "run-attach-template") ? 1 : 0;
-    if (rows.length < 4 + extraParts || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2 + extraParts
+    if (rows.length < (opening === "attach" ? 3 : 4) + extraParts || rows.length > MAX_BOOTSTRAP_CHECKPOINT_COMMANDS + 2 + extraParts
       || rows.reduce((bytes, row) => bytes + Buffer.byteLength(JSON.stringify(row.material)), 0)
         > 2 * NATIVE_CHECKPOINT_INSPECTION_TOTAL_MAX_BYTES) return false;
     const cipher = createLocalEncryptedCipher("read");
     const records = await decryptNativeRunnerCheckpointParts(cipher, binding, rows);
-    return inspectUnauthenticatedBootstrapCheckpoint(records, identity);
+    return inspectUnauthenticatedBootstrapCheckpoint(records, identity, opening);
   } catch { return false; }
 }
 

@@ -25,6 +25,8 @@ export interface AgentActionAuditFilters {
   cursor?: string;
   limit: number;
   dashboardUserId?: string | null;
+  /** Fork: a key or an assistant connection of that person asks: their link thread stays out. */
+  actsForPerson?: boolean;
 }
 
 type CursorValue = { createdAt: string; id: string };
@@ -122,7 +124,7 @@ export function agentActionAuditService(db: Db) {
       const cursor = decodeCursor(filters.cursor);
       if (filters.cursor && !cursor) throw badRequest("Invalid audit cursor");
       const conditions = [eq(activityLog.companyId, filters.companyId),
-        dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId),
+        dashboardActivityCondition(filters.dashboardUserId), dashboardAuditConversationCondition(filters.dashboardUserId, { actsForPerson: filters.actsForPerson }),
         // Connection content deletion case rows (content-deletion-case.ts) carry a connection's full id and its case
         // task; like case rows, they are not company activity.
         sql<boolean>`${activityLog.entityType} not in ('case', 'connection_content_deletion_case')`];
