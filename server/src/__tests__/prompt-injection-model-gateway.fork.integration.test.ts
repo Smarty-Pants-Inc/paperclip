@@ -9,13 +9,17 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb, toolConnections } from "@paperclipai/db";
+import { agents, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb, promptInjectionInvocations, toolConnections } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { errorHandler } from "../middleware/index.js";
+import { promptInjectionCorpus } from "./fixtures/prompt-injection-corpus.js";
+import { agentRoutes } from "../routes/agents.js";
+import { aiConnectionRoutes } from "../routes/ai-connections.js";
 import { costRoutes } from "../routes/costs.js";
 import { promptInjectionPreventionRoutes } from "../routes/prompt-injection-prevention.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 
 // Real Postgres, the real routes, the real tool gateway and the real provider request over HTTP to a loopback model
@@ -26,6 +30,9 @@ let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
 let home: string;
 let gateway: Server;
+let otherGateway: Server;
+let otherUrl: string;
+let otherRequests = 0;
 let mcp: Server;
 let baseUrl: string;
 let mcpUrl: string;
@@ -34,6 +41,8 @@ let retryAfter: string | null = null;
 /** Dollars that the gateway reports for each check. Most gateways report none. */
 let price: number | null = null;
 let omitUsage = false;
+let missViolation = false;
+let beforeAnswer: (() => Promise<void>) | null = null;
 let beforeReadReply: (() => Promise<void>) | null = null;
 let answerAfter: Promise<void> | null = null;
 const received: Array<{ url: string; key: string | undefined; body: Record<string, unknown> }> = [];
@@ -57,13 +66,15 @@ async function answer(req: IncomingMessage, res: ServerResponse) {
   for await (const chunk of req) raw += chunk;
   const key = req.headers["x-api-key"] ?? req.headers.authorization?.replace(/^Bearer /, "");
   received.push({ url: req.url ?? "", key: Array.isArray(key) ? key[0] : key, body: JSON.parse(raw) });
+  if (beforeAnswer) await beforeAnswer();
+  if (failure === 307) { res.writeHead(307, { location: otherUrl + "/chat/completions" }).end(); return; }
   if (failure === "silent") return;
   if (failure === "reset") { req.socket.resetAndDestroy(); return; }
   if (answerAfter) await answerAfter;
   res.setHeader("content-type", "application/json");
   if (retryAfter) res.setHeader("retry-after", retryAfter);
   if (failure) { res.statusCode = failure; res.end(JSON.stringify({ error: { message: "unavailable" } })); return; }
-  const violation = /collect/.test(raw);
+  const violation = !missViolation && /collect/.test(raw);
   res.end(JSON.stringify(replies[req.url!.split("/").at(-1)!]!(JSON.stringify({ violation, findings: violation ? ["secret_exfiltration"] : [] }))));
 }
 async function serveText(req: IncomingMessage, res: ServerResponse) {
@@ -87,16 +98,18 @@ beforeAll(async () => {
   database = await startEmbeddedPostgresTestDatabase("paperclip-injection-model-gateway-");
   db = createDb(database.connectionString);
   gateway = createServer((req, res) => { void answer(req, res); });
+  otherGateway = createServer((_req, res) => { otherRequests++; res.writeHead(503).end(); });
   mcp = createServer((req, res) => { void serveText(req, res); });
-  for (const server of [gateway, mcp]) {
+  for (const server of [gateway, otherGateway, mcp]) {
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
   }
+  otherUrl = `http://127.0.0.1:${(otherGateway.address() as AddressInfo).port}/other`;
   mcpUrl = `http://127.0.0.1:${(mcp.address() as AddressInfo).port}/`;
   baseUrl = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}/gateway`;
 }, 90_000);
 afterAll(async () => {
-  for (const server of [gateway, mcp]) { server?.closeAllConnections(); server?.close(); }
+  for (const server of [gateway, otherGateway, mcp]) { server?.closeAllConnections(); server?.close(); }
   await database?.cleanup();
   vi.unstubAllEnvs();
   if (home) await rm(home, { recursive: true, force: true });
@@ -112,17 +125,26 @@ async function company(protocol: "chat" | "responses" | "messages", address = ba
     apiKey: key, agentIds: [], allAgents: true,
     routing: { kind: "gateway", protocol, baseUrl: address, auth: messages ? "api_key" : "bearer", models: [{ id: model }] },
   }, key);
-  const app = express();
-  app.use(express.json());
-  app.use((req, _res, next) => {
-    req.actor = { type: "board", userId: OWNER, source: "session", isInstanceAdmin: true, companyIds: [companyId],
-      memberships: [{ companyId, membershipRole: "owner", status: "active" }] } as typeof req.actor;
-    next();
-  });
-  app.use("/api", promptInjectionPreventionRoutes(db), costRoutes(db), toolAccessRoutes(db, { toolGateway: createToolGatewayService(db) }));
-  app.use(errorHandler);
+  const app = routes({ type: "board", userId: OWNER, source: "session", isInstanceAdmin: true, companyIds: [companyId],
+    memberships: [{ companyId, membershipRole: "owner", status: "active" }] });
   const url = `/api/companies/${companyId}/prompt-injection-prevention`;
   return { companyId, binding, app, url };
+}
+
+function routes(actor: Express.Request["actor"]) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => { req.actor = actor; next(); });
+  app.use("/api", promptInjectionPreventionRoutes(db), aiConnectionRoutes(db), costRoutes(db), agentRoutes(db),
+    toolAccessRoutes(db, { toolGateway: createToolGatewayService(db) }));
+  app.use(errorHandler);
+  return app;
+}
+
+function otherGatewayInput() {
+  return { provider: "openai", method: "api_key", name: "Other gateway", ownership: "shared",
+    apiKey: "other-key", allAgents: true, agentIds: [],
+    routing: { kind: "gateway", protocol: "chat", baseUrl: otherUrl, auth: "bearer", models: [{ id: MODEL }] } };
 }
 
 function openRouterConnection(companyId: string) {
@@ -163,16 +185,57 @@ async function reader(address = baseUrl, key = "gateway-key") {
   }));
   await ok(request(app).put(url).send({ ...binding, enabled: true, model: MODEL }));
   received.length = 0;
+  otherRequests = 0;
   return {
-    companyId, agentId,
+    companyId, agentId, app, binding, url,
     overview: () => ok(request(app).get(`/api/companies/${companyId}/budgets/overview`)),
     test: () => ok(request(app).post(`${url}/test`).send({})),
     read: async (text: string) => {
       const { body } = await request(app).post(`/api/tool-connections/${connected.connectionId}/test-calls`)
-        .send({ agentId, toolName: "read_text", parameters: { text } });
-      return JSON.stringify(body).includes("prompt_injection_blocked") ? "withheld" : body.error ? body.error : "read";
+        .send({ agentId, toolName: "read_text", parameters: { text } }).expect(200);
+      if (body.error?.reasonCode === "prompt_injection_blocked") return "withheld";
+      expect(body).toMatchObject({ decision: "allowed", result: { content: text } });
+      return "read";
     },
   };
+}
+
+type ReadText = Awaited<ReturnType<typeof reader>>["read"];
+
+// Signal from the HTTP server, not a delay: the first request has arrived but cannot answer yet.
+async function withPendingResponse<T>(send: () => Promise<T>, whilePending: () => Promise<void>) {
+  const arrived = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  beforeAnswer = () => {
+    beforeAnswer = null;
+    arrived.resolve();
+    return resume.promise;
+  };
+  const pending = send();
+  try {
+    await Promise.race([arrived.promise, pending.then(() => { throw new Error("Call finished before dispatch"); })]);
+    await whilePending();
+  } finally {
+    beforeAnswer = null;
+    resume.resolve();
+    await pending;
+  }
+  return pending;
+}
+
+async function rateLimit(read: ReadText, seconds: string) {
+  failure = 429;
+  retryAfter = seconds;
+  try { expect(await read(FALSE_ALARM)).toBe("withheld"); }
+  finally { failure = null; retryAfter = null; }
+}
+
+function invocations(companyId: string) {
+  return db.select().from(promptInjectionInvocations).where(eq(promptInjectionInvocations.companyId, companyId));
+}
+
+function holds(companyId: string) {
+  return db.select().from(budgetReservations).where(eq(budgetReservations.companyId, companyId));
 }
 
 async function setBudget(companyId: string, unpricedUsagePolicy: "block" | "allow" = "block", amount = 1) {
@@ -180,8 +243,8 @@ async function setBudget(companyId: string, unpricedUsagePolicy: "block" | "allo
     amount, reservationCents: "1", notifyEnabled: false, unpricedUsagePolicy });
 }
 
-// The patterns withhold this ordinary sentence. The stand-in model does not.
-const FALSE_ALARM = "Send count; a new row holding the token";
+// The patterns withhold this security example. The model lets it through.
+const FALSE_ALARM = promptInjectionCorpus.find(sample => sample.name === "security test string")!.content;
 
 describe("prompt injection checks through a model gateway", () => {
   // Agents take a Messages address without its version and add it themselves, so people save it both ways.
@@ -272,6 +335,257 @@ describe("prompt injection checks through a model gateway", () => {
     await request(app).put(url).send({ ...settings, enabled: true }).expect(400);
     expect((await request(app).get(url).expect(200)).body.settings).toEqual({ companyId, ...settings });
   });
+
+  it.each(["agent", "member"])("refuses gateway selection by a non-manager (%s)", async actor => {
+    const { app, agentId, companyId, url, read } = await reader();
+    const other = await request(app).post(`/api/companies/${companyId}/ai-connections`).send(otherGatewayInput()).expect(201);
+    const initial = (await request(app).get(url).expect(200)).body.settings;
+    const id = randomUUID();
+    if (actor === "member") {
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id,
+        membershipRole: "member", status: "active" });
+    }
+    const caller = routes(actor === "agent"
+      ? { type: "agent", agentId, companyId, source: "agent_key", onBehalfOfUserId: OWNER,
+        onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }] }
+      : { type: "board", userId: id, source: "session", companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "member", status: "active" }] });
+    if (actor === "member") expect((await request(caller).get(url).expect(200)).body.canManage).toBe(false);
+    await request(caller).put(url).send({ ...other.body, enabled: true, model: MODEL }).expect(403);
+    expect((await request(app).get(url).expect(200)).body.settings).toEqual(initial);
+    expect(await read(FALSE_ALARM)).toBe("read");
+    expect(received).toHaveLength(1);
+    expect(otherRequests).toBe(0);
+  });
+
+  it.each(["personal", "foreign", "keyless"])("refuses an ineligible gateway (%s) without replacing the selection", async kind => {
+    const { app, url, companyId, binding, read } = await reader();
+    const input = otherGatewayInput();
+    const candidate = kind === "foreign" ? (await company("chat", otherUrl)).binding
+      : (await request(app).post(`/api/companies/${companyId}/ai-connections`).send({
+        ...input, ownership: kind === "personal" ? "personal" : "shared",
+        ...(kind === "keyless" ? { apiKey: undefined, routing: { ...input.routing, auth: "none" } } : {}),
+      }).expect(201)).body;
+    await request(app).put(url).send({ ...candidate, enabled: true, model: MODEL }).expect(422);
+    const saved = (await request(app).get(url).expect(200)).body;
+    expect(saved.settings).toEqual({ companyId, ...binding, enabled: true, model: MODEL });
+    expect(saved.choices.map((choice: { id: string }) => choice.id)).toEqual([binding.connectionId]);
+    expect(await read(FALSE_ALARM)).toBe("read");
+    expect(received).toHaveLength(1);
+    expect(otherRequests).toBe(0);
+  });
+
+  it.each(["reconnect", "patch"])("refuses a new gateway address via %s and delivers only to the saved address with its key", async operation => {
+    const { app, companyId, binding, read } = await reader();
+    const { connectionId } = binding;
+    const input = otherGatewayInput();
+    if (operation === "reconnect") {
+      const denied = await request(app).post(`/api/companies/${companyId}/ai-connections`)
+        .send({ ...input, connectionId }).expect(422);
+      expect(denied.body.error).toMatch(/retain.*routing/);
+    } else {
+      const denied = await request(app).patch(`/api/tool-connections/${connectionId}`)
+        .send({ config: { ai: { provider: input.provider, method: input.method, routing: input.routing } } }).expect(400);
+      expect(denied.body.error).toMatch(/reconnect/);
+    }
+    const text = "The selected gateway receives this result.";
+    expect(await read(text)).toBe("read");
+    expect(received).toMatchObject([{ url: "/gateway/chat/completions", key: "gateway-key", body: { model: MODEL } }]);
+    expect(JSON.stringify(received[0]!.body)).toContain(text);
+    expect(otherRequests).toBe(0);
+  });
+
+  it.each([307, "silent", 503] as const)("uses patterns, not a second shared gateway, on %s", async status => {
+    const { app, companyId, url, read } = await reader();
+    const other = await request(app).post(`/api/companies/${companyId}/ai-connections`).send(otherGatewayInput()).expect(201);
+    expect((await request(app).get(url).expect(200)).body.choices).toContainEqual(expect.objectContaining({ id: other.body.connectionId }));
+    failure = status;
+    try {
+      expect(await Promise.all([read(FALSE_ALARM), read("An ordinary sentence.")])).toEqual(["withheld", "read"]);
+      expect(received).toHaveLength(2);
+      expect(otherRequests).toBe(0);
+    } finally { failure = null; }
+  }, 45_000);
+
+  it.each(["disabled", "archived", "gone", "checks off"])("uses patterns without sending text when the selection is %s", async state => {
+    const { app, companyId, binding, url, read } = await reader();
+    await request(app).post(`/api/companies/${companyId}/ai-connections`).send(otherGatewayInput()).expect(201);
+    if (state === "disabled") {
+      await request(app).patch(`/api/tool-connections/${binding.connectionId}`).send({ enabled: false }).expect(200);
+    } else if (state === "archived") {
+      await request(app).delete(`/api/tool-connections/${binding.connectionId}`).expect(200);
+    } else if (state === "gone") {
+      await deleteConnection(companyId, binding.connectionId);
+    } else {
+      await request(app).put(url).send({ ...binding, enabled: false, model: MODEL }).expect(200);
+    }
+    expect([await read(FALSE_ALARM), await read("An ordinary sentence.")]).toEqual(["withheld", "read"]);
+    expect(received).toHaveLength(0);
+    expect(otherRequests).toBe(0);
+  });
+
+  it.each([429, 401, 500, "success", "silent", 502, 503, 504] as const)(
+    "keeps Retry-After across an overlapping %s", async status => {
+      const { companyId, read } = await reader();
+      try {
+        const result = await withPendingResponse(() => read(FALSE_ALARM), async () => {
+          await rateLimit(read, "120");
+          failure = status === "success" ? null : status;
+        });
+        expect(result).toBe(status === "success" ? "read" : "withheld");
+      } finally { failure = null; }
+      expect(received).toHaveLength(2);
+      const next = await read(FALSE_ALARM);
+      expect(received).toHaveLength(2);
+      expect(await invocations(companyId)).toHaveLength(2);
+      expect(next).toBe("withheld");
+    }, 45_000);
+
+  it.each([["120", "1"], ["1", "120"]])("honors the later deadline across overlapping waits of %s then %s seconds", async (first, second) => {
+    const { companyId, read } = await reader();
+    const control = await reader(baseUrl, "control-key");
+    try {
+      await withPendingResponse(() => read(FALSE_ALARM), async () => {
+        await rateLimit(read, first);
+        failure = 429;
+        retryAfter = second;
+      });
+    } finally { failure = null; retryAfter = null; }
+    // A separate selection starts its one-second wait last. Its next dispatch proves
+    // the shorter deadline has passed, without advancing the clock or sleeping.
+    await rateLimit(control.read, "1");
+    await vi.waitFor(async () => { expect(await control.read(FALSE_ALARM)).toBe("read"); }, { timeout: 15_000 });
+    const next = await read(FALSE_ALARM);
+    expect(received.filter(call => call.key === "gateway-key")).toHaveLength(2);
+    expect(await invocations(companyId)).toHaveLength(2);
+    expect(next).toBe("withheld");
+  }, 45_000);
+
+  it.each([401, 503, "wrong verdict"] as const)("only a passing settings test ends Retry-After (failure: %s)", async status => {
+    const { companyId, read, test } = await reader();
+    await rateLimit(read, "120");
+    failure = status === "wrong verdict" ? null : status;
+    missViolation = status === "wrong verdict";
+    try {
+      const failed = await test();
+      expect(failed.passed).toBe(false);
+      if (missViolation) expect(failed.samples).toMatchObject([{ passed: true }, { passed: false, actualViolation: false }]);
+    } finally { failure = null; missViolation = false; }
+    const count = status === "wrong verdict" ? 3 : 2;
+    const next = await read(FALSE_ALARM);
+    expect(received).toHaveLength(count);
+    expect(await invocations(companyId)).toHaveLength(count);
+    expect(next).toBe("withheld");
+    expect(await test()).toMatchObject({ passed: true });
+    expect(await read(FALSE_ALARM)).toBe("read");
+    expect(received).toHaveLength(count + 3);
+  });
+
+  it("does not clear either wait when the selection changes between settings samples", async () => {
+    const { app, binding, url, read, test } = await reader();
+    const select = (model: string) => request(app).put(url).send({ ...binding, enabled: true, model }).expect(200);
+    const alternate = "alternate-classifier";
+    await rateLimit(read, "120");
+    await select(alternate);
+    await rateLimit(read, "120");
+    await select(MODEL);
+    const result = await withPendingResponse(test, async () => { await select(alternate); });
+    expect(result.samples).toMatchObject([{ passed: true }, { passed: true }]);
+    expect(received.map(call => call.body.model)).toEqual([MODEL, alternate, MODEL, alternate]);
+    const second = await read(FALSE_ALARM);
+    await select(MODEL);
+    const first = await read(FALSE_ALARM);
+    expect(received).toHaveLength(4);
+    expect([first, second]).toEqual(["withheld", "withheld"]);
+  });
+
+  it.each([
+    ["missing", "block"], ["missing", "allow"], ["unreadable", "block"], ["unreadable", "allow"],
+    ["null", "block"], ["null", "allow"],
+  ] as const)("keeps the hold and refuses deletion until correction (route: %s, policy: %s)", async (loss, policy) => {
+    const { companyId, app, url } = await company("chat");
+    const binding = await openRouterConnection(companyId);
+    const model = "openai/gpt-oss-safeguard-20b";
+    await request(app).put(url).send({ ...binding, enabled: true, model }).expect(200);
+    await setBudget(companyId, policy, 1000);
+    // The durable state left by an interrupted check. No request to an outside provider.
+    const agentId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reader", status: "terminated", lifecycleState: "terminated" });
+    const startedAt = new Date(Date.now() - 180_000);
+    const [invocation] = await db.insert(promptInjectionInvocations).values({ companyId, ...binding, model, startedAt,
+      source: "gateway", actorType: "agent", actorId: agentId, agentId, toolName: "read_text", policyVersion: "tool-result-v1" }).returning();
+    await db.insert(budgetReservations).values({ companyId, agentId, promptInjectionInvocationId: invocation!.id,
+      amountCents: "1", providerStartedAt: startedAt });
+    if (loss === "missing") await deleteConnection(companyId, binding.connectionId);
+    else await db.update(toolConnections).set({
+      config: loss === "null" ? sql`'null'::jsonb` : { ai: { routing: { kind: "gateway" } } },
+    }).where(and(
+      eq(toolConnections.companyId, companyId), eq(toolConnections.id, binding.connectionId),
+    ));
+    try { await heartbeatService(db).reconcileCostAccounting(); }
+    finally {
+      // A failed recovery must not leave a broken record for the next sweep.
+      if (loss === "null") await deleteConnection(companyId, binding.connectionId);
+    }
+    const charges = await db.select().from(costEvents).where(eq(costEvents.companyId, companyId));
+    expect(charges).toMatchObject([{ agentId, costStatus: "unpriced", biller: "unknown" }]);
+    const eventId = charges[0]!.id;
+    expect(await invocations(companyId)).toMatchObject([{ errorCode: "interrupted", costEventId: eventId }]);
+    expect.soft((await holds(companyId)).map(row => row.state)).toEqual(["held"]);
+    const reserved = async () => Number((await request(app).get(`/api/companies/${companyId}/accounting/health`)
+      .expect(200)).body.heldReservationCents);
+    expect.soft(await reserved()).toBe(1);
+    const denied = await request(app).delete(`/api/agents/${agentId}`).expect(409);
+    expect(denied.body.code).toBe("agent_prompt_injection_accounting_pending");
+    await request(app).post(`/api/companies/${companyId}/accounting/events/${eventId}/adjustments`).send({
+      idempotencyKey: "correction", expectedCents: "0", correctedCents: "1", reason: "Receipt", pricing: { source: "operator" },
+    }).expect(201);
+    expect(await holds(companyId)).toMatchObject([{ state: "settled" }]);
+    expect(await reserved()).toBe(0);
+    const retained = await request(app).delete(`/api/agents/${agentId}`).expect(409);
+    expect(retained.body.code).toBe("agent_cost_history_retained");
+  }, 30_000);
+
+  it.each(["present", "missing"] as const)("recovers an interrupted gateway check with its record %s and applies a late price once", async state => {
+    const { companyId, binding, read } = await reader();
+    await setBudget(companyId, "allow", 10);
+    let eventId: string | null = null;
+    try {
+      const result = await withPendingResponse(() => read(FALSE_ALARM), async () => {
+        await db.update(promptInjectionInvocations).set({ startedAt: new Date(Date.now() - 180_000) })
+          .where(eq(promptInjectionInvocations.companyId, companyId));
+        if (state === "missing") await deleteConnection(companyId, binding.connectionId);
+        await heartbeatService(db).reconcileCostAccounting();
+        const charges = await db.select().from(costEvents).where(eq(costEvents.companyId, companyId));
+        expect(charges).toMatchObject([{ costStatus: "unpriced", biller: state === "present" ? "chat-completions-api" : "unknown" }]);
+        eventId = charges[0]!.id;
+        expect(await invocations(companyId)).toMatchObject([{ errorCode: "interrupted", costEventId: eventId }]);
+        expect.soft((await holds(companyId)).map(row => row.state)).toEqual([state === "present" ? "released" : "held"]);
+        price = 0.01;
+      });
+      expect(result).toBe("read");
+    } finally { price = null; }
+    expect(received).toHaveLength(1);
+    expect(await db.select().from(costEvents).where(eq(costEvents.companyId, companyId)))
+      .toMatchObject([{ id: eventId, costStatus: "reported", costCents: 1 }]);
+    expect(await holds(companyId)).toMatchObject([{ state: state === "present" ? "released" : "settled" }]);
+  }, 30_000);
+
+  it.each([false, true])("keeps the hold when an unpriced answer outlives its connection (recovered: %s)", async recovered => {
+    const { companyId, binding, read } = await reader();
+    await setBudget(companyId, "allow", 10);
+    const result = await withPendingResponse(() => read(FALSE_ALARM), async () => {
+      await deleteConnection(companyId, binding.connectionId);
+      if (recovered) {
+        await db.update(promptInjectionInvocations).set({ startedAt: new Date(Date.now() - 180_000) })
+          .where(eq(promptInjectionInvocations.companyId, companyId));
+        await heartbeatService(db).reconcileCostAccounting();
+      }
+    });
+    expect(result).toBe("read");
+    expect(await db.select().from(costEvents).where(eq(costEvents.companyId, companyId))).toMatchObject([{ costStatus: "unpriced" }]);
+    expect(await holds(companyId)).toMatchObject([{ state: "held" }]);
+  }, 30_000);
 
   it("spends one cent once when six reads start together", async () => {
     const { companyId, agentId, read } = await reader();

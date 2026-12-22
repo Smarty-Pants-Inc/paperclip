@@ -47,12 +47,13 @@ hidden behind a safe verdict, while preserving existing return values.
 After two checks in a row with no answer (the deadline below passes, or a proxy
 returns HTTP 502, 503 or 504), built-in detection decides at once for one minute,
 so that tool calls do not each wait for a silent connection. Then one check tries
-again. After HTTP 429 with
-`Retry-After`, the pause is as long as the provider asks, at most five minutes. A
-result decided in a pause records the reason that started it, and has no
-invocation. **Test model checks** always asks
-the model, and an answer ends the pause. The pause is kept in memory for each
-server process and connection. It applies to OpenRouter and to a gateway.
+again. HTTP 429 with a future `Retry-After` starts a separate wait, capped at
+five minutes from that response. Overlapping checks can extend the deadline
+but never shorten or cancel it. A result decided in a pause records its reason
+and has no model invocation. **Test model checks** bypasses the pause, not
+authorization or budgets. Only a passing test (both samples correct on the
+same selection) can end the wait early. Each server process keeps pauses in
+memory by company, connection, grant and model, for OpenRouter and gateways.
 
 Each classification makes at most one provider request, with a 10-second deadline
 that cancels the request. Client disconnects and existing active-run cancellation
@@ -123,14 +124,15 @@ there is no heartbeat run receipt. Financial changes queue threshold evaluation.
 - Gateway usage without a price is unpriced, even if the gateway omitted the
   token counts. The same applies to timeouts, server errors and cancellation
   after dispatch without a price: the provider may have done work. The hold
-  ends, so it cannot prevent agent deletion. A hard stop that blocks unpriced
-  usage refuses further work in scope until correction or window expiry; an
-  explicit allow policy lets work continue. Neither invents tokens or a charge.
+  ends only if the saved connection still identifies a gateway. A hard stop
+  that blocks unpriced usage refuses further work in scope until correction
+  or window expiry. An explicit allow policy permits unpriced usage but does
+  not discard outstanding reservations. Neither policy invents a price.
 - Recovery marks checks running for more than 120 seconds interrupted without
-  retrying. It treats missing receipts as unpriced. If the connection is gone,
-  the biller is `unknown` and the gateway rule applies. Late receipts can
-  correct the same event. OpenRouter retains its unpriced reservation until
-  reconciliation; agent deletion cannot discard an outstanding hold.
+  retrying. It treats missing receipts as unpriced. If the connection record
+  is missing or unreadable, recovery records the biller as `unknown`. As with
+  OpenRouter, the hold stays until reconciliation and prevents agent deletion.
+  A late price can correct the same event and settle the hold.
 
 This change adds no first-party Telemetry.
 
