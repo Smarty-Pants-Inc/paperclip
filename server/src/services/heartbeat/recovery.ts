@@ -1825,7 +1825,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       providerResourceDisposition: deferral ? deferral.providerResourceDisposition ?? undefined : borrowedClose ? undefined : "destroy" });
     const [after] = await db.select({ status: environmentLeases.status, metadata: environmentLeases.metadata })
       .from(environmentLeases).where(eq(environmentLeases.id, lease.id));
-    if (after?.status !== "active") return true;
+    if (after?.status !== "active") {
+      // Fork: a message that came after a Stop and before this release waits for it. Its own pass would take it up to half a
+      // minute later; the sweep of pending cleanups below resumes messages at the same point.
+      if (run.status === "cancelled") await getRun(run.id).then(stopped => stopped && resumeRemoteStopComments(stopped))
+        .catch(() => logger.warn({ leaseId: lease.id }, "could not reconsider messages after a stopped run gave its sandbox back"));
+      return true;
+    }
     const next = readLeaseReleaseDeferral(after.metadata);
     if (next) onDeferredDeadline?.(Date.parse(next.retryAt));
     const owed = readWarmCloseOwed({ id: lease.id, metadata: after.metadata });
