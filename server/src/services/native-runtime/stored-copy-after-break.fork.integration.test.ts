@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterEach, expect } from "vitest";
 import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -85,11 +85,10 @@ describeEmbeddedPostgres("the stored copy after a conversation was replaced", ()
     expect(await storedConversation()).toBe(second);
   }, 240_000);
 
-  boxIt("refuses a conversation that the session has no record of opening", async () => {
+  boxIt("refuses a conversation that the session did not start, or has replaced since", async () => {
     const { controller, first, second, copy } = await replaced();
-    const runs = await t.db.select().from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.nativeIssueId, t.issueId)));
-    const [run] = runs;
+    const [run] = await t.db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.nativeIssueId, t.issueId))).limit(1);
     const session = { companyId: t.companyId, agentId: run!.agentId, nativeSessionId: run!.nativeSessionId! };
     const identity = (id: string, backend: string | null = id) => ({ providerSessionId: id, providerBackendSessionId: backend, providerSessionIdentity: null });
     const old = { completedAt: copy.createdAt.toISOString(), providerKind: "pi_rpc", providerSessionIdentity: identity(first) };
@@ -100,11 +99,19 @@ describeEmbeddedPostgres("the stored copy after a conversation was replaced", ()
       asked(identity(second), { ...old, completedAt: new Date().toISOString() }), asked(identity(second), { ...old, providerKind: "codex" }),
       asked(identity(second), old, { ...session, nativeSessionId: randomUUID() })]) expect(await refused).toBe(false);
 
-    // The Runner's event stays as it was. Only the mark that it came from the Runner is gone.
-    expect(await t.db.update(heartbeatRunEvents).set({ sourceEventId: null }).where(and(eq(heartbeatRunEvents.companyId, t.companyId),
-      inArray(heartbeatRunEvents.runId, runs.map(({ id }) => id)), eq(heartbeatRunEvents.eventType, "session.started"),
-      sql`${heartbeatRunEvents.payload}#>>'{prpEvent,payload,driverSessionId}' = ${second}`)).returning({ id: heartbeatRunEvents.id })).toHaveLength(1);
     expect(await controller.say("Check May.")).toMatchObject(succeeded);
+    // A later run of this session, written here from the start. A note without a Runner's source proves nothing.
+    const later = randomUUID(), runnerInstanceId = run!.runnerInstanceId!;
+    await t.db.insert(heartbeatRuns).values({ ...session, id: later, nativeIssueId: t.issueId, runtimeMode: "native", status: "succeeded",
+      invocationSource: "automation", finishedAt: new Date() });
+    const started = { companyId: t.companyId, agentId: session.agentId, runId: later, stream: "system", eventType: "session.started" };
+    const names = (conversation: string) => ({ prpEvent: { payload: { driverSessionId: conversation } } });
+    await t.db.insert(heartbeatRunEvents).values({ ...started, seq: 1, payload: names("talk-elsewhere") });
+    expect([await asked(identity("talk-elsewhere")), await asked()]).toEqual([false, true]);
+    // Its Runner has started a third conversation since. The box here still holds the second.
+    await t.db.insert(heartbeatRunEvents).values({ ...started, seq: 2, payload: names(randomUUID()), sourceInstanceId: runnerInstanceId,
+      sourceEventId: `${runnerInstanceId}:${later}:1`, sourceSeq: 1 });
+    expect(await asked()).toBe(false);
     expect(await controller.pause()).toMatchObject({ closed: 0, failed: 1,
       failures: [{ reason: "close failed: runner_harness_state_mismatch: provider_identity_changed" }] });
     expect(await currentCopies()).toEqual([copy]);
