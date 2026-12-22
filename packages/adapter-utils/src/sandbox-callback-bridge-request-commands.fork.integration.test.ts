@@ -166,4 +166,16 @@ describe("what a request on the file bridge costs in commands", () => {
     expect(listed).toEqual([{ name: "a.json", text: "x".repeat(16 * 1024) }, { name: "b.json", text: "{\"text\":\"ä\\n\"}\n" }, { name: "c.json" }, { name: "d.json" }]);
     expect(listed.map(({ name }) => name)).toEqual(await client.listJsonFiles(queue));
   });
+
+  it.each([["timed out", { exitCode: null, timedOut: true }], ["failed", { exitCode: 1, timedOut: false }]] as const)(
+    "a poll that %s after it had printed a request says so without the request", async (words, end) => {
+      const { createCommandManagedSandboxCallbackBridgeQueueClient } = await import("./sandbox-callback-bridge.js");
+      const text = "{\"body\":\"a person's words\"}", printed = `one.json\n\t${Buffer.byteLength(text)} ${Buffer.from(text).toString("base64")}\n`;
+      const client = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: "/tmp", shellCommand: "sh",
+        runner: { execute: async () => ({ ...end, signal: null, stdout: printed, stderr: "", pid: null, startedAt: "" }) } });
+      const error = await client.listJsonFilesWithText!("/tmp/queue/requests").then(() => null, (reason: Error) => reason);
+      expect(error?.message).toContain(words === "timed out" ? "timed out" : "failed with exit code 1");
+      expect(error?.message).not.toContain("one.json");
+      expect(error?.message).not.toContain(Buffer.from(text).toString("base64").slice(0, 12));
+    });
 });

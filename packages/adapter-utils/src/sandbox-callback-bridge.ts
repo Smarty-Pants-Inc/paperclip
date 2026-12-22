@@ -745,7 +745,7 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
     },
     // Fork: one command for the names and the small files' text. A text line starts with a tab and follows its name.
     listJsonFilesWithText: async (remotePath) => {
-      const result = await runChecked(`list ${remotePath}`, [
+      const result = await runShell(input.runner, input.remoteCwd, [
         `if [ -d ${shellQuote(remotePath)} ]; then`,
         "  taken=0",
         `  for file in ${shellQuote(remotePath)}/*.json; do`,
@@ -758,7 +758,9 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
         "    printf '\\t%s %s\\n' \"$((size))\" \"$(base64 < \"$file\" 2>/dev/null | tr -d '\\n')\"",
         "  done",
         "fi",
-      ].join("\n"));
+      ].join("\n"), timeoutMs, shellCommand);
+      // The output holds requests, and an error's text reaches the run's trace and log: a failure is told without it.
+      requireSuccessfulResult(`list ${remotePath}`, { ...result, stdout: "" });
       const files: Array<{ name: string; text?: string }> = [];
       for (const line of result.stdout.split(/\r?\n/)) {
         const listed = /^\t(\d+) ([A-Za-z0-9+/=]*)$/.exec(line);
