@@ -1,4 +1,4 @@
-import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
+import { CONNECTION_SECRET_KEY_PREFIX, lockConnectionAddress, lockGrantsThenConnection, assertCredentialDestination, assertSecretsIssuedForAddress, credentialDestinations, destinationsAfterReconnect, destinationsAfterSettingsChange } from "./connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { trackIdleWork } from "./task-admission.js";
 import { notifyGitHubCredentialChange } from "./github-connection-notifications.js";
@@ -2863,6 +2863,23 @@ export function toolAccessService(
         retainedConnection?.credentialSecretRefs ??
         [])
       : [];
+    // Change sign-in method on a custom link supplies a new value, not
+    // permission to carry an omitted credential over to another setup.
+    const existingAppKey = requestedResumeConnection && !galleryEntry &&
+      requestedResumeConnection.authKind === "api_key" && genericAuthKind === "api_key" &&
+      baseConfig.url === retainedConfig.url && credentialValues["credentials.authorization"]
+      ? (retainedPersonalIdentity?.grant?.credentialSecretRefs ?? requestedResumeConnection.credentialSecretRefs)
+          .find((ref) => ref.configPath === "credentials.authorization")
+      : undefined;
+    if (existingAppKey && requestedResumeConnection && !("rollback" in db)) {
+      // Restoring refs alone can't undo a rotation. Re-read the identity under
+      // lock and commit the new version only if health and discovery succeed.
+      const connection = requestedResumeConnection;
+      return db.transaction(async (tx) => {
+        await lockGrantsThenConnection(tx, connection, requestedGrantKind);
+        return toolAccessService(tx as unknown as Db, options).connectGalleryApp(companyId, input, actor);
+      });
+    }
     const credentialPolicy: ToolConnectionCredentialPolicy =
       requestedGrantKind === "user"
         ? "per_user"
@@ -2917,11 +2934,12 @@ export function toolAccessService(
         const written = await db.transaction((tx) => writeConnectionCredential(tx, {
           companyId, connectionName: name, configPath: field.configPath,
           label: field.label, value, ownerUserId: personalIdentityUserId,
+          existingRef: field.configPath === existingAppKey?.configPath ? existingAppKey : undefined,
           actor: actorForSecret(actor),
         }));
         const { secret } = written;
         if (written.definitionId) createdDefinitionIds.push(written.definitionId);
-        createdSecretIds.push(secret.id);
+        if (written.created) createdSecretIds.push(secret.id);
         credentialSecretRefs.push({
           secretId: secret.id,
           versionSelector: "latest",
