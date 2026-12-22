@@ -122,6 +122,27 @@ async function storageAudit(tab: Page, args: { userId: string; text: string; cha
   }, args);
 }
 
+/**
+ * The member writes to the agent and the agent's own run answers through the API, as in a person's
+ * real chat. Returns the reply's text, which the member's message does not contain.
+ */
+async function agentReply(request: APIRequestContext, origin: string, chatId: string): Promise<string> {
+  const seed = `Saved agent-only chat ${randomUUID()}`;
+  const body = `fixture:${Buffer.from(JSON.stringify({ action: "reply", text: seed })).toString("base64url")}`;
+  const sent = await request.post(`${origin}/api/issues/${chatId}/comments`, {
+    headers: { Origin: origin }, data: { body, clientRequestId: randomUUID() },
+  });
+  expect(sent.ok(), `member message: ${sent.status()}`).toBe(true);
+  let reply = "";
+  await expect.poll(async () => {
+    const listed = await (await request.get(`${origin}/api/issues/${chatId}/comments?order=asc`)).json();
+    const comments: { authorAgentId?: string | null; body: string }[] = Array.isArray(listed) ? listed : listed.comments ?? [];
+    reply = comments.find(comment => comment.authorAgentId && comment.body.includes(seed))?.body ?? "";
+    return reply.length;
+  }, { timeout: 60_000 }).toBeGreaterThan(0);
+  return reply;
+}
+
 test.setTimeout(300_000);
 test.use({ screenshot: "off", video: "off", trace: "off" });
 
@@ -161,8 +182,9 @@ test("agent-only saved chat clears and never shows saved text after server-side 
     const company = await post(ownerPage.request, "companies", { name: "Signed out chat" });
     const scope = `companies/${company.id}`;
     const createAgent = (name: string, request: APIRequestContext) => post(request, `${scope}/agents`, {
-      name, adapterType: "process", adapterConfig: { command: "true" },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+      name, adapterType: "process",
+      adapterConfig: { command: process.execPath, args: [path.resolve("tests/e2e/fixtures/agent-chat.mjs")], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
     });
     await createAgent("Owner primary", ownerPage.request);
     const agent = await createAgent("Agent-only", ownerPage.request);
@@ -174,8 +196,7 @@ test("agent-only saved chat clears and never shows saved text after server-side 
     await signUp(memberPage.request, "User A");
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
-    const text = `Saved agent-only chat ${randomUUID()}`;
-    await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
+    const text = await agentReply(memberPage.request, origin, chat.id);
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -311,8 +332,9 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
     const company = await post(ownerPage.request, "companies", { name: "Confirmed owner chat" });
     const scope = `companies/${company.id}`;
     const createAgent = (name: string, request: APIRequestContext) => post(request, `${scope}/agents`, {
-      name, adapterType: "process", adapterConfig: { command: "true" },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+      name, adapterType: "process",
+      adapterConfig: { command: process.execPath, args: [path.resolve("tests/e2e/fixtures/agent-chat.mjs")], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
     });
     await createAgent("Owner primary", ownerPage.request);
     const agent = await createAgent("Agent-only", ownerPage.request);
@@ -323,8 +345,7 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
     await signUp(memberPage.request, "User A");
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
-    const text = `Saved agent-only chat ${randomUUID()}`;
-    await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
+    const text = await agentReply(memberPage.request, origin, chat.id);
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -424,8 +445,9 @@ test("explicit sign-out removes the agent-only saved chat records from browser s
     const company = await post(ownerPage.request, "companies", { name: "Explicit sign-out chat" });
     const scope = `companies/${company.id}`;
     const createAgent = (name: string, request: APIRequestContext) => post(request, `${scope}/agents`, {
-      name, adapterType: "process", adapterConfig: { command: "true" },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+      name, adapterType: "process",
+      adapterConfig: { command: process.execPath, args: [path.resolve("tests/e2e/fixtures/agent-chat.mjs")], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
     });
     await createAgent("Owner primary", ownerPage.request);
     const agent = await createAgent("Agent-only", ownerPage.request);
@@ -437,8 +459,7 @@ test("explicit sign-out removes the agent-only saved chat records from browser s
     await signUp(memberPage.request, "User A");
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
-    const text = `Saved agent-only chat ${randomUUID()}`;
-    await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
+    const text = await agentReply(memberPage.request, origin, chat.id);
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -508,8 +529,9 @@ test("account switch never shows the previous account's saved agent-only chat", 
     const company = await post(ownerPage.request, "companies", { name: "Account switch chat" });
     const scope = `companies/${company.id}`;
     const createAgent = (name: string, request: APIRequestContext) => post(request, `${scope}/agents`, {
-      name, adapterType: "process", adapterConfig: { command: "true" },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+      name, adapterType: "process",
+      adapterConfig: { command: process.execPath, args: [path.resolve("tests/e2e/fixtures/agent-chat.mjs")], graceSec: 1 },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
     });
     await createAgent("Owner primary", ownerPage.request);
     const agent = await createAgent("Agent-only", ownerPage.request);
@@ -521,8 +543,7 @@ test("account switch never shows the previous account's saved agent-only chat", 
     await signUp(memberPage.request, "User A");
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
-    const text = `Saved agent-only chat ${randomUUID()}`;
-    await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
+    const text = await agentReply(memberPage.request, origin, chat.id);
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
