@@ -5244,6 +5244,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           let modelCorrection: PiChatModelRetrySelection | undefined;
           let restartCommentIds: string[] = [];
+          let retryContinuationCommentId: string | null = null;
           let savedPerson: SavedDecision | null = null;
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
@@ -5328,7 +5329,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
               }
               modelCorrection = retry.modelCorrection;
-              if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
+              if (retry.wakeCommentIds?.length) {
+                restartCommentIds = retry.wakeCommentIds;
+                if (!retry.initiatedBy) retryContinuationCommentId = retry.wakeCommentIds[retry.wakeCommentIds.length - 1] ?? null;
+              }
               if (retry.boardMessageOrigin) {
                 const origin = await readTaskRetryBoardMessageOrigin(tx as unknown as Db, { companyId: agent.companyId,
                   issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
@@ -5910,7 +5914,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             agentId, actorType: taskRetryActorId ? "user" : opts.requestedByActorType, actorId: taskRetryActorId ?? opts.requestedByActorId,
             requestedByActorType: opts.requestedByActorType, requestedByActorId: opts.requestedByActorId,
             reason: taskRetryActorId ? "task_retry" : durableRequest && !failedChatRetry ? "issue_commented" : reason,
-            commentId: wakeCommentId ?? null, failedRunId: opts.failedRunId, successorRunId: explicitContinuationRunId,
+            commentId: retryContinuationCommentId ?? wakeCommentId ?? null, failedRunId: opts.failedRunId, successorRunId: explicitContinuationRunId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
             queuedCommentRequestId: opts.queuedCommentRequestId,
             taskRetryRequestId: opts.taskRetryRequestId,
