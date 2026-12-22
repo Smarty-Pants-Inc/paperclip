@@ -72,8 +72,10 @@ import { settleSandboxCreationIntent } from "../sandbox-creation-intent-settleme
 import {
   nextRetainedOrphanDueAt,
   releasableRetainedOrphanCondition,
+  savedCopyHeldSandboxCondition,
   settleRetainedOrphanSandbox,
 } from "../environment-retained-orphan-settlement.js";
+import { savedCopyDecideBy } from "../remote-workspace-saved-copy-hold.js";
 import { settleExecutionWorkspaceRuntimeLease } from "../workspace-runtime-lease-settlement.js";
 import { parseWorkspaceRuntimeLeaseOwnerKey } from "../workspace-runtime-leases.js";
 
@@ -191,6 +193,12 @@ function str(value: unknown): string | null {
 function int(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) ? value : null;
 }
+
+/** What a save that can't be read back keeps waits for an operator's decision. Past its date it is reported, never released. */
+const savedCopyDecisionOwner = (metadata: unknown): RecordOwner => {
+  const decideBy = savedCopyDecideBy(json(metadata));
+  return decideBy ? { kind: "queue", queue: "operator_decision", dueAt: decideBy, graceMs: 0 } : { kind: "none" };
+};
 
 const runOwner = (runId: string | null | undefined): RecordOwner => runId ? { kind: "run", runId } : { kind: "none" };
 
@@ -937,6 +945,8 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
     settle: settleRetainedOrphanSandbox,
     nextDueAt: nextRetainedOrphanDueAt,
   },
+  leaseKind("environment_saved_copy_hold", "Sandbox kept because its workspace's save can't be read back", "workspace_preservation",
+    savedCopyHeldSandboxCondition(), row => savedCopyDecisionOwner(row.metadata), [1, 7], { includeMetadata: true }),
   spoolKind("sandbox_orphan_cleanup_spool", "Orphan cleanup buffer/spool", "ownership", idleOrphanSpoolPath),
   {
     ...leaseKind("environment_login_probe_lease", "Login/probe lease", "ownership",

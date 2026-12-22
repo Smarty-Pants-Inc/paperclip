@@ -12,6 +12,7 @@ import { FAILED_BEFORE_PROVIDER_TURN_KEY, FAILED_BEFORE_PROVIDER_TURN_SCHEMA, fi
   readFailedBeforeProviderTurnRecord } from "../native-runtime/failed-before-provider-turn.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch-abandonment.js";
 import { lockWorkspaceRunParents, releaseUnchangedRemoteWorkspaceWriter } from "../remote-workspaces.js";
+import { SAVED_COPY_UNAVAILABLE, savedCopyTransaction } from "../remote-workspace-saved-copy.js";
 
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">;
 
@@ -98,7 +99,7 @@ export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run,
   const reference = remoteWorkspaceRunReferenceSchema.safeParse(current.profile.remoteWorkspace);
   if (!reference.success) return false;
   if (reference.data.state !== "prepared") return true;
-  return db.transaction(async tx => {
+  return savedCopyTransaction(db, async (tx, savedCopies) => {
     if (nativeCandidate) {
       // A concurrent accounting write can hold the writer row without settling its workspace.
       // Wait only in parent order; the shared release below keeps its SKIP LOCKED default.
@@ -121,13 +122,18 @@ export async function releaseUnchangedFallbackWorkspace(db: Db, run: Run,
     // the task. Do not queue a second attempt beside it.
     if (authority.writerRunId !== run.id) return false;
     // The heartbeat that owns this writer is the caller, and it started no runner.
-    if (await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority, callerOwnsWriter: true })) return true;
+    if (await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority, callerOwnsWriter: true, savedCopies })) return true;
     if (nativeCandidate || !readFailedBeforeProviderTurnRecord(current.profile)
       || !authority.location || authority.epoch !== reference.data.epoch) return false;
     const [writer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runScope).for("update", { skipLocked: true });
     if (!writer) return false;
-    await tx.transaction(savepoint => abandonUnverifiedRemoteWorkspaceEpoch(savepoint, { companyId: run.companyId,
-      workspaceId: workspace.id, runId: run.id, epoch: authority.epoch, snapshotId: authority.snapshotId, location: authority.location! }));
+    try {
+      await tx.transaction(savepoint => abandonUnverifiedRemoteWorkspaceEpoch(savepoint, { companyId: run.companyId, savedCopies,
+        workspaceId: workspace.id, runId: run.id, epoch: authority.epoch, snapshotId: authority.snapshotId, location: authority.location! }));
+    } catch (error) {
+      if (error instanceof Error && error.message === SAVED_COPY_UNAVAILABLE) return false;
+      throw error;
+    }
     return true;
   });
 }

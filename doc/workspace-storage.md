@@ -556,6 +556,55 @@ pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
 
+A committed row does not prove that its object is still there. Before anything
+that could be the last other copy is given up, the server checks that the
+workspace's current save can be read back: its key opens, and the stored object
+has the recorded size and the store's own tag from the upload (`storedEtag`). An
+object with another tag is read in full once, and then its new tag is recorded.
+Saves from before the tag was recorded, and stores that report no tag, are
+compared by size: a damaged object of the same size is not noticed there.
+`remote-workspace-saved-copy.ts` owns the check.
+It runs before a sandbox is destroyed, a workspace that still has a sandbox is
+closed, an unavailable sandbox is replaced, unsaved files are set aside, or an
+unchanged save is confirmed. The cleanup of older saves has its own, stricter
+check of the successor, described above. The answers here are three:
+
+- *there*: go on.
+- *gone*: keep what is left. A sandbox is stopped and kept, and the workspace's
+  next run in it saves everything again.
+- *unknown* (the store can't answer now): the same, and the store is asked again
+  soon. A start is different: it gives nothing up, so it waits 5 seconds at most and
+  goes on.
+
+A kept sandbox has a hold, `metadata.savedCopyHold`, on its lease. It is stopped
+through the ordinary stop, so it costs its disk only. A provider that can only
+release and destroy keeps it as it is; there the destroy waits, and its ordinary
+retries ask for the save each time. The store is asked
+again once a day for a lost save, and after 15 minutes when it did not answer; a
+second finish of the task before that asks nothing. When the save can be read again,
+the normal cleanup goes on. The ownership loop asks at its first pass after that
+time, so on a server where nothing happens it can be later.
+
+Seven days after the sandbox stopped, the ownership report writes a
+`recovery.invariant_violation` activity of the kind `environment_saved_copy_hold`,
+at once if the seven days are already over. The operator then decides: continue the
+task so that it saves again, restore the object, or delete the environment with its
+sandboxes. The hold itself never deletes anything. The provider can: Boat promises to
+keep the disk of a stopped sandbox for 14 days
+(https://docs.boat.dev/snapshots/stop#keep-a-stopped-sandbox-longer-than-14-days).
+Each hold that begins or changes logs one line with the code
+`remote_workspace_saved_copy_unavailable` and its `state`; an alarm belongs on
+`state: gone`.
+
+The store is asked outside database transactions. A decision made under locks
+rolls back, asks, and runs again with the answer; inside, it only compares the
+rows. Deleting an environment with its sandboxes is a person's explicit choice
+to discard them, so that path does not run the check. Work that runs inside
+another owner's transaction, such as a fresh continuation or the preservation of
+a failed run, can't ask the store. It may still hand a workspace on or set its
+files aside, because that destroys nothing: the sandbox stays, and is checked
+before it is destroyed.
+
 Configure retention at startup on every controller (or the combined server),
 not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
 `on`, `dry-run` (log due, unpinned candidates without verifying their format

@@ -51,11 +51,14 @@ import { withoutPortableTaskHandoff } from "./plugin-task-ownership.js";
 import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourceProtected } from "./legacy-shutdown-workspace-settlement.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
+import { savedCopyBehindBox } from "./remote-workspace-saved-copy.js";
+import { logSavedCopyHold, readSavedCopyHold, recordedStopAt, SAVED_COPY_HOLD_KEY, SAVED_COPY_UNAVAILABLE, savedCopyHold,
+  savedCopyHoldDueSql, STOPPED_BEFORE_CLEANUP_KEY } from "./remote-workspace-saved-copy-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
-import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
+import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, prepareUnreadableSaveSandboxStop, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -638,7 +641,8 @@ export interface EnvironmentDriverLeaseInput {
   failureReason?: string;
   /** The pending-cleanup attempt id the caller claimed for this lease (a cleanup retry). */
   ownedCleanupAttemptId?: string;
-  /** An operator consented to discard this sandbox (the environment-delete retry): the unsaved-session guard does not apply. */
+  /** An operator consented to discard this sandbox (the environment-delete retry): the unsaved-session guard and the
+   * check of its workspace's save do not apply. */
   operatorDiscard?: boolean;
 }
 
@@ -799,7 +803,8 @@ export interface EnvironmentRuntimeDriver {
    * the cleanup sweep keeps the row for a later retry. Any returned provider
    * receipt must be validated and persisted by the caller at lease release.
    */
-  retryPendingSandboxTeardown?(input: { environment: Environment | null; lease: EnvironmentLease; dispatch?: StopOnlyDispatch }): Promise<unknown>;
+  retryPendingSandboxTeardown?(input: { environment: Environment | null; lease: EnvironmentLease; dispatch?: StopOnlyDispatch;
+    operatorDiscard?: boolean }): Promise<unknown>;
   /**
    * Report whether the provider worker can run an orphan teardown now. A plugin
    * sandbox provider worker can be briefly down during its own restart window.
@@ -3023,8 +3028,15 @@ function createSandboxEnvironmentDriver(
 
     async retryPendingSandboxTeardown(input) {
       const exportResume = hasStopOnlyCleanup(input.lease);
+      const savedCopy = exportResume || input.operatorDiscard ? "there" : await savedCopyBehindBox(db, input.lease);
       if (!exportResume && await nativeWorkspaceExportPendingForLease(db, input.lease)) {
         throw new Error("Native workspace export is pending; destructive cleanup is forbidden.");
+      }
+      if (savedCopy !== "there") {
+        // The caller checked these before the store was asked. Its answer can take long enough for one to begin.
+        const held = await legacyShutdownWorkspaceResourceProtected(db, input.lease) || await abandonedWorkspaceFilesHeldOnLease(db, input.lease);
+        if (!held) await keepSandboxWithoutReadableSave(db, input.lease, savedCopy, "pending_cleanup_retry", sandboxCanStop(input.lease));
+        throw new Error(SAVED_COPY_UNAVAILABLE);
       }
       const resumeIntent = readStopOnlyCleanup(input.lease);
       const assertExportResumeOwnership = async () => {
@@ -3639,6 +3651,7 @@ function createSandboxEnvironmentDriver(
         environment: input.environment,
         lease: input.lease,
         failureReason: input.failureReason ?? "lease_destroyed",
+        operatorDiscard: input.operatorDiscard,
       });
     },
   };
@@ -3761,6 +3774,15 @@ function createSandboxEnvironmentDriver(
     return advertised.includes(method);
   }
 
+  /** Some providers can only release and destroy. A worker that isn't there can't tell now, and a stop waits for it. */
+  function sandboxCanStop(lease: EnvironmentLease): boolean {
+    if (lease.provider && isBuiltinSandboxProvider(lease.provider) && !lease.metadata?.sandboxProviderPlugin)
+      return typeof getBuiltinSandboxProvider(lease.provider)?.stopLease === "function";
+    const pluginId = readString(lease.metadata?.pluginId);
+    const methods = pluginId ? pluginWorkerManager?.getWorker(pluginId)?.supportedMethods : [];
+    return pluginId !== null && (!methods?.length || methods.includes("environmentStopLease"));
+  }
+
   async function releasePluginBackedSandboxLease(
     input: EnvironmentDriverReleaseInput,
   ): Promise<EnvironmentLease | null> {
@@ -3839,13 +3861,18 @@ function createSandboxEnvironmentDriver(
     environment: Environment;
     lease: EnvironmentLease;
     failureReason: string;
+    operatorDiscard?: boolean;
   }): Promise<EnvironmentLease | null> {
+    // The store can take its time, so it is asked first. The guards below read what is true after it answered, and
+    // nothing acts on the answer before they pass.
+    const savedCopy = input.operatorDiscard ? "there" : await savedCopyBehindBox(db, input.lease);
     if (reusableSandboxKeptAfterReplacement(input.lease)) return null;
     if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
     if (await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
       return null;
     }
+    if (savedCopy !== "there") return await keepSandboxWithoutReadableSave(db, input.lease, savedCopy, input.failureReason, sandboxCanStop(input.lease));
     let cleanupStatus: "success" | "failed" = "success";
     let termination: ReturnType<typeof remoteTerminationReceipt>;
     const metadata = input.lease.metadata ?? {};
@@ -4778,6 +4805,34 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   return true;
 }
 
+/**
+ * A sandbox that was about to be destroyed, while a workspace on it can't be read back from its save, or the store can't
+ * tell. It may be the only copy, so it is stopped and kept, and its next run can save everything again. The hold on its
+ * lease says why, and when the store is asked again.
+ */
+async function keepSandboxWithoutReadableSave(db: Db, lease: EnvironmentLease, savedCopy: "gone" | "unknown",
+  failureReason: string, canStop: boolean): Promise<EnvironmentLease | null> {
+  const attemptId = lease.status === "pending_cleanup" ? readString(lease.metadata?.pendingCleanupAttemptId) : null;
+  const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
+    eq(environmentLeases.companyId, lease.companyId)));
+  if (!row) return null;
+  const hold = savedCopyHold(savedCopy, new Date(), row.metadata), prior = readSavedCopyHold(row.metadata);
+  if (canStop) {
+    const kept = await prepareUnreadableSaveSandboxStop(db, row, { claimAttemptId: attemptId, hold });
+    if (kept) logSavedCopyHold(row, hold, prior, failureReason);
+    return null;
+  }
+  // The provider can't stop it. The destroy waits, and its ordinary retries ask for the save each time.
+  const state = selectedLeaseState(lease);
+  const [waiting] = await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ [SAVED_COPY_HOLD_KEY]: hold })}::jsonb` })
+    .where(and(eq(environmentLeases.id, row.id), eq(environmentLeases.companyId, row.companyId), eq(environmentLeases.status, lease.status),
+      sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' is not distinct from ${state.pendingCleanupAttemptId}`)).returning({ id: environmentLeases.id });
+  if (!waiting) return null;
+  logSavedCopyHold(row, hold, prior, failureReason);
+  return await environmentService(db).releaseLease(lease.id, "pending_cleanup", { failureReason, cleanupStatus: "failed",
+    ...(attemptId ? { expectedPendingCleanupAttemptId: attemptId } : { expectedState: state }) });
+}
+
 export function environmentRuntimeService(
   db: Db,
   options: {
@@ -4935,6 +4990,8 @@ export function environmentRuntimeService(
     // driver's own guarded stamp, recovery still tears the sandbox down by destroy, not by release.
     const pluginDestroy = getLeaseDriverKey(input.leaseRow, input.environment) === "plugin"
       ? { pluginLeaseCleanupMethod: "destroy" } : {};
+    // The claim takes the stop receipt off the lease. If the sandbox is kept after all, its time still counts from that stop.
+    const stoppedAt = recordedStopAt(input.leaseRow.metadata);
     // Persist recovery ownership before any provider work. Re-check scope and
     // run liveness in this write: the earlier selection cannot fence a resume.
     // The in-flight lease also excludes concurrent closures and cleanup sweeps.
@@ -4946,11 +5003,11 @@ export function environmentRuntimeService(
       lastUsedAt: now,
       updatedAt: now,
       metadata: sql`(case when jsonb_typeof(${environmentLeases.metadata}) = 'object'
-        then ${environmentLeases.metadata} else '{}'::jsonb end - 'remoteExecutionTermination'
+        then ${environmentLeases.metadata} else '{}'::jsonb end - 'remoteExecutionTermination' - ${STOPPED_BEFORE_CLEANUP_KEY}::text
         - ${input.releasesKeptSandbox ? REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY : ""}::text)
         || ${JSON.stringify({ pendingCleanupAttemptId: attemptId, pendingCleanupInFlight: true,
           pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000, pendingCleanupController: controller,
-          ...pluginDestroy })}::jsonb`,
+          ...(stoppedAt ? { [STOPPED_BEFORE_CLEANUP_KEY]: stoppedAt } : {}), ...pluginDestroy })}::jsonb`,
     }).where(and(
       eq(environmentLeases.id, input.leaseRow.id),
       eq(environmentLeases.companyId, input.leaseRow.companyId),
@@ -4981,6 +5038,7 @@ export function environmentRuntimeService(
         environment: input.environment,
         lease,
         failureReason: input.failureReason,
+        operatorDiscard: input.operatorDiscard,
       });
       return released ?? (input.runId ? null : lease);
     } catch (error) {
@@ -5494,6 +5552,8 @@ export function environmentRuntimeService(
       environment: Environment | null;
       lease: EnvironmentLease;
       dispatch?: StopOnlyDispatch;
+      /** See {@link EnvironmentDriverLeaseInput.operatorDiscard}. */
+      operatorDiscard?: boolean;
     }): Promise<unknown> {
       if (!(await allowLegacyShutdownWorkspaceCleanup(db, input.lease))) {
         throw new Error("Shutdown workspace settlement is still pending.");
@@ -5701,6 +5761,8 @@ export function environmentRuntimeService(
             inArray(environmentLeases.status, ["active", "released", "retained", "failed", "pending_cleanup"]),
             ...scopeConditions,
             input.leaseId ? eq(environmentLeases.id, input.leaseId) : undefined,
+            // A sandbox that is kept for its save is asked about at the time its hold names, not at every finish.
+            sql`(${environmentLeases.status} not in ('released', 'pending_cleanup') or ${savedCopyHoldDueSql(environmentLeases.metadata)})`,
           ),
         );
 

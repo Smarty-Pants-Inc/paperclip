@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, executionWorkspaces, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type EnvironmentLease } from "@paperclipai/shared";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { savedWorkspaceCopy } from "./remote-workspace-saved-copy.js";
 import { readWorkspaceFilesUnavailable, WORKSPACE_FILES_UNAVAILABLE_MESSAGE } from "./workspace-files-unavailable.js";
 
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "id" | "companyId" | "metadata">;
@@ -77,6 +78,17 @@ export async function inspectRemoteWorkspacePersistence(db: Db | Transaction, wo
     eq(executionWorkspaceSnapshots.id, authority.snapshotId), eq(executionWorkspaceSnapshots.status, "committed"),
   ));
   return { ready: Boolean(snapshot), reason: snapshot ? null : "The saved workspace is unavailable. Its remote files were retained.", authority };
+}
+
+/** Whether a workspace may be closed. Closing gives up its sandbox, if it still has one, so then its save is checked. */
+export async function inspectRemoteWorkspaceForClose(db: Db, workspace: Workspace) {
+  const persistence = await inspectRemoteWorkspacePersistence(db, workspace);
+  if (!persistence.ready || !persistence.authority?.location) return persistence;
+  const savedCopy = await savedWorkspaceCopy(db, { companyId: workspace.companyId, workspaceId: workspace.id,
+    snapshotId: persistence.authority.snapshotId! });
+  if (savedCopy === "there") return persistence;
+  return { ...persistence, ready: false, reason: savedCopy === "gone" ? "The saved workspace is unavailable. Its remote files were retained."
+    : "The saved workspace could not be checked. Its remote files were retained. Try again later." };
 }
 
 /** Called within the workspace lifecycle fence; the saved workspace remains durable. */

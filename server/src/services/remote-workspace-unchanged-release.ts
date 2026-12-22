@@ -10,6 +10,7 @@ import { persistActivity } from "./activity-log.js";
 import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import type { SavedCopyAnswers } from "./remote-workspace-saved-copy.js";
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import {
@@ -96,12 +97,15 @@ export function isSavedWorkspaceRepository(
 /**
  * Hand a workspace on at its saved version when its writer ended without
  * changing it (see proveRemoteWorkspaceUnchanged). The caller holds the
- * workspace row lock. Returns null, changing nothing, when the proof fails or
- * the writer run is locked by another transaction; its full save still applies.
+ * workspace row lock. Returns null, changing nothing, when the proof fails, the
+ * saved version is lost, or the writer run is locked by another
+ * transaction; its full save still applies.
  */
 export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, input: {
   workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority;
   callerOwnsWriter?: boolean; allowWithRequiredWorkspaceRecovery?: boolean; wakeWaiters?: boolean;
+  /** Null inside a caller's transaction, where the store can't be asked. See `savedCopyTransaction`. */
+  savedCopies: SavedCopyAnswers | null;
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
@@ -116,6 +120,14 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
     isSavedRepository: repository => isSavedWorkspaceRepository(workspace, authority, repository) });
   if (!proof.proven) {
     logger.info({ runId, workspaceId: workspace.id, reason: proof.reason }, "Remote workspace keeps its full save");
+    return null;
+  }
+  const savedCopy = await input.savedCopies?.state(tx, { companyId: workspace.companyId, workspaceId: workspace.id,
+    snapshotId: authority.snapshotId });
+  // This gives nothing up: the sandbox stays, and its save is asked for again before the sandbox goes. So a store that
+  // can't answer changes nothing here. Only a lost save has to be made again.
+  if (savedCopy === "gone") {
+    logger.warn({ runId, workspaceId: workspace.id, savedCopy }, "Remote workspace keeps its full save");
     return null;
   }
   const at = new Date();
@@ -138,11 +150,11 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
 
 /** Locks the workspace and releases `runId` as its unchanged ended writer, if provable. */
 export async function releaseUnchangedRemoteWorkspaceWriterById(tx: Transaction, input: {
-  companyId: string; workspaceId: string; runId: string;
+  companyId: string; workspaceId: string; runId: string; savedCopies: SavedCopyAnswers | null;
 }) {
   const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId),
     eq(executionWorkspaces.id, input.workspaceId))).for("update");
   const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
   if (!workspace || !authority || authority.writerRunId !== input.runId) return null;
-  return releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority });
+  return releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority, savedCopies: input.savedCopies });
 }
