@@ -5598,8 +5598,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         open.delete(payload.requestId);
       }
     }
-    // Fork: one that was settled in the part of a backlog that is still held is not open.
-    for (const event of core.heldEvents(REQUEST_END_EVENT_TYPES)) open.delete(String(record(record(event.envelope.payload).payload).requestId));
+    // Fork: one that was settled in the part of a backlog that is not committed yet is not open.
+    for (const event of core.arrivedEvents(REQUEST_END_EVENT_TYPES)) open.delete(String(record(record(event.envelope.payload).payload).requestId));
     for (const [requestId, event] of open) {
       const request = record(record(record(event.envelope.payload).payload).request);
       const method = typeof record(request.origin).method === "string" ? String(record(request.origin).method) : "";
@@ -9701,7 +9701,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#pumpEvents();
       // Fork: a relaunched Runner reports its resumed session behind the backlog it restored, which may be held.
       if (expectedEventType !== undefined && this.#providerIdentityEventType !== expectedEventType) {
-        const reported = this.#core?.heldEvents(new Set([expectedEventType])).at(-1);
+        const reported = this.#core?.arrivedEvents(new Set([expectedEventType])).at(-1);
         if (reported !== undefined) this.#applyProviderIdentityEvent(reported);
       }
       if (
@@ -10535,7 +10535,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (!core.holdsEvents && !this.#queue.holdsLongBacklog && this.#deferredTurnStartEvents.length <= MAX_NOTIFICATION_COUNT
       && !this.#deferredTurnStartEvents.some(event => (bytes += Buffer.byteLength(JSON.stringify(record(event.envelope.payload).payload ?? null))) > MAX_NOTIFICATION_BYTES)) return null;
     const unreadFrom = this.#queue.oldestSourceSeq() ?? this.#deferredTurnStartEvents[0]?.sourceSeq ?? this.#eventSourceSeq + 1;
-    return firstTurnEnding([...core.store.state.committedEvents.filter(event => event.sourceSeq >= unreadFrom), ...core.heldEvents(TURN_END_EVENT_TYPES)]);
+    return firstTurnEnding([...core.store.state.committedEvents.filter(event => event.sourceSeq >= unreadFrom), ...core.arrivedEvents(TURN_END_EVENT_TYPES)]);
   }
 
   /** Fork: wait until the Runner's backlog is here and mapped; whether there was anything to wait for. */

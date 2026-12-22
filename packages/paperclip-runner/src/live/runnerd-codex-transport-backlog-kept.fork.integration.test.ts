@@ -295,17 +295,52 @@ describe("a further turn that the provider began itself while no controller was 
   }, 40_000);
 });
 
+describe("a turn that ended among the last events the journal has room for", () => {
+  it.each([4_030, 4_085])("is told as running, not the one after it, %i events back", async (count) => {
+    const { runner, first, attach, applied, restore, saving } = await session();
+    const turnId = runner.activeTurnId!;
+    await first.detachControllerForRestart();
+    await restore();
+    const acked = runner.ackedSourceSeq;
+    runner.emit(...items(count));
+    runner.completeTurn();
+    runner.startOwnTurn("own-turn");
+    runner.emit(...items(3_000));
+    saving.tasks = 40;
+    const second = attach({ ...applied(acked), resumeActiveTurnId: turnId });
+    const { thread } = await second.transport.request("thread/read", {}) as { thread: { turns: unknown[] } };
+    expect(thread.turns).toEqual([{ id: turnId, status: "inProgress" }]);
+    const seen = await readTurns(second.transport.notifications()[Symbol.asyncIterator](), runner.lastSourceSeq);
+    expect([...new Set(seen.map(event => event.sourceSeq))]).toEqual(range(acked, runner.lastSourceSeq));
+    expect(seen.filter(event => event.sourceSeq > acked + count + 1 && event.turnId !== "own-turn")).toEqual([]);
+    expect(seen.filter(event => event.sourceSeq <= acked + count + 1 && event.turnId !== turnId)).toEqual([]);
+  }, 40_000);
+});
+
 describe("a question that was answered while no controller was attached", () => {
-  it.each([1_000, 9_000])("is not asked again when its answer is %i events behind it, unlike one that is still open", async (count) => {
+  // The last ones fall among the events that the journal has just room for.
+  it.each([1_000, 9_000, 4_030, 4_045, 4_060, 4_075, 4_085])("is not asked again when its answer is %i events behind it, unlike one that is still open", async (count) => {
     const asked = (requestId: string): SyntheticEvent => ({ eventType: "runtime_request.created", priority: 0, payload: { request: { requestId, type: "input",
       requestKind: "user_input", itemId: `${requestId}-item`, origin: { method: "item/tool/requestUserInput" }, input: { schema: "paperclip.question_set.v1",
         questions: [{ id: "color", header: "Color", question: "Which color?", prompt: "Which color?", type: "text",
           options: [{ id: "red", label: "Red", description: "r" }, { id: "blue", label: "Blue", description: "b" }], required: true }] } } } });
     const { second, runner, acked } = await absence([asked("answered"), asked("open"), ...items(count),
-      { eventType: "runtime_request.resolved", priority: 0, payload: { requestId: "answered", requestKind: "user_input", requestType: "input" } }, ...items(5)], false);
+      { eventType: "runtime_request.resolved", payload: { requestId: "answered", requestKind: "user_input", requestType: "input" } }, ...items(3_000)], false);
     await second.transport.request("thread/read", {});
     if (count > 4_096) expect(runner.ackedSourceSeq).toBeLessThan(acked + count);
     expect(second.transport.takeRestoredRuntimeRequests!().map(request => request.id)).toEqual(["open"]);
+  }, 40_000);
+});
+
+describe("a driver that does not read", () => {
+  it("leaves the Runner what the journal has no room for, and nothing that the journal holds", async () => {
+    const { runner, second, acked, last, notifications, core } = await absence(items(9_000), false);
+    await second.transport.request("thread/read", {});
+    await cursorAtRest(runner);
+    // The journal holds 4,096 events, from the first of the session on.
+    expect(core().store.state.committedEvents.at(-1)!.sourceSeq).toBe(4_096);
+    expect(runner.ackedSourceSeq).toBe(4_096);
+    expect(await readThrough(notifications, last)).toEqual(range(acked, last));
   }, 40_000);
 });
 

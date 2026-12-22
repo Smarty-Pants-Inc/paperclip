@@ -32,6 +32,8 @@ export async function session() {
   let core!: DurablePrpControlPlane;
   const bundles: Bundle[] = [];
   let checkpoint: DurablePrpCheckpoint | null = null;
+  /** How many tasks the database takes to save a checkpoint. */
+  const saving = { tasks: 0 };
   cleanups.push(async () => {
     for (const bundle of bundles) await bundle.detachControllerForRestart().catch(() => undefined);
     runner.exit();
@@ -47,7 +49,10 @@ export async function session() {
     // A warm attachment registers the same control plane again, for the run it attaches.
     if (next === core) return { connectUrl: next.connectUrl, release: () => undefined };
     core = next;
-    next.setCheckpointPersistence(async saved => { checkpoint = saved; });
+    next.setCheckpointPersistence(async saved => {
+      for (let task = 0; task < saving.tasks; task += 1) await new Promise<void>(resolve => { setImmediate(resolve); });
+      checkpoint = saved;
+    });
     await next.start();
     return { connectUrl: next.connectUrl, release: () => undefined,
       ...(adopted ? { activate: async () => { void runner.connect(next.connectUrl); } } : {}) };
@@ -75,7 +80,7 @@ export async function session() {
   };
   /** The run's transcript holds everything through this Runner event, as the database reports it to the next controller. */
   const applied = (sourceSeq: number) => ({ applicationFrontier: async () => ({ sourceEventId: `synthetic:${sourceSeq}`, sourceSeq, committed: [] }) });
-  return { root, applied, runner, first, attach, restore, core: () => core };
+  return { root, saving, applied, runner, first, attach, restore, core: () => core };
 }
 
 /** Read until the notification of `lastSourceSeq`; the Runner events delivered, in order. */

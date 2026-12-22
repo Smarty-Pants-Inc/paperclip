@@ -4668,20 +4668,20 @@ export class DurablePrpControlPlane {
     return this.#eventOwner !== null && !this.#eventOwner.isClosed && this.#eventOwner.eventHeld;
   }
 
-  /** Fork: the held events of these types, in order: this controller knows them, only the Runner keeps them. */
-  heldEvents(eventTypes: ReadonlySet<string>): Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "sourceEventId" | "eventType" | "priority" | "envelope">[] {
+  /** Fork: the events of these types that have arrived and are not committed yet, in order: only the Runner keeps them so far. */
+  arrivedEvents(eventTypes: ReadonlySet<string>): Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "sourceEventId" | "eventType" | "priority" | "envelope">[] {
     const connection = this.#eventOwner;
-    if (connection === null || !this.holdsEvents) return [];
-    const held: ReturnType<DurablePrpControlPlane["heldEvents"]> = [];
+    if (connection === null || connection.isClosed) return [];
+    const arrived: ReturnType<DurablePrpControlPlane["arrivedEvents"]> = [];
     for (const envelope of connection.arrivedEvents) {
       const payload = envelope.payload;
       if (!isRecord(payload) || !eventTypes.has(String(payload.eventType)) || envelope.runId !== this.#identity.runId) continue;
       const validated = validatePrpEvent(payload);
       if (!validated.ok || validated.event.sourceSeq <= this.#store.state.ackedSourceSeq) continue;
       const { sourceSeq, sourceEventId, eventType, priority } = validated.event;
-      held.push({ sourceSeq, sourceEventId, eventType, priority, envelope });
+      arrived.push({ sourceSeq, sourceEventId, eventType, priority, envelope });
     }
-    return held;
+    return arrived;
   }
 
   committedEventProgressAt(): number | null {
@@ -6792,13 +6792,13 @@ export class DurablePrpControlPlane {
       const held = eventToEvict === null ? null
         : this.#holdEventEviction?.(this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
       if (held === null) break;
+      // The acknowledgement of the last events before it was put off to the end of this burst, and nobody sees them before their
+      // checkpoint is written. What is held begins where those end, so first them.
+      await this.#acknowledgeDeferredEvents(connection);
       connection.eventHeld = true;
       for (const result of connection.arrivedResults) {
         if (this.#answerPastHeldEvent(connection, result)) connection.arrivedResults.delete(result);
       }
-      // The acknowledgement of the last events before it was put off to the end of this burst, and nobody sees them, nor a result
-      // behind them, before their checkpoint is written.
-      await this.#acknowledgeDeferredEvents(connection);
       await Promise.race([held, connection.whenClosed]);
       connection.eventHeld = false;
       if (connection.isClosed) {
