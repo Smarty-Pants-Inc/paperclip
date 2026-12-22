@@ -48,12 +48,12 @@ const namesInput = (id: ReturnType<typeof sql> | null) => (value: ReturnType<typ
   ? sql`(case when jsonb_typeof(${value}) = 'array' then ${value} ? ${id} else false end)`
   : sql`(case when jsonb_typeof(${value}) = 'array' then jsonb_array_length(${value}) > 0 else false end)`;
 
-/** Whether the comment `id` opened answer_run: its wake or carried messages, or a first-turn claim. With null, whether anything did. */
-function runOpenedWith(id: ReturnType<typeof sql> | null) {
-  const names = namesInput(id), context = sql`answer_run.context_snapshot`;
+/** Whether the comment `id` opened `run`: its wake or carried messages, or a first-turn claim. With null, whether anything did. */
+export function runOpenedWith(id: ReturnType<typeof sql> | null, run = sql`answer_run`) {
+  const names = namesInput(id), context = sql`${run}.context_snapshot`;
   return sql`(${id ? sql`coalesce(${context}->>'wakeCommentId' = ${id}, false)` : sql`${context}->>'wakeCommentId' is not null`}
     or ${names(sql`${context}->'wakeCommentIds'`)} or ${names(sql`${context}->'carriedQuestionCommentIds'`)}
-    or (coalesce(${context}#>>'{firstTurnQueuedInput,runId}' = answer_run.id::text, false)
+    or (coalesce(${context}#>>'{firstTurnQueuedInput,runId}' = ${run}.id::text, false)
       and ${names(sql`${context}#>'{firstTurnQueuedInput,commentIds}'`)}))`;
 }
 
