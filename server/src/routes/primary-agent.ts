@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { agents, companies, issues, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { primaryAgentMessageSchema, updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -10,8 +10,9 @@ import { agentPeerAccess, authorizationDeniedDetails, authorizationService } fro
 import { heartbeatService } from "../services/heartbeat.js";
 import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
 import { sendPrimaryAgentMessage } from "../services/primary-agent-messages.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { LOCAL_BOARD_USER_ID, listPrimaryAgents, primaryAgentService } from "../services/primary-agent.js";
-import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, hasCompanyAccess, isProfileLockedBoardKey } from "./authz.js";
 
 /** Sign-up saves the email as the display name when none is given: never show that, or an address-like name. */
 function displayNameOrNull(name: string | null, email: string | null): string | null {
@@ -84,7 +85,8 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
   // product marks no other setup or service account). An email is never returned as a name, and an agent the actor
   // may not read is left out. Same audience as the company user directory: assertCompanyAccess also refuses a
   // restricted integration key. A primary agent reads the same list, to address another person's primary agent;
-  // every other agent is refused.
+  // every other agent is refused. When the instance operator has set experimental.principalAgentIds, only listed
+  // agents are listed.
   router.get("/companies/:companyId/primary-agents", async (req, res) => {
     const companyId = req.params.companyId as string;
     if (req.actor.type !== "agent") assertBoard(req);
@@ -94,7 +96,7 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
     const mine = req.actor.type === "board" && req.actor.userId ? await svc.get(companyId, req.actor.userId) : null;
     const rows = await listPrimaryAgents(db, companyId, {
       userId: req.actor.type === "board" ? req.actor.userId : null, agentId: callerAgentId ?? mine?.primaryAgentId,
-    });
+    }, (await instanceSettingsService(db).getExperimental()).principalAgentIds);
     const visible: Array<{ userId: string; userName: string | null; agentId: string; conversationIssueId: string | null }> = [];
     for (const row of rows) {
       // The person's own choice (PUT .../primary-agent/me/listing): a primary agent they took off the list is shown to
@@ -108,6 +110,31 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
         conversationIssueId: callerAgentId ? null : await readableConversationId(req, companyId, row.agentId, row.userId) });
     }
     res.json(visible);
+  });
+  // The agents the operator marks as principals' agents (experimental.principalAgentIds), limited to this company's
+  // agents the actor may read, or null while the mark is unset. The sidebar uses this board-only list to filter
+  // chat pins and Recents for company members, including those who are not instance admins.
+  router.get("/companies/:companyId/principal-agents", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (isProfileLockedBoardKey(req)) {
+      throw forbidden("Profile-locked board API keys cannot list principals' agents", { code: "scope_denied" });
+    }
+    const listed = (await instanceSettingsService(db).getExperimental()).principalAgentIds;
+    if (!listed) {
+      res.json({ agentIds: null });
+      return;
+    }
+    const rows = await db.select({ id: agents.id }).from(agents)
+      .where(and(eq(agents.companyId, companyId), inArray(agents.id, listed)));
+    const agentIds: string[] = [];
+    for (const row of rows) {
+      const decision = await access.decide({ actor: req.actor, action: "agent:read",
+        resource: { type: "agent", companyId, agentId: row.id } });
+      if (decision.allowed) agentIds.push(row.id);
+    }
+    res.json({ agentIds });
   });
   // A primary agent writes to another person's primary agent, named by the person (POST .../primary-agents/:userId/messages).
   // The server finds that agent and its chat with its person; the answer names neither, so a person's choice to leave

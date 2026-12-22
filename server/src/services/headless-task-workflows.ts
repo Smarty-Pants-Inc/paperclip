@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { withActedVia } from "./activity-origin.js";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
+import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import {
   activityLog,
   channels,
@@ -536,6 +537,7 @@ export async function handoffTask(
     }
 
     if (finalChannel && finalChannel.id !== issue.channelId) {
+      if (issue.channelId) await recordTaskContentWithdrawn(tx, { companyId: issue.companyId, issueIds: [issue.id] });
       await tx
         .update(channels)
         .set({ lastActivityAt: now, updatedAt: now })

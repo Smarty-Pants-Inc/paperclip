@@ -15,6 +15,7 @@ import { validate } from "../middleware/validate.js";
 import { resolveSentryDsns } from "../sentry-dsn.js";
 import { logger } from "../middleware/logger.js";
 import { loadBoardBootstrap } from "../services/board-bootstrap.js";
+import { personalCompanyReadScope } from "./authz.js";
 import {
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
@@ -60,6 +61,7 @@ export function authRoutes(db: Db) {
           userId: req.actor.userId,
           companyIds: req.actor.companyIds,
           isInstanceAdmin: req.actor.isInstanceAdmin,
+          preferenceScope: personalCompanyReadScope(req),
         }).catch((err) => {
         logger.warn({ err }, "failed to load optional board bootstrap");
         return undefined;
