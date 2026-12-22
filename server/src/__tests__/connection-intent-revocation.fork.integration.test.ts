@@ -55,7 +55,7 @@ describe("connection-intent tool grants on a company-wide install", () => {
     return { status: response.status, body: await response.json() };
   }
 
-  async function fixture(kind: "organization" | "user" = "organization") {
+  async function fixture(kind: "organization" | "user" = "organization", lowTrust = true) {
     const { db } = server;
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), issueId = randomUUID();
     const connectionId = randomUUID(), applicationId = randomUUID(), catalogEntryId = randomUUID(), askFirstEntryId = randomUUID();
@@ -66,7 +66,7 @@ describe("connection-intent tool grants on a company-wide install", () => {
     });
     await db.insert(agents).values({
       id: agentId, companyId, name: "Reader", role: "engineer", adapterType: "process",
-      status: "running", permissions: { trustPreset: "low_trust_review" },
+      status: "running", permissions: lowTrust ? { trustPreset: "low_trust_review" } : {},
     });
     await db.insert(issues).values({ id: issueId, companyId, title: "Read notes", status: "in_progress", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({
@@ -107,7 +107,7 @@ describe("connection-intent tool grants on a company-wide install", () => {
       eq(toolPolicies.companyId, companyId), eq(toolPolicies.enabled, true),
     ));
     const granted = await policies();
-    expect(granted.map(row => row.policyType).sort()).toEqual(["allow", "require_approval"]);
+    expect(granted.map(row => row.policyType).sort()).toEqual(lowTrust ? ["allow", "require_approval"] : ["require_approval"]);
     const session = await request("/api/tool-gateway/sessions", { ...scope, issueId });
     expect(session.status).toBe(201);
     const headers = { "x-paperclip-tool-gateway-token": session.body.token };
@@ -148,11 +148,37 @@ describe("connection-intent tool grants on a company-wide install", () => {
     });
   }
 
+  // An ordinary agent has no named allow. Where the company allows the connection's tools in general, the
+  // grant's approval rule is all that makes the ask-first tool ask, so it must outlive a grant given back.
+  // The tool is called only after the grant is back: an earlier parked question would answer for the later call.
+  for (const way of ["archive", "disable", "unbind", "unshare"] as const) {
+    it(`still asks an ordinary agent for the ask-first tool once ${way} is undone`, async () => {
+      const f = await fixture(way === "unshare" ? "user" : "organization", false);
+      const { db } = server;
+      const [general] = await db.insert(toolPolicies).values({
+        companyId: f.companyId, name: "Allow notes", policyType: "allow", priority: 50, selectors: { connectionId: f.connectionId },
+      }).returning();
+      if (way === "unshare") {
+        const [shared] = await db.select().from(connectionGrantDelegations).where(eq(connectionGrantDelegations.grantId, f.grantId));
+        const path = `/api/tool-connections/${f.connectionId}/grants/${f.grantId}/delegations/${shared!.id}`;
+        expect(await request(path, undefined, {}, "DELETE")).toMatchObject({ status: 200 });
+        await db.insert(connectionGrantDelegations).values(shared!);
+      } else {
+        expect(await f[way]()).toMatchObject({ status: 200 });
+        if (way === "unbind") {
+          expect(await request(`/api/companies/${f.companyId}/tools/profiles/${f.profileId}/bind`, { targetType: "agent", targetId: f.agentId }))
+            .toMatchObject({ status: 201 });
+        } else expect(await request(`/api/tool-profiles/${f.profileId}`, { status: "active" }, {}, "PATCH")).toMatchObject({ status: 200 });
+      }
+      expect.soft(await f.callAskFirst()).toMatchObject({ status: 409, body: { reasonCode: "approval_required" } });
+      expect((await f.policies()).filter(row => row.id !== general!.id)).toEqual(f.granted);
+    });
+  }
+
   // Ending a grant must not cost the question it had: given back, the ask-first tool still asks.
   for (const way of ["archive", "disable", "unbind", "exclude"] as const) {
     it(`still asks for the ask-first tool, and needs a new approval for the other, once ${way} is undone`, async () => {
       const f = await fixture();
-      expect(await f.callAskFirst()).toMatchObject({ status: 409, body: { reasonCode: "approval_required" } });
       if (way === "exclude") {
         for (const effect of ["exclude", "include"]) for (const id of [f.catalogEntryId, f.askFirstEntryId]) {
           const [entry] = await server.db.select().from(toolProfileEntries).where(and(
