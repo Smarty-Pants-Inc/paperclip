@@ -2370,8 +2370,10 @@ export async function finalizeNativeRun(input: {
       && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation"
         // Fork: so does a finished turn's own continuation, as after the tool-call limit.
         || (terminalState === "succeeded" && effect.kind === "schedule_retry"));
-    // The wait that replaces such a retry keeps the retry's ownership check at the commit.
+    // The wait that replaces such a retry keeps the retry's checks at the commit: the owner, and after the tool-call
+    // limit also a child's report or a chat request that arrived since this decision was made.
     const stoppedRetry = stoppedContinuation && proposedDecision.effects.some(effect => effect.kind === "schedule_retry");
+    const stoppedCapRetry = stoppedRetry && capDecision(proposedDecision.reasonCode);
     const stoppedStatusOverride = nativeRunTurnStopRequested(savedStop)
       && (proposedDecision.toStatus !== authoritativeIssue.status
         || ["done", "in_review"].includes(proposedDecision.statusAction));
@@ -2475,7 +2477,7 @@ export async function finalizeNativeRun(input: {
           decision.reasonCode === "native_plan_accepted_waiting_for_continuation"
             ? planWait?.source : undefined,
         requirePendingCapQuestionId: capReport && decision.reasonCode === OWN_QUESTION_UNANSWERED_REASON ? ownQuestion ?? undefined : undefined,
-        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode)) && !reviewContext
+        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode) || stoppedCapRetry) && !reviewContext
           ? childCompletionRecipient : undefined,
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
           ? { agentId: run.agentId, reviewContext }
@@ -2490,7 +2492,7 @@ export async function finalizeNativeRun(input: {
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE
           || decision.reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE || stoppedRetry
-          ? { agentId: run.agentId, reviewContext } : undefined,
+          ? { agentId: run.agentId, reviewContext, noQueuedChatRequest: stoppedCapRetry } : undefined,
         requireBoardResponseWaitSource:
           decision.reasonCode === "board_response_waiting" || repairBoardResponseWait
             ? boardResponseWait?.source

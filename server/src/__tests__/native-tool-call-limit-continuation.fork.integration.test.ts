@@ -375,13 +375,15 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(context?.executionRetryAccounting).toMatchObject({ toolCallLimitContinuations: 2 });
   }, 120_000);
 
-  it.each(["chat", "late chat", "child", "late child"])("a capped plain reply yields to the queued %s", async kind => {
+  it.each(["chat", "late chat", "child", "late child", "late chat after a person's Stop", "late child after a person's Stop"])("a capped plain reply yields to the queued %s", async kind => {
     const id = randomUUID();
-    const chat = kind.endsWith("chat");
+    const chat = kind.includes("chat");
     const late = kind.startsWith("late");
     const trigger = `late_input_${id.replaceAll("-", "")}`;
     try {
       const { decision, retries, issue } = await capRun({ plainReply: true, claimPolicy: true, beforeFinalize: async (issueId, runId) => {
+        if (kind.endsWith("Stop")) await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+          || ${JSON.stringify({ personStop: { requestedAt: new Date().toISOString(), userId } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
         const context = chat ? { chatConversationId: randomUUID(), wakeReason: "issue_commented" }
           : { nativeChildCompletionDecisionId: randomUUID(), completedChildIssueId: randomUUID(),
             childIssueSummaries: [{ summary: "The child has finished." }], wakeReason: "issue_children_completed" };
@@ -407,7 +409,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       expect.soft(retries).toEqual([]);
       expect(issue).toMatchObject({ status: "in_progress", executionRunId: null });
       expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0])
-        .toMatchObject({ status: kind === "late child" ? "queued" : "deferred_issue_execution", runId: null });
+        .toMatchObject({ status: late && !chat ? "queued" : "deferred_issue_execution", runId: null });
     } finally {
       if (late) {
         await db.execute(sql.raw(`drop trigger if exists ${trigger} on native_run_finalizations`));
