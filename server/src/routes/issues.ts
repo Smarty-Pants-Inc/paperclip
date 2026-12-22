@@ -15836,9 +15836,10 @@ export function issueRoutes(
 
       const actor = getActorInfo(req);
       const normalizedChildren = [];
+      const generatedReviewIds = new Set<string>();
       for (const child of requestedChildren) {
         const executionPolicy = applyActorMonitorScheduledBy(
-          normalizeIssueExecutionPolicy(child.executionPolicy),
+          normalizeIssueExecutionPolicy(child.executionPolicy, generatedReviewIds),
           actor.actorType,
         );
         await assertCanManageIssueMonitor(
@@ -15903,6 +15904,7 @@ export function issueRoutes(
         acceptedPlanRevisionId: req.body.acceptedPlanRevisionId,
         children: normalizedChildren,
         askedChildren: requestedChildren,
+        generatedReviewIds,
         ...(piLevelRefusalForNewClaim ? { assertNewClaimAllowed: async () => { throw piLevelRefusalForNewClaim; } } : {}),
         actorAgentId: actor.agentId,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,

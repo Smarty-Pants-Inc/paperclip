@@ -210,6 +210,7 @@ import {
 import type {
   AcceptedPlanDecomposition,
   ExecutionWorkspace,
+  IssueExecutionPolicy,
   IssueBlockerStalledWakeContext,
   IssueComment,
   IssueCommentAuthorType,
@@ -2267,8 +2268,9 @@ type AcceptedPlanDecompositionInput = {
   inOneTransaction?: true;
   acceptedPlanRevisionId: string;
   children: IssueChildCreateInput[];
-  /** The same children as the caller sent them, before the server chained them or gave their review stages ids. */
-  askedChildren?: Pick<IssueChildCreateInput, "status" | "blockedByIssueIds" | "executionPolicy">[];
+  /** Before watchdog serialization. Review IDs generated for this request are not caller choices. */
+  askedChildren?: Pick<IssueChildCreateInput, "status" | "blockedByIssueIds">[];
+  generatedReviewIds?: ReadonlySet<string>;
   actorAgentId?: string | null;
   actorUserId?: string | null;
   actorRunId?: string | null;
@@ -2549,57 +2551,80 @@ function normalizeIssuePlanDecompositionChildIds(value: unknown): string[] {
   );
 }
 
-/**
- * With tasks.privacy set, a half-made plan is finished by the same plan, with or without the private marks on children
- * not made yet, from any session or run whose caller may do so. Returns the claim's drafts as this request leaves them,
- * or null when it adds a mark or changes anything else its caller sent. A child already made keeps its draft.
- */
+// A retry can remove private marks, not replace the saved choices. Compare the *effective*
+// drafts, translating only values the server supplied. A match is never permission to
+// throw away a saved value whose origin (caller or server) the old claim cannot tell us.
 function resumedPlanDrafts(claim: IssuePlanDecompositionRow, data: AcceptedPlanDecompositionInput): IssueChildCreateInput[] | null {
-  const { children, askedChildren = children } = data;
   const drafts = claim.requestedChildren as unknown as IssueChildCreateInput[];
-  if (claim.status !== "in_flight" || children.length !== drafts.length) return null;
-  const madeIds = normalizeIssuePlanDecompositionChildIds(claim.childIssueIds);
-  // In the shape the claim was saved in, but before the server chained the children.
-  const sent = JSON.parse(JSON.stringify(children.map((child, i) =>
-    ({ ...child, status: askedChildren[i]!.status, blockedByIssueIds: askedChildren[i]!.blockedByIssueIds })))) as IssueChildCreateInput[];
-  // The claim holds a watchdog task's children as chained: blocked, each waiting for the one before it, the first for an
-  // open follow-up. Its caller could not know a draft's id, so that id shows the chain. Take the chain off to compare what
-  // was asked. The status it replaced was never saved.
-  const waitsFor = (child: IssueChildCreateInput, id: string | null | undefined) => Boolean(id && child.blockedByIssueIds?.includes(id));
-  const followUpId = drafts[0]!.blockedByIssueIds?.at(-1);
-  const firstIsChained = drafts[1] ? waitsFor(drafts[1], drafts[0]!.id)
-    : waitsFor(children[0]!, followUpId) && !waitsFor(sent[0]!, followUpId);
-  const saved = drafts.map((draft, i) => {
-    const link = i > 0 ? drafts[i - 1]!.id : firstIsChained ? followUpId : null;
-    if (draft.status !== "blocked" || !waitsFor(draft, link)) return draft;
-    const askedForIt = i === 0 && waitsFor(sent[0]!, link);
-    return { ...draft, status: sent[i]!.status,
-      blockedByIssueIds: draft.blockedByIssueIds!.filter((id) => id !== link || askedForIt) };
-  });
-  const sentStageIds = new Set<unknown>();
-  JSON.stringify(askedChildren.map((child) => child.executionPolicy), (key, value) => {
-    if (key === "id") sentStageIds.add(value);
-    return value;
-  });
-  // What was asked, without what the server adds for who asks and when.
-  const asked = (child: IssueChildCreateInput) => ({
-    ...child, visibility: null, workspaceSelectionActor: null, actorRunId: null, actorResponsibleUserId: null,
-    trustExplicitResponsibleUserId: null, sourceTrust: null, blockedByIssueIds: child.blockedByIssueIds ?? [],
-    executionPolicy: JSON.stringify(normalizeAcceptedPlanDecompositionFingerprintValue(child.executionPolicy ?? null),
-      // The server generates an id that was not sent, and fills in who scheduled a monitor.
-      (key, value) => key === "scheduledBy" || (key === "id" && !sentStageIds.has(value)) ? undefined : value),
-  }) as unknown as IssueChildCreateInput;
-  const print = (list: IssueChildCreateInput[]) => createAcceptedPlanDecompositionRequestFingerprint(
-    { acceptedPlanRevisionId: claim.acceptedPlanRevisionId, children: list.map(asked) });
-  if (print(saved) !== print(sent) ||
-    sent.some((child, i) => child.visibility === "private" && drafts[i]!.visibility !== "private")) return null;
-  // A chained child waits for the child that was really made, not for this request's id of it.
-  const realId = new Map(children.map((child, i) => [child.id, madeIds[i]]));
-  return drafts.map((draft, i) => {
-    if (i < madeIds.length) return draft;
-    const child = children[i]!;
+  if (claim.status !== "in_flight" || data.children.length !== drafts.length) return null;
+  const made = normalizeIssuePlanDecompositionChildIds(claim.childIssueIds);
+  // Same JSON shape as the claim. Do not mutate the request between the two claim reads.
+  const retry = JSON.parse(JSON.stringify(data.children)) as IssueChildCreateInput[];
+  for (const [i, child] of retry.entries()) {
+    const draft = drafts[i]!;
+    if (child.visibility === "private" && draft.visibility !== "private") return null;
+
+    // Bind only newly generated review IDs to their saved slots. Explicit IDs, principals,
+    // order, and the rest of the policy must still match, including in already made work.
+    const policy = child.executionPolicy as IssueExecutionPolicy | null;
+    const saved = draft.executionPolicy as IssueExecutionPolicy | null;
+    for (const [j, stage] of policy?.stages.entries() ?? []) {
+      const prior = saved?.stages[j];
+      if (!prior) return null;
+      if (data.generatedReviewIds?.has(stage.id)) stage.id = prior.id;
+      for (const [k, participant] of stage.participants.entries()) {
+        const previous = prior.participants[k];
+        if (!previous) return null;
+        if (data.generatedReviewIds?.has(participant.id)) participant.id = previous.id;
+      }
+    }
+  }
+
+  // Only fresh draft IDs prove a generated link. Compare dependencies in the
+  // original ID space, including the entire first child's list if still pending.
+  const originalIds = new Map(retry.map((child, i) => [child.id, drafts[i]!.id!]));
+  const comparable = retry.map((child, i) => {
+    if (i === 0 && made.length && data.askedChildren) {
+      // The route can now chain the first child to itself, or its earlier follow-up
+      // may have closed. Only for this already made child, keep the original link
+      // and blocked status if a watchdog chain could have supplied them.
+      const asked = data.askedChildren[0]!;
+      const first = drafts[0]!;
+      const waits = first.blockedByIssueIds;
+      if (first.status === "blocked" && waits?.length && first.id && drafts[1]?.blockedByIssueIds?.includes(first.id)) {
+        const blockers = asked.blockedByIssueIds ?? [];
+        const kept = blockers.length === waits.length - 1 ? [...blockers, waits[waits.length - 1]!] : blockers;
+        return { ...child, status: first.status, blockedByIssueIds: kept };
+      }
+      return { ...child, status: asked.status, blockedByIssueIds: asked.blockedByIssueIds };
+    }
     if (!child.blockedByIssueIds) return child;
-    return { ...child, blockedByIssueIds: child.blockedByIssueIds.map(id => realId.get(id) ?? id) };
+    return { ...child, blockedByIssueIds: child.blockedByIssueIds.map(id => originalIds.get(id) ?? id) };
+  });
+
+  // Only the authorized sender, resolved channel and monitor scheduler are refreshed.
+  // Other than visibility, every caller field participates by default.
+  const choices = (child: IssueChildCreateInput) => {
+    const policy = child.executionPolicy as IssueExecutionPolicy | null;
+    return {
+      ...normalizeAcceptedPlanDecompositionFingerprintChild(child),
+      visibility: undefined,
+      workspaceSelectionActor: undefined,
+      actorRunId: undefined,
+      actorResponsibleUserId: undefined,
+      trustExplicitResponsibleUserId: undefined,
+      sourceTrust: undefined,
+      blockedByIssueIds: child.blockedByIssueIds,
+      executionPolicy: policy?.monitor ? { ...policy, monitor: { ...policy.monitor, scheduledBy: null } } : child.executionPolicy,
+    };
+  };
+  if (!isDeepStrictEqual(drafts.map(choices), comparable.map(choices))) return null;
+
+  const realIds = new Map(retry.map((child, i) => [child.id, made[i]]));
+  return retry.map((child, i) => {
+    if (i < made.length) return drafts[i]!;
+    if (!child.blockedByIssueIds) return child;
+    return { ...child, blockedByIssueIds: child.blockedByIssueIds.map(id => realIds.get(id) ?? id) };
   });
 }
 

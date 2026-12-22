@@ -18,7 +18,7 @@ import {
 
 type Reply = Awaited<ReturnType<Api>>;
 type Draft = { title: string; status: string; visibility?: string; projectId?: string; assigneeAgentId?: string; channel?: string;
-  blockedByIssueIds?: string[]; executionPolicy?: object };
+  blockedByIssueIds?: string[]; executionPolicy?: object; assigneeUserId?: string; createdByUserId?: string; unblockDescriptor?: object };
 type Plan = { endpoint: string; revisionId: string; id: string; children: Draft[] };
 const privateMark = { visibility: "private" };
 const publish = { visibility: "open" };
@@ -62,6 +62,26 @@ describe("private work across concurrent requests and restarts", () => {
   const tasks: Record<string, string> = {};
   const partial: Record<string, Plan> = {};
   const followUps: Record<string, string> = {};
+  // Each edited field has a non-default value in a real saved claim. Never write those children:
+  // the first insert fails, and the server must reject each changed request before any insert.
+  const fields = (): Record<string, [unknown, unknown]> => ({
+    title: ["Prepare the change", "Another title"], description: ["Original text", "New text"],
+    projectId: [open, closed], projectWorkspaceId: [randomUUID(), randomUUID()], goalId: [randomUUID(), randomUUID()],
+    blockedByIssueIds: [[tasks.publish], [tasks.edit]], status: ["blocked", "backlog"],
+    scope: ["board", "agent"], workMode: ["skill_test", "standard"], harnessKind: ["skill_test", null],
+    priority: ["high", "low"], reviewPolicy: ["not_creator", "human_only"],
+    assigneeAgentId: [agent, other], requestDepth: [1, 2], responsibleUserId: [owner.id, editor.id],
+    billingCode: ["design", "print"], assigneeAdapterOverrides: [{ useProjectWorkspace: true }, { useProjectWorkspace: false }],
+    executionPolicy: [reviewBy(randomUUID()), { maxReviewRounds: 2 }],
+    executionWorkspaceId: [randomUUID(), randomUUID()], executionWorkspacePreference: ["reuse_existing", "inherit"],
+    workspaceSelection: [{ kind: "task_directory" }, { kind: "existing", workspaceId: randomUUID() }],
+    executionWorkspaceSettings: [{ sharedWorkspaceConcurrency: "serialize" }, { sharedWorkspaceConcurrency: "auto" }],
+    labelIds: [[randomUUID()], [randomUUID()]], kvLabels: [{ topic: "release" }, { topic: "test" }],
+    resultSchemaRef: ["report@1", "report@2"], channel: ["source", "ancestor"],
+    schemaBlocks: [[{ schema: "report", version: 1, data: { id: "one" } }], [{ schema: "report", version: 1, data: { id: "two" } }]],
+    watchdog: [{ agentId: agent }, { agentId: other }], acceptanceCriteria: [["Reviewed"], ["Posted"]],
+    blockParentUntilDone: [true, false],
+  });
   const reviewBy = (id: string) => ({ stages: [{ id, type: "review", participants: [{ type: "user", userId: owner.id }] }] });
   // One more change next to the marks left out, for a plan with its first child made. `unrelated` is refused already.
   const planChanges: Record<string, (first: Draft, last: Draft, ids: { made: string; elsewhere: string }) => Draft[]> = {
@@ -144,7 +164,7 @@ describe("private work across concurrent requests and restarts", () => {
 
     // Let the product make real watchdog review issues, the sources whose follow-ups it serializes.
     const watched: Record<string, string> = {};
-    for (const key of ["watchdog", "chain", "after", "single"]) {
+    for (const key of ["watchdog", "chain", "after", "single", "prerequisite"]) {
       watched[key] = await task(`Check the release (${key})`, { status: "done" });
       ok(await api("PUT", `/issues/${watched[key]}/watchdog`, { agentId: agent }));
     }
@@ -180,6 +200,33 @@ describe("private work across concurrent requests and restarts", () => {
       ok(await send(p), 500);
       expect((await claim(p))?.childIssueIds).toEqual([]);
       partial.single = p;
+
+      const blocker = await task("Required before release", { status: "todo" });
+      partial.prerequisite = await plan("Wait for release", [
+        { title: failure + " prepare", status: "blocked", blockedByIssueIds: [blocker], ...privateMark },
+        { title: "Deliver after preparation", status: "todo", ...privateMark },
+        { title: "Archive after delivery", status: "backlog", ...privateMark },
+      ], await source("prerequisite"));
+      partial.review = await plan("Check before release", [
+        { title: failure + " check", status: "backlog", executionPolicy: reviewBy(randomUUID()), ...privateMark },
+      ]);
+      const choices = Object.fromEntries(Object.entries(fields()).map(([key, [value]]) => [key, value])) as Draft;
+      partial.fields = await plan("Compare the saved choices", [
+        { title: failure + " first", status: "backlog", ...privateMark },
+        { ...choices, ...privateMark },
+        { title: "Check the change", status: "blocked", ...privateMark,
+          assigneeUserId: owner.id, unblockDescriptor: { owner: "board", action: "Review" } },
+      ]);
+      for (const kind of ["omit", "change"]) {
+        partial[kind] = await plan("Compare authors " + kind, [
+          { title: failure + kind, status: "backlog", ...privateMark, createdByUserId: editor.id },
+          { title: "Open " + kind, status: "backlog" },
+        ]);
+      }
+      for (const retry of [partial.prerequisite, partial.review, partial.fields, partial.omit!, partial.change!]) {
+        ok(await send(retry), 500);
+        expect((await claim(retry))?.childIssueIds).toEqual([]);
+      }
     });
     await server.stop();
     server = await startServerProcess(database.connectionString, home, port, "tasks.privacy");
@@ -455,6 +502,96 @@ describe("private work across concurrent requests and restarts", () => {
       else expect.soft(await waits(ids[1]!), key).toEqual([ids[0]]);
     }
   }, 60_000);
+
+  it("N30 a chain between drafts does not make the first child's own prerequisite optional", async () => {
+    const p = partial.prerequisite!;
+    const before = (await claim(p))!;
+    const [first, second, third] = unmarked(p);
+    const result = await send(p, [{ title: first!.title, status: "todo" }, second!, third!]);
+    const saved = await claim(p);
+    const written = await db.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, company), eq(issues.title, first!.title)));
+    const child = written.length ? await read(written[0]!.id) : null;
+    console.info("Dropped prerequisite", result.status, "children", saved?.childIssueIds.length,
+      "first status", child?.status, "blockers", child?.blockedBy.length);
+    expect(result.status).toBe(409);
+    expect(saved).toEqual(before);
+    expect(written).toHaveLength(0);
+    for (const edit of [{ title: first!.title, status: "blocked" }, { ...first!, status: "todo" }]) {
+      ok(await send(p, [edit, second!, third!]), 409);
+      expect(await claim(p)).toEqual(before);
+    }
+    // The server overwrote both later statuses. Omit one and change one: neither can displace "blocked".
+    const ids = ok(await api("POST", p.endpoint, { acceptedPlanRevisionId: p.revisionId,
+      children: [first, { title: second!.title }, { ...third, status: "todo" }],
+    }), 200).childIssueIds;
+    const corrected = (await claim(p))!;
+    for (const [i, blocker] of [first!.blockedByIssueIds![0], ids[0], ids[1]].entries()) {
+      expect(corrected.requestedChildren[i]).toMatchObject({ status: "blocked", blockedByIssueIds: [blocker] });
+      expect(await read(ids[i])).toMatchObject({ status: "blocked", blockedBy: [{ id: blocker }] });
+    }
+  });
+
+  it("N31 a review without its stage id keeps the saved id in the claim and child", async () => {
+    const p = partial.review!;
+    const before = (await claim(p))!;
+    const policy = before.requestedChildren[0]!.executionPolicy;
+    const [first] = unmarked(p);
+    const participant = { type: "user", userId: owner.id };
+    for (const stage of [
+      { id: randomUUID(), type: "review", participants: [participant] },
+      { type: "review", participants: [{ ...participant, id: randomUUID() }] },
+    ]) {
+      ok(await send(p, [{ ...first!, executionPolicy: { stages: [stage] } }]), 409);
+      expect(await claim(p)).toEqual(before);
+    }
+    const result = await send(p, [{ ...first!, executionPolicy: {
+      stages: [{ type: "review", participants: [participant] }],
+    } }]);
+    const [id] = ok(result, 200).childIssueIds;
+    const saved = (await claim(p))!.requestedChildren[0]!.executionPolicy;
+    const child = await read(id);
+    expect.soft(saved, "policy in claim").toEqual(policy);
+    expect.soft(child.executionPolicy, "policy on child").toEqual(policy);
+  });
+
+  it("N32 refuses each omitted or changed choice, without changing the claim or creating any child", async () => {
+    const p = partial.fields!;
+    const before = (await claim(p))!;
+    const rows = [fields(), {
+      assigneeUserId: [owner.id, editor.id], unblockDescriptor: [{ owner: "board", action: "Review" }, { owner: "board", action: "Release" }],
+    }];
+    for (const [index, row] of rows.entries()) {
+      for (const [field, [, changed]] of Object.entries(row)) {
+        for (const value of [undefined, changed]) {
+          const children = unmarked(p);
+          children[index + 1] = { ...children[index + 1]!, [field]: value };
+          const result = await send(p, children);
+          const label = field + (value === undefined ? " omitted" : " changed");
+          console.info(label, result.status);
+          expect(result.status, label + ": " + JSON.stringify(result.body)).toBe(409);
+          expect(await claim(p), label).toEqual(before);
+        }
+      }
+    }
+    expect(await childrenOf(p)).toHaveLength(0);
+  }, 60_000);
+
+  it("N33 permits only removing marks; the authenticated author, not an input field, identifies the new child", async () => {
+    for (const kind of ["omit", "change"]) {
+      const p = partial[kind]!;
+      const before = (await claim(p))!;
+      const [first, last] = unmarked(p);
+      ok(await send(p, [first!, { ...last!, ...privateMark }]), 409);
+      expect(await claim(p)).toEqual(before);
+      const correction = { ...first!, createdByUserId: kind === "omit" ? undefined : reader.id,
+        visibility: kind === "omit" ? undefined : "open" };
+      const [id] = ok(await send(p, [correction, last!]), 200).childIssueIds;
+      const expected = { createdByUserId: owner.id, visibility: "open" };
+      expect((await claim(p))!.requestedChildren[0]).toMatchObject(expected);
+      expect(await read(id)).toMatchObject(expected);
+    }
+  });
 
   it("N27 refuses another company's project edit and plan correction, and changes no row", async () => {
     // Not made by the author: a claim holds its sender's companies, so a later case could not send the same request again.
