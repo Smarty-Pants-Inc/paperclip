@@ -10,7 +10,7 @@ import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sd
 import { findTransientEnvironmentRpcUnavailableError } from "./environment-provider-unavailable-error.js";
 import { isSandboxProviderDiskFullError } from "./native-runtime/native-sandbox-disk-full.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
-import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
+import { captureRemoteWorkspaceDirectory, packedNodeProgram, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
@@ -820,7 +820,10 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
 }
 
 // The helper travels in the command itself, and many providers send a command as one shell string. Linux takes at
-// most 131,071 bytes there. With the built helper and this script the string has about 119,000.
+// most 131,071 bytes there, and the built helper alone would pass that as base64: the build keeps its comments, which
+// the test loader drops. So the helper is sent as a small program that unpacks itself and then runs as it is.
+let archiveHelperProgram: string | undefined;
+const packedArchiveHelper = () => archiveHelperProgram ??= Buffer.from(packedNodeProgram(remoteWorkspaceArchiveScript())).toString("base64");
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
   options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
@@ -839,7 +842,7 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
     await new Promise(done=>process.stdout.write(JSON.stringify({treeBytes:treeSize}),done));process.exit(0);}
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
-  const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"),
+  const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, packedArchiveHelper(),
     ...(options.measureTree ? [String(remoteWorkspaceTreeSizeLimit())] : [])]);
   let treeBytes: number | null = null;
   if (options.measureTree) {
@@ -888,6 +891,12 @@ export type RemoteWorkspaceSavePhaseTiming = {
 
 const elapsedSince = (started: number) => Math.max(0, Math.round(performance.now() - started));
 
+/**
+ * Lets a save leave out what its base has. The box compares with the list that it kept itself, and only if that is the
+ * list of the base named here. `base` is null when there is none yet; then the box only keeps its list. No caller in the
+ * product passes this: every server must read such a save first.
+ */
+export type WorkspaceDeltaCapture = { saveId: string; base: { snapshotId: string; manifestDigest: string } | null };
 export type CapturedWorkspaceReceipt = { manifestDigest: string; sha256: string; byteSize: number; entries: number };
 
 // Ours: transient read-only fallback failures of a save whose own capture met a full sandbox disk.
@@ -912,6 +921,7 @@ export async function captureRemoteWorkspaceArchive(input: {
    * manifest is fetched (`archiveBodySkipped`); the returned archive then holds no file bodies.
    */
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
+  delta?: WorkspaceDeltaCapture;
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -1039,6 +1049,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
+  delta?: WorkspaceDeltaCapture;
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
@@ -1064,7 +1075,7 @@ async function captureSandboxWorkspaceArchive(input: {
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{
-   const [helper,root,directory,budget]=process.argv.slice(1),canonical=path.join(directory,'captured');
+   const [helper,root,directory,budget,published,options]=process.argv.slice(1),canonical=path.join(directory,published);
    const readPair=async(dir,layout,required)=>{
     const st=await fs.lstat(dir).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(!st)return null;
     if(!st.isDirectory()||st.isSymbolicLink()||await fs.realpath(dir)!==dir)throw Error('unsafe_capture');
@@ -1081,7 +1092,7 @@ async function captureSandboxWorkspaceArchive(input: {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...(options?[options]:[])],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1110,8 +1121,13 @@ async function captureSandboxWorkspaceArchive(input: {
   });`;
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
+  // A save that turns whole after its delta was refused captures again, so the two never share one published directory.
+  const published = input.delta?.base ? "captured-delta" : "captured";
+  const listPath = path.posix.join(input.remoteCwd, ".paperclip-runtime", "workspace-save-base", "list.json");
+  const captureOptions = !input.delta ? "" : JSON.stringify({ keepList: { snapshotId: input.delta.saveId, listPath },
+    ...(input.delta.base ? { base: { ...input.delta.base, listPath } } : {}) });
   const runCapture = () => command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs);
+    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs), published, captureOptions], undefined, captureTimeoutMs);
   let output: string;
   try { output = await runCapture(); }
   catch (error) {
@@ -1134,7 +1150,7 @@ async function captureSandboxWorkspaceArchive(input: {
     || !Number.isSafeInteger(receipt.byteSize) || receipt.byteSize <= 0) throw new Error("remote_workspace_capture_receipt_invalid");
   timing.captureMs = elapsedSince(captureStarted); timing.byteSize = receipt.byteSize;
   if (Number.isSafeInteger(receipt.entries) && receipt.entries >= 0) timing.entries = receipt.entries;
-  const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, "captured", "workspace.pcws") : staged.archive;
+  const sandboxArchive = layout === "captured" ? path.posix.join(staged.directory, published, "workspace.pcws") : staged.archive;
   // These exact bytes are already saved: publication needs only the manifest, which the
   // receipt's digest proves. If the manifest cannot be fetched, download the archive as usual.
   if (input.reusesSavedArchive && await input.reusesSavedArchive(receipt)) {
@@ -1519,7 +1535,11 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   // Extraction writes and verifies every file of the archive: its budget follows the archive's expanded size.
   const extractTimeoutMs = remoteWorkspaceArchiveTimeoutMs(expandedBytes);
   await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract", extractTimeoutMs),
-    undefined, extractTimeoutMs));
+    undefined, extractTimeoutMs)).catch((error: unknown) => {
+    // The box counted the Git objects before it put the folder in place, and some are missing.
+    throw error instanceof Error && / archive=git_objects_missing(?: |$)/.test(error.message)
+      ? new Error("remote_workspace_snapshot_delta_invalid", { cause: error }) : error;
+  });
   // Publish the restored location before cleanup can fail, stall, or lose its
   // reply. The owner journals this receipt and then reclaims disposable staging.
   return { operationId, stagingRoot: parent, cleanupPending: true };

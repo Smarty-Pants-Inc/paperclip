@@ -9,6 +9,11 @@ export const executionWorkspaceSnapshots = pgTable("execution_workspace_snapshot
   sourceOperationId: uuid("source_operation_id").notNull(),
   sourceRunId: uuid("source_run_id"),
   parentSnapshotId: uuid("parent_snapshot_id"),
+  /**
+   * The workspace's own whole save this save can't be read without; null for a whole save. Triggers in migration 0605
+   * accept only a whole, committed save of the same workspace, and refuse to delete it while this save isn't deleted.
+   */
+  baseSnapshotId: uuid("base_snapshot_id"),
   generation: integer("generation").notNull(),
   epoch: integer("epoch").notNull(),
   status: text("status").$type<"pending" | "uploaded" | "committed" | "superseded" | "delete_requested" | "deleted">().notNull().default("pending"),

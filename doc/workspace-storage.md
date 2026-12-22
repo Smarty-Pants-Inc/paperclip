@@ -529,6 +529,37 @@ limits of Files and the time budget of a restore count the expanded size. On the
 server's own disk, restore refuses a compressed archive if its expanded file
 contents would leave less than 256 MiB free (`remote_workspace_archive_no_room_to_expand`).
 
+A save can also need another one, its base (`paperclip.remote-workspace-archive.v3`).
+Nothing in the product writes such a save yet, and no setting does. It has the
+full list of the folder, so the list's digest is the one that a whole save of the
+same folder has. A file that the base has with the same bytes at the same path is
+only marked, and everything else is in the save itself. The base is the last whole
+save of the same workspace. `base_snapshot_id` names it while the save is reserved,
+and never another one after that. Migration 0605 refuses a base from another
+workspace, a base that needs a base itself, and the deletion of a base that a save
+which isn't deleted still names. The base keeps its first deadline.
+
+- **When it is received,** the server checks that each file is in the save, whole,
+  or is in the base's list and was still taken from the base by the save before it.
+  A file that was changed or removed once is not taken from the base again. If the
+  check fails, or the base can't be read back, the same save is captured once more
+  as a whole one (`savesWhole`). After that no upload that needs the base can win.
+- **When it is read,** the server puts the two together in private scratch as one
+  full archive, checks every file against the list, and hands that to the ordinary
+  restore. At most 16 GiB of expanded files, 15 minutes, and a twentieth of the
+  disk stays free. No Git runs on the server for this.
+- **Before the restored folder is put in place,** the sandbox counts the Git objects
+  of each repository again, unreachable ones included. The save recorded the number
+  and one digest of all names.
+- **Files** reads one file from the save or the base, and only one that the chosen
+  save's own list names. If the base is lost, the save's own files can still be
+  opened.
+
+`remote_workspace_snapshot_base_invalid` says that the base is missing, damaged, or
+its key doesn't open. `remote_workspace_snapshot_delta_invalid` says that the save
+itself is damaged or doesn't match. Neither is retried, and neither ever starts the
+task in an empty folder. A storage outage and a full disk keep their own names.
+
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
 Unreferenced superseded versions receive a seven-day grace.
@@ -542,8 +573,9 @@ or an explicit owner retirement receipt. Deleting a workspace, losing its
 pointer or retiring an unfinished upload is not such a receipt.
 
 **Cleanup accepts only v1 for published saves.** It never deletes a published
-v2 (compressed) save, even after owner retirement, and never counts one as
-proof that an older save can be deleted. Publishing v2 can still mark a v1
+v2 (compressed) save or a v3 save (one that needs a base), even after owner
+retirement, and never counts one as proof that an older save can be deleted. So the
+base of a published v3 save stays too. Publishing v2 can still mark a v1
 save as superseded. If v2 is its only replacement and the owner has not
 retired the v1 save, cleanup returns the v1 save to committed without a
 deadline when it comes due. In a v1 → v2 → v1 chain, the last v1 can still

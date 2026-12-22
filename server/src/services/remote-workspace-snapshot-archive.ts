@@ -1,4 +1,5 @@
 import { Worker } from "node:worker_threads";
+import { deflateRawSync } from "node:zlib";
 import { workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
 
 /**
@@ -20,7 +21,7 @@ export async function workspaceArchive(input: {
    * bodies or writing anything, so an agent can repair its workspace before the
    * save runs. It accepts and refuses exactly what capture does for these rules.
    */
-  kind: "capture" | "restore" | "check";
+  kind: "capture" | "restore" | "check" | "rebuild";
   cwd?: string;
   archivePath: string;
   manifestPath?: string;
@@ -52,7 +53,30 @@ export async function workspaceArchive(input: {
    * Nothing in the product passes this yet, and no setting does: every server must read the format first.
    */
   compressFiles?: boolean;
-}): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
+  /**
+   * Capture only: leave out each file that the base has with the same bytes at the same path. The server names the base
+   * and the digest of its list. `listPath` is what this box kept of that list. If the two don't name the same base, the
+   * capture is whole. Nothing in the product passes this yet, and no setting does.
+   */
+  base?: { snapshotId: string; manifestDigest: string; listPath: string };
+  /** Capture only: keep the list of this save in the box, as save `snapshotId`, for a later capture to compare with. */
+  keepList?: { snapshotId: string; listPath: string };
+  /**
+   * Rebuild only: write the full archive of an archive that needs a base. Every file is checked against the list, and
+   * the base has to be the named one. With `baseListPath` alone nothing is written: it checks that each file is either
+   * in the archive or in that list.
+   */
+  baseSnapshotId?: string;
+  /** The files that the save before this one still took from the base. A file that was changed or removed once is not taken from there again. */
+  stillFromBase?: ReadonlySet<string>;
+  basePath?: string;
+  baseListPath?: string;
+  outputPath?: string;
+  /** Rebuild only: the most that all files may hold when they are expanded. */
+  maxExpandedBytes?: number;
+  /** Restore only: count each repository's objects again, if the archive says how many there were. This runs Git. */
+  countGitObjects?: boolean;
+}): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2" | "paperclip.remote-workspace-archive.v3"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
   const fs = await import("node:fs/promises");
   const { createReadStream } = await import("node:fs");
   const path = await import("node:path");
@@ -63,8 +87,9 @@ export async function workspaceArchive(input: {
   const { pipeline } = await import("node:stream/promises");
   // The list names this schema in both formats; the archive's first bytes tell the formats apart.
   const schema = "paperclip.remote-workspace-archive.v1" as const, compressedSchema = "paperclip.remote-workspace-archive.v2" as const;
-  const magic = Buffer.from("PCWS1\n"), compressedMagic = Buffer.from("PCWS2\n");
-  const totalBytes = 8, rowBytes = 7, chunkBytes = 1024 * 1024;
+  const deltaSchema = "paperclip.remote-workspace-archive.v3" as const, baseListSchema = "paperclip.remote-workspace-base-list.v1";
+  const magic = Buffer.from("PCWS1\n"), compressedMagic = Buffer.from("PCWS2\n"), deltaMagic = Buffer.from("PCWS3\n");
+  const totalBytes = 8, rowBytes = 7, maxNotesBytes = 1024 * 1024, chunkBytes = 1024 * 1024;
   const singlePass = input.singlePass === true || input.kind === "check";
   type Entry = { path: string; type: "directory" | "file" | "symlink"; mode?: number; size?: number; sha256?: string; target?: string };
   const fail = (reason: string): never => { throw new Error(`remote_workspace_archive_${reason}`); };
@@ -149,6 +174,25 @@ export async function workspaceArchive(input: {
       command.stdin?.end(stdin);
     }
   });
+  // Every object the repository has, reachable or not. Git's own checks pass when an unreachable one is lost, such as a
+  // dropped stash. Git lists the names in order and without doubles, so the digest depends on the names only.
+  type GitObjects = { path: string; count: number; digest: string };
+  const gitObjectNames = async (repo: string, relative: string): Promise<GitObjects> => {
+    check();
+    const names = child.spawn("git", ["-c", `core.hooksPath=${os.devNull}`, "-C", repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], {
+      signal: input.signal, timeout: gitTimeoutMs(), stdio: ["ignore", "pipe", "ignore"],
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" },
+    });
+    const closed = new Promise<number | null>((resolve, reject) => { names.once("error", reject); names.once("close", resolve); });
+    closed.catch(() => undefined);
+    const digest = crypto.createHash("sha256"); let count = 0;
+    for await (const bytes of names.stdout as AsyncIterable<Buffer>) {
+      digest.update(bytes);
+      for (let at = bytes.indexOf(10); at >= 0; at = bytes.indexOf(10, at + 1)) count++;
+    }
+    if (await closed !== 0) fail("invalid_git_repository");
+    return { path: relative, count, digest: digest.digest("hex") };
+  };
   const portableRemoteUrl = (value: string) => {
     if (!value || /[\u0000-\x20\u007f\\]/u.test(value)) return false;
     if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(value)) {
@@ -810,15 +854,28 @@ export async function workspaceArchive(input: {
         chunk.copy(writeBuf, writeUsed); writeUsed += chunk.length;
       };
       const fileEntries = entries.filter(entry => entry.type === "file");
-      const compress = input.compressFiles === true, table = Buffer.alloc(compress ? totalBytes + rowBytes * fileEntries.length : 0);
+      // What this box kept of the base's list counts only if it is the list of the base that the server names. A list
+      // that is missing, damaged or another save's makes this capture whole.
+      const baseFiles = !input.base ? null : await fs.readFile(input.base.listPath, "utf8").then(text => {
+        const list = JSON.parse(text) as { schema?: unknown; snapshotId?: unknown; manifestDigest?: unknown; files: [string, number, string][] };
+        return list.schema === baseListSchema && list.snapshotId === input.base!.snapshotId && list.manifestDigest === input.base!.manifestDigest
+          ? new Map(list.files.map(([name, size, sha256]) => [name, { size, sha256 }])) : null;
+      }).catch(() => null);
+      const inBase = (entry: Entry, sha256: string) => { const same = baseFiles?.get(entry.path); return same?.size === entry.size && same?.sha256 === sha256; };
+      const borrowed = new Set<Entry>();
+      const notes = !baseFiles ? null : Buffer.from(JSON.stringify({
+        base: { snapshotId: input.base!.snapshotId, manifestDigest: input.base!.manifestDigest },
+        git: await repositories.reduce(async (counted, relative) => [...await counted, await gitObjectNames(path.join(tree, relative), relative)],
+          Promise.resolve([] as GitObjects[])) }));
+      const compress = input.compressFiles === true || notes !== null, table = Buffer.alloc(compress ? totalBytes + rowBytes * fileEntries.length : 0);
       // Git's packs and loose objects are compressed already. Each chunk of another file is deflated on its own
       // and flushed to a byte boundary, so the chunks and one empty last block form a single deflate stream.
       const deflate = (bytes: Buffer, finishFlush: number) => new Promise<Buffer>((resolve, reject) =>
         zlib.deflateRaw(bytes, { finishFlush }, (error, packed) => error ? reject(error) : resolve(packed)));
       const deflates = (entry: Entry) => compress && entry.size! > 0 && !/(?:^|\/)\.git\/objects\//u.test(entry.path);
-      const writeRow = (index: number, deflated: boolean, stored: number) => {
+      const writeRow = (index: number, deflated: boolean, stored: number, fromBase = false) => {
         if (!compress) return;
-        table.writeUInt8(deflated ? 1 : 0, totalBytes + rowBytes * index); table.writeUIntBE(stored, totalBytes + rowBytes * index + 1, 6);
+        table.writeUInt8(fromBase ? 2 : deflated ? 1 : 0, totalBytes + rowBytes * index); table.writeUIntBE(stored, totalBytes + rowBytes * index + 1, 6);
       };
       const prefetched = new Map<number, { bytes: number; promise: Promise<{ sha256: string; size: number; mode: number; chunks: Buffer[]; deflated: boolean }> }>();
       let prefetchCursor = 0, prefetchBytes = 0;
@@ -834,6 +891,7 @@ export async function workspaceArchive(input: {
               buffered += bytes.length; if (buffered > size) failChanged("archive_entry", "size", nextEntry.path);
               chunks.push(Buffer.from(bytes));
             }, !singlePass, nextEntry.path);
+            if (inBase(nextEntry, observed.sha256)) { borrowed.add(nextEntry); return { ...observed, chunks: [], deflated: false }; }
             const packed = deflates(nextEntry) ? await deflate(Buffer.concat(chunks), zlib.constants.Z_FINISH) : null;
             return packed && packed.length < buffered ? { ...observed, chunks: [packed], deflated: true } : { ...observed, chunks, deflated: false };
           })();
@@ -842,8 +900,12 @@ export async function workspaceArchive(input: {
         }
       };
       try {
-        await appendWrite(compress ? compressedMagic : magic); await appendWrite(length); await appendWrite(body);
+        await appendWrite(notes ? deltaMagic : compress ? compressedMagic : magic); await appendWrite(length); await appendWrite(body);
         if (compress) await appendWrite(table);
+        if (notes) {
+          const notesLength = Buffer.alloc(4); notesLength.writeUInt32BE(notes.length);
+          await appendWrite(notesLength); await appendWrite(notes);
+        }
         for (let i = 0; i < fileEntries.length; i++) {
           const entry = fileEntries[i]!;
           if (prefetchCursor < i) prefetchCursor = i;
@@ -856,12 +918,20 @@ export async function workspaceArchive(input: {
             if (observed.mode !== entry.mode) failChanged("archive_entry", "mode", entry.path);
             entry.sha256 = observed.sha256;
             for (const chunk of observed.chunks) await appendWrite(chunk);
-            writeRow(i, observed.deflated, observed.chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+            writeRow(i, observed.deflated, observed.chunks.reduce((sum, chunk) => sum + chunk.length, 0), borrowed.has(entry));
           } else {
+            const file = path.join(originals.has(entry.path) ? root : tree, entry.path);
+            if (baseFiles?.get(entry.path)?.size === entry.size) {
+              // Hashed first: whether the base has it must be known before a byte is written.
+              const same = await readStableFile(file, undefined, !singlePass, entry.path);
+              if (same.size === entry.size && same.mode === entry.mode && inBase(entry, same.sha256)) {
+                entry.sha256 = same.sha256; borrowed.add(entry); writeRow(i, false, 0, true); continue;
+              }
+            }
             // A large file streams. Its first chunk decides whether it is compressed.
             const kept = { size: 0, deflated: deflates(entry) ? null as boolean | null : false };
             const append = async (bytes: Buffer) => { kept.size += bytes.length; await appendWrite(bytes); };
-            const observed = await readStableFile(path.join(originals.has(entry.path) ? root : tree, entry.path), !compress ? appendWrite : async bytes => {
+            const observed = await readStableFile(file, !compress ? appendWrite : async bytes => {
               const packed = kept.deflated === false ? bytes : await deflate(bytes, zlib.constants.Z_SYNC_FLUSH);
               kept.deflated ??= packed.length < bytes.length;
               await append(kept.deflated ? packed : bytes);
@@ -898,72 +968,211 @@ export async function workspaceArchive(input: {
         if (await signature(path.join(root, relative)) !== gitSignatures.get(relative)) failChanged("git_recheck", "signature", relative);
       }
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
-      const content = await hashFile(input.archivePath);
+      const content = await hashFile(input.archivePath), manifestDigest = manifestHash(manifest);
+      if (input.keepList) {
+        // After a save that needs a base, only what still equals the base is kept. A file that was changed or removed
+        // once is not looked for in the base again, and its name and hash don't stay in the box.
+        const list = { schema: baseListSchema, ...(notes ? { snapshotId: input.base!.snapshotId, manifestDigest: input.base!.manifestDigest }
+          : { snapshotId: input.keepList.snapshotId, manifestDigest }),
+        files: (notes ? fileEntries.filter(entry => borrowed.has(entry)) : fileEntries).map(entry => [entry.path, entry.size, entry.sha256]) };
+        const next = `${input.keepList.listPath}.${crypto.randomUUID()}`;
+        // Without a list the next save is whole, so failing to keep it does not fail this one. An older one must not stay.
+        await (async () => {
+          await fs.mkdir(path.dirname(next), { recursive: true, mode: 0o700 });
+          await fs.writeFile(next, JSON.stringify(list), { flag: "wx", mode: 0o600 }); await fs.rename(next, input.keepList!.listPath);
+        })().catch(async () => { await fs.rm(next, { force: true }).catch(() => undefined); await fs.rm(input.keepList!.listPath, { force: true }); });
+      }
       completed = true;
-      return { schema: compress ? compressedSchema : schema, manifestDigest: manifestHash(manifest), ...content, entries: entries.length };
+      return { schema: notes ? deltaSchema : compress ? compressedSchema : schema, manifestDigest, ...content, entries: entries.length };
     } finally {
       if (archiveCreated && !completed) await fs.rm(input.archivePath, { force: true });
       await fs.rm(scratch, { recursive: true, force: true });
     }
   }
-  if (!input.targetDir || !/^[a-f0-9]{64}$/.test(input.expectedManifestDigest ?? "")) fail("restore_binding_invalid");
+  if (!/^[a-f0-9]{64}$/.test(input.expectedManifestDigest ?? "") || (input.kind === "restore" ? !input.targetDir : !input.outputPath !== !input.basePath)) fail("restore_binding_invalid");
   if (input.maxEntries !== undefined && (!Number.isSafeInteger(input.maxEntries) || input.maxEntries < 0)) fail("restore_binding_invalid");
   if (input.maxManifestBytes !== undefined && (!Number.isSafeInteger(input.maxManifestBytes) || input.maxManifestBytes < 0)) fail("restore_binding_invalid");
-  const archive = await fs.open(input.archivePath, input.consumeArchive === true ? "r+" : "r");
+  type Stored = { offset: number; size: number; deflated: boolean };
+  type Notes = { base: { snapshotId: string; manifestDigest: string } | null; git: GitObjects[] };
+  const readManifest = (bytes: Buffer, expectedDigest: string) => {
+    const manifest = JSON.parse(bytes.toString("utf8")) as { schema: string; entries: Entry[] };
+    if (manifest.schema !== schema || !Array.isArray(manifest.entries) || manifestHash(manifest) !== expectedDigest) fail("manifest_mismatch");
+    return manifest;
+  };
+  /** Checks an archive's list and layout. No file's bytes are read until `readBody` asks for them. */
+  const openArchive = async (archivePath: string, mode: "r" | "r+", expectedDigest: string) => {
+    const archive = await fs.open(archivePath, mode);
+    try {
+      const prefix = Buffer.alloc(magic.length + 4);
+      if ((await archive.read(prefix, 0, prefix.length, 0)).bytesRead !== prefix.length) fail("invalid_header");
+      const delta = prefix.subarray(0, magic.length).equals(deltaMagic);
+      const compressed = delta || prefix.subarray(0, magic.length).equals(compressedMagic);
+      if (!compressed && !prefix.subarray(0, magic.length).equals(magic)) fail("invalid_header");
+      check();
+      const manifestSize = prefix.readUInt32BE(magic.length);
+      if (manifestSize > 64 * 1024 * 1024 || input.maxManifestBytes !== undefined && manifestSize > input.maxManifestBytes) fail("manifest_too_large");
+      const bytes = Buffer.alloc(manifestSize);
+      if ((await archive.read(bytes, 0, manifestSize, prefix.length)).bytesRead !== manifestSize) fail("truncated");
+      check();
+      const manifest = readManifest(bytes, expectedDigest);
+      if (input.maxEntries !== undefined && manifest.entries.length > input.maxEntries) fail("entry_limit");
+      const kinds = new Map<string, string>(); let bodySize = 0;
+      for (const entry of manifest.entries) {
+        check();
+        if (!entry || !safeRelative(entry.path) || kinds.has(entry.path)) fail("invalid_entry");
+        const parent = path.posix.dirname(entry.path);
+        if (parent !== "." && kinds.get(parent) !== "directory") fail("invalid_parent");
+        if (entry.type === "file") {
+          if (!Number.isSafeInteger(entry.size) || entry.size! < 0 || !/^[a-f0-9]{64}$/.test(entry.sha256 ?? "")) fail("invalid_file");
+          bodySize += entry.size!;
+        } else if (entry.type === "symlink") { if (!safeLink(entry.path, entry.target!)) fail("unsafe_symlink"); }
+        else if (entry.type !== "directory") fail("invalid_type");
+        if (entry.type !== "symlink" && (!Number.isInteger(entry.mode) || entry.mode! < 0 || entry.mode! > 0o777)) fail("invalid_mode");
+        kinds.set(entry.path, entry.type);
+      }
+      // Where each file is in the archive, how long it is there, and whether it must be inflated.
+      // Each stored file starts where the previous one ends.
+      const files = manifest.entries.filter(entry => entry.type === "file");
+      const table = Buffer.alloc(compressed ? totalBytes + rowBytes * files.length : 0);
+      if (table.length && (await archive.read(table, 0, table.length, prefix.length + manifestSize)).bytesRead !== table.length) fail("truncated");
+      if (compressed && table.readBigUInt64BE(0) !== BigInt(bodySize)) fail("size_mismatch");
+      let archiveSize = prefix.length + manifestSize + table.length, notes: Notes | null = null;
+      if (delta) {
+        const notesLength = Buffer.alloc(4);
+        if ((await archive.read(notesLength, 0, 4, archiveSize)).bytesRead !== 4 || notesLength.readUInt32BE(0) > maxNotesBytes) fail("invalid_notes");
+        const notesBytes = Buffer.alloc(notesLength.readUInt32BE(0));
+        if ((await archive.read(notesBytes, 0, notesBytes.length, archiveSize + 4)).bytesRead !== notesBytes.length) fail("truncated");
+        notes = JSON.parse(notesBytes.toString("utf8")) as Notes;
+        if (!notes || !Array.isArray(notes.git) || notes.base !== null && (typeof notes.base?.snapshotId !== "string" || !/^[a-f0-9]{64}$/.test(notes.base.manifestDigest))
+          || notes.git.some(repo => typeof repo?.path !== "string" || repo.path !== "" && !safeRelative(repo.path)
+            || !Number.isSafeInteger(repo.count) || !/^[a-f0-9]{64}$/.test(repo.digest))) fail("invalid_notes");
+        archiveSize += 4 + notesBytes.length;
+      }
+      const bodies = new Map<Entry, Stored | null>();
+      for (const [index, entry] of files.entries()) {
+        const row = totalBytes + rowBytes * index, how = compressed ? table.readUInt8(row) : 0, deflated = how === 1;
+        const size = compressed ? table.readUIntBE(row + 1, 6) : entry.size!;
+        if (how === 2 ? !notes?.base || size !== 0 : how > 1 || (deflated ? !size || !entry.size : size !== entry.size)) fail("invalid_file");
+        bodies.set(entry, how === 2 ? null : { offset: archiveSize, size, deflated });
+        archiveSize += size;
+      }
+      if (!Number.isSafeInteger(bodySize) || !Number.isSafeInteger(archiveSize) || (await archive.stat()).size !== archiveSize) fail("size_mismatch");
+      const buffer = Buffer.alloc(chunkBytes);
+      async function* storedBytes(body: { offset: number; size: number }, tap?: (part: Buffer) => Promise<void>) {
+        for (let done = 0; done < body.size;) {
+          check(); const read = await archive.read(buffer, 0, Math.min(buffer.length, body.size - done), body.offset + done);
+          if (!read.bytesRead) fail("truncated");
+          done += read.bytesRead; await tap?.(buffer.subarray(0, read.bytesRead)); yield buffer.subarray(0, read.bytesRead);
+        }
+      }
+      // A compressed file never yields a byte past its listed size. Damaged data, and bytes left behind
+      // the end of the compressed data, are named as every other damaged file is.
+      const inflateFailed = (error: { code?: unknown }): never => {
+        if (error?.code === "ERR_BUFFER_TOO_LARGE") fail("file_size_exceeded");
+        if (/^Z_/u.test(String(error?.code))) fail("file_hash_mismatch");
+        throw error;
+      };
+      async function* inflated(entry: Entry, body: Stored, tap?: (part: Buffer) => Promise<void>) {
+        if (Math.max(entry.size!, body.size) <= chunkBytes) {
+          const stored = Buffer.allocUnsafe(body.size); let used = 0;
+          for await (const part of storedBytes(body, tap)) used += part.copy(stored, used);
+          const { buffer: whole, engine } = zlib.inflateRawSync(stored, { maxOutputLength: entry.size!, info: true }) as unknown as
+            { buffer: Buffer; engine: { bytesWritten: number } };
+          if (engine.bytesWritten !== body.size) fail("file_hash_mismatch");
+          yield whole; return;
+        }
+        const inflate = zlib.createInflateRaw({ chunkSize: 256 * 1024 });
+        const settled = pipeline(async function* () { for await (const part of storedBytes(body, tap)) yield Buffer.from(part); }, inflate).catch(() => undefined);
+        let size = 0;
+        try {
+          for await (const part of inflate as AsyncIterable<Buffer>) {
+            size += part.length;
+            if (size > entry.size!) fail("file_size_exceeded");
+            yield part;
+          }
+          if (inflate.bytesWritten !== body.size) fail("file_hash_mismatch");
+        } finally { inflate.destroy(); await settled; }
+      }
+      // Hands over one file's own bytes (or, to `tap`, its bytes as they are stored), and fails unless they are exactly the listed ones.
+      const readBody = async (entry: Entry, consume?: (part: Buffer) => Promise<void>, tap?: (part: Buffer) => Promise<void>) => {
+        const body = bodies.get(entry) ?? fail("base_not_applied"), digest = crypto.createHash("sha256");
+        try {
+          for await (const part of body.deflated ? inflated(entry, body, tap) : storedBytes(body, tap)) { await consume?.(part); digest.update(part); }
+        } catch (error) { inflateFailed(error as { code?: unknown }); }
+        if (digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
+      };
+      return { archive, compressed, delta, manifest, manifestBytes: bytes, table, notes, files, bodies, bodySize, archiveSize, readBody };
+    } catch (error) { await archive.close(); throw error; }
+  };
+  // Putting a save and its base together is work that no older format has, so it also leaves a share of a large disk.
+  const roomFor = async (directory: string, bytes: number, share: number) => {
+    const disk = await fs.statfs(directory);
+    return bytes <= disk.bavail * disk.bsize - Math.max(256 * 1024 * 1024, disk.blocks * disk.bsize * share);
+  };
+  if (input.kind === "rebuild") {
+    // A refusal says which of the two is wrong. A full disk, a cancel or a failing read is neither.
+    const blame = (which: "base" | "delta") => (error: unknown): never => {
+      throw error instanceof SyntaxError || error instanceof Error && error.message.startsWith("remote_workspace_archive_")
+        ? new Error(`remote_workspace_snapshot_${which}_invalid`, { cause: error }) : error;
+    };
+    const delta = await openArchive(input.archivePath, "r", input.expectedManifestDigest!).catch(blame("delta"));
+    let base: Awaited<ReturnType<typeof openArchive>> | null = null, output: import("node:fs/promises").FileHandle | null = null, finished = false;
+    try {
+      const named = delta.notes?.base;
+      if (!named || named.snapshotId !== input.baseSnapshotId) throw new Error("remote_workspace_snapshot_delta_invalid");
+      if (input.maxExpandedBytes !== undefined && delta.bodySize > input.maxExpandedBytes) fail("too_large_to_expand");
+      if (input.basePath) base = await openArchive(input.basePath, "r", named.manifestDigest).catch(blame("base"));
+      if (base?.notes?.base) throw new Error("remote_workspace_snapshot_base_invalid");
+      const baseEntries = base ? base.manifest.entries
+        : await fs.readFile(input.baseListPath!).then(bytes => readManifest(bytes, named.manifestDigest).entries).catch(blame("base"));
+      const inBase = new Map(baseEntries.filter(entry => entry.type === "file").map(entry => [entry.path, entry]));
+      const sources = delta.files.map(entry => {
+        if (delta.bodies.get(entry)) return { from: delta, entry };
+        const same = inBase.get(entry.path);
+        if (!same || same.size !== entry.size || same.sha256 !== entry.sha256 || input.stillFromBase && !input.stillFromBase.has(entry.path)) throw new Error("remote_workspace_snapshot_delta_invalid");
+        return { from: base, entry: same };
+      });
+      const table = Buffer.from(delta.table), notes = Buffer.from(JSON.stringify({ ...delta.notes, base: null })), numbers = [Buffer.alloc(4), Buffer.alloc(4)] as const;
+      let size = magic.length + 8 + delta.manifestBytes.length + table.length + notes.length;
+      if (base) for (const [index, { from, entry }] of sources.entries()) {
+        const body = from!.bodies.get(entry)!; size += body.size;
+        table.writeUInt8(body.deflated ? 1 : 0, totalBytes + rowBytes * index); table.writeUIntBE(body.size, totalBytes + rowBytes * index + 1, 6);
+      }
+      if (input.outputPath && !await roomFor(path.dirname(input.outputPath), size, 0.05)) fail("no_room_to_expand");
+      if (input.outputPath) output = await fs.open(input.outputPath, "wx", 0o600);
+      const digest = crypto.createHash("sha256"), held: Buffer[] = []; let heldBytes = 0, written = 0;
+      const flush = async () => { for (const part of held.splice(0)) { await output?.writeFile(part); } heldBytes = 0; };
+      const write = async (part: Buffer) => {
+        if (!output) return;
+        digest.update(part); written += part.length;
+        // The reader uses its buffer again, so small parts are copied and written together.
+        if (part.length < chunkBytes / 4) { held.push(Buffer.from(part)); heldBytes += part.length; if (heldBytes < chunkBytes) return; }
+        if (held.length) { const whole = Buffer.concat(held.splice(0)); heldBytes = 0; await output.writeFile(whole); }
+        if (part.length >= chunkBytes / 4) await output.writeFile(part);
+      };
+      numbers[0].writeUInt32BE(delta.manifestBytes.length); numbers[1].writeUInt32BE(notes.length);
+      for (const part of [deltaMagic, numbers[0], delta.manifestBytes, table, numbers[1], notes]) await write(part);
+      for (const { from, entry } of sources) if (from) await from.readBody(entry, undefined, write).catch(blame(from === delta ? "delta" : "base"));
+      await flush();
+      if (output && written !== size) fail("size_mismatch");
+      finished = true;
+      return { schema: deltaSchema, manifestDigest: input.expectedManifestDigest!, sha256: digest.digest("hex"), byteSize: written, entries: delta.manifest.entries.length };
+    } finally {
+      await output?.close(); await base?.archive.close(); await delta.archive.close();
+      if (output && !finished) await fs.rm(input.outputPath!, { force: true });
+    }
+  }
+  const { archive, compressed, delta, manifest, notes, files, bodies, bodySize, archiveSize, readBody } =
+    await openArchive(input.archivePath, input.consumeArchive === true ? "r+" : "r", input.expectedManifestDigest!);
   let staging: string | undefined;
   const stagedDirectories: string[] = [];
   try {
-    const prefix = Buffer.alloc(magic.length + 4);
-    if ((await archive.read(prefix, 0, prefix.length, 0)).bytesRead !== prefix.length) fail("invalid_header");
-    const compressed = prefix.subarray(0, magic.length).equals(compressedMagic);
-    if (!compressed && !prefix.subarray(0, magic.length).equals(magic)) fail("invalid_header");
-    check();
-    const manifestSize = prefix.readUInt32BE(magic.length);
-    if (manifestSize > 64 * 1024 * 1024 || input.maxManifestBytes !== undefined && manifestSize > input.maxManifestBytes) fail("manifest_too_large");
-    const bytes = Buffer.alloc(manifestSize);
-    if ((await archive.read(bytes, 0, manifestSize, prefix.length)).bytesRead !== manifestSize) fail("truncated");
-    check();
-    const manifest = JSON.parse(bytes.toString("utf8")) as { schema: string; entries: Entry[] };
-    if (manifest.schema !== schema || !Array.isArray(manifest.entries) || manifestHash(manifest) !== input.expectedManifestDigest) fail("manifest_mismatch");
-    if (input.maxEntries !== undefined && manifest.entries.length > input.maxEntries) fail("entry_limit");
-    const kinds = new Map<string, string>(); let bodySize = 0;
-    for (const entry of manifest.entries) {
-      check();
-      if (!entry || !safeRelative(entry.path) || kinds.has(entry.path)) fail("invalid_entry");
-      const parent = path.posix.dirname(entry.path);
-      if (parent !== "." && kinds.get(parent) !== "directory") fail("invalid_parent");
-      if (entry.type === "file") {
-        if (!Number.isSafeInteger(entry.size) || entry.size! < 0 || !/^[a-f0-9]{64}$/.test(entry.sha256 ?? "")) fail("invalid_file");
-        bodySize += entry.size!;
-      } else if (entry.type === "symlink") { if (!safeLink(entry.path, entry.target!)) fail("unsafe_symlink"); }
-      else if (entry.type !== "directory") fail("invalid_type");
-      if (entry.type !== "symlink" && (!Number.isInteger(entry.mode) || entry.mode! < 0 || entry.mode! > 0o777)) fail("invalid_mode");
-      kinds.set(entry.path, entry.type);
-    }
-    // Where each file is in the archive, how long it is there, and whether it must be inflated.
-    // Each stored file starts where the previous one ends.
-    const files = manifest.entries.filter(entry => entry.type === "file");
-    const table = Buffer.alloc(compressed ? totalBytes + rowBytes * files.length : 0);
-    if (table.length && (await archive.read(table, 0, table.length, prefix.length + manifestSize)).bytesRead !== table.length) fail("truncated");
-    if (compressed && table.readBigUInt64BE(0) !== BigInt(bodySize)) fail("size_mismatch");
-    const bodies = new Map<Entry, { offset: number; size: number; deflated: boolean }>();
-    let archiveSize = prefix.length + manifestSize + table.length;
-    for (const [index, entry] of files.entries()) {
-      const row = totalBytes + rowBytes * index, deflated = compressed && table.readUInt8(row) === 1;
-      const size = compressed ? table.readUIntBE(row + 1, 6) : entry.size!;
-      if (compressed && (table.readUInt8(row) > 1 || (deflated ? !size || !entry.size : size !== entry.size))) fail("invalid_file");
-      bodies.set(entry, { offset: archiveSize, size, deflated });
-      archiveSize += size;
-    }
-    if (!Number.isSafeInteger(bodySize) || !Number.isSafeInteger(archiveSize) || (await archive.stat()).size !== archiveSize) fail("size_mismatch");
+    if (notes?.base) fail("base_not_applied");
     const parent = await fs.realpath(path.dirname(input.targetDir!));
     const existing = await fs.lstat(input.targetDir!).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
     // A compressed archive can hold far more than its own size. On the server's disk (a consuming restore runs
     // in the sandbox, on the workspace's own) it must leave this much room, or nothing is written.
-    if (compressed && input.consumeArchive !== true) {
-      const disk = await fs.statfs(parent);
-      if (bodySize > disk.bavail * disk.bsize - 256 * 1024 * 1024) fail("no_room_to_expand");
-    }
+    if (compressed && input.consumeArchive !== true && !await roomFor(parent, bodySize, delta ? 0.05 : 0)) fail("no_room_to_expand");
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink() || (await fs.readdir(input.targetDir!)).length)) fail("target_not_empty");
     check();
     // A consuming restore writes the bodies last to first and truncates the archive behind each.
@@ -971,50 +1180,6 @@ export async function workspaceArchive(input: {
     const ordered = consume
       ? [...manifest.entries.filter(entry => entry.type !== "file"), ...[...files].reverse()]
       : manifest.entries;
-    const buffer = Buffer.alloc(chunkBytes);
-    async function* storedBytes(body: { offset: number; size: number }) {
-      for (let done = 0; done < body.size;) {
-        check(); const read = await archive.read(buffer, 0, Math.min(buffer.length, body.size - done), body.offset + done);
-        if (!read.bytesRead) fail("truncated");
-        done += read.bytesRead; yield buffer.subarray(0, read.bytesRead);
-      }
-    }
-    // A compressed file never yields a byte past its listed size. Damaged data, and bytes left behind
-    // the end of the compressed data, are named as every other damaged file is.
-    const inflateFailed = (error: { code?: unknown }): never => {
-      if (error?.code === "ERR_BUFFER_TOO_LARGE") fail("file_size_exceeded");
-      if (/^Z_/u.test(String(error?.code))) fail("file_hash_mismatch");
-      throw error;
-    };
-    async function* inflated(entry: Entry, body: { offset: number; size: number }) {
-      if (Math.max(entry.size!, body.size) <= chunkBytes) {
-        const stored = Buffer.allocUnsafe(body.size); let used = 0;
-        for await (const part of storedBytes(body)) used += part.copy(stored, used);
-        const { buffer: whole, engine } = zlib.inflateRawSync(stored, { maxOutputLength: entry.size!, info: true }) as unknown as
-          { buffer: Buffer; engine: { bytesWritten: number } };
-        if (engine.bytesWritten !== body.size) fail("file_hash_mismatch");
-        yield whole; return;
-      }
-      const inflate = zlib.createInflateRaw({ chunkSize: 256 * 1024 });
-      const settled = pipeline(async function* () { for await (const part of storedBytes(body)) yield Buffer.from(part); }, inflate).catch(() => undefined);
-      let size = 0;
-      try {
-        for await (const part of inflate as AsyncIterable<Buffer>) {
-          size += part.length;
-          if (size > entry.size!) fail("file_size_exceeded");
-          yield part;
-        }
-        if (inflate.bytesWritten !== body.size) fail("file_hash_mismatch");
-      } finally { inflate.destroy(); await settled; }
-    }
-    // Hands over one file's own bytes, and fails unless they are exactly the listed ones.
-    const readBody = async (entry: Entry, consume?: (part: Buffer) => Promise<void>) => {
-      const body = bodies.get(entry)!, digest = crypto.createHash("sha256");
-      try {
-        for await (const part of body.deflated ? inflated(entry, body) : storedBytes(body)) { await consume?.(part); digest.update(part); }
-      } catch (error) { inflateFailed(error as { code?: unknown }); }
-      if (digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
-    };
     // Every compressed file is expanded and checked once before anything is written.
     for (const entry of files) if (bodies.get(entry)!.deflated) await readBody(entry);
     staging = await fs.mkdtemp(path.join(parent, ".workspace-restore-"));
@@ -1036,8 +1201,12 @@ export async function workspaceArchive(input: {
     // against the expected one; a consumed archive has no bytes left to hash.
     const content = consume ? { sha256: "", byteSize: archiveSize } : await hashFile(input.archivePath);
     check();
+    if (input.countGitObjects) for (const expected of notes?.git ?? []) {
+      const restored = await gitObjectNames(path.join(staging, expected.path), expected.path);
+      if (restored.count !== expected.count || restored.digest !== expected.digest) fail("git_objects_missing");
+    }
     await fs.rename(staging, input.targetDir!); staging = undefined;
-    return { schema: compressed ? compressedSchema : schema, manifestDigest: input.expectedManifestDigest!, ...content, entries: manifest.entries.length };
+    return { schema: delta ? deltaSchema : compressed ? compressedSchema : schema, manifestDigest: input.expectedManifestDigest!, ...content, entries: manifest.entries.length };
   } finally {
     await archive.close();
     if (staging) {
@@ -1089,7 +1258,7 @@ const __name=value=>value;
 const controller=new AbortController();
 parentPort.on("message",()=>controller.abort());
 const archive=${source};
-archive({...workerData,signal:controller.signal}).then(result=>parentPort.postMessage({result}),error=>parentPort.postMessage({error:{...error,name:error.name,message:error.message}})).finally(()=>parentPort.close());`, {
+archive({...workerData,signal:controller.signal}).then(result=>parentPort.postMessage({result}),error=>parentPort.postMessage({error:{...error,name:error.name,message:error.message,...(error.cause?.message?{cause:error.cause.message}:{})}})).finally(()=>parentPort.close());`, {
       eval: true, workerData: parameters, execArgv: [], stdout: true, stderr: true,
       env: { ...process.env, TMPDIR: workerScratch, TMP: workerScratch, TEMP: workerScratch },
       resourceLimits: { maxOldGenerationSizeMb: 1024, maxYoungGenerationSizeMb: 64, stackSizeMb: 4 },
@@ -1182,6 +1351,18 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
 
 export function restoreRemoteWorkspaceArchive(input: { archivePath: string; targetDir: string; expectedManifestDigest: string; signal?: AbortSignal; maxEntries?: number; maxManifestBytes?: number }) {
   return runArchiveWorker({ ...input, kind: "restore" });
+}
+
+/** Writes the full archive of one that needs a base. Everything is checked against the list before the file counts as written. */
+export function rebuildRemoteWorkspaceArchive(input: { archivePath: string; basePath: string; outputPath: string; expectedManifestDigest: string;
+  baseSnapshotId: string; maxExpandedBytes: number; signal?: AbortSignal }) {
+  return runArchiveWorker({ ...input, kind: "rebuild" });
+}
+
+/** Checks an archive that needs a base when it is received: each file is in it, whole, or in the base's list. Writes nothing. */
+export function checkRemoteWorkspaceDelta(input: { archivePath: string; baseListPath: string; expectedManifestDigest: string;
+  baseSnapshotId: string; stillFromBase?: ReadonlySet<string>; maxExpandedBytes: number; signal?: AbortSignal }) {
+  return runArchiveWorker({ ...input, kind: "rebuild" });
 }
 
 export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | null {
@@ -1302,8 +1483,13 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
   return { refusal: record.refusal, repository, operation, linkedWorktree: record.linkedWorktree === true };
 }
 
+/** The same CommonJS program, as a short one that unpacks it and runs it in its own module, with the same arguments. */
+export function packedNodeProgram(source: string): string {
+  return `module._compile(require("node:zlib").inflateRawSync(Buffer.from("${deflateRawSync(source).toString("base64")}","base64")).toString(),__filename);\n`;
+}
+
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,...(digest ? JSON.parse(digest) : {})} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',countGitObjects:true,timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
 }

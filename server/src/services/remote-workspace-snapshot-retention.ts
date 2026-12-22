@@ -101,7 +101,10 @@ function correlatedPinRow(source: PinSourceColumns): PinRow {
   };
 }
 
+// A save that needs a base also names it as an imported child (see reserveWorkspaceSnapshotBase). Here it is a child
+// pin, so one save is never counted twice.
 const importPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`, ne(pinSource.status, "deleted"),
+  sql`${pinSource.baseSnapshotId} is distinct from ${row.id}`,
   sql`${pinSource.metadata} ? 'importedWorkspaceChildren'`,
   sql`${pinSource.metadata}->'importedWorkspaceChildren' @> ${row.importedChild}`);
 
@@ -120,8 +123,10 @@ const operationPin = (row: PinRow) => and(sql`${workspaceOperations.companyId} =
     or ${workspaceOperations.metadata}->>'parentSnapshotId' = ${row.id}::text)`);
 
 const childPin = (row: PinRow) => and(sql`${pinSource.companyId} = ${row.companyId}`,
-  sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`, sql`${pinSource.parentSnapshotId} = ${row.id}`,
-  inArray(pinSource.status, ["pending", "uploaded"]));
+  sql`${pinSource.executionWorkspaceId} = ${row.workspaceId}`,
+  or(and(sql`${pinSource.parentSnapshotId} = ${row.id}`, inArray(pinSource.status, ["pending", "uploaded"])),
+    // A parent is only needed until its child is committed. A base is needed until the save that names it is deleted.
+    and(sql`${pinSource.baseSnapshotId} = ${row.id}`, ne(pinSource.status, "deleted"))));
 
 const runReference = (row: PinRow) => and(sql`${heartbeatRuns.companyId} = ${row.companyId}`,
   sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'->>'workspaceId' = ${row.workspaceId}::text`,
@@ -451,7 +456,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         if (!deleted) continue;
         // A parent inspected earlier in this page can now lose its last pin.
         // Revisit it once instead of waiting for an unrelated execution event.
-        if (claimed.parentSnapshotId || Array.isArray(claimed.metadata?.importedWorkspaceChildren)
+        if (claimed.parentSnapshotId || claimed.baseSnapshotId || Array.isArray(claimed.metadata?.importedWorkspaceChildren)
           && claimed.metadata.importedWorkspaceChildren.length > 0) rescanRequested = true;
         result.deleted++;
       } catch (error) {
