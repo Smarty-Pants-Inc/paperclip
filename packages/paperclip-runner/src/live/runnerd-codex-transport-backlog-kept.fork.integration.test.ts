@@ -3,6 +3,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { PrpEvent } from "../protocol/replay-contract.js";
 import { runnerDeliveryOf } from "../drivers/codex/app-server-transport.js";
+import { semanticInputSha256 } from "../drivers/semantic-tool-receipt.js";
 import { makeDriver } from "../drivers/codex/codex-app-server-driver.test-support.js";
 import type { SyntheticEvent } from "../../test/support/synthetic-runner-peer.js";
 import { backlog, identity, range, readThrough, session, type Bundle, type Notifications } from "../../test/support/runner-backlog-session.js";
@@ -108,6 +109,35 @@ describe("the next run attaches before the driver has read the last one's backlo
     runner.emit(...items(1));
     expect(await readThrough(notifications, 1)).toEqual([...range(acked, last), 1]);
   }, 40_000);
+});
+
+describe("a finish call that is mapped again after a take-over", () => {
+  it("does not keep the events behind it from the driver when the next run attaches first", async () => {
+    const { runner, first, attach, applied, restore, core } = await session();
+    const turnId = runner.activeTurnId!, input = { summary: "Done." };
+    first.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [{ type: "inputText", text: "{}" }] }));
+    runner.emit({ eventType: "semantic_tool.input", priority: 0, payload: { semantic_tool: { schema: "paperclip.prp.semantic_tool.v1", schemaVersion: 1, phase: "input",
+      callId: "finish-1", operationId: "paperclip_finish", input, idempotencyKey: null,
+      content: { digest: `sha256:${semanticInputSha256(input)}`, redactionDisposition: "digest_only", references: [] },
+      correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId } } } });
+    const call = runner.lastSourceSeq;
+    await vi.waitFor(() => expect(core().store.state.commands.at(-1)).toMatchObject({ type: "semantic_tool.result", status: "completed" }), { timeout: 5_000 });
+    await first.detachControllerForRestart();
+    await restore();
+    runner.emit(...items(1_500));
+    runner.completeTurn();
+    const last = runner.lastSourceSeq;
+    // The transcript ends before the call, so its outcome is mapped once more, and what follows waits until the driver is there.
+    const second = attach({ ...applied(call - 1), resumeActiveTurnId: turnId });
+    second.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+    await second.transport.request("thread/read", {});
+    await second.transport.attachRun!(nextRun);
+    runner.emit(...items(5));
+    const notifications = second.transport.notifications()[Symbol.asyncIterator]();
+    const seen = await readThrough(notifications, 1);
+    seen.push(...await readThrough(notifications, 5));
+    expect(seen).toEqual([...range(call - 1, last).filter(sourceSeq => sourceSeq !== call), ...range(1, 5)]);
+  }, 30_000);
 });
 
 describe("the next turn starts before the driver has read the last one's backlog", () => {
