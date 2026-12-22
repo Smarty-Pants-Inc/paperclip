@@ -13,6 +13,7 @@ import { personStopOutcome } from "./person-stop-result.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { keepStalledConversation, RUN_STALLED_CODE, stalledStopUnderWay } from "./native-runtime/kept-restart-source.fork.js";
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
+import { settleStalledHold } from "./stalled-turn.fork.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
@@ -470,6 +471,9 @@ export async function admitExplicitNativeContinuation(input: {
     if (adapterExecutionControls.has(run.id)
       // Fork: a stalled run's hold does not say yet whether its conversation goes on.
       || stalledStopUnderWay(run, action.evidence)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
+    // Fork: a server that went during such a stop left the run's coordinator open, and nothing else closes it.
+    if (run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE && !input.dryRun)
+      await settleStalledHold(db, { companyId, runId: run.id });
     // The in-process control above is visible only on the server that runs the executor. A requested Stop during a
     // legacy run's preparation (no process, no session, no recovery verdict yet) that its controller is still unwinding
     // may yet be settled as never started, so its hold is not a verdict yet on any server.

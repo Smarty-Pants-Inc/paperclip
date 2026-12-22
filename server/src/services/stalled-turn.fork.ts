@@ -388,7 +388,10 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     const stop = readStallTurnStop(run?.resultJson);
     if (run?.status !== "cancelled" || !hold || !stop) return;
     // No finalizer will come for a cancelled run without a result: a hold that its own release did not make must close it.
-    if (coordinator && !coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase)) {
+    // But not while this controller still ends the provider. Its lease is its right to save the Runner's commands: without
+    // it the command that ends the provider is refused, and the controller leaves the Runner alive for a next owner.
+    const stillEnding = !stop.settlement && activeNativeExecutionRunIds.has(runId);
+    if (coordinator && !stillEnding && !coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase)) {
       await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null,
         recoveryState: "blocked", failureCode: RUN_STALLED_CODE, updatedAt: new Date() }).where(eq(nativeRunFinalizations.runId, runId));
     }

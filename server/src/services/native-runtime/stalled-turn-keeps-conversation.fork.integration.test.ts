@@ -3,12 +3,12 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
 import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
-  issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+  issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, processAlive, realProcessIt,
   waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
@@ -22,6 +22,8 @@ import { heartbeatService } from "../heartbeat.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { detachNativeSessionsForRestart, scopedRunnerdStateRoot, verifyStoppedNativeSessionForAutomaticReplacement } from "./native-session-executor.js";
+import { loadNativeRunnerCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRegistration } from "./native-runner-checkpoint.js";
+import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { reconcileSafeNativeReplacements } from "./native-safe-replacement.js";
 import { reconcileAbandonedExecutionControl } from "../execution-control-reconciliation.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -155,6 +157,11 @@ child.on('exit', code => process.exit(code ?? 0));
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding, adopts = adopted.get(runId), stateDirectory = scopedRunnerdStateRoot(execution);
       stateDirectories.set(runId, stateDirectory);
+      // A controller of a remote Runner keeps the Runner's commands in the database alone. The next one starts from there.
+      const [saved] = await db.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).innerJoin(heartbeatRuns,
+        eq(heartbeatRuns.id, nativeRunnerCheckpoints.runId)).where(eq(heartbeatRuns.nativeSessionId, execution.session.normalizedSessionId!))
+        .orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+      if (saved) (await loadNativeRunnerCheckpoint(db, { ...execution.binding, runId: saved.runId }))!.restoreSessionDirectory(stateDirectory);
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contract = execution.completionContract.contract;
       await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "March checked.",
@@ -175,7 +182,12 @@ child.on('exit', code => process.exit(code ?? 0));
           providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
           prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: execution.binding.executionWorkspaceId!, runId,
             normalizedSessionId: execution.session.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
-          controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
+          // It saves each command there before the Runner may act on it, under this run's own lease.
+          controlPlaneRegistration: async (authority, identity) => {
+            await nativeRunnerCheckpointRegistration({ binding: execution.binding, ...nativeRunnerCheckpointPersistence(db,
+              (await currentNativeControllerIdentity()).bootId, runId, detachNativeSessionsForRestart) })(authority, identity);
+            return registerRunnerPrpAuthority({ companyId, runId, authority });
+          },
         });
         transports.push(bundle);
         return bundle.transport;
