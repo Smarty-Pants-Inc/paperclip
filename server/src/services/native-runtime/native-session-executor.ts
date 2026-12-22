@@ -868,6 +868,14 @@ const PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   // or a hand-back would hold whatever credential an older driver put there. Last, so the list before it stays a prefix
   // (validWebBinding accepts a receipt written under that shorter list).
   "agent/models.json",
+  // Fork: more stores that a tool fills again by itself, under names the entries above don't have. One pnpm store kept
+  // 97,000 files and 3.6 GB in the save of a conversation of 2 MB; at 100,000 files the archive refuses the save, and the
+  // conversation can only go on from its older copy.
+  ".local/share/pnpm/store",
+  "go/pkg",
+  ".cache/node-gyp",
+  ".cache/pnpm",
+  ".bun/install/cache",
 ] as const;
 const RUNNERD_STATE_SCHEMA = "paperclip.runner.durable.state.v1";
 const CODEX_PROVIDER_STATE_SCHEMA = "paperclip.runner.codex-provider-state.v1";
