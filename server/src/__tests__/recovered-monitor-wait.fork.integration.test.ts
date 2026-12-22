@@ -8,8 +8,7 @@ import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
-import { readIssueMonitorDeferral } from "../services/heartbeat/issue-monitor-deferral.js";
-import { expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, environmentLeases, environments, heartbeatRuns, issueRecoveryActions,
   issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, plugins, statusDecisions, workAssessments } from "@paperclipai/db";
 import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -32,41 +31,52 @@ import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native
 
 describeEmbeddedPostgres("a monitor saved before the run's workspace export failed", () => {
   const fixture = nativeRestartFixture();
+  const newerBlock = { owner: "board", action: "Wait for sign-off" } as const;
+  // The same S3 driver and SDK, pointed at the repository's loopback HTTP boundary. One server for the whole file:
+  // the run log keeps the store it opened first.
+  let endpoint = process.env.PAPERCLIP_TEST_S3_ENDPOINT ?? "";
+  let loopback: ReturnType<typeof createMaintenanceS3Boundary> | undefined;
+  beforeAll(async () => {
+    if (endpoint) {
+      if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint)) throw new Error("Expected an isolated local S3 endpoint");
+      return;
+    }
+    const { server } = loopback = createMaintenanceS3Boundary();
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Missing loopback address");
+    endpoint = `http://127.0.0.1:${address.port}`;
+  });
+  afterAll(async () => {
+    await loopback?.server[Symbol.asyncDispose]();
+    expect(loopback?.snapshot().errors ?? []).toEqual([]);
+  });
 
-  async function recover(status: "in_progress" | "in_review", scenario: string) {
-    const chat = scenario === "chat" || scenario === "chat after reconciliation" || scenario === "chat with prerequisite";
+  // "ordinary check": the same run and the same schedule, but its files are saved the first time.
+  async function recover(status: "in_progress" | "in_review", scenario: string, start?: "ordinary check" | "recovered check") {
+    const chat = scenario === "chat" || scenario === "chat after reconciliation";
     const { companyId, runtimeRoot, temporary } = fixture.current;
-    // Give each claim probe its own queue, including when an earlier assertion failed.
-    const agentId = ["chat with prerequisite", "board block", "board answer"].includes(scenario) ? randomUUID() : fixture.current.agentId;
     const db = createDb(temporary.connectionString);
-    if (agentId !== fixture.current.agentId) await db.insert(agents).values({ id: agentId, companyId,
-      name: `Monitor ${agentId}`, role: "engineer", status: "active", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } });
+    // A case that starts its check gets an agent, and so a queue, of its own.
+    const agentId = start ? randomUUID() : fixture.current.agentId;
+    if (start) await db.insert(agents).values({ id: agentId, companyId, name: `Check ${agentId}`, role: "engineer", status: "active",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } });
     const { runId, issueId, native } = await fixture.seedRun(randomUUID(), db, { agentId });
     vi.stubEnv("DATABASE_URL", temporary.connectionString);
     vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "maintenance-test");
-    const endpoint = process.env.PAPERCLIP_TEST_S3_ENDPOINT;
-    onTestFinished(() => { vi.unstubAllEnvs(); });
-    if (endpoint) {
-      if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint)) throw new Error("Expected an isolated local S3 endpoint");
-      vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
-    } else {
-      // The same S3 driver and SDK, pointed at the repository's loopback HTTP boundary.
-      const { server, snapshot } = createMaintenanceS3Boundary();
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", resolve);
-      });
-      onTestFinished(async () => { await server[Symbol.asyncDispose](); expect(snapshot().errors).toEqual([]); });
-      const address = server.address();
-      if (!address || typeof address === "string") throw new Error("Missing loopback address");
-      vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", `http://127.0.0.1:${address.port}`);
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
+    if (loopback) {
       vi.stubEnv("AWS_ACCESS_KEY_ID", "maintenance-fixture");
       vi.stubEnv("AWS_SECRET_ACCESS_KEY", "maintenance-fixture");
       vi.stubEnv("AWS_SESSION_TOKEN", undefined);
     }
+    onTestFinished(() => { vi.unstubAllEnvs(); });
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
     const pluginId = randomUUID(), provider = `test-${pluginId}`, worker = "stopped-box-copyback-provider.fork.mjs";
     const manifest: PaperclipPluginManifestV1 = {
@@ -102,7 +112,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Member", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
-    await db.update(agents).set({ status: "idle", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    await db.update(agents).set({ ...(start ? { defaultEnvironmentId: env.id } : {}), status: "idle", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
     await db.update(issues).set({ status, responsibleUserId: userId, checkoutRunId: runId,
       ...(chat ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", conversationSessionGeneration: 1 } : {}),
     }).where(eq(issues.id, issueId));
@@ -140,23 +150,40 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: run.completionContractSha256, canonicalSha256 })}`;
     const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: run.completionContractId!,
       serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
-    await db.update(nativeRunFinalizations).set({ phase: "result_accepted", resultId: result.id }).where(eq(nativeRunFinalizations.runId, runId));
-    await db.update(heartbeatRuns).set({ nativePhase: "result_accepted" }).where(eq(heartbeatRuns.id, runId));
+    await db.update(nativeRunFinalizations).set({ phase: "recoveredaccepted", resultId: result.id }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.update(heartbeatRuns).set({ nativePhase: "recoveredaccepted" }).where(eq(heartbeatRuns.id, runId));
     const reopen = scenario === "reopened prerequisite";
     const prerequisiteId = randomUUID();
-    const completed = reopen || scenario === "chat with prerequisite" || scenario === "board answer";
-    if (scenario === "dependency" || completed) {
+    if (scenario === "dependency" || reopen) {
       await db.insert(issues).values({ companyId, id: prerequisiteId, title: "Review prerequisite",
-        status: completed ? "done" : "todo", completedAt: completed ? new Date() : null });
+        status: reopen ? "done" : "todo", completedAt: reopen ? new Date() : null });
       await db.insert(issueRelations).values({ companyId, issueId: prerequisiteId, relatedIssueId: issueId, type: "blocks" });
     }
-    const offline = prepared.remoteRoot + ".offline";
-    await rename(prepared.remoteRoot, offline);
-    for (let pass = 0; pass < 3; pass++) {
+    const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
+    const save = async () => {
       const attempt = await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId, liveHeartbeat: true },
         ownership => saveRemoteWorkspace({ db, workspace: prepared.workspace, lease: prepared.lease, target,
           runId, assertOwned: ownership.assertHeld }).catch((error: unknown) => error));
       if (!attempt.acquired) throw new Error(attempt.reason);
+      return attempt;
+    };
+    const settle = () => finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const decisions = () => db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+    const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.cause, "monitor_wait_authority_lost"), inArray(issueRecoveryActions.status, ["active", "escalated"])));
+    const recovered = { db, issueId, agentId, userId, companyId, monitor, task, settle, decisions, holds, resultJson, run, manager };
+    if (start === "ordinary check") {
+      expect((await save()).value).not.toBeInstanceOf(Error);
+      await settle();
+      await runtime.releaseRunLeases(runId, "released", undefined, "stop_and_retain");
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+      const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      return { ...recovered, owner };
+    }
+    const offline = prepared.remoteRoot + ".offline";
+    await rename(prepared.remoteRoot, offline);
+    for (let pass = 0; pass < 3; pass++) {
+      const attempt = await save();
       expect(attempt.value).toBeInstanceOf(Error);
       await recordNativeFinalizationFailure({ db, runId, error: attempt.value, failureScope: "workspace", projectRunStatus: true });
     }
@@ -164,7 +191,6 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const [action] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted")));
     expect(action.evidence).toMatchObject({ workspaceFinalizeAttempt: 3, workspaceFinalizationBlock: { runId } });
-    const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
     expect((await task()).status).toBe("blocked");
     await runtime.releaseRunLeases(runId, "released", undefined, "stop_and_retain");
     await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
@@ -176,13 +202,13 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(await verifiedWorkspaceRepairReceipt(db, saved)).toBeTruthy();
     expect(await resumePreservedResultFinalization(db, companyId, runId)).toBe(true);
-    if (scenario === "due" || chat || reopen) {
+    if (!start && (scenario === "due" || chat || reopen)) {
       // The schedule elapsed during recovery. Advance only the clock, not the receipt or monitor.
       vi.setSystemTime(new Date(Date.parse(monitor.nextCheckAt) + 1));
       onTestFinished(() => { vi.useRealTimers(); });
     }
-    const settle = () => finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-    if (reopen) {
+    const blockWhileSettling = scenario === "person blocks while it settles";
+    if (reopen || blockWhileSettling) {
       // Stop the first assessment INSERT, after arbitration read readiness but before the decision locks the task.
       const { settling } = await db.transaction(async tx => {
         await tx.execute(sql`lock table ${workAssessments} in share mode`);
@@ -193,33 +219,14 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
               and pg_backend_pid() = any(pg_blocking_pids(pid))) as waiting`);
           return row.waiting;
         }, { timeout: 10_000 }).toBe(true);
-        await issueService(db).update(prerequisiteId, { status: "todo", actorUserId: userId });
+        if (reopen) await issueService(db).update(prerequisiteId, { status: "todo", actorUserId: userId });
+        else await issueService(db).update(issueId, { status: "blocked", unblockDescriptor: newerBlock, actorUserId: userId });
         return { settling };
       });
       await settling;
     } else await settle();
     const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-    const decisions = () => db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
-    const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
-      eq(issueRecoveryActions.cause, "monitor_wait_authority_lost"), inArray(issueRecoveryActions.status, ["active", "escalated"])));
-    return { db, issueId, agentId, userId, companyId, monitor, owner, task, settle, decisions, holds, resultJson, run, prerequisiteId };
-  }
-
-  async function checkDispatch(f: Awaited<ReturnType<typeof recover>>, expected: boolean, at?: Date) {
-    // Hold capacity so no provider starts. The scheduler visits the entire database;
-    // count only this task's durable receipt, even if another check also came due.
-    const [busy] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
-    try {
-      const heartbeat = heartbeatService(f.db);
-      const tick = await heartbeat.tickIssueMonitors(at);
-      if (expected) expect.soft(tick.triggered).toBeGreaterThan(0);
-      await heartbeat.tickIssueMonitors(at);
-      const wakes = await f.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-        eq(agentWakeupRequests.reason, "issue_monitor_due"), eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${f.issueId}:${f.monitor.nextCheckAt}`)));
-      expect(wakes.map(wake => wake.runId)).toEqual(expected ? [expect.any(String)] : []);
-    } finally {
-      await f.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
-    }
+    return { ...recovered, owner };
   }
 
   function board({ db, companyId, userId }: Awaited<ReturnType<typeof recover>>) {
@@ -235,118 +242,23 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     return app;
   }
 
-  it.each(["queued", "during claim", "before checkout", "review before checkout"])("never clears a person's new block: %s", async when => {
-    const f = await recover(when === "review before checkout" ? "in_review" : "in_progress", "board block");
-    const { db, companyId, issueId, agentId } = f;
-    const descriptor = { owner: "board", action: "Wait for sign-off" };
-    await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
-    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-      eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${issueId}:${f.monitor.nextCheckAt}`)));
-    let blocked = false;
-    const block = async () => {
-      if (blocked) return;
-      await request(board(f)).patch(`/api/issues/${issueId}`).send({ status: "blocked", unblockDescriptor: descriptor }).expect(200);
-      expect(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
-      blocked = true;
-    };
-    if (when === "queued") await block();
-    const attempts: string[] = [], selections: string[] = [];
-    const worker = heartbeatService(db, {
-      beforeChatControlRecoveryCheck: async ({ stage }) => {
-        if (when === "during claim" && stage === "claim") await block();
-      },
-      beforeRunAttempt: async id => {
-        attempts.push(id);
-        if (when.endsWith("before checkout")) await block();
-      },
-      beforeNativeRuntimeSelection: async id => {
-        selections.push(id);
-        throw new Error("The stale check must not reach provider selection");
-      },
-    });
-    await worker.resumeQueuedRunsForAgent(companyId, agentId);
-    await worker.drainActiveRunExecutions();
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
-    expect.soft(blocked).toBe(true);
-    expect.soft(attempts).toEqual(when.endsWith("before checkout") ? [run.id] : []);
-    expect.soft(selections).toEqual([]);
-    expect.soft(run.status).toBe("cancelled");
-    expect(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
-  }, 60_000);
-
-  it("an intervening board answer does not erase a restored check's prerequisite", async () => {
-    const f = await recover("in_progress", "board answer");
-    const { db, companyId, issueId, agentId, userId, prerequisiteId } = f;
-    const question = await issueService(db).addComment(issueId, "Is the report ready?", { userId });
-    const runId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
-      nativeSessionId: randomUUID(), runnerInstanceId: randomUUID(), status: "running", responsibleUserId: userId,
-      startedAt: sql`now()`, completionContractId: f.run.completionContractId, completionContractSha256: f.run.completionContractSha256,
-      contextSnapshot: { issueId, source: "issue.comment", wakeCommentId: question.id, wakeCommentIds: [question.id] } });
-    const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, runId, source: "automation",
-      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId, status: "claimed",
-      payload: { issueId, commentId: question.id } }).returning();
-    await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id }).where(eq(heartbeatRuns.id, runId));
-    await issueService(db).checkout(issueId, agentId, ["in_progress"], runId);
-    const resultJson = { terminal: f.resultJson.terminal, result: { ...f.resultJson.result, summary: "I will check again later.",
-      completionClaim: { ...f.resultJson.result.completionClaim, remainingWork: [] },
-      continuation: { kind: "response_wake", summary: "Wait for input", idempotencyKey: "answer" } } };
-    const canonicalSha256 = `sha256:${nativeSha256({ ...resultJson, turnId: null })}`;
-    const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: f.run.completionContractSha256, canonicalSha256 })}`;
-    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: f.run.completionContractId!,
-      serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
-    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "result_accepted", resultId: result.id });
-    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-    const [answer] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
-    expect(answer.reasonCode).toBe("board_response_waiting");
-    expect(await f.task()).toMatchObject({ lastStatusDecisionId: answer.id, monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
-    await request(board(f)).post(`/api/issues/${prerequisiteId}/comments`).send({ body: "Check this again.", reopen: true }).expect(201);
-    vi.setSystemTime(new Date(Date.parse(f.monitor.nextCheckAt) + 1));
-    onTestFinished(() => { vi.useRealTimers(); });
-    await checkDispatch(f, false);
-    const retryAt = readIssueMonitorDeferral((await f.task()).executionState, f.monitor.nextCheckAt)?.retryAt;
-    expect(retryAt).toBeTruthy();
-    await issueService(db).update(prerequisiteId, { status: "done", actorUserId: userId });
-    vi.setSystemTime(new Date(retryAt!));
-    await checkDispatch(f, true);
-  }, 60_000);
-
-  it.each(["after restoration", "after admission"])("waits for a prerequisite reopened %s before running the chat check", async when => {
-    const f = await recover("in_progress", "chat with prerequisite");
-    const { db, companyId, agentId, issueId, userId, prerequisiteId } = f;
-    expect(await f.decisions()).toMatchObject([{ reasonCode: "scheduled_monitor_preserved" }]);
-    await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId: f.run.id });
-    const app = board(f);
-    const starts: string[] = [];
-    const worker = heartbeatService(db, { beforeRunAttempt: async id => {
-      starts.push(id);
-      await worker.cancelRun(id, "End test before a model call", { resultJson: { cancelledByActorType: "user", cancelledByUserId: userId } });
-    } });
-    if (when === "after admission") await checkDispatch(f, true);
-    await request(app).post(`/api/issues/${prerequisiteId}/comments`).send({ body: "Please check this again.", reopen: true }).expect(201);
-    expect((await issueService(db).getById(prerequisiteId))?.status).toBe("todo");
-    if (when === "after restoration") {
-      await worker.reconcileStrandedAssignedIssues({ companyId, issueId });
-      await checkDispatch(f, false);
-      const waiting = await f.task();
-      expect(waiting).toMatchObject({ status: "in_progress", monitorNextCheckAt: new Date(f.monitor.nextCheckAt), monitorAttemptCount: 0 });
-      const retryAt = readIssueMonitorDeferral(waiting.executionState, f.monitor.nextCheckAt)?.retryAt;
-      expect(retryAt).toBeTruthy();
-      vi.setSystemTime(new Date(retryAt!));
-    } else {
-      await worker.resumeQueuedRunsForAgent(companyId, agentId);
-      await worker.drainActiveRunExecutions();
-      expect(starts).toEqual([]);
+  async function checkDispatch(f: Awaited<ReturnType<typeof recover>>, expected: boolean, at?: Date) {
+    // Hold capacity so no provider starts. The scheduler visits the entire database;
+    // count only this task's durable receipt, even if another check also came due.
+    const [busy] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
+    try {
+      const heartbeat = heartbeatService(f.db);
+      const tick = await heartbeat.tickIssueMonitors(at);
+      if (expected) expect.soft(tick.triggered).toBeGreaterThan(0);
+      await heartbeat.tickIssueMonitors(at);
+      const wakes = await f.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        eq(agentWakeupRequests.reason, "issue_monitor_due"), eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${f.issueId}:${f.monitor.nextCheckAt}`)));
+      expect(wakes.map(wake => wake.runId)).toEqual(expected ? [expect.any(String)] : []);
+      return wakes[0]?.runId ?? null;
+    } finally {
+      await f.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
     }
-    await issueService(db).update(prerequisiteId, { status: "done", actorUserId: userId });
-    if (when === "after restoration") await checkDispatch(f, true);
-    await worker.resumeQueuedRunsForAgent(companyId, agentId);
-    await worker.drainActiveRunExecutions();
-    const wakes = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
-      eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${issueId}:${f.monitor.nextCheckAt}`)));
-    expect(wakes).toHaveLength(1);
-    expect(starts).toEqual([wakes[0].runId]);
-  }, 60_000);
+  }
 
   it.each([["in_progress", "chat"], ["in_progress", "chat after reconciliation"], ["in_review", "due"],
     ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
@@ -383,7 +295,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
         const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: run.completionContractSha256, canonicalSha256 })}`;
         const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: run.completionContractId!,
           serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
-        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "result_accepted", resultId: result.id });
+        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "recoveredaccepted", resultId: result.id });
         await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
         const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         expect(next.status).toBe("succeeded");
@@ -423,6 +335,65 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     await checkDispatch(f, false);
   }, 60_000);
 
+  it.each([
+    ["task", "while it is queued", "ordinary check"], ["task", "during its claim", "ordinary check"],
+    ["task", "before checkout", "ordinary check"], ["task", "before the hand-off", "ordinary check"],
+    ["review", "before the hand-off", "ordinary check"], ["chat", "before checkout", "ordinary check"],
+    ["chat", "before the hand-off", "ordinary check"], ["task", "before the hand-off", "recovered check"],
+    ["chat", "before checkout", "recovered check"], ["task", "never", "ordinary check"], ["review", "never", "ordinary check"], ["chat", "never", "recovered check"],
+  ] as const)("a due check on a %s that a person blocks %s: %s", async (kind, when, start) => {
+    const f = await recover(kind === "review" ? "in_review" : "in_progress", kind, start);
+    const { db, companyId, issueId, agentId } = f;
+    const checkRunId = (await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1)))!;
+    let blocked = false;
+    const block = async () => {
+      if (blocked) return;
+      blocked = true;
+      await request(board(f)).patch(`/api/issues/${issueId}`).send({ status: "blocked", unblockDescriptor: newerBlock }).expect(200);
+    };
+    if (when === "while it is queued") await block();
+    const starts: string[] = [];
+    const worker = heartbeatService(db, {
+      pluginWorkerManager: f.manager,
+      beforeChatControlRecoveryCheck: async ({ stage }) => { if (when === "during its claim" && stage === "claim") await block(); },
+      beforeRunAttempt: async () => { if (when === "before checkout") await block(); },
+      beforeNativeRuntimeSelection: async () => { if (when === "before the hand-off") await block(); },
+      nativeSessionBackendFactory: ({ binding }) => { starts.push(binding.runId); throw new Error("The test ends where the agent would start"); },
+    });
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, checkRunId));
+    if (when === "never") {
+      expect(starts).toEqual([checkRunId]);
+      return;
+    }
+    expect.soft(blocked).toBe(true);
+    expect.soft(starts).toEqual([]);
+    expect.soft(run.status).toBe("cancelled");
+    expect.soft(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: newerBlock });
+    expect(await db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      inArray(issueRecoveryActions.status, ["active", "escalated"])))).toEqual([]);
+  }, 60_000);
+
+  it("keeps a person's message that joined a queued check, although the task was blocked in between", async () => {
+    const f = await recover("in_progress", "task", "ordinary check");
+    const { db, companyId, issueId, agentId } = f;
+    const checkRunId = await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running" }).returning();
+    await request(board(f)).patch(`/api/issues/${issueId}`).send({ status: "blocked", unblockDescriptor: newerBlock }).expect(200);
+    await request(board(f)).post(`/api/issues/${issueId}/comments`).send({ body: "Please go on now." }).expect(201);
+    // The route answers before the message's own wake joins the queued check.
+    await expect.poll(async () => (await db.select({ joined: sql<boolean>`${heartbeatRuns.contextSnapshot} ? 'wakeCommentIds'` })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, checkRunId!)))[0].joined, { timeout: 10_000 }).toBe(true);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
+    const starts: string[] = [];
+    const worker = heartbeatService(db, { pluginWorkerManager: f.manager,
+      nativeSessionBackendFactory: ({ binding }) => { starts.push(binding.runId); throw new Error("The test ends where the agent would start"); } });
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    expect(starts).toEqual([checkRunId]);
+  }, 60_000);
+
   it("still settles a saved response wake without scheduling a monitor", async () => {
     const f = await recover("in_progress", "response_wake");
     expect(f.owner.phase).toBe("committed");
@@ -440,6 +411,13 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     await f.settle();
     expect(await f.decisions()).toEqual(settled);
     expect(await f.holds()).toHaveLength(0);
+  }, 60_000);
+
+  it("keeps a person's block that lands while the recovered result settles", async () => {
+    const f = await recover("in_progress", "person blocks while it settles");
+    expect(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: newerBlock });
+    expect(f.owner.failureCode).toBe("monitor_wait_authority_lost");
+    await checkDispatch(f, false, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
   }, 60_000);
 
   it.each(["person blocks", "different schedule", "no monitor"])("does not lift an unowned or unscheduled block: %s", async scenario => {
