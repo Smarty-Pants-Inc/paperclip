@@ -5359,6 +5359,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: Boolean(assignmentActivityRef && currentUserId && issue?.assigneeUserId === currentUserId && mentionPoolReady),
   });
 
+  // Fork: with nobody to suggest, the composer keeps the task's current assignee. An empty suggestion used to
+  // start it on "No assignee", so a plain comment on your own task cleared its assignee.
   const suggestedAssigneeValue = useMemo(
     () =>
       suggestedCommentAssigneeValue(
@@ -5367,8 +5369,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         currentUserId,
         undefined,
         assignmentActivity,
-      ),
-    [issue, comments, optimisticComments, currentUserId, assignmentActivity],
+      ) || actualAssigneeValue,
+    [issue, comments, optimisticComments, currentUserId, assignmentActivity, actualAssigneeValue],
   );
 
   const threadComments = useMemo(
