@@ -10399,7 +10399,9 @@ async function restoreUnconnectedPiAttach(input: {
     if (!saved || saved.records.size !== local.records.size ||
       [...local.records].some(([key, bytes]) => saved.records.get(key) !== bytes)) return false;
     const marker = readRunnerdControlPlaneState(root);
-    if (marker.schema !== "paperclip.runner.external-control-plane-state.v1" || canonicalJson(marker.identity) !== canonicalJson(identity)) return false;
+    if (canonicalJson(marker.identity) !== canonicalJson(identity)) return false;
+    // A lost restore reply can leave the exact journal already in place.
+    if (marker.schema !== "paperclip.runner.external-control-plane-state.v1") return canonicalJson(marker) === canonicalJson(journal);
     saved.restoreSessionDirectory(root);
     return true;
   });
