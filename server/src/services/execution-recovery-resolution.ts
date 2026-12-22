@@ -38,6 +38,7 @@ import {
   type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
+import { listIssueDependencyReadinessMap } from "./issues.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -635,6 +636,16 @@ export async function deliverReconciledExecutions(
                 await foldWaitingRetriesIntoContinuation(tx as unknown as Db, { companyId: action.companyId, issueId: task.id, runId: newer.id,
                   sourceRunId: decision.runId });
               });
+            continue;
+          }
+        }
+        // Let admission record the first refusal. On retries, check the same live
+        // gate before offering saved input again. Rotate past blocked work so it
+        // cannot fill every page ahead of a ready continuation.
+        if (action.evidence.continuationDeliveryAttemptedAt) {
+          const readiness = await listIssueDependencyReadinessMap(db, action.companyId, [task.id]);
+          if (!readiness.get(task.id)?.isDependencyReady) {
+            await deferRefusedContinuation(action);
             continue;
           }
         }
