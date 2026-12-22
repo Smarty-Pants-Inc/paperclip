@@ -36,7 +36,7 @@ import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
 // from the last one can go on in it. The file "lease" names the sandbox that is there now.
 const box = id => ${JSON.stringify(boxes)} + "/" + id.split(".")[0];
 const there = id => existsSync(box(id) + "/lease") && readFileSync(box(id) + "/lease", "utf8") === id;
-const lease = id => ({ providerLeaseId: id, metadata: { provider: "loopback", remoteCwd: box(id) + "/work" } });
+const lease = (id, cwd) => ({ providerLeaseId: id, metadata: { provider: "loopback", remoteCwd: cwd || box(id) + "/work" } });
 function remove(id) {
   if (!existsSync(box(id))) return;
   // Some of the Runner's directories are read-only.
@@ -111,9 +111,10 @@ const plugin = definePlugin({
     writeFileSync(box(id) + "/lease", id);
     return lease(id);
   },
-  async onEnvironmentResumeLease({ providerLeaseId }) {
+  async onEnvironmentResumeLease({ providerLeaseId, requestedCwd }) {
     if (!there(providerLeaseId)) throw new Error("The sandbox is gone");
-    const resumed = lease(providerLeaseId);
+    // A hosted sandbox opens in the directory that the server asks for. Recovery refuses any other answer.
+    const resumed = lease(providerLeaseId, requestedCwd);
     // The test can power-cycle the sandbox processes while retaining its files.
     const reboot = box(providerLeaseId) + "/rebooted";
     if (existsSync(reboot)) resumed.metadata.rebootedAt = readFileSync(reboot, "utf8");
