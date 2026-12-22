@@ -1,0 +1,130 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { expect, it } from "vitest";
+import {
+  agents, authUsers, companies, companyMemberships, heartbeatRuns, issueRecoveryActions, issues,
+} from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { attentionRoutes } from "../routes/attention.js";
+import { issueRoutes } from "../routes/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../services/issue-dependency-wakeups.js";
+import { issueService } from "../services/issues.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
+
+// A wake queued behind a working run is newer than that run. When a dependency is added meanwhile, the
+// dispatch gate cancels the wake, and the cancelled wake is then the task's newest run.
+describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancelled", () => {
+  const h = createAttentionServiceHarness();
+  const userId = "decision-owner";
+
+  async function fixture(workingRun: { status: "succeeded" | "failed"; errorCode?: string }) {
+    const { companyId, workerId: agentId } = await h.seedCompany("DGC");
+    await h.db.insert(authUsers).values({ id: userId, name: "Decision owner", email: "owner@example.invalid",
+      createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await h.db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user",
+      status: "active", membershipRole: "owner" });
+    await h.db.update(companies).set({ defaultResponsibleUserId: userId, defaultDecisionOwnerUserId: userId })
+      .where(eq(companies.id, companyId));
+    await h.db.update(agents).set({ adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "console.log('task-turn')"], cwd: process.cwd() },
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, intervalSec: 0, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    const issueId = await h.insertIssue({ companyId, identifier: "DGC-1", title: "Waiting task", status: "in_progress", assigneeAgentId: agentId });
+    const blockerId = await h.insertIssue({ companyId, identifier: "DGC-2", title: "Prerequisite", status: "todo" });
+    const startedAt = new Date(Date.now() - 600_000);
+    await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue", runtimeMode: "native",
+      ...workingRun, createdAt: startedAt, startedAt, finishedAt: new Date(Date.now() - 1_000), contextSnapshot: { issueId, taskId: issueId } });
+
+    const heartbeat = heartbeatService(h.db);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+      next();
+    });
+    app.use("/api", issueRoutes(h.db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))), attentionRoutes(h.db));
+    app.use(errorHandler);
+    const patch = (id: string, body: Record<string, unknown>) => request(app).patch(`/api/issues/${id}`).send(body).expect(200);
+    const runs = () => h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId)).orderBy(heartbeatRuns.createdAt);
+
+    /** Queue a wake while the agent's only slot is taken, add the dependency, then free the slot. */
+    const cancelQueuedWake = async (wakeReason: string) => {
+      const [busy] = await h.db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
+      const wake = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: wakeReason,
+        payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, wakeReason } });
+      expect(wake).toMatchObject({ status: "queued" });
+      await patch(issueId, { blockedByIssueIds: [blockerId] });
+      await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
+      await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+      await heartbeat.drainActiveRunExecutions();
+      expect((await runs()).at(-1)).toMatchObject({ id: wake!.id, status: "cancelled", errorCode: "issue_dependencies_blocked",
+        startedAt: null, resultJson: { timeoutSource: "dependency_gate", cancellation: { expected: true } } });
+      expect((await issueService(h.db).getById(issueId))?.status).toBe("in_progress");
+      return wake!.id;
+    };
+    const strandedPass = () => heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId, skipRelatedRecovery: true });
+    const state = async () => {
+      const cards = [];
+      for (const view of ["mine", "company"]) {
+        const inbox = await request(app).get(`/api/companies/${companyId}/attention?view=${view}&all=true`).expect(200);
+        for (const item of inbox.body.items) if (JSON.stringify(item).includes(issueId)) cards.push({ view, kind: item.sourceKind });
+      }
+      const holds = await h.db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, issueId)));
+      const [task] = await h.db.select().from(issues).where(eq(issues.id, issueId));
+      return { status: task!.status, cards, holds: holds.map(hold => ({ kind: hold.kind, owner: hold.ownerType, status: hold.status,
+        runId: (hold.evidence as { latestRunId?: string }).latestRunId })) };
+    };
+    return { companyId, issueId, blockerId, heartbeat, patch, runs, cancelQueuedWake, strandedPass, state };
+  }
+
+  const boardHold = (runId: string) => ({ status: "blocked", cards: [{ view: "company", kind: "recovery_action" }],
+    holds: [{ kind: "stranded_assigned_issue", owner: "board", status: "active", runId }] });
+
+  it.each([
+    { order: "the working run ended well", workingRun: { status: "succeeded" as const }, wakeReason: ISSUE_BLOCKERS_RESOLVED_WAKE_REASON },
+    { order: "the working run failed", workingRun: { status: "failed" as const, errorCode: "provider_policy_refusal" }, wakeReason: "issue_status_changed" },
+  ])("is a wait while the dependency is open, and the finished dependency wakes the task once: $order", async ({ workingRun, wakeReason }) => {
+    const { companyId, issueId, blockerId, heartbeat, patch, runs, cancelQueuedWake, strandedPass, state } = await fixture(workingRun);
+    const cancelledId = await cancelQueuedWake(wakeReason);
+    for (let pass = 0; pass < 2; pass += 1) {
+      expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
+      expect.soft(await state()).toEqual({ status: "in_progress", cards: [], holds: [] });
+    }
+
+    await patch(blockerId, { status: "done" });
+    // The route sends the wake after it responds. Observe its run, never repeat the edit.
+    const resumes = async () => (await runs()).filter(run => run.id !== cancelledId &&
+      run.contextSnapshot?.wakeReason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
+    await expect.poll(async () => (await resumes()).length).toBe(1);
+    await heartbeat.drainActiveRunExecutions();
+    await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
+    await heartbeat.drainActiveRunExecutions();
+    expect(await resumes()).toMatchObject([{ status: "succeeded", stdoutExcerpt: expect.stringContaining("task-turn") }]);
+  });
+
+  it.each(["done", "cancelled"])("still reaches the board when the dependency is %s and no wake followed", async status => {
+    const { companyId, issueId, blockerId, heartbeat, cancelQueuedWake, strandedPass, state } = await fixture({ status: "succeeded" });
+    const wakeId = await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
+    expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
+    // The service call alone, without the route, sends no wake.
+    await issueService(h.db).update(blockerId, { status });
+    await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
+    expect(await strandedPass()).toMatchObject({ escalated: 1 });
+    expect(await state()).toEqual(boardHold(wakeId));
+  });
+
+  it("does not excuse a run that failed while the dependency is open", async () => {
+    const { issueId, blockerId, patch, runs, strandedPass, state } = await fixture({ status: "failed", errorCode: "setup_failed" });
+    await patch(issueId, { blockedByIssueIds: [blockerId] });
+    const [failed] = await runs();
+    expect(await strandedPass()).toMatchObject({ escalated: 1 });
+    expect(await state()).toEqual(boardHold(failed!.id));
+  });
+});

@@ -7000,6 +7000,13 @@ export function recoveryService(
           result.skipped += 1;
           continue;
         }
+        // The dependency gate cancelled a queued wake, and its dependency is still open: the task waits, it is not
+        // stranded. The finished dependency wakes it; without an open dependency the escalation below still applies.
+        if (classification.errorCode === "issue_dependencies_blocked" &&
+          (await existingUnresolvedBlockerIssueIds(issue.companyId, issue.id)).length > 0) {
+          result.skipped += 1;
+          continue;
+        }
         if (classification.kind === "non_retryable" && !preparationRetry) {
           const updated = await escalateStrandedAssignedIssue({
             issue,
