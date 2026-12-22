@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { logger } from "../../../middleware/logger.js";
 import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "../../cloud-support-session.js";
 import type { ChatEndpointSetupState } from "@paperclipai/shared";
 import type { ConnectionManagementContext } from "../../connection-management.js";
@@ -24,12 +26,14 @@ import {
   eq,
   inArray,
   isNull,
+  lte,
   sql,
 } from "drizzle-orm";
 
 import type { Db } from "@paperclipai/db";
 
 import {
+  chatEndpointLeases,
   chatEndpointResources,
   chatEndpoints,
 } from "@paperclipai/db";
@@ -54,6 +58,7 @@ import {
 } from "../../activity-log.js";
 
 import {
+  GitHubWebhookRecoveryError,
   listGitHubAppWebhookDeliveries,
   requestGitHubAppWebhookRedelivery,
 } from "../../chat-github-webhook-config.js";
@@ -156,20 +161,61 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
         await logActivity(tx as unknown as Db, { companyId: record.endpoint.companyId, ...(managementContext?.audit ?? { actorType: "user" as const, actorId: userId }), action: "chat_github.app_connected", entityType: "tool_connection", entityId: record.endpoint.connectionId, details: { endpointId, appId: identity.botExternalId } });
       });
     });
-    // Manifest registration can send its ping before the credential exchange
-    // returns. Request a provider-signed replay after vaulting the secret.
+    // GitHub can send the ping before the manifest exchange returns.
     const stored = await endpointRecord(endpointId);
-    const credentialsNow = await resolveCredentials(stored!.endpoint);
-    try {
-      const appToken = githubAppJwt(credentialsNow.appId, credentialsNow.privateKey);
-      const history = await listGitHubAppWebhookDeliveries({ fetch: fetchImpl, appToken });
-      const ping = history.deliveries.find(delivery => delivery.event === "ping");
-      if (ping) await requestGitHubAppWebhookRedelivery({ fetch: fetchImpl, appToken, deliveryId: ping.id });
-    } catch {
-      // Registration succeeded. The verify screen exposes signed-delivery
-      // recovery rather than reporting credentials as failed or exchanging again.
-    }
+    if (stored) await requestSetupPing(stored.endpoint);
     return get(endpointId);
+  }
+
+  async function requestSetupPing(bot: EndpointRow) {
+    if (!bot.botExternalId || bot.setup.webhookVerifiedAt ||
+        !["draft", "attention", "verifying"].includes(bot.status)) return;
+    let operation = "list";
+    try {
+      // Registration and every open wizard share one cooldown, even across
+      // server processes. Don't hold a transaction during GitHub I/O.
+      const token = randomUUID();
+      const expiresAt = sql`now() + interval '10 seconds'`;
+      // Cloud keeps its original one-shot registration replay; its wizard
+      // drains the signed event queue rather than asking GitHub again.
+      const cloud = bot.setup.github?.cloudRegistrationId;
+      const [claim] = cloud ? [] : await db.insert(chatEndpointLeases).values({
+        companyId: bot.companyId, endpointId: bot.id, leaseKey: "github-setup-ping", token, expiresAt,
+      }).onConflictDoUpdate({
+        target: [chatEndpointLeases.endpointId, chatEndpointLeases.leaseKey],
+        set: { token, expiresAt, updatedAt: sql`now()` },
+        setWhere: and(eq(chatEndpointLeases.companyId, bot.companyId), lte(chatEndpointLeases.expiresAt, sql`now()`)),
+      }).returning({ id: chatEndpointLeases.id });
+      if (!cloud && !claim) return;
+
+      const credentials = await resolveCredentials(bot);
+      if (!credentials.webhookSecret || !credentials.privateKey || credentials.appId !== bot.botExternalId) return;
+      const appToken = githubAppJwt(credentials.appId, credentials.privateKey);
+      const history = await listGitHubAppWebhookDeliveries({ fetch: fetchImpl, appToken });
+      const ping = history.deliveries.find(delivery => delivery.event === "ping" &&
+        (cloud || delivery.statusCode === null || delivery.statusCode < 200 || delivery.statusCode >= 300));
+      if (!ping) return;
+
+      // A slow list may outlive the claim or race a verified ping. Fence the
+      // POST and measure its cooldown from now, not from the start of the GET.
+      if (claim) {
+        const [ready] = await db.update(chatEndpointLeases).set({ expiresAt, updatedAt: sql`now()` })
+          .from(chatEndpoints).where(and(
+            eq(chatEndpointLeases.id, claim.id), eq(chatEndpointLeases.token, token),
+            eq(chatEndpoints.companyId, bot.companyId), eq(chatEndpoints.id, bot.id),
+            eq(chatEndpoints.botExternalId, bot.botExternalId), eq(chatEndpoints.status, bot.status),
+            sql`${chatEndpoints.setup}->>'webhookVerifiedAt' is null`,
+            sql`${chatEndpoints.setup}#>>'{github,cloudRegistrationId}' is null`,
+          )).returning({ id: chatEndpointLeases.id });
+        if (!ready) return;
+      }
+      operation = "redelivery";
+      await requestGitHubAppWebhookRedelivery({ fetch: fetchImpl, appToken, deliveryId: ping.id });
+    } catch (error) {
+      // Registration succeeded. Never log provider responses or credential errors.
+      const code = error instanceof GitHubWebhookRecoveryError ? error.code : "github_setup_ping_failed";
+      logger.warn({ code }, `GitHub setup ping ${operation} failed`);
+    }
   }
 
   const githubRegistration = githubChatRegistrationService(db, {
@@ -211,6 +257,7 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
         await persistCredentials(current.endpoint, { ...credentials, ...additional }, lease, userId, requester);
       });
     },
+    requestSetupPing,
     refreshRepositories: refreshGitHubRepositories, resources: listResources, replaceResources,
     configure: async (id, userId, context) => {
       await update(id, { allowGroupChats: true }, userId, context);
