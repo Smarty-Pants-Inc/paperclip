@@ -2,6 +2,8 @@ import type { ConnectionAvailability, ConnectionReplay } from "../connection-ins
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
+import { codexDecision, codexResumeRefusal } from "../native-runtime/codex-resume-decision.fork.js";
+import { StaleExecutionContinuationError } from "../execution-continuation.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
@@ -765,7 +767,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         }) : Promise.resolve(null),
         // An exact crash resume requires the task's current pointer. Reset Sessions
         // removes that authority even though retryOfRunId still names a checkpoint.
-        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true
+        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true && !codexDecision(run)
           ? measureRunPhase("runtime_selection.resume", () => db
               .select({
                 id: heartbeatRuns.id,
@@ -1536,6 +1538,18 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         throw new Error("native_runtime_mode_conflict");
       }
       const lockedProfile = parseObject(lockedRun.runnerProfileJson);
+      // Fork: never revive a deleted pointer from retryOfRunId or silently
+      // rotate a refused automatic Codex checkpoint into a fresh bootstrap.
+      const codex = codexDecision(lockedRun);
+      if (codex && !lockedRun.resultJson?.firstTurnDispatchCommitted) {
+        const checkpoint = nativeResumeCheckpoint ?? parseObject(lockedProfile.sessionCheckpoint);
+        if (nativeExecution!.provider.kind !== "codex" || taskResumeSessionId !== codex.nativeSessionId ||
+            nativeSessionId !== codex.nativeSessionId || checkpoint.sessionId !== codex.sessionId ||
+            checkpoint.providerSessionId !== codex.providerSessionId ||
+            (!persistedNativeExecutionInput && previousNativeRun?.id !== codex.writerRunId) ||
+            await codexResumeRefusal(tx as unknown as Db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id }, codex))
+          throw new StaleExecutionContinuationError("continuation_provider_changed");
+      }
       const openingWitness = lockedProfile.nativeExecutionInput ? null
         : await originalOpeningWitness(tx as unknown as Db, openingResponsesByPrompt.get(nativeExecution!.task.prompt) ?? null);
       const [runtimeSkillPreservation, persistedNativeSessionId] = await Promise.all([

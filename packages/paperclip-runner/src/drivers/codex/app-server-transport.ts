@@ -79,6 +79,8 @@ export type CodexServerRequestHandler = (
 ) => Promise<Record<string, unknown>>;
 
 export interface CodexAppServerTransport {
+  /** Fork: the controller opted this attachment into bounded Codex recovery. */
+  readonly codexResumeTimeoutRecovery?: boolean;
   settleCancelledTurn?: HarnessSession["settleCancelledTurn"];
   supportsTurnReasoning?(): boolean;
   downloadAttachment?: HarnessSession["downloadAttachment"];

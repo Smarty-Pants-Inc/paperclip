@@ -156,7 +156,7 @@ export async function invalidateReassignedCrash(tx: Db, companyId: string, issue
 
 export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
   /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
-  sessionKept: boolean; requireSameSession?: true };
+  sessionKept: boolean; requireSameSession?: true; codexRelease?: true };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
 export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<UndeliveredContinuation | null> {
@@ -175,7 +175,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
       eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId)));
     if (!task || !crashDecisionCurrent(task, record.evidence)) return null;
   }
-  const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown } | undefined;
+  const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown; codexRelease?: unknown } | undefined;
   const sourceRunId = (record.evidence.executionReconciliation as { runId?: unknown } | undefined)?.runId;
   if (typeof sourceRunId !== "string" || typeof fresh?.recordedAt !== "string") return null;
   if (requiresCrashResume(record.evidence) && !await crashSourceStillSaved(tx, { ...input, runId: sourceRunId })) return null;
@@ -187,6 +187,8 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
     sessionKept: freshContinuationKeepsSession(record.evidence),
+    // Fork: only execution recovery can deliver the saved Codex decision.
+    ...(fresh.codexRelease ? { codexRelease: true } : {}),
     ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}) };
 }
 
