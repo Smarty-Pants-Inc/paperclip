@@ -21,6 +21,7 @@ import { requestIsPerson, runWithAttribution } from "../../lib/request-attributi
 import { errorHandler } from "../../middleware/error-handler.js";
 import { decisionRoutes } from "../../routes/decisions.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
+import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { resolveManagedInstructionsRoot } from "../agent-instructions.js";
 import { holdOwnControllerInstanceForClaim } from "../controller-instance-lease.js";
@@ -490,6 +491,20 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     return { companyId, recordId: record!.id, second, saved };
   }
 
+  /** The agent's own instructions, kept as files, with one save in its history. */
+  async function instructions({ db }: Run) {
+    const { companyId, agentId } = fixture.current, entryFile = "AGENTS.md";
+    const instructionsRootPath = resolveManagedInstructionsRoot({ id: agentId, companyId, name: "", adapterConfig: {} });
+    await db.update(agents).set({ adapterConfig: { instructionsBundleMode: "managed", instructionsRootPath, instructionsEntryFile: entryFile } }).where(eq(agents.id, agentId));
+    await mkdir(instructionsRootPath, { recursive: true });
+    await writeFile(join(instructionsRootPath, entryFile), "# First\n");
+    const service = agentInstructionRevisionService(db), target = { companyId, agentId };
+    const person = { type: "board" as const, source: "local_implicit" as const, userId: "local-board" };
+    const before = (await service.readCurrent(target, person))!;
+    const { revision } = await service.commit({ ...target, entryFile, content: "# Second\n", baseRevisionId: before.revision.id, source: "cleanup" }, person);
+    return { service, target: { ...target, entryFile }, revision, person };
+  }
+
   it.each(["the work frontier", "a record's requirements"])("renews the lease while the call evaluates %s, and saves the outcomes", async place => {
     const run = await liveRun(), item = await recordWithRequirements(run), table = await holdTable(run, "responsibility_permissions");
     let read: unknown;
@@ -548,6 +563,23 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     await table.letGo();
     // The whole list was read: the proposed item isn't on it.
     expect(JSON.parse(await answer)).toMatchObject({ error: "Every archive proposal item must be on the current aging shelf" });
+    expect({ row, renewed: moved > 0 }).toEqual({ row: "free", renewed: true });
+  }, 60_000);
+
+  it.each([["the history", "agent_instruction_revisions"], ["one revision", "agent_instruction_revisions"], ["the current version", "activity_log"]] as const)(
+    "renews the lease while the call reads %s of the agent's instructions", async (part, name) => {
+    const run = await liveRun(), { service, target, revision, person } = await instructions(run), table = await holdTable(run, name);
+    let read: unknown;
+    const answer = run.call(async () => {
+      read = part === "the history" ? (await service.history(target, person)).revisions.map(({ contentHash }) => contentHash)
+        : part === "one revision" ? (await service.readRevision({ ...target, revisionId: revision.id }, person)).content
+          : (await agentInstructionRevisionService(run.db).readCurrent(target, person))!.content;
+    });
+    await table.waitedFor(answer);
+    const row = await run.rowIs(), moved = await run.renewed();
+    await table.letGo();
+    expect(await answer).toBe("done");
+    expect(read).toEqual(part === "the history" ? [revision.contentHash] : "# Second\n");
     expect({ row, renewed: moved > 0 }).toEqual({ row: "free", renewed: true });
   }, 60_000);
 
