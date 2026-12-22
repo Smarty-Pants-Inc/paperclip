@@ -671,12 +671,14 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
     // Fork: a refused read can precede registration. The stopped lease
     // proves the old box is not a writer; it grants no right to reuse it.
     if (!retired) {
-      // Setup that failed before any Runner existed has only its box to prove.
-      if ((source.mode !== "legacy" || pin.refused) && (source.journal || source.phase !== "terminal_failure" || source.errorCode !== "native_session_interrupted" ||
+      // Setup that failed before any Runner existed has only its box to prove stopped.
+      // That box may be this one again: the folder decides below.
+      const setup = source.mode === "legacy" && !pin.refused;
+      if (!setup && (source.journal || source.phase !== "terminal_failure" || source.errorCode !== "native_session_interrupted" ||
           source.detail?.beforeFirstTurn !== true || source.detail.providerEventsExist !== false)) return false;
       const [old, other] = await tx.select().from(environmentLeases).where(and(
         eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, previous))).limit(2);
-      if (!old || other || old.issueId !== issueId || old.providerLeaseId === lease.providerLeaseId || !hasRemoteTerminationReceipt(old)) return false;
+      if (!old || other || old.issueId !== issueId || (!setup && old.providerLeaseId === lease.providerLeaseId) || !hasRemoteTerminationReceipt(old)) return false;
     } else if (retired.length !== 1) return false;
     const writer = await preTurnRetrySession(tx, binding, true);
     if (!writer?.lastRunId || !samePreTurnWriter(pin, writer)) return false;

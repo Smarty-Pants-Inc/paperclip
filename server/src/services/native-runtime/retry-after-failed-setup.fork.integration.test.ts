@@ -1,5 +1,5 @@
-// Fork: a person's Retry after runs that failed in setup, before any Runner existed. When the task's folder cannot come
-// along, the saved conversation cannot either: the first press must answer in a new one. Real queue, worker, PostgreSQL,
+// Fork: a person's Retry, or the server's own next run, after runs that failed in setup, before any Runner existed. When
+// the task's folder cannot come along, the saved conversation cannot either: that run must answer in a new one. Real queue, worker, PostgreSQL,
 // executor and Runner; the provider is a stand-in at its plug-in's RPC edge.
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -19,6 +19,8 @@ import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { retiredOpeningReset } from "../fresh-workspace-continuation.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { preTurnRetrySession } from "./pre-turn-session.js";
@@ -26,7 +28,7 @@ import { preTurnRetrySession } from "./pre-turn-session.js";
 const WORDS = "Check April too.", MORE = "And May, please.";
 type Run = Awaited<ReturnType<Awaited<ReturnType<typeof refusingSandboxTask>>["runs"]>>[number];
 
-describeEmbeddedPostgres("a person's Retry after setup failed", () => {
+describeEmbeddedPostgres("the next run after setup failed", () => {
   let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
@@ -35,17 +37,25 @@ describeEmbeddedPostgres("a person's Retry after setup failed", () => {
   afterEach(async () => { await t?.close(); });
 
   /** The first box refuses the calls this names, until the returned function lets it work again. */
-  function refuse(when: (method: string, params: Record<string, unknown>) => boolean) {
+  function refuse(when: (method: string, params: Record<string, unknown>) => boolean,
+    refusal: () => Error = () => new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" })) {
     const [box] = [...t.boxes.keys()], call = t.pluginWorkerManager.call.bind(t.pluginWorkerManager);
     let refusing = true;
     t.pluginWorkerManager.call = (async (plugin: string, method: string, params: Record<string, unknown>, ...rest: never[]) => {
       const lease = params.lease as { providerLeaseId?: string } | undefined;
       if (refusing && (lease?.providerLeaseId ?? params.providerLeaseId) === box && when(method, params))
-        throw new JsonRpcCallError({ code: -32000, message: "Boat refused: the transfer was refused" });
+        throw refusal();
       return (call as (...args: unknown[]) => Promise<unknown>)(plugin, method, params, ...rest);
     }) as never;
     return () => { refusing = false; };
   }
+
+  const transfers = (method: string) => method === "environmentSyncOut" || method === "environmentSyncIn";
+  /** The first command of setup that writes into the box. */
+  const writesInSetup = (method: string, params: Record<string, unknown>) =>
+    method === "environmentExecute" && (params.args as string[] | undefined)?.[1] === "exec sh -s";
+  /** The provider's plug-in was not running for a moment. The server starts such a run again by itself. */
+  const pluginRestarts = () => new PluginWorkerUnavailableError({ pluginId: "boat", workerStatus: "stopped", message: "Plugin worker unavailable" });
 
   /** The server's own periodic work once five more minutes have passed. */
   async function fiveMinutesLater() {
@@ -66,6 +76,7 @@ describeEmbeddedPostgres("a person's Retry after setup failed", () => {
     const later = new Date(Date.now() + 60 * 60_000);
     await settleUnrecoverableExecutions(t.db, later);
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
     await t.heartbeat.reconcileStrandedAssignedIssues();
     await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
     await t.heartbeat.promoteDueScheduledRetries(later);
@@ -100,8 +111,7 @@ describeEmbeddedPostgres("a person's Retry after setup failed", () => {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
-    // The box refuses the first command of setup that writes into it.
-    const working = refuse((method, params) => method === "environmentExecute" && (params.args as string[] | undefined)?.[1] === "exec sh -s");
+    const working = refuse(writesInSetup);
     await t.say(WORDS);
     expect((await t.drain()).at(-1)).toMatchObject({ status: "failed", errorCode: "setup_failed", runtimeMode: "legacy" });
     working();
@@ -114,6 +124,26 @@ describeEmbeddedPostgres("a person's Retry after setup failed", () => {
     expect(await t.heard(WORDS)).toBe(1);
     if (how === "a press beside a message") expect(await t.heard(MORE)).toBe(1);
     else expect(await t.answerCount()).toBe(2);
+  }, 120_000);
+
+  boxIt("the server's own next run keeps the conversation when the same box and folder come back", async () => {
+    const [first] = await t.wake();
+    expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    const working = refuse(writesInSetup, pluginRestarts);
+    await t.say(WORDS);
+    await t.drain();
+    const failed = (await t.runs())[1]!;
+    expect(failed).toMatchObject({ status: "failed", errorCode: "plugin_worker_unavailable", runtimeMode: "legacy" });
+    working();
+    for (let n = 0; n < 5 && await waiting(); n++) await fiveMinutesLater();
+    const next = (await t.runs()).find(run => run.retryOfRunId === failed.id);
+    expect(next?.status, next?.error ?? "the server's own next run").toBe("succeeded");
+    expect(next!.contextSnapshot?.preTurnRetrySession).toMatchObject({ receivingRunId: next!.id });
+    expect(next!.nativeSessionId).toBe(first!.nativeSessionId);
+    expect([...t.boxes.keys()]).toHaveLength(1);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
+    expect(await t.heard(WORDS)).toBe(1);
   }, 120_000);
 
   /** The pinned conversation is let go only for a folder that is proven to be another one, by its own receiver. */
@@ -147,23 +177,72 @@ describeEmbeddedPostgres("a person's Retry after setup failed", () => {
       await t.db.update(heartbeatRuns).set({ nativeSessionId: null, runnerProfileJson, resultJson }).where(eq(heartbeatRuns.id, id));
     }
     const [old] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, failed.id));
-    expect(await reset({ ...other, providerLeaseId: old!.providerLeaseId! }), "the same box").toBe(false);
-    await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` }).where(eq(environmentLeases.id, old!.id));
+    // No Runner ever ran in that box, so it may be the same one again: only its folder counts.
+    const same = { ...other, providerLeaseId: old!.providerLeaseId! };
+    expect(await reset(same), "another folder in the same box").toBe("moved");
+    expect(await reset({ ...same, executionWorkspaceId: lease.executionWorkspaceId }), "the same folder in the same box").toBe(false);
+    const row = (values: Partial<typeof environmentLeases.$inferInsert>, id = old!.id) =>
+      t.db.update(environmentLeases).set(values).where(eq(environmentLeases.id, id));
+    await row({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` as never });
     expect(await reset(other), "a box without its stop receipt").toBe(false);
-    await t.db.update(environmentLeases).set({ metadata: old!.metadata }).where(eq(environmentLeases.id, old!.id));
+    expect(await reset(same), "the same box without its stop receipt").toBe(false);
+    await row({ metadata: old!.metadata });
+    const [earlier] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, first.id));
+    await row({ heartbeatRunId: failed.id, metadata: { ...earlier!.metadata, remoteExecutionTermination: remoteTerminationReceipt(
+      { ...earlier!, heartbeatRunId: failed.id }, { providerLeaseId: earlier!.providerLeaseId, state: "stopped" }) } }, earlier!.id);
+    expect(await reset(other), "two boxes").toBe(false);
+    await row({ heartbeatRunId: first.id, metadata: earlier!.metadata }, earlier!.id);
+    await row({ heartbeatRunId: first.id });
+    expect(await reset(other), "no box left to prove stopped").toBe(false);
+    await row({ heartbeatRunId: failed.id });
+    // Any other start that failed before its turn still needs another box than its own.
+    await t.db.update(heartbeatRuns).set({ runtimeMode: "native", nativeSessionId: first.nativeSessionId, nativeIssueId: t.issueId,
+      runnerInstanceId: first.runnerInstanceId, errorCode: "native_session_interrupted" }).where(eq(heartbeatRuns.id, id));
+    await t.db.insert(nativeRunFinalizations).values({ companyId: t.companyId, runId: id, issueId: t.issueId, phase: "terminal_failure",
+      failureDetail: { beforeFirstTurn: true, providerEventsExist: false } } as typeof nativeRunFinalizations.$inferInsert);
+    expect(await reset(other), "another failure, another box").toBe("moved");
+    expect(await reset(same), "another failure, the same box").toBe(false);
+    await t.db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
+    await t.db.update(heartbeatRuns).set({ runtimeMode: failed.runtimeMode, nativeSessionId: null, nativeIssueId: failed.nativeIssueId,
+      runnerInstanceId: null, errorCode: failed.errorCode }).where(eq(heartbeatRuns.id, id));
     const [saved] = await t.db.delete(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId)).returning();
     expect(await reset(other), "after Reset Sessions").toBe(false);
     await t.db.insert(agentTaskSessions).values(saved!);
   }
 
-  boxIt.each(["the person", "another person"])("answers the first press of %s in a new conversation when the unsaved folder stays behind", async who => {
+  /** A second turn whose folder never leaves its box, and the message after it. */
+  async function unsavedFolder() {
     const [first] = await t.wake();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
-    const working = refuse(method => method === "environmentSyncOut" || method === "environmentSyncIn");
+    const working = refuse(transfers);
     await t.say("The second turn, never saved.");
     await t.drain();
     await t.say(WORDS);
-    let last = (await t.drain()).at(-1)!;
+    await t.drain();
+    return { first, working };
+  }
+
+  boxIt("the server's own next run answers in a new conversation when the unsaved folder stays behind", async () => {
+    const { first, working } = await unsavedFolder();
+    const failedStart = async () => (await t.runs()).find(run => run.status === "failed" && run.runtimeMode === "legacy");
+    for (let n = 0; n < 12 && !(await failedStart()); n++) await fiveMinutesLater();
+    const failed = await failedStart();
+    expect(failed?.errorCode).toBe("remote_workspace_restore_failed");
+    expect(await t.heard(WORDS)).toBe(0);
+    working();
+    for (let n = 0; n < 5 && await waiting(); n++) await fiveMinutesLater();
+    const next = (await t.runs()).find(run => run.retryOfRunId === failed!.id);
+    // Its previousRunId names an older run than the start it follows.
+    expect(next?.contextSnapshot?.previousRunId).not.toBe(failed!.id);
+    expect(next?.status, next?.error ?? "the server's own next run").toBe("succeeded");
+    expect(next!.nativeSessionId).not.toBe(first!.nativeSessionId);
+    expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
+    expect(await t.heard(WORDS)).toBe(1);
+  }, 240_000);
+
+  boxIt.each(["the person", "another person"])("answers the first press of %s in a new conversation when the unsaved folder stays behind", async who => {
+    const { first, working } = await unsavedFolder();
+    let last = (await t.runs()).at(-1)!;
     for (let n = 0; n < 12 && (last.errorCode !== "remote_workspace_restore_failed" || await waiting()); n++) last = (await fiveMinutesLater()).at(-1)!;
     expect(last).toMatchObject({ status: "failed", errorCode: "remote_workspace_restore_failed", runtimeMode: "legacy" });
     expect(await t.heard(WORDS)).toBe(0);
