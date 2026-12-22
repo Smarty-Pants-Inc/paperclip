@@ -178,12 +178,8 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
           expect(intent).toMatchObject({ runId: null, status: "queued" });
           return true;
         });
-        // The heartbeat cannot finish until the local decision is disposed of.
-        // Project the remote terminal on its coordinator while both receipts are locked.
-        await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: code, recoveryState: "blocked",
-          failureDetail: { originalFailureCode: "notification_transport_failed", recoveryMode: "exact_checkpoint_resume",
-            providerSessionEstablished: true, providerEventsExist: true, recoverable: false, recoveryOwner: { kind: "board" } } })
-          .where(eq(nativeRunFinalizations.runId, runId));
+        // Dispose of the local status retry before it can take the opening. The
+        // remote coordinator records no assessment or decision on this path.
         const repair = await tx.update(agentWakeupRequests).set({ status: "skipped", finishedAt: new Date() })
           .where(and(statusIntent, isNull(agentWakeupRequests.runId))).returning({ id: agentWakeupRequests.id });
         expect(repair).toHaveLength(1);
@@ -199,8 +195,15 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     expect(lost.id).toBe(requested!.id);
     expect(lost).toMatchObject({ status: "failed", nativeSessionId: t.first.nativeSessionId,
       resultJson: { firstTurnDispatchCommitted: true } });
-    await db.update(heartbeatRuns).set({ errorCode: code, error: "Notification transport failed closed: runner_process_termination_unconfirmed" })
-      .where(eq(heartbeatRuns.id, lost.id));
+    await db.transaction(async tx => {
+      await tx.update(heartbeatRuns).set({ errorCode: code, error: "Notification transport failed closed: runner_process_termination_unconfirmed" })
+        .where(eq(heartbeatRuns.id, lost.id));
+      await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: code, recoveryState: "blocked",
+        resultId: null, assessmentId: null, decisionId: null,
+        failureDetail: { originalFailureCode: "notification_transport_failed", recoveryMode: "exact_checkpoint_resume",
+          providerSessionEstablished: true, providerEventsExist: true, recoverable: false, recoveryOwner: { kind: "board" } } })
+        .where(eq(nativeRunFinalizations.runId, lost.id));
+    });
     const events = await db.select({ kind: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, lost.id)));
     expect(events.map(event => event.kind)).toContain("turn.accepted");
@@ -215,12 +218,15 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     if (!(await t.holds()).length) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
       kind: "active_run_watchdog", status: "active", cause: code, ownerType: "board", returnOwnerAgentId: agentId,
       fingerprint: lost.id, nextAction: "Waiting for recovery", evidence: { runId: lost.id, originalFailureCode: "notification_transport_failed" } });
+    const [fin] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, lost.id));
+    expect(fin).toMatchObject({ phase: "terminal_failure", resultId: null, leaseOwner: null, failureCode: code });
     await writeFile(t.mode, "ok");
     const continued = (await next(t, lost.id, "system")).at(-1)!;
     expect.soft(continued.contextSnapshot?.forceFreshSession).not.toBe(true);
     expect.soft(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
     expect.soft(continued.status, continued.error ?? "continued").toBe("succeeded");
     expect(await deliveries()).toEqual(["0", "1", "0"]);
+    expect((await readFile(join(t.root, "cut-turn"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
   }, 90_000);
 
   realProcessIt.each([[false, false], [true, false], [true, true]] as const)("continues from the saved writer after quarantine, with a message: %s, marker missing: %s", async (message, missingMarker) => {
