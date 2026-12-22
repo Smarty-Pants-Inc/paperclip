@@ -7,7 +7,7 @@ import type { VerifiedProviderIdentity } from "../runtime-types.js";
 
 import { createSetupProbes } from "../setup-probes.js";
 
-import type { EndpointRow } from "../runtime-types.js";
+import type { DbTransaction, EndpointRow } from "../runtime-types.js";
 
 import { createChatResourceReconciliation } from "../resource-reconciliation.js";
 
@@ -64,6 +64,18 @@ import {
 } from "../../chat-github-webhook-config.js";
 
 import type { EndpointRecord, PreparedProviderInventory } from "../runtime-types.js";
+
+const SETUP_PING_LEASE_KEY = "github-setup-ping";
+
+// Called under the endpoint lock in the archive transaction. Even an expired
+// lease prevents a removed endpoint from being treated as idle history.
+export async function clearGitHubSetupPing(tx: DbTransaction, bot: EndpointRow) {
+  await tx.delete(chatEndpointLeases).where(and(
+    eq(chatEndpointLeases.companyId, bot.companyId),
+    eq(chatEndpointLeases.endpointId, bot.id),
+    eq(chatEndpointLeases.leaseKey, SETUP_PING_LEASE_KEY),
+  ));
+}
 
 type GitHubAppSetupOptions = {
   endpointRecord: (endpointId: string) => Promise<EndpointRecord | null>;
@@ -179,13 +191,26 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
       // Cloud keeps its original one-shot registration replay; its wizard
       // drains the signed event queue rather than asking GitHub again.
       const cloud = bot.setup.github?.cloudRegistrationId;
-      const [claim] = cloud ? [] : await db.insert(chatEndpointLeases).values({
-        companyId: bot.companyId, endpointId: bot.id, leaseKey: "github-setup-ping", token, expiresAt,
-      }).onConflictDoUpdate({
-        target: [chatEndpointLeases.endpointId, chatEndpointLeases.leaseKey],
-        set: { token, expiresAt, updatedAt: sql`now()` },
-        setWhere: and(eq(chatEndpointLeases.companyId, bot.companyId), lte(chatEndpointLeases.expiresAt, sql`now()`)),
-      }).returning({ id: chatEndpointLeases.id });
+      const eligible = and(
+        eq(chatEndpoints.companyId, bot.companyId), eq(chatEndpoints.id, bot.id),
+        eq(chatEndpoints.botExternalId, bot.botExternalId), eq(chatEndpoints.status, bot.status),
+        sql`${chatEndpoints.setup}->>'webhookVerifiedAt' is null`,
+        sql`${chatEndpoints.setup}#>>'{github,cloudRegistrationId}' is null`,
+      );
+      const [claim] = cloud ? [] : await db.transaction(async tx => {
+        // Lock endpoint before lease, as removal does. A stale advance must
+        // not recreate the cooldown after the archive transaction deletes it.
+        const [current] = await tx.select({ id: chatEndpoints.id }).from(chatEndpoints)
+          .where(eligible).for("no key update");
+        if (!current) return [];
+        return tx.insert(chatEndpointLeases).values({
+          companyId: bot.companyId, endpointId: bot.id, leaseKey: SETUP_PING_LEASE_KEY, token, expiresAt,
+        }).onConflictDoUpdate({
+          target: [chatEndpointLeases.endpointId, chatEndpointLeases.leaseKey],
+          set: { token, expiresAt, updatedAt: sql`now()` },
+          setWhere: and(eq(chatEndpointLeases.companyId, bot.companyId), lte(chatEndpointLeases.expiresAt, sql`now()`)),
+        }).returning({ id: chatEndpointLeases.id });
+      });
       if (!cloud && !claim) return;
 
       const credentials = await resolveCredentials(bot);
@@ -202,10 +227,7 @@ export function createGitHubAppSetup(db: Db, options: GitHubAppSetupOptions) {
         const [ready] = await db.update(chatEndpointLeases).set({ expiresAt, updatedAt: sql`now()` })
           .from(chatEndpoints).where(and(
             eq(chatEndpointLeases.id, claim.id), eq(chatEndpointLeases.token, token),
-            eq(chatEndpoints.companyId, bot.companyId), eq(chatEndpoints.id, bot.id),
-            eq(chatEndpoints.botExternalId, bot.botExternalId), eq(chatEndpoints.status, bot.status),
-            sql`${chatEndpoints.setup}->>'webhookVerifiedAt' is null`,
-            sql`${chatEndpoints.setup}#>>'{github,cloudRegistrationId}' is null`,
+            eq(chatEndpointLeases.companyId, bot.companyId), eligible,
           )).returning({ id: chatEndpointLeases.id });
         if (!ready) return;
       }
