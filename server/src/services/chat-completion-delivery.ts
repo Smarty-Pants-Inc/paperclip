@@ -15,6 +15,8 @@ import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./native-runtime/stopped-follower.js";
 import { runContextWithRedactionHistory } from "./run-secret-redaction.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
+// Fork: retry a deadlock victim on the delivery worker issue-lock transaction.
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 /** Run event: the conversation agent read its handed-off task after it was done. */
@@ -471,7 +473,8 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           });
           if (deferred) return;
         }
-        const advanced = await db.transaction(async tx => {
+        // Fork: retry the whole advanced-delivery issue-lock transaction on a deadlock.
+        const advanced = await retryTransientLockContention(() => db.transaction(async tx => {
 
 
           const [task] = await tx.select({ status: issues.status }).from(issues)
@@ -489,7 +492,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
             attempts: claimed.attempts + 1, targetRunId: null, nextAttemptAt: new Date(),
             error: run?.error ?? "Completion turn ended without a reply" }).where(sameClaim).returning({ id: deliveries.id });
           return updated.length > 0;
-        });
+        }));
 
 
         if (advanced && claimed.attempts + 1 < MAX_ATTEMPTS) await deliver(id);

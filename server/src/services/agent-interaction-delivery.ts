@@ -7,6 +7,8 @@ import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } f
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
+// Fork: retry a deadlock victim on the retained-message issue-lock transaction.
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 
 export const INTERACTION_DELIVERY_DENIED = "agent_interaction_delivery_denied";
 const DENIALS_KEY = "interactionPermissionDenials";
@@ -566,7 +568,8 @@ export async function preparedRunInteractionDeliveryDenied(db: Db, run: Run): Pr
     : new Set<string>();
   const denial = await recheckAssignmentWakes(db, run, wakes, issueId, inputIds.length > 0, false);
   if (!denial && allowed.size === inputIds.length) return false;
-  if (issueId && allowed.size) await db.transaction(tx => retainAllowedMessages(tx, run, issueId, [...allowed]));
+  // Fork: retry the whole retained-message transaction on a transient deadlock.
+  if (issueId && allowed.size) await retryTransientLockContention(() => db.transaction(tx => retainAllowedMessages(tx, run, issueId, [...allowed])));
   if (denial) await db.update(heartbeatRuns).set({
     resultJson: sql`jsonb_set(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb), '{interactionPermissionDenials}',
       coalesce(${heartbeatRuns.resultJson}->'interactionPermissionDenials', '{}'::jsonb) || ${JSON.stringify({ assignment: denial })}::jsonb)

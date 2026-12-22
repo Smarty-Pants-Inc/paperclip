@@ -50,6 +50,8 @@ import { registerCancelledWorkspacePreservationWork } from "./native-runtime/nat
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
+// Fork: retry a deadlock victim on the execution-start writes instead of failing the run.
+import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
@@ -4293,30 +4295,36 @@ export function heartbeatService(
         // so cleanup never races an in-flight write.
         const [runStartResult, agentStartResult] = await timePreparation("execution_start", () =>
           Promise.allSettled([
-            db
-              .update(heartbeatRuns)
-              .set({
-                startedAt,
-                sessionIdBefore:
-                  runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-                contextSnapshot: runContextWithRedactionHistory(startContext),
-                updatedAt: new Date(),
-              })
-              .where(eq(heartbeatRuns.id, run.id))
-              .returning()
-              .then((rows) => rows[0] ?? null),
-            db
-              .update(agents)
-              .set({ status: "running", updatedAt: new Date() })
-              .where(
-                and(
-                  eq(agents.id, agent.id),
-                  notInArray(agents.status, [...DIRECT_NON_INVOKABLE_STATUSES]),
-                  eq(agents.lifecycleState, "ready"),
-                ),
-              )
-              .returning()
-              .then((rows) => rows[0] ?? null),
+            // Fork: retry a deadlock victim on the run-start write as its own transaction.
+            retryTransientLockContention(() =>
+              db
+                .update(heartbeatRuns)
+                .set({
+                  startedAt,
+                  sessionIdBefore:
+                    runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
+                  contextSnapshot: runContextWithRedactionHistory(startContext),
+                  updatedAt: new Date(),
+                })
+                .where(eq(heartbeatRuns.id, run.id))
+                .returning()
+                .then((rows) => rows[0] ?? null),
+            ),
+            // Fork: retry a deadlock victim on the execution-start agent status write.
+            retryTransientLockContention(() =>
+              db
+                .update(agents)
+                .set({ status: "running", updatedAt: new Date() })
+                .where(
+                  and(
+                    eq(agents.id, agent.id),
+                    notInArray(agents.status, [...DIRECT_NON_INVOKABLE_STATUSES]),
+                    eq(agents.lifecycleState, "ready"),
+                  ),
+                )
+                .returning()
+                .then((rows) => rows[0] ?? null),
+            ),
           ]),
         );
         if (runStartResult.status === "rejected") throw runStartResult.reason;

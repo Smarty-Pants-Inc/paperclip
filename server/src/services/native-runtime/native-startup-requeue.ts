@@ -7,6 +7,8 @@ import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { NATIVE_STARTUP_CLEANUP_PENDING, readNativeStartupCleanup, type NativeStartupCleanup } from "./native-startup-cleanup.js";
+// Fork: retry a deadlock victim on the run-start requeue transaction.
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 
 export const NATIVE_STARTUP_TIMEOUT_CANCELLATION_REASON = "Native startup timed out; cancelling and verifying cleanup";
 
@@ -72,7 +74,8 @@ export async function prepareNativeStartupRequeue(db: Db, input: { companyId: st
   const [binding] = await db.select({ issueId: nativeRunFinalizations.issueId }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)));
   if (!binding) return null;
-  return db.transaction(async transaction => {
+  // Fork: retry the whole issue-lock requeue transaction on a transient deadlock.
+  return retryTransientLockContention(() => db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, binding.issueId))).for("update");
     const [owner] = await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, input.runId)).for("update");
@@ -96,5 +99,5 @@ export async function prepareNativeStartupRequeue(db: Db, input: { companyId: st
     await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{nativeStartupCleanup,beforeProviderWork}', 'true'::jsonb)`,
       updatedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
     return { forceFreshSession: !keepsSession || !inheritedCheckpoint(run) };
-  });
+  }));
 }
