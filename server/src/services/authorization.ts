@@ -85,6 +85,8 @@ export type AuthorizationActor =
     onBehalfOfMemberships?: Array<{ companyId: string; membershipRole?: string | null; status?: string }>;
     isInstanceAdmin?: boolean;
     ignoreInstanceAdmin?: boolean;
+    /** Fork: who really asks, when an agent reads a person's inbox as that person. It only narrows: a link thread needs both to be its readers. */
+    inboxDelegate?: AuthorizationActor;
     /** A destructive request must pass the original privacy checks without owner-primary reach. */
     ignoreOwnerPrimary?: boolean;
     agentId?: string | null;
@@ -92,6 +94,12 @@ export type AuthorizationActor =
     keyId?: string | null;
     keyScope?: AgentApiKeyScope | null;
     runId?: string | null;
+    /**
+     * Fork: for a call of an agent, the link thread its run works on, or null when that run works on something else or there is none.
+     * A link thread opens to its agent only in a run on that very thread: what a run reads stands in its own record, which every
+     * reader of the run's task may open. Unset inside the server, where a run is prepared.
+     */
+    linkThreadId?: string | null;
     onBehalfOfUserId?: string | null;
     /** A Paperclip support session in a customer's workspace. */
     supportSession?: boolean;
@@ -817,7 +825,8 @@ function issuePrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalS
       select 1 from ${projects} pp
       where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
     )), false)`;
-  return sql<boolean>`coalesce(${channelPrivacyGate} and (${openUnrestricted} or ${directImplicit} or exists (
+  // Fork: a person's link thread is closed by its kind. A lost mark, a grant or a shared project or parent opens it to nobody else.
+  return sql<boolean>`coalesce(${channelPrivacyGate} and (${ownerRuleCoversTaskCondition} or ${directImplicit}) and (${openUnrestricted} or ${directImplicit} or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
@@ -1224,6 +1233,27 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
       eq(companyMemberships.status, "active")))
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+}
+
+/**
+ * Whether this actor may use a primary agent link half as its sender: an agent on a live run in the half's
+ * company, with a standard credential, not narrowed to anyone but the link's person, that is now the current
+ * primary agent of the link's person as an active member. Never `decidePrimaryAgentControl`: a worker acting for
+ * the person, another person's primary agent and an agent with no person are all refused here. The messaging
+ * layer adds the run's own responsible person and its post-lock checks on top.
+ */
+export async function currentPrimaryAgentLinkSender(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+  companyId: string,
+  link: { companyId: string; userId: string },
+): Promise<boolean> {
+  if (actor.type !== "agent" || !actor.agentId || !actor.runId || actor.companyId !== companyId) return false;
+  if (link.companyId !== companyId) return false;
+  if (actor.keyScope && actor.keyScope.kind !== "standard") return false;
+  if (actor.authorizingUserId && actor.authorizingUserId !== link.userId) return false;
+  const owners = await primaryAgentOwners(db, companyId, actor.agentId);
+  return owners.some((owner) => owner.userId === link.userId);
 }
 
 /** Resolve the agent's current primary binding, never the person who happened to start its run.
@@ -4178,9 +4208,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (intersectedDecision.allowed && readActor?.ownerPrimary === true) {
       const task = input.action === "issue:read" && input.resource.type === "issue" ? input.resource : null;
       if (!task?.issueId || (task.originKind !== undefined && ownerRuleCoversTask(task))) return intersectedDecision;
-      // The caller named no kind: the stored task says it, and only a task of this company. Without one the ordinary checks decide.
-      const stored = task.originKind === undefined ? await loadIssue(task.issueId) : null;
-      if (stored?.companyId === task.companyId && ownerRuleCoversTask(stored)) return intersectedDecision;
+      // The caller named no kind: the stored task of this company says it. Without one the ordinary checks decide.
+      const retained = readSnapshot?.issues.get(task.issueId);
+      const [stored] = task.originKind !== undefined ? [] : retained?.companyId === task.companyId ? [retained]
+        : await db.select({ originKind: issues.originKind }).from(issues)
+          .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.issueId))).limit(1);
+      if (stored && ownerRuleCoversTask(stored)) return intersectedDecision;
     }
     if (
       input.action === "project:read"

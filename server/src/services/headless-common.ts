@@ -874,6 +874,7 @@ export function buildAuthActorFromHeadless(
       type: "agent",
       agentId: actor.agentId,
       companyId: actor.companyId,
+      linkThreadId: null,
       source: "agent_key",
       ...(actor.keyId ? { keyId: actor.keyId } : {}),
       ...(actor.keyScope ? { keyScope: actor.keyScope } : {}),

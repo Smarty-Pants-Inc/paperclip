@@ -1,3 +1,4 @@
+import { runLinkThreadId } from "../middleware/agent-run-authentication.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { INBOX_READ_DROPPED_WARNING, retireInboxReadWhenRestrictionLifted, stripInboxReadFromDefaults } from "./inbox-read-grant-scope.js";
 import { currentPluginActingUser, currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -984,11 +985,12 @@ export function buildHostServices(
     }
     const origin = currentPluginInteractionOrigin();
     if (origin?.agentId) {
-      const person = origin.runId
-        ? await db.select({ userId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.id, origin.runId), eq(heartbeatRuns.companyId, companyId))).then((rows) => rows[0]?.userId ?? null)
-        : null;
-      actors.push({ type: "agent", agentId: origin.agentId, companyId, runId: origin.runId ?? null, onBehalfOfUserId: person });
+      const [run] = origin.runId
+        ? await db.select({ userId: heartbeatRuns.responsibleUserId, linkThreadId: runLinkThreadId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, origin.runId), eq(heartbeatRuns.companyId, companyId)))
+        : [];
+      actors.push({ type: "agent", agentId: origin.agentId, companyId, runId: origin.runId ?? null, onBehalfOfUserId: run?.userId ?? null,
+        linkThreadId: run?.linkThreadId ?? null });
     }
     return actors;
   };

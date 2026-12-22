@@ -20,7 +20,7 @@ import {
   statusDecisions,
   type Db,
 } from "@paperclipai/db";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, isUuidLike, readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, PRIMARY_AGENT_LINK_ORIGIN_KIND, isUuidLike, readRemoteWorkspaceAuthority, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { hasCommittedNativeBoardResponseWait } from "../native-runtime/native-board-response-wait.js";
 import { hasCommittedNativeResponseWakeWait } from "../native-runtime/native-response-wake-wait.js";
@@ -354,7 +354,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const agentIds = [...new Set(issueRows.flatMap(issue => issue.assigneeAgentId ? [issue.assigneeAgentId] : []))];
     const blockedRows = issueRows.filter(issue => issue.status === "blocked");
     const hasAwaitingFirstInputCandidate = issueRows.some(
-      issue => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === "chat_channel",
+      issue => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === "chat_channel"
+        || issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND,
     );
     const pendingContinuationCondition = and(
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
