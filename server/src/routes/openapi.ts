@@ -2518,7 +2518,7 @@ registry.registerPath({
   responses: {
     200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
     409: { ...r.conflict, description: "peer_conflict, or link_limit (the company or the peer company at capacity, or a remake past the half's 4,096 recorded changes)" },
-    422: { ...r.unprocessable, description: "Cannot make this link: one of the codes above" },
+    422: { ...r.unprocessable, description: "Cannot make this link: one of the codes above, from links_disabled to link_field_too_long and link_audit_too_large" },
     429: linkChangeLimit,
   },
 });
@@ -2564,7 +2564,7 @@ registry.registerPath({
   responses: {
     200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
     409: { ...r.conflict, description: "peer_conflict (a new address), or link_limit (the half's 4,096 recorded changes are used up)" },
-    422: { ...r.unprocessable, description: "Cannot re-issue this link: one of the codes above" },
+    422: { ...r.unprocessable, description: "Cannot re-issue this link: one of the codes above, from links_disabled to link_field_too_long and link_audit_too_large" },
     429: linkChangeLimit,
   },
 });
@@ -2598,7 +2598,7 @@ registry.registerPath({
   summary: "Link my own accounts in two companies",
   description: `${primaryAgentLinkPersonNote} With peer.server omitted, or this server's own origin, both halves are checked and written together: peer.userId must be the caller, who must be an active member with a primary agent in both companies. With another server, claimToken is required: the person mints it signed in on that server, which checks it before it writes its half; a refused claim removes a half this call made. Answers 201 when a half was made, else 200. Never clears a stored stop. 403 not_link_person for another person's account on this server. 409 peer_conflict (with the existing link, or link null when the account is linked with somebody else) or link_limit, 422 self_link, invalid_peer_server, peer_server_not_approved, claim_required, no_public_origin, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent, link_field_too_long or link_audit_too_large. The other server's refusal keeps its status and code: 401 assertion_invalid, 403 or 404 claim_invalid, 404 no_link, 409 claim_replayed, claim_expired, peer_conflict, link_limit, paused or stopped, 422 for what is missing there. 502 when it gives no usable answer.`,
   request: { params: primaryAgentLinkParams, body: jsonBody(makeOwnAccountLinkSchema) },
-  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: { ...r.unauthorized, description: "Not signed in, or assertion_invalid: the other server refused this server's signed statement" }, 403: { ...r.forbidden, description: "signed_in_person_required, not_link_person, or claim_invalid from the other server" }, 404: { ...r.notFound, description: "Company not found, or claim_invalid or no_link from the other server" }, 409: { ...r.conflict, description: "peer_conflict, link_limit (a company at capacity, here or on the other server, or a half's 4,096 recorded changes), or the other server's claim_replayed, claim_expired, paused or stopped" }, 422: { ...r.unprocessable, description: "Cannot link these accounts: one of the codes above" }, 429: linkChangeLimit, 502: { description: "The other server gave no usable answer" } },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: { ...r.unauthorized, description: "Not signed in, or assertion_invalid: the other server refused this server's signed statement" }, 403: { ...r.forbidden, description: "signed_in_person_required, not_link_person, or claim_invalid from the other server" }, 404: { ...r.notFound, description: "Company not found, or claim_invalid or no_link from the other server" }, 409: { ...r.conflict, description: "peer_conflict, link_limit (a company at capacity, here or on the other server, or a half's 4,096 recorded changes), or the other server's claim_replayed, claim_expired, paused or stopped" }, 422: { ...r.unprocessable, description: "Cannot link these accounts: one of the codes above" }, 429: linkChangeLimit, 502: { description: "The other server gave no usable answer: unreachable or invalid_answer" } },
 });
 
 registry.registerPath({
@@ -6827,7 +6827,7 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/agents/me/primary-agent-links/{linkId}/messages", tags: ["agents"],
   summary: "Send a message to your person's primary agent in another company",
-  description: "Text only, at most 20,000 characters. Others in the company may read what you send from an open task or from the chat; send something private from this link's thread. The same live-run, person and credential checks as the list, plus: the source task is public, the person's own chat with you, or this link's thread (403 source_private otherwise); the run's responsible person is the link's person (403 responsible_person_mismatch). The message is saved in the person's private thread here, then sent once; the receipt says delivered, refused, cancelled, undelivered or not_confirmed (the other server has not answered yet; it is retried). The same idempotencyKey from the same task returns the same message id and tries a waiting one again; with other text it is refused 409 idempotency_conflict. A stopped or paused link answers 409 link_stopped, link_paused or needs_reissue; 409 waits_for_person after ten answers without a word from the person, 409 link_limit at 100,000 messages of one half, 429 link_rate_limited at 120 in an hour, 413 message_too_long.",
+  description: "Text only, at most 20,000 characters. Others in the company may read what you send from an open task or from the chat; send something private from this link's thread. The same live-run, person and credential checks as the list (403 not_a_primary_agent, responsible_person_mismatch, run_not_task_bound or scoped_credential), plus: the link belongs to that person (403 not_link_person); the source task is public, the person's own chat with you, or this link's thread (403 source_private otherwise); the run's responsible person is the link's person (403 responsible_person_mismatch). The message is saved in the person's private thread here, then sent once; the receipt says delivered, refused, cancelled, undelivered or not_confirmed (the other server has not answered yet; it is retried). The same idempotencyKey from the same task returns the same message id and tries a waiting one again; with other text it is refused 409 idempotency_conflict. A stopped or paused link answers 409 link_stopped, link_paused or needs_reissue; 409 waits_for_person after ten answers without a word from the person, 409 link_limit at 100,000 messages of one half, 429 link_rate_limited at 120 in an hour, 413 message_too_long.",
   request: {
     params: z.object({ linkId: z.string().uuid() }),
     body: jsonBody(sendPrimaryAgentLinkMessageSchema),
