@@ -13614,9 +13614,10 @@ export async function cancelNativeSession(
 /**
  * Fork: the Runner can refuse a Stop. The turn then never ends, and its
  * execution would keep waiting for that end and renewing its ownership of a
- * run that is already cancelled. When the refused turn has not ended within
- * the cleanup grace, close the session: that ends the execution, which saves
- * the conversation and gives the ownership back.
+ * run that is already cancelled. When the execution still holds the session
+ * after the cleanup grace, close the session: that ends the execution, which
+ * saves the conversation and gives the ownership back. A turn that ended
+ * meanwhile may still be saving; its own close then joins this one.
  */
 function closeSessionThatRefusedStop(runId: string, active: ActiveNativeSession, cleanup: Promise<void>, reason: string): void {
   void cleanup.catch(async (error: unknown) => {

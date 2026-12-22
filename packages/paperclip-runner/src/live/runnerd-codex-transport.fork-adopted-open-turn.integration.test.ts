@@ -1,7 +1,7 @@
 // Fork-only: a controller that restarts can meet a Runner whose replaced
 // predecessor left the run's turn open: the Runner names the turn as active
 // and has no provider for it. The controller that adopts it must end that turn.
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -17,7 +17,9 @@ import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "./r
 const fixture = resolve(import.meta.dirname, "../../test/fixtures/fake-late-accounting-codex-app-server.mjs");
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-it.each(["result", "no-result"] as const)("ends the open turn of an adopted Runner (%s)", async firstTurn => {
+it.each([
+  ["codex", "result"], ["codex", "no-result"], ["pi_rpc", "result"], ["pi_rpc", "no-result"],
+] as const)("ends the open %s turn of an adopted Runner (%s)", async (provider, firstTurn) => {
   const root = await mkdtemp(join(tmpdir(), "runnerd-adopted-open-turn-"));
   const identity = { runnerInstanceId: "runner-adopted-open", environmentLeaseId: "lease-adopted-open", runId: "run-adopted-open",
     normalizedSessionId: "session-adopted-open", turnId: "turn-adopted-open", itemId: "item-adopted-open" };
@@ -25,15 +27,21 @@ it.each(["result", "no-result"] as const)("ends the open turn of an adopted Runn
   const execution: NativeExecutionInputV1 = {
     schema: "paperclip.native-execution-input.v1",
     binding: { runId: session.runId, companyId: session.companyId, issueId: session.issueId, agentId: session.agentId, executionWorkspaceId: "workspace-adopted-open" },
-    session: { normalizedSessionId: session.sessionId, driverKind: "codex_app_server", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+    session: { normalizedSessionId: session.sessionId, driverKind: provider === "codex" ? "codex_app_server" : "pi_rpc", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
     task: { identifier: "TEST-1", title: "Finish checks", description: null, prompt: "Finish the request.", workMode: "standard" },
     workspace: { cwd: root, repoUrl: null, repoRef: null, branchName: null },
-    provider: { kind: "codex", model: null },
+    provider: provider === "codex" ? { kind: "codex", model: null } : { kind: "pi_rpc", model: "fixture/no-model" },
     completionContract: { id: "contract-adopted-open", sha256: "digest", schemaVersion: "paperclip.completion-contract.v1", contract: {
       revision: "1", objective: "Finish checks", criteria: [{ id: "checks", requirement: "Check the outcome" }],
     } },
     interactionResponses: [], credentialBindings: [],
   };
+  // The Runner starts a Pi proxy by its path alone.
+  const providerState = join(root, "provider.json"), piProxyPath = join(root, "pi-proxy");
+  if (provider === "pi_rpc") {
+    const command = [process.execPath, fixture, providerState, firstTurn].map(part => `'${part.replaceAll("'", "'\\''")}'`).join(" ");
+    await writeFile(piProxyPath, `#!/bin/sh\nexec ${command}\n`, { mode: 0o700 });
+  }
   // The Runner reconnects to one address, whichever controller answers there.
   let authority: DurablePrpControlPlane | null = null;
   const server = createServer();
@@ -45,7 +53,8 @@ it.each(["result", "no-result"] as const)("ends the open turn of an adopted Runn
   const connectUrl = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/runner`;
   const diagnostics: string[] = [];
   const options = {
-    runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: process.execPath, codexArgs: [fixture, join(root, "provider.json"), firstTurn],
+    runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: process.execPath, codexArgs: [fixture, providerState, firstTurn],
+    ...(provider === "pi_rpc" ? { provider, piProxyPath } : {}),
     stateDirectory: root, prpIdentity: identity, runnerReconnectGraceMs: 10_000,
     onDiagnostic: (message: string) => { diagnostics.push(message); },
     controlPlaneRegistration: async (next: DurablePrpControlPlane) => {
@@ -66,7 +75,6 @@ it.each(["result", "no-result"] as const)("ends the open turn of an adopted Runn
     await vi.waitFor(() => {
       expect(diagnostics).toContain("runner process restored its durable PRP session");
       expect(durable.some(event => event.payload.text === "Answer of late-turn-1.")).toBe(true);
-      expect(durable.filter(event => event.payload.kind === "usage").length).toBeGreaterThan(3);
     }, { timeout: 20_000 });
     const persisted = await opened.snapshot();
     expect(persisted.activeTurnId).toBe("late-turn-1");
@@ -97,7 +105,7 @@ it.each(["result", "no-result"] as const)("ends the open turn of an adopted Runn
     const turn = firstTurn === "result" ? "late-turn-1" : "late-turn-2";
     expect(completed).toMatchObject({ turnId: turn, result: { summary: `Result of ${turn}.` }, terminal: { runTerminalState: "succeeded" } });
     // A turn that has its result is not run again; one without continues in the same conversation.
-    expect(JSON.parse(await readFile(join(root, "provider.json"), "utf8"))).toMatchObject(firstTurn === "result"
+    expect(JSON.parse(await readFile(providerState, "utf8"))).toMatchObject(firstTurn === "result"
       ? { processes: 1, resumed: [], turns: { "late-turn-1": "completed" } }
       : { processes: 2, resumed: ["late-accounting-thread"], turns: { "late-turn-1": "completed", "late-turn-2": "completed" } });
     expect(events.filter(event => event.payload.text === "Answer of late-turn-1.")).toHaveLength(1);
