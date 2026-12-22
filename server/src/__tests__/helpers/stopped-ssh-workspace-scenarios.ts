@@ -25,7 +25,7 @@ import { startMaintenanceServer, withMaintenanceProvider } from "./maintenance/s
 
 const repoRoot = resolve(import.meta.dirname, "../../../..");
 const target = join(repoRoot, "packages/paperclip-runner/runner/target");
-const bins = ["release", "debug"].map(mode => join(target, mode)).find(dir =>
+export const bins = ["release", "debug"].map(mode => join(target, mode)).find(dir =>
   existsSync(join(dir, "paperclip-runnerd")) && existsSync(join(dir, "fake-codex-app-server")));
 
 // Every saved path with its content digest, link target or kind. Runner state is never saved.
@@ -42,7 +42,7 @@ async function files(root: string, relative = ""): Promise<Record<string, string
 }
 
 // The dedicated SSH machine must see all its processes, not the CI host's other users.
-async function startHost(root: string) {
+export async function startHost(root: string) {
   const home = join(root, "ssh-home");
   await mkdir(home);
   // A caller already running the entire suite under bwrap --unshare-pid need not nest user namespaces.
@@ -85,7 +85,7 @@ async function buildOwnerIsAlive(lock: string) {
 }
 
 // Vitest forks share the build outputs, but not prepareMaintenanceRuntime's promise.
-async function prepareMaintenanceRuntimeAcrossWorkers() {
+export async function prepareMaintenanceRuntimeAcrossWorkers() {
   const key = createHash("sha256").update(repoRoot).digest("hex").slice(0, 12);
   const stem = join(tmpdir(), `paperclip-runner-test-build-${key}`);
   const lock = `${stem}.lock`;
