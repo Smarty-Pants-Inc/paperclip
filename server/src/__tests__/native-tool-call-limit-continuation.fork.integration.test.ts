@@ -42,6 +42,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL, type PrpEvent, type PrpStructuredRunResult, type PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import { NativePredecessorRetirementUnprovenError } from "../services/native-runtime/predecessor-retirement.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { createHeartbeatRunState, shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
@@ -1432,4 +1433,66 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(JSON.stringify(issue.unblockDescriptor)).toContain("The task needed more than 4 runs at the per-run tool-call limit.");
     expect(retries).toHaveLength(0);
   }, 120_000);
+
+  // The server's own start of a run, up to the hand-off to the Runner: there the previous run's Runner on the
+  // reused box cannot be retired. The next attempt of an ordinary run then takes a fresh box by itself.
+  it.each(["an ordinary retry", "quiet", "person Retry", "blocked while it waits", "blocked during the start"])(
+    "gives a cap continuation that only its old box stopped the same second try: %s", async order => {
+      const { worker, issueId, runId, cap, due, routes, wakes, runs, processWorker } = await pendingCap(`old box, ${order}`);
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-opus-5-5" } }).where(eq(agents.id, worker));
+      await release(runId);
+      const box = { companyId, issueId, provider: "sandbox", leasePolicy: "reuse_by_environment", providerLeaseId: `box-${worker}` };
+      await db.insert(environmentLeases).values({ ...box, heartbeatRunId: runId, status: "retained", cleanupStatus: "success" });
+      if (order === "an ordinary retry") await db.update(heartbeatRuns).set({ scheduledRetryReason: "transient_failure",
+        contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "transient_failure_retry" } }).where(eq(heartbeatRuns.id, cap.id));
+      const block = () => issueService(db).updateForCompany(issueId, companyId,
+        { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      const starting = heartbeatService(db, { beforeRunAttempt: async id => {
+        await db.insert(environmentLeases).values({ ...box, heartbeatRunId: id, status: "active" });
+        if (order === "blocked during the start") await block();
+      }, nativeSessionBackendFactory: () => {
+        throw new NativePredecessorRetirementUnprovenError(runId, box.providerLeaseId, new Error("the transfer was refused"));
+      } });
+      await starting.resumeQueuedRunsForAgent(companyId, worker);
+      await starting.drainActiveRunExecutions();
+      const later = async () => (await runs()).filter(row => ![runId, cap.id].includes(row.id));
+      const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+      const cards = async () => (await attentionService(db).list(companyId, { userId, view: "all" })).items
+        .filter(item => item.sourceKind === "blocker_attention" && item.subject.id === issueId);
+      if (order === "blocked during the start") {
+        expect(await later()).toEqual([]);
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+        return;
+      }
+      expect((await runs()).find(row => row.id === cap.id)).toMatchObject({ status: "failed",
+        resultJson: { failureCause: "native_predecessor_retirement_unproven", predecessorRetirementFallback: { providerWorkStarted: false } } });
+      expect.soft(await cards()).toEqual([]);
+      expect.soft(await task()).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+      const [second] = await later();
+      expect(second).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "interrupted_preparation", retryOfRunId: cap.id });
+      if (order === "an ordinary retry") return;
+      // The second try spends no new continuation and forgets none.
+      expect(second!.contextSnapshot).toMatchObject({ livenessContinuationReason: CAP, executionRetryAccounting: { toolCallLimitContinuations: 1 } });
+      // The box's provider has settled the failed start's hold on it; this fixture has no provider.
+      await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(and(
+        eq(environmentLeases.heartbeatRunId, cap.id), eq(environmentLeases.provider, "sandbox")));
+      await processWorker();
+      if (order === "blocked while it waits") await block();
+      const request = order === "person Retry" ? await routes.boardRetry(issueId, second!.id, randomUUID()) : null;
+      await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: second!.id, now: second!.scheduledRetryAt! });
+      await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+      await routes.heartbeat.drainActiveRunExecutions();
+      if (order === "blocked while it waits") {
+        expect(await later()).toMatchObject([{ id: second!.id, status: "cancelled", startedAt: null }]);
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+        return;
+      }
+      // Exactly one run comes out of it: a person's Retry joins the waiting run. The bare process leaves the task
+      // open, so its ordinary follow-ups come only after that run has ended.
+      const ended = (await later()).find(row => row.id === second!.id)!;
+      expect(ended).toMatchObject({ status: "succeeded" });
+      expect((await later()).filter(row => row.createdAt < ended.finishedAt!).map(row => row.id)).toEqual([second!.id]);
+      if (request) expect((await wakes()).find(row => row.id === request)).toMatchObject({ status: "coalesced", runId: second!.id });
+    }, 120_000);
 });
