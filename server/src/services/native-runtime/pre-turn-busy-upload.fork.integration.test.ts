@@ -100,6 +100,38 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     return (await t.drain()).at(-1)!;
   }
 
+  boxIt.each(["comment", "system"] as const)("answers after a backup without a reusable lease: %s", async source => {
+    const first = await firstTurn();
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    // A prior server released the box without a provider stop receipt. Its last save is still current.
+    await t.db.update(environmentLeases).set({ status: "expired", releasedAt: new Date(), cleanupStatus: "success",
+      metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination' - 'sandboxStopAndRetainReceipt'` })
+      .where(eq(environmentLeases.heartbeatRunId, first.id));
+    if (source === "comment") await t.say(WORDS);
+    else {
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_status_changed",
+        requestedByActorType: "system", payload: { issueId: t.issueId },
+        contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_status_changed" } });
+    }
+    const [, failed] = await t.drain();
+    expect(failed).toMatchObject({ status: "failed", errorCode: "runner_harness_state_mismatch",
+      error: "native_session_recovery_failed: Error: runner_harness_state_mismatch: backup_without_reusable_lease" });
+    expect(await t.heard(WORDS)).toBe(0);
+    let next = failed!;
+    for (let n = 0; n < 6 && next.id === failed!.id; n++) next = await pass();
+    expect(next.status, next.error ?? "next reply").toBe("succeeded");
+    expect(next.contextSnapshot?.forceFreshSession).toBe(true);
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(source === "comment" ? 1 : 0);
+    expect(await t.answerCount()).toBe(2);
+    const notices = await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
+      and ${issueComments.metadata}->>'sourceRunId' = ${next.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`);
+    expect(notices.map(row => row.body)).toEqual([expect.stringContaining("saved conversation couldn't be opened")]);
+    expect(await t.db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(eq(nativeHarnessBackups.runId, first.id))).toContainEqual({ status: "current" });
+  }, 180_000);
+
   boxIt("keeps the conversation when the download that puts the warm session away is refused, and its next try hangs", async () => {
     const first = await firstTurn();
     let answer!: () => void, hanging = false, savesAfterFailure = 0;
