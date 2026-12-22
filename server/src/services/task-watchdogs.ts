@@ -28,6 +28,7 @@ import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { TASK_WATCHDOG_ORIGIN_KIND } from "./task-watchdog-scope.js";
+import { isStuckTaskWatchdog } from "./recovery/stuck-task-instructions.js";
 
 const TASK_WATCHDOG_STOP_FINGERPRINT_PREFIX = "task_watchdog_stop:";
 const TASK_WATCHDOG_SUBTREE_MAX_DEPTH = 100;
@@ -633,8 +634,10 @@ function reviewedFingerprintForWatchdogIssue(issue: Pick<IssueRow, "originFinger
   return normalizeStopFingerprint(issue.originFingerprint) ?? stopFingerprintFromText(issue.description);
 }
 
-function taskWatchdogWakeIdempotencyKey(watchdogId: string, stopFingerprint: string) {
-  return `task_watchdog:${watchdogId}:${stopFingerprint}`;
+function taskWatchdogWakeIdempotencyKey(watchdog: IssueWatchdogRow, stopFingerprint: string) {
+  // Agents first asks one agent after another about the same unchanged stop.
+  const asked = isStuckTaskWatchdog(watchdog) ? `:${watchdog.triggerCount}` : "";
+  return `task_watchdog:${watchdog.id}:${stopFingerprint}${asked}`;
 }
 
 function buildStoppedFingerprintComment(input: {
@@ -898,6 +901,48 @@ export function upsertIssueWatchdogForIssue(
   input: IssueWatchdogUpsertInput,
 ): Promise<{ watchdog: IssueWatchdog; created: boolean }> {
   return dbOrTx.transaction(tx => upsertIssueWatchdogInTransaction(tx, companyId, issueId, input));
+}
+
+/** A run, a queued or deferred wake, or a scheduled retry on this task. */
+export async function hasLivePathForIssue(db: Pick<Db, "select">, companyId: string, issueId: string) {
+  const [run, issueRun, wake] = await Promise.all([
+    db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, companyId),
+        inArray(heartbeatRuns.status, [...TASK_WATCHDOG_LIVE_RUN_STATUSES]),
+        sql`(${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
+          OR ${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId})`,
+      ))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+    db
+      .select({ id: heartbeatRuns.id })
+      .from(issues)
+      .innerJoin(heartbeatRuns, eq(issues.executionRunId, heartbeatRuns.id))
+      .where(and(
+        eq(issues.companyId, companyId),
+        eq(issues.id, issueId),
+        inArray(heartbeatRuns.status, [...TASK_WATCHDOG_LIVE_RUN_STATUSES]),
+      ))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+    db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(and(
+        eq(agentWakeupRequests.companyId, companyId),
+        inArray(agentWakeupRequests.status, [...TASK_WATCHDOG_WAKE_REQUEST_STATUSES]),
+        sql`(${agentWakeupRequests.payload}->>'issueId' = ${issueId}
+          OR ${agentWakeupRequests.payload}->>'taskId' = ${issueId}
+          OR ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId' = ${issueId}
+          OR ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId' = ${issueId})`,
+      ))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+  ]);
+  return Boolean(run || issueRun || wake);
 }
 
 export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) {
@@ -1246,47 +1291,6 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       .then((rows) => rows[0] ?? null);
   }
 
-  async function hasLivePathForIssue(companyId: string, issueId: string) {
-    const [run, issueRun, wake] = await Promise.all([
-      db
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(and(
-          eq(heartbeatRuns.companyId, companyId),
-          inArray(heartbeatRuns.status, [...TASK_WATCHDOG_LIVE_RUN_STATUSES]),
-          sql`(${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
-            OR ${heartbeatRuns.contextSnapshot}->>'taskId' = ${issueId})`,
-        ))
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
-      db
-        .select({ id: heartbeatRuns.id })
-        .from(issues)
-        .innerJoin(heartbeatRuns, eq(issues.executionRunId, heartbeatRuns.id))
-        .where(and(
-          eq(issues.companyId, companyId),
-          eq(issues.id, issueId),
-          inArray(heartbeatRuns.status, [...TASK_WATCHDOG_LIVE_RUN_STATUSES]),
-        ))
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
-      db
-        .select({ id: agentWakeupRequests.id })
-        .from(agentWakeupRequests)
-        .where(and(
-          eq(agentWakeupRequests.companyId, companyId),
-          inArray(agentWakeupRequests.status, [...TASK_WATCHDOG_WAKE_REQUEST_STATUSES]),
-          sql`(${agentWakeupRequests.payload}->>'issueId' = ${issueId}
-            OR ${agentWakeupRequests.payload}->>'taskId' = ${issueId}
-            OR ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId' = ${issueId}
-            OR ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'taskId' = ${issueId})`,
-        ))
-        .limit(1)
-        .then((rows) => rows[0] ?? null),
-    ]);
-    return Boolean(run || issueRun || wake);
-  }
-
   async function sameFingerprintWatchdogReviewIsStillOpen(
     watchdogIssue: IssueRow | null,
     stopFingerprint: string,
@@ -1422,6 +1426,9 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           goalId: input.sourceIssue.goalId,
           billingCode: input.sourceIssue.billingCode,
           originFingerprint: input.classification.stopFingerprint,
+          // An older review may still use the stuck task's own workspace, which may be what holds it.
+          ...(isStuckTaskWatchdog(input.watchdog) && fallback.executionWorkspaceId
+            && fallback.executionWorkspaceId === input.sourceIssue.executionWorkspaceId ? { executionWorkspaceId: null } : {}),
         }) ?? fallback
         : fallback;
       if (!shouldReopen && watchdogIssue.originFingerprint !== input.classification.stopFingerprint) {
@@ -1480,7 +1487,9 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         originId: input.sourceIssue.id,
         originFingerprint: input.classification.stopFingerprint,
         billingCode: input.sourceIssue.billingCode,
-        inheritExecutionWorkspaceFromIssueId: input.sourceIssue.id,
+        // A stuck task's own workspace may be what holds it. Its review must start without it.
+        ...(isStuckTaskWatchdog(input.watchdog) ? { skipExecutionWorkspaceInheritance: true }
+          : { inheritExecutionWorkspaceFromIssueId: input.sourceIssue.id }),
       })
       .catch(async (error: unknown) => {
         if (!isActiveTaskWatchdogUniqueConflict(error)) throw error;
@@ -1521,6 +1530,10 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
     if (!sourceIssue || sourceIssue.originKind === TASK_WATCHDOG_ORIGIN_KIND) {
       return { state: "skipped" as const, reason: "watched_issue_not_applicable" };
     }
+    // Agents first asks only while the task is stuck. A restart in between is not a new stop to review.
+    if (isStuckTaskWatchdog(watchdog) && sourceIssue.status === "in_progress") {
+      return { state: "skipped" as const, reason: "stuck_task_is_moving" };
+    }
 
     const input = await collectClassifierInput(watchdog.companyId, watchdog);
     const classification = classifyTaskWatchdogSubtree(input);
@@ -1539,7 +1552,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       watchdog.companyId,
       sourceIssue.id,
     ))?.id ?? null;
-    if (existingWatchdogIssueId && await hasLivePathForIssue(watchdog.companyId, existingWatchdogIssueId)) {
+    if (existingWatchdogIssueId && await hasLivePathForIssue(db, watchdog.companyId, existingWatchdogIssueId)) {
       await db
         .update(issueWatchdogs)
         .set({
@@ -1636,7 +1649,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         reason: "task_watchdog_stopped_subtree",
         payload: context,
         contextSnapshot: context,
-        idempotencyKey: taskWatchdogWakeIdempotencyKey(watchdog.id, classification.stopFingerprint),
+        idempotencyKey: taskWatchdogWakeIdempotencyKey(watchdog, classification.stopFingerprint),
         requestedByActorType: "system",
         requestedByActorId: null,
       })

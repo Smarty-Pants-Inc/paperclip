@@ -384,6 +384,22 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableStuckTaskQuietPeriod: {
+    title: "Quiet Period for Stuck Tasks",
+    description:
+      "Show a person's card for a stuck task only when it has been stuck for 30 minutes. Questions, approvals and sign-ins still show at once.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableAgentsFirstStuckTasks: {
+    title: "Agents First for Stuck Tasks",
+    description:
+      "During the quiet period, ask a stuck task's agent, then each manager up the reporting chain. A person gets a card only when none of them could move it. Needs Quiet Period for Stuck Tasks.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableServerInfoDebugView: {
     title: "Server Info Debug View",
     description:
