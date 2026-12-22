@@ -1015,16 +1015,20 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(hold!.nextAction).not.toContain("continue");
       expect(await t.runs()).toHaveLength(2);
     } finally { try { process.kill(runner, "SIGCONT"); } catch { /* it is gone */ } }
-    // The hold stays until a person writes, and their message waits while anything of the old provider still lives. Then it
-    // is answered, in a new conversation, as the hold says.
+    // The hold stays until a person writes. Their message is saved and says why it waits. On this server's own host the
+    // product starts nothing before it has a full record that the old session stopped, which a frozen Runner cannot leave.
+    // A remote box gives that proof when it ends.
     await Promise.all(t.working);
     for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
     expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_stop_unsettled" }]);
+    const message = await t.comment(t.avery, "Please go on.");
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    expect(await t.runs()).toHaveLength(2);
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_stop_unsettled" }]);
+    const [wake] = await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, t.agentId),
+      sql`${agentWakeupRequests.payload}->>'commentId' = ${message.id}`));
+    expect(wake).toMatchObject({ status: "deferred_issue_execution", payload: { executionWait: { message: expect.stringContaining("Your message is saved.") } } });
     for (const pid of provider) if (processAlive(pid)) process.kill(pid, "SIGKILL");
-    await waitForCondition("the old provider is gone", async () => !provider.some(processAlive));
-    const next = await t.openTurn(t.avery, "Please go on.");
-    expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
-    expect(await activeHolds(t)).toEqual([]);
   }, 240_000);
 
   scenario("a provider that is frozen together with its driver is ended, and one message goes on in the same conversation", async () => {
@@ -1048,6 +1052,25 @@ child.on('exit', code => process.exit(code ?? 0));
     await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
     // The Runner waits 30 seconds for a frozen provider's answer, once for each of the two interrupts.
   }, 240_000);
+
+  scenario("a server that went between the cancellation and its proof: the task's next message is still answered", async () => {
+    const t = await task();
+    const { run } = await heldTask(t);
+    // Written, not lived: what that server leaves. The run is cancelled, nothing says whether its Runner stopped, and the
+    // run's coordinator is still the lost server's.
+    await t.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} #- '{stallTurnStop,settlement}'`,
+      finishedAt: sql`${heartbeatRuns.finishedAt} - interval '10 minutes'` }).where(eq(heartbeatRuns.id, run));
+    await t.db.update(issueRecoveryActions).set({ cause: "stalled_stop_unsettled", evidence: sql`${issueRecoveryActions.evidence} - 'stalledConversation'` })
+      .where(eq(issueRecoveryActions.sourceIssueId, t.issueId));
+    await t.db.update(nativeRunFinalizations).set({ phase: "observed", leaseOwner: "the server that went", controllerBootId: randomUUID(),
+      leaseExpiresAt: sql`now() - interval '1 minute'`, failureCode: null, recoveryState: null }).where(eq(nativeRunFinalizations.runId, run));
+    for (let i = 0; i < 2; i++) await t.workers();
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_stop_unsettled" }]);
+    const next = await t.openTurn(t.avery, "Please go on.");
+    expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
+    expect(await activeHolds(t)).toEqual([]);
+    expect(await t.runs()).toHaveLength(3);
+  });
 
   scenario("a message from someone else that was steered into the stalled turn does not make the conversation theirs", async () => {
     const t = await task();

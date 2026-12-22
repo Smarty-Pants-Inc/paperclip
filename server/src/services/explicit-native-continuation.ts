@@ -471,9 +471,10 @@ export async function admitExplicitNativeContinuation(input: {
     if (adapterExecutionControls.has(run.id)
       // Fork: a stalled run's hold does not say yet whether its conversation goes on.
       || stalledStopUnderWay(run, action.evidence)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
-    // Fork: a server that went during such a stop left the run's coordinator open, and nothing else closes it.
-    if (run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE && !input.dryRun)
-      await settleStalledHold(db, { companyId, runId: run.id });
+    // Fork: a server that went during such a stop left the run's coordinator open, and nothing else closes it. Past that
+    // stop's bound no controller comes back for it: a preview does not wait for it, and the committing call closes it.
+    const stalledStopOver = run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE;
+    if (stalledStopOver && !input.dryRun) await settleStalledHold(db, { companyId, runId: run.id });
     // The in-process control above is visible only on the server that runs the executor. A requested Stop during a
     // legacy run's preparation (no process, no session, no recovery verdict yet) that its controller is still unwinding
     // may yet be settled as never started, so its hold is not a verdict yet on any server.
@@ -705,7 +706,7 @@ export async function admitExplicitNativeContinuation(input: {
     // ownership checks below still apply.
     const preservedFailure = migratedSource?.issueId === issueId
       && migratedSource.unresolvedFinalization?.phase === coordinator?.phase;
-    if (!cancelledStartup && coordinator && (
+    if (!cancelledStartup && coordinator && !(stalledStopOver && !coordinator.resultId && input.dryRun) && (
         (coordinator.phase !== "terminal_failure" && !committedTerminal && !preservedFailure) || coordinator.leaseOwner ||
         coordinator.failureDetail?.successorRunId)) return blocked("controller_settling",
           run.status === "cancelled" && !coordinator.leaseOwner
