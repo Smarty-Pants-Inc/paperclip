@@ -6,9 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { fakeCodexAppServer, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, type DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
-import { createRemoteRunnerProcessLauncher } from "./native-session-executor.js";
+import { fakeCodexAppServer } from "../../../../__tests__/helpers/native-restart.js";
+import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, type DurablePrpControlPlane } from "../../../../vendor/paperclip-runner/index.js";
+import { createRemoteRunnerProcessLauncher } from "../../native-session-executor.js";
+
+export type MonitorReconnectScenario = "reconnect" | "pending probe" | "unknown" | "archived" | "different lease" | "reassigned" | "unreadable binding"
+  | "refused exit" | "changed exit" | "missing exit" | "verified exit" | "persistence failure" | "expiry";
 
 // Execute the real remote launcher, identity reads and PID probes in a local sandbox. Only the
 // monitor's reply is lost. Never drop or repeat the launch or the provider's tool command.
@@ -22,9 +25,7 @@ const execute: CommandManagedRuntimeRunner["execute"] = request => new Promise((
   child.once("close", (exitCode, signal) => resolve({ exitCode, signal, stdout, stderr, timedOut: false, pid: child.pid ?? null, startedAt: null }));
 });
 
-realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "different lease", "reassigned", "unreadable binding",
-  "refused exit", "changed exit", "missing exit", "verified exit", "persistence failure", "expiry"] as const)(
-  "a live Runner loses its connection and monitor reply at tool return: %s", async scenario => {
+export async function runMonitorReconnectScenario(scenario: MonitorReconnectScenario): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "runner-monitor-"));
   const server = createServer();
   const runnerBinary = defaultCapabilityRunnerdBinary(), runnerInstanceId = `monitor-${scenario.replace(" ", "-")}`;
@@ -259,4 +260,4 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
       await rm(root, { recursive: true, force: true });
     }
   }
-}, 170_000);
+}
