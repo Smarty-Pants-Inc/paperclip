@@ -13742,6 +13742,14 @@ export function issueService(db: Db) {
             kvLabelsPatch,
           );
         }
+        // Fork: validate the locked promotion before its hook authorizes and clears a waiting hand-over.
+        if (expectedStatusVersion !== undefined && (
+          receiptExisting.statusVersion !== expectedStatusVersion || receiptExisting.status !== "backlog"
+        )) {
+          throw conflict("The task status or assignment changed. Read the task again before starting work.", {
+            code: "issue_status_version_changed",
+          });
+        }
         if (beforeLockedUpdate) {
           await beforeLockedUpdate(tx, receiptExisting, patch);
         }
@@ -13771,13 +13779,6 @@ export function issueService(db: Db) {
         if ((patch.status ?? receiptExisting.status) === "done" &&
             (receiptExisting.status !== "done" || issueData.executionPolicy !== undefined)) {
           await assertRequiredQualityReviewComplete(tx as Db, { ...receiptExisting, executionPolicy: issueData.executionPolicy === undefined ? receiptExisting.executionPolicy : issueData.executionPolicy }, true);
-        }
-        if (expectedStatusVersion !== undefined && (
-          receiptExisting.statusVersion !== expectedStatusVersion || receiptExisting.status !== "backlog"
-        )) {
-          throw conflict("The task status or assignment changed. Read the task again before starting work.", {
-            code: "issue_status_version_changed",
-          });
         }
         if (expectedStatusVersion !== undefined) {
           const policy = normalizeIssueExecutionPolicy(receiptExisting.executionPolicy ?? null);

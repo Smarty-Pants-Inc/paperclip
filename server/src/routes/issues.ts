@@ -17314,12 +17314,19 @@ export function issueRoutes(
       }
 
       const nextStatus = updateFields.status ?? existing.status;
-      // Fork: a task waiting on a hand-over may leave backlog only through the main agent's owner or their own agents.
-      if (existing.status === "backlog" && nextStatus !== "backlog"
-        && await authorizationService(db).primaryAgentHandoverNeedsOwner({
-          actor: req.actor, companyId: existing.companyId, agentId: existing.assigneeAgentId,
+      // Fork: ordinary backlog work is not a hand-over. Refuse early, then recheck the locked row.
+      const existingHandoverWaitMarker = existing.kvLabels?.[PRIMARY_AGENT_HANDOVER_WAIT_LABEL];
+      const existingWaitingHandover = existing.status === "backlog"
+        && existingHandoverWaitMarker === PRIMARY_AGENT_HANDOVER_WAIT_VALUE;
+      const assertHandoverOwner = async (runner: Parameters<typeof authorizationService>[0], agentId: string | null) => {
+        if (await authorizationService(runner).primaryAgentHandoverNeedsOwner({
+          actor: req.actor, companyId: existing.companyId, agentId,
         })) {
-        throw forbidden("This task is waiting for the main agent's owner to accept the hand-over. Only that person or their own agents can move it out of backlog.");
+          throw forbidden("This task is waiting for the main agent's owner to accept the hand-over. Only that person or their own agents can move it out of backlog.");
+        }
+      };
+      if (existingWaitingHandover && nextStatus !== "backlog") {
+        await assertHandoverOwner(db, existing.assigneeAgentId);
       }
       if (!(await assertAgentMayLeaveBlocked(req, res, existing, nextStatus))) return;
       const completesTaskOrFinalStage =
@@ -17641,24 +17648,25 @@ export function issueRoutes(
 
       if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");
 
-      // Fork: another person's main agent waits for its owner's acceptance before it wakes.
-      const reassignWaitsForPrimaryAgentAcceptance = assigneeWillChange && await authorizationService(db).primaryAgentAssignmentNeedsAcceptance({
-        actor: req.actor, companyId: existing.companyId, agentId: nextAssigneeAgentId,
-      });
+      // Fork: restoring a closed task's assignment must not reset its status or terminal timestamps.
+      // Only agents acting for a person can originate a waiting hand-over.
+      const reassignWaitsForPrimaryAgentAcceptance = assigneeWillChange && !isClosedIssueStatus(nextStatus)
+        && !!authenticatedActorResponsibleUserId(req)?.trim()
+        && await authorizationService(db).primaryAgentAssignmentNeedsAcceptance({
+          actor: req.actor, companyId: existing.companyId, agentId: nextAssigneeAgentId,
+        });
       // Fork: a waiting hand-over stays parked in backlog instead of waking the main agent.
       if (reassignWaitsForPrimaryAgentAcceptance) {
         updateFields.status = "backlog";
       }
       // Fork: keep the waiting label in sync as the hand-over waits, is accepted or is withdrawn.
-      const existingHandoverWaitMarker = (existing.kvLabels as Record<string, string> | null | undefined)?.[PRIMARY_AGENT_HANDOVER_WAIT_LABEL];
-      const existingWaitingHandover = existing.status === "backlog"
-        && existingHandoverWaitMarker === PRIMARY_AGENT_HANDOVER_WAIT_VALUE;
+      const leavingBacklog = updateFields.status !== undefined && updateFields.status !== "backlog";
       const nextHandoverWaiting = reassignWaitsForPrimaryAgentAcceptance
         || (existingWaitingHandover && !assigneeWillChange && (updateFields.status ?? existing.status) === "backlog");
       const handoverMarkerPatch: Record<string, string | null> = {};
       if (nextHandoverWaiting && existingHandoverWaitMarker !== PRIMARY_AGENT_HANDOVER_WAIT_VALUE) {
         handoverMarkerPatch[PRIMARY_AGENT_HANDOVER_WAIT_LABEL] = PRIMARY_AGENT_HANDOVER_WAIT_VALUE;
-      } else if (!nextHandoverWaiting && existingHandoverWaitMarker !== undefined) {
+      } else if (!nextHandoverWaiting && !leavingBacklog && existingHandoverWaitMarker !== undefined) {
         handoverMarkerPatch[PRIMARY_AGENT_HANDOVER_WAIT_LABEL] = null;
       }
       const sanitizedKvLabelsPatch = rawKvLabelsPatch === undefined
@@ -17951,13 +17959,29 @@ export function issueRoutes(
         ...updateFields,
         // Fork: write the merged labels with the server-controlled waiting label.
         ...(effectiveKvLabelsPatch !== undefined ? { kvLabelsPatch: effectiveKvLabelsPatch } : {}),
-        ...(needsLockedIssueHook
+        ...(needsLockedIssueHook || leavingBacklog || reassignWaitsForPrimaryAgentAcceptance
           ? {
               beforeLockedUpdate: async (
                 tx: Parameters<typeof applyStructuredIssueCompletionInTransaction>[0],
                 lockedIssue: typeof issueRows.$inferSelect,
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
+                // Fork: acceptance belongs to this waiting assignment, never its replacement.
+                if (reassignWaitsForPrimaryAgentAcceptance && isClosedIssueStatus(lockedIssue.status)) {
+                  throw conflict("The task closed before reassignment. Read the task again.");
+                }
+                if (leavingBacklog) {
+                  const waiting = lockedIssue.status === "backlog"
+                    && lockedIssue.kvLabels[PRIMARY_AGENT_HANDOVER_WAIT_LABEL] === PRIMARY_AGENT_HANDOVER_WAIT_VALUE;
+                  if (waiting !== existingWaitingHandover || (waiting && lockedIssue.assigneeAgentId !== existing.assigneeAgentId)) {
+                    throw conflict("The hand-over changed. Read the task again before accepting it.");
+                  }
+                  if (waiting) {
+                    await assertHandoverOwner(tx, lockedIssue.assigneeAgentId);
+                    lockedPatch.kvLabels = withPrimaryAgentHandoverWaitLabel(lockedPatch.kvLabels ?? lockedIssue.kvLabels, false);
+                  }
+                }
+                if (!needsLockedIssueHook) return;
                 const completion = await applyStructuredIssueCompletionInTransaction(tx, {
                   actor,
                   isAgent: req.actor.type === "agent",
