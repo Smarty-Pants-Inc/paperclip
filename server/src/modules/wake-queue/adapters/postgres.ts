@@ -43,7 +43,6 @@ import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
 import { unrequestedPiCut, piCheckpointSession, piCutStatusAuthor, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasNewerIssueRun } from "../../../services/native-runtime/native-run-ownership.js";
-import { eligibleIssueMonitorWait } from "../../../services/issue-monitors.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -1462,13 +1461,12 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     repeatedCut = Boolean(prior);
     if (!repeatedCut) {
       const session = await piCheckpointSession(tx, binding);
-      const monitor = eligibleIssueMonitorWait(issue, run.agentId, now);
       await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: issue.companyId, sourceIssueId: issue.id,
         kind: "active_run_watchdog", ownerType: "system", returnOwnerAgentId: run.agentId,
         cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${run.id}`,
         evidence: { runId: run.id, originalFailureCode: run.errorCode, piCutDecisionId: committed.decisionId,
           crashStatusVersion: issue.statusVersion, crashStatusDecisionId: issue.lastStatusDecisionId,
-          ...(session ? { crashSession: session } : { piCutNoCheckpoint: true }), ...(monitor && { piCutMonitorAt: monitor }) },
+          ...(session ? { crashSession: session } : { piCutNoCheckpoint: true }) },
         nextAction: "The turn was interrupted. Paperclip will continue the task.", maxAttempts: 1, wakePolicy: null, createOnly: true });
       return true;
     }

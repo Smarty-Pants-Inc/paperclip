@@ -51,8 +51,6 @@ import { appliedPiCutDecision, crashDecisionCurrent, crashSourceStillSaved, isSy
   NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, piCutWatchdog } from "./native-runtime/native-terminal-hold.js";
 import { hasRequestedStopMark } from "./explicit-native-continuation.js";
 import { personStoppedRun } from "./native-runtime/native-status-retry-supersession.js";
-import { eligibleIssueMonitorWait } from "./issue-monitors.js";
-import { EXECUTION_RECONCILIATION_INTERVAL_MS } from "./execution-control-deadline.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode, isRecoveryRun }
   from "./continuation-cause.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
@@ -1130,9 +1128,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const untouched = !cut && !providerCrash && await nativeSessionUntouchedByRun(tx, run);
   const restart = !cut && !providerCrash && !untouched && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
   const sessionKept = cut ? cut.evidence.piCutNoCheckpoint !== true : providerCrash || untouched || restart;
-  const monitor = cut && eligibleIssueMonitorWait(issue, run.agentId, now);
-  const monitorDue = monitor && monitor === cut?.evidence.piCutMonitorAt
-    ? new Date(Date.parse(monitor) + EXECUTION_RECONCILIATION_INTERVAL_MS).toISOString() : null;
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -1247,8 +1242,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         resolutionNote: "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
-          ...(primary ? { freshContinuation, continuationDelivery,
-            ...(monitorDue && delivery === "recorded" && { continuationDeliveryRetryAt: monitorDue }) }
+          ...(primary ? { freshContinuation, continuationDelivery }
             : { continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: ownerHold.id }) },
       }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
     }

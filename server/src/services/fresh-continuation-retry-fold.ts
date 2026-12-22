@@ -156,7 +156,7 @@ export async function invalidateReassignedCrash(tx: Db, companyId: string, issue
 
 export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
   /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
-  sessionKept: boolean; requireSameSession?: true; monitorAt?: string; piCutDecisionId?: string };
+  sessionKept: boolean; requireSameSession?: true };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
 export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<UndeliveredContinuation | null> {
@@ -186,9 +186,6 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
     sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
-    // Fork: only the matching scheduled check can take this cut's delayed delivery.
-    ...(typeof record.evidence.piCutDecisionId === "string" && typeof record.evidence.piCutMonitorAt === "string"
-      ? { monitorAt: record.evidence.piCutMonitorAt, piCutDecisionId: record.evidence.piCutDecisionId } : {}),
     sessionKept: freshContinuationKeepsSession(record.evidence),
     ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}) };
 }
