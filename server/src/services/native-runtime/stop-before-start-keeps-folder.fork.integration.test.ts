@@ -188,7 +188,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     const draining = t.drain();
     await expect.poll(() => refused, { timeout: 60_000 }).toBeGreaterThan(idle);
     const run = (await t.runs()).at(-1)!;
-    expect(run).toMatchObject({ status: "running", runtimeMode: "legacy", executionStage: "preparing" });
+    expect(run).toMatchObject({ status: "running", runtimeMode: "legacy", runtimeModeResolvedAt: null, executionStage: "preparing" });
     await beforeStop?.();
     expect((await stop(run.id)).status).toBe(200);
     return { first, run, draining };
