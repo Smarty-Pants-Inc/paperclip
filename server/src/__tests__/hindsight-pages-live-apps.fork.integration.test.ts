@@ -154,6 +154,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       ? { exitCode: 0, stderr: "", timedOut: false, stdout: "\0PAPERCLIP_GIT_CONTEXT_V1\0\0PAPERCLIP_GIT_CONTEXT_END\0" } : box.runner.execute(input) };
     const providerLeaseId = `box-${companyId}`;
     let acquired = 0;
+    const acquisition: { restoredFromSnapshotAt?: string } = {}, turns = { outlastPages: true };
     const spies = [
       // The provider in memory keeps no Runner state that a kept session could be restored from.
       vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" }),
@@ -161,7 +162,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       vi.spyOn(executionTargets, "resolveEnvironmentExecutionTransport").mockResolvedValue(null as never),
       vi.spyOn(executionTargets, "resolveEnvironmentExecutionTarget").mockImplementation(async input => ({
         kind: "remote", transport: "sandbox", providerKey: "pages-box", remoteCwd: "/workspace", environmentId: environment.id, leaseId: input.leaseId,
-        sandboxLeaseAcquisition: { outcome: acquired > 1 ? "resumed" : "created", providerLeaseId }, runner }) as never),
+        sandboxLeaseAcquisition: { outcome: acquired > 1 ? "resumed" : "created", providerLeaseId, ...acquisition }, runner }) as never),
       vi.spyOn(workspaceSync, "readNativeWorkspaceSyncLocalCwd").mockResolvedValue(home),
       vi.spyOn(workspaceSync, "prepareNativeWorkspaceSync").mockResolvedValue(null as never),
     ];
@@ -183,7 +184,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       ? (fields as { hindsightPages: { runId: string } & Record<string, unknown> }).hindsightPages : null).find(fields => fields?.runId === runId);
 
     const begun: string[] = [];
-    let turn: { runId: string; prompt: string; environment: string; begunAt: number; heldAtStart: string[] } | null = null;
+    let turn: { runId: string; prompt: string; environment: string; begunAt: number; heldAtStart: string[]; looksAtStart: number } | null = null;
     const complete = completingBackend(db);
     const heartbeat = heartbeatService(db, { environmentRuntime: runtime, nativeSessionBackendFactory: (execution, context) => {
       const backend = complete(execution, context), runId = execution.binding.runId;
@@ -194,11 +195,11 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
         await session.close(options);
       }, interrupt: async () => closed.reject(new Error("provider stopped")), startTurn: async input => {
         turn = { runId, prompt: JSON.stringify(input), environment: JSON.stringify(context?.runnerEnvironment?.() ?? {}),
-          begunAt: performance.now(), heldAtStart: box.held() };
+          begunAt: performance.now(), heldAtStart: box.held(), looksAtStart: looks(box) };
         begun.push(runId);
         await onFirstInput();
         // The turn lasts until the Pages step has said what it did, its background part included, or until it is stopped.
-        await Promise.race([closed.promise, vi.waitFor(() =>
+        if (turns.outlastPages) await Promise.race([closed.promise, vi.waitFor(() =>
           expect(said(runId, "hindsight_pages.skipped") ?? said(runId, "hindsight_pages.background")).toBeTruthy(), { timeout: 60_000 })]);
         await onTurn(runId).catch(error => { failed = error; }); // the test fails with it, not the run
         return session.startTurn(input);
@@ -236,9 +237,17 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       const { configFreshness } = (settled!.resultJson ?? {}) as { configFreshness?: { session?: unknown } };
       return { run: settled!, freshness: configFreshness?.session, contract: nativeExecutionInput.runtimeContext.mcp.assignmentSetId, ...turn!, receipt: said(runId, "hindsight_pages.receipt"), skipped: said(runId, "hindsight_pages.skipped") };
     };
-    return { companyId, agentId, issueId: issue!.id, box, listing, pages, other, keys, offered, logged, begun: () => [...begun], said, heartbeat, send, say };
+    return { companyId, agentId, issueId: issue!.id, box, boxId: providerLeaseId, acquisition, turns, listing, pages, other, keys, offered, logged, begun: () => [...begun], said, heartbeat, send, say };
   }
 
+  /** How often the server itself looked at the box's folder, past the publisher. */
+  const looks = (box: ReturnType<typeof hindsightPagesBox>) => box.commands.filter(command => command.command === "/bin/sh").length;
+  /** The longest wait of a start whose box must lose pages, in this test only. */
+  const longestWait = (shorter: number) => {
+    const { ms } = HINDSIGHT_PAGES_LONGEST_WAIT;
+    HINDSIGHT_PAGES_LONGEST_WAIT.ms = shorter;
+    cleanups.push(() => { HINDSIGHT_PAGES_LONGEST_WAIT.ms = ms; });
+  };
   /** The run's keys for a tool gateway, as the database holds them (hashed). */
   const keysOf = (runId: string) => db.select().from(toolMcpGatewayTokens).where(eq(toolMcpGatewayTokens.subjectId, runId));
   const gatewaysOf = (companyId: string) => db.select().from(toolMcpGateways).where(eq(toolMcpGateways.companyId, companyId));
@@ -541,6 +550,162 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     expect(Object.values(f.box.readable() ?? {})).toEqual(["We write shorter."]);
     f.listing.held = undefined;
     expect((await f.say()).prompt).toContain(HINDSIGHT_PAGES_LINE);
+  });
+
+  describe("one limit for the whole step before the first input", () => {
+    describe.each(["with page tools", "without page tools"])("a fresh agent %s, whose box never had pages", form => {
+      const fresh = async () => {
+        const f = await conversation();
+        await (form === "with page tools" ? f.pages : f.other).give();
+        longestWait(5_000);
+        f.box.silence.of = "folder";
+        return f;
+      };
+      const wentAhead = async (f: Awaited<ReturnType<typeof fresh>>, runId: string) => {
+        expect(f.said(runId, "hindsight_pages.start_without_pages")).toEqual({ runId, box: f.boxId, waited_for: "box" });
+        expect(f.said(runId, "hindsight_pages.waiting_for_box")).toBeUndefined();
+        await vi.waitFor(async () => expect((await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId),
+          eq(heartbeatRunEvents.eventType, "hindsight_pages.start_without_pages")))).map(event => event.message))
+          .toEqual(["The turn began without memory pages: they were not ready in time"]), { timeout: 5_000 });
+        expect(await recordedOf(f)).not.toContain(SILENT_DETAIL);
+      };
+
+      it("begins within 3 seconds, on every turn, when the box refuses every command", async () => {
+        const f = await fresh();
+        for (let round = 0; round < 2; round += 1) {
+          const asked = f.box.askedAt.length;
+          const turn = await f.say();
+          expect(turn.begunAt - f.box.askedAt[asked]!).toBeLessThan(3_000);
+          expect(turn.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+          await wentAhead(f, turn.runId);
+        }
+      });
+
+      it("begins within 3 seconds when the box gives no reply at all, and goes on once it does", async () => {
+        const f = await fresh();
+        const reply = Promise.withResolvers<void>();
+        f.box.silence.held = reply.promise;
+        cleanups.push(() => reply.resolve());
+        const runId = await f.send();
+        await vi.waitFor(() => expect(f.begun()).toEqual([runId]), { timeout: 10_000 });
+        expect(performance.now() - f.box.askedAt[0]!).toBeLessThan(3_500);
+        await wentAhead(f, runId);
+        reply.resolve();
+        await vi.waitFor(async () => expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]).toMatchObject({ status: "succeeded" }), { timeout: 30_000 });
+        if (form === "with page tools") { // the publication went on behind the turn, and the next run points at it
+          expect(f.said(runId, "hindsight_pages.receipt")).toMatchObject({ unavailable: null, without_line: true });
+          expect(Object.values(f.box.readable() ?? {})).toEqual(["We write short."]);
+          expect((await f.say()).prompt).toContain(HINDSIGHT_PAGES_LINE);
+        }
+      });
+
+      it("does not wait for a third look at the folder", async () => {
+        const f = await fresh();
+        f.box.silence.looks = 2;
+        const turn = await f.say();
+        expect(turn.looksAtStart).toBeLessThan(3);
+        await wentAhead(f, turn.runId);
+      });
+    });
+
+    it("counts the search for the tools and the box together", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      longestWait(5_000);
+      f.box.silence.of = "folder";
+      const answer = Promise.withResolvers<void>();
+      cleanups.push(() => answer.resolve());
+      f.listing.held = answer.promise;
+      const turn = await f.say(async () => {}, () => answer.resolve());
+      expect(turn.begunAt - f.listing.askedAt).toBeLessThan(3_000);
+      expect(f.said(turn.runId, "hindsight_pages.start_without_pages")).toMatchObject({ waited_for: "tools" });
+    });
+
+    it("keeps the pages, and points at them, on a silent box whose agent may still read them", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      await f.say();
+      f.box.silence.of = "folder";
+      const turn = await f.say();
+      expect(turn.heldAtStart).toEqual(["We write short."]);
+      expect(turn.prompt).toContain(HINDSIGHT_PAGES_LINE);
+      expect(f.said(turn.runId, "hindsight_pages.start_without_pages")).toBeUndefined();
+    });
+
+    it("does not wait for a silent box to put away old pages the agent may still read", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      await f.say();
+      await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{hindsightPages,accepted,validUntil}', '1')` })
+        .where(eq(environmentLeases.companyId, f.companyId));
+      longestWait(5_000);
+      f.box.silence.of = "folder";
+      const turn = await f.say();
+      expect(turn.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+      expect(f.said(turn.runId, "hindsight_pages.start_without_pages")).toMatchObject({ waited_for: "box" });
+    });
+
+    it("waits past the limit while the box may hold pages the agent lost", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      await f.say();
+      await f.pages.take();
+      Object.assign(f.box.silence, { of: "folder", looks: 2 }); // the third look comes after the limit
+      const turn = await f.say();
+      expect(turn.looksAtStart).toBe(3);
+      expect(turn.heldAtStart).toEqual([]);
+      expect(f.said(turn.runId, "hindsight_pages.waiting_for_box")).toBeTruthy();
+      expect(f.said(turn.runId, "hindsight_pages.start_without_pages")).toBeUndefined();
+      // Its record is of a wipe that failed: what the box held before is not forgotten with it.
+      Object.assign(f.box.silence, { looks: 2 });
+      expect((await f.say()).looksAtStart).toBe(6);
+    });
+
+    it("waits past the limit while an earlier run may still bring pages onto the box that the agent lost", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      const answer = Promise.withResolvers<void>();
+      pageHeld = answer.promise;
+      cleanups.push(() => answer.resolve());
+      f.turns.outlastPages = false; // the first run ends while its pages are still being read: no record names any yet
+      await f.say();
+      await vi.waitFor(() => expect(calls).toContain("get_knowledge_page"), { timeout: 5_000 });
+      await f.pages.take();
+      Object.assign(f.box.silence, { of: "folder", looks: 2 });
+      const turn = await f.say();
+      expect(turn.looksAtStart).toBe(3);
+      expect(turn.heldAtStart).toEqual([]);
+    });
+
+    it("waits past the limit on a box restored from a time when it held pages, whatever was proven since", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      await f.say();
+      const before = f.box.disk();
+      await f.pages.take();
+      await f.say();
+      expect(f.box.held()).toEqual([]); // proven empty: by the records alone it would not have to be asked
+      f.box.putBack(before);
+      await f.pages.give(); // another entitlement than the last run's, so the box is asked
+      f.acquisition.restoredFromSnapshotAt = new Date().toISOString();
+      Object.assign(f.box.silence, { of: "folder", looks: 2 });
+      const turn = await f.say();
+      expect(turn.looksAtStart).toBe(3);
+      expect(turn.heldAtStart).toEqual([]);
+    });
+
+    it("waits past the limit on a box that named an epoch no record has, and then fell silent", async () => {
+      const other = await conversation();
+      await other.pages.give();
+      await other.say();
+      const f = await conversation();
+      await f.other.give();
+      f.box.putBack(other.box.disk());
+      Object.assign(f.box.silence, { of: "folder", answers: 1, looks: 2 });
+      const turn = await f.say();
+      expect(turn.looksAtStart).toBe(3);
+      expect(turn.heldAtStart).toEqual([]);
+    });
   });
 
   it("keeps the conversation when the grant of the page tools changes between its runs", async () => {

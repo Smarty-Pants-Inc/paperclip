@@ -17,7 +17,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 export function hindsightPagesBox(program: string) {
   let base = false, epoch = 0, homeLink = false, selected: string | null = null;
   const generations = new Map<string, Record<string, string>>();
-  const commands: Array<Parameters<PagesGuestRunner["execute"]>[0]> = [];
+  const commands: Array<Parameters<PagesGuestRunner["execute"]>[0]> = [], askedAt: number[] = [];
   const readback = () => {
     const tree: Record<string, object> = {};
     const entry = (type: string, mode: string, text?: string) =>
@@ -67,12 +67,16 @@ export function hindsightPagesBox(program: string) {
       if (!existsSync(join(folder, "current"))) selected = null;
     } finally { rmSync(root, { recursive: true, force: true }); }
   };
-  const silence: { of: "none" | "publisher" | "folder" } = { of: "none" };
+  const silence: { of: "none" | "publisher" | "folder"; answers?: number; looks?: number; held?: Promise<void> } = { of: "none" };
   const runner: PagesGuestRunner = {
     async execute(input) {
       commands.push(input);
+      askedAt.push(performance.now());
       const at = (input.args ?? []).indexOf(program), pages = at < 0 && input.args.some(arg => arg.includes(HINDSIGHT_PAGES_BASE));
-      if (silence.of !== "none" && (at >= 0 || (pages && silence.of === "folder"))) throw new Error(`no answer to ${SILENT_DETAIL}`);
+      const silent = silence.of !== "none" && (at >= 0 ? !silence.answers || silence.answers-- <= 0
+        : pages && silence.of === "folder" && (silence.looks === undefined || silence.looks-- > 0));
+      if (silent && !silence.held) throw new Error(`no answer to ${SILENT_DETAIL}`);
+      if (silent) await silence.held;
       if (pages) shell(input.command, input.args);
       const stdout = at < 0 ? "" : `${JSON.stringify(run(input.args[at + 1]!, input.args.slice(at + 2), input.stdin))}\n`;
       return { exitCode: 0, stdout, stderr: "", timedOut: false };
@@ -80,8 +84,19 @@ export function hindsightPagesBox(program: string) {
   };
   return {
     runner, commands,
-    /** What of the box answers no more: the publisher program alone, or every command about the pages folder. */
+    /** When each of the commands came. */
+    askedAt,
+    /** What of the box answers no more: the publisher program alone, or every command about the pages folder. `answers`: so many
+     * publisher commands are answered before; `looks`: so many shell commands are not, and then they are again. A silent command
+     * fails at once, or with `held` gets no reply at all until then. */
     silence,
+    /** The box's disk as it is now, and a box put back to such a disk. */
+    disk: () => ({ base, epoch, homeLink, selected, generations: new Map(generations) }),
+    putBack(disk: { base: boolean; epoch: number; homeLink: boolean; selected: string | null; generations: Map<string, Record<string, string>> }) {
+      ({ base, epoch, homeLink, selected } = disk);
+      generations.clear();
+      for (const [gen, pages] of disk.generations) generations.set(gen, pages);
+    },
     /** What the box user can read at ~/hindsight-pages: path to text, or null when nothing is selected. */
     readable: () => selected === null ? null : generations.get(selected) ?? null,
     /** Every page text still on the box, selected or not. */
