@@ -191,8 +191,8 @@ work. Nothing queued moves to the new address.
 
 Refusals: `409 peer_conflict` (with the existing `link`); `422 links_disabled`,
 `company_setting_off`, `kill_switch_on`, `member_inactive`, `no_primary_agent`,
-`self_link`, `invalid_peer_server`, `no_public_origin`, `checked_at_in_future`,
-`checked_at_required`.
+`self_link`, `invalid_peer_server`, `peer_server_not_approved`, `no_public_origin`,
+`checked_at_in_future`, `checked_at_required`; and those of the storage limits below.
 
 ## The person's routes
 
@@ -219,7 +219,9 @@ someone else here, the person's own make answers `409 peer_conflict` with
 
 Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 stopped`,
 `paused`, `stale_generation` or `statement_replayed`, `413 body_too_large`,
-`422 envelope_invalid`, `429 statement_limit`, and `503 server_error` while the
+`400` or `422 envelope_invalid`, `429 statement_limit`; for a person's code also
+`403` or `404 claim_invalid`, `409 claim_replayed`, `claim_expired`, `peer_conflict` or
+`link_limit`, and the `422` codes of a make; and `503 server_error` while the
 sender's key set cannot be read: a set older than five minutes is not trusted until
 it is read again. The sender tries again later, and nothing is marked for re-issue. No company name is ever sent. The person's label for the
 other company comes only from the admin's make call.
@@ -232,8 +234,10 @@ other company comes only from the admin's make call.
   A person's own link takes a slot in each company; when the other server's company
   is full, nothing is left on either. Normalized server origins and the local maker
   id each have a 1,024-byte limit (`422 link_field_too_long`).
-- A person keeps at most 64 claims in a company (`409 link_limit`). An unused claim
-  goes a day after it expires.
+- A person keeps at most 64 claims in a company (`409 link_limit`). A new claim for the
+  same other company takes the place of the one before it. An unused claim is worth
+  nothing ten minutes after it was made; its row is removed when the same person makes a
+  claim for another company here, once it has been expired for a day. Nothing removes it by itself.
 - All of a company's links share up to 32 signing keys. The last slot is
   unavailable to a planned rotation. Before adding a key, the server removes
   only keys retired for more than 24 hours, never an active, next or retiring
