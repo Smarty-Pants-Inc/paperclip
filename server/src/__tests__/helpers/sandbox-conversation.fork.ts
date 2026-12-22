@@ -8,13 +8,14 @@ import { createRequire } from "node:module";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { createServer } from "node:tls";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environments, issues, plugins, type Db } from "@paperclipai/db";
 import { canonicalProviderPackJson } from "../../services/native-runtime/remote-provider-pack-verification.js";
 import { sha256DirectoryTree } from "../../services/native-runtime/native-session-executor.js";
 import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
+import { redactSensitiveText } from "../../redaction.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
 import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
@@ -64,13 +65,13 @@ const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").tr
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
-// The stand-in server knows one name for its conversation. The model's own name is in the transcript.
+// The stand-in server knows one name for its conversation. The model's own name is in the transcript, and is both of its ids.
 let thread = lines()[0]?.id;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
-  process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
+  process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread).replaceAll("codex-account-session", thread) + "\\n");
 });
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
@@ -196,6 +197,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const pack = await sealPack(join(root, "pack"), shared);
 
   const boxes = new Map<string, Box>();
+  let loseNextSave = false;
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new Error("boat_sandbox_not_found");
@@ -207,6 +209,10 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     for (const { operationId, files, postUploadCommands } of operations) {
       let bytesTransferred = 0;
       for (const file of files) {
+        if (loseNextSave && direction === "out" && file.kind === "directory") {
+          loseNextSave = false;
+          throw new Error("Boat signed download failed");
+        }
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
@@ -217,7 +223,7 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
       }
       for (const { command, cwd, timeoutMs } of postUploadCommands ?? []) {
         const { exitCode, stderr } = await execute(box, { command: "sh", args: ["-c", command], cwd, timeoutMs });
-        if (exitCode !== 0) throw new Error(`Boat command failed: ${stderr}`);
+        if (exitCode !== 0) throw new Error(`Boat command failed: ${redactSensitiveText(stderr)}`);
       }
       done.push({ operationId, filesTransferred: files.length, bytesTransferred });
     }
@@ -243,7 +249,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   }
   /** What the stand-in model reports as its result: done, under the contract of the run it works for. */
   async function writeResult() {
-    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId))
+    const [contract] = await db.select().from(completionContracts)
+      .where(and(eq(completionContracts.companyId, companyId), eq(completionContracts.issueId, issueId)))
       .orderBy(desc(completionContracts.revision)).limit(1);
     if (!contract) return;
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
@@ -324,6 +331,8 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
   return { db, companyId, issueId, startController,
+    /** The next download of a saved folder fails once. */
+    loseNextSave: () => { loseNextSave = true; },
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn").map(({ thread, before }) => ({ thread, before })),

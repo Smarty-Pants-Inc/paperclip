@@ -25175,6 +25175,8 @@ async function createRunnerdBackendWithinSessionClaim(
     source: "live" | "host_preparation" = "live",
     accept: "suspended" | "idle_ready" | "idle_suspended" = "suspended",
     runnerOverride?: CommandManagedRuntimeRunner,
+    // Fork: whether this read accepts the stored copy of a conversation that this session replaced.
+    afterReplacement = false,
   ): Promise<{
     complete: boolean;
     runnerState: Record<string, unknown> | null;
@@ -25387,8 +25389,8 @@ async function createRunnerdBackendWithinSessionClaim(
         current: providerSessionIdentity,
       }) &&
       // Fork: the stored copy can still be of the conversation this session replaced with the current one.
-      !await sessionReplacedConversation(input.db, { ...input.execution.binding, nativeSessionId: nativeSessionKey(input.execution) },
-        previousManifest, providerSessionIdentity)
+      !(afterReplacement && await sessionReplacedConversation(input.db, { ...input.execution.binding,
+        nativeSessionId: nativeSessionKey(input.execution) }, previousManifest, providerSessionIdentity))
     ) {
       throw new Error("runner_harness_state_mismatch: provider_identity_changed");
     }
@@ -26126,7 +26128,8 @@ async function createRunnerdBackendWithinSessionClaim(
                     const state = await measureNativeRunnerSpan(
                       input.trace,
                       "sandbox.lease.resume",
-                      () => inspectRemoteHarnessState("host_preparation"),
+                      // Fork: a new conversation that could not be saved yet is only in this box, and refusing it would lose it.
+                      () => inspectRemoteHarnessState("host_preparation", "suspended", undefined, true),
                       {
                         attributes: {
                           provider: remoteTarget.providerKey ?? "sandbox",
@@ -26416,7 +26419,8 @@ async function createRunnerdBackendWithinSessionClaim(
     )
       return false;
     if (warm && !warm.isIdle()) return false;
-    const inspectCheckpointState = () => inspectRemoteHarnessState("live", warm ? "idle_ready" : "suspended", activeRemoteRunner);
+    // Fork: a save can find the stored copy of a conversation that this session replaced.
+    const inspectCheckpointState = () => inspectRemoteHarnessState("live", warm ? "idle_ready" : "suspended", activeRemoteRunner, true);
     const durableStorage = warm ? null : durableNativeHarnessStorage();
     const currentAuthority = sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch;
     const captureToken = warm?.custody ? warmNativeSessions.get(sessionScopeId)?.ownerToken : undefined;

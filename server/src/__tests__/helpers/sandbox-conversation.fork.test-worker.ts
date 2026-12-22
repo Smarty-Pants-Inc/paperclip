@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { and, asc, eq } from "drizzle-orm";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { createDb, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { redactSensitiveText } from "../../redaction.js";
 import type { WarmNativeSessionCloseResult } from "../../services/native-runtime/native-session-executor.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 
@@ -25,7 +26,7 @@ export function channel(port: Port, handle: (name: string, args: any[]) => Promi
   port.on("message", async (message: Message) => {
     if (message.name) {
       const answer = await handle(message.name, message.args).then(result => ({ result }),
-        error => ({ error: error instanceof Error ? error.message : String(error) }));
+        error => ({ error: redactSensitiveText(error instanceof Error ? error.message : String(error)) }));
       port.send!({ id: message.id, args: [], ...answer });
       return;
     }
@@ -57,7 +58,7 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
     "environmentSyncOut", "environmentRunnerIngressEndpoint"];
   const heartbeat = heartbeatService(db, { pluginWorkerManager: { isRunning: () => true, getWorker: () => ({ status: "running", supportedMethods }),
     call: (_plugin: string, method: string, params: unknown) => provider(method, params).catch((error: Error) => {
-      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: error.message });
+      throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: redactSensitiveText(error.message) });
     }) } as unknown as PluginWorkerManager });
   const settled = async (): Promise<Run> => {
     await heartbeat.resumeQueuedRuns();
@@ -74,7 +75,8 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
     },
     async say(words) {
       // The person's words reopen the finished task, as the board's own route does.
-      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+      await db.update(issues).set({ status: "in_progress", completedAt: null })
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner, body: words }).returning();
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
@@ -82,7 +84,8 @@ async function controller(ids: { companyId: string; agentId: string; issueId: st
       return settled();
     },
     async retry() {
-      await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, (await settled()).id));
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) })
+        .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, (await settled()).id)));
       await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
       return settled();
     },
