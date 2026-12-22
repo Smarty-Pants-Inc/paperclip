@@ -28,7 +28,7 @@ export function agentNameIsLive(agent: { status: string; lifecycleHolds: readonl
 
 /**
  * Is this agent's name fixed: is it live and held as their primary by an active member of the company? The rename check
- * (agent-lifecycle configuration adapter) refuses a rename of such an agent to everyone but an instance admin; the agent
+ * (agent-lifecycle configuration adapter) refuses a rename of such an agent, also for a signed-in instance admin (the adapter names the two exceptions); the agent
  * detail response carries this answer as `nameFixed`, so the UI need not rebuild it from the SMARTIES list, which leaves
  * out a person who took their primary agent off it.
  */
