@@ -41,7 +41,7 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner", status: "idle", adapterConfig: {} });
     await db.insert(issues).values({ id: issueId, companyId, title: "Work", status: "in_progress", assigneeAgentId: agentId, issueNumber: 1 });
     /** One turn: the run's record as the heartbeat leaves it, the real preparation, and the row as the run's end saves it. */
-    const turn = async (settings: Settings = {}, save: "settled" | "failed" | "never" = "settled") => {
+    const turn = async (settings: Settings = {}, save: "settled" | "failed" | "cancelled" | "never" = "settled") => {
       const env = settings.env ?? {}, config = { provider: "pi_rpc", model: "example/model", ...settings.config, env };
       // The agent's own settings name a secret; only the run's hold its value.
       const refs = Object.fromEntries((settings.secrets ?? []).map(entry => [(entry as { envKey: string }).envKey, { type: "secret_ref", secretId: (entry as { secretId: string }).secretId }]));
@@ -77,7 +77,7 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
         environment: { environmentResolution: { source: "default" }, selectedEnvironmentId: null, selectedEnvironmentForConfig: null },
         getLatestAgentConfigRevision: createHeartbeatRunState(db).getLatestAgentConfigRevision,
       } as never);
-      await db.update(heartbeatRuns).set({ status: save === "failed" ? "failed" : "succeeded", runnerProfileJson: { nativeExecutionInput: {
+      await db.update(heartbeatRuns).set({ status: save === "failed" || save === "cancelled" ? save : "succeeded", runnerProfileJson: { nativeExecutionInput: {
         provider: { kind: "pi_rpc", model: config.model }, binding: { executionWorkspaceId: workspaceId ?? run!.id },
         runtimeContext: { skills: settings.skills ?? [], prompt: {} } } } }).where(eq(heartbeatRuns.id, run!.id));
       if (save !== "never") {
@@ -204,6 +204,18 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
       expect(next.personResetReason).toBe(PERSON);
       expect(next.previousSessionParams).toBeNull();
       expect((await t.turn(personal(person))).kept).toBe(true);
+    }
+  }, 60_000);
+
+  it.each(["failed", "cancelled"] as const)("after a %s run, a changed setting keeps the conversation for its person and ends it for another one", async end => {
+    for (const [person, kept, reason] of [["ann", true, null], ["ben", false, PERSON]] as const) {
+      const t = await conversation();
+      await t.turn({ person: "ann" });
+      await t.turn({ person: "ann" }, end);
+      const next = await t.turn({ person, env: { A: "1" } });
+      expect(next.kept, person).toBe(kept);
+      expect(next.personResetReason).toBe(reason);
+      if (!kept) expect(next.previousSessionParams).toBeNull();
     }
   }, 60_000);
 
