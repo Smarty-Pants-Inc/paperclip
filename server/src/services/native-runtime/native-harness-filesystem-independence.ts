@@ -22,7 +22,7 @@ import { captureLegacyDurablePrpCheckpoint, inspectDurablePrpCheckpointHeader, p
 import { nativeSha256 } from "./canonical.js";
 import { readRuntimeSkillPreservation } from "./runtime-skill-preservation-reference.js";
 import { findNativeSessionResumeRun } from "./native-session-resume.js";
-import { nativeControllerMigrationDescriptor, resolveNativeHarnessPersistenceProfile, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { nativeControllerMigrationDescriptor, PI_SESSION_HOME_TOOL_STORES, resolveNativeHarnessPersistenceProfile, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { readNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-workspace-finalization-ownership.js";
 import { assertOriginalHarnessVolumeSource, type OriginalHarnessVolumeCapability } from "./native-harness-original-volume.js";
@@ -532,6 +532,20 @@ function webProfile(facts: Awaited<ReturnType<typeof databaseFacts>>) {
     .map(directory => ({ name: directory.name, location: directory.location, excludeEntries: directory.excludeEntries }));
 }
 
+/**
+ * Fork: the persistence profiles Pi sessions were saved under before the current one, newest first: before more tool stores
+ * were left out, before Pi's models.json was, and before any tool store was. Where a list has no such
+ * entry, the first two are the current profile.
+ */
+export function earlierPiPersistenceProfiles<T extends { name: string; excludeEntries: readonly string[] }>(profiles: readonly T[], providerKind: string): T[][] {
+  const without = (from: readonly T[], added: (entry: string) => boolean) => from.map(profile => ({ ...profile,
+    excludeEntries: profile.excludeEntries.filter(entry => !added(entry)) }));
+  const beforeStores = without(profiles, entry => PI_SESSION_HOME_TOOL_STORES.some(store => entry.endsWith(`/pi-home/${store}`)));
+  const beforeModels = without(beforeStores, entry => /(?:^|\/)pi-home\/(?:agent\/)?models\.json$/u.test(entry));
+  return [beforeStores, beforeModels, ...(providerKind === "pi_rpc"
+    ? [profiles.map(profile => profile.name === "runner" ? { ...profile, excludeEntries: [] } : profile)] : [])];
+}
+
 function validWebBinding(facts: Awaited<ReturnType<typeof databaseFacts>>, web: WebBinding): boolean {
   try {
     if (!web || typeof web.rootPresent !== "boolean" || typeof web.controllerAbsent !== "boolean" || !Array.isArray(web.entries)
@@ -540,16 +554,11 @@ function validWebBinding(facts: Awaited<ReturnType<typeof databaseFacts>>, web: 
       || digest(web.skills) !== digest(webSkills(facts))) return false;
     let profiles = webProfile(facts);
     const manifests = new Map(web.skills.map(skill => [skill.bundleDigest, skill.manifestDigest]));
-    // C99 (smarty-dev#4605): a pi_rpc receipt written before the runner directory left the session's tool stores out
-    // of its save is checked against the profile it was written under (the same directories, no exclusions).
-    const beforePiExclusions = resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "pi_rpc"
-      ? profiles.map(profile => profile.name === "runner" ? { ...profile, excludeEntries: [] } : profile) : null;
-    // A receipt written before Pi's models.json was excluded (the same lists less that last entry)
-    // is checked against the profile it was written under. Where the list has no such entry this is the current profile.
-    const beforePiModels = profiles.map(profile => ({ ...profile,
-      excludeEntries: profile.excludeEntries.filter(entry => !/(?:^|\/)pi-home\/(?:agent\/)?models\.json$/u.test(entry)) }));
-    if (web.profileDigest !== digest(profiles) && web.profileDigest === digest(beforePiModels)) profiles = beforePiModels;
-    else if (beforePiExclusions && web.profileDigest === digest(beforePiExclusions)) profiles = beforePiExclusions;
+    // Fork: a receipt written under an earlier list of a Pi save's exclusions is checked against that list.
+    if (web.profileDigest !== digest(profiles)) {
+      profiles = earlierPiPersistenceProfiles(profiles, resolveNativeHarnessPersistenceProfile(facts.execution).providerKind)
+        .find(earlier => web.profileDigest === digest(earlier)) ?? profiles;
+    }
     const profileDigest = digest(profiles);
     if (web.profileDigest !== profileDigest && !(resolveNativeHarnessPersistenceProfile(facts.execution).providerKind === "codex"
       && profileDigest === CODEX_WEB_PROFILE_WITH_AUTH_REFRESH

@@ -848,6 +848,18 @@ const ACPX_RUNTIME_CHECKPOINT_EXCLUDED_ENTRIES = [
   "home/.npm",
   "data/pnpm/store",
 ] as const;
+/**
+ * Fork: more stores that a tool fills again by itself, under names the list below did not have. One pnpm store kept 97,000
+ * files and 3.6 GB in the save of a conversation of 2 MB; at 100,000 files the archive refuses the save, and the
+ * conversation can only go on from its older copy. Exact names only: an unknown folder of an agent stays in the save.
+ */
+export const PI_SESSION_HOME_TOOL_STORES = [
+  ".local/share/pnpm/store",
+  "go/pkg",
+  ".cache/node-gyp",
+  ".cache/pnpm",
+  ".bun/install/cache",
+] as const;
 // Smarty seam (C99, smarty-dev#4605): the re-creatable tool stores a Pi session's tools put under its HOME
 // (<runner>/pi-sessions/<sha256(session)>/pi-home; paperclip-pi-driver sets HOME and XDG_DATA_HOME there). A carried
 // session's pnpm store alone made an 11-27 save copy 3.9 GB / 98k files to keep a 1.3 MB conversation. Exact names
@@ -865,9 +877,10 @@ const PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   // archive check (assertSafeRemoteCheckpointArchive) and by Boat's sync-out (a second, confined archive pass).
   "hindsight-pages",
   // The model route Pi reads, re-written at every launch. A copy kept in a save, a backup copy
-  // or a hand-back would hold whatever credential an older driver put there. Last, so the list before it stays a prefix
-  // (validWebBinding accepts a receipt written under that shorter list).
+  // or a hand-back would hold whatever credential an older driver put there. After the entries above, so the list before
+  // it stays a prefix (validWebBinding accepts a receipt written under that shorter list).
   "agent/models.json",
+  ...PI_SESSION_HOME_TOOL_STORES,
 ] as const;
 const RUNNERD_STATE_SCHEMA = "paperclip.runner.durable.state.v1";
 const CODEX_PROVIDER_STATE_SCHEMA = "paperclip.runner.codex-provider-state.v1";
