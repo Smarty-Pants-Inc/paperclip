@@ -1994,7 +1994,8 @@ export function createPostgresIssueWakeAdmission(db: Db) {
               return { blocker, verifiedReset };
             },
             admitExplicit(input, dryRun, onBlocked) {
-              return admitExplicitNativeContinuation({ ...input, db: tx as unknown as Db, companyId, issueId, dryRun, onBlocked });
+              return admitExplicitNativeContinuation({ ...input, db: tx as unknown as Db, companyId, issueId, dryRun, onBlocked,
+                issueLocked: lockedIssue !== null });
             },
           },
           deferBlockedWake: async input => {
