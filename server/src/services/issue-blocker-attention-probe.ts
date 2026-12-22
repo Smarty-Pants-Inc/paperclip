@@ -4,6 +4,7 @@ import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelation
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import type { providerHoldRuns } from "./attention-provider-limits.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { ownQuestionHoldSql } from "./own-question-only.fork.js";
 
 export type BlockedRootProbeRow = {
   id: string;
@@ -40,7 +41,7 @@ function savingFiles() {
 }
 
 export function blockerHoldCondition() {
-  return sql<boolean>`(${issueRecoveryActions.status} in ('active', 'escalated') or ${savingFiles()})`;
+  return sql<boolean>`(${issueRecoveryActions.status} in ('active', 'escalated') or ${savingFiles()} or ${ownQuestionHoldSql()})`;
 }
 
 /** Only fetch runs for file holds in this graph. Use the sweep's source and
@@ -101,6 +102,8 @@ export function blockerHoldFields() {
   return {
     systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
     fileHold: sql<boolean>`coalesce(${savingFiles()}, false)`,
+    // Fork: a candidate too. ownQuestionOnlyRuns decides at the read.
+    ownQuestionHold: sql<boolean>`coalesce(${ownQuestionHoldSql()}, false)`,
     // The correction runs on the maker's originating task, not this blocked one.
     makerHeld: sql<boolean>`coalesce(${and(
       eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issueRecoveryActions.status, "active"),
