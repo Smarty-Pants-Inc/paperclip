@@ -447,7 +447,7 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
       const wakeId = (turnWakeId && await releaseSteer(tx, { companyId: input.companyId, runId: run.id, queueId: turnWakeId, commentId, now }))
         || await releaseOpening(tx, { ...owedOpening, companyId: input.companyId, agentId: run.agentId, runId: run.id, now });
       released[commentId] = { wakeId, at: now.toISOString() };
-      done.push(commentId);
+      done.unshift(commentId);
     }
     if (done.length > 0 || held) {
       await tx.update(heartbeatRuns).set({ resultJson: { ...result, steeredWakeReleases: released, ...(held ? { cardHolds: holds } : {}) }, updatedAt: now })
