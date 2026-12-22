@@ -5,7 +5,7 @@ import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInval
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -1083,6 +1083,17 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
   return amountLimit > 0 ? Math.round((amountObserved / amountLimit) * 10_000) / 100 : 0;
 }
 
+/** Whether `userId` is an active user member of the company. */
+function isActiveUserMember(companyId: string, userId: AnyPgColumn) {
+  return sql<boolean>`exists (
+    select 1 from ${companyMemberships} cm
+    where cm.company_id = ${companyId}
+      and cm.principal_type = 'user'
+      and cm.principal_id = ${userId}
+      and cm.status = 'active'
+  )`;
+}
+
 /**
  * Company-level facts the feed needs once per request: the issue prefix for
  * href building and the company's active escalation owners for the audience
@@ -1149,20 +1160,13 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
   const row = await db
     .select({
       issuePrefix: companies.issuePrefix,
-      defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null and exists (
-        select 1 from ${companyMemberships} cm
-        where cm.company_id = ${companyId}
-          and cm.principal_type = 'user'
-          and cm.principal_id = ${companies.defaultDecisionOwnerUserId}
-          and cm.status = 'active'
-      ) then ${companies.defaultDecisionOwnerUserId} else null end`,
-      budgetOwnerUserId: sql<string | null>`case when ${companies.budgetOwnerUserId} is not null and exists (
-        select 1 from ${companyMemberships} cm
-        where cm.company_id = ${companyId}
-          and cm.principal_type = 'user'
-          and cm.principal_id = ${companies.budgetOwnerUserId}
-          and cm.status = 'active'
-      ) then ${companies.budgetOwnerUserId} else null end`,
+      defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null
+        and ${isActiveUserMember(companyId, companies.defaultDecisionOwnerUserId)}
+        then ${companies.defaultDecisionOwnerUserId} else null end`,
+      defaultDecisionOwnerIsServiceAccount: sql<boolean>`coalesce(${companies.defaultDecisionOwnerUserId} = any(${companies.serviceAccountUserIds}), false)`,
+      budgetOwnerUserId: sql<string | null>`case when ${companies.budgetOwnerUserId} is not null
+        and ${isActiveUserMember(companyId, companies.budgetOwnerUserId)}
+        then ${companies.budgetOwnerUserId} else null end`,
     })
     .from(companies)
     .where(eq(companies.id, companyId))
@@ -1170,6 +1174,7 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
   return {
     prefix: row?.issuePrefix ?? "PAP",
     defaultDecisionOwnerUserId: row?.defaultDecisionOwnerUserId ?? null,
+    defaultDecisionOwnerIsServiceAccount: row?.defaultDecisionOwnerIsServiceAccount ?? false,
     budgetOwnerUserId: row?.budgetOwnerUserId ?? null,
   };
 }
@@ -1307,8 +1312,6 @@ function resolveBlockingIssue(
   return null;
 }
 
-/** Search ancestors for the human instigator only. The responsible member
- * must come from the starting task and be able to read the card. */
 export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
 
 export type AttentionObligationHint = { key: string; anchor: boolean };
@@ -1399,7 +1402,11 @@ function keepObligationsTogether(items: AttentionItem[]) {
  * human assignee and active responsible member of each start issue, plus the instigator found by walking the
  * parent chain to the nearest human-created ancestor. The human-created test is
  * the shared {@link humanCreatedIssueCondition} predicate (no copy), so this
- * never attributes agent- or routine-created work to a person.
+ * never attributes agent- or routine-created work to a person. The company's
+ * service accounts are not people. Decision, interaction and approval cards skip
+ * them, so the context also carries the instigator found past their tasks and
+ * whether the responsible member and the project decision owner are service
+ * accounts.
  */
 export async function resolveIssueAudienceContextMap(
   db: Db,
@@ -1409,34 +1416,45 @@ export async function resolveIssueAudienceContextMap(
   const starts = [...new Set(startIssueIds.filter((value): value is string => Boolean(value)))];
   if (starts.length === 0) return new Map();
 
-  type ChainNode = { parentId: string | null; instigatorSelf: string | null };
+  type ChainNode = { parentId: string | null; instigatorSelf: string | null; personSelf: string | null };
   const chain = new Map<string, ChainNode>();
   const starterContext = new Map<string, {
     conversationUserId: string | null;
     assigneeUserId: string | null;
     responsibleUserId: string | null;
+    responsibleIsServiceAccount: boolean;
     issueStatus: string;
     projectOwnerUserId: string | null;
+    projectOwnerIsServiceAccount: boolean;
   }>();
 
   const parent1 = alias(issues, "audience_parent_1");
   const parent2 = alias(issues, "audience_parent_2");
-  const human0 = humanCreatedIssueCondition(issues);
-  const human1 = humanCreatedIssueCondition(parent1);
-  const human2 = humanCreatedIssueCondition(parent2);
+  const isServiceAccount = (userId: AnyPgColumn) => sql<boolean>`coalesce(${userId} = any(coalesce((
+    select ${companies.serviceAccountUserIds} from ${companies} where ${companies.id} = ${companyId}
+  ), '{}'::text[])), false)`;
+  type CreatorTable = { createdByAgentId: AnyPgColumn; createdByUserId: AnyPgColumn; originKind: AnyPgColumn };
+  const personCreated = (table: CreatorTable) =>
+    sql<boolean>`(${humanCreatedIssueCondition(table)} and not ${isServiceAccount(table.createdByUserId)})`;
+  const person0 = personCreated(issues);
+  const person1 = personCreated(parent1);
 
+  // The walk goes on until a person's task. A service account's task counts as
+  // made by hand only for a card that does not skip service accounts.
   const applyChainRow = (
     id: string,
     parentId: string | null,
     createdByUserId: string | null,
     humanCreated: boolean,
+    personMade: boolean,
     nextFrontier?: string[],
   ) => {
     chain.set(id, {
       parentId,
       instigatorSelf: humanCreated ? createdByUserId : null,
+      personSelf: personMade ? createdByUserId : null,
     });
-    if (nextFrontier && !humanCreated && parentId) {
+    if (nextFrontier && !personMade && parentId) {
       nextFrontier.push(parentId);
     }
   };
@@ -1456,61 +1474,60 @@ export async function resolveIssueAudienceContextMap(
           conversationUserId: issues.conversationUserId,
           assigneeUserId: issues.assigneeUserId,
           createdByUserId: issues.createdByUserId,
-          humanCreated: human0,
-          responsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is not null and exists (
-            select 1 from ${companyMemberships} cm
-            where cm.company_id = ${companyId}
-              and cm.principal_type = 'user'
-              and cm.principal_id = ${issues.responsibleUserId}
-              and cm.status = 'active'
-          ) and ${memberIssueReadSqlCondition(sql`${issues.responsibleUserId}`)}
+          humanCreated: humanCreatedIssueCondition(issues),
+          personCreated: person0,
+          responsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is not null
+            and ${isActiveUserMember(companyId, issues.responsibleUserId)}
+            and ${memberIssueReadSqlCondition(sql`${issues.responsibleUserId}`)}
             then ${issues.responsibleUserId} else null end`,
-          projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null and exists (
-            select 1 from ${companyMemberships} cm
-            where cm.company_id = ${companyId}
-              and cm.principal_type = 'user'
-              and cm.principal_id = ${projects.decisionOwnerUserId}
-              and cm.status = 'active'
-          ) then ${projects.decisionOwnerUserId} else null end`,
+          responsibleIsServiceAccount: isServiceAccount(issues.responsibleUserId),
+          projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null
+            and ${isActiveUserMember(companyId, projects.decisionOwnerUserId)}
+            then ${projects.decisionOwnerUserId} else null end`,
+          projectOwnerIsServiceAccount: isServiceAccount(projects.decisionOwnerUserId),
           p1Id: parent1.id,
           p1ParentId: parent1.parentId,
           p1CreatedByUserId: parent1.createdByUserId,
-          p1HumanCreated: human1,
+          p1HumanCreated: humanCreatedIssueCondition(parent1),
+          p1PersonCreated: person1,
           p2Id: parent2.id,
           p2ParentId: parent2.parentId,
           p2CreatedByUserId: parent2.createdByUserId,
-          p2HumanCreated: human2,
+          p2HumanCreated: humanCreatedIssueCondition(parent2),
+          p2PersonCreated: personCreated(parent2),
         })
         .from(issues)
         .leftJoin(projects, and(eq(projects.companyId, companyId), eq(projects.id, issues.projectId)))
         .leftJoin(parent1, and(
           eq(parent1.companyId, companyId),
           eq(parent1.id, issues.parentId),
-          sql`not ${human0}`,
+          sql`not ${person0}`,
         ))
         .leftJoin(parent2, and(
           eq(parent2.companyId, companyId),
           eq(parent2.id, parent1.parentId),
-          sql`not ${human1}`,
+          sql`not ${person1}`,
         ))
         .where(and(eq(issues.companyId, companyId), sql`${issues.id} = any(${sql.param(chunk)}::uuid[])`)),
     ),
   );
   for (const initialRows of initialRowBatches) {
     for (const row of initialRows) {
-      applyChainRow(row.id, row.parentId, row.createdByUserId, row.humanCreated);
+      applyChainRow(row.id, row.parentId, row.createdByUserId, row.humanCreated, row.personCreated);
       starterContext.set(row.id, {
         conversationUserId: row.conversationUserId,
         assigneeUserId: row.assigneeUserId,
         responsibleUserId: row.responsibleUserId,
+        responsibleIsServiceAccount: row.responsibleIsServiceAccount,
         issueStatus: row.status,
         projectOwnerUserId: row.projectOwnerUserId,
+        projectOwnerIsServiceAccount: row.projectOwnerIsServiceAccount,
       });
       if (row.p1Id) {
-        applyChainRow(row.p1Id, row.p1ParentId, row.p1CreatedByUserId, row.p1HumanCreated);
+        applyChainRow(row.p1Id, row.p1ParentId, row.p1CreatedByUserId, row.p1HumanCreated, row.p1PersonCreated);
       }
       if (row.p2Id) {
-        applyChainRow(row.p2Id, row.p2ParentId, row.p2CreatedByUserId, row.p2HumanCreated, frontier);
+        applyChainRow(row.p2Id, row.p2ParentId, row.p2CreatedByUserId, row.p2HumanCreated, row.p2PersonCreated, frontier);
       }
     }
   }
@@ -1527,6 +1544,7 @@ export async function resolveIssueAudienceContextMap(
             parentId: issues.parentId,
             createdByUserId: issues.createdByUserId,
             humanCreated: humanCreatedIssueCondition(),
+            personCreated: personCreated(issues),
           })
           .from(issues)
           .where(and(eq(issues.companyId, companyId), sql`${issues.id} = any(${sql.param(chunk)}::uuid[])`)),
@@ -1534,7 +1552,7 @@ export async function resolveIssueAudienceContextMap(
     );
     for (const rows of depthRowBatches) {
       for (const row of rows) {
-        applyChainRow(row.id, row.parentId, row.createdByUserId, row.humanCreated, nextFrontier);
+        applyChainRow(row.id, row.parentId, row.createdByUserId, row.humanCreated, row.personCreated, nextFrontier);
       }
     }
     frontier = nextFrontier;
@@ -1544,11 +1562,13 @@ export async function resolveIssueAudienceContextMap(
   for (const start of starts) {
     let cursor: string | null = start;
     let instigatorUserId: string | null = null;
+    let personInstigatorUserId: string | null = null;
     for (let steps = 0; cursor && steps <= MAX_INSTIGATOR_CHAIN_DEPTH; steps += 1) {
       const node = chain.get(cursor);
       if (!node) break;
-      if (node.instigatorSelf) {
-        instigatorUserId = node.instigatorSelf;
+      instigatorUserId ||= node.instigatorSelf;
+      if (node.personSelf) {
+        personInstigatorUserId = node.personSelf;
         break;
       }
       cursor = node.parentId;
@@ -1558,9 +1578,12 @@ export async function resolveIssueAudienceContextMap(
       conversationUserId: context?.conversationUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
+      personInstigatorUserId,
       responsibleUserId: context?.responsibleUserId ?? null,
+      responsibleIsServiceAccount: context?.responsibleIsServiceAccount ?? false,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
+      projectOwnerIsServiceAccount: context?.projectOwnerIsServiceAccount ?? false,
     });
   }
   return result;
@@ -1771,7 +1794,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             relatedIssue: null,
             detail: approvalDetail(approval.type, approval.payload),
           }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId,
-            readableApprovalUserId: approval.readableApprovalUserId }, {
+            readableApprovalUserId: approval.readableApprovalUserId, skipsServiceAccounts: true }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
             // resubmission with a revised proposal; comments do not touch it.
             content: approval.changeContent,
@@ -1803,7 +1826,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             issue,
           });
         }
-        add(item, { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId }, {
+        add(item, { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId, skipsServiceAccounts: true }, {
           content: interaction.changeContent,
           since: interaction.createdAt,
           required: interaction.required,
@@ -1852,7 +1875,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             relatedIssue: issue ? issueSubject(prefix, issue) : null,
             ...issueContext(issue),
             detail: { kind: "generic", summaryExcerpt: decision.body.slice(0, DETAIL_EXCERPT_LENGTH), images: [] },
-          }), { issueId: decision.originIssueId }, {
+          }), { issueId: decision.originIssueId, skipsServiceAccounts: true }, {
             content: decision.changeContent,
             since: decision.createdAt,
           });
@@ -2479,6 +2502,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         ]);
         const audienceConfig: AttentionAudienceCompanyConfig = {
           defaultDecisionOwnerUserId: companyConfig.defaultDecisionOwnerUserId,
+          defaultDecisionOwnerIsServiceAccount: companyConfig.defaultDecisionOwnerIsServiceAccount,
           budgetOwnerUserId: companyConfig.budgetOwnerUserId,
         };
         const resolvedItems: AttentionItem[] = [];
@@ -2931,7 +2955,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
         const contexts = await resolveIssueAudienceContextMap(db, companyId, [row.issueId]);
         const config = await loadCompanyAttentionConfig(db, companyId);
-        const audience = resolveAttentionAudience({ issueId: row.issueId, addresseeUserId: row.addresseeUserId }, contexts.get(row.issueId) ?? null, config);
+        const audience = resolveAttentionAudience({ issueId: row.issueId, addresseeUserId: row.addresseeUserId, skipsServiceAccounts: true }, contexts.get(row.issueId) ?? null, config);
         if (audience.kind === "user") {
           throw conflict("This card already has an owner", { addresseeUserId: audience.userId });
         }
