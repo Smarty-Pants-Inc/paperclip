@@ -386,7 +386,7 @@ async function findAvailableConnection(db: Db, task: Task, intent: Intent, polic
       if (!generation || generation === payload.savedSetup.credentialRotation.previousId || !endpoint.setup.webhookVerifiedAt) return null;
     }
     const capability = await connectionManagementService(db).capability({ type: "agent", agentId: payload.requestingAgentId,
-      companyId: task.companyId, onBehalfOfUserId: intent.addresseeUserId }, "connections:configure", {
+      companyId: task.companyId, onBehalfOfUserId: intent.addresseeUserId, linkThreadId: task.id }, "connections:configure", {
       type: "connection_management", companyId: task.companyId, connectionId: connection.id, projectId: task.projectId,
       issueId: task.id, targetAgentId: payload.requestingAgentId, purpose: "chat", operation: "chat.authentication_handoff",
     });

@@ -2433,6 +2433,8 @@ export function createHeartbeatRunState(db: Db) {
           typeof agents.$inferSelect,
           "id" | "companyId" | "adapterType"
         > | null;
+        /** Fork: which of these tasks the reader may not see. Their session and their run are left out of the answer. */
+        closedTasks?: (taskIds: Array<string | null | undefined>) => Promise<ReadonlySet<string>>;
       },
     ) => {
       const preloadedAgent =
@@ -2465,12 +2467,23 @@ export function createHeartbeatRunState(db: Db) {
         ]);
       }
 
+      // Fork: judged on the very session and run these fields come from.
+      const sessionTask = latestTaskSession?.taskKey ?? null;
+      const [lastRun] = opts?.closedTasks && ensured.lastRunId
+        ? await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, ensured.lastRunId), eq(heartbeatRuns.companyId, ensured.companyId)))
+        : [];
+      const closed = await opts?.closedTasks?.([sessionTask, lastRun?.issueId]);
+      const sessionClosed = !!sessionTask && closed?.has(sessionTask) === true;
+      const runClosed = !!lastRun?.issueId && closed?.has(lastRun.issueId) === true;
+      const sessionId = sessionClosed || runClosed ? null : ensured.sessionId;
       return {
         ...ensured,
         ...accountingTotals,
-        sessionDisplayId:
-          latestTaskSession?.sessionDisplayId ?? ensured.sessionId,
-        sessionParamsJson: latestTaskSession?.sessionParamsJson ?? null,
+        ...(runClosed ? { lastRunId: null, lastRunStatus: null, lastError: null, stateJson: {} } : {}),
+        sessionId,
+        sessionDisplayId: sessionClosed ? null : latestTaskSession?.sessionDisplayId ?? sessionId,
+        sessionParamsJson: sessionClosed ? null : latestTaskSession?.sessionParamsJson ?? null,
       };
     },
 
