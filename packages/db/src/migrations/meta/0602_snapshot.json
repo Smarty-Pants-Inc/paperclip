@@ -45699,7 +45699,7 @@
           "type": "boolean",
           "primaryKey": false,
           "notNull": true,
-          "default": true
+          "default": false
         },
         "primary_agent_links_stopped": {
           "name": "primary_agent_links_stopped",

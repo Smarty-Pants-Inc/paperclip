@@ -14,6 +14,7 @@ import {
 import { createApp } from "../app.js";
 import { errorHandler } from "../middleware/index.js";
 import { primaryAgentLinkRoutes } from "../routes/primary-agent.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -265,17 +266,22 @@ type Answer = { status: number; body: any };
     if (home) await rm(home, { recursive: true, force: true });
   }, 120_000);
 
-  it("defaults the guard on: a fresh server needs no admin PATCH; explicit false turns it off", async () => {
-    // Red on the base head: the admin make is refused 422 links_disabled because the guard defaults off.
+  it("the guard is off on a fresh server; once an instance admin turns it on, a person links their own accounts without one", async () => {
+    const early = [
+      await makeAsAdmin(ids.acorn, ids.ivy, ids.aspen),
+      await linkOwn(ids.acorn, ids.jules, peerOf(ids.aspen, ids.jules, "Aspen")),
+    ];
+    expect(early.map((res) => [res.status, res.body?.code])).toEqual([[422, "links_disabled"], [422, "links_disabled"]]);
+    expect((await call("GET", "/api/instance/settings/experimental", asSession(ids.admin))).body?.enablePrimaryAgentLinks).toBe(false);
+    const on = await setGuard(true);
+    expect([on.status, on.body?.enablePrimaryAgentLinks]).toEqual([200, true]);
     const adminMade = await makeAsAdmin(ids.acorn, ids.ivy, ids.aspen);
     expect({ status: adminMade.status, created: adminMade.body?.created, code: adminMade.body?.code })
       .toEqual({ status: 201, created: true, code: undefined });
-    const experimental = await call("GET", "/api/instance/settings/experimental", asSession(ids.admin));
-    expect(experimental.body?.enablePrimaryAgentLinks).toBe(true);
-    // The person links their own two companies with no admin PATCH at all.
+    // Every company starts on, so the person needs nothing else from an admin.
     const jules = await linkOwn(ids.acorn, ids.jules, peerOf(ids.aspen, ids.jules, "Aspen"));
     expect({ status: jules.status, code: jules.body?.code }).toEqual({ status: 201, code: undefined });
-    // Explicit false stays an off switch: existing halves pause and new person links are refused.
+    // Off again: existing halves pause.
     expect((await setGuard(false)).status).toBe(200);
     expect((await ownLinks(ids.acorn, ids.jules)).map((link: any) => [link.state, link.blocks])).toEqual([["paused", ["links_disabled"]]]);
     expect((await ownLinks(ids.aspen, ids.jules)).map((link: any) => [link.state, link.blocks])).toEqual([["paused", ["links_disabled"]]]);
@@ -334,32 +340,44 @@ type Answer = { status: number; body: any };
     expect(await rawCount("primary_agent_account_links", "user_id", ids.ada)).toBe(1);
   }, 120_000);
 
-  it("upgrade risk: existing halves paused only by the old default-off guard reopen when the default flips on; stored stops stay", async () => {
-    // Existing halves made while the guard was explicitly on, before the upgrade.
+  it("a guard that an admin turned on stays on when an older build's save drops it from the settings text; stored stops stay", async () => {
     expect((await setGuard(true)).status).toBe(200);
     for (const userId of [ids.max, ids.nora]) {
       expect((await makeAsAdmin(ids.acorn, userId, ids.aspen)).status).toBe(201);
       expect((await makeAsAdmin(ids.aspen, userId, ids.acorn)).status).toBe(201);
     }
-    // Nora stops hers as a person before the upgrade.
+    // Nora stops hers as a person before that save.
     const noraAcorn = (await adminLinksOf(ids.acorn, ids.nora))[0]!;
     expect((await call("POST", `${links(ids.acorn)}/me/${noraAcorn.id}/stop`, asSession(ids.nora), {})).status).toBe(200);
-    // Simulate the upgrade: an old row with no explicit guard key, so the schema default now applies.
+    // An older build saves the text whole, without the guard.
     await one.db.$client.unsafe(
       "update instance_settings set experimental = coalesce(experimental, '{}'::jsonb) - 'enablePrimaryAgentLinks' where singleton_key = 'default'",
     );
     await new Promise<void>((resolve) => setTimeout(resolve, 2_100));
-    // Red on the base head: default off keeps Max's halves paused with links_disabled.
     expect((await adminLinksOf(ids.acorn, ids.max)).map((link: any) => [link.state, link.blocks]))
       .toEqual([["open", []]]);
     expect((await adminLinksOf(ids.aspen, ids.max)).map((link: any) => [link.state, link.blocks]))
       .toEqual([["open", []]]);
-    // A stored person stop is never cleared by the default flip.
+    // A stored person stop is never cleared by it.
     expect((await adminLinksOf(ids.acorn, ids.nora)).map((link: any) => [link.state, link.stoppedBy]))
       .toEqual([["stopped", "person"]]);
     expect((await adminLinksOf(ids.aspen, ids.nora)).map((link: any) => [link.state, link.peerRefusal]))
       .toEqual([["stopped", "stopped"]]);
   }, 120_000);
+
+  it("takes only an account id where one is typed: an email address or a name is refused before anything is stored or sent", async () => {
+    const claims = `${accountLinks(ids.acorn)}/claims`;
+    const before = [await one.db.select().from(primaryAgentLinks), await one.db.select().from(primaryAgentAccountLinks)].map((rows) => rows.length);
+    for (const typed of ["ivy@example.invalid", "Ivy Example", "ivy.example", "ivy:1", "-ivy", "ivy/1"]) {
+      const answers = [
+        await makeAsAdmin(ids.acorn, ids.lena, ids.aspen, typed),
+        await linkOwn(ids.acorn, ids.lena, peerOf(ids.aspen, typed, "Aspen")),
+        await call("POST", claims, asSession(ids.lena), { peer: { server: "https://birch.example.invalid", companyId: ids.aspen, userId: typed } }),
+      ];
+      expect(answers.map((res) => res.status), typed).toEqual([400, 400, 400]);
+    }
+    expect([await one.db.select().from(primaryAgentLinks), await one.db.select().from(primaryAgentAccountLinks)].map((rows) => rows.length)).toEqual(before);
+  }, 60_000);
 
   it("refuses the person route's bad callers, inactive members, missing primary agents, switches, other people and other servers — and leaves no half", async () => {
     const lenaBody = peerOf(ids.aspen, ids.lena, "Aspen");
@@ -544,6 +562,8 @@ type Answer = { status: number; body: any };
     await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
     const address = http.address();
     if (!address || typeof address === "string") throw new Error("No HTTP test address");
+    // Links are off on a server until an instance admin turns them on; on these two they are on from the start.
+    await instanceSettingsService(db).updateExperimental({ enablePrimaryAgentLinks: true });
     const base = `http://127.0.0.1:${address.port}`;
     const app = await createApp(db, {
       uiMode: "none", serverPort: address.port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],

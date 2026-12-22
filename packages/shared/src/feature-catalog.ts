@@ -435,10 +435,10 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enablePrimaryAgentLinks: {
     title: "Primary agent links between companies",
     description:
-      "Let a signed-in person link their own primary agents in two companies on one server, automatically. On by default. Off: no link can be made, and every existing link is paused in both directions. Only an instance admin changes it.",
+      "Let a signed-in person link their own primary agents in two companies on one server, automatically. Off by default. While off, no link can be made, and every existing link is paused in both directions. Only an instance admin changes it.",
     tier: "preference",
-    cloudDefault: true,
-    selfHostedDefault: true,
+    cloudDefault: false,
+    selfHostedDefault: false,
   },
   enableMcpTasks: {
     title: "Durable app actions (MCP Tasks)",

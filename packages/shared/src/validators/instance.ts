@@ -110,9 +110,9 @@ export const instanceExperimentalSettingsSchema = z.object({
   // off the host keeps the file bridge for every run with no manifest change and
   // no redeploy. The host reads this per run before it selects the transport.
   enableSandboxDuplexBridge: z.boolean().default(false),
-  // Guard for links between a person's primary agents in two companies. On by default: a signed-in person
-  // links their own accounts without an admin step. Explicit false (or the kill switch) pauses every link.
-  enablePrimaryAgentLinks: z.boolean().default(true),
+  // Guard for links between a person's primary agents in two companies. Off until an instance admin turns it on;
+  // from then on a signed-in person links their own accounts without an admin. Off (or the kill switch) pauses every link.
+  enablePrimaryAgentLinks: z.boolean().default(false),
   // MCP Tasks (io.modelcontextprotocol/tasks): durable long provider calls.
   // Off: Paperclip never declares the extension, so servers never return tasks.
   enableMcpTasks: z.boolean().default(false),

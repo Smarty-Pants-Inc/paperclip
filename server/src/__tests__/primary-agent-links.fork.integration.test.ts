@@ -212,16 +212,15 @@ type Answer = { status: number; body: any };
     if (home) await rm(home, { recursive: true, force: true });
   }, 120_000);
 
-  it("the guard is on by default with no admin switch, and an explicit false turns it off and refuses makes", async () => {
+  it("the guard is off by default and refuses makes; an instance admin turns it on, and off again", async () => {
     const views = [
       await call(one, "GET", "/api/instance/settings/experimental", asSession(ids.admin1)),
       await call(two, "GET", "/api/instance/settings/experimental", asSession(ids.admin2)),
     ];
-    expect(views.map((res) => [res.status, res.body?.enablePrimaryAgentLinks])).toEqual([[200, true], [200, true]]);
-    const turnedOff = await setGuard(one, ids.admin1, false);
-    expect([turnedOff.status, turnedOff.body?.enablePrimaryAgentLinks]).toEqual([200, false]);
+    expect(views.map((res) => [res.status, res.body?.enablePrimaryAgentLinks])).toEqual([[200, false], [200, false]]);
     const before = await make(one, ids.admin1, ids.acorn, adaLink("one"));
     expect({ status: before.status, code: before.body?.code }).toEqual({ status: 422, code: "links_disabled" });
+    expect([(await setGuard(one, ids.admin1, true)).body?.enablePrimaryAgentLinks, (await setGuard(one, ids.admin1, false)).body?.enablePrimaryAgentLinks]).toEqual([true, false]);
     const turnedOn = [await setGuard(one, ids.admin1, true), await setGuard(two, ids.admin2, true)];
     expect(turnedOn.map((res) => [res.status, res.body?.enablePrimaryAgentLinks])).toEqual([[200, true], [200, true]]);
   }, 60_000);

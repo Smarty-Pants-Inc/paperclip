@@ -26,9 +26,10 @@ set, and are never written onto a link:
 - the server's kill switch, `primaryAgentLinksStopped` in `PATCH /api/instance/settings/general`;
 - the instance guard, `enablePrimaryAgentLinks` in `PATCH /api/instance/settings/experimental`.
 
-The guard is on by default. An explicit `enablePrimaryAgentLinks: false` still
-turns it off: while it is off, no link can be made or remade, every half is
-paused, the exchange refuses every call, and the link key sets are not served.
+The guard is off by default, also after an upgrade: an instance admin turns it on
+for the server with `enablePrimaryAgentLinks: true`. While it is off, no link can
+be made or remade, every half is paused, the exchange refuses every call, and the
+link key sets are not served.
 Both are kept apart from the other settings, so neither a damaged setting nor an
 older version of the server that saves the settings can turn links on again.
 Only an instance admin changes the guard or the kill switch. A Cloud

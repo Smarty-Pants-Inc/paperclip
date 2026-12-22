@@ -21,5 +21,5 @@ CREATE UNIQUE INDEX "primary_agent_account_links_person_peer_company_uq" ON "pri
 CREATE INDEX "primary_agent_account_links_claim_token_hash_idx" ON "primary_agent_account_links" USING btree ("claim_token_hash");--> statement-breakpoint
 ALTER TABLE "primary_agent_links" ADD CONSTRAINT "primary_agent_links_account_link_id_primary_agent_account_links_id_fk" FOREIGN KEY ("account_link_id") REFERENCES "public"."primary_agent_account_links"("id") ON DELETE set null ON UPDATE no action NOT VALID;--> statement-breakpoint
 ALTER TABLE "primary_agent_links" ADD CONSTRAINT "primary_agent_links_made_by_kind_check" CHECK ("primary_agent_links"."made_by_kind" in ('admin', 'person')) NOT VALID;--> statement-breakpoint
-ALTER TABLE "instance_settings" ADD COLUMN "primary_agent_links_enabled" boolean DEFAULT true NOT NULL;--> statement-breakpoint
+ALTER TABLE "instance_settings" ADD COLUMN "primary_agent_links_enabled" boolean DEFAULT false NOT NULL;--> statement-breakpoint
 ALTER TABLE "instance_settings" ADD COLUMN "primary_agent_links_stopped" boolean DEFAULT false NOT NULL;

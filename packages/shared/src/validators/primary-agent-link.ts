@@ -6,6 +6,9 @@ import {
 } from "../types/primary-agent-link.js";
 
 const peerServerSchema = z.string().trim().min(1).max(2048);
+/** An account id that somebody typed in, before it is stored or sent: never an email address or a name with a space or a dot. */
+const peerAccountIdSchema = z.string().trim().min(1).max(256)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/, "Give the account id, not an email address or a name: only letters, digits, - and _.");
 
 /** R1: an instance admin makes (or reads back, or remakes) one half. Only public facts cross: an address and two ids. */
 export const makePrimaryAgentLinkSchema = z.object({
@@ -13,7 +16,7 @@ export const makePrimaryAgentLinkSchema = z.object({
   peer: z.object({
     server: peerServerSchema,
     companyId: z.string().uuid(),
-    userId: z.string().trim().min(1).max(256),
+    userId: peerAccountIdSchema,
     companyName: z.string().trim().max(200).optional().nullable(),
   }).strict(),
   /** The evidence date of the checked line that these two logins are one person. */
@@ -30,7 +33,7 @@ export const makeOwnAccountLinkSchema = z.object({
   peer: z.object({
     server: peerServerSchema.optional(),
     companyId: z.string().uuid(),
-    userId: z.string().trim().min(1).max(256),
+    userId: peerAccountIdSchema,
     companyName: z.string().trim().max(200).optional().nullable(),
   }).strict(),
   claimToken: z.string().trim().min(1).max(4096).optional(),
@@ -42,7 +45,7 @@ export const createAccountLinkClaimSchema = z.object({
   peer: z.object({
     server: peerServerSchema,
     companyId: z.string().uuid(),
-    userId: z.string().trim().min(1).max(256),
+    userId: peerAccountIdSchema,
   }).strict(),
 }).strict();
 export type CreateAccountLinkClaim = z.infer<typeof createAccountLinkClaimSchema>;

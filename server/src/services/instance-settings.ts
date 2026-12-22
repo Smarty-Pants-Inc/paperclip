@@ -628,7 +628,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const [row] = await runner.select({
         experimental: instanceSettings.experimental, primaryAgentLinksEnabled: instanceSettings.primaryAgentLinksEnabled,
       }).from(instanceSettings).where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
-      return toExperimentalView(row ?? { experimental: {}, primaryAgentLinksEnabled: true });
+      return toExperimentalView(row ?? { experimental: {}, primaryAgentLinksEnabled: false });
     },
 
     getExperimental: async (
