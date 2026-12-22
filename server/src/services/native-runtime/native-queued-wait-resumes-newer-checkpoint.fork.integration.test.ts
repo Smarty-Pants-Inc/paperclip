@@ -23,6 +23,7 @@ import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
 import { selectHeartbeatRuntime } from "../heartbeat/runtime-selection.js";
 import { prepareHeartbeatTaskContext } from "../heartbeat/task-context.js";
@@ -318,7 +319,7 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
   // Unlike the selection-only cases, publish both checkpoints and follow
   // the pointer through the next consumer. Keep one provider thread; its
   // lineage nickname distinguishes the writes after the identity is rebound.
-  async function publish(f: Fixture, runId: string, selected: Awaited<ReturnType<typeof select>>, nickname: string, pointerId = runId) {
+  async function publish(f: Fixture, runId: string, selected: Awaited<ReturnType<typeof select>>, nickname: string, pointerId = runId, outcome?: "failed" | "succeeded") {
     if (!selected.selected || !selected.nativeExecution) throw new Error("expected native selection");
     const db = ctx.db, { companyId, agentId, issueId } = f;
     const [row] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
@@ -344,26 +345,84 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
         turnId: "turn", eventType, priority: 0, emittedAt: new Date().toISOString(), payload });
     await append(1, row!.runnerProfileJson?.sessionCheckpoint ? "session.resumed" : "session.started", { providerSessionId });
     await append(2, "turn.started", {});
-    await append(3, "turn.completed", { status: "completed" });
+    if (outcome) await append(3, "turn.accepted", {});
+    const failed = outcome === "failed";
+    await append(outcome ? 4 : 3, failed ? "turn.failed" : "turn.completed", { status: failed ? "failed" : "completed" });
+    const terminal = failed ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed" as const,
+      runTerminalState: "failed" as const } : CONTROL_PLANE_CONFORMANCE_TERMINAL;
     const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: `Completed ${nickname}.`, completionClaim: {
       ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim!, contractRevision: selected.nativeExecution.completionContract.contract.revision,
       criteria: selected.nativeExecution.completionContract.contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied" as const, evidenceRefs: ["event:2"] })),
     } };
-    await port.completeRun({ result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: "turn" });
+    await port.completeRun({ result, terminal, turnId: "turn" });
     await port.checkpointSession({ backendKind: "runner", identity, driverKind: selected.nativeExecution.session.driverKind,
       sessionId, providerSessionId, activeTurnId: null, pendingRuntimeRequests: [], goal: null,
       lineage: [{ threadId: providerSessionId, providerSessionId, parentThreadId: null, depth: 0, nickname, role: null, status: "completed" }],
-      semanticResult: result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL });
+      semanticResult: result, terminal });
     await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(coordinator);
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     const [done] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-    expect(done).toMatchObject({ status: "succeeded", runnerProfileJson: { nativeTaskSessionPublication: {
+    expect(done).toMatchObject({ status: outcome ?? "succeeded", runnerProfileJson: { nativeTaskSessionPublication: {
       outcome: pointerId === runId ? "published" : "suppressed_newer", runId } } });
     const [pointer] = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
       eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
     expect(pointer).toMatchObject({ lastRunId: pointerId, sessionParamsJson: { sessionId } });
     return sessionId;
   }
+
+  it.each(["failed", "failed then edited", "succeeded", "succeeded then edited"] as const)(
+    "the carrier of the waiting revision %s, then another turn succeeds without it", async order => {
+    const f = await seed();
+    const { db } = ctx, { companyId, issueId, agentId } = f;
+    const task = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+    const message = async (minute: number, body: string) => {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: f.userId,
+        body, createdAt: at(minute), updatedAt: at(minute) }).returning();
+      return comment!;
+    };
+    const wake = (id: string) => ({ issueId, taskId: issueId, wakeReason: "issue_commented", wakeCommentId: id,
+      wakeCommentIds: [id], source: "issue.comment" });
+    const waiting = randomUUID(), carrier = randomUUID(), intervening = randomUUID();
+    const first = await message(-50, "Check the green ledger.");
+    await insertRun(f, { id: waiting, createdAt: at(-48), status: "queued", context: wake(first.id) });
+    const second = await message(-36, "Check the blue ledger.");
+    await insertRun(f, { id: carrier, createdAt: at(-35), status: "running", context: wake(second.id) });
+    await db.update(issues).set({ executionRunId: carrier }).where(task);
+    const opening = await select(f, carrier, { taskResumeSessionId: null });
+    if (!opening.selected || !opening.nativeExecution) throw new Error("missing carrier opening");
+    expect(openingPrompt(opening.nativeExecution)).toContain(first.body);
+    const sessionId = await publish(f, carrier, opening, "carrier", carrier, order.startsWith("succeeded") ? "succeeded" : "failed");
+    const readRun = async (id: string) => (await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, id))))[0]!;
+    expect((await readRun(carrier)).runnerProfileJson?.nativeDeliveredContinuationMessages)
+      .toMatchObject({ [first.id]: first.updatedAt.toISOString() });
+    const third = await message(-20, "Check the amber ledger.");
+    await insertRun(f, { id: intervening, createdAt: new Date(), status: "running", context: wake(third.id), nativeSessionId: sessionId });
+    await db.update(issues).set({ status: "in_progress", executionRunId: intervening }).where(task);
+    const own = await select(f, intervening, { taskResumeSessionId: sessionId });
+    if (!own.selected || !own.nativeExecution) throw new Error("missing intervening opening");
+    expect(openingPrompt(own.nativeExecution)).not.toContain(first.body);
+    expect(openingPrompt(own.nativeExecution)).toContain(third.body);
+    expect(await publish(f, intervening, own, "intervening", intervening, "succeeded")).toBe(sessionId);
+    expect((await readRun(intervening)).runnerProfileJson?.nativeDeliveredContinuationMessages).not.toHaveProperty(first.id);
+    const expected = order.endsWith("edited") ? "Check the red ledger." : first.body;
+    if (order.endsWith("edited")) await db.update(issueComments).set({ body: expected, updatedAt: new Date() })
+      .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, first.id)));
+    const delivered = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [first.id] });
+    if (order !== "succeeded") expect(delivered.has(first.id)).toBe(false);
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, waiting)));
+    await db.update(issues).set({ status: "in_progress", executionRunId: waiting }).where(task);
+    const last = await select(f, waiting, { taskResumeSessionId: sessionId });
+    if (!last.selected || !last.nativeExecution) throw new Error("missing waiting opening");
+    expect(last.nativeExecution.session.normalizedSessionId).toBe(sessionId);
+    const stored = await readRun(waiting);
+    expect(stored.runnerProfileJson?.sessionCheckpoint).toMatchObject({ lineage: [{ nickname: "intervening" }] });
+    const receipt = stored.runnerProfileJson?.nativeDeliveredContinuationMessages ?? {};
+    expect.soft(Object.keys(receipt).includes(first.id)).toBe(order !== "succeeded");
+    expect(openingPrompt(last.nativeExecution).split(expected)).toHaveLength(order === "succeeded" ? 1 : 2);
+    if (order.endsWith("edited")) expect(openingPrompt(last.nativeExecution)).not.toContain(first.body);
+  }, 120_000);
 
   it.each(["normal", "32 unused bootstraps", "already started", "later claim", "later claim outside window",
     "overlap", "overlap incompatible", "overlap pointer incompatible"])("selects by publication on the third turn: %s", async order => {
