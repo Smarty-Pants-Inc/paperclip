@@ -78,10 +78,16 @@ export function recoverableSandboxCreationCondition() {
   );
 }
 
+// Fork: a new sandbox that its run was refused. Its creation is over, so nothing else can still be working on it.
+export const REFUSED_SANDBOX_CREATION = "refused_sandbox_creation";
+
+// Fork: a sandbox kept after its replacement is stopped on the next sweep, as an expired warm one is, and a refused new
+// one is destroyed on it.
 export function recoveredCleanupFirstAttemptSql() {
-  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed')
+  return sql`(${environmentLeases.failureReason} in ('orphaned_active_lease_recovered', 'retained_orphan_sandbox_released', 'plugin_runner_task_cleanup_unconfirmed', 'release_cleanup_failed', '${sql.raw(REFUSED_SANDBOX_CREATION)}')
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'recoveredOrphanedRunLease' = 'true'
     or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'warmWindowExpired' = 'true'
+    or ${environmentLeases.metadata}->'sandboxStopAndRetain'->>'keptAfterReplacement' = 'true'
     or ${environmentLeases.metadata}->'workspaceRecoveryCleanup'->>'runId' = ${environmentLeases.heartbeatRunId}::text)
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupRetryAttempts', '0') = '0'
     and coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') <> 'true'`;

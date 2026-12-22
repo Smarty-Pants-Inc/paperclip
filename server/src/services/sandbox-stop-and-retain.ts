@@ -186,6 +186,17 @@ export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof env
   return prepareStopAndRetain(db, lease, "retained", recovery, undefined, condition);
 }
 
+/** Fork: a still running warm sandbox that a replacement keeps because its unretired owner ended without a result.
+ * The keep marker and the stop-only intent land in one write, so the sandbox is never kept without its stop; the
+ * cleanup sweep dispatches the stop and retries it. The caller holds the row. */
+export async function prepareKeptReplacedSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
+  keptMarker: Record<string, unknown>, condition?: SQL) {
+  if (lease.status !== "retained" || !lease.heartbeatRunId || !lease.providerLeaseId
+    || isPendingCleanupInFlight(lease.metadata)) return null;
+  return prepareStopAndRetain(db, lease, "retained", { keptAfterReplacement: true },
+    { leasePolicy: lease.leasePolicy, metadata: keptMarker }, condition);
+}
+
 /** An ended run still owes unsaved files from this sandbox, and no stop-and-retain
  * receipt ever arrived for it. Stop and keep it through the stop-only contract,
  * whatever cleanup it was waiting on: its pending-cleanup sweep then dispatches

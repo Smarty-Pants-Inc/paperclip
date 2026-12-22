@@ -96,6 +96,35 @@ const RESERVATION_RUN_COLUMNS = {
   usageJson: heartbeatRuns.usageJson,
 };
 
+/**
+ * Fork: the admission a run passes before it starts provider work, split out of `reserveRunBudget` unchanged so a
+ * run that must create a second sandbox passes the same check first (replacement-sandbox-admission.fork.ts).
+ * `ownHold` is a run that already holds its reservation: its own hold fills the budget, so only a block refuses it.
+ */
+export async function evaluateRunStartAdmissionInTransaction(tx: Db, publications: ActivityPublication[], input: {
+  companyId: string; agentId: string; runId: string; projectId: string | null; ownHold?: boolean;
+  lockedAgent: { status: string; lifecycleState: string } | undefined;
+}): Promise<{ admissionBlockReason: string } | { admissionBlockReason: null; amount: bigint }> {
+  const { companyId, agentId, runId, projectId, lockedAgent } = input;
+  const { block, policies, observations } = await budgetServiceInTransaction(tx, publications).evaluateAdmission(companyId, agentId, { projectId, runId });
+  if (block) return { admissionBlockReason: block.reason };
+  // A budget release can start asynchronous resume hooks. Capacity alone
+  // does not authorize dispatch before that lifecycle operation is ready.
+  if (!lockedAgent || lockedAgent.lifecycleState !== "ready" || ["paused", "terminated", "pending_approval"].includes(lockedAgent.status))
+    return { admissionBlockReason: "Agent is paused or its lifecycle is not ready for new work" };
+  const amount = policies.reduce((max, policy) => { const next = centsToUnits(policy.reservationCents); return next > max ? next : max; }, 0n);
+  if (input.ownHold) return { admissionBlockReason: null, amount };
+  for (const [index, policy] of policies.entries()) {
+    const observed = observations[index];
+    // Even zero-estimate runs cannot enter a scope whose available capacity
+    // is completely reserved. Outstanding reservations carry across months.
+    const committed = centsToUnits(observed.ledgerCents) + centsToUnits(observed.effectiveHeldCents);
+    const limit = centsToUnits(policy.amount);
+    if (committed >= limit || committed + amount > limit) return { admissionBlockReason: "Available budget is reserved by unfinished runs" };
+  }
+  return { admissionBlockReason: null, amount };
+}
+
 /** Reserve before dispatch, under the same company lock as charges and policy
  * changes. Estimates constrain admission; they cannot cap a provider's bill.
  * A reservation survives timeouts and restarts until accounting proves closure.
@@ -212,21 +241,11 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
       throw conflict("Provider dispatch has already reserved this run");
     }
     if (stopRecovery) throw conflict("Native Stop recovery requires the original held reservation");
-    const { block, policies, observations } = await budgetServiceInTransaction(tx, publications).evaluateAdmission(companyId, run.agentId, { projectId, runId });
-    if (block) return { admissionBlockReason: block.reason };
-    // A budget release can start asynchronous resume hooks. Capacity alone
-    // does not authorize dispatch before that lifecycle operation is ready.
-    if (!lockedAgent || lockedAgent.lifecycleState !== "ready" || ["paused", "terminated", "pending_approval"].includes(lockedAgent.status))
-      return { admissionBlockReason: "Agent is paused or its lifecycle is not ready for new work" };
-    const amount = policies.reduce((max, policy) => { const next = centsToUnits(policy.reservationCents); return next > max ? next : max; }, 0n);
-    for (const [index, policy] of policies.entries()) {
-      const observed = observations[index];
-      // Even zero-estimate runs cannot enter a scope whose available capacity
-      // is completely reserved. Outstanding reservations carry across months.
-      const committed = centsToUnits(observed.ledgerCents) + centsToUnits(observed.effectiveHeldCents);
-      const limit = centsToUnits(policy.amount);
-      if (committed >= limit || committed + amount > limit) return { admissionBlockReason: "Available budget is reserved by unfinished runs" };
-    }
+    // Fork: the check itself moved, unchanged, to evaluateRunStartAdmissionInTransaction above.
+    const admission = await evaluateRunStartAdmissionInTransaction(tx, publications,
+      { companyId, agentId: run.agentId, runId, projectId, lockedAgent });
+    if (admission.admissionBlockReason !== null) return { admissionBlockReason: admission.admissionBlockReason };
+    const { amount } = admission;
     // A zero-valued row also fences duplicate dispatch when estimates are off.
     const [reservation] = await tx.insert(budgetReservations).values({ companyId, runId, agentId: run.agentId, projectId,
       amountCents: unitsToCents(amount), providerStartedAt: new Date() }).returning();

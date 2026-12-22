@@ -4,12 +4,15 @@ import type { Db } from "@paperclipai/db";
 import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
+import { persistActivity } from "./activity-log.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
+// Fork: the kept sandbox of an owner that ended without a result is stopped, not left running.
+import { prepareKeptReplacedSandboxStop } from "./sandbox-stop-and-retain.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -164,6 +167,8 @@ export async function reusableSandboxReplacementPlan(input: {
   providerCannotStart?: boolean;
   /** The predecessor whose warm owner could not be retired on this sandbox (its replace-before-reuse marker). */
   unretiredOwnerRunId?: string | null;
+  /** Called with the proof that authorized keeping the unretired owner's sandbox. */
+  onKeepDecision?: (cause: "committed" | "terminal_failure") => void;
 }): Promise<ReusableSandboxReplacementPlan | null> {
   const { db, lease } = input;
   if (!lease.providerLeaseId || !await reusableSandboxLeaseIsIdle(input)) return null;
@@ -204,7 +209,18 @@ export async function reusableSandboxReplacementPlan(input: {
     // backup can never appear and every attempt resumed this sandbox into the same failure (#22613). When that owner's
     // result is committed, its last turn is saved; the sandbox is KEPT (never destroyed, so its Runner state stays for
     // collection) and the run starts on a fresh one restored from the committed workspace snapshot.
-    if (input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) return "keep";
+    if (input.unretiredOwnerRunId) {
+      if (await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) {
+        input.onKeepDecision?.("committed");
+        return "keep";
+      }
+      // A terminal_failure finalization has no committed result to lose: the owner's box is kept for custody and the
+      // run starts fresh from the committed snapshot. Without that proof the sandbox is preserved as before.
+      if (await terminalFailureNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) {
+        input.onKeepDecision?.("terminal_failure");
+        return "keep";
+      }
+    }
     return null;
   }
 
@@ -216,6 +232,13 @@ async function committedNativeOwner(db: Db, companyId: string, runId: string): P
     eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
     eq(nativeRunFinalizations.phase, "committed"), sql`${nativeRunFinalizations.resultId} is not null`,
     sql`${nativeRunFinalizations.leaseOwner} is null`)).limit(1);
+  return Boolean(row);
+}
+
+async function terminalFailureNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
+  const [row] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
+    eq(nativeRunFinalizations.phase, "terminal_failure"), sql`${nativeRunFinalizations.resultId} is null`)).limit(1);
   return Boolean(row);
 }
 
@@ -268,27 +291,62 @@ export async function keepReplacedReusableSandboxLease(input: {
   companyId: string;
   heartbeatRunId: string;
   replacementLeaseId: string;
+  /** For a kept terminal_failure owner, record who owns the kept box and which predecessor ended.
+   * Fork: this keep is also bounded. A box still running for reuse gets its stop in the same write as the marker, and
+   * the marker names the owner, so the box ends as any other released one (`keptUnretiredOwnerRunId`). */
+  keepActivity?: { predecessorRunId: string } | null;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
   const now = new Date();
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(),
+    // Fork: names the owner that ended without a result.
+    ...(input.keepActivity ? { unretiredOwnerRunId: input.keepActivity.predecessorRunId } : {}),
   } };
-  const [kept] = await db.update(environmentLeases).set({
-    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(marker)}::jsonb`,
-    updatedAt: now,
-  }).where(and(
-    eq(environmentLeases.id, lease.id),
-    eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
-    inArray(environmentLeases.status, ["released", "retained"]),
-    sql`NOT EXISTS (
-      SELECT 1 FROM ${heartbeatRuns}
-      WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
-        AND ${heartbeatRuns.id} <> ${input.heartbeatRunId}
-        AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
-    )`,
-  )).returning({ id: environmentLeases.id });
-  return Boolean(kept);
+  // Fork: shared by the marker write and the stop; no live run may hold the box.
+  const noLiveHolder = sql`NOT EXISTS (
+        SELECT 1 FROM ${heartbeatRuns}
+        WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
+          AND ${heartbeatRuns.id} <> ${input.heartbeatRunId}
+          AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
+      )`;
+  // Fork: `select` too, to read the row as it is now: the lease was read before the fresh sandbox was created.
+  const write = async (runner: Pick<Db, "update" | "insert" | "select">) => {
+    const [current] = input.keepActivity ? await runner.select().from(environmentLeases).where(and(
+      eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId!))).for("update") : [];
+    const stopping = current ? await prepareKeptReplacedSandboxStop(runner as unknown as Db, current, marker, noLiveHolder) : null;
+    const [kept] = stopping ? [stopping] : await runner.update(environmentLeases).set({
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(marker)}::jsonb`,
+      updatedAt: now,
+    }).where(and(
+      eq(environmentLeases.id, lease.id),
+      eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),
+      // Fork: a stop that began while the fresh sandbox was created must not make the box reusable again.
+      inArray(environmentLeases.status, input.keepActivity ? ["released", "retained", "pending_cleanup"] : ["released", "retained"]),
+      noLiveHolder,
+    )).returning({ id: environmentLeases.id });
+    if (!kept) return false;
+    if (input.keepActivity) {
+      await persistActivity(runner as unknown as Db, {
+        companyId: input.companyId,
+        actorType: "system",
+        actorId: "environment-runtime",
+        action: "environment.lease_replacement_kept",
+        entityType: "environment_lease",
+        entityId: lease.id,
+        runId: input.heartbeatRunId,
+        issueId: lease.issueId,
+        details: {
+          providerLeaseId: lease.providerLeaseId,
+          predecessorRunId: input.keepActivity.predecessorRunId,
+          replacementLeaseId: input.replacementLeaseId,
+        },
+      });
+    }
+    return true;
+  };
+  return input.keepActivity ? await db.transaction(write) : await write(db);
 }
