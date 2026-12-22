@@ -1,8 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, controllerInstances, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns,
-  issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
+import { agents, companies, controllerInstances, createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots,
+  heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
@@ -11,7 +14,9 @@ import { LEASE_RELEASE_DEFERRAL_KEY, type LeaseReleaseDeferral } from "./environ
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { environmentService } from "./environments.js";
 import { heartbeatService } from "./heartbeat.js";
+import { createNativeHarnessBackupStamp, verifyNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
 import { recordWarmSessionOwnerClosed } from "./native-runtime/native-restart-recovery.js";
+import { REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA } from "./native-runtime/predecessor-retirement.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "./recovery/ownership-invariant-report.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { releaseBoxHeldForOwner } from "./unsaved-session-box.fork.js";
@@ -140,49 +145,103 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
       expect((await row(held)).status).toBe("expired");
     }, 60_000);
 
-  // The provider is an outside service: a small stand-in that hands out and destroys sandboxes. No waiting run is needed here.
-  it("keeps it when the environment changed before the task's next start, until the session is saved", async () => {
-    const pluginId = randomUUID(), destroyed: string[] = [];
-    let made = 0;
-    await db.insert(plugins).values({ id: pluginId, pluginKey: "test.sandboxes", packageName: "@test/sandboxes", version: "1.0.0", apiVersion: 1,
-      categories: ["automation"], status: "ready", installOrder: 1, manifestJson: { id: "test.sandboxes", apiVersion: 1, version: "1.0.0",
-        displayName: "Test sandboxes", description: "Test sandboxes", author: "Test", categories: ["automation"],
+  /** The provider is an outside service: a small stand-in that hands out, resumes, stops and destroys sandboxes. */
+  async function outsideProvider(name: string) {
+    const pluginId = randomUUID(), destroyed: string[] = [], stopped: string[] = [], made: string[] = [];
+    await db.insert(plugins).values({ id: pluginId, pluginKey: `test.${name}`, packageName: `@test/${name}`, version: "1.0.0", apiVersion: 1,
+      categories: ["automation"], status: "ready", installOrder: 1, manifestJson: { id: `test.${name}`, apiVersion: 1, version: "1.0.0",
+        displayName: name, description: name, author: "Test", categories: ["automation"],
         capabilities: ["environment.drivers.register"], entrypoints: { worker: "dist/worker.js" },
-        environmentDrivers: [{ driverKey: "test-sandboxes", kind: "sandbox_provider", displayName: "Test sandboxes", supportsReusableLeases: true,
+        environmentDrivers: [{ driverKey: name, kind: "sandbox_provider", displayName: name, supportsReusableLeases: true,
           configSchema: { type: "object", properties: { image: { type: "string" }, reuseLease: { type: "boolean" } } } }] } } as typeof plugins.$inferInsert);
     const workers = {
       isRunning: (id: string) => id === pluginId,
-      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease"] }),
-      call: async (_id: string, method: string, params: { providerLeaseId?: string; config: { image: string } }) => {
-        if (method === "environmentAcquireLease") return { providerLeaseId: `box-${++made}`,
-          metadata: { provider: "test-sandboxes", image: params.config.image, reuseLease: true, remoteCwd: "/workspace" } };
-        if (method === "environmentDestroyLease") destroyed.push(params.providerLeaseId!);
+      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentStopLease", "environmentDestroyLease"] }),
+      call: async (_id: string, method: string, params: { providerLeaseId: string; config: { image: string } }) => {
+        const metadata = { provider: name, image: params.config.image, reuseLease: true, remoteCwd: "/workspace" };
+        if (method === "environmentAcquireLease") { made.push(`${name}-${made.length + 1}`); return { providerLeaseId: made.at(-1), metadata }; }
+        if (method === "environmentResumeLease") return { providerLeaseId: params.providerLeaseId, metadata };
+        if (method === "environmentStopLease") { stopped.push(params.providerLeaseId); return { providerLeaseId: params.providerLeaseId, state: "stopped" }; }
+        if (method === "environmentDestroyLease") { destroyed.push(params.providerLeaseId); return { providerLeaseId: params.providerLeaseId, state: "destroyed" }; }
         return undefined;
       },
     } as unknown as PluginWorkerManager;
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers }), environmentsOf = environmentService(db);
-    const [made1] = await db.insert(environments).values({ name: "Plugin sandboxes", driver: "sandbox", status: "active",
-      config: { provider: "test-sandboxes", image: "one", reuseLease: true } }).returning({ id: environments.id });
+    const [own] = await db.insert(environments).values({ name, driver: "sandbox", status: "active",
+      config: { provider: name, image: "one", reuseLease: true } }).returning({ id: environments.id });
     const issueId = randomUUID(), folder = await workspace();
-    await db.insert(issues).values({ id: issueId, companyId, title: "Changed environment", status: "in_progress", assigneeAgentId: agentId, executionWorkspaceId: folder });
-    const start = async (image: string) => {
-      await environmentsOf.update(made1!.id, { config: { provider: "test-sandboxes", image, reuseLease: true } });
-      const heartbeatRunId = await run(issueId, Date.now(), { status: "running", started: true });
-      const { lease: acquired } = await runtime.acquireRunLease({ companyId, environment: (await environmentsOf.getById(made1!.id))!, issueId, agentId,
-        heartbeatRunId, persistedExecutionWorkspace: { id: folder, mode: "isolated_workspace" }, adapterType: "paperclip_runner",
+    await db.insert(issues).values({ id: issueId, companyId, title: name, status: "in_progress", assigneeAgentId: agentId, executionWorkspaceId: folder });
+    /** One run of the task: it takes a sandbox and gives it back. */
+    const turn = async (input: { image?: string; started?: boolean; keepRunning?: boolean } = {}) => {
+      if (input.image) await environmentsOf.update(own!.id, { config: { provider: name, image: input.image, reuseLease: true } });
+      const runId = await run(issueId, Date.now(), { status: "running", started: input.started ?? true });
+      const { lease: acquired } = await runtime.acquireRunLease({ companyId, environment: (await environmentsOf.getById(own!.id))!, issueId, agentId,
+        heartbeatRunId: runId, persistedExecutionWorkspace: { id: folder, mode: "isolated_workspace" }, adapterType: "paperclip_runner",
         warmRunnerIdleTimeoutMs: 5 * MINUTE });
-      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, heartbeatRunId));
-      await runtime.releaseRunLeases(heartbeatRunId);
-      return acquired;
+      await db.update(heartbeatRuns).set({ status: input.started === false ? "cancelled" : "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await runtime.releaseRunLeases(runId, "released", undefined, input.keepRunning ? "keep_running" : undefined);
+      return { runId, id: acquired.id, box: acquired.providerLeaseId! };
     };
-    const first = await start("one");
-    expect((await start("two")).providerLeaseId).not.toBe(first.providerLeaseId);
-    expect(destroyed).toEqual([]);
+    return { runtime, environmentId: own!.id, issueId, folder, destroyed, stopped, turn };
+  }
+
+  // No waiting run is needed here.
+  it("keeps it when the environment changed before the task's next start, until the session is saved", async () => {
+    const task = await outsideProvider("changing");
+    const first = await task.turn();
+    expect((await task.turn({ image: "two" })).box).not.toBe(first.box);
+    expect(task.destroyed).toEqual([]);
     expect((await row(first.id)).status).toBe("released");
 
     await save(first.id);
-    await start("three");
-    expect(destroyed).toEqual([first.providerLeaseId]);
+    await task.turn({ image: "three" });
+    expect(task.destroyed).toEqual([first.box]);
+  }, 60_000);
+
+  it.each(["stopped", "still running"])("keeps it, stopped and out of reuse, when a new sandbox replaces it on an older save (%s)", async state => {
+    const stateDirectory = await mkdtemp(join(tmpdir(), "unsaved-session-box-")), before = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateDirectory;
+    try {
+      const task = await outsideProvider(`replaced-${state.replace(" ", "-")}`);
+      const owner = await task.turn(), waiter = await task.turn({ started: false, keepRunning: state === "still running" });
+      expect(waiter.box).toBe(owner.box);
+      // A whole, valid save of the session exists, from before the owner's last turn.
+      const scope = randomUUID(), completedAt = new Date(Date.now() - 30 * MINUTE).toISOString();
+      const root = join(stateDirectory, createHash("sha256").update(scope).digest("hex"), "failover-backups", "current");
+      await mkdir(join(root, "home"), { recursive: true });
+      await writeFile(join(root, "home", "session.jsonl"), "{}\n", { mode: 0o600 });
+      await chmod(join(root, "home", "session.jsonl"), 0o600);
+      const digest = createHash("sha256").update("file:session.jsonl:384:3\0").update("{}\n").digest("hex");
+      const manifestPath = join(root, "manifest.json"), identity = { normalizedSessionId: task.issueId, runnerInstanceId: "runner", completedAt };
+      await writeFile(manifestPath, JSON.stringify({ schema: "paperclip.native-harness-backup.v1", ...identity, sourceProviderLeaseId: owner.box,
+        directories: [{ name: "home", sha256: `sha256:${digest}`, bytes: 3 }] }));
+      const nativeHarnessBackup = createNativeHarnessBackupStamp({ manifestPath, sessionScopeId: scope, authorizedProviderLeaseId: owner.box, ...identity });
+      expect(verifyNativeHarnessBackupStamp(nativeHarnessBackup, owner.box)).toBe(true);
+      // The task's files are saved, and the waiting run asked for a new sandbox because the owner could not be retired.
+      const snapshotId = randomUUID();
+      await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: task.folder, sourceOperationId: randomUUID(),
+        generation: 1, epoch: 1, status: "committed" });
+      await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId,
+        source: { kind: "empty" }, writerRunId: null, dirty: false, location: null } } }).where(eq(executionWorkspaces.id, task.folder));
+      await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ nativeHarnessBackup,
+        [REPLACE_BEFORE_REUSE_KEY]: { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: waiter.runId, predecessorRunId: owner.runId,
+          recordedAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, waiter.id));
+
+      const next = await task.turn();
+      expect(next.box).not.toBe(owner.box);
+      for (let pass = 0; pass < 2; pass++) {
+        await heartbeatService(db, { environmentRuntime: task.runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
+      }
+      expect(task.destroyed).toEqual([]);
+      expect(task.stopped).toEqual(state === "still running" ? [owner.box] : []);
+      expect((await row(waiter.id)).status).toBe("released");
+      expect((await task.turn()).box).toBe(next.box);
+      await task.runtime.destroyReusableSandboxLeases({ companyId, issueId: task.issueId, failureReason: "issue_terminal" });
+      expect(task.destroyed).not.toContain(owner.box);
+    } finally {
+      if (before === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR; else process.env.PAPERCLIP_RUNNER_STATE_DIR = before;
+      await rm(stateDirectory, { recursive: true, force: true });
+    }
   }, 60_000);
 
   describe("while the session is still warm on another live controller", () => {

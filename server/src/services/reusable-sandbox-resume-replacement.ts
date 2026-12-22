@@ -10,6 +10,8 @@ import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-er
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
+import { prepareOwedWarmSandboxStop } from "./sandbox-stop-and-retain.js";
+import { unsavedSessionRunOnBox } from "./unsaved-session-box.fork.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -208,7 +210,8 @@ export async function reusableSandboxReplacementPlan(input: {
     return null;
   }
 
-  return "retire";
+  // The verified backup can be older than the last turn. The sandbox is then the only copy of that turn: keep it, out of reuse.
+  return await unsavedSessionRunOnBox(db, lease) ? "keep" : "retire";
 }
 
 async function committedNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
@@ -289,6 +292,8 @@ export async function keepReplacedReusableSandboxLease(input: {
         AND ${heartbeatRuns.id} <> ${input.heartbeatRunId}
         AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
     )`,
-  )).returning({ id: environmentLeases.id });
+  )).returning();
+  // The warm expiry skips a kept sandbox, so nothing else would ever stop one that still runs.
+  if (kept?.status === "retained") await prepareOwedWarmSandboxStop(db, kept);
   return Boolean(kept);
 }
