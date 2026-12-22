@@ -22,6 +22,7 @@ import {
   withoutRecoveryTextForSupportSession,
 } from "../services/cloud-support-session.js";
 import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-access/connections/google-content-retention.js";
+import { RESULT_TEXT_NOT_KEPT_INSTRUCTIONS, RESULT_TEXT_NOT_KEPT_SUMMARY } from "../services/tool-content-guards.js";
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
@@ -428,7 +429,7 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
-import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -2250,6 +2251,45 @@ function actorMatchesExecutionParticipant(
     : participant.userId === actor.actorId;
 }
 
+// The writes to an agent's own work that the per-run cap leaves uncounted. These
+// are allowlists on purpose: a write not named here counts, so a new field or
+// flag that can reach someone else is counted until someone decides it is free.
+const UNCOUNTED_OWN_WORK_PATCH_FIELDS: ReadonlySet<string> = new Set([
+  "title", "description", "priority",
+  "comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds",
+]);
+const UNCOUNTED_OWN_WORK_COMMENT_FIELDS: ReadonlySet<string> = new Set([
+  "body", "clientRequestId", "attachmentIds", "kvLabels", "schemaBlocks", "authorType", "presentation", "metadata",
+  "literalBody", "bodyFormat",
+]);
+
+function sendsOnlyFields(body: Record<string, unknown>, allowed: ReadonlySet<string>) {
+  return Object.keys(body).every((key) => body[key] === undefined || allowed.has(key));
+}
+
+/**
+ * Whether a PATCH is a plain edit or note that cannot move the task. While a
+ * review is under way the policy transition may reassign the task on any PATCH
+ * (it repairs a drifted stage), so no PATCH is plain then.
+ */
+function isPlainOwnWorkPatch(body: Record<string, unknown>, issue: { executionState?: unknown }) {
+  const state = parseIssueExecutionState(issue.executionState);
+  return !state?.currentStageId && !state?.returnAssignee && sendsOnlyFields(body, UNCOUNTED_OWN_WORK_PATCH_FIELDS);
+}
+
+/** Whether this comment is the active participant's approval, which the comment route applies as a stage decision. */
+function commentApprovesReviewStage(
+  issue: { status: string; executionState?: unknown },
+  actor: { actorType: "user" | "agent"; actorId: string },
+  body: string,
+) {
+  const state = parseIssueExecutionState(issue.executionState);
+  return issue.status === "in_review" &&
+    state?.status === "pending" &&
+    actorMatchesExecutionParticipant(actor, state.currentParticipant ?? null) &&
+    isApprovalReviewComment(body);
+}
+
 // Negation/rejection markers that invalidate an otherwise approval-looking heading.
 // Match common phrasings ("NOT APPROVED", "Do not approve", "Not approving", "Changes requested",
 // "Rejected", "Denied", "Blocked") so a reviewer comment intending to reject cannot auto-complete
@@ -2537,7 +2577,8 @@ function readToolActionContinuationContext(interaction: {
       decision: "accepted",
       executionStatus,
       ...(resultSummary ? { resultSummary } : {}),
-      instructions: `the approved ${toolName} action already ran — do not call the tool again; continue with this result.`,
+      instructions: resultSummary === RESULT_TEXT_NOT_KEPT_SUMMARY ? RESULT_TEXT_NOT_KEPT_INSTRUCTIONS
+        : `the approved ${toolName} action already ran — do not call the tool again; continue with this result.`,
     };
   }
 
@@ -4350,6 +4391,7 @@ export function issueRoutes(
     res: Response,
     issue: { id: string; identifier?: string | null; companyId: string },
     kind: CrossIssueInfluenceKind,
+    options: { withComment?: boolean; exemptOwnWork?: boolean } = {},
   ) {
     if (req.actor.type !== "agent") return true;
     if (!req.actor.agentId || !req.actor.runId)
@@ -4365,6 +4407,7 @@ export function issueRoutes(
       targetIssueId: issue.id,
       targetIssueIdentifier: issue.identifier ?? null,
       kind,
+      ...options,
     });
     if (!decision || decision.allowed) return true;
 
@@ -17123,11 +17166,13 @@ export function issueRoutes(
           actorType: actor.actorType,
           actorId: actor.actorId,
         });
-      const claudeCodeBlocksCommentWake = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
-        Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides));
+      // Fork: an agent's note cannot reopen a task awaiting a person's policy decision.
+      const commentWakeBlocked = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
+        (Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides)) ||
+          (actor.actorType === "agent" && await policyRefusalBlocksAgentComment(db, existing)));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
-        !claudeCodeBlocksCommentWake &&
+        !commentWakeBlocked &&
         !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
           (!!commentBody &&
@@ -17175,23 +17220,21 @@ export function issueRoutes(
           reviewRequest !== undefined ||
           hiddenAtRaw !== undefined);
 
+      // One PATCH is one act: an update that also carries a comment spends one
+      // slot, recorded on the update. On the agent's own work a plain edit or
+      // note is free; any other PATCH can reach someone else and counts.
+      const crossIssueKind = isAgentWorkUpdate ? "update" : commentBody ? "comment" : null;
       if (
-        isAgentWorkUpdate &&
+        crossIssueKind &&
         !(await assertCrossIssueInfluenceWithinRunCap(
           req,
           res,
           existing,
-          "update",
-        ))
-      )
-        return;
-      if (
-        commentBody &&
-        !(await assertCrossIssueInfluenceWithinRunCap(
-          req,
-          res,
-          existing,
-          "comment",
+          crossIssueKind,
+          {
+            withComment: crossIssueKind === "update" && Boolean(commentBody),
+            exemptOwnWork: isPlainOwnWorkPatch(req.body, existing),
+          },
         ))
       )
         return;
@@ -19274,7 +19317,7 @@ export function issueRoutes(
             assigneeId &&
             !assigneeChanged &&
             !goalCommentSteered &&
-            !claudeCodeBlocksCommentWake &&
+            !commentWakeBlocked &&
             shouldWakeAssigneeForComment &&
             !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
@@ -22905,16 +22948,18 @@ export function issueRoutes(
           actorType: actor.actorType,
           actorId: actor.actorId,
         });
-      const [claudeCodeRetryBlock, executionBlocker] = isBlocked
+      // Fork: keep the comment, but not its request to restart a refused task.
+      const [claudeCodeRetryBlock, executionBlocker, policyRefused] = isBlocked
         ? await Promise.all([
             readTaskClaudeCodeRetryBlock(db, issue),
             getExecutionBlocker(db, issue.companyId, issue.id),
+            actor.actorType === "agent" && policyRefusalBlocksAgentComment(db, issue),
           ])
-        : [null, null];
-      const claudeCodeBlocksCommentWake = Boolean(claudeCodeRetryBlock);
+        : [null, null, false];
+      const commentWakeBlocked = Boolean(claudeCodeRetryBlock) || policyRefused;
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
-        !claudeCodeBlocksCommentWake &&
+        !commentWakeBlocked &&
         !executionBlocker?.workspaceRepairRequired &&
         (explicitMoveToTodoRequested ||
           shouldImplicitlyMoveCommentedIssueToTodo({
@@ -22955,6 +23000,13 @@ export function issueRoutes(
           res,
           issue,
           "comment",
+          {
+            // A plain note on the agent's own work is free. An approval moves
+            // the task to the next participant, so it counts, before it commits.
+            exemptOwnWork:
+              sendsOnlyFields(req.body, UNCOUNTED_OWN_WORK_COMMENT_FIELDS) &&
+              !commentApprovesReviewStage(issue, actor, req.body.body),
+          },
         ))
       )
         return;
@@ -23139,14 +23191,11 @@ export function issueRoutes(
       const currentExecutionPolicy = normalizeIssueExecutionPolicy(
         currentIssue.executionPolicy ?? null,
       );
-      const shouldAutoApproveReviewComment =
-        currentIssue.status === "in_review" &&
-        currentExecutionState?.status === "pending" &&
-        actorMatchesExecutionParticipant(
-          actor,
-          currentExecutionState.currentParticipant ?? null,
-        ) &&
-        isApprovalReviewComment(req.body.body);
+      const shouldAutoApproveReviewComment = commentApprovesReviewStage(
+        currentIssue,
+        actor,
+        req.body.body,
+      );
 
       // Persist the comment and the auto-approval state transition atomically when both apply.
       // Without a single transaction, a 422 (or any error) thrown by the status update after the
@@ -23489,7 +23538,7 @@ export function issueRoutes(
       let lostReviewPathRef: string | null = null;
       const inHandAssigneeIdForWake = currentIssue.assigneeAgentId;
       const prefetchedWakeHeldByWorkspacePromise =
-        inHandAssigneeIdForWake && !claudeCodeBlocksCommentWake
+        inHandAssigneeIdForWake && !commentWakeBlocked
           ? agentWakeHeldByWorkspace(db, {
               actorType: actor.actorType,
               companyId: currentIssue.companyId,
@@ -23672,7 +23721,7 @@ export function issueRoutes(
             );
             return null;
           }),
-          inHandAssigneeId && !goalCommentSteered && !claudeCodeBlocksCommentWake
+          inHandAssigneeId && !goalCommentSteered && !commentWakeBlocked
             ? inHandAssigneeId === inHandAssigneeIdForWake
               ? prefetchedWakeHeldByWorkspacePromise
               : agentWakeHeldByWorkspace(db, {
@@ -23705,7 +23754,7 @@ export function issueRoutes(
         const wakeHeldByWorkspace =
           assigneeId &&
           !goalCommentSteered &&
-          !claudeCodeBlocksCommentWake &&
+          !commentWakeBlocked &&
           shouldWakeAssigneeForComment
             ? prefetchedWakeHeldByWorkspace !== undefined && assigneeId === inHandAssigneeId
               ? prefetchedWakeHeldByWorkspace
@@ -23722,7 +23771,7 @@ export function issueRoutes(
         if (
           assigneeId &&
           !goalCommentSteered &&
-          !claudeCodeBlocksCommentWake &&
+          !commentWakeBlocked &&
           shouldWakeAssigneeForComment &&
           !wakeHeldByWorkspace
         ) {

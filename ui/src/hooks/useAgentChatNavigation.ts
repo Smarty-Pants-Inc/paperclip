@@ -4,8 +4,10 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { agentChatsApi } from "@/api/agentChats";
+import { primaryAgentApi } from "@/api/primaryAgent";
 import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { issuesApi } from "@/api/issues";
+import { useQueryView } from "@/components/QueryView";
 import type { ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
@@ -17,7 +19,11 @@ import { agentRouteRef } from "@/lib/utils";
 import { useAgentChatEnabled } from "./useAgentChatEnabled";
 import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 
-export function useAgentChatNavigation() {
+/**
+ * `principalFilter`: also read which agents the instance operator marks as principals' agents (the sidebar's chat
+ * filter). A failed refresh keeps the last good list and shows no alert; only a failed first read reports `failed`.
+ */
+export function useAgentChatNavigation({ principalFilter = false }: { principalFilter?: boolean } = {}) {
   const { selectedCompanyId: companyId } = useCompany();
   const { enabled, loaded } = useAgentChatEnabled();
   const chatChromeReady = useChatInitialLoadSettled();
@@ -42,7 +48,17 @@ export function useAgentChatNavigation() {
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
-  return { companyId, userId, enabled, loaded, agents, chats, session };
+  const principals = useQuery({
+    queryKey: queryKeys.primaryAgent.principals(companyId ?? "__none__", userId ?? "__none__"),
+    queryFn: () => primaryAgentApi.listPrincipals(companyId!),
+    enabled: principalFilter && enabled && !!companyId && !!userId,
+    gcTime: 0,
+  });
+  const principalView = useQueryView(principals);
+  const chatFilter = principalFilter
+    ? { agentIds: principalView.data?.agentIds, failed: principalView.kind === "error" && principalView.data === undefined, retrying: principalView.isFetching, retry: principalView.retry }
+    : null;
+  return { companyId, userId, enabled, loaded, agents, chats, session, chatFilter };
 }
 
 /** Puts a resolved chat where the Chat pages read it, newest first in the list. */
