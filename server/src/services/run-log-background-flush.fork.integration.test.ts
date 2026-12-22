@@ -35,6 +35,7 @@ const environment = {
   PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true",
 };
 const companyId = randomUUID(), agentId = randomUUID();
+const primary = { companyId, agentId };
 let person: string;
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -111,7 +112,8 @@ const harnesses: Record<string, Shape[]> = {
   })]])),
 };
 
-async function startRun(options: { chat?: boolean } = {}) {
+async function startRun(options: { chat?: boolean; tenant?: { companyId: string; agentId: string } } = {}) {
+  const { companyId, agentId } = options.tenant ?? primary;
   const runId = randomUUID(), issueId = randomUUID();
   await db.insert(issues).values({ id: issueId, companyId, title: "Work", responsibleUserId: person, assigneeAgentId: agentId, status: "in_progress" });
   await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, scopeKind: "issue", status: "running", runtimeMode: "native",
@@ -186,16 +188,24 @@ const committedRows = (runId: string) => db.select({ seq: heartbeatRunEvents.sou
   .where(eq(heartbeatRunEvents.runId, runId)).orderBy(heartbeatRunEvents.seq);
 
 /** A page on the run's task, or an older client, which never names the runs it shows and receives them all. */
-async function openPage(runId: string, options: { older?: boolean } = {}) {
-  const socket = new WebSocket(`${apiUrl.replace("http:", "ws:")}/api/companies/${companyId}/events/ws`,
+async function openPage(runId: string, options: { older?: boolean; company?: string } = {}) {
+  const socket = new WebSocket(`${apiUrl.replace("http:", "ws:")}/api/companies/${options.company ?? companyId}/events/ws`,
     { headers: { origin: apiUrl, cookie } });
   onTestFinished(() => { socket.terminate(); });
   await once(socket, "open");
   const seen: Array<{ type: string; payload?: { runId?: string; seq?: number } }> = [];
   const waiting = new Set<() => void>();
   socket.on("message", data => { seen.push(JSON.parse(String(data)) as typeof seen[number]); for (const wake of [...waiting]) wake(); });
-  const until = <T>(find: () => T | undefined) => new Promise<T>(resolve => {
-    const check = () => { const found = find(); if (found !== undefined) { waiting.delete(check); resolve(found); } };
+  socket.on("close", () => { for (const wake of [...waiting]) wake(); });
+  const until = <T>(find: () => T | undefined) => new Promise<T>((resolve, reject) => {
+    const check = () => {
+      const found = find();
+      if (found !== undefined) { waiting.delete(check); resolve(found); }
+      else if (socket.readyState === WebSocket.CLOSED) {
+        waiting.delete(check);
+        reject(new Error("the live socket closed before delivery"));
+      }
+    };
     waiting.add(check);
     check();
   });
@@ -232,7 +242,6 @@ async function measure(backgroundMs?: number) {
   return { writes: objects.writes(run.runId), requests: objects.requests(run.runId),
     gaps: open.slice(1).map((publication, index) => publication.at - open[index]!.at) };
 }
-let unset: Awaited<ReturnType<typeof measure>>;
 
 /** 900 KB of output as fast as it goes, less than the 1 MiB at which every run writes at once: how many store writes. */
 async function burst(backgroundMs?: number) {
@@ -244,9 +253,8 @@ async function burst(backgroundMs?: number) {
   expect((await readLog(run.runId)).events.map(event => event.sourceSeq)).toEqual(Array.from({ length: 30 }, (_, index) => index + 1));
   return objects.writes(run.runId);
 }
-let unsetBurst: number;
 
-/** Two bursts, the second while the store is still busy with a write of the first: how many writes of the log. */
+/** Two bursts, the second while the store is still busy with the first: count every object, not just heads. */
 async function overlap(backgroundMs?: number) {
   const run = await startRun();
   objects.slowDown(run.runId, 125);
@@ -264,9 +272,8 @@ async function overlap(backgroundMs?: number) {
   await at(4_000);
   await controller.finish();
   expect((await readLog(run.runId)).events.map(event => event.sourceSeq)).toEqual(Array.from({ length: 39 }, (_, index) => index + 1));
-  return objects.publications(run.runId).filter(publication => !publication.closed).length;
+  return objects.writes(run.runId);
 }
-let unsetOverlap: number;
 
 describe("without the setting", () => {
   withApiServer();
@@ -283,9 +290,7 @@ describe("without the setting", () => {
     await Promise.all([page, older].map(client => client.until(() => client.logPieces()[0])));
     await readLog(run.runId);
     await controller.finish();
-    unset = await measure();
-    unsetBurst = await burst();
-    unsetOverlap = await overlap();
+    const unset = await measure();
     expect(Math.min(...unset.gaps)).toBeLessThan(2 * SHORT_MS);
     expect(topics).toContain("live-events");
     expect(topics.filter(topic => topic === "run-log-watch")).toEqual([]);
@@ -296,6 +301,116 @@ describe("without the setting", () => {
 // as good as a signal that is late or lost, for any length of time.
 describe("without the setting on the process that holds the page", () => {
   withApiServer();
+
+  // A marker on the same company socket, published after the controllers have exited, fences their last batch.
+  // No timer can tell us how many of the pieces were really delivered.
+  async function atExit(count: number, backgroundMs?: number) {
+    const runs = await Promise.all(Array.from({ length: count }, () => startRun()));
+    const marker = await startRun();
+    const fence = await marker.controller();
+    const page = await openPage(runs[0]!.runId, { older: true });
+    const controllers = await Promise.all(runs.map(run => run.controller({ backgroundMs })));
+    for (let piece = 0; piece < 30; piece++) {
+      await Promise.all(controllers.map(controller => controller.emit(text("y".repeat(7_600)))));
+    }
+    for (const run of runs) expect(objects.publications(run.runId)).toEqual([]);
+    await Promise.all(controllers.map(controller => controller.finish()));
+    await fence.emit(text("after"));
+    await fence.finish();
+    await page.until(() => page.logPieces(marker.runId)[0]);
+    const counts = [];
+    for (const run of runs) {
+      const saved = (await readLog(run.runId)).events.map(event => event.sourceSeq);
+      const live = page.logPieces(run.runId).map(piece => piece.payload!.seq);
+      expect(saved).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+      counts.push(live.length);
+      expect.soft(live).toEqual(saved);
+    }
+    console.info("pieces at controller exit", { backgroundMs, counts });
+  }
+
+  it("drains thirty pieces before controller exit", async () => {
+    await atExit(1);
+    await atExit(1, LONG_MS);
+  }, 120_000);
+
+  it("drains full logs when several runs end together", async () => {
+    await atExit(6, LONG_MS);
+  }, 120_000);
+
+  it("does not put another company behind a large backlog", async () => {
+    const tenant = { companyId: randomUUID(), agentId: randomUUID() };
+    await db.insert(companies).values({ id: tenant.companyId, name: "Other", issuePrefix: "OTH" });
+    await db.insert(agents).values({ id: tenant.agentId, companyId: tenant.companyId, name: "Worker", adapterType: "paperclip_runner" });
+    await db.insert(companyMemberships).values({ companyId: tenant.companyId, principalType: "user", principalId: person, status: "active", membershipRole: "owner" });
+    const busy = await startRun(), other = await startRun({ tenant });
+    const a = await openPage(busy.runId, { older: true });
+    const b = await openPage(other.runId, { older: true, company: tenant.companyId });
+    // Read the order off the wire: callbacks on two different sockets can themselves race.
+    const listener = createDb(database.connectionString, { maxConnections: 1 });
+    onTestFinished(() => listener.$client.end({ timeout: 0 }));
+    const order: string[] = [];
+    await listener.$client.listen(DATABASE_WORK_CHANNEL, raw => {
+      const notice = JSON.parse(raw) as { topic: string; hints?: string[] };
+      if (notice.topic !== "live-events") return;
+      for (const packet of notice.hints ?? []) {
+        // A split event has its type and run id together in its first fragment.
+        for (const entry of JSON.parse(packet)[5]) {
+          const data = entry[0] === "s" ? entry[3] : JSON.stringify(entry);
+          if (!data.includes("heartbeat.run.log")) continue;
+          if (data.includes(busy.runId)) order.push("busy");
+          if (data.includes(other.runId)) order.push("other");
+        }
+      }
+    });
+    const controller = await busy.controller({ backgroundMs: LONG_MS, others: [other.binding] });
+    for (let i = 0; i < 90; i++) await controller.emit(text("a".repeat(7_600)));
+    await controller.tell({ do: "event", event: other.event(text("b")) });
+    // Let the larger write commit first. Both are released by the same shutdown.
+    objects.slowDown(other.runId, 30);
+    await controller.tell({ do: "server-shutdown" });
+    await b.until(() => b.logPieces()[0]);
+    await a.until(() => a.logPieces()[89]);
+    await controller.finish();
+    expect(a.logPieces(other.runId)).toEqual([]);
+    expect(b.logPieces(busy.runId)).toEqual([]);
+    expect(b.logPieces().map(piece => piece.payload!.seq)).toEqual([1]);
+    expect(a.logPieces().map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 90 }, (_, i) => i + 1));
+    expect(order.filter(label => label === "busy")).toHaveLength(90);
+    expect(order.indexOf("other")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("other")).toBeLessThan(90);
+  }, 120_000);
+
+  it("stores no extra objects across segment boundaries", async () => {
+    // Each publication of a diagnostic on a separate run marks a short interval. The first
+    // part fits the longer wait; the next part can carry it across a segment boundary.
+    const clock = await startRun(), ticker = await clock.controller();
+    let ticks = 0;
+    async function play(parts: number[], backgroundMs?: number) {
+      const run = await startRun();
+      const controller = await run.controller({ backgroundMs });
+      let sent = 0;
+      for (const count of parts) {
+        if (sent) {
+          await ticker.tell({ do: "line", text: "tick\n" });
+          ticks++;
+          await objects.published(clock.runId, p => p === objects.publications(clock.runId)[ticks - 1]);
+        }
+        await Promise.all(Array.from({ length: count }, () => controller.emit(text("z".repeat(30_000)))));
+        sent += count;
+      }
+      await controller.finish();
+      expect((await readLog(run.runId)).events).toHaveLength(sent);
+      return objects.writes(run.runId);
+    }
+    for (const parts of [[7, 24], [7, 30], [7, 30, 30], [7, 30, 30, 30, 13]]) {
+      const off = await play(parts);
+      const on = await play(parts, LONG_MS);
+      console.info("segment boundary", { parts, off, on });
+      expect.soft(on).toBeLessThanOrEqual(off);
+    }
+    await ticker.finish();
+  }, 180_000);
 
   it("sends every piece live, in order, also to an older client that the controller never hears of", async () => {
     const run = await startRun();
@@ -324,6 +439,7 @@ describe("the log of a run that nobody watches", () => {
   withApiServer(LONG_MS);
 
   it("reaches the store at the longer interval, with fewer writes and the same bytes", async () => {
+    const unset = await measure();
     const background = await measure(6_000);
     console.info("12 s of output at 10 pieces a second:", JSON.stringify({ unset, background }));
     expect(background.writes * 3).toBeLessThan(unset.writes);
@@ -384,8 +500,8 @@ describe("the log of a run that nobody watches", () => {
   }, 120_000);
 
   it("never costs a fast stream more writes", async () => {
-    // One write of the log is four objects.
-    expect(await burst(LONG_MS)).toBeLessThan(unsetBurst + 4);
+    const unsetBurst = await burst(), unsetOverlap = await overlap();
+    expect(await burst(LONG_MS)).toBeLessThanOrEqual(unsetBurst);
     expect(await overlap(LONG_MS)).toBeLessThanOrEqual(unsetOverlap);
   }, 120_000);
 
