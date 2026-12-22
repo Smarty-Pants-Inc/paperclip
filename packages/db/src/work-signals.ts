@@ -84,6 +84,18 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
     publishDatabaseWorkSettled(connection, topic, hint);
     return;
   }
+  registerIntent(context.scope, state, topic, hint);
+  if (!state.xid) {
+    state.xid = (connection as Connection).execute(sql`select pg_current_xact_id()::text as xid`)
+      .then((rows: { xid: string }[]) => rows[0]!.xid);
+  }
+  // Keep a failed acquisition distinguishable from an uncertain queue write.
+  try { await state.xid; }
+  catch (error) { state.xid = undefined; throw error; }
+  if (notifies(context.scope, topic)) notifyAtCommit(context, topic, hint);
+}
+
+function registerIntent(scope: Scope, state: Transaction, topic: string, hint?: string) {
   state.topics.add(topic);
   // Broad invalidation dominates scoped hints, regardless of their order or
   // nested savepoint. Settlement and uncertain-outcome reconciliation use the
@@ -96,16 +108,33 @@ export async function signalDatabaseWork(connection: object, topic: string, hint
     if (!hints) state.hints.set(topic, hints = new Set());
     hints.add(hint);
   }
-  context.scope.transactions.add(state);
-  publish(context.scope, topic, "intent", state.hints.get(topic));
-  if (!state.xid) {
-    state.xid = (connection as Connection).execute(sql`select pg_current_xact_id()::text as xid`)
-      .then((rows: { xid: string }[]) => rows[0]!.xid);
+  scope.transactions.add(state);
+  publish(scope, topic, "intent", state.hints.get(topic));
+}
+
+/** For hints about existing work, not queue inserts. The caller must include the
+ * payloads in the guarded write itself. One implicit transaction has no prior
+ * XID to reconcile; even an uncertain reply invalidates local readers. */
+export async function withDatabaseWorkStatement<T>(
+  owner: object, hints: readonly (readonly [string, string])[],
+  execute: (payloads: string[]) => Promise<T>,
+): Promise<T> {
+  const context = contexts.get(owner);
+  if (!context) return execute([]);
+  if (context.transaction) throw new Error("Expected an autocommit work statement");
+  const { scope } = context;
+  const state: Transaction = { topics: new Set(), hints: new Map(), unscoped: new Set(), uncertain: false };
+  const pending = new Map<string, PendingNotification>();
+  try {
+    for (const [topic, hint] of hints) {
+      if (!scope.commitBoundProducer) registerIntent(scope, state, topic, hint);
+      if (notifies(scope, topic)) notifyAtCommit({ scope, pending }, topic, hint);
+    }
+    return await execute(notificationPayloads(scope, pending));
+  } finally {
+    scope.transactions.delete(state);
+    for (const [topic, hint] of hints) publish(scope, topic, "settled", new Set([hint]));
   }
-  // Keep a failed acquisition distinguishable from an uncertain queue write.
-  try { await state.xid; }
-  catch (error) { state.xid = undefined; throw error; }
-  if (notifies(context.scope, topic)) notifyAtCommit(context, topic, hint);
 }
 
 export function useCommitBoundDatabaseWorkSignals(owner: object): void {
@@ -168,11 +197,15 @@ function mergeNotification(scope: Scope, pending: Map<string, PendingNotificatio
   else for (const hint of notification.hints) existing.hints.add(hint);
 }
 
-async function flushNotifications(connection: Connection, scope: Scope, pending: Map<string, PendingNotification>): Promise<void> {
-  if (pending.size === 0) return;
-  const payloads = [...pending].flatMap(([topic, { hints, unscoped, batch }]) =>
+function notificationPayloads(scope: Scope, pending: Map<string, PendingNotification>) {
+  return [...pending].flatMap(([topic, { hints, unscoped, batch }]) =>
     unscoped || hints.size === 0 ? [notification(scope, topic)]
       : batch ? batch.chunks.map(chunk => hintedNotification(scope, topic, chunk)) : hintedNotifications(scope, topic, hints));
+}
+
+async function flushNotifications(connection: Connection, scope: Scope, pending: Map<string, PendingNotification>): Promise<void> {
+  if (pending.size === 0) return;
+  const payloads = notificationPayloads(scope, pending);
   await connection.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, payload)
     from jsonb_array_elements_text(${JSON.stringify(payloads)}::jsonb) as notification(payload)`);
 }

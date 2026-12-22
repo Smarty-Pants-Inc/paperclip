@@ -32,6 +32,7 @@
   "server/src/services/native-runtime/remote-runner-monitor-reconnect.fork.integration.test.ts",
   "server/src/services/native-runtime/native-codex-runner.fork-streamed-text.integration.test.ts",
   "server/src/services/native-runtime/streamed-text.fork-restart.integration.test.ts",
+  "server/src/services/native-runtime/native-runner-restart-checkpoint-cost.fork.integration.test.ts",
   "server/src/services/native-runtime/warm-close-admission.fork.integration.test.ts",
   "server/src/services/native-runtime/sandbox-runner-boot-proof.fork.integration.test.ts",
   "server/src/services/native-runtime/native-adopted-runner-exit-continuation.pi.fork.integration.test.ts",

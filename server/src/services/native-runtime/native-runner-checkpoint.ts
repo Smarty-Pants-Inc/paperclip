@@ -1,6 +1,7 @@
 import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
-import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
+import { DATABASE_WORK_CHANNEL, withDatabaseWorkStatement } from "@paperclipai/db/work-signals";
+import { liveRunRecoveryHints, notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { deflateRaw, inflateRaw, inflateRawSync } from "node:zlib";
@@ -484,6 +485,15 @@ const ROUTINE_CHECKPOINT_SAVE_SQL = `
   )
   select (select count(*)::int from owner) as owned, (select count(*)::int from written) as written`;
 
+// Only delivery changes moved off the header path. Keep their scoped recovery
+// hints in the same commit, and never notify for a rejected owner or an event save.
+const DELIVERY_CHECKPOINT_SAVE_SQL = ROUTINE_CHECKPOINT_SAVE_SQL + `,
+    (select count(*) from (
+      select pg_notify($9::text, payload)
+      from jsonb_array_elements_text($10::jsonb) as notification(payload)
+      where exists (select from written)
+    ) sent) as notified`;
+
 export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpointOwner) {
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
@@ -494,11 +504,16 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
     if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
       && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
+      const args = [owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation),
+        owner.leaseOwner, owner.runId, JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })))];
+      const save = async (payloads?: string[]) => persistenceDb.$client.unsafe<{ owned: number; written: number }[]>(
+        payloads?.length ? DELIVERY_CHECKPOINT_SAVE_SQL : ROUTINE_CHECKPOINT_SAVE_SQL,
+        payloads?.length ? [...args, DATABASE_WORK_CHANNEL, JSON.stringify(payloads)] : args);
       const [saved] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_run_finalizations", operation: "routine_checkpoint_save",
-      }, () => persistenceDb.$client.unsafe<{ owned: number; written: number }[]>(ROUTINE_CHECKPOINT_SAVE_SQL, [
-        owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation), owner.leaseOwner, owner.runId,
-        JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })))]));
+      }, () => checkpoint.deliveryChanged
+        ? withDatabaseWorkStatement(persistenceDb, liveRunRecoveryHints({ companyId: owner.companyId, runId: owner.runId }), save)
+        : save());
       if (saved?.owned === 1 && saved.written === changed.length) {
         previousWork = new Set(checkpoint.workCommandIds);
         return;
