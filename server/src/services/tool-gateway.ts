@@ -667,7 +667,7 @@ type RunCatalogCandidate = { id: string; connectionId: string; toolName: string 
 type UnkeptResult = { value: unknown; expiresAt: number };
 
 type ExecuteGatewayToolInput = (
-  | { runTarget: RunToolBinding & { ref: string; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
+  | { runTarget: RunToolBinding & { ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
   | { runTarget?: never; tool: string }
 ) & {
   signal?: AbortSignal;
@@ -1867,7 +1867,8 @@ export function createToolGatewayService(
   const upstreamHandoffs = new Map<string, { pending: ToolUpstreamPending; expires: number }>();
   // An approved call runs when a person approves it, so its result has no caller then. On a connection that holds another
   // party's data nothing keeps that result's text: it waits here, in memory only and briefly, for the agent that made
-  // the call, which collects it once by making the same call again (deliveredInvocationResult).
+  // the call, which collects it once by making the same call again (deliveredInvocationResult). What waits is the cut
+  // that a kept result's repeat gets (storedInvocationResult), never the whole result.
   const unkeptResults = new McpResultCache<unknown>(256, () => Date.now(), 32 * 1024 * 1024, 2 * 1024 * 1024);
   const UNKEPT_RESULT_TTL_MS = 15 * 60_000;
   const unkeptResultHolds = new Map<string, { timer: ReturnType<typeof setTimeout>; expiresAt: number }>();
@@ -5101,11 +5102,37 @@ export function createToolGatewayService(
     return discoveryCodec(options.toolActionSigningSecret?.trim() || resolveToolActionSigningSecret(), session, "operation");
   }
 
+  // Fork: only a descriptor this gateway prepared for this run can renew a direct name.
+  // Neither the descriptor nor its identity is taken from the caller's arguments.
+  const directBindings = new WeakMap<ToolGatewayDescriptor, RunToolBinding & {
+    projectId: string | null; originalRef: string; catalogEntryId: string; connectionId: string;
+    name: string; digest: string; identityContextId: string | null; responsibleUserId: string | null; ref: string;
+  }>();
+
   async function verifyRunTool(
-    session: ToolGatewaySession, target: RunToolBinding & { ref: string }, signal?: AbortSignal, call?: { parameters?: unknown },
+    session: ToolGatewaySession, target: RunToolBinding & { ref: string; preparedDirect?: ToolGatewayDescriptor }, signal?: AbortSignal, call?: { parameters?: unknown },
   ) {
     const verified = await verifyRunToolBinding(session, target);
-    const reference = readRunToolReference(referenceCodec(session), target.ref);
+    const codec = referenceCodec(session);
+    let ref = target.ref;
+    const direct = target.preparedDirect && directBindings.get(target.preparedDirect);
+    if (direct && direct.originalRef === ref && direct.companyId === target.companyId && direct.agentId === target.agentId &&
+        direct.runId === target.runId && direct.issueId === target.issueId && direct.projectId === session.projectId &&
+        // The run changes hands when the provider accepts another person's message, before the model has read it. A call
+        // the model makes for the first person must not go out with the second person's access: it is refused as before.
+        direct.responsibleUserId === (session.responsibleUserId ?? null)) {
+      const identityContextId = session.identityContextId ?? null;
+      if (identityContextId !== direct.identityContextId) {
+        const [current] = await resolveRunCandidates(session, target, [direct.catalogEntryId], "discovery", signal, verified);
+        if (!current || current.connectionId !== direct.connectionId || current.name !== direct.name)
+          throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+        if (operationDigest(current) !== direct.digest)
+          throw new ToolGatewayHttpError(409, "Action changed. Search again before calling it.", "tool_definition_changed");
+        Object.assign(direct, { identityContextId, ref: runToolReference(codec, current) });
+      }
+      ref = direct.ref;
+    }
+    const reference = readRunToolReference(codec, ref);
     if (!reference) throw new ToolGatewayHttpError(400, "Search again for this action", "run_tool_reference_invalid");
     const [tool] = await resolveRunCandidates(session, target, [reference.catalogEntryId], call ? "invocation" : "discovery", signal, verified);
     if (!tool) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
@@ -12394,7 +12421,7 @@ export function createToolGatewayService(
   }
 
   /**
-   * What a repeated approved call returns: the live result held for it (unkeptResults), or else the stored one. Only the
+   * What a repeated approved call returns: the cut of its result held for it (unkeptResults), or else the stored one. Only the
    * call's own run, or the run woken to take its run's outcomes, gets the held result, and it gets it once: `held` is set
    * when the caller took it, and a caller that then fails its own checks puts it back until the same end (`holdUnkeptResult`).
    */
@@ -12439,7 +12466,11 @@ export function createToolGatewayService(
     invocation: typeof toolInvocations.$inferSelect,
   ): unknown {
     const summary = invocation.resultSummary?.summary;
-    if (typeof summary !== "string") return null;
+    return typeof summary === "string" ? resultOfSummaryText(summary) : null;
+  }
+
+  /** A result as its summary's text gives it: whole when it fits the summary, else the cut text. */
+  function resultOfSummaryText(summary: string): unknown {
     try {
       return JSON.parse(summary);
     } catch {
@@ -13028,8 +13059,9 @@ export function createToolGatewayService(
                 "approved_execution_unsupported",
               );
             })();
+      const maskSummary = await handed.mask(session);
       const resultValidation = await validateToolContent({
-        maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
+        maskSummary, withholdShapeDigest: handed.handedAny(),
         keepNoText: keepsNoResultText(tool),
         value: result,
         direction: "result",
@@ -13048,7 +13080,9 @@ export function createToolGatewayService(
         );
       }
       // Its text is not stored: hold it for the agent that made the call before the call reads as done (unkeptResults).
-      if (keepsNoResultText(tool)) holdUnkeptResult(invocation.id, resultValidation.value);
+      if (keepsNoResultText(tool)) {
+        holdUnkeptResult(invocation.id, resultOfSummaryText(summarizeToolValue(resultValidation.auditValue, maskSummary).summary));
+      }
       const now = new Date();
       await db
         .update(toolInvocations)
@@ -14152,7 +14186,14 @@ export function createToolGatewayService(
       const codec = referenceCodec(session);
       return tools.map(tool => {
         const { versionHash: _version, schemaHash: _schema, operationDescription: _description, requiredInstructions: _guidance, ...descriptor } = tool;
-        return { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool) };
+        const action = { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool) };
+        if (tool.catalogEntryId && tool.connectionId) directBindings.set(action, {
+          companyId: input.companyId, agentId: input.agentId, issueId: input.issueId, runId: input.runId, projectId: session.projectId,
+          originalRef: action.ref, ref: action.ref, catalogEntryId: tool.catalogEntryId, connectionId: tool.connectionId,
+          name: tool.name, digest: action.operationDigest, identityContextId: session.identityContextId ?? null,
+          responsibleUserId: session.responsibleUserId ?? null,
+        });
+        return action;
       });
     },
 

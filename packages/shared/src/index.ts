@@ -1058,6 +1058,7 @@ export type {
   AgentSkillSyncRequest,
   InstanceExecutionMode,
   InstanceExperimentalSettings,
+  ModelAnswerName,
   InstanceExperimentalSettingsWithManaged,
   InstanceGeneralSettings,
   InstanceSettings,
@@ -2107,6 +2108,7 @@ export {
   interactionResolverGovernanceSchema,
   updateCompanySchema,
   updateCompanyBrandingSchema,
+  updateCompanyPrimaryAgentsCrossCompanySchema,
   emergencyStopCompanySchema,
   emergencyResumeCompanySchema,
   feedbackTargetTypeSchema,
@@ -2125,6 +2127,7 @@ export {
   type CreateCompany,
   type UpdateCompany,
   type UpdateCompanyBranding,
+  type UpdateCompanyPrimaryAgentsCrossCompany,
   type UpsertIssueFeedbackVote,
   type ExternalObjectCanonicalIdentityInput,
   type ExternalObjectMentionSourceInput,
@@ -3322,3 +3325,5 @@ export * from "./records-schema.js";
 export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
+export * from "./types/primary-agent-link.js";
+export * from "./validators/primary-agent-link.js";

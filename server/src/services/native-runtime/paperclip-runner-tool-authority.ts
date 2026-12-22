@@ -127,6 +127,7 @@ import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
+import { bodyIdentity, pieceDigests, RunnerApiSavedAnswers, SAVED_FILE_TIMEOUT_MS, storedFileIsWhole, type SavedAnswerFile } from "./runner-api-saved-answers.fork.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
@@ -162,7 +163,7 @@ import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
 import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
-import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { assertAgentChatAddressee, issueThreadInteractionService } from "../issue-thread-interactions.js"; // Fork: the chat addressee rule.
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
@@ -522,12 +523,15 @@ type ContextAccessSource = {
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
+  /** Fork: this run's saved API answers, gone with the run. */
+  #savedAnswers = new RunnerApiSavedAnswers();
   #scriptAbortController = new AbortController();
   close() {
     this.#fullContextSnapshot = null;
     this.#fullContextCoverage.clear();
     this.#taskAttachmentCache.close();
     this.#skillLibraryCache.close();
+    this.#savedAnswers.close(); // Fork
     if (!this.#scriptAbortController.signal.aborted) {
       this.#scriptAbortController.abort(new Error("Authority closed"));
     }
@@ -672,9 +676,7 @@ export class PaperclipRunnerToolAuthority {
     // and truncated external-chat turns: Codex thread/resume cannot add tools,
     // so a reader missing at thread/start stays missing. Execution still fails
     // closed unless this exact run carries the server-verified binding/scope.
-    if (!this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime && workMode === "standard"
-      && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
-      && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
+    if (this.#downloadArtifactOffered(workMode)) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
     const traceSearchTool = traceSearchDefinition(this.binding.companyId);
     if (traceSearchTool) definitions.push(traceSearchTool);
@@ -1817,6 +1819,11 @@ export class PaperclipRunnerToolAuthority {
       this.binding.runId, context.run.responsibleUserId, this.#apiScope(context), this.binding.externalAuthorizingUserId);
   }
 
+  /** Fork: a run can begin to act for another person while it goes on. An answer saved for one is not for the other. */
+  #answerCaller(context: { issue: { workMode: string }; run: { responsibleUserId: string | null; contextSnapshot: unknown } }): string {
+    return JSON.stringify([context.run.responsibleUserId, this.#apiScope(context)]);
+  }
+
   async #callApi(callId: string, value: unknown, preBound?: CallApiBoundContext): Promise<unknown> {
     // A dispatcher that has just bound this run passes its context; binding
     // again before any I/O would only repeat the same authority reads.
@@ -1839,16 +1846,22 @@ export class PaperclipRunnerToolAuthority {
       current ??= await this.#boundContext();
       assertAvailable();
       let unchangedSinceBind: CallApiBoundContext | undefined = input.files?.length ? undefined : current;
+      // Fork: what the latest authority check says about who may see an answer.
+      let caller = this.#answerCaller(current);
       const result = await executeRunnerApi(input, { ...context, workMode: current.issue.workMode }, {
         apiUrl, token, callKey,
+        downloadArtifactOffered: current.issue.workMode === "standard" && this.#downloadArtifactOffered(this.binding.workMode ?? "standard"),
         beforeDispatch: async () => {
           const fresh = unchangedSinceBind ?? await this.#boundContext();
           unchangedSinceBind = undefined;
+          caller = this.#answerCaller(fresh); // Fork
           assertAvailable();
           validateRunnerApiCall(input, { ...context, workMode: fresh.issue.workMode });
           await this.#assertDotApiFileAccess(operation.path, input);
         },
         readFile: (file) => this.#readApiFile(file),
+        // Fork: a run that may not read saved files itself gets no page from one either.
+        ...(this.binding.firstPartyOnly ? {} : { savedAnswers: { answers: this.#savedAnswers, caller: () => caller } }),
         ...this.#responseCaptureIo("runner.call_api"),
       });
       await this.#assertDotApiFileAccess(operation.path, input);
@@ -1948,7 +1961,10 @@ export class PaperclipRunnerToolAuthority {
       return freshAsset;
     };
     const bytes = await this.#readArtifactObject(await authorize());
-    if (bytes.length !== input.byteSize || createHash("sha256").update(bytes).digest("hex") !== input.sha256) throw badRequest("Artifact content does not match its saved identity");
+    if (bytes.length !== input.byteSize || createHash("sha256").update(bytes).digest("hex") !== input.sha256) {
+      this.#savedAnswers.dropFile(input.artifactId); // Fork: the next read saves a sound file instead of naming this one again.
+      throw badRequest("Artifact content does not match its saved identity");
+    }
     const details = { artifactId: input.artifactId, destination: input.destination, byteSize: input.byteSize, sha256: input.sha256 };
     const audit = async (outcome: string) => { await logActivity(this.db, { companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId, runId: this.binding.runId,
       action: "runner.artifact_install", entityType: "issue", entityId: this.binding.issueId, details: { ...details, outcome } }); };
@@ -2462,6 +2478,13 @@ export class PaperclipRunnerToolAuthority {
     return fitRunnerToolResultPage({ ...response, apiOperationId: operationId }, maxBytes);
   }
 
+  /** definitions() advertises download_artifact on this condition, and call_api replies name it on the same one. */
+  #downloadArtifactOffered(workMode: string): boolean {
+    return !this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime && workMode === "standard"
+      && Boolean(this.binding.workspaceRoot) && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
+      && (this.binding.executionTargetKind === "remote" ? Boolean(this.binding.installRemoteArtifact) : process.platform === "linux");
+  }
+
   #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool"): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> {
     let reservationId: string | undefined;
     let storageAttempted = false;
@@ -2474,8 +2497,17 @@ export class PaperclipRunnerToolAuthority {
       saveResponse: async (bytes, contentType, options) => {
         if (!reservationId) throw new Error("API response storage reservation is missing");
         const storage = this.binding.storage ?? getStorageService();
-        storageAttempted = true;
         const namespace = source === "runner.assigned_tool" || options?.retain === true ? RUNNER_API_KEEP_NAMESPACE : "runner-api";
+        // Fork: the same bytes in the same class are already saved by this run. Name that file and upload nothing. The
+        // company's reservation goes back. The run is still charged: the server made the whole answer again, and this
+        // budget is what ends a loop of such reads.
+        const identity = { namespace, contentType, ...bodyIdentity(bytes) };
+        const known = this.#savedAnswers.file(identity);
+        if (known) {
+          if (await this.#savedFileStands(storage, known)) return known.artifact;
+          this.#savedAnswers.dropFile(known.artifact.artifactId);
+        }
+        storageAttempted = true;
         const saved = await storage.putFile({ companyId: this.binding.companyId, namespace, originalFilename: contentType.includes("json") ? "response.json" : "response.bin", contentType, signal: AbortSignal.timeout(RUNNER_API_RESPONSE_DEADLINE_MS), ...(Buffer.isBuffer(bytes) ? { body: bytes } : { body: createReadStream(bytes.path), byteSize: bytes.byteSize, sha256: bytes.sha256 }) });
         const asset = await this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
@@ -2510,9 +2542,27 @@ export class PaperclipRunnerToolAuthority {
         }
         const activity = await persistActivity(this.db, { companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId, issueId: this.binding.issueId, action: "asset.created", entityType: "asset", entityId: asset.id, details: { source, byteSize: saved.byteSize } });
         publishActivity(activity.publication);
-        return { artifactId: asset.id, url: `/api/assets/${asset.id}/content`, contentType, byteSize: saved.byteSize, sha256: saved.sha256 };
+        const artifact = { artifactId: asset.id, url: `/api/assets/${asset.id}/content`, contentType, byteSize: saved.byteSize, sha256: saved.sha256 };
+        // Fork: only text answers of ordinary reads have pages. A file whose pieces cannot be read is never paged from.
+        const pieces = namespace !== RUNNER_API_KEEP_NAMESPACE && /json|^text\//i.test(contentType) ? await pieceDigests(bytes).catch(() => undefined) : undefined;
+        this.#savedAnswers.addFile(identity, { artifact, objectKey: saved.objectKey, savedAt: asset.createdAt, pieces });
+        return artifact;
       },
     };
+  }
+
+  /**
+   * Fork: the record is still there, and every stored byte is the one that was saved. A fresh first page sends its caller
+   * to this file for the rest, so the size alone is not enough. A file that cannot be checked in time is saved again.
+   */
+  async #savedFileStands(storage: StorageService, file: SavedAnswerFile): Promise<boolean> {
+    try {
+      const { artifactId, byteSize, sha256 } = file.artifact;
+      const asset = await assetService(this.db).getById(artifactId);
+      if (asset?.companyId !== this.binding.companyId || asset.objectKey !== file.objectKey || asset.byteSize !== byteSize || asset.sha256 !== sha256) return false;
+      const signal = AbortSignal.timeout(SAVED_FILE_TIMEOUT_MS);
+      return await storedFileIsWhole(() => storage.getObject(this.binding.companyId, file.objectKey, { signal }), { byteSize, sha256 }, signal);
+    } catch { return false; }
   }
 
   async #lockApiCaptureCompany(tx: Db): Promise<void> {
@@ -5041,6 +5091,9 @@ export class PaperclipRunnerToolAuthority {
             ).map(response => response.interactionId);
           }
         } catch {}
+        // Fork: optional user addressee. Chat ownership is checked here; the service checks membership and task access.
+        const addresseeUserId = input.addresseeUserId === undefined ? undefined : requiredString(input.addresseeUserId);
+        assertAgentChatAddressee(context.issue, addresseeUserId);
         const interaction = await issueThreadInteractionService(tx).create(context.issue, {
           kind,
           idempotencyKey,
@@ -5051,6 +5104,7 @@ export class PaperclipRunnerToolAuthority {
               ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, { ...this.binding, joinedReportOnly: true }) } : {}),
           title: requiredString(input.title),
           summary: prompt,
+          ...(addresseeUserId === undefined ? {} : { addresseeUserId }), // Fork
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
           continuationPolicy: requiredString(input.continuationPolicy),
           payload: {
@@ -5066,7 +5120,7 @@ export class PaperclipRunnerToolAuthority {
             } : {}),
           },
         } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
-        { replayAcceptedInteractionIds, requireAcceptedReplay,
+        { replayAcceptedInteractionIds, requireAcceptedReplay, requireMemberAddressee: true, // Fork: requireMemberAddressee
           // A run's questions on a task each stay answerable, as the other question paths keep them; a newer card
           // never expires an older one. A confirmation still replaces its own earlier draft.
           ...(kind === "ask_user_questions" ? { supersedePendingSiblingInteractions: false } : {}) });
@@ -5086,12 +5140,18 @@ export class PaperclipRunnerToolAuthority {
             interactionKind: interaction.kind,
             interactionStatus: interaction.status,
             continuationPolicy: interaction.continuationPolicy,
+            requestedResolverPolicy: interaction.requestedResolverPolicy,
+            effectiveResolverPolicy: interaction.effectiveResolverPolicy,
+            resolverPolicyProvenance: interaction.resolverPolicyProvenance,
+            effectiveResolverPolicySource:
+              interaction.effectiveResolverPolicySource,
             source: "paperclip_runner_protocol",
           },
         });
         publication = activity.publication;
         return { interaction, disposition: "applied" };
       };
+    // Fork: an agent reads a refused call as its message alone, so the addressee refusals carry their code there.
     const result = await this.#withMutationReceipt(
       "request_human_input", idempotencyKey, input, receiptOnly ? null : apply,
       { ...(callId ? { callId } : {}), beforeReceiptReplay: async (tx, context) => {
@@ -5101,7 +5161,7 @@ export class PaperclipRunnerToolAuthority {
           await apply(tx, context, true);
         }
       } },
-    );
+    ).catch((error: unknown) => { throw withAddresseeRefusalCode(error); });
     if (publication) publishActivity(publication);
     return result;
   }
@@ -5453,6 +5513,16 @@ export class PaperclipRunnerToolAuthority {
     }
     return envelope;
   }
+}
+
+const ADDRESSEE_REFUSAL_CODES = new Set(["interaction_addressee_task_private", "interaction_addressee_user_unavailable", "interaction_chat_addressee_mismatch"]);
+
+/** Fork: put a named person's refusal code in the words the agent reads, as assigned tools do ("code: message"). */
+function withAddresseeRefusalCode(error: unknown): unknown {
+  if (!(error instanceof HttpError)) return error;
+  const { code } = record(error.details);
+  if (typeof code !== "string" || !ADDRESSEE_REFUSAL_CODES.has(code)) return error;
+  return new HttpError(error.status, `${code}: ${error.message}`, error.details);
 }
 
 function requiredString(value: unknown): string {

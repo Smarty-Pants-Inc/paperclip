@@ -36,6 +36,11 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-steer-placement.config.ts",
+      "mode": "strict",
+      "native": true
+    },
+    {
       "config": "playwright-chat-messages-in-a-row.config.ts",
       "mode": "report",
       "native": true,

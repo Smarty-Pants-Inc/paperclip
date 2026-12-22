@@ -156,6 +156,8 @@ const TRACE_CORRELATION_RETRY_MS = 250;
 const TRACE_CORRELATION_MAX_AGE_MS = 30_000;
 const RUNNER_CLIENT_VERSION = "0.3.0";
 const RUNNER_BOOTSTRAP_TICKET_TTL_MS = 60_000;
+// Fork: the ticket of a Runner launched now. Its controller may have to wait 120 s to reach it (runner-prp-outbound).
+const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
 // Bounds the one in-place restart after a runner settles an earlier attempt's suspend.
@@ -2163,6 +2165,12 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   opencodeProxySha256?: string;
   opencodeRuntimeDirectory?: string;
   piProxyPath?: string;
+  /**
+   * Fork (pi_rpc): whether the Runner this launch starts takes a new driver command on a cold run.attach
+   * (its build metadata's `piRunAttachCapabilities`). An older Runner refuses the whole attachment, so without
+   * this answer a kept session keeps its recorded command.
+   */
+  runnerTakesPiDriverCommand?: () => boolean;
   piRuntimeDirectory?: string;
   piResourcesDirectory?: string;
   environment?: NodeJS.ProcessEnv;
@@ -6599,7 +6607,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   async #refreshBootstrapTicket(core: DurablePrpControlPlane): Promise<string> {
     this.#assertStartupOpen();
-    const ticket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+    const ticket = core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
     await core.flushCheckpoint();
     this.#assertStartupOpen();
     return ticket;
@@ -6620,7 +6628,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         transitionId: warmRecovery.transitionId,
         runnerState: warmRecovery.runnerState,
       },
-      RUNNER_BOOTSTRAP_TICKET_TTL_MS,
+      RUNNER_LAUNCH_TICKET_TTL_MS,
     );
     await core.flushCheckpoint();
     this.#assertStartupOpen();
@@ -7662,7 +7670,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await release?.();
     }
     this.#assertStartupOpen();
-    const bootstrapTicket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+    const bootstrapTicket = core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
     await core.flushCheckpoint();
     this.#assertStartupOpen();
     this.#startupSteps?.begin("runner.process.launch");
@@ -8359,6 +8367,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const profile = record(runAttachTemplate.provider);
         if (profile.kind === "pi_rpc" && profile.provider === "pi_rpc") profile.model = this.options.piRpcModel;
       }
+      // Fork (pi_rpc): the conversation may have moved to a successor pack since its first attachment, whose command this
+      // template still names. The relaunched Runner starts the provider from this attachment, so it carries this launch's
+      // own driver. A source attachment reaches a live Runner, whose provider keeps the driver it runs.
+      if (!environmentPrepared && preparesProviderLaunch && provider === "pi_rpc" && rotatedAuthority && !sourceAttachmentTarget
+        && this.options.piProxyPath && this.options.runnerTakesPiDriverCommand?.() === true) {
+        const profile = record(runAttachTemplate.provider);
+        if (profile.kind === "pi_rpc" && profile.provider === "pi_rpc") profile.command = this.options.piProxyPath;
+      }
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
       if (sourceAttachmentTarget) {
         await this.options.onStagedRunAttachment?.(core, { sourceIdentity: desiredIdentity,
@@ -8595,9 +8611,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               transitionId: warmRecovery.transitionId,
               runnerState: warmRecovery.runnerState,
             },
-            RUNNER_BOOTSTRAP_TICKET_TTL_MS,
+            RUNNER_LAUNCH_TICKET_TTL_MS,
           )
-        : core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+        : core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
     if (!checkpointFlushedByClaim) {
       await core.flushCheckpoint();
     }
@@ -10935,7 +10951,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const priorConnectionCount = this.#core.store.state.connectionCount;
         let recoveredHandle: RunnerProcessHandle;
         try {
-          const ticket = this.#core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+          const ticket = this.#core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
           await this.#core.flushCheckpoint();
           if (this.#closed || this.#failure !== null) return;
           recoveredHandle = restart(ticket, this.#core.store.state.identity, this.#restartConnection);

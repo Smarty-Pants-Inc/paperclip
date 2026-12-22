@@ -21,7 +21,7 @@ import {
   reattachHoldScope as configuredReattachHoldScope,
   type ReattachHoldScope,
 } from "./run-admission.js";
-import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { continueFreshInTransaction, freshContinuationKeepsSession, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
@@ -60,7 +60,7 @@ import { notifyChatResponseAvailability } from "../chat-response-availability.js
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
-  retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+  restartHasSavedInput, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -104,6 +104,7 @@ import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-s
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { carriesInput, keepsInputToOnePerson, undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
+import { liveHereOrElsewhere } from "./run-live-elsewhere.fork.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import {
   findPendingPluginTaskLeaseCleanup,
@@ -222,6 +223,7 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   findExistingIssueBlockersResolvedWakeForReadyState,
   isDependencyResolvedWakePayload,
+  isOwedDependencyWake,
   dependencyResolvedWakePayloadSql,
 } from "../issue-dependency-wakeups.js";
 import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
@@ -250,7 +252,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
-import { AgentRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunLimit } from "./run-slot-admission.js";
+import { AgentRunSlotsFull, ServerRunSlotsFull, assertNoExternalOverlapAndRunSlotFree, reservedRunSql, readReservedRunIds, serverRunAtCapacity, serverRunHasRoomSql, serverRunLimit } from "./run-slot-admission.js";
 import {
   evaluateAgentInvokability,
   shouldCancelRunsForNonInvokableAgent,
@@ -2851,7 +2853,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
             )).for("update");
-            const [lockedRun] = await claimTx.select().from(heartbeatRuns).where(and(
+            // Only what the claim reads; the row's large columns stay in the database.
+            const [lockedRun] = await claimTx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
+              .from(heartbeatRuns).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
@@ -3763,19 +3767,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const refreshing = refreshRunAdmission();
     if (refreshing) await refreshing;
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
-    const serverFull = await serverRunAtCapacity(db);
+    const limit = serverRunLimit();
     const cutoff = await getWorktreeExecutionCutoff();
     // Under a run limit, reserved runs first (a member's own agent's, a person's own chat's: reservedRunSql), then
     // the oldest. Without one, every run starts as it comes, as before.
-    const limited = serverRunLimit() !== null || localDispatch?.capped === true;
+    const limited = limit !== null || localDispatch?.capped === true;
     const query = db
       .select({ agentId: heartbeatRuns.agentId, reserved: limited ? reservedRunSql() : sql<boolean>`false` })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
         and(
-          eq(heartbeatRuns.status, "queued"),
-          serverFull ? reservedRunSql() : undefined,
+          sql`${heartbeatRuns.status} = 'queued'`,
+          // The uncorrelated capacity check runs once for the drain, not once per
+          // candidate. Admission still takes a fresh snapshot after the server lock.
+          limit === null ? undefined : or(serverRunHasRoomSql(limit), reservedRunSql()),
           scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
           localDispatch && scope?.agentId ? eq(heartbeatRuns.agentId, scope.agentId) : undefined,
           localDispatch && scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
@@ -4439,6 +4445,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
+    let taskRetryKeepsSession = false;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
@@ -4457,9 +4464,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
-      // An automatic Retry of a run that ended on a controller interruption before any provider turn resumes the
-      // task's session: nothing ran in it. A person's own Retry, and every other source, starts a fresh session.
-      if (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, { companyId: receipt.companyId, runId: retry.sourceRunId }))
+      // Fork: a restart's automatic Retry may keep the verified checkpoint. Other Retry policies
+      // (including a person's own explicit reset) and the controller-only exemption stay as before.
+      const source = { companyId: receipt.companyId, runId: retry.sourceRunId };
+      if (retry.initiatedBy === "restart_recovery" && retry.restartWithoutSavedInput && !retry.wakeCommentIds?.length) {
+        taskRetryKeepsSession = await nativeSessionKeepForSourceRun(db, source);
+      }
+      if (!taskRetryKeepsSession && (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, source)))
         enrichedContextSnapshot.forceFreshSession = true;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
@@ -5328,7 +5339,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
               }
               modelCorrection = retry.modelCorrection;
-              if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
+              if (retry.initiatedBy === "restart_recovery") {
+                restartCommentIds = retry.wakeCommentIds ?? [];
+                if (taskRetryKeepsSession && await restartHasSavedInput(tx, agent.companyId, issueId, pending.idempotencyKey)) {
+                  taskRetryKeepsSession = false;
+                  enrichedContextSnapshot.forceFreshSession = true;
+                }
+              }
               if (retry.boardMessageOrigin) {
                 const origin = await readTaskRetryBoardMessageOrigin(tx as unknown as Db, { companyId: agent.companyId,
                   issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
@@ -5972,6 +5989,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             keptCrash = continuationToDeliver.requireSameSession === true && !explicitReset;
           }
           if (keptCrash) enrichedContextSnapshot.requireSameSession = true;
+          // Fork: recheck while holding the task lock. A message or Retry
+          // parked since settlement cannot inherit a no-input keep. Leave
+          // receipt adoption and the separate exact crash policy unchanged.
+          const deliveryId = reconciledRecoveryActionId ?? continuationToDeliver?.recoveryActionId;
+          if (!keptCrash && deliveryId && enrichedContextSnapshot.forceFreshSession !== true) {
+            const [waiting] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+              .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, issue.companyId),
+                eq(issueRecoveryActions.sourceIssueId, issue.id), eq(issueRecoveryActions.id, deliveryId),
+                sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'recorded'`,
+                // An ordinary lease or handover keep never required an empty queue.
+                or(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,restartWithoutSavedInput}' = 'true'`,
+                  sql`${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint}' is not null`)))
+              .where(waitingPersonReceipt(issue.companyId, issue.id)).limit(1);
+            if (waiting) enrichedContextSnapshot.forceFreshSession = true;
+          }
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {
@@ -6203,7 +6235,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // test. A run made now would end that resume as superseded, so the
           // wake is saved behind it, as behind a live run. A closed or
           // reassigned task releases it as before.
-          const pendingResumeHold = Boolean(activeExecutionRun && activeExecutionRun.status === "failed" &&
+          // Fork: such a run can also still read running, while it waits for its session's owner. No process holds it then.
+          const pendingResumeHold = Boolean(activeExecutionRun && (activeExecutionRun.status === "failed" ||
+            (activeExecutionRun.status === "running" && !liveRunExecutions.has(activeExecutionRun.id))) &&
             issue.status !== "done" && issue.status !== "cancelled" && activeExecutionRun.agentId === issue.assigneeAgentId &&
             await nativePendingResumeHoldsExecution(tx as unknown as Db, { companyId: issue.companyId, runId: activeExecutionRun.id }));
 
@@ -6380,7 +6414,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Stop or a returned receipt can commit after the backstop's scan.
           // Recheck this cycle under the same lock as admission.
           if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && opts.requestedByActorType === "system" && payload?.backstop &&
-              (issue.status !== "blocked" || issue.assigneeAgentId !== agentId || !dependencyReadiness?.isDependencyReady ||
+              ((issue.status !== "blocked" && !(await isOwedDependencyWake(tx, issue))) ||
+                issue.assigneeAgentId !== agentId || !dependencyReadiness?.isDependencyReady ||
                 await findExistingIssueBlockersResolvedWakeForReadyState(tx as unknown as Db, {
                   companyId: issue.companyId, dependentIssueId: issue.id, blockerIssueIds: dependencyReadiness.blockerIssueIds,
                   blockedTransitionAt: issue.blockedTransitionAt,
@@ -6950,7 +6985,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 : undefined,
               resumedReceipt: Boolean(receiptRequest && executionWaitRequestId === receiptRequest.id),
               reason,
-              liveRunExecutions,
+              // Fork: a run that waits for its own resume, or that is live on another server, is no zombie.
+              liveRunExecutions: pendingResumeHold ? { has: () => true }
+                : await liveHereOrElsewhere(tx, activeExecutionRun, liveRunExecutions),
               wakeCommentId,
               // An agent that keeps each turn to one person (or a run already holding one person's input): a deferred
               // comment joins only its own person's saved wake, never another person's.
@@ -7213,7 +7250,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const startupStopper = opts.requestedByActorType === "user" && opts.requestedByActorId
               && explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
               ? { userId: opts.requestedByActorId, commentId: explicitContinuation.commentId } : null;
-            if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+            if (!taskRetryKeepsSession && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
               && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
                 { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper })))
@@ -7552,7 +7589,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       (beforeCapTurn(rawCoalescedTarget) || hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
         wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot))
       ? null
-      : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);
+      : filterZombieCoalesceTarget(rawCoalescedTarget, await liveHereOrElsewhere(db, rawCoalescedTarget, liveRunExecutions)); // Fork: another server's run
 
     if (coalescedTargetRun) {
       const mergedContextSnapshot = mergeCoalescedContextSnapshot(

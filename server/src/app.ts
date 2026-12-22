@@ -83,6 +83,7 @@ import {
   derivePaperclipViteHmrPort,
   type DeploymentExposure,
   type DeploymentMode,
+  PRIMARY_AGENT_LINK_EXCHANGE_PATH,
 } from "@paperclipai/shared";
 import type { InspectDatabaseBackupHealthOptions } from "./services/database-backup-health.js";
 import type { StorageService } from "./storage/types.js";
@@ -214,7 +215,8 @@ import { recentTaskRoutes } from "./routes/recent-tasks.js";
 import { announcementRoutes } from "./routes/announcements.js";
 import { serverVersion } from "./version.js";
 import { workspacePreferenceRoutes } from "./routes/workspace-preferences.js";
-import { primaryAgentRoutes } from "./routes/primary-agent.js";
+import { primaryAgentLinkExchangeRoutes, primaryAgentLinkRoutes, primaryAgentRoutes } from "./routes/primary-agent.js";
+import { configurePrimaryAgentLinkOrigin, purgeExpiredLinkStatements } from "./services/primary-agent-link-trust.js";
 import { primaryAgentListingRoutes } from "./routes/primary-agent-listing.js";
 import { resourceMembershipRoutes } from "./routes/resource-memberships.js";
 import { inboxDismissalRoutes } from "./routes/inbox-dismissals.js";
@@ -633,7 +635,7 @@ export async function createApp(
     req.method === "PUT" && /^\/api\/computer-transfers\/[^/]+\/content$/.test(req.path);
   app.use((req, res, next) =>
     (dotPrincipalHttp.matchesPost(req) ||
-      ["/mcp/files/upload", "/mcp/runner/files/upload"].includes(req.path) ||
+      ["/mcp/files/upload", "/mcp/runner/files/upload", PRIMARY_AGENT_LINK_EXCHANGE_PATH].includes(req.path) ||
       isRawComputerTransferPut(req))
       ? next()
       : jsonBodyParser(req, res, next),
@@ -740,6 +742,14 @@ export async function createApp(
   // board/agent bearer authentication. Mount before actorMiddleware so its
   // per-session Bearer cannot be mistaken for an agent API key.
   app.use(voiceWebhookRoutes(db, chatChannels.voice));
+  // Calls from the other half of a primary agent link carry only their signed statement, checked against the
+  // key set at the address an instance admin recorded. Mount before actorMiddleware so that header is never read
+  // as a credential, with its own raw body limit (the JSON parser above skips this path).
+  configurePrimaryAgentLinkOrigin(db, () => runtimeCanonicalOrigin() ?? opts.authPublicBaseUrl);
+  await purgeExpiredLinkStatements(db).catch((error) => {
+    logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link statement sweep failed");
+  });
+  app.use("/api", primaryAgentLinkExchangeRoutes(db));
   if (opts.deploymentMode === "local_trusted") app.use("/api", localOperatorCredential().signInRoutes());
   // Internal OpenRouter trial inference proxy (authenticated strictly by
   // ephemeral per-run `pctrial_` bearer token, not board cookies or agent API
@@ -764,7 +774,7 @@ export async function createApp(
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
   // What the actor is (a signed-in person, an instance admin) for the writers deep in a service: a primary agent
-  // is made only on a signed-in person's hire, and only an instance admin renames one.
+  // is made only on a signed-in person's hire, and only an import or the local board may rename one.
   app.use(requestAttribution());
   app.use(authorizationReadScope);
   app.use(supportSessionAnswers(db));
@@ -1057,6 +1067,7 @@ export async function createApp(
   api.use(announcementRoutes(db, { ...opts.announcements, version: opts.hostVersion ?? serverVersion }));
   api.use(resourceMembershipRoutes(db));
   api.use(primaryAgentRoutes(db, primaryPolicy));
+  api.use(primaryAgentLinkRoutes(db));
   api.use(primaryAgentListingRoutes(db));
   api.use(workspacePreferenceRoutes(db));
   api.use(inboxDismissalRoutes(db));

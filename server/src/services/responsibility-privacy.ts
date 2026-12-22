@@ -4,16 +4,33 @@ import { textAsUuid } from "../database-id-filter.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { isCloudSupportSession, isSkillTestTaskHiddenFrom } from "./cloud-support-session.js";
 
+/**
+ * Fork: a later build stores the messages between one person's primary agents in a private task of this kind, and their
+ * link's acts in the activity log. This build makes neither. After a return from that build they stay as private as they
+ * were: the thread between the person and the primary agent assigned to it, the acts out of every feed.
+ */
+const PRIMARY_AGENT_LINK_ORIGIN_KIND = "primary_agent_link";
+
 const conversationKinds = [
   "responsibility_dashboard",
   "responsibility_bar",
   "responsibility_status_update",
   "automation_conversation",
   "onboarding_chat",
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
 ] as const;
 export function isPersonalDashboardConversation(kind: string | null) {
   return kind !== null && (conversationKinds as readonly string[]).includes(kind);
 }
+
+/**
+ * Fork: the primary agent of a company's owner reads every task in that company. The private thread of a person's
+ * primary agent link is the one kind that rule leaves out: only that person and their own agent there read it.
+ */
+export function ownerRuleCoversTask(issue: { originKind?: string | null } | null | undefined) {
+  return issue?.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND;
+}
+export const ownerRuleCoversTaskCondition = sql<boolean>`${issues.originKind} is distinct from ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)}`;
 
 export type DashboardConversationFields = {
   originKind?: string | null;
@@ -50,20 +67,22 @@ export function dashboardConversationCondition(actor: AuthorizationActor | { typ
   return isCloudSupportSession(actor) ? sql<boolean>`(${personal} and ${issues.originKind} is distinct from 'skill_test')` : personal;
 }
 
-const entities = ["responsibility", "responsibility_area", "responsibility_dashboard_version"];
+// A primary agent link half is the person's own: its activity shows only to them, and the company bus carries an invalidation.
+const entities = ["responsibility", "responsibility_area", "responsibility_dashboard_version", "primary_agent_link"];
 export function isDashboardActivity(entityType: unknown) {
   return typeof entityType === "string" && entities.includes(entityType);
 }
 
 /** Activity without a current owner stays in the audit store and is invisible in company feeds. */
 export function dashboardActivityCondition(userId?: string | null) {
-  const ordinary = sql`${activityLog.entityType} not in ('responsibility', 'responsibility_area', 'responsibility_dashboard_version')`;
+  const ordinary = sql`${activityLog.entityType} not in ('responsibility', 'responsibility_area', 'responsibility_dashboard_version', 'primary_agent_link')`;
   if (!userId) return sql<boolean>`${ordinary}`;
   const entityUuid = textAsUuid(activityLog.entityId);
   return sql<boolean>`(${ordinary} or case ${activityLog.entityType}
     when 'responsibility' then exists (select 1 from responsibilities r where r.id = ${entityUuid} and r.company_id = ${activityLog.companyId} and r.owner_user_id = ${userId})
     when 'responsibility_area' then exists (select 1 from responsibility_areas a where a.id = ${entityUuid} and a.company_id = ${activityLog.companyId} and a.owner_user_id = ${userId})
     when 'responsibility_dashboard_version' then exists (select 1 from responsibility_dashboard_versions v where v.id = ${entityUuid} and v.company_id = ${activityLog.companyId} and v.owner_user_id = ${userId})
+    when 'primary_agent_link' then exists (select 1 from primary_agent_links l where l.id = ${entityUuid} and l.company_id = ${activityLog.companyId} and l.user_id = ${userId})
     else false end)`;
 }
 
