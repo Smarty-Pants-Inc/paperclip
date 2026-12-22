@@ -10,9 +10,9 @@ import { MAX_RUN_LOG_RECORD_BYTES } from "./run-log-record-limits.js";
 import { notFound } from "../errors.js";
 
 const MAX_SEGMENT_BYTES = 1024 * 1024;
-// Fork: a waiting record keeps its strings and its promise chain too, about 3 to 5 times its bytes in the log. At a usual pace far less
-// than this waits, so the limit costs few writes, and it bounds what many busy unwatched runs can hold together.
-const MAX_WAITING_SEGMENT_BYTES = 256 * 1024;
+// Fork: a waiting record keeps its strings and its promise chain too, about 3 to 5 times its bytes in the log. So a batch of this size
+// waits no longer than a watched run's batch would. It is not written before that either: a fast stream must not cost more writes.
+const MAX_WAITING_BYTES = 256 * 1024;
 const MAX_PENDING_BYTES = MAX_RUN_LOG_RECORD_BYTES;
 const MAX_READ_BYTES = 4 * MAX_SEGMENT_BYTES;
 const ALIGN_WINDOW_BYTES = 32_000;
@@ -58,6 +58,8 @@ interface WriterState {
   timerDue: number;
   /** When the oldest pending record was admitted. */
   waitingSince?: number;
+  /** When the pending batch would be written if somebody watched the run. */
+  shortDue?: number;
   /** A pending record has no committed row of its own, so nothing could write it again. */
   unrecoverablePending: boolean;
   background?: RunLogBeginInput["background"];
@@ -115,7 +117,9 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     if (state.closed || state.failure || state.flushing || !state.pending.length)
       return;
     const now = Date.now();
-    const due = mayWait(state) ? Math.max(now, (state.waitingSince ?? now) + backgroundFlushMs!) : now + flushMs;
+    state.shortDue ??= now + flushMs;
+    const due = !mayWait(state) ? now + flushMs
+      : Math.max(now, state.shortDue, state.pendingBytes < MAX_WAITING_BYTES ? (state.waitingSince ?? now) + backgroundFlushMs! : 0);
     if (state.timer) {
       if (state.timerDue <= due) return;
       clearTimeout(state.timer);
@@ -171,6 +175,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     if (!state.pending.length) return;
     const batch = state.pending.splice(0);
     state.waitingSince = undefined;
+    state.shortDue = undefined;
     state.unrecoverablePending = false;
     const bytes = Buffer.concat(batch.map((p) => p.bytes));
     const offset = state.writer.head.end;
@@ -313,8 +318,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           reject,
         }),
       ).finally(finishIdle);
-      const batchBytes = waits ? Math.min(segmentBytes, MAX_WAITING_SEGMENT_BYTES) : segmentBytes;
-      if (state.pendingBytes - state.publishingSpanBytes >= batchBytes) void flush(state).catch(() => undefined);
+      if (state.pendingBytes - state.publishingSpanBytes >= segmentBytes) void flush(state).catch(() => undefined);
       else schedule(state);
       return { committed, waits };
     } finally {

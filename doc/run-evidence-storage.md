@@ -133,19 +133,23 @@ keeps the one-second deadline. A record may wait only while all of these hold:
 - **Its own database row is committed.** The store knows such records by their kind (`ROW_BACKED_LOG_KINDS`). Recovery can write them
   again from those rows, in the same process or another. A kind that is not in the list keeps the short deadline, and so does
   everything that waits with it: runner and adapter diagnostics, span batches, and the output of runs without the native runtime.
-- **Nobody watches the run.** A page names the runs it shows (`live.interests`), and says so when it connects (`?runInterests=1`). The
-  process that holds its connection passes them to the controllers at once and every 10 seconds, over the `run-log-watch` notification
-  topic. A controller forgets a run after 30 seconds without that. A client that does not say so is an older one, which counts on every
-  piece: from its connection on, it watches every run of its company. A read of a running run's log and a plugin session also count. A
-  chat run counts as watched for its first minute, and a run taken over from another process for 15 seconds.
+- **Nobody watches the run.** A page names the runs it shows (`live.hello`, then `live.interests`). The process that holds its
+  connection passes them to the controllers at once and every 10 seconds, over the `run-log-watch` notification topic. A controller
+  forgets a run after 30 seconds without that. A client that has not said hello after 500 ms is an older one, which counts on every
+  piece: it watches every run of its company. A read of a running run's log and a plugin session also count. A chat run counts as watched
+  for its first minute, and a run taken over from another process for 15 seconds.
 - **The writer can hear.** If it has heard no process that serves pages for 30 seconds, no log waits.
 
 Each process sends at most one of these statements in 100 ms, and normally one in 10 seconds. After three failed sends in a row it waits
 for the next renewal. Without the setting nothing is sent. Set the same value on every process: pages of an API process without it are
 not heard.
 
-A waiting batch still goes out at 256 KiB, when somebody starts to watch, on Stop, on shutdown and at the end of the run. One background write
-sends one `heartbeat.run.log` notice, for its last record. A page that opens later sees the gap before that record and reads the log.
+A waiting batch still goes out when somebody starts to watch, on Stop, on shutdown and at the end of the run. One background write
+sends a `heartbeat.run.log` notice for each record of its last 3 seconds, and of the older ones only for the last. So a client that
+connects while records wait gets each piece that came after it connected. A page that opens later sees the gap and reads the log.
+
+A batch of 256 KiB waits no longer than a watched run's batch would, one second, and one of 1 MiB goes out at once, as always. So an
+unwatched run never writes more often than a watched one.
 
 **Event rows are the only durable copy of a waiting record.** Code that removes event rows must first check, when it removes them,
 that the run's log is sealed past those rows.
@@ -157,7 +161,7 @@ Defaults and fixed safeguards:
 | Dirty batch deadline | 1 second, configurable from 1 ms to 30 seconds |
 | Dirty batch deadline of an unwatched run (fork) | As above, or `PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS`, 1 to 30 seconds |
 | Segment target | 1 MiB |
-| Segment target of a waiting batch (fork) | 256 KiB |
+| A waiting batch keeps the longer deadline up to (fork) | 256 KiB |
 | Pending bytes per writer | 8 MiB |
 | Pending run-log bytes per process | 64 MiB |
 | Additional waiting admission | 8 MiB / 32 calls per process |

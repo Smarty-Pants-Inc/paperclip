@@ -19,8 +19,15 @@ const SEND_GAP_MS = 100;
 const RETRY_MS = 1_000;
 /** After this many failed sends in a row the next renewal says everything again. */
 const MAX_TRIES = 3;
-/** A page that said it would name its runs, and has not by then, is taken for one that needs them all. */
-const NEGOTIATION_MS = 5_000;
+/** A page says hello as soon as it connects. A client that has not by then is an older one, which receives every run of its company. */
+const HELLO_MS = 500;
+/** A page that said hello, and has not named its runs by then, is taken for an older client too. */
+const NAMING_MS = 5_000;
+/**
+ * A client can connect this long before the writer of a run hears of it, with much to spare: HELLO_MS, SEND_GAP_MS and the notification
+ * itself. An older client does not look for gaps, so no piece as young as this may be left out of the live stream.
+ */
+const HANDOFF_MS = 3_000;
 const EVERY_RUN = "*";
 /** Sent with every renewal by a process that serves pages, also when nobody watches anything: silence is a lost signal, not an empty house. */
 const PAGES_SERVED = "pages";
@@ -81,11 +88,8 @@ function removeInterest(items: readonly string[]) {
   }
 }
 
-/**
- * One live connection. A page that `namesItsRuns` tells the server which runs it shows, finds a gap and reads the log for it. Any
- * other client is an older one: it receives every run of its company and counts on every piece, so it watches them all from the start.
- */
-export function watchRunLogsOfConnection(companyId: string, namesItsRuns: boolean) {
+/** One live connection. A page names the runs it shows; until a client does, it may be an older one, which counts on every piece of every run. */
+export function watchRunLogsOfConnection(companyId: string) {
   let held: string[] = [];
   let stopped = false;
   const hold = (next: string[]) => {
@@ -95,18 +99,26 @@ export function watchRunLogsOfConnection(companyId: string, namesItsRuns: boolea
     addInterest(next);
     removeInterest(previous);
   };
-  const holdEveryRun = () => hold([key(companyId, EVERY_RUN)]);
-  const negotiation = namesItsRuns && active ? setTimeout(holdEveryRun, NEGOTIATION_MS) : undefined;
-  negotiation?.unref?.();
-  if (!namesItsRuns) holdEveryRun();
+  let deadline: NodeJS.Timeout | undefined;
+  const holdEveryRunIn = (delay: number) => {
+    clearTimeout(deadline);
+    if (!active || stopped) return;
+    deadline = setTimeout(() => hold([key(companyId, EVERY_RUN)]), delay);
+    deadline.unref?.();
+  };
+  let named = false;
+  holdEveryRunIn(HELLO_MS);
   return {
-    set(runIds: ReadonlySet<string>) {
-      clearTimeout(negotiation);
+    /** `null`: the client said hello, so it will name its runs. */
+    set(runIds: ReadonlySet<string> | null) {
+      if (runIds === null) { if (!named) holdEveryRunIn(NAMING_MS); return; }
+      named = true;
+      clearTimeout(deadline);
       hold([...runIds].filter(isUuidLike).map(runId => key(companyId, runId.toLowerCase())));
     },
     stop() {
       if (stopped) return;
-      clearTimeout(negotiation);
+      clearTimeout(deadline);
       stopped = true;
       removeInterest(held);
       held = [];
@@ -137,6 +149,8 @@ export interface RunLogBackground {
   mayWait(): boolean;
   /** Called when somebody starts to watch. Returns the unsubscribe. */
   onWatched(wake: () => void): () => void;
+  /** Whether somebody could already have been there, unheard, when this piece of output came. Such a piece goes to the live stream. */
+  mayHaveBeenWatched(at: number): boolean;
 }
 
 /**
@@ -146,12 +160,16 @@ export interface RunLogBackground {
 export function runLogBackground(companyId: string, runId: string, watchedForMs = 0): RunLogBackground {
   const from = Date.now() + watchedForMs;
   const item = key(companyId, runId);
+  let watchedAt = Number.NEGATIVE_INFINITY;
   return {
+    // Young now, or young when somebody was first heard of after it: the write itself can take longer than the signal.
+    mayHaveBeenWatched: at => at >= Date.now() - HANDOFF_MS || (watchedAt >= at && at >= watchedAt - HANDOFF_MS),
     mayWait() {
       const now = Date.now();
       return hearingUntil > now && now >= from && !watched(companyId, runId, now);
     },
-    onWatched(wake) {
+    onWatched(listener) {
+      const wake = () => { watchedAt = Date.now(); listener(); };
       let wakes = writers.get(item);
       if (!wakes) writers.set(item, wakes = new Set());
       wakes.add(wake);
