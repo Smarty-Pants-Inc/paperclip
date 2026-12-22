@@ -29,9 +29,8 @@ const STARTUP_FIRST_DIAL_MS = 300, STARTUP_REDIAL_MS = 250, STARTUP_FAST_REDIALS
 const RATE_LIMITED_REDIAL_MS = [2_000, 4_000, 8_000] as const;
 const REFUSED_REDIAL_MS = [100, 150, 250, 500, 1_000, 2_000, 4_000, 8_000] as const;
 // The last dial of a wait starts no later than this before the deadline, so its 15 s handshake and the sign-in still fit.
-// A refusal of that dial ends the wait. (A shorter wait keeps a quarter of itself.) A Retry-After that ends later than
-// that is still obeyed while 5 s are left to sign in. Only one that outlasts the wait gets the last dial early, on
-// purpose: without it a live run's conversation would be lost for certain.
+// A refusal of that dial ends the wait. (A shorter wait keeps a quarter of itself.) A Retry-After is obeyed as sent while
+// it leaves 5 s to sign in. One that ends later ends the wait at once: no dial comes before the time the edge asked for.
 const FINAL_REDIAL_RESERVE_MS = 20_000, RETRY_AFTER_RESERVE_MS = 5_000;
 // Fork: a Node timer can wake a millisecond or two before the time it was set for, so the last dial counts as the last within this slack.
 const TIMER_EARLY_MS = 10;
@@ -311,6 +310,8 @@ async function closeOwnedWire(wire: WsJsonWireConnection): Promise<void> {
 async function openEndpoint(input: {
   endpoint: RunnerIngressEndpoint;
   signal: AbortSignal;
+  /** Fork: no handshake outlives the wait it belongs to. */
+  deadline: number;
   onWire: (wire: WsJsonWireConnection) => void;
 }): Promise<{ wire: WsJsonWireConnection; statusCode: number | null }> {
   validateEndpoint(input.endpoint);
@@ -321,7 +322,7 @@ async function openEndpoint(input: {
       followRedirects: false,
       perMessageDeflate: false,
       maxPayload: MAX_FRAME_BYTES,
-      handshakeTimeout: 15_000,
+      handshakeTimeout: Math.max(1, Math.min(15_000, input.deadline - Date.now())),
     });
     const wire = new WsJsonWireConnection(socket);
     const onAbort = () => {
@@ -542,6 +543,7 @@ export function connectRunnerPrpIngress(input: {
         const opened = await openEndpoint({
           endpoint,
           signal: abort.signal,
+          deadline: recoveryDeadline,
           onWire: (wire) => {
             ownedWires.add(wire);
             wire.socket.once("close", () => ownedWires.delete(wire));
@@ -644,8 +646,11 @@ export function connectRunnerPrpIngress(input: {
           }
         }
         const refusal = edgeRefusal(endpoint, error, statusCode);
-        const lastDialAt = recoveryDeadline - Math.min(FINAL_REDIAL_RESERVE_MS, waitMs / 4);
-        if (Date.now() >= recoveryDeadline || (refusal !== null && dialledAt >= lastDialAt - TIMER_EARLY_MS)) {
+        const asked = refusal !== null && Number((error as { retryAfterMs?: number | null }).retryAfterMs) || 0;
+        const now = Date.now(), lastDialAt = recoveryDeadline - Math.min(FINAL_REDIAL_RESERVE_MS, waitMs / 4),
+          latestAskedAt = recoveryDeadline - Math.min(RETRY_AFTER_RESERVE_MS, waitMs / 16);
+        if (now >= recoveryDeadline - TIMER_EARLY_MS
+          || (refusal !== null && (asked > 0 ? now + asked > latestAskedAt : dialledAt >= lastDialAt - TIMER_EARLY_MS))) {
           if (refusal !== null) input.onDialRefused?.({ httpStatus: statusCode, refusals: refusals + 1, redialInMs: null });
           // A lapsed lease is the root cause even when a later reconnect
           // fails authentication; keep that failure as the cause.
@@ -684,14 +689,10 @@ export function connectRunnerPrpIngress(input: {
         }
         if (refusal !== null) {
           const steps = refusal === "rate_limited" ? RATE_LIMITED_REDIAL_MS : REFUSED_REDIAL_MS;
-          const asked = (error as { retryAfterMs?: number | null }).retryAfterMs ?? null;
-          const wait = asked !== null && asked > 0
-            ? asked * (1 + random() * 0.25)
-            : steps[Math.min(refusals, steps.length - 1)]! * (0.75 + random() * 0.5);
+          const redialInMs = Math.max(1, Math.round(asked > 0
+            ? Math.min(asked * (1 + random() * 0.25), latestAskedAt - now)
+            : Math.min(steps[Math.min(refusals, steps.length - 1)]! * (0.75 + random() * 0.5), lastDialAt - now)));
           refusals += 1;
-          const now = Date.now(), latestAskedAt = recoveryDeadline - Math.min(RETRY_AFTER_RESERVE_MS, waitMs / 16);
-          const latestAt = asked !== null && asked > 0 && now + asked <= latestAskedAt ? Math.max(lastDialAt, latestAskedAt) : lastDialAt;
-          const redialInMs = Math.max(1, Math.round(Math.min(wait, latestAt - now)));
           input.onDialRefused?.({ httpStatus: statusCode, refusals, redialInMs });
           await delay(redialInMs, abort.signal);
           continue;
