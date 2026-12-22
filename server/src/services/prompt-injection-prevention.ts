@@ -5,12 +5,13 @@ import { agents, budgetReservations, companies, companyPromptInjectionPrevention
   connectionGrantMembers, connectionGrants, promptInjectionInvocations, companySecrets, heartbeatRuns,
   runIdentityContexts, issues, projects, costEvents, toolConnections, type Db } from "@paperclipai/db";
 import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, aiConnectionCatalogSlug, aiConnectionMetadataSchema,
-  updatePromptInjectionPreventionSchema, centsToUnits, unitsToCents,
+  promptInjectionPreventionSchema, updatePromptInjectionPreventionSchema, centsToUnits, unitsToCents, type AiConnectionMetadata,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention, type PromptInjectionModelOutcome,
   type PromptInjectionFallbackReason, type PromptInjectionTestResult, type DecisionUsage } from "@paperclipai/shared";
 import { HttpError, forbidden } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { supportsPromptInjectionChecks } from "./prompt-injection-connection.js";
+import { promptInjectionPause, recordPromptInjectionOutcome } from "./prompt-injection-pause.js";
 import { withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
@@ -134,11 +135,14 @@ export function promptInjectionPreventionService(db: Db, options: {
     });
   }
   async function configure(companyId: string, userId: string, input: UpdatePromptInjectionPrevention) {
-    const data = updatePromptInjectionPreventionSchema.parse(input);
+    const data = promptInjectionPreventionSchema.parse(input);
     await withAccountingTransaction(db, companyId, async (tx, publications) => {
       const [previous] = await tx.select().from(companyPromptInjectionPrevention).where(eq(companyPromptInjectionPrevention.companyId, companyId));
       const disabling = !data.enabled && previous?.connectionId === data.connectionId && previous?.grantId === data.grantId;
-      if (!disabling && data.connectionId && data.grantId) await aiConnectionService(tx).selectPromptInjectionPrevention({ companyId, userId, connectionId: data.connectionId, grantId: data.grantId });
+      const selected = !disabling && data.connectionId && data.grantId
+        ? await aiConnectionService(tx).selectPromptInjectionPrevention({ companyId, userId, connectionId: data.connectionId, grantId: data.grantId }) : null;
+      // A gateway names its own models. OpenRouter's IDs never start with openrouter/. Turning checks off keeps the saved ID.
+      if (selected?.metadata.routing?.kind !== "gateway" && !(disabling && data.model === previous.model)) updatePromptInjectionPreventionSchema.parse(data);
       const values = { ...data, companyId, updatedAt: new Date() };
       await tx.insert(companyPromptInjectionPrevention).values(values).onConflictDoUpdate({ target: companyPromptInjectionPrevention.companyId, set: values });
       await logActivity(tx, { companyId, actorType: "user", actorId: userId, action: "prompt_injection_prevention.configured", entityType: "company", entityId: companyId, details: data }, publications);
@@ -186,7 +190,7 @@ export function promptInjectionPreventionService(db: Db, options: {
       sponsoredBackground: context.source === "gateway" && !userId });
     return { config, connection, userId, agentId, runId, identityContextId, issueId, projectId, admissionAgent, actorType: context.actorType, actorId: context.actorId, context };
   }
-  async function settle(invocation: typeof promptInjectionInvocations.$inferSelect, outcome: PromptInjectionProviderOutcome) {
+  async function settle(invocation: typeof promptInjectionInvocations.$inferSelect, outcome: PromptInjectionProviderOutcome, dispatched?: AiConnectionMetadata) {
     await withBudgetSpan("budget.accounting.settlement", () => withOperationAccountingTransaction(db, invocation.companyId, async (tx, publications) => {
       const receipt = outcome.receipt;
       // Keep dispatch identity on the invocation even if its task or agent was
@@ -210,6 +214,13 @@ export function promptInjectionPreventionService(db: Db, options: {
         if (!existing || outcome.errorCode === "interrupted") return;
         if (current.errorCode !== "interrupted" && (existing.costStatus !== "unpriced" || receipt.costStatus === "unpriced")) return;
       }
+      let connection = dispatched;
+      if (!connection) {
+        const [row] = await tx.select({ config: toolConnections.config }).from(toolConnections).where(and(
+          eq(toolConnections.companyId, invocation.companyId), eq(toolConnections.id, invocation.connectionId)));
+        connection = aiConnectionMetadataSchema.safeParse(row?.config.ai).data;
+      }
+      const gateway = connection?.routing?.kind === "gateway" ? aiConnectionCatalogSlug(connection.provider, connection.routing) : null;
       let event: { id: string };
       if (existing) {
         const receiptUsage = { inputTokens: receipt.inputTokens ?? current.inputTokens ?? 0, cachedInputTokens: 0,
@@ -237,11 +248,6 @@ export function promptInjectionPreventionService(db: Db, options: {
         }
         event = existing;
       } else {
-        const [connection] = await tx.select({ config: toolConnections.config }).from(toolConnections).where(and(
-          eq(toolConnections.companyId, invocation.companyId), eq(toolConnections.id, invocation.connectionId)));
-        const metadata = aiConnectionMetadataSchema.safeParse(connection?.config.ai);
-        const gateway = metadata.success && metadata.data.routing?.kind === "gateway"
-          ? aiConnectionCatalogSlug(metadata.data.provider, metadata.data.routing) : null;
         event = await createCostEventInTransaction(tx, invocation.companyId, {
         usageKind: "prompt_injection", responsibleUserId: invocation.responsibleUserId, ...links,
         // Run attribution lives on the invocation. Run receipt reconciliation must not ingest this independent charge.
@@ -258,7 +264,10 @@ export function promptInjectionPreventionService(db: Db, options: {
         violation: outcome.verdict?.violation ?? null, findings: outcome.verdict?.findings ?? null, errorCode: outcome.errorCode ?? null, costEventId: event.id, providerRequestId: receipt.providerRequestId ?? current.providerRequestId,
         inputTokens: receipt.inputTokens ?? current.inputTokens, outputTokens: receipt.outputTokens ?? current.outputTokens, finishedAt, durationMs: Math.max(0, finishedAt.getTime() - invocation.startedAt.getTime()),
       }).where(and(eq(promptInjectionInvocations.companyId, invocation.companyId), eq(promptInjectionInvocations.id, invocation.id)));
-      if (receipt.costStatus !== "unpriced") await tx.update(budgetReservations).set({ state: outcome.noProviderWork ? "released" : "settled", settledAt: finishedAt }).where(and(
+      // No later receipt can price a gateway check, so its hold ends here: a hold kept for good would block deleting the agent.
+      // The unpriced cost event stays, and a budget blocks on that unless it allows unpriced usage.
+      const unpriced = receipt.costStatus === "unpriced";
+      if (!unpriced || gateway) await tx.update(budgetReservations).set({ state: outcome.noProviderWork || unpriced ? "released" : "settled", settledAt: finishedAt }).where(and(
         eq(budgetReservations.companyId, invocation.companyId), eq(budgetReservations.promptInjectionInvocationId, invocation.id), eq(budgetReservations.state, "held"),
       ));
     }), { "budget.accounting.owner": "classifier" });
@@ -276,6 +285,10 @@ export function promptInjectionPreventionService(db: Db, options: {
     try { selected = await resolve(context, db, false, options.completeContext); context = selected.context; }
     catch (error) { const reason = unavailableReason(error); if (reason) return { status: "unavailable", reason }; throw error; }
     if (!promptInjectionRequestFits(prompt, selected.config.model)) return { status: "unavailable", reason: "input_too_large" };
+    // A settings test always asks the model, and its answer ends a pause.
+    const pauseKey = [context.companyId, selected.config.connectionId, selected.config.grantId, selected.config.model].join(":");
+    const paused = context.source === "gateway" ? promptInjectionPause(pauseKey) : null;
+    if (paused) return { status: "unavailable", reason: paused };
     const secretId = selected.connection.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")?.secretId;
     const [credentialSnapshot] = secretId ? await db.select({ id: companySecrets.id, status: companySecrets.status, version: companySecrets.latestVersion })
       .from(companySecrets).where(and(eq(companySecrets.companyId, context.companyId), eq(companySecrets.id, secretId))) : [];
@@ -332,8 +345,7 @@ export function promptInjectionPreventionService(db: Db, options: {
         issueId: current.issueId, projectId: current.projectId, runId: current.runId, identityContextId: current.identityContextId,
         connectionId: current.connection.connection.id, grantId: current.connection.grant.id, policyVersion: PROMPT_INJECTION_POLICY_VERSION, model: current.config.model!,
       }).returning();
-      // A gateway need not report a price, so a hold might never settle: it would count against budgets and block deleting the agent for good.
-      if (current.connection.metadata.routing?.kind !== "gateway") await tx.insert(budgetReservations).values({ companyId: context.companyId, promptInjectionInvocationId: invocation.id, agentId: current.agentId,
+      await tx.insert(budgetReservations).values({ companyId: context.companyId, promptInjectionInvocationId: invocation.id, agentId: current.agentId,
         projectId: current.projectId, amountCents: unitsToCents(amount), providerStartedAt: invocation.startedAt });
       await queueBudgetEvaluation(tx, { companyId: context.companyId, agentId: current.agentId, projectId: current.projectId });
       return { invocation };
@@ -350,7 +362,9 @@ export function promptInjectionPreventionService(db: Db, options: {
         } }
       : await providerCall({ credential, model: invocation.model, prompt, signal,
         ...(selected.connection.metadata.routing?.kind === "gateway" ? { gateway: selected.connection.metadata } : {}) });
-    await settle(invocation, outcome);
+    // A stopped caller says nothing about the connection.
+    if (!signal?.aborted) recordPromptInjectionOutcome(pauseKey, outcome);
+    await settle(invocation, outcome, selected.connection.metadata);
     signal?.throwIfAborted();
     const { inputTokens, outputTokens, costCents, costStatus } = outcome.receipt;
     const usage = { inputTokens, outputTokens, costCents, costStatus };

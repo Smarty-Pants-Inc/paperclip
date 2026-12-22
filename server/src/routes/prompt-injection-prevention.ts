@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import type { Db } from "@paperclipai/db";
-import { updatePromptInjectionPreventionSchema } from "@paperclipai/shared";
+import { promptInjectionPreventionSchema } from "@paperclipai/shared";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { canManageAiConnections } from "./ai-connections.js";
 import { forbidden } from "../errors.js";
@@ -27,7 +27,7 @@ export function promptInjectionPreventionRoutes(db: Db) {
     if (settingsResult.status === "rejected") throw settingsResult.reason;
     res.json({ canManage, settings: settingsResult.value, choices: choicesResult.value });
   });
-  router.put("/companies/:companyId/prompt-injection-prevention", validate(updatePromptInjectionPreventionSchema), async (req, res) => {
+  router.put("/companies/:companyId/prompt-injection-prevention", validate(promptInjectionPreventionSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId); assertBoard(req);
     if (!(await canManageAiConnections(db, req, companyId))) throw forbidden();
@@ -45,9 +45,9 @@ export function promptInjectionPreventionRoutes(db: Db) {
     // Prevent an unhandled rejection if connection validation fails before a slow catalog request rejects.
     modelsPromise.catch(() => {});
     const routing = (await connectionPromise)?.metadata?.routing;
-    // A gateway serves the models saved on its connection, not OpenRouter's catalog.
-    const models = routing?.kind === "gateway" ? routing.models : await modelsPromise;
-    const payload = models.map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") }));
+    // A gateway serves the models saved on its connection, under their own IDs. OpenRouter's catalog adds a prefix to its IDs.
+    const payload = routing?.kind === "gateway" ? routing.models
+      : (await modelsPromise).map(m => ({ ...m, id: m.id.replace(/^openrouter\//, "") }));
     res.setHeader("Cache-Control", "private, max-age=300");
     res.json(payload);
   });

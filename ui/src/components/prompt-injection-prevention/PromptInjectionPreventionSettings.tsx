@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PROMPT_INJECTION_DEFAULT_MODEL, aiConnectionCatalogSlug, updatePromptInjectionPreventionSchema,
+import { PROMPT_INJECTION_DEFAULT_MODEL, aiConnectionCatalogSlug, promptInjectionPreventionSchema, updatePromptInjectionPreventionSchema,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention,
   type PromptInjectionTestResult, type AiManagedConnectionSummary } from "@paperclipai/shared";
 import { promptInjectionPreventionApi } from "@/api/prompt-injection-prevention";
@@ -53,6 +53,8 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
   }, [newlyConnectedId, choices, onConnectionChange, onRequestModels]);
   const selected = choices.find(c => c.grantId === draft.grantId);
   const dirty = revision !== draftRevision;
+  // The server decides for a connection that is gone: turning checks off must stay possible.
+  const schema = selected && selected.routing?.kind !== "gateway" ? updatePromptInjectionPreventionSchema : promptInjectionPreventionSchema;
   return <section aria-label="Prompt Injection Prevention" className="max-w-2xl space-y-4">
     <h2 className="text-lg font-semibold">Prompt Injection Prevention</h2>
     <p className="text-sm text-muted-foreground">Check tool results for instructions that could redirect your agents. The selected provider receives tool content and charges API usage. Built-in detection is used when the model is unavailable.</p>
@@ -96,7 +98,7 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
         <Button variant="outline" size="sm" onClick={onTest} disabled={dirty || !settings.enabled || saving || testing}>{testing ? "Testing…" : "Test model checks"}</Button>
         <p className="text-xs text-muted-foreground">{dirty ? "Save changes before testing." : "Tests two fixed samples with an API charge."}</p>
       </div>
-      {dirty && <Button disabled={saving || testing || !updatePromptInjectionPreventionSchema.safeParse(draft).success || (draft.enabled && selected?.status !== "connected")}
+      {dirty && <Button disabled={saving || testing || !schema.safeParse(draft).success || (draft.enabled && selected?.status !== "connected")}
         onClick={() => onSave(draft)}>{saving ? "Saving…" : "Save prompt injection settings"}</Button>}
     </div>
   </section>;

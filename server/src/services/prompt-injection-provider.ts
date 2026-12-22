@@ -8,6 +8,8 @@ import {
   type PromptInjectionVerdict, type PromptInjectionFallbackReason,
 } from "@paperclipai/shared";
 import { fastResponseModel } from "./fast-response-provider.js";
+import { gatewayApiRoot } from "./gateway-models.js";
+import { providerRetryAt } from "./provider-retry-after.js";
 import { providerUsageReceipt } from "./provider-usage.js";
 import type { DecisionProviderReceipt } from "./decision-model-provider.js";
 
@@ -62,7 +64,17 @@ export interface PromptInjectionProviderOutcome {
   verdict?: PromptInjectionVerdict;
   errorCode?: PromptInjectionFallbackReason;
   noProviderWork?: boolean;
+  /** The deadline passed, or a proxy says that nothing behind it answered. */
+  noAnswer?: boolean;
+  /** When a rate-limited provider asks to be tried again. */
+  retryAt?: number;
   receipt: DecisionProviderReceipt;
+}
+/** Agents take a Messages address without its version, and add it themselves. */
+function classifierGateway(metadata: AiConnectionMetadata): AiConnectionMetadata {
+  const { routing } = metadata;
+  return routing?.protocol === "messages" && routing.baseUrl
+    ? { ...metadata, routing: { ...routing, baseUrl: gatewayApiRoot(routing.baseUrl) } } : metadata;
 }
 const object = (v: unknown): Record<string, unknown> => v && typeof v === "object" ? v as Record<string, unknown> : {};
 export async function runPromptInjectionProvider(input: {
@@ -86,7 +98,7 @@ export async function runPromptInjectionProvider(input: {
       return (options.fetch ?? globalThis.fetch)(url, { ...init, redirect: "error" });
     };
     const native = input.gateway
-      ? fastResponseModel({ metadata: input.gateway, credential: input.credential, model: input.model }, guardedFetch)
+      ? fastResponseModel({ metadata: classifierGateway(input.gateway), credential: input.credential, model: input.model }, guardedFetch)
       : createOpenRouter({ apiKey: input.credential, headers: OPENROUTER_ATTRIBUTION_HEADERS, fetch: guardedFetch })
         .chat(input.model, { usage: { include: true } });
     const model = { ...native, specificationVersion: native.specificationVersion, provider: native.provider,
@@ -126,7 +138,9 @@ export async function runPromptInjectionProvider(input: {
     if (noProviderWork) receipt = { ...receipt, inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",
       pricingProvenance: { source: "unknown", evidence: requestTooLarge ? "Request exceeded byte limit before dispatch" : `Provider rejected request (HTTP ${status})` } };
     // The service settles this receipt before propagating caller cancellation.
-    return { receipt, noProviderWork, errorCode: requestTooLarge ? "input_too_large" : signal.aborted ? "timeout" : status === 401 || status === 403 ? "provider_auth_failed"
+    const retryAt = status === 429 ? providerRetryAt(String(object(failure.responseHeaders)["retry-after"] ?? "")) : undefined;
+    const noAnswer = deadline.signal.aborted || [502, 503, 504].includes(status);
+    return { receipt, noProviderWork, ...(noAnswer ? { noAnswer } : {}), ...(retryAt ? { retryAt } : {}), errorCode: requestTooLarge ? "input_too_large" : signal.aborted ? "timeout" : status === 401 || status === 403 ? "provider_auth_failed"
       : status === 429 ? "provider_rate_limited" : status === 413 || (status === 400 && /context.length|context_length|too many tokens/i.test(String(failure.responseBody)))
         ? "input_too_large" : "provider_failed" };
   } finally { clearTimeout(timer); }

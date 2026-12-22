@@ -8,8 +8,9 @@ A connection manager can choose a **shared OpenRouter API-key connection** or a
 **shared model gateway connection**, optionally edit the model, enable model
 checks, and save. A gateway connection sends each check to its own saved address
 with its own key, over Chat Completions, Responses or Messages, and offers the
-models saved on it. Its checks go nowhere else: if the gateway is slow, full or
-down, built-in detection decides. For OpenRouter, the default is
+models saved on it. A Messages address works with or without its version at the
+end. Its checks go nowhere else: if the gateway is slow, full or down, built-in
+detection decides. For OpenRouter, the default is
 `openai/gpt-oss-safeguard-20b`. Use an OpenRouter API model ID without an extra
 `openrouter/` prefix. Model suggestions are optional; a catalog outage does not
 prevent manual entry. New companies and existing installations stay unconfigured
@@ -38,6 +39,16 @@ The guard records `input_redaction_mismatch` and scans the complete original
 result with regex without dispatching or charging a model request. This prevents
 instructions in secret-named fields of root strings or arrays from being
 hidden behind a safe verdict, while preserving existing return values.
+
+After two checks in a row with no answer (the deadline below passes, or a proxy
+returns HTTP 502, 503 or 504), built-in detection decides at once for one minute,
+so that tool calls do not each wait for a silent connection. Then one check tries
+again. After HTTP 429 with
+`Retry-After`, the pause is as long as the provider asks, at most five minutes. A
+result decided in a pause records the reason that started it, and has no
+invocation. **Test model checks** always asks
+the model, and an answer ends the pause. The pause is kept in memory for each
+server process and connection. It applies to OpenRouter and to a gateway.
 
 Each classification makes at most one provider request, with a 10-second deadline
 that cancels the request. Client disconnects and existing active-run cancellation
@@ -96,9 +107,10 @@ interrupted accounting without rerunning the classifier.
 
 Charges use `usageKind: prompt_injection`, biller `openrouter` (or the gateway
 connection's kind, such as `chat-completions-api`), and idempotency
-key `prompt-injection:<invocation-id>`. A gateway check records its tokens,
-and a price only if the gateway reports one. It places no budget hold, because a
-hold without a price would never settle; budgets still refuse new checks. Run correlation stays on the invocation;
+key `prompt-injection:<invocation-id>`. A gateway check holds budget like any other
+while it runs. It records its tokens, and a price only if the gateway reports one.
+Its hold ends with the check, because no later receipt can price it; an unpriced
+charge stays visible, and a budget blocks on it unless it allows unpriced usage. Run correlation stays on the invocation;
 these service costs have no heartbeat run receipt. Known provider rejection
 releases the hold. Uncertain billing stays unpriced and retains its reservation
 until billing reconciliation. Agent deletion cannot discard unresolved classifier
