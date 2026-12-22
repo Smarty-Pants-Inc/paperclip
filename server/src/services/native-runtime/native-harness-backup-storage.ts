@@ -1,7 +1,7 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import os from "node:os";
 import { pipeline } from "node:stream/promises";
@@ -218,9 +218,14 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     await captureNativeHarnessArchive(input.root, archive, input.signal, input.maxArchiveBytes, providerArtifacts ? ["provider-artifacts"] : []);
     // One read of the private archive digests it, encrypts it and digests the
     // stored bytes, on a worker thread. The tag stays in the wrapped key record.
-    const iv = randomBytes(12);
+    // The seal can wait behind other files, and its digests describe whatever it
+    // read: only an unchanged file identity shows that this is what was captured.
+    const iv = randomBytes(12), before = await lstat(archive);
     const sealed = await encryptFileOffThread({ source: archive, target: encrypted, detachTag: true, prefix: new Uint8Array(),
       key, iv, aad: aad(binding) }, input.signal);
+    const after = await lstat(archive);
+    if (!before.isFile() || sealed.plaintextBytes !== before.size || after.dev !== before.dev || after.ino !== before.ino
+      || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) fail("archive_changed");
     if (sealed.authTag?.length !== 16) fail("seal_invalid");
     const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
     const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...(providerArtifacts ? { providerArtifacts } : {}),

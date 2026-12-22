@@ -1448,7 +1448,8 @@ export function warmIdleCloseRetryDelayMs(retry: number): number {
 /** The server's own backup-path failure codes. No other failure text is logged by the close paths below. */
 const WARM_CLOSE_FAILURE_CODES = new Set([
   "native_harness_archive_invalid", "native_harness_backup_entry_limit", "native_harness_backup_size_mismatch",
-  "native_harness_backup_source_changed", "native_harness_backup_unsupported_entry", "native_harness_storage_owner_missing",
+  "native_harness_backup_source_changed", "native_harness_backup_unsupported_entry", "native_harness_storage_archive_changed",
+  "native_harness_storage_owner_missing",
   "native_harness_storage_size_mismatch", "native_harness_storage_owner_superseded", "native_runner_checkpoint_owner_lost",
 ]);
 
