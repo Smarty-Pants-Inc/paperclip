@@ -490,6 +490,16 @@ export async function workspaceArchive(input: {
       if (error.code !== "ENOENT") throw error; return null;
     });
   };
+  // The log in which Git names its stashes. With a ref such as refs/stash/name, and so no stash, its path is a directory.
+  const stashLog = async (repo: string, refs: string) => {
+    if (!/ refs\/stash$/mu.test(refs)) return "";
+    const file = await fs.realpath(await gitStatePath(repo, "logs/refs/stash"))
+      .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
+    if (!file || !(await fs.lstat(file)).isFile()) return "";
+    const chunks: Buffer[] = [];
+    await readStableFile(file, async chunk => { chunks.push(Buffer.from(chunk)); });
+    return Buffer.concat(chunks).toString("latin1");
+  };
   const gitObjectFiles = async (repo: string) => {
     const objects = await gitStatePath(repo, "objects");
     const files: Array<{ path: string; identity: string[] }> = [];
@@ -671,7 +681,7 @@ export async function workspaceArchive(input: {
       const tree = path.join(scratch, "tree"); await fs.mkdir(tree, { mode: 0o700 });
       const before = await walk(root, true, true);
       const repositories = repositoryOrder = [...new Set(directories)];
-      const gitSignatures = new Map<string, string>();
+      const gitSignatures = new Map<string, string>(), stashLogs = new Map<string, string>();
       const signature = async (repo: string, settings?: Awaited<ReturnType<typeof portableGitSettings>>) => {
         const fence = await assertGitSourceFence(repo);
         const operation = await assertGitOperationComplete(repo);
@@ -685,11 +695,15 @@ export async function workspaceArchive(input: {
           git(repo, ["symbolic-ref", "-q", "HEAD"]).catch(() => git(repo, ["rev-parse", "HEAD"])),
         ]);
         const partial = config.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
-        const [indexHash, objectFiles] = await Promise.all([
+        const [stashes, indexHash, objectFiles] = await Promise.all([
+          stashLog(repo, refsOut),
           hashFile(index).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error)),
           shallow || partial ? gitObjectFiles(repo).then(r => r.files) : Promise.resolve(null),
         ]);
-        return JSON.stringify([statusOut, refsOut, headOut, indexHash, config, shallow, sparse, objectFiles, operation, fence]);
+        // The copy uses the log of the first signature, which the later ones compare.
+        const relative = path.relative(root, repo);
+        if (!stashLogs.has(relative)) stashLogs.set(relative, stashes);
+        return JSON.stringify([statusOut, refsOut, headOut, indexHash, config, shallow, sparse, objectFiles, operation, fence, stashes]);
       };
       for (let index = 0; index < repositories.length; index++) {
         const relative = repositories[index]!, repo = path.join(root, relative), normalized = path.join(scratch, `repo-${index}.git`);
@@ -757,8 +771,7 @@ export async function workspaceArchive(input: {
           "--no-write-fetch-head", "--no-auto-maintenance", "--", repo, object]);
         // Only this log names the stashes before the newest. A stash with a lost
         // object is left out: Git's check would refuse the whole copy for it.
-        const stashes = (await fs.readFile(await gitStatePath(repo, "logs/refs/stash"), "latin1")
-          .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return ""; }))
+        const stashes = (stashLogs.get(relative) ?? await stashLog(repo, refs))
           .match(/^[0-9a-f]+ [0-9a-f]+ [^\n]*\n/gmu)?.map(row => ({ row, object: row.split(" ")[1]! })) ?? [];
         if (stashes.length) {
           const gitFailed = (error: { code?: unknown }) => typeof error?.code === "number" ? false : Promise.reject(error);
