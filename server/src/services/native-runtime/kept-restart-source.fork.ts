@@ -23,7 +23,13 @@ const record = (v: unknown): Record<string, unknown> => v && typeof v === "objec
 type Source = Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "agentId" | "id" | "nativeIssueId" | "nativeSessionId" | "errorCode" | "status">;
 type SavedWake = { id: string; author: string; ids: string[] };
 export const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
-type Pin = {
+// A previously settled task can have several losses before the first
+// automatic recovery decision. Unlike a new burst, there are no older
+// decision receipts to walk. The worker must re-prove every failed attempt.
+type SettledPin = { held: true; stage: true; wake?: never; pointerId: string; writerId: string; writerDigest: string;
+  sessionId: string; uploads: string[]; digest: string };
+type Pin = SettledPin | {
+  held?: never;
   pointerId: string; lastRunId: string; writerId: string; sessionId: string; stage: boolean;
   sourceDigest: string; writerDigest: string; uploads: string[]; wake?: SavedWake; acceptedTransport?: true;
   events: { run: string; last: string; count: number }[];
@@ -55,7 +61,7 @@ async function stoppedAcceptedTransport(db: Pick<Db, "select">, source: Source) 
 
 /** Record identities and digests only. A later event is not part of the turn
  * the system settled. Lifecycle and accounting updates are not provider work. */
-export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, checkpoint: unknown, stage: boolean,
+export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown, stage: boolean,
   wake?: SavedWake, remaining = NATIVE_RESUME_CANDIDATE_WINDOW): Promise<Pin | undefined> {
   const { companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId } = source;
   if (!issueId || !sessionId || source.status !== "failed" || !checkpoint || (stage && remaining < 2)) return;
@@ -109,21 +115,25 @@ export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, che
   if (pointer.lastRunId !== writerId && !uploads.includes(pointer.lastRunId)) return;
   const acceptedTransport = source.errorCode === "native_provider_terminal_failed";
   if (acceptedTransport && (stage || !await stoppedAcceptedTransport(db, source))) return;
-  const events = await db.select({ run: heartbeatRunEvents.runId,
-    last: sql<string>`max(${heartbeatRunEvents.id})::text`, count: sql<number>`count(*)::int`,
-  }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
-    inArray(heartbeatRunEvents.runId, [source.id, writerId]),
-    sql`${heartbeatRunEvents.eventType} ~ '^(harness|session|provider|turn|item|tool)\\.'`))
-    .groupBy(heartbeatRunEvents.runId).orderBy(heartbeatRunEvents.runId);
+  const events = await checkpointEvents(db, companyId, [source.id, writerId]);
   if (stage && events.some(event => event.run === source.id)) return;
   return { pointerId: pointer.id, lastRunId: pointer.lastRunId, writerId, sessionId, stage, events, uploads,
     writerDigest, sourceDigest: nativeSha256(staged), ...(wake ? { wake } : {}),
     ...(acceptedTransport ? { acceptedTransport: true as const } : {}) };
 }
 
+export function checkpointEvents(db: Db, companyId: string, runIds: string[]) {
+  return db.select({ run: heartbeatRunEvents.runId,
+    last: sql<string>`max(${heartbeatRunEvents.id})::text`, count: sql<number>`count(*)::int`,
+  }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
+    inArray(heartbeatRunEvents.runId, runIds),
+    sql`${heartbeatRunEvents.eventType} ~ '^(harness|session|provider|turn|item|tool)\\.'`))
+    .groupBy(heartbeatRunEvents.runId).orderBy(heartbeatRunEvents.runId);
+}
+
 /** The selector, not an untrusted context hint, binds the exact receiving run
  * through its primary receipt. A later ordinary Send is not this successor. */
-export async function readKeptRestart(db: Pick<Db, "select">, input: { companyId: string; agentId: string; issueId: string;
+export async function readKeptRestart(db: Db, input: { companyId: string; agentId: string; issueId: string;
   normalizedSessionId: string; currentRunId?: string }, source: Source & { runnerProfileJson: { sessionCheckpoint: unknown } },
   remaining = NATIVE_RESUME_CANDIDATE_WINDOW): Promise<Pin | undefined> {
   const { companyId, agentId, issueId, currentRunId } = input;
@@ -175,7 +185,15 @@ export async function readKeptRestart(db: Pick<Db, "select">, input: { companyId
         and ${heartbeatRuns.resultJson}->>'firstTurnDispatchCommitted' is distinct from 'true'
         and ${heartbeatRuns.runnerProfileJson}#>>'{nativeControllerRecovery,schema}' is null`
         : inArray(nativeRunFinalizations.phase, ["committed", "terminal_failure"])));
-  if (!live || live.errorCode !== source.errorCode || failedAtRunnerStageUpload(live) !== pin.stage) return;
+  if (!live || live.errorCode !== source.errorCode) return;
+  if (pin.held) {
+    if (fresh.trigger !== "held_recovery" || fresh.delivery !== "recorded" || typeof fresh.recordedAt !== "string") return;
+    const { untouchedWriter } = await import("./person-retry-checkpoint.fork.js");
+    const proof = await untouchedWriter(db, { companyId, agentId, issueId, sourceId: source.id,
+      runId: currentRunId, supersededAt: fresh.recordedAt, held: true });
+    return proof && isDeepStrictEqual({ ...proof, held: true, stage: true }, pin) ? pin : undefined;
+  }
+  if (failedAtRunnerStageUpload(live) !== pin.stage) return;
   const verified = await pinKeptRestart(db, source, source.runnerProfileJson.sessionCheckpoint, pin.stage, pin.wake, remaining);
   return isDeepStrictEqual(verified, pin) ? verified : undefined;
 }

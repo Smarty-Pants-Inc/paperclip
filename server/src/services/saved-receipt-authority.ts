@@ -17,6 +17,7 @@ type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "st
 export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusDecisionId"> & {
   wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
   wait?: Record<string, unknown>;
+  liftedForAnswer?: true;
   originalReason?: string | null;
   explicitRetryRunId?: string;
   explicitRetryAt?: string;
@@ -99,7 +100,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     )).limit(1);
     if (veto) return false;
   }
-  if (!await savedReplyStillWanted(tx, task, agentId, decision.sourceRunId, cutoff)) return false;
+  if (!await savedInputFollowsStops(tx, task, agentId, cutoff, decision.sourceRunId)) return false;
   if (decision.kind === "dependency") {
     const { listIssueDependencyReadinessMap } = await import("./issues.js");
     return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
@@ -110,10 +111,10 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
   })) || await hasCurrentDependencyBlock(tx, task.companyId, task.id));
 }
 
-// Fork: an owner reply can supersede a hand-back, not a later Stop or completion.
-export async function savedReplyStillWanted(tx: Db, task: Pick<Task, "companyId" | "id" | "status">,
-  agentId: string, sourceRunId: string | null, cutoff: Date): Promise<boolean> {
-  if (["done", "cancelled", "backlog"].includes(task.status)) return false;
+// Fork: a saved answer awaiting an earlier run's files must also respect a
+// Stop on an intervening run even when that run left no recovery hold.
+export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId" | "id">, agentId: string,
+  cutoff: Date, sourceRunId?: string | null): Promise<boolean> {
   const stops = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
     resultJson: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${heartbeatRuns.resultJson}->'cancellation',
       'personStop', ${heartbeatRuns.resultJson}->'personStop')` }).from(heartbeatRuns).where(and(
@@ -130,6 +131,12 @@ export async function savedReplyStillWanted(tx: Db, task: Pick<Task, "companyId"
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
   }
   return true;
+}
+
+// Fork: an owner reply can supersede a hand-back, not a later Stop or completion.
+export async function savedReplyStillWanted(tx: Db, task: Pick<Task, "companyId" | "id" | "status">,
+  agentId: string, sourceRunId: string | null, cutoff: Date): Promise<boolean> {
+  return !["done", "cancelled", "backlog"].includes(task.status) && savedInputFollowsStops(tx, task, agentId, cutoff, sourceRunId);
 }
 
 /** Only the successful run of an actual person Retry can resume older input.

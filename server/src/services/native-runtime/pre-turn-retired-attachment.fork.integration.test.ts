@@ -344,7 +344,7 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     const [fin] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, lost.id));
     expect(fin).toMatchObject({ phase: "terminal_failure", resultId: null, leaseOwner: null, failureCode: code });
     expect(await retrySessionDecision(db, { companyId, agentId, issueId, adapterType: "paperclip_runner", sourceRunId: lost.id })).toBe(true);
-    expect((await readPin())?.acceptedTransport).toBe(true);
+    expect(await readPin()).toMatchObject({ acceptedTransport: true });
     if (restore) {
       // Take the entire earlier generation, including its Runner journal.
       // Replacing only the provider file would reuse a settled turn id.
