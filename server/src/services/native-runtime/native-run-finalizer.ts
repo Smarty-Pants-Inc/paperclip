@@ -48,6 +48,7 @@ import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CO
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
+import { appendNativeProviderFailureLine, nativeProviderFailureLineFromText } from "./native-provider-failure-line.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -2593,8 +2594,16 @@ export async function finalizeNativeRun(input: {
         || ${JSON.stringify(finalizationMetadata)}::jsonb
         || ${clearExecutionFailure ? sql`case when ${heartbeatRuns.status} = 'cancelled' then '{}'::jsonb
           else ${recoveredExecutionFailureMetadata()} end` : sql`'{}'::jsonb`}`;
+      const providerFailureLine = !providerFailure && typeof record(run.resultJson).nativeProviderFailureLine === "string"
+        ? nativeProviderFailureLineFromText(record(run.resultJson).nativeProviderFailureLine as string) : null;
+      const failedTurnHadGenericMessage = sql`(${heartbeatRuns.error} is null or btrim(${heartbeatRuns.error}) = ''
+        or btrim(${heartbeatRuns.error}) = 'Native session failed')`;
       const nextError = providerFailure ? sql`coalesce(${heartbeatRuns.error}, ${providerFailure.errorMessage})`
-        : clearExecutionFailure ? sql`null` : sql`${heartbeatRuns.error}`;
+        : providerFailureLine && !clearExecutionFailure
+          ? sql`case when ${failedTurnHadGenericMessage}
+              then ${appendNativeProviderFailureLine("Native session failed", providerFailureLine)}
+              else ${heartbeatRuns.error} end`
+          : clearExecutionFailure ? sql`null` : sql`${heartbeatRuns.error}`;
       const nextErrorCode = providerFailure ? sql`coalesce(${heartbeatRuns.errorCode}, ${providerFailure.errorCode})`
         : clearExecutionFailure ? sql`null` : sql`${heartbeatRuns.errorCode}`;
       // A run projected to failed always records why, even when the provider
@@ -2607,8 +2616,12 @@ export async function finalizeNativeRun(input: {
       const turnExplanation = explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED;
       const sandboxDiskFull = !providerFailure && record(run.resultJson).sandboxDiskFull !== undefined
         ? { errorCode: turnExplanation.errorCode, error: NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } : null;
+      // Fork: a Runner stderr provider-failure line names the failed turn when no
+      // typed provider cause did. The failure code stays the ordinary one.
+      const stderrProviderFailure = !providerFailure && providerFailureLine
+        ? { errorCode: turnExplanation.errorCode, error: appendNativeProviderFailureLine("Native session failed", providerFailureLine)! } : null;
       const explained = projectsFailedStatus
-        ? explainFailedRun(sandboxDiskFull ?? turnExplanation, { error: nextError, errorCode: nextErrorCode })
+        ? explainFailedRun(sandboxDiskFull ?? stderrProviderFailure ?? turnExplanation, { error: nextError, errorCode: nextErrorCode })
         : null;
       const projectedError = explained?.error ?? sql`case when ${heartbeatRuns.status} = 'cancelled' then ${heartbeatRuns.error}
         else ${nextError} end`;

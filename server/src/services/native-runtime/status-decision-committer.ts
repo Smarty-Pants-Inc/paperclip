@@ -6,6 +6,7 @@ import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } f
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
+import { appendNativeProviderFailureLine, nativeProviderFailureLineFromText } from "./native-provider-failure-line.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
@@ -1053,7 +1054,14 @@ async function materializeDecisionEffect(input: {
           .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
         // Project one diagnostic line, not a stored stderr/stack tail. Reapply
         // redaction because not every writer of run.error is PRP ingestion.
-        const reason = currentRunFailureText(run)?.trim() || failure?.message?.trim();
+        const rawReason = currentRunFailureText(run)?.trim() || failure?.message?.trim();
+        // Fork: when the Runner's stderr named the provider failure, the
+        // continuation carries the same bounded line even if the failed turn
+        // recorded only "Native session failed".
+        const providerFailureLine = typeof record(run?.resultJson).nativeProviderFailureLine === "string"
+          ? nativeProviderFailureLineFromText(record(run?.resultJson).nativeProviderFailureLine as string) : null;
+        const reason = providerFailureLine && (!rawReason || rawReason === "Native session failed")
+          ? appendNativeProviderFailureLine(rawReason ?? "Native session failed", providerFailureLine) : rawReason;
         retrySummary = reason ? Array.from(redactSensitiveText(reason).split(/\r?\n/)[0]!.trim()).slice(0, 1_500).join("")
           || "The failure reason was not recorded." : "The failure reason was not recorded.";
       } else retrySummary = "The failure reason was not recorded.";
