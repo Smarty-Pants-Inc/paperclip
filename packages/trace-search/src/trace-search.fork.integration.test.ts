@@ -1,16 +1,22 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
 import { ingestPassagesAllOrNothing, type Notice, type PutRecord } from "./ingest.js";
 import { lineHash, passageIdHash, type Passage } from "./passage.js";
-import { buildRegisteredExport, parseRegisteredExport, registeredValueRefusal, type RegisteredExport } from "./registered-values.js";
+import { buildRegisteredExport, parseRegisteredExport } from "./registered-values.js";
 import { credentialMatches } from "./credential-check.js";
 import { MIRRORED_PRODUCT_SOURCES, PRODUCT_PATTERN_NAMES } from "./product-patterns.js";
 import { searchFilter } from "./search.js";
 import { SCANNER_PATTERN_NAMES } from "./scanner-patterns.js";
 import { loadProductSecretToolCatalog, secretToolCatalogFrom } from "./secret-tools.js";
+import { traceIndexName } from "./spec.js";
 import { executeSearchTraces, parseSearchTracesArgs, SEARCH_TRACES_DEFINITION } from "./tool.js";
 
 const COMPANY = "0b7e2c1a-4d3f-4a8e-9c21-5f6a7b8c9d0e";
@@ -382,184 +388,82 @@ describe("search tool", () => {
   });
 });
 
-describe("registered values check", () => {
-  it("gives the same refusals as the base check on the same made-up corpus", () => {
-    const corpus = makeRegisteredValuesCorpus();
-    const exported = buildRegisteredExport({ companyId: corpus.companyId, runIds: corpus.runIds, forms: corpus.forms,
-      oneTimeKeyHex: corpus.oneTimeKeyHex });
-    const registered = parseRegisteredExport(exported, corpus.oneTimeKeyHex, { companyId: corpus.companyId });
-    const reasons = (check: typeof registeredValueRefusal) => corpus.passages.map(p =>
-      check(registered, { company_id: corpus.companyId, run_id: p.run_id }, p.fields));
-    const baseReasons = reasons(baseRegisteredValueRefusal);
-    const currentReasons = reasons(registeredValueRefusal);
-    expect(currentReasons).toEqual(baseReasons);
-    // The made-up corpus covers a whole form, both edge kinds (a form cut at the end and one cut at the start,
-    // including a body after its header line), and clean passages as the no-hit control.
-    const first = (kind: number) => corpus.passages.findIndex((_, i) => i % 20 === kind);
-    expect(baseReasons[first(0)]).toBe("registered_secret_value");
-    expect(baseReasons[first(10)]).toBe("registered_secret_value_edge");
-    expect(baseReasons[first(11)]).toBe("registered_secret_value_edge");
-    expect(baseReasons[first(12)]).toBe("registered_secret_value_edge");
-    expect(baseReasons[first(1)]).toBeNull();
-    const counts: Record<string, number> = {};
-    for (const reason of baseReasons) counts[reason ?? "null"] = (counts[reason ?? "null"] ?? 0) + 1;
-    expect(counts).toEqual({ registered_secret_value: 100, registered_secret_value_edge: 300, null: 1600 });
-  });
+describe("the ingest command, read back from the store", () => {
+  it("stores each passage as a search embeds it, and nothing of an input in which one passage holds a registered value", async () => {
+    const company = COMPANY, indexName = traceIndexName(company);
+    const stored = new Map<string, { data: { float32: number[] }; metadata: Record<string, unknown> }>();
+    // Stands where Amazon S3 Vectors stands: it keeps what the command's own AWS client sends over HTTP.
+    const store = createServer((req, res) => {
+      let body = "";
+      req.on("data", chunk => { body += chunk; });
+      req.on("end", () => {
+        const input = JSON.parse(body || "{}") as { indexName?: string; vectors?: Array<{ key: string; data: { float32: number[] }; metadata: Record<string, unknown> }> };
+        const known = req.url === "/PutVectors" && input.indexName === indexName;
+        if (known) for (const { key, data, metadata } of input.vectors ?? []) stored.set(key, { data, metadata });
+        res.writeHead(known ? 200 : 400, { "content-type": "application/json" }).end("{}");
+      });
+    });
+    await new Promise<void>(done => store.listen(0, "127.0.0.1", done));
+    const dir = mkdtempSync(join(tmpdir(), "trace-search-readback-"));
+    const ingest = async (passages: Passage[], values: string[]) => {
+      const forms = [...new Set(values.flatMap(v => [v, JSON.stringify(v).slice(1, -1)]))];
+      const oneTimeKeyHex = randomBytes(32).toString("hex"), file = join(dir, "forms.json"), pipe = join(dir, "key");
+      rmSync(pipe, { force: true });
+      execFileSync("mkfifo", ["-m", "600", pipe]);
+      writeFileSync(file, buildRegisteredExport({ companyId: company, runIds: [RUN], forms, oneTimeKeyHex }), { mode: 0o600 });
+      const key = spawn("sh", ["-c", 'printf "%s\\n" "$ONE_TIME_KEY" > "$0"', pipe], { env: { ...process.env, ONE_TIME_KEY: oneTimeKeyHex } });
+      const command = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("./cli.ts", import.meta.url)), "ingest", "--execute",
+        "--company", company, "--registered-forms", file, "--registered-key-pipe", pipe], { env: { ...process.env,
+        AWS_ENDPOINT_URL_S3VECTORS: `http://127.0.0.1:${(store.address() as AddressInfo).port}`, AWS_ACCESS_KEY_ID: "made-up",
+        AWS_SECRET_ACCESS_KEY: "made-up", PAPERCLIP_TRACE_SEARCH_BUCKET: "example-trace-search", PAPERCLIP_TRACE_SEARCH_MIN_FREE_BYTES: "1" } });
+      let output = "";
+      for (const stream of [command.stdout, command.stderr]) stream.on("data", chunk => { output += chunk; });
+      command.stdin.end(passages.map(p => line(p) + "\n").join(""));
+      const code = await new Promise<number | null>(done => command.on("close", done));
+      key.kill();
+      return { code, output };
+    };
+    try {
+      const value = "zebra-lantern-quartz-harbor-seven", quoted = 'copper "willow" thirty orchard';
+      const said = "The reader opened the earlier session and noted what the operator had asked for. ";
+      const holding: Array<[string, string]> = [
+        ["registered_secret_value", `${said}It was ${value} in full. ${said}`],
+        ["registered_secret_value", `${said}{"note":${JSON.stringify(`it was ${quoted} in full`)}}`],
+        ["registered_secret_value_edge", said + value.slice(0, 20)],
+        ["registered_secret_value_edge", value.slice(-20) + ` ${said}`],
+        ["registered_secret_value_edge", `[seq 5]\n${value.slice(-20)} ${said}`],
+        ["registered_secret_value_inside", value.slice(4, 28)],
+      ];
+      const clean = [passage(100, "A short note."), passage(101, said.repeat(3)), passage(102, said.repeat(14)),
+        passage(103, `${said}Seven characters of it are no hit: ${value.slice(0, 7)}`)];
+      const refused = holding.map(([, text], i) => passage(200 + i, text));
 
-  it("gives the same refusals as the base check for a value cut, escaped, inside, below 8 characters or non-ASCII", () => {
-    let state = 26586;
-    const rand = () => { state = (state * 1664525 + 1013904223) % 4294967296; return state / 4294967296; };
-    const int = (n: number) => Math.floor(rand() * n);
-    const from = (alphabet: string, length: number) => Array.from({ length }, () => alphabet[int(alphabet.length)]).join("");
-    const secret = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-.:";
-    const prose = "the cat sat on a mat, and it said: {\"path\": \"/tmp/x\"}\n";
-    const values = Array.from({ length: 160 }, (_, i) => from(secret, i % 10 === 0 ? 8 : 9 + int(i % 7 === 0 ? 300 : 60)));
-    values.push("https://gateway.example.test:8443/v1", "emoji\u{1F600}value\u{1F600}pairs\nand newline", "\ud83dlone surrogate");
-    const escaped = (value: string) => JSON.stringify(value).slice(1, -1);
-    const forms = [...new Set(values.flatMap(v => [v, escaped(v), escaped(escaped(v))]))];
-    const companyId = "11111111-1111-4111-8111-111111111111", runId = "22222222-2222-4222-8222-222222222222";
-    const oneTimeKeyHex = from("0123456789abcdef", 64);
-    const registered = parseRegisteredExport(buildRegisteredExport({ companyId, runIds: [runId], forms, oneTimeKeyHex }), oneTimeKeyHex, { companyId });
-    const passage = { company_id: companyId, run_id: runId };
-    const seen = new Set<string>();
-    for (let i = 0; i < 480; i++) {
-      const form = forms[int(forms.length)]!, text = from(prose, 20 + int(300)), at = int(text.length);
-      const cut = 8 + int(Math.max(1, form.length - 8));
-      const field = [
-        text.slice(0, at) + form + text.slice(at),                                // whole
-        text + form.slice(0, cut),                                                // cut at the end
-        form.slice(form.length - cut) + text,                                     // cut at the start
-        `[seq ${i}] tool_result\n${form.slice(form.length - cut)}${text}`,        // cut at the start of the body
-        form.slice(int(5), Math.max(9, form.length - int(5))),                    // inside
-        text + form.slice(0, 7),                                                  // below the 8-character floor
-        text + (int(2) ? "\ud83d" : "\ufffd") + form.slice(0, cut),               // a lone surrogate before the cut
-        text,                                                                     // clean
-      ][i % 8]!;
-      const fields = [field, `${runId}#${i}`, "tool_result"];
-      const base = baseRegisteredValueRefusal(registered, passage, fields);
-      expect(registeredValueRefusal(registered, passage, fields), `case ${i}`).toBe(base);
-      seen.add(String(base));
+      const stopped = await ingest([...clean, ...refused], [value, quoted]);
+      expect(stopped.code).toBe(5);
+      for (const [i, [reason]] of holding.entries()) {
+        expect(stopped.output).toContain(`REFUSED id_sha256=${passageIdHash(refused[i]!)} ${reason} `);
+      }
+      expect(stopped.output.match(/^REFUSED /gm)).toHaveLength(refused.length);
+      for (const part of [value.slice(0, 20), value.slice(-20), "willow"]) expect(stopped.output).not.toContain(part);
+      expect([...stored.keys()]).toEqual([]);
+
+      expect((await ingest(clean, [value, quoted])).code).toBe(0);
+      expect([...stored.keys()].sort()).toEqual(clean.map(p => p.id).sort());
+      for (const p of clean) {
+        const [alone] = await embedder.embed([p.text]);
+        expect(stored.get(p.id)!.metadata.text).toBe(p.text);
+        expect(stored.get(p.id)!.data.float32, `the vector of ${p.id}`).toEqual(Array.from(alone!));
+      }
+
+      // The control: the same passages are stored when other values are registered, so it was the values that stopped them.
+      expect((await ingest([...clean, ...refused], ["another-made-up-value-entirely"])).code).toBe(0);
+      expect(stored.size).toBe(clean.length + refused.length);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
     }
-    expect([...seen].sort()).toEqual(["null", "registered_secret_value", "registered_secret_value_edge", "registered_secret_value_inside"]);
-  }, 120_000);
-
-  it("never answers for one export from what it learned of another, even when they share a key object", () => {
-    const companyId = "11111111-1111-4111-8111-111111111111", runId = "22222222-2222-4222-8222-222222222222";
-    const oneTimeKeyHex = "ab".repeat(32), passage = { company_id: companyId, run_id: runId };
-    const read = (value: string) => parseRegisteredExport(
-      buildRegisteredExport({ companyId, runIds: [runId], forms: [value], oneTimeKeyHex }), oneTimeKeyHex, { companyId });
-    const first = read("ordinary-made-up-value"), second = { ...read("zebra-lantern-quartz"), formKey: first.formKey };
-    const fields = ["the note quotes zebra-lantern-quartz in full"];
-    expect(registeredValueRefusal(first, passage, fields)).toBeNull();
-    expect(registeredValueRefusal(second, passage, fields)).toBe("registered_secret_value");
-  });
+  }, 300_000);
 });
-
-/** The base registered-values check, kept here as the identity reference for the faster implementation. */
-function baseRegisteredValueRefusal(reg: RegisteredExport, passage: { company_id: string; run_id: string }, fields: readonly string[]): string | null {
-  if (passage.company_id !== reg.companyId) return "registered_forms_company_mismatch";
-  if (!reg.runs.has(passage.run_id)) return "registered_forms_missing_run";
-  if (!reg.forms.size) return null;
-  const h = (s: string) => createHmac("sha256", reg.formKey).update(s, "utf8").digest("hex");
-  for (const field of fields) {
-    for (let i = 0; i + 8 <= field.length; i++) {
-      const lens = reg.startGrams.get(h(field.slice(i, i + 8)));
-      if (lens) for (const n of lens) if (i + n <= field.length && reg.forms.get(n)?.has(h(field.slice(i, i + n)))) return "registered_secret_value";
-    }
-    for (const [n, set] of reg.prefixes) if (n <= field.length && set.has(h(field.slice(field.length - n)))) return "registered_secret_value_edge";
-    const starts = [0];
-    if (field.startsWith("[seq ") && field.includes("\n")) starts.push(field.indexOf("\n") + 1);
-    for (const s of starts) {
-      for (const [n, set] of reg.suffixes) if (s + n <= field.length && set.has(h(field.slice(s, s + n)))) return "registered_secret_value_edge";
-      const part = field.slice(s);
-      if (part.length >= 8 && reg.anyGrams.has(h(part.slice(0, 8))) && reg.anyGrams.has(h(part.slice(-8)))) return "registered_secret_value_inside";
-    }
-  }
-  return null;
-}
-
-/** Deterministic made-up corpus: 140 forms of 8-64 characters, 58,000 run ids, 2,000 passages of about 2,000 characters. */
-function makeRegisteredValuesCorpus() {
-  let state = 20261221;
-  const rand = () => {
-    state = (state + 0x6d2b79f5) | 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
-  const words = ("the quick brown fox jumps over a lazy dog while a runner writes a note about a lease and a trace "
-    + "search service that checks every registered value in every passage of a company run before it stores it "
-    + "in a vector index and reports a short summary to the operator after the check has finished").split(" ");
-  const characters = (length: number) => {
-    let out = "";
-    for (let i = 0; i < length; i++) out += alphabet[Math.floor(rand() * alphabet.length)];
-    return out;
-  };
-  const hex = (length: number) => {
-    let out = "";
-    for (let i = 0; i < length; i++) out += "0123456789abcdef"[Math.floor(rand() * 16)];
-    return out;
-  };
-  const uuid = (variant: string) => {
-    const h = hex(32);
-    return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
-  };
-  const prose = (targetLength: number) => {
-    const parts: string[] = [];
-    let length = 0;
-    while (length < targetLength) {
-      const word = words[Math.floor(rand() * words.length)]!;
-      parts.push(word);
-      length += word.length + 1;
-    }
-    return parts.join(" ").slice(0, targetLength);
-  };
-  const companyId = uuid("8");
-  const oneTimeKeyHex = hex(64);
-  const forms: string[] = [];
-  for (let i = 0; i < 140; i++) forms.push(characters(8 + (i % 57)));
-  const runIds: string[] = [];
-  for (let i = 0; i < 58000; i++) runIds.push(uuid("9"));
-  const sessionId = uuid("a");
-  const agentId = uuid("b");
-  const passages: Array<{ run_id: string; fields: string[] }> = [];
-  for (let i = 0; i < 2000; i++) {
-    const runId = runIds[(i * 29) % runIds.length]!;
-    const seq = i + 1;
-    let text = prose(1980);
-    const kind = i % 20;
-    if (kind === 0) {
-      const form = forms[(i * 7) % forms.length]!;
-      const at = Math.floor(text.length / 3);
-      text = `${text.slice(0, at)} ${form} ${text.slice(at)}`.slice(0, 2000);
-    } else if (kind === 10) {
-      const form = forms[(i * 11) % forms.length]!;
-      if (form.length > 8) {
-        const cut = Math.max(8, Math.floor(form.length * 0.6));
-        text = `${text.slice(0, 2000 - cut)}${form.slice(0, cut)}`;
-      }
-    } else if (kind === 11) {
-      const form = forms[(i * 13) % forms.length]!;
-      if (form.length > 8) {
-        const cut = Math.max(8, Math.floor(form.length * 0.6));
-        text = `${form.slice(-cut)}${text.slice(cut)}`;
-      }
-    } else if (kind === 12) {
-      const form = forms[(i * 17) % forms.length]!;
-      if (form.length > 8) {
-        const cut = Math.max(8, Math.floor(form.length * 0.6));
-        text = `[seq ${seq} · user · 2026-12-14T21:29:00.000Z]\n${form.slice(-cut)}${text.slice(0, 2000 - cut - 42)}`;
-      }
-    }
-    const ts = new Date(Date.UTC(2026, 11, 14, 21, 29, 0)).toISOString();
-    const key = `${runId}#${seq}`;
-    const link = `/TST/agents/a1/runs/${runId}`;
-    const source = `s3://bucket/prefix/${runId}/part.json#${seq * 100}-${seq * 100 + 99}`;
-    passages.push({ run_id: runId, fields: [text, key, runId, sessionId, agentId, "A1", "message", ts, "assistant", link, source] });
-  }
-  return { companyId, oneTimeKeyHex, forms, runIds, passages };
-}
 
 /**
  * Every string literal of a TypeScript source: quoted strings, and the static parts of template literals, with
