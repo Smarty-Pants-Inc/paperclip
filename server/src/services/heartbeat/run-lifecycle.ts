@@ -81,6 +81,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1272,7 +1273,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure: true },
+    options?: { setupFailure?: true; writeCondition?: SQL },
   ) {
     return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
   }
@@ -1291,6 +1292,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
     options?: {
       setupFailure?: true;
+      writeCondition?: SQL;
       /**
        * Write only while no native executor lease on the run is live. Locks the
        * coordinator row first, the order the owner takes back a lapsed lease in
@@ -1374,6 +1376,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             reconcileIfNeeded: true,
             writeConditions: [nativeRunnerOwnershipNotHeldCondition(),
               ...(cancellationCondition ? [cancellationCondition] : []),
+              ...(options?.writeCondition ? [options.writeCondition] : []),
               ...(rowFence ? [rowFence] : []),
             ],
           })
@@ -1405,6 +1408,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                   ]
                   : []),
                 cancellationCondition,
+                options?.writeCondition,
                 rowFence,
                 ...(isHeartbeatRunTerminalStatus(status)
                   ? [nativeRunnerOwnershipNotHeldCondition()]
