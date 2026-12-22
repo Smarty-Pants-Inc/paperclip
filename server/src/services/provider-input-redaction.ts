@@ -73,21 +73,21 @@ export async function providerInputRedactor(db: Db, input: {
  *   (maskProviderText): it is checked, and refused, each time.
  * - When the table is full, or fails, a text is masked anew. A text is never returned without its masking.
  */
-type MaskedTexts = { set: string | null; texts: Map<string, string>; bytes: number; maxBytes: number };
+type MaskedTexts = { set: string | null; texts: Map<string, string>; bytes: number };
 const maskedTexts = new WeakMap<ProviderExcerpts, MaskedTexts>();
-export const MASKED_TEXTS_MAX_BYTES = 64 * 1024 * 1024;
+const MASKED_TEXTS_MAX_BYTES = 64 * 1024 * 1024;
 
 /** How much masking one start did, for its one log line. Numbers only: never a text, a value or a part of one. */
-const maskingWork = new WeakMap<ProviderExcerpts, { passes: number; values: number; ms: number }>();
+const maskingWork = new WeakMap<ProviderExcerpts, { passes: number; searched: number; values: number; ms: number }>();
 
-export function keepMaskedTexts(start: ProviderExcerpts, maxBytes = MASKED_TEXTS_MAX_BYTES) {
+export function keepMaskedTexts(start: ProviderExcerpts) {
   dropMaskedTexts(start);
-  maskingWork.set(start, { passes: 0, values: 0, ms: 0 });
-  maskedTexts.set(start, { set: null, texts: new Map(), bytes: 0, maxBytes });
+  maskingWork.set(start, { passes: 0, searched: 0, values: 0, ms: 0 });
+  maskedTexts.set(start, { set: null, texts: new Map(), bytes: 0 });
 }
 
 /** The start is over, however it ended. A masker it still holds goes on without the table. */
-export function dropMaskedTexts(start: ProviderExcerpts) {
+function dropMaskedTexts(start: ProviderExcerpts) {
   const table = maskedTexts.get(start);
   maskedTexts.delete(start);
   try { table?.texts.clear(); } catch { /* It is out of reach already. */ }
@@ -95,9 +95,9 @@ export function dropMaskedTexts(start: ProviderExcerpts) {
 
 /**
  * Ends the table of a run's start and logs what the start's masking cost: how many texts the table held at the end and
- * their size in memory, how many inputs were masked against how many values, and the time spent on it. The read of the
- * values from the database is not in that time. A second call for the same start, or a start that masked nothing, logs
- * nothing.
+ * their size in memory, how many inputs were masked against how many values, how many texts were searched for them (one
+ * that the table held is not searched again), and the time spent on it. The read of the values from the database is not in
+ * that time. A second call for the same start, or a start that masked nothing, logs nothing.
  */
 export function endMaskedTexts(start: ProviderExcerpts, runId: string) {
   const work = maskingWork.get(start), table = maskedTexts.get(start);
@@ -105,11 +105,11 @@ export function endMaskedTexts(start: ProviderExcerpts, runId: string) {
   maskingWork.delete(start);
   dropMaskedTexts(start);
   if (!work?.passes) return;
-  logger.info({ runId, entries, bytes, passes: work.passes, values: work.values, maskingMs: Math.round(work.ms) }, "masked the texts of a run's start");
+  logger.info({ runId, entries, bytes, passes: work.passes, searched: work.searched, values: work.values, maskingMs: Math.round(work.ms) }, "masked the texts of a run's start");
 }
 
 /** The masker for one read of the values. `scope` names the run they were read for. */
-export function providerTextMasker(values: string[], input: { scope: readonly (string | null)[]; providerExcerpts?: ProviderExcerpts }) {
+function providerTextMasker(values: string[], input: { scope: readonly (string | null)[]; providerExcerpts?: ProviderExcerpts }) {
   const start = input.providerExcerpts, opened = start && maskedTexts.get(start);
   let set: string | null = null;
   if (opened) {
@@ -124,16 +124,21 @@ export function providerTextMasker(values: string[], input: { scope: readonly (s
       set = digest;
     } catch { dropMaskedTexts(start); }
   }
+  const search = (source: string) => {
+    const work = start && maskingWork.get(start);
+    if (work) work.searched += 1;
+    return maskRegisteredProviderText(source, values);
+  };
   const maskText = (source: string) => {
     // Looked up each time: the start may be over, or a later masker may have read other values.
     const table = set === null ? undefined : maskedTexts.get(start!);
-    if (!table || table.set !== set) return maskRegisteredProviderText(source, values);
+    if (!table || table.set !== set) return search(source);
     let kept: string | undefined;
     try { kept = table.texts.get(source); } catch { dropMaskedTexts(start!); }
     if (typeof kept === "string") return kept;
-    const masked = maskRegisteredProviderText(source, values);
+    const masked = search(source);
     const bytes = 2 * (source.length + (masked === source ? 0 : masked.length)) + 64;
-    if (table.bytes + bytes <= table.maxBytes) {
+    if (table.bytes + bytes <= MASKED_TEXTS_MAX_BYTES) {
       try {
         table.texts.set(source, masked);
         table.bytes += bytes;
