@@ -17,6 +17,7 @@ import {
 } from "./coordination/reviews.js";
 
 import { decisionPrioritizationService } from "./decision-prioritization.js";
+import { namesSameTasks, NO_OWNER_RECORD } from "./owner-answer-record.js";
 import { approvalFromPlainSite } from "./owner-primary-agent-answers.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
@@ -191,7 +192,9 @@ export function approvalRecords(db: Db) {
         return writeApprovalChange(tx, locked.companyId, database => database.update(approvals)
           .set({ status: "pending", payload: prepared,
             decisionNote: null, decidedByUserId: null, decidedByAgentId: null, decidedByRunId: null, decidedForUserId: null,
-            decidedAt: null, updatedAt: new Date() })
+            decidedAt: null, updatedAt: new Date(),
+            // Another task named in the payload ends the record of whose approval it is, also when it is changed back later.
+            ...(namesSameTasks(locked.payload, prepared) ? {} : NO_OWNER_RECORD) })
           .where(and(eq(approvals.id, id), eq(approvals.status, "revision_requested")))
           .returning().then(rows => rows[0]), { approvalId: id });
       });

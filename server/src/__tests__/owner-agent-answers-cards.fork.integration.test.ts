@@ -1723,6 +1723,62 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       [name, { between: [403, 403], after: [NOT_THEIRS, NOT_THEIRS] }])));
   }, 120_000);
 
+  it("A29h: a change to the approval itself ends its record for good: a link added and cut, or another task named and changed back", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    await ctx.db.update(agents).set({ permissions: { canCreateAgents: true } }).where(eq(agents.id, w.SP));
+    const { x, approval: raise } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const link = async (http: ReturnType<typeof app>, issueId: string, id: string) =>
+      expect((await request(http).post(`/api/issues/${issueId}/approvals`).send({ approvalId: id })).status).toBe(201);
+    const cut = async (http: ReturnType<typeof app>, issueId: string, id: string) =>
+      expect((await request(http).delete(`/api/issues/${issueId}/approvals/${id}`).send({})).status).toBe(200);
+    const sendAgain = async (id: string, payload: Record<string, unknown>) => {
+      const back = await request(app(w.asP)).post(`/api/approvals/${id}/request-revision`).send({ decisionNote: "Please look again." });
+      expect(back.status, back.text).toBe(200);
+      const again = await request(x).post(`/api/approvals/${id}/resubmit`).send({ payload });
+      expect(again.status, again.text).toBe(200);
+    };
+    const first = (values: Record<string, unknown>) => task(w, { ...values, id: `00000000-${randomUUID().slice(9)}` });
+    const outcomes: Record<string, unknown> = {};
+
+    // K links K's own task, whose id sorts first, so the approval is K's; P's agent cuts that link.
+    const linkedByK = await raise([await task(w, madeBy(w.P))]);
+    const kTask = await first({ ...FREE, assigneeUserId: w.K });
+    await link(app(w.asK), kTask, linkedByK.id);
+    expect((await approve(sp.http, linkedByK.id))[0]).toBe(403);
+    await cut(sp.http, kTask, linkedByK.id);
+    outcomes["K's task linked by K, and cut by P's agent"] = await approve(sp.http, linkedByK.id);
+    const twice = await raise([await task(w, madeBy(w.P))]);
+    const another = await task(w, madeBy(w.P));
+    await link(sp.http, another, twice.id);
+    await cut(sp.http, another, twice.id);
+    outcomes["another task of P's linked, and cut"] = await approve(sp.http, twice.id);
+
+    // The payload names a task that is not linked: K may read the approval only while K may read that task.
+    const [hidden] = await ctx.db.insert(channels).values({ companyId: w.companyId, path: "hidden", visibility: "private" }).returning();
+    await ctx.db.insert(channelAccessMembers).values([["user", w.P], ["agent", w.SP], ["agent", w.X]].map(([subjectType, subjectId]) =>
+      ({ companyId: w.companyId, channelId: hidden!.id, subjectType: subjectType as "user" | "agent", subjectId: subjectId! })));
+    for (const key of ["issueId", "sourceIssueId"]) {
+      const named = await task(w, { ...FREE, status: "backlog", channelId: hidden!.id, scope: "channel" });
+      const namesIt = await raise([await task(w, madeBy(w.P))], { title: "Order the banner", [key]: named });
+      await change(app(w.asP), named, { channel: null });
+      await change(sp.http, named, { channel: "hidden" });
+      outcomes[`${key} names a task that is not linked`] = await approve(sp.http, namesIt.id);
+
+      const own = await task(w, madeBy(w.P));
+      const changedBack = await raise([own], { title: "Order the banner", [key]: own });
+      await sendAgain(changedBack.id, { title: "Order the banner" });
+      await sendAgain(changedBack.id, { title: "Order the banner", [key]: own });
+      outcomes[`${key} left out when sent in again, and back the next time`] = await approve(sp.http, changedBack.id);
+
+      const kept = await raise([own], { title: "Order the banner", [key]: own });
+      await sendAgain(kept.id, { title: "Order a smaller banner", [key]: own });
+      expect([key, await approve(sp.http, kept.id)]).toEqual([key, [200, null]]);
+    }
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(outcomes).map(name => [name, NOT_THEIRS])));
+  }, 120_000);
+
   it("A30: a card P raised himself stays P's after the review rule is dropped or the task leaves review and returns; X's card there does not", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);

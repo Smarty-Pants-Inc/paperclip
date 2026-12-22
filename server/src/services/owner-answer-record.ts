@@ -12,6 +12,9 @@ import { logger } from "../middleware/logger.js";
  * - The record is written once, by the server, when it makes the card or the approval, by the same fresh audience that
  *   the check reads. No caller sets it, and nothing writes it again: not the same request sent
  *   again, a resubmitted approval, a card handed over or another link.
+ * - A change to the approval itself ends its record for good: a link added or taken away later (issue-approvals.ts), or
+ *   another task named in its payload when it is sent in again (approvals.ts, `resubmit`). The state alone would not
+ *   show a change that was taken back.
  * - Only two places write it: the ordinary card insert (issue-thread-interactions.ts, `create`) and
  *   POST /companies/{companyId}/approvals for a plain approval with a linked task. A card or approval that another
  *   place makes has no record, and stays the person's own.
@@ -92,11 +95,30 @@ async function approvalLinks(db: Db, companyId: string, approvalId: string) {
   return links.map((link) => ({ ...link, state: states.get(link.issueId) ?? null }));
 }
 
-/** The state of an approval's tasks and links as one text, or null when it has no link or a task has no state. */
-function approvalState(links: Awaited<ReturnType<typeof approvalLinks>>): string | null {
+/** The tasks an approval's payload names. Who may read the approval depends on them, linked or not. */
+function namedTasks(payload: Record<string, unknown> | null | undefined) {
+  return [payload?.issueId, payload?.sourceIssueId].map((named) =>
+    named === undefined || named === null || named === "" ? null : String(named).toLowerCase());
+}
+
+/** Whether two payloads of one approval name the same tasks, each in the same place. */
+export function namesSameTasks(before: Record<string, unknown> | null | undefined, after: Record<string, unknown> | null | undefined) {
+  const [first, second] = [namedTasks(before), namedTasks(after)];
+  return first.every((named, index) => named === second[index]);
+}
+
+/**
+ * The state of an approval's tasks and links as one text. Null, so no record, when it has no link, when a task has no
+ * state, or when its payload names a task that is not linked: that task's changes are not in the state.
+ */
+function approvalState(links: Awaited<ReturnType<typeof approvalLinks>>, payload: Record<string, unknown> | null | undefined): string | null {
   if (links.length === 0 || links.some((link) => !link.state)) return null;
+  if (namedTasks(payload).some((named) => named !== null && !links.some((link) => link.issueId === named))) return null;
   return links.map((link) => `${link.state}@${link.linkedAt}`).join(",");
 }
+
+/** What ends a record: set in the same update as the change to the approval that ends it. */
+export const NO_OWNER_RECORD = { recordedForUserId: null, recordedTaskState: null } as const;
 
 /** A card's or an approval's row without its record, which is for the server's own check, for every answer that carries it. */
 export function withoutOwnerRecord<T extends object>(row: T): T {
@@ -134,7 +156,9 @@ export async function recordApprovalOwner(tx: Db, companyId: string, approvalId:
   const userId = await personOf(tx, companyId, "approval", approvalId);
   // Read after the audience: a change in between leaves a state that no longer matches.
   const links = await approvalLinks(tx, companyId, approvalId);
-  const state = approvalState(links);
+  const [approval] = await tx.select({ payload: approvals.payload }).from(approvals)
+    .where(and(eq(approvals.companyId, companyId), eq(approvals.id, approvalId)));
+  const state = approvalState(links, approval?.payload);
   if (!userId || !state) return;
   if (before && (links.length !== before.size || links.some((link) => before.get(link.issueId) !== link.state))) return;
   await tx.update(approvals).set({ recordedForUserId: userId, recordedTaskState: state })
@@ -192,8 +216,8 @@ export async function recordStillNames(
     return Boolean(card?.state) && card!.userId === userId
       && card!.state === (await taskStates(db, source.companyId, [card!.issueId])).get(card!.issueId);
   }
-  const [approval] = await db.select({ userId: approvals.recordedForUserId, state: approvals.recordedTaskState })
+  const [approval] = await db.select({ userId: approvals.recordedForUserId, state: approvals.recordedTaskState, payload: approvals.payload })
     .from(approvals).where(and(eq(approvals.companyId, source.companyId), eq(approvals.id, source.id)));
   return Boolean(approval?.state) && approval!.userId === userId
-    && approval!.state === approvalState(await approvalLinks(db, source.companyId, source.id));
+    && approval!.state === approvalState(await approvalLinks(db, source.companyId, source.id), approval!.payload);
 }
