@@ -12,16 +12,17 @@ import { uploadVerifiedProviderPack } from "../services/native-runtime/provider-
 import { createProviderPackArchive, createProviderPackLayers } from "../../../scripts/create-provider-pack-archive.mjs";
 
 // The pauses are the only thing not real here: real archives, a real shell, a real tar.
-const waited = vi.hoisted(() => [] as number[]);
+const { waited, pause } = vi.hoisted(() => ({ waited: [] as number[], pause: { during: undefined as (() => void) | undefined } }));
 vi.mock("node:timers/promises", async original => ({ ...await original<typeof import("node:timers/promises")>(),
-  setTimeout: async (ms: number, _value: unknown, options?: { signal?: AbortSignal }) => { waited.push(ms); options?.signal?.throwIfAborted(); } }));
+  setTimeout: async (ms: number, _value: unknown, options?: { signal?: AbortSignal }) => {
+    options?.signal?.throwIfAborted(); waited.push(ms); pause.during?.(); options?.signal?.throwIfAborted(); } }));
 
 const exec = promisify(execFile);
 const ready = spawnSync("zstd", ["--version"]).status === 0 && String(spawnSync("tar", ["--version"]).stdout).includes("GNU tar");
 const digest = `sha256:${"a".repeat(64)}`;
 const FAILED = "runner_remote_provider_archive_extract_failed";
 const roots: string[] = [];
-afterEach(async () => { waited.length = 0; vi.restoreAllMocks(); await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true }))); });
+afterEach(async () => { waited.length = 0; pause.during = undefined; vi.restoreAllMocks(); await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true }))); });
 
 async function sandbox(version: "v1" | "v2", badTars: number, badTar = 'echo "tar: ./bin: Directory renamed before its status could be extracted" >&2; exit 2') {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "provider-second-unpacking-")); roots.push(root);
@@ -70,7 +71,6 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
     expect(waited).toEqual([PROVIDER_PACK_EXTRACTION_PAUSES_MS[0]]);
     expect((await fs.readdir(path.dirname(box.targetPath)))).toEqual(["provider-pack"]);
     expect(warn).toHaveBeenCalledOnce();
-    expect(warn.mock.calls[0]![0]).toMatchObject({ attempt: 1, step: "unpack", exitCode: 2, timedOut: false, retryInMs: 3_000, stderrStart: expect.stringContaining("Directory renamed") });
   });
 
   it("ends the run with the same stored text after three tries", async () => {
@@ -81,15 +81,35 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
     expect(box.verifyUploaded).not.toHaveBeenCalled();
   });
 
-  it("a delete that fails after such a try counts as a failed try too, and the third one puts the pack in", async () => {
-    const box = await sandbox("v1", 1), real = box.execute.getMockImplementation()!;
-    let deletes = 0;
+  // The command that deletes the target fails once, after the first unpacking has failed.
+  const secondDelete = (box: Awaited<ReturnType<typeof sandbox>>, exitCode: number) => {
+    const real = box.execute.getMockImplementation()!; let deletes = 0;
     box.execute.mockImplementation(async input => input.args?.[1] === `rm -rf -- '${box.targetPath}'` && ++deletes === 2
-      ? { exitCode: 1, signal: null, pid: null, startedAt: null, timedOut: false, stdout: "", stderr: "rm: cannot remove 'provider-pack': Directory not empty" }
+      ? { exitCode, signal: null, pid: null, startedAt: null, timedOut: false, stdout: "", stderr: "rm: cannot remove 'provider-pack': Directory not empty" }
       : real(input));
+    return () => deletes;
+  };
+
+  it("a delete that rm itself reports as failed after such a try counts as a failed try too, and the third one puts the pack in", async () => {
+    const box = await sandbox("v1", 1), deletes = secondDelete(box, 1);
     await box.upload();
     expect((await fs.readdir(box.targetPath)).sort()).toEqual(["bin", "provider-pack.json"]);
-    expect([deletes, await box.tars(), waited]).toEqual([3, 2, [...PROVIDER_PACK_EXTRACTION_PAUSES_MS]]);
+    expect([deletes(), await box.tars(), waited]).toEqual([3, 2, [...PROVIDER_PACK_EXTRACTION_PAUSES_MS]]);
+  });
+
+  it.each([137, 143, 255])("a delete that was killed after such a try (%i) is not followed by another", async exitCode => {
+    const box = await sandbox("v1", 1), deletes = secondDelete(box, exitCode);
+    await expect(box.upload()).rejects.toThrow("stale provider pack could not be replaced");
+    expect([deletes(), await box.tars(), waited]).toEqual([2, 1, [PROVIDER_PACK_EXTRACTION_PAUSES_MS[0]]]);
+  });
+
+  it("logs numbers and tar's one known sentence, never the sandbox's own words", async () => {
+    const warn = vi.spyOn(logger, "warn");
+    const box = await sandbox("v1", 1, 'echo "tar: ./bin: Directory renamed before its status could be extracted" >&2; echo "token=made-up-value-of-the-sandbox" >&2; exit 2');
+    await box.upload();
+    expect(warn.mock.calls.map(call => call[0])).toEqual([{ pack: "provider-pack", attempt: 1, step: "unpack", exitCode: 2, timedOut: false, retryInMs: 3_000,
+      stderrBytes: expect.any(Number), diskExchanged: 1 }]);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("made-up-value");
   });
 
   it("the very first delete that fails ends the upload at once, as before", async () => {
@@ -116,9 +136,9 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
   });
 
   it("stops when the run is cancelled during the pause", async () => {
-    const box = await sandbox("v1", 9), stop = new AbortController(), real = box.execute.getMockImplementation()!;
-    box.execute.mockImplementation(async input => { const answer = await real(input); if (answer.exitCode === 2) stop.abort(new Error("cancelled")); return answer; });
+    const box = await sandbox("v1", 9), stop = new AbortController();
+    pause.during = () => stop.abort(new Error("cancelled"));
     await expect(box.upload({ signal: stop.signal })).rejects.toThrow("cancelled");
-    expect(await box.tars()).toBe(1);
+    expect([await box.tars(), waited]).toEqual([1, [PROVIDER_PACK_EXTRACTION_PAUSES_MS[0]]]);
   });
 });

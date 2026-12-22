@@ -27,11 +27,16 @@ export function stalePackDeleteFailed(answer: CommandAnswer): Error {
 export const PROVIDER_PACK_EXTRACTION_PAUSES_MS = [3_000, 15_000] as const;
 /** tar's own code for a fault while it unpacks. A wrong checksum or a refused target ends with 1. */
 const TAR_FAILED = 2;
+/** rm's own code when something could not be removed. A command that was killed ends with another one. */
+const RM_FAILED = 1;
+/** What tar says when the disk was exchanged under it. The sandbox can write anything to stderr, so only its size and the count
+ * of this one sentence reach the log. */
+const DISK_EXCHANGED = "Directory renamed before its status could be extracted";
 
 /** Runs `replace` (delete the target, send, unpack), and again only when tar itself reported the failure. While the disk is
- * exchanged a delete can fail too ("Directory not empty"), so after such a first try a failed delete counts the same; the very
- * first delete keeps its own rule. A command that timed out or whose end is unknown may still be writing, so nothing is
- * started beside it. */
+ * exchanged a delete can fail too ("Directory not empty"), so after such a first try rm's own failure counts the same; the very
+ * first delete keeps its own rule. A command that timed out, was killed or whose end is unknown may still be at work, so
+ * nothing is started beside it. */
 export async function retryFailedProviderPackExtraction(input: {
   targetPath: string;
   signal?: AbortSignal;
@@ -44,10 +49,10 @@ export async function retryFailedProviderPackExtraction(input: {
       const failed = error instanceof Error ? answers.get(error) : undefined;
       if (!failed) throw error;
       const { step, answer: { exitCode, timedOut, stderr = "" } } = failed;
-      const again = !timedOut && (step === "unpack" ? exitCode === TAR_FAILED : attempt > 1 && exitCode !== null);
+      const again = !timedOut && (step === "unpack" ? exitCode === TAR_FAILED : attempt > 1 && exitCode === RM_FAILED);
       const retryInMs = again ? PROVIDER_PACK_EXTRACTION_PAUSES_MS[attempt - 1] ?? null : null;
       logger.warn({ pack: posix.basename(input.targetPath), attempt, step, exitCode, timedOut, retryInMs,
-        stderrBytes: Buffer.byteLength(stderr), stderrStart: stderr.slice(0, 600), stderrEnd: stderr.slice(600).slice(-300) },
+        stderrBytes: Buffer.byteLength(stderr), diskExchanged: stderr.split(DISK_EXCHANGED).length - 1 },
       "Provider pack could not be replaced in the sandbox");
       if (retryInMs === null) throw error;
       await sleep(retryInMs, undefined, { signal: input.signal });
