@@ -12,20 +12,14 @@ export async function notifyActiveExecutionRecovery(tx: object, scope: { company
     JSON.stringify({ companyId: scope.companyId, runId: scope.runId }));
 }
 
-export function liveRunRecoveryHints(scope?: LiveRunRecoveryScope) {
-  const hint = scope ? JSON.stringify({ companyId: scope.companyId, runId: scope.runId }) : "*";
-  return [
-    [DELIVERY_QUEUES.nativeProcessSessions, hint],
-    [DELIVERY_QUEUES.nativeQuestionCancellations, hint],
-    [DELIVERY_QUEUES.activeExecutionRecovery, hint],
-    [DELIVERY_QUEUES.settledNativeProcesses, hint],
-    [DELIVERY_QUEUES.strandedAgentStatus, scope ? JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId }) : "*"],
-    [DELIVERY_QUEUES.activeRunSilence, scope ? JSON.stringify({ companyId: scope.companyId, runId: scope.runId, issueId: scope.issueId }) : "*"],
-  ] as const;
-}
-
 export async function notifyLiveRunRecovery(tx: object, scope?: LiveRunRecoveryScope) {
-  for (const [queue, hint] of liveRunRecoveryHints(scope)) await notifyDeliveryWork(tx, queue, hint);
+  const hint = scope ? JSON.stringify({ companyId: scope.companyId, runId: scope.runId }) : "*";
+  for (const queue of [DELIVERY_QUEUES.nativeProcessSessions, DELIVERY_QUEUES.nativeQuestionCancellations,
+    DELIVERY_QUEUES.activeExecutionRecovery, DELIVERY_QUEUES.settledNativeProcesses])
+    await notifyDeliveryWork(tx, queue, hint);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.strandedAgentStatus, scope
+    ? JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId }) : "*");
+  await notifyActiveRunSilence(tx, scope);
 }
 
 export type LiveResourceRecoveryScope = { companyId: string; runId?: string; leaseId?: string };
