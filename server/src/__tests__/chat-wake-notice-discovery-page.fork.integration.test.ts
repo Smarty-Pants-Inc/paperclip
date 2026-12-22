@@ -659,20 +659,19 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
     await db.$client.unsafe("analyze");
     const service = startService();
 
-    const selects = await captureChatActionSelects(async () => {
-      for (let send = 1; send <= 3; send++) {
-        const reply = randomUUID();
-        await db.insert(issueComments).values({ id: reply, companyId: endpoint.companyId, issueId: task.issueId, authorType: "user", authorUserId: "user-1", body: "a reply" });
-        await service.publishComment(endpoint.endpointId, task.conversationId, reply);
-      }
-    });
+    const sends: Captured[][] = [];
+    for (let send = 1; send <= 3; send++) {
+      const reply = randomUUID();
+      await db.insert(issueComments).values({ id: reply, companyId: endpoint.companyId, issueId: task.issueId, authorType: "user", authorUserId: "user-1", body: "a reply" });
+      sends.push(await captureChatActionSelects(() => service.publishComment(endpoint.endpointId, task.conversationId, reply)));
+    }
 
     expect((await queuedNotices()).map((row) => row.wakeId)).toEqual([waiting!.id]);
-    // One candidate read for each send, of one page of 50 and the row that says whether more follow.
+    // One candidate read inside each send, of one page of 50 and the row that says whether more follow.
+    expect(sends.map((selects) => selects.length)).toEqual([1, 1, 1]);
     const read: number[] = [];
-    for (const statement of selects) read.push(await chatActionRowsRead(statement));
+    for (const [statement] of sends) read.push(await chatActionRowsRead(statement!));
     expect(Math.max(...read), `chat_actions rows read by each send: ${read.join(", ")}`).toBeLessThanOrEqual(51);
-    expect(selects).toHaveLength(3);
   }, 180_000);
 
   it("keeps a task's walk when a later discovery page names the same task", async () => {
@@ -731,44 +730,56 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
       create function tell_queued_notice() returns trigger language plpgsql as
         $$ begin perform pg_notify('queued_notice', new.comment_id::text); return new; end $$;
       create trigger tell_queued_notice after insert on chat_publications for each row execute function tell_queued_notice();`);
-    const noticed: string[] = [];
+    const order: string[] = [];
     let waitingFor: string | undefined;
     let published!: () => void;
     const notice = new Promise<void>((resolve) => { published = resolve; });
     await db.$client.listen("queued_notice", (commentId) => {
-      noticed.push(commentId);
-      if (commentId === waitingFor) published();
+      if (commentId !== waitingFor) return;
+      order.push("notice published");
+      published();
     });
 
+    // The worker's own admission gate, which app.ts closes for a standby or a drain.
+    let admitted = true;
+    let held!: () => void;
+    const firstWalk = new Promise<void>((resolve) => { held = resolve; });
     const checks = new Map(firstBatch.map((message) => [message.id, 0]));
-    let walkedOnce!: () => void;
-    const firstWalk = new Promise<void>((resolve) => { walkedOnce = resolve; });
-    let seen = 0;
+    let walked = 0;
+    let pages = 0;
     const previousDebug = db.$client.options.debug;
     db.$client.options.debug = (_connection: number, text: string, params: unknown[]) => {
+      if (text.includes('"inbound_notice_page"') && ++pages === 4) order.push("page four read");
       const id = String(params[0]);
-      if (/^select .* from "agent_wakeup_requests" where "agent_wakeup_requests"\."id" = \$1$/.test(text) && checks.has(id)) {
-        checks.set(id, checks.get(id)! + 1);
-        if (++seen === firstBatch.length) walkedOnce();
-      }
+      if (!/^select .* from "agent_wakeup_requests" where "agent_wakeup_requests"\."id" = \$1$/.test(text) || !checks.has(id)) return;
+      checks.set(id, checks.get(id)! + 1);
+      if (++walked === firstBatch.length) {
+        // The first batch of page one's walk: hold the worker before it can read page two.
+        admitted = false;
+        held();
+      } else if (walked === 2 * firstBatch.length) order.push("restarted batch checked");
     };
     const errors: unknown[] = [];
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: (error) => errors.push(error) });
     try {
-      chatInboundWakeNoticeWork(service).register(coordinator, () => true);
+      const work = chatInboundWakeNoticeWork(service).register(coordinator, () => admitted);
       await firstWalk;
       // A new message arrives, told the way the product tells it, before the sweep reaches the task's next page.
       const [message] = await addMessages(endpoint, task, [700], { refused: false });
+      await db.transaction((tx) => notifyChatInboundWakeNotices(tx, { companyId: endpoint.companyId, issueId: task.issueId }));
+      expect(pages).toBe(1);
       for (const id of checks.keys()) checks.set(id, 0);
       waitingFor = message!.commentId;
-      await db.transaction((tx) => notifyChatInboundWakeNotices(tx, { companyId: endpoint.companyId, issueId: task.issueId }));
-      if (noticed.includes(waitingFor)) published();
+      admitted = true;
+      work.wake();
       await notice;
     } finally {
       await coordinator.stop();
       db.$client.options.debug = previousDebug;
     }
     expect(errors).toEqual([]);
+    // The restarted walk was still open when the sweep read the task's next page.
+    expect(order).toEqual(["restarted batch checked", "page four read", "notice published"]);
     // After the change the walk ran from the start once, and no later page restarted it.
     expect([...new Set(checks.values())]).toEqual([1]);
   }, 180_000);
