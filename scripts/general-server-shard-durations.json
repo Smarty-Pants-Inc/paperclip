@@ -879,6 +879,7 @@
     "server/src/__tests__/opencode-completion-tools.test.ts": 8470,
     "server/src/__tests__/opencode-local-adapter.test.ts": 2449,
     "server/src/__tests__/opencode-local-skill-sync.test.ts": 2223,
+    "server/src/__tests__/own-question-wait.fork.integration.test.ts": 264210,
     "server/src/__tests__/owner-chat-instruction-authority.test.ts": 9839,
     "server/src/__tests__/owner-gone-attestation.test.ts": 11892,
     "server/src/__tests__/paperclip-cloud-connector-status.test.ts": 826,
