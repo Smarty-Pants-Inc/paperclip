@@ -136,9 +136,12 @@ async function savedTaskSession(db: Reader, input: Task, lockForDispatch = false
 }
 
 /** Narrow the next run, never authorize it. Pin the writer, not provider identifiers in wake context. */
-export async function preTurnRetrySession(db: Reader, input: Required<Source>, lockWriter = false) {
+export async function preTurnRetrySession(db: Reader, input: Required<Source>, lockWriter = false, fromScheduler = false) {
   const source = await preTurnFailure(db, input);
   if (!source) return null;
+  // Fork: the restart lane checks the effective person at preparation. A
+  // pre-selection process loss has no checkpoint of its own to pin over it.
+  if (fromScheduler && source.mode === "legacy" && source.errorCode === "process_lost") return null;
   const saved = await savedTaskSession(db, input, lockWriter);
   if (!saved || saved.createdAt > source.createdAt || (source.sessionId && source.sessionId !== saved.sessionId)) return null;
   return { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind };

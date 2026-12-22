@@ -2397,7 +2397,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (!run.startedAt && parseObject(inherited).receivingRunId !== claimedRun.id) {
         const saved = claimedRun.retryOfRunId && agent.adapterType === "paperclip_runner"
           && claimedRun.contextSnapshot?.forceFreshSession !== true && claimedRun.contextSnapshot?.requireSameSession !== true
-          ? await preTurnRetrySession(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: claimedRun.retryOfRunId }, true)
+          ? await preTurnRetrySession(tx, { companyId: run.companyId, agentId: run.agentId, issueId, runId: claimedRun.retryOfRunId }, true,
+            claimedRun.scheduledRetryReason != null)
           : null;
         if (saved || inherited != null) {
           const context = { ...claimedRun.contextSnapshot };
