@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { company, ended, expectPreparedUnder, nativeAgent, nativeBinaries, observe, processAgent, runsOf, show, startServer, successor, task, until, type Json, type Server } from "./helpers/moved-task-server.js";
 
@@ -9,7 +9,13 @@ import { company, ended, expectPreparedUnder, nativeAgent, nativeBinaries, obser
 
 const serverIt = it;
 const nativeIt: typeof it.skip = nativeBinaries ? it : it.skip;
-const SLEEP = (seconds: number) => `sleep ${seconds}`;
+
+/** An agent's command that works for as long as its file exists, so a test decides when a run ends. */
+function busyWhile(server: Server, label: string) {
+  const file = path.join(server.agentDir, `${label.replace(/\W/g, "")}-busy`);
+  writeFileSync(file, "");
+  return { command: `while [ -e '${file}' ]; do sleep 0.1; done`, release: () => rmSync(file, { force: true }) };
+}
 
 describe("a moved task's run that was never prepared takes the task's project when its preparation starts", () => {
   let server: Server | null = null;
@@ -20,7 +26,8 @@ describe("a moved task's run that was never prepared takes the task's project wh
   async function queuedThenMoved(label: string, moves: Array<string | null>, comment = false) {
     const s = server!;
     const c = await company(s, label, ["A", "B", "C"]);
-    const agent = await processAgent(s, c.id, `${label} agent`, SLEEP(12));
+    const busy = busyWhile(s, label);
+    const agent = await processAgent(s, c.id, `${label} agent`, busy.command);
     const holder = (await s.api<Json>("create holder", "POST", `/companies/${c.id}/issues`, { title: `${label} holder`, projectId: c.projects.A,
       assigneeAgentId: agent, status: "todo" })).id as string;
     await until("the holder's run to work", async () => (await runsOf(s, c.id, holder)).find(r => r.status === "running"));
@@ -41,6 +48,7 @@ describe("a moved task's run that was never prepared takes the task's project wh
       await s.api("move task", "PATCH", `/issues/${t}`, { projectId: target === null ? null : c.projects[target] });
       patches.push(200);
     }
+    busy.release();
     const run = await ended(s, c.id, t, queued.id);
     const o = await observe(s, label, c, t, { atMove: atMove.map(show(c.name)), moves: moves.map(m => m ?? "none"), commentId: commentId?.slice(0, 8) ?? null });
     return { s, c, t, run, queued, commentId, ...o };
@@ -79,13 +87,14 @@ describe("a moved task's run that was never prepared takes the task's project wh
     const c = await company(s, label, ["A", "B"]);
     const taskFile = path.join(s.agentDir, `${label}-task.txt`);
     const destination = target === null ? "null" : `"${c.projects[target]}"`;
+    const busy = busyWhile(s, label);
     // The run moves its own task with its own credential, then keeps working; only the HTTP status is written.
     const script = bySelf
       ? `U="$PAPERCLIP_API_URL"; case "$U" in */api) ;; *) U="$U/api";; esac; TID=$(cat ${taskFile}); ` +
-        `if [ ! -e ${taskFile}.moved ]; then : > ${taskFile}.moved; sleep 2; curl -s -o /dev/null -w '%{http_code}' -X PATCH "$U/issues/$TID" ` +
+        `if [ ! -e ${taskFile}.moved ]; then : > ${taskFile}.moved; curl -s -o /dev/null -w '%{http_code}' -X PATCH "$U/issues/$TID" ` +
         `-H "Authorization: Bearer $PAPERCLIP_API_KEY" -H "x-paperclip-run-id: $PAPERCLIP_RUN_ID" -H 'content-type: application/json' ` +
-        `-d '{"projectId":${destination}}' > ${taskFile}.status; fi; sleep 8`
-      : SLEEP(15);
+        `-d '{"projectId":${destination}}' > ${taskFile}.status; fi; ${busy.command}`
+      : busy.command;
     const agent = await processAgent(s, c.id, `${label} agent`, script);
     const t = (await s.api<Json>("create task", "POST", `/companies/${c.id}/issues`, { title: `${label} moved while working`, projectId: c.projects.A,
       status: "todo" })).id as string;
@@ -94,6 +103,7 @@ describe("a moved task's run that was never prepared takes the task's project wh
     const live = await until("the run to be handed off", async () => (await runsOf(s, c.id, t)).find(r => r.status === "running" && r.handedOff));
     if (!bySelf) await s.api("move task", "PATCH", `/issues/${t}`, { projectId: target === null ? null : c.projects[target] });
     else await until("the run's own move", async () => existsSync(`${taskFile}.status`) && readFileSync(`${taskFile}.status`, "utf8").length > 0);
+    busy.release();
     const liveEnd = await ended(s, c.id, t, live.id);
     const next = await successor(s, c.id, t, live.id);
     const o = await observe(s, label, c, t, { selfMoveStatus: bySelf ? readFileSync(`${taskFile}.status`, "utf8") : null });
@@ -124,13 +134,15 @@ describe("a moved task's run that was never prepared takes the task's project wh
   serverIt("N1 (passes on base): a task with no project, put in C while its run is queued: prepared under C, no card", async () => {
     const s = server!;
     const c = await company(s, "N1", ["C"]);
-    const agent = await processAgent(s, c.id, "N1 agent", SLEEP(12));
+    const busy = busyWhile(s, "N1");
+    const agent = await processAgent(s, c.id, "N1 agent", busy.command);
     const holder = (await s.api<Json>("create holder", "POST", `/companies/${c.id}/issues`, { title: "N1 holder", assigneeAgentId: agent, status: "todo" })).id;
     await until("the holder's run to work", async () => (await runsOf(s, c.id, holder)).find(r => r.status === "running"));
     const t = (await s.api<Json>("create task", "POST", `/companies/${c.id}/issues`, { title: "N1 no project, put in C while queued",
       assigneeAgentId: agent, status: "todo" })).id as string;
     const queued = await until("the task's run to queue", async () => (await runsOf(s, c.id, t)).find(r => r.status === "queued"));
     await s.api("move task", "PATCH", `/issues/${t}`, { projectId: c.projects.C });
+    busy.release();
     const run = await ended(s, c.id, t, queued.id);
     const { holds, cards } = await observe(s, "N1", c, t);
     expectPreparedUnder(c, run, holds, c.projects.C!);
@@ -140,11 +152,13 @@ describe("a moved task's run that was never prepared takes the task's project wh
   serverIt("N2 (passes on base): a task with no project, put in C while its run works: the run keeps none, its successor under C", async () => {
     const s = server!;
     const c = await company(s, "N2", ["C"]);
-    const agent = await processAgent(s, c.id, "N2 agent", SLEEP(12));
+    const busy = busyWhile(s, "N2");
+    const agent = await processAgent(s, c.id, "N2 agent", busy.command);
     const t = (await s.api<Json>("create task", "POST", `/companies/${c.id}/issues`, { title: "N2 no project, put in C while it works",
       assigneeAgentId: agent, status: "todo" })).id as string;
     const live = await until("the run to be handed off", async () => (await runsOf(s, c.id, t)).find(r => r.status === "running" && r.handedOff));
     await s.api("move task", "PATCH", `/issues/${t}`, { projectId: c.projects.C });
+    busy.release();
     const liveEnd = await ended(s, c.id, t, live.id);
     const next = await successor(s, c.id, t, live.id);
     const { holds, cards } = await observe(s, "N2", c, t);

@@ -8,9 +8,10 @@ import { cardsOf, ended, nativeAgent, nativeBinaries, processAgent, runsOf, star
 
 // The edges of the write that gives a run its task's project when its first preparation starts, on the real server.
 //
-// Nothing of the server is replaced. To see and reach an exact moment, the test adds triggers to the server's own
-// disposable database: one keeps every version of each stored run, one moves a task when a named write lands, and one
-// makes a task's checkout wait for a lock that the test holds.
+// No module of the server is patched by these tests. Its Codex command is the repository's own fixture, through the
+// repository's loader (tests/e2e/fixtures/composer-stop-codex-loader.mjs). To see and reach an exact moment, the test adds
+// triggers to the server's own disposable database: one keeps every version of each stored run, one moves a task when a
+// named write lands, and one makes a task's checkout wait for a lock that the test holds.
 
 const CHECKOUT_LOCK = 4_220_114;
 const nativeIt: typeof it.skip = nativeBinaries ? it : it.skip;
@@ -44,7 +45,10 @@ async function watch(server: Server) {
         and exists (select 1 from moved_task_test.held_agents where agent_id = new.assignee_agent_id) then
         perform pg_advisory_xact_lock(${CHECKOUT_LOCK});
         update moved_task_test.moves m set done_at = clock_timestamp() where m.issue_id = new.id and m.at_write = 'checkout' and m.done_at is null returning m.project_id into target;
-        if found then new.project_id := target; end if;
+        if found then
+          new.project_id := target;
+          perform pg_notify('moved_task_runs', json_build_object('run', new.checkout_run_id, 'checkedOutIn', target)::text);
+        end if;
       end if;
       if new.checkout_run_id is not null and exists (select 1 from moved_task_test.stopped_tasks where issue_id = new.id) then
         update heartbeat_runs set result_json = coalesce(result_json, '{}'::jsonb) || '{"executionCancellation":{"state":"requested"}}'::jsonb where id = new.checkout_run_id;
@@ -188,35 +192,44 @@ describe("a moved task's run that was never prepared: the edges, on the real ser
     await expectNothingOld(c, issueId, next.id, old, c.after.id);
   }, 900_000);
 
-  it("keeps to a project's attempted-run cap: a moved run that the cap has not counted does not work there", async () => {
-    const c = await guidedCompany(server, "Cap");
-    await server.api("cap the new project", "POST", `/companies/${c.companyId}/budgets/policies`, { scopeType: "project", scopeId: c.after.id, metric: "attempted_runs",
-      windowKind: "rolling_24h", amount: 1, hardStopEnabled: true });
-    const { issueId, runId } = await c.queued("Moved into a capped project");
+  /** The task moves while its run waits, and an attempted-run cap does not agree with the move. */
+  it.each(["the new project's cap has not counted it", "the old project's cap has counted it"] as const)("leaves a queued run as it was when %s", async which => {
+    const c = await guidedCompany(server, "Cap"), capped = which.startsWith("the new") ? c.after.id : c.before.id;
+    await server.api("cap the project", "POST", `/companies/${c.companyId}/budgets/policies`, { scopeType: "project", scopeId: capped, metric: "attempted_runs",
+      windowKind: "rolling_24h", amount: 5, hardStopEnabled: true });
+    const { issueId, runId } = await c.queued("Moved under a cap");
     await c.move(issueId, c.after.id);
     c.release();
-    await c.end(issueId, runId);
-    const counted = (await server.db.$client`select heartbeat_run_id from budget_run_attempts where company_id = ${c.companyId} and project_id = ${c.after.id}`).map(row => row.heartbeat_run_id as string);
-    const worked = (await c.runs(issueId)).filter(run => run.handedOff && run.stored === c.after.id).map(run => run.id);
-    process.stdout.write(`OBS ${JSON.stringify({ counted: counted.length, worked: worked.length })}\n`);
-    expect(worked.filter(id => !counted.includes(id)), "runs that worked in the capped project and were not counted").toEqual([]);
+    const run = await c.end(issueId, runId);
+    // A setup that fails before dispatch records its own row of the kind pre_lease_failed. Every other row is the claim's.
+    const attempts = await server.db.$client`select project_id, outcome, trigger_kind from budget_run_attempts where company_id = ${c.companyId} and heartbeat_run_id = ${runId}`;
+    const claimed = attempts.filter(row => row.trigger_kind !== "pre_lease_failed");
+    process.stdout.write(`OBS ${JSON.stringify({ which, attempts: attempts.map(row => [row.project_id === c.after.id ? "new" : "old", row.trigger_kind, row.outcome]), status: run.status, errorCode: run.errorCode, handedOff: run.handedOff })}\n`);
+    expect(claimed.map(row => row.project_id), "where the claim counted the run").toEqual(which.startsWith("the new") ? [] : [c.before.id]);
+    expect([...new Set((await c.versions(runId)).map(projectOf))], "projects of the stored run").toEqual([c.before.id]);
+    // As before the change: its setup is refused, so it does not work in the new project without being counted there.
+    expect({ status: run.status, errorCode: run.errorCode, handedOff: run.handedOff }).toEqual({ status: "failed", errorCode: "setup_failed", handedOff: false });
   }, 300_000);
 
-  it("keeps a trust limit that the run before it stored, and leaves the next run as it was", async () => {
+  it.each(["executionPolicy", "workspaceValidationRecovery", "retryWorkspaceRefusal"] as const)("keeps %s, which the run before it stored, and leaves the next run as it was", async key => {
     const c = await guidedCompany(server, "Limit");
     c.hold();
     const issueId = await c.task("Moved while its limited run works");
     const first = await c.working(issueId);
-    // As a preparation stores it for a run in a low-trust project (run-trust-preset.ts).
-    const limit = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
-      trustBoundary: { mode: "low_trust_review", companyId: c.companyId, projectIds: [c.before.id] } } };
-    await server.db.$client`update heartbeat_runs set context_snapshot = context_snapshot || ${JSON.stringify({ executionPolicy: limit })}::text::jsonb where id = ${first.id}`;
+    const workspaceId = (await c.executionWorkspace(issueId))!;
+    // In the shape that a preparation or a retry stores (run-trust-preset.ts, retries.ts, workspace-preparation.ts).
+    const limit = { executionPolicy: { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review", trustBoundary: { mode: "low_trust_review", companyId: c.companyId, projectIds: [c.before.id] } } },
+      workspaceValidationRecovery: { strategy: "quarantine_failed_workspace_and_retry_clean", sourceRunId: first.id, failedExecutionWorkspaceId: workspaceId },
+      retryWorkspaceRefusal: { intentId: randomUUID(), workspaceId, leaseId: null } }[key];
+    await server.db.$client`update heartbeat_runs set context_snapshot = context_snapshot || ${JSON.stringify({ [key]: limit })}::text::jsonb where id = ${first.id}`;
     await c.move(issueId, c.after.id);
     c.release();
     const next = await until("the next run", async () => (await c.runs(issueId)).find(run => run.retryOf === first.id));
     await c.end(issueId, next.id);
-    for (const stored of await c.versions(next.id)) {
-      expect(context(stored).executionPolicy).toMatchObject(limit);
+    const all = await c.versions(next.id);
+    expect(all.length).toBeGreaterThan(1);
+    for (const stored of all) {
+      expect(context(stored)[key]).toEqual(limit);
       expect(projectOf(stored)).toBe(c.before.id);
     }
   }, 300_000);
@@ -250,11 +263,15 @@ describe("a moved task's run that was never prepared: the edges, on the real ser
     await sql`insert into moved_task_test.moves (issue_id, at_write, project_id) values (${issueId}, 'project', ${c.before.id}), (${issueId}, 'configuration', ${c.after.id})`;
     c.release();
     const run = await c.end(issueId, runId);
-    const moves = await sql`select at_write, done_at is not null as done from moved_task_test.moves where issue_id = ${issueId} order by at_write desc`;
+    const moves = (await sql`select at_write, done_at is not null as done from moved_task_test.moves where issue_id = ${issueId} order by at_write desc`).map(row => ({ ...row }));
     const all = await c.versions(runId);
     process.stdout.write(`OBS ${JSON.stringify({ status: run.status, errorCode: run.errorCode, handedOff: run.handedOff, moves, old: all.filter(stored => projectOf(stored) === c.after.id && guidanceOf(stored).includes("GUIDANCE-OLD")).length })}\n`);
-    expect(moves[0], "the task went back once the run had the new project").toMatchObject({ at_write: "project", done: true });
+    expect(moves, "the task went back once the run had the new project, and returned when its configuration was ready")
+      .toEqual([{ at_write: "project", done: true }, { at_write: "configuration", done: true }]);
+    expect(all.filter(stored => projectOf(stored) === c.after.id).length).toBeGreaterThan(0);
     expect(all.filter(stored => projectOf(stored) === c.after.id && guidanceOf(stored).includes("GUIDANCE-OLD"))).toEqual([]);
+    // Its guidance was read while the task was back in the old project, so its setup is refused. It does not reach its agent.
+    expect({ status: run.status, errorCode: run.errorCode, handedOff: run.handedOff }).toEqual({ status: "failed", errorCode: "setup_failed", handedOff: false });
   }, 300_000);
 });
 
@@ -273,7 +290,7 @@ describe("a moved task's run that its server hands over while it starts, on the 
   nativeIt("H: a start that gave its run to the next server writes no project on it", async () => {
     const on = server!, sql = on.db.$client;
     const c = await guidedCompany(on, "Handover", "native");
-    const seen: Array<{ run: string; project: string | null; leaseLive: boolean }> = [];
+    const seen: Array<{ run: string; project?: string | null; leaseLive?: boolean; checkedOutIn?: string }> = [];
     await sql.listen("moved_task_runs", payload => { seen.push(JSON.parse(payload)); });
     await sql`insert into moved_task_test.held_agents values (${c.agent})`;
     let runId = "";
@@ -285,12 +302,15 @@ describe("a moved task's run that its server hands over while it starts, on the 
           ? (await c.runs(issueId)).find(run => run.status === "running") : null)).id;
       // The start waits with the task's row in hand. The task it reads from its checkout is in the new project.
       await sql`insert into moved_task_test.moves (issue_id, at_write, project_id) values (${issueId}, 'checkout', ${c.after.id})`;
+      expect(seen.filter(event => event.run === runId && "leaseLive" in event).at(-1), "the start holds its lease").toMatchObject({ leaseLive: true });
       on.signal("SIGTERM");
-      await until("the shutdown to hand the run over", async () => seen.some(event => event.run === runId && !event.leaseLive), 60_000, 20);
+      await until("the shutdown to hand the run over", async () => seen.some(event => event.run === runId && event.leaseLive === false), 60_000, 20);
     });
-    await on.exitedWithin(60_000);
-    const after = seen.filter(event => event.run === runId);
-    process.stdout.write(`OBS ${JSON.stringify({ after })}\n`);
-    expect(after.filter(event => event.project !== c.before.id)).toEqual([]);
+    expect(await on.exitedWithin(90_000), "the server joined the start and exited").toBe(true);
+    const own = seen.filter(event => event.run === runId), handover = own.findIndex(event => event.leaseLive === false);
+    process.stdout.write(`OBS ${JSON.stringify({ events: own.map(event => event.checkedOutIn ? "checked out in " + (event.checkedOutIn === c.after.id ? "new" : "old") : (event.project === c.before.id ? "old" : "new") + (event.leaseLive ? " live" : " expired")) })}\n`);
+    // The start went on after the handover and read its task in the new project. It wrote no project on the run.
+    expect(own.findIndex(event => event.checkedOutIn === c.after.id)).toBeGreaterThan(handover);
+    expect(own.filter(event => "project" in event && event.project !== c.before.id)).toEqual([]);
   }, 600_000);
 });
