@@ -28,6 +28,7 @@ export const ISSUE_THREAD_INTERACTION_RESOLUTION_DENIAL_CODES = [
   "approval_requester_excluded",
   "own_click_required",
   "app_question_his_own",
+  "approval_without_linked_task",
   "origin_not_person",
   "origin_mixed",
   "origin_unproven",

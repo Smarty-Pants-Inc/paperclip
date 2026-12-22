@@ -485,11 +485,11 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     // The Inbox's decision prioritization on, so that a person's decision writes its behaviour row (ruling 95's check).
     await decisionPrioritization(w, true);
     try {
-      // Plain: made through the approvals route (its whole effect is the row and the requester's wake), by X.
+      // Plain: made through the approvals route (its whole effect is the row, its task link and the requester's wake), by X.
       const x = { type: "agent", source: "agent_jwt", companyId: w.companyId, agentId: w.X, runId: w.xRun };
-      const plain = async (title: string) => {
+      const plain = async (title: string, linkedTask?: string) => {
         const made = await request(app(x)).post(`/api/companies/${w.companyId}/approvals`)
-          .send({ type: "request_board_approval", payload: { title } });
+          .send({ type: "request_board_approval", payload: { title }, issueIds: [linkedTask ?? await task(w)] });
         expect(made.status, made.text).toBe(201);
         return made.body as { id: string };
       };
@@ -528,8 +528,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       // Reject: no requester wake of its own. Its review-path processing wakes the same agent X as the assignee of the
       // linked task whose review path the decision ended.
       const reviewTask = await task(w, { status: "in_review" });
-      const toReject = await plain("Approve the second plan");
-      await ctx.db.execute(sql`insert into issue_approvals (company_id, issue_id, approval_id) values (${w.companyId}, ${reviewTask}, ${toReject.id})`);
+      const toReject = await plain("Approve the second plan", reviewTask);
       const rejected = await decide(toReject.id, "reject", { decisionNote: "Not this week." });
       expect(rejected.res.status, rejected.res.text).toBe(200);
       expect(rejected.res.body).toMatchObject({ status: "rejected", decidedByAgentId: w.SP, decidedForUserId: w.P, decidedByUserId: null });
@@ -556,6 +555,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       const closed = await agent(w.companyId, "Closed asker", { interactions: { canReceiveAssignmentsFromAgents: false } });
       const [fromClosed] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval",
         requestedByAgentId: closed, payload: { title: "Approve the closed plan" } }).returning();
+      const closedTask = await task(w, { assigneeAgentId: closed, createdByAgentId: closed });
+      await ctx.db.execute(sql`insert into issue_approvals (company_id, issue_id, approval_id) values (${w.companyId}, ${closedTask}, ${fromClosed!.id})`);
       const closedDecision = await decide(fromClosed!.id, "approve");
       expect(closedDecision.res.status, closedDecision.res.text).toBe(200);
       await expect.poll(async () => (await wakesOf(closed)).map(row => [row.reason, row.status, row.error,

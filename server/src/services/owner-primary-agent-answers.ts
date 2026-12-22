@@ -20,6 +20,7 @@ import { approvalSubmittedByAgentId } from "../lib/approval-records.js";
 import { resolveAttentionCardAudience } from "./attention-receipts.js";
 import { canActorReadApproval, issueReadSqlCondition, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { connectedAppQuestionLink } from "./connected-app-questions.js";
+import { issueApprovalService } from "./issue-approvals.js";
 import {
   conversationInteractionResponderAllowed,
   evaluateIssueThreadInteractionResolverAudience,
@@ -50,6 +51,7 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * - none of P's primary agents raised the card, requested the approval or submitted it (read in the card's
  *   company: a card's creator is an agent of that company, and so is P's primary agent there);
  * - the card is not marked `own_click_required`;
+ * - an approval is linked to a task, as the approval's own wake finds it;
  * - a company cap of `human_only` for that kind of card, or a quality review, keeps the card on-card (as the relay).
  *
  * The outcome is `not_applicable` when the actor is not P's own primary agent answering a card of P's (the route then
@@ -80,7 +82,11 @@ export const OWNER_PRIMARY_AGENT_INTERACTION_KINDS: readonly IssueThreadInteract
   "request_decision_view",
 ];
 
-/** Approval types on the first list, when a plain site made the approval (see approvalFromPlainSite). */
+/**
+ * Approval types on the first list, when a plain site made the approval (see approvalFromPlainSite) and it is linked to
+ * a task. With no linked task, the run that the approval wakes would not take the person as the one it runs for, so the
+ * approval stays the person's own (refused with `approval_without_linked_task`).
+ */
 export const OWNER_PRIMARY_AGENT_APPROVAL_TYPES = ["request_board_approval", "approve_ceo_strategy"] as const;
 
 /**
@@ -111,7 +117,8 @@ export type OwnerPrimaryAgentRefusalCode =
   | "approval_requester_excluded"
   | "card_raised_by_owner_agent"
   | "own_click_required"
-  | "app_question_his_own";
+  | "app_question_his_own"
+  | "approval_without_linked_task";
 
 export type OwnerPrimaryAgentAnswerOutcome =
   | { kind: "not_applicable" }
@@ -174,6 +181,8 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
   own_click_required: "The asker marked this card for the person's own click; no agent can answer it for them.",
   app_question_his_own:
     "A connected app asked this question, and its answer goes back to the app as the person's own. Only the person answers it, on the card.",
+  approval_without_linked_task:
+    "This approval is not linked to a task, so only the person can decide it.",
 };
 
 function refused(
@@ -398,6 +407,9 @@ export async function evaluateOwnerPrimaryAgentAnswer(
       if (raisedBy && ownAgents.has(raisedBy)) return refused("card_raised_by_owner_agent", baseDetails);
     }
     if (card.approval.ownClickRequired) return refused("own_click_required", baseDetails);
+    // The wake's own query: a task that only the payload names is not linked. Last, so every other refusal keeps its code.
+    const linkedTasks = await issueApprovalService(db).listIssuesForApproval(card.approval.id, { companyId });
+    if (linkedTasks.length === 0) return refused("approval_without_linked_task", baseDetails);
   }
 
   return { kind: "eligible", forUserId, agentId, runId, originCommentId: origin.originCommentId, audienceReason };

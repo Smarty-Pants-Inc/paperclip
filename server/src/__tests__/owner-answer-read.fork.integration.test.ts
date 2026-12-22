@@ -67,12 +67,13 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     return { companyId, userId, agentId, runId, requesterId, taskId, person, agent: routes(delegate) };
   }
 
-  async function approval(visibility: "private" | "open", via: "link" | "issueId" | "sourceIssueId" = "link") {
+  async function approval(visibility: "private" | "open", via: "link" | "issueId" | "sourceIssueId" | "nothing" = "link",
+    type = "request_board_approval") {
     const w = await setup(visibility);
     const { companyId, requesterId, taskId, userId, agentId } = w;
     const id = randomUUID();
-    await ctx.db.insert(approvals).values({ id, companyId, type: "request_board_approval", requestedByAgentId: requesterId,
-      payload: { title: "Review the draft", ...(via === "link" ? {} : { [via]: taskId }) } });
+    await ctx.db.insert(approvals).values({ id, companyId, type, requestedByAgentId: requesterId,
+      payload: { title: "Review the draft", ...(via === "link" || via === "nothing" ? {} : { [via]: taskId }) } });
     if (via === "link") await ctx.db.insert(issueApprovals).values({ companyId, issueId: taskId, approvalId: id });
     const [initial] = await ctx.db.select().from(approvals).where(eq(approvals.id, id));
     const path = `/api/approvals/${id}`;
@@ -135,6 +136,38 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     });
     expect({ http: (await response).status, ...await w.state() }).toEqual({ http: 403, ...pending });
     await request(w.person).get(w.path).expect(404);
+  });
+
+  // With no linked task, the run that an approval wakes takes no person from a task: the approval stays the person's own.
+  for (const via of ["nothing", "issueId", "sourceIssueId"] as const) {
+    const unlinked = via === "nothing" ? "with no task" : `whose task is named only in payload.${via}`;
+    it.each(["request_board_approval", "approve_ceo_strategy"].flatMap(type => verbs.map(([verb, status]) => [verb, type, status] as const)))(
+      `leaves %s of a %s ${unlinked} to the person`, async (verb, type, status) => {
+        const w = await approval("open", via, type);
+        await request(w.person).get(w.path).expect(200);
+        const started = async () => (await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, w.requesterId))).length
+          + (await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, w.requesterId))).length;
+        const result = await w.decide(verb);
+        expect({ http: result.status, code: result.body.code, started: await started(), ...await w.state() })
+          .toEqual({ http: 403, code: "approval_without_linked_task", started: 0, ...pending });
+        await request(w.person).post(`${w.path}/${verb}`).send({}).expect(200);
+        expect(await w.state()).toMatchObject({ status, dated: true, forPerson: false, byAgent: false });
+      });
+  }
+
+  it("checks the link again if it is removed while the decision waits on the approval", async () => {
+    const w = await approval("open");
+    let response!: Promise<request.Response>;
+    await ctx.db.transaction(async tx => {
+      await tx.select().from(approvals).where(eq(approvals.id, w.id)).for("update");
+      response = w.decide("approve").then(r => r);
+      await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
+        where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`)).length, { timeout: 10_000 }).toBe(1);
+      await tx.delete(issueApprovals).where(eq(issueApprovals.approvalId, w.id));
+    });
+    const result = await response;
+    expect({ http: result.status, code: result.body.code ?? result.body.details?.code, ...await w.state() })
+      .toEqual({ http: 403, code: "approval_without_linked_task", ...pending });
   });
 
   async function confirmation(visibility: "private" | "open") {

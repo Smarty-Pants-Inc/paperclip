@@ -46,7 +46,7 @@ describeEmbeddedPostgres("delegated approval decisions", () => {
       invocationSource: "assignment", issueId: work!.id, startedAt: new Date() }).returning();
     const requester = app({ type: "agent", source: "agent_jwt", companyId, agentId: requesterId, runId: run!.id });
     const created = await request(requester).post(`${company}/approvals`)
-      .send({ type: "request_board_approval", payload: { title: "Approve the plan" } }).expect(201);
+      .send({ type: "request_board_approval", payload: { title: "Approve the plan" }, issueIds: [work!.id] }).expect(201);
     const id: string = created.body.id;
     const path = `/api/approvals/${id}`;
 
