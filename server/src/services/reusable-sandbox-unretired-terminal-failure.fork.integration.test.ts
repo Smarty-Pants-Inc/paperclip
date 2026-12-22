@@ -8,8 +8,11 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   activityLog,
   agents,
+  budgetPolicies,
+  budgetReservations,
   companies,
   completionContracts,
+  costEvents,
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   environmentLeases,
@@ -22,11 +25,16 @@ import {
   nativeRunResults,
   plugins,
   projects,
+  sandboxCreationOperations,
   type Db,
 } from "@paperclipai/db";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
+import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { reserveRunBudget } from "./budget-reservations.js";
+import { environmentRunOrchestrator } from "./environment-run-orchestrator.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
+import { heartbeatService } from "./heartbeat.js";
 import { createEffectiveRunConfigFingerprints } from "./effective-run-config-fingerprints.js";
 import { reusableSandboxReplacementPlan } from "./reusable-sandbox-resume-replacement.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -75,6 +83,10 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
     marker: boolean;
     dirty?: boolean;
     snapshot?: SnapshotState;
+    /** The old box was kept running for the next turn (a warm release) and is still running. */
+    running?: boolean;
+    /** The unretired owner launched its Runner, so its session is on the old box. */
+    ownerLaunched?: boolean;
   }) {
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -230,6 +242,7 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
       startedAt: finishedAt,
       finishedAt,
       ...(options.owner === "terminal_failure" ? { errorCode: "native_provider_terminal_failed" } : {}),
+      ...(options.ownerLaunched ? { processPid: 4242 } : {}),
     }).returning();
     await db.insert(heartbeatRuns).values({
       id: failedRunId,
@@ -322,7 +335,8 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
       executionWorkspaceId: workspaceId,
       issueId,
       heartbeatRunId: failedRunId,
-      status: "released",
+      status: options.running ? "retained" : "released",
+      ...(options.running ? { cleanupStatus: "success" } : {}),
       leasePolicy: "reuse_by_environment",
       provider: "fake-plugin",
       providerLeaseId: oldProviderLeaseId,
@@ -335,6 +349,7 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
         pluginKey: "acme.reusable-sandbox-provider",
         sandboxProviderPlugin: true,
         ...providerConfig,
+        ...(options.running ? { warmSandboxIdleTimeoutMs: 1_800_000 } : {}),
         reusableSandboxLease: {
           version: 1,
           companyId,
@@ -375,7 +390,7 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
       updatedAt: environmentRow!.updatedAt,
     };
     return {
-      companyId, agentId, issueId, environmentId, workspaceId, leaseId, snapshotId, pluginId,
+      companyId, agentId, issueId, projectId, environmentId, workspaceId, leaseId, snapshotId, pluginId,
       predecessorRunId, failedRunId, nextRunId, oldProviderLeaseId, environment,
       lease: lease! as EnvironmentLease, predecessorRun,
     };
@@ -384,15 +399,17 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
   function pluginWorker(pluginId: string, oldProviderLeaseId: string, options: {
     created?: string[];
     resumeError?: unknown;
+    acquireError?: unknown;
   } = {}) {
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
     const call = vi.fn(async (_pluginId: string, method: string, params: Record<string, unknown>) => {
       calls.push({ method, params });
       if (method === "environmentResumeLease") {
         if (options.resumeError) throw options.resumeError;
-        return { providerLeaseId: oldProviderLeaseId, metadata: { remoteCwd: "/workspace" } };
+        return { providerLeaseId: params.providerLeaseId, metadata: { remoteCwd: "/workspace" } };
       }
       if (method === "environmentAcquireLease") {
+        if (options.acquireError) throw options.acquireError;
         const providerLeaseId = `fresh-box-${calls.length}`;
         options.created?.push(providerLeaseId);
         return {
@@ -562,5 +579,193 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
       eq(activityLog.action, "environment.lease_replacement_kept"),
     ));
     expect(activities).toHaveLength(0);
+  }, 60_000);
+
+  // ---------------------------------------------------------------------------
+  // Round 2: admission before the second box, and an end for the kept one.
+  // ---------------------------------------------------------------------------
+
+  type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+  /** A company budget of 100 cents that estimates 60 cents for each run. */
+  async function budget(f: Fixture) {
+    await db.insert(budgetPolicies).values({
+      companyId: f.companyId, scopeType: "company", scopeId: f.companyId, windowKind: "calendar_month_utc",
+      amount: 100, reservationCents: "60",
+    });
+  }
+
+  async function spendWholeBudget(f: Fixture) {
+    await budget(f);
+    await db.insert(costEvents).values({
+      companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, provider: "made-up", model: "made-up",
+      costCents: 100, occurredAt: new Date(),
+    });
+  }
+
+  /** Another unfinished run holds 60 of the 100 cents, so this run's 60 do not fit. */
+  async function reserveBudgetForAnotherRun(f: Fixture) {
+    await budget(f);
+    const otherRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: otherRunId, companyId: f.companyId, agentId: f.agentId, status: "running", invocationSource: "assignment",
+      contextSnapshot: {}, startedAt: new Date(),
+    });
+    await db.insert(budgetReservations).values({
+      companyId: f.companyId, runId: otherRunId, agentId: f.agentId, amountCents: "60", providerStartedAt: new Date(),
+    });
+  }
+
+  /** Everything the kept box and its saved files rest on. */
+  async function custody(f: Fixture) {
+    return {
+      leases: await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.companyId))
+        .orderBy(environmentLeases.id),
+      workspace: await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId)),
+      snapshots: await db.select().from(executionWorkspaceSnapshots)
+        .where(eq(executionWorkspaceSnapshots.executionWorkspaceId, f.workspaceId)),
+      creations: await db.select().from(sandboxCreationOperations)
+        .where(eq(sandboxCreationOperations.companyId, f.companyId)),
+      kept: await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+        eq(activityLog.action, "environment.lease_replacement_kept"))),
+    };
+  }
+
+  const refusalOf = async (work: Promise<unknown>) => {
+    const error = await work.then(() => null, (thrown: unknown) => thrown) as (Error & { status?: number }) | null;
+    return error && { name: error.name, status: error.status, message: error.message };
+  };
+
+  async function row(id: string) {
+    const [found] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, id));
+    return found!;
+  }
+
+  async function sweep(workerManager: PluginWorkerManager) {
+    const environmentRuntime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+    await heartbeatService(db, { environmentRuntime, pluginWorkerManager: workerManager })
+      .sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
+    return environmentRuntime;
+  }
+
+  it.each([
+    ["the budget is spent", spendWholeBudget, "Company is paused because its budget hard-stop was reached."],
+    ["other unfinished runs hold the budget", reserveBudgetForAnotherRun, "Available budget is reserved by unfinished runs"],
+  ] as const)("creates no second box when %s: the old box and its snapshot stay, and the run gets the fresh start's refusal",
+    async (_name, exhaust, reason) => {
+      const f = await fixture({ owner: "terminal_failure", marker: true, running: true });
+      await exhaust(f);
+      const created: string[] = [];
+      const worker = pluginWorker(f.pluginId, f.oldProviderLeaseId, { created });
+      const before = await custody(f);
+
+      const refusal = await refusalOf(acquire(f, worker.workerManager));
+
+      expect(created).toEqual([]);
+      expect(worker.calls).toEqual([]);
+      expect(await custody(f)).toEqual(before);
+      // The admission a run on a fresh box meets before provider work refuses it in the same words.
+      expect(refusal).toEqual({ name: "Error", status: 409, message: reason });
+      expect(refusal).toEqual(await refusalOf(reserveRunBudget(db, f.companyId, f.nextRunId, f.projectId)));
+
+      // The run's own road hands the refusal on as it is, not as a lease failure, and trying again changes nothing.
+      const runtime = environmentRuntimeService(db, { pluginWorkerManager: worker.workerManager });
+      expect(await refusalOf(environmentRunOrchestrator(db, { environmentRuntime: runtime }).acquireForRun({
+        companyId: f.companyId, selectedEnvironmentId: f.environmentId, localEnvironmentId: randomUUID(),
+        adapterType: "paperclip_runner", adapterConfig: { lifecycleMode: "warm" }, issueId: f.issueId,
+        heartbeatRunId: f.nextRunId, agentId: f.agentId,
+        persistedExecutionWorkspace: { id: f.workspaceId, mode: "shared_workspace" }, executionWorkspaceSettings: null,
+      }))).toEqual(refusal);
+      expect(worker.calls).toEqual([]);
+      expect(await custody(f)).toEqual(before);
+
+      // Once the budget allows it, the same run starts on one fresh box.
+      await db.update(budgetPolicies).set({ amount: 1_000 }).where(eq(budgetPolicies.companyId, f.companyId));
+      const acquired = await acquire(f, worker.workerManager);
+      expect(created).toEqual([acquired.lease.providerLeaseId]);
+    }, 60_000);
+
+  it("leaves the old box as it is when the provider has no capacity for the fresh one", async () => {
+    const f = await fixture({ owner: "terminal_failure", marker: true, running: true });
+    const acquireError = new JsonRpcCallError({ code: -32000, message: "sandbox quota reached", data: { httpStatus: 429 } });
+    const worker = pluginWorker(f.pluginId, f.oldProviderLeaseId, { acquireError });
+    const before = await custody(f);
+
+    await expect(acquire(f, worker.workerManager)).rejects.toBe(acquireError);
+
+    expect(worker.calls.map(call => call.method)).toEqual(["environmentAcquireLease"]);
+    const after = await custody(f);
+    expect({ ...after, creations: [] }).toEqual({ ...before, creations: [] });
+  }, 60_000);
+
+  it("creates one fresh box, stops the kept one, and never resumes it", async () => {
+    const f = await fixture({ owner: "terminal_failure", marker: true, running: true, ownerLaunched: true });
+    const created: string[] = [];
+    const worker = pluginWorker(f.pluginId, f.oldProviderLeaseId, { created });
+
+    const acquired = await acquire(f, worker.workerManager);
+    expect(created).toEqual([acquired.lease.providerLeaseId]);
+    await sweep(worker.workerManager);
+
+    // Stopped once, with its disk kept; nothing resumed or destroyed it.
+    expect(worker.calls.map(call => [call.method, call.params.providerLeaseId])).toEqual([
+      ["environmentAcquireLease", undefined],
+      ["environmentStopLease", f.oldProviderLeaseId],
+    ]);
+    const kept = await row(f.leaseId);
+    expect(kept).toMatchObject({
+      status: "released", cleanupStatus: "success", leasePolicy: "reuse_by_environment",
+      metadata: {
+        remoteExecutionTermination: { state: "stopped", providerLeaseId: f.oldProviderLeaseId },
+        reusableSandboxKeptAfterReplacement: { runId: f.nextRunId, replacementLeaseId: acquired.lease.id },
+      },
+    });
+    expect((await row(acquired.lease.id)).status).toBe("active");
+
+    // The task's next run takes the fresh box again, never the kept one.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.nextRunId));
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() })
+      .where(eq(environmentLeases.id, acquired.lease.id));
+    const laterRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: laterRunId, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, nativeIssueId: f.issueId,
+      status: "running", runtimeMode: "native", invocationSource: "assignment", contextSnapshot: { issueId: f.issueId },
+      startedAt: new Date(),
+    });
+    const later = await acquire({ ...f, nextRunId: laterRunId }, worker.workerManager);
+    expect(later.lease.providerLeaseId).toBe(created[0]);
+    expect(worker.calls.at(-1)).toMatchObject({ method: "environmentResumeLease", params: { providerLeaseId: created[0] } });
+    expect(created).toHaveLength(1);
+  }, 60_000);
+
+  it.each([
+    ["destroys the kept box when its task ends", false],
+    ["keeps the kept box stopped when its task ends while it holds the owner's only session copy", true],
+  ] as const)("%s, as any other released box", async (_name, ownerLaunched) => {
+    const f = await fixture({ owner: "terminal_failure", marker: true, running: true, ownerLaunched });
+    const worker = pluginWorker(f.pluginId, f.oldProviderLeaseId);
+    await acquire(f, worker.workerManager);
+    const runtime = await sweep(worker.workerManager);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+
+    await runtime.destroyReusableSandboxLeases({ companyId: f.companyId, issueId: f.issueId });
+
+    const destroyed = worker.calls.filter(call => call.method === "environmentDestroyLease").map(call => call.params.providerLeaseId);
+    expect(destroyed).toEqual(ownerLaunched ? [] : [f.oldProviderLeaseId]);
+    expect(await row(f.leaseId)).toMatchObject(ownerLaunched
+      ? { status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } }
+      : { status: "expired", cleanupStatus: "success" });
+  }, 60_000);
+
+  it("still holds a committed owner's box when its task ends, as on base", async () => {
+    const f = await fixture({ owner: "committed", marker: true, running: true });
+    const worker = pluginWorker(f.pluginId, f.oldProviderLeaseId);
+    await acquire(f, worker.workerManager);
+    const kept = await row(f.leaseId);
+    const runtime = await sweep(worker.workerManager);
+    await runtime.destroyReusableSandboxLeases({ companyId: f.companyId, issueId: f.issueId });
+    expect(kept.status).toBe("retained");
+    expect(await row(f.leaseId)).toEqual(kept);
+    expect(worker.calls.map(call => call.method)).toEqual(["environmentAcquireLease"]);
   }, 60_000);
 });
