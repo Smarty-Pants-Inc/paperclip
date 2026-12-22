@@ -52,7 +52,7 @@ import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 import { CoordinatorReviewPanel, needsYouArtifact, needsYouArtifactLabel, needsYouMentionedArtifact, type NeedsYouArtifact } from "./CoordinatorReviewPanel";
 import { BlockedTaskCardBody, RecoveryCardBody, ReviewTaskCardBody } from "./NeedsYouCardBodies";
 import { NEEDS_YOU_SECTIONS, NeedsYouAnchor, NeedsYouPanelRow, isPlainPrimaryClick, needsYouSection, type NeedsYouSection } from "./NeedsYouCardKit";
-import { useEndedProblems } from "./useEndedProblems";
+import { attentionOccurrence, useEndedProblems } from "./useEndedProblems";
 import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskLink, NeedsYouTypeLabel, needsYouTaskRef } from "./NeedsYouCardParts";
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -198,7 +198,7 @@ export function CoordinatorNeedsYou() {
   const [now, setNow] = useState(Date.now);
   const [settling, setSettling] = useState<AttentionItem[]>([]);
   const [optimisticReceipts, setOptimisticReceipts] = useState<Map<string, DecisionHistoryItem>>(() => new Map());
-  const [savedIds, setSavedIds] = useState<Map<string, { version: number; fingerprint: string; closed: boolean; pending: boolean }>>(() => new Map());
+  const [savedIds, setSavedIds] = useState<Map<string, { version: number; occurrence: string; closed: boolean; pending: boolean }>>(() => new Map());
   const [restoredItems, setRestoredItems] = useState<Map<string, { item: AttentionItem; version: number; pending: boolean }>>(() => new Map());
   // The Stale (N) group starts collapsed in each view; the Archived view's
   // Snoozed group starts open (PAP-749 plan §3).
@@ -287,7 +287,7 @@ export function CoordinatorNeedsYou() {
   const hideCard = useCallback((item: AttentionItem, closed = false, pending = false) => {
     markHandled(item, true);
     const key = `${item.sourceKind}:${item.subject.id}`;
-    setSavedIds(current => new Map(current).set(key, { version: feed.dataUpdatedAt, fingerprint: item.changeFingerprint, closed, pending }));
+    setSavedIds(current => new Map(current).set(key, { version: feed.dataUpdatedAt, occurrence: attentionOccurrence(item), closed, pending }));
     setRestoredItems(current => {
       if (!current.has(key)) return current;
       const next = new Map(current);
@@ -299,7 +299,7 @@ export function CoordinatorNeedsYou() {
     const key = `${item.sourceKind}:${item.subject.id}`;
     setSavedIds(current => {
       if (!current.has(key)) return current;
-      return new Map(current).set(key, { version: feed.dataUpdatedAt, fingerprint: item.changeFingerprint, closed, pending: false });
+      return new Map(current).set(key, { version: feed.dataUpdatedAt, occurrence: attentionOccurrence(item), closed, pending: false });
     });
   }, [feed.dataUpdatedAt]);
   const showCard = useCallback((item: AttentionItem) => {
@@ -439,7 +439,7 @@ export function CoordinatorNeedsYou() {
     for (const item of settling) if (!items.has(`${item.sourceKind}:${item.subject.id}`)) items.set(`${item.sourceKind}:${item.subject.id}`, item);
     return [...items].filter(([key, item]) => {
       const hidden = savedIds.get(key);
-      const locallyHidden = hidden && (hidden.pending || (hidden.closed ? hidden.fingerprint === item.changeFingerprint : hidden.version === feed.dataUpdatedAt));
+      const locallyHidden = hidden && (hidden.pending || (hidden.closed ? hidden.occurrence === attentionOccurrence(item) : hidden.version === feed.dataUpdatedAt));
       return settlingIds.has(key) || (!receipts.has(key) && !locallyHidden);
     }).map(([, item]) => item);
   }, [obligations, archivedView, restoredItems, endedProblems, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
@@ -765,6 +765,8 @@ export function CoordinatorNeedsYou() {
       }}>
     {receipt ? <Receipt item={receipt} userLabelMap={userLabelMap} /> : null}
     <article
+      // Fork: a menu or a question that was open on the card closes when its problem ends.
+      key={ended ? "ended" : "live"}
       hidden={Boolean(receipt)}
       aria-hidden={receipt ? true : undefined}
       onClickCapture={openMentionedDocument}

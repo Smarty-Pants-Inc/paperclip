@@ -7,6 +7,8 @@ import { attentionObligationEvidence, type FoldedAttentionObligations } from "@/
 type EndedProblem = { item: AttentionItem; evidence: readonly AttentionItem[]; moving: boolean };
 const NONE: ReadonlyMap<string, EndedProblem> = new Map();
 const cardKey = (item: AttentionItem) => `${item.sourceKind}:${item.subject.id}`;
+/** One time a card came, as it then read: the same task stuck anew has another id, also with the same instruction. */
+export const attentionOccurrence = (item: AttentionItem) => `${item.id} ${item.changeFingerprint}`;
 const taskIds = (item: AttentionItem) => [item.relatedIssue?.id, item.subject.kind === "issue" ? item.subject.id : undefined,
   typeof item.subject.metadata?.issueId === "string" ? item.subject.metadata.issueId : undefined].filter((id): id is string => Boolean(id));
 
@@ -20,7 +22,7 @@ function advance(state: State, scope: string, read: CompleteRead | null, handled
   if (!read) return from;
   const problems = new Map(read.folded.cards.filter(item => item.sourceKind === "blocker_attention")
     .map(item => [cardKey(item), { item, evidence: attentionObligationEvidence(read.folded, item), moving: false }]));
-  for (const [key, { item }] of problems) if (handled.get(key) !== item.changeFingerprint) handled.delete(key);
+  for (const [key, { item }] of problems) if (handled.get(key) !== attentionOccurrence(item)) handled.delete(key);
   const openTasks = new Set(read.items.flatMap(taskIds));
   const stillOpen = (item: AttentionItem) => taskIds(item).some(id => openTasks.has(id));
   const next = new Map([...from.problems, ...from.cards].filter(([key, { item }]) => !problems.has(key) && !handled.has(key) && !stillOpen(item)));
@@ -44,10 +46,10 @@ function isStillStuck(task: Issue) {
  * null while there is no complete read for this scope.
  */
 export function useEndedProblems(scope: string, read: CompleteRead | null) {
-  /** What the person closed or answered here, as it stood then: the same task stuck anew is another problem. */
+  /** What the person closed or answered here (attentionOccurrence). */
   const handled = useRef(new Map<string, string>());
   const markHandled = useCallback((item: AttentionItem, isHandled: boolean) => {
-    if (isHandled) handled.current.set(cardKey(item), item.changeFingerprint); else handled.current.delete(cardKey(item));
+    if (isHandled) handled.current.set(cardKey(item), attentionOccurrence(item)); else handled.current.delete(cardKey(item));
   }, []);
   const [state, setState] = useState<State>({ scope, read: null, problems: NONE, cards: NONE });
   // In the render that first lacks the card, not after it: no frame is without it, and nothing takes it for gone.

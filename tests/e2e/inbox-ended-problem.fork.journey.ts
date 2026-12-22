@@ -63,8 +63,13 @@ for (const width of [1280, 393]) test(`a problem that ends by itself keeps its p
   await json(await request.patch(`/api/issues/${tasks[1]!.id}`, { data: { status: "blocked", unblockDescriptor: { owner: "board", action: "Choose who does it." } } }));
   await expect(card(titles[1]!)).toHaveCount(1);
   await expect(card(titles[1]!)).not.toHaveAttribute("data-attention-ended", "true", { timeout: 30_000 });
+  // This time its menu is open when it ends: the menu goes too, so nothing on it can still be pressed.
+  await card(titles[1]!).getByRole("button", { name: /close|dismiss|more|actions/i }).first().click();
+  await expect(page.getByRole("menuitem", { name: /archive/i }).first()).toBeVisible();
   await json(await request.patch(`/api/issues/${tasks[1]!.id}`, { data: { status: "todo" } }));
   await expect(card(titles[1]!)).toHaveAttribute("data-attention-ended", "true", { timeout: 30_000 });
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(page.getByRole("menuitem")).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__missing)).toBe(0);
 
   // Put away in another window: the task is still stuck, so its card must leave here, not stay with false words.
@@ -85,9 +90,10 @@ for (const width of [1280, 393]) test(`a problem that ends by itself keeps its p
   await page.getByRole("menuitem", { name: /archive/i }).first().click();
   await expect(card(titles[2]!)).toHaveCount(0, { timeout: 15_000 });
 
-  // The same task stuck anew is another problem: its card is back, and it says so when that one ends too.
+  // The same task stuck anew is another problem, also with the same instruction: its card is back, and it says so when that
+  // one ends too.
   await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "todo" } }));
-  await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "blocked", unblockDescriptor: { owner: "board", action: "Choose the baker." } } }));
+  await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "blocked", unblockDescriptor: { owner: "board", action: "Choose who does it." } } }));
   await expect(card(titles[2]!)).toHaveCount(1, { timeout: 45_000 });
   await expect(card(titles[2]!)).not.toHaveAttribute("data-attention-ended", "true");
   await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "todo" } }));
