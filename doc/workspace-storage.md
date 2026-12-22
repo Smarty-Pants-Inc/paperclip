@@ -535,7 +535,7 @@ full list of the folder, so the list's digest is the one that a whole save of th
 same folder has. A file that the base has with the same bytes at the same path is
 only marked, and everything else is in the save itself. The base is the last whole
 save of the same workspace. `base_snapshot_id` names it while the save is reserved,
-and never another one after that. Migration 0605 refuses a base from another
+and never another one after that. Migration 0606 refuses a base from another
 workspace, a base that needs a base itself, and the deletion of a base that a save
 which isn't deleted still names. The base keeps its first deadline.
 
