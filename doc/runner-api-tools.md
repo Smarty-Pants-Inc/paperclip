@@ -151,7 +151,13 @@ Temporary files are removed on success or failure. Long captures revalidate the
 active run at least every MiB or at the next chunk after one second, and again
 before returning the snapshot. Stopping the run stops its download.
 
-To inspect saved text without creating another artifact, call its authorized
+When a reply only previews its text, its `guidance` says how to read the rest. If
+the run is offered `download_artifact`, and the reply carries a `sha256` and at
+most 10 MiB, the guidance names one download first and pages second. Otherwise it
+names pages only. One download replaces hundreds of page reads, and each page read
+is a nested tool call that counts toward the run's limits.
+
+To read a part of saved text without creating another artifact, call its authorized
 content operation with `responseText`:
 
 ```json

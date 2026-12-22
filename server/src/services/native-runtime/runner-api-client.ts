@@ -52,6 +52,8 @@ export interface RunnerApiIo {
   fetch?: typeof fetch;
   /** Server-owned page size for the dedicated saved-result reader. */
   responseTextPageBytes?: number;
+  /** This run is offered download_artifact, so a reply may name it for a saved response. */
+  downloadArtifactOffered?: boolean;
   /** Revalidate server-owned authority after asynchronous file preparation. */
   beforeDispatch?(): Promise<void>;
   /** Reserve before spilling. Settle completed bytes; failed captures retain their reservation. */
@@ -281,6 +283,16 @@ export function runnerApiPagination(headers: Headers) {
   };
 }
 
+/**
+ * How to read text that this reply only previews. One download replaces hundreds of pages, and each page is a nested
+ * call that counts toward the run's call limit. Name the download only when this run can make it from this very reply.
+ */
+function savedTextGuidance(artifact: Record<string, unknown>, downloadArtifactOffered: boolean | undefined, pages: string): string {
+  const { byteSize, sha256 } = artifact;
+  if (!downloadArtifactOffered || typeof sha256 !== "string" || typeof byteSize !== "number" || byteSize > RUNNER_API_MAX_BYTES) return pages;
+  return `To read all of it, make one download_artifact call with this artifact's artifactId, byteSize and sha256, then read the file in the workspace. Read pages only for one short part, or if the download is refused: ${pages}`;
+}
+
 export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiContext, io: RunnerApiIo) {
   const inlineBytes = RUNNER_API_INLINE_BYTES;
   const { operation, input: validated } = validateRunnerApiCall(input, context);
@@ -459,21 +471,25 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
       const nextOffset = baseOffset + end;
       const artifact = captured && captured.byteSize > inlineBytes
         ? await saveResponse(captured.body, type) : undefined;
-      return { ...base, data, ...(artifact ? { artifact, guidance: "Continue reading this saved artifact with GET /api/assets/{assetId}/content and responseText.nextOffsetBytes for a stable snapshot." } : {}), responseText: { offsetBytes, nextOffsetBytes: nextOffset < totalBytes ? nextOffset : null, totalBytes } };
+      return { ...base, data, ...(artifact ? { artifact, guidance: savedTextGuidance(artifact, io.downloadArtifactOffered,
+        "Continue reading this saved artifact with GET /api/assets/{assetId}/content and responseText.nextOffsetBytes for a stable snapshot.") } : {}), responseText: { offsetBytes, nextOffsetBytes: nextOffset < totalBytes ? nextOffset : null, totalBytes } };
     }
     if (assetTextRange && response.ok && (totalBytes > inlineBytes || !/json|^text\//i.test(type))) {
       // This content is already an authorized, stable asset. Return its existing
       // reference after a bounded preview; never download and duplicate it.
       const assetId = input.pathParams!.assetId;
       const sha256 = /^"([a-f0-9]{64})"$/.exec(response.headers.get("etag") ?? "")?.[1];
-      return { ...base, artifact: { artifactId: assetId, url: `/api/assets/${assetId}/content`, contentType: type, byteSize: totalBytes, ...(sha256 ? { sha256 } : {}) },
-        byteSize: totalBytes, preview: /json|^text\//i.test(type) ? bytes.subarray(0, 2000).toString("utf8") : null,
-        guidance: "Read this asset with responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null." };
+      const artifact = { artifactId: assetId, url: `/api/assets/${assetId}/content`, contentType: type, byteSize: totalBytes, ...(sha256 ? { sha256 } : {}) };
+      return { ...base, artifact, byteSize: totalBytes, preview: /json|^text\//i.test(type) ? bytes.subarray(0, 2000).toString("utf8") : null,
+        guidance: savedTextGuidance(artifact, io.downloadArtifactOffered,
+          "Read this asset with responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null.") };
     }
     if (!totalBytes) return { ...base, data: null };
     if (!sensitiveResponse && (totalBytes > inlineBytes || !/json|^text\//i.test(type))) {
-      return { ...base, artifact: await saveResponse(captured?.body ?? bytes, type), byteSize: totalBytes, preview: /json|^text\//i.test(type) ? bytes.subarray(0, 2000).toString("utf8") : null,
-        ...(/json|^text\//i.test(type) ? { guidance: "Read the saved artifact with GET /api/assets/{assetId}/content and responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null. Do not repeat a mutation to read its response." } : {}) };
+      const artifact = await saveResponse(captured?.body ?? bytes, type);
+      return { ...base, artifact, byteSize: totalBytes, preview: /json|^text\//i.test(type) ? bytes.subarray(0, 2000).toString("utf8") : null,
+        ...(/json|^text\//i.test(type) ? { guidance: savedTextGuidance(artifact, io.downloadArtifactOffered,
+          "Read the saved artifact with GET /api/assets/{assetId}/content and responseText: { offsetBytes: 0 }. Continue with responseText.nextOffsetBytes until null. Do not repeat a mutation to read its response.") } : {}) };
     }
     if (sensitiveResponse && !/json|^text\//i.test(type)) return { ...base, ok: false, error: "credential_response_requires_text_content" };
     const text = bytes.toString("utf8");

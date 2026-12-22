@@ -672,9 +672,7 @@ export class PaperclipRunnerToolAuthority {
     // and truncated external-chat turns: Codex thread/resume cannot add tools,
     // so a reader missing at thread/start stays missing. Execution still fails
     // closed unless this exact run carries the server-verified binding/scope.
-    if (!this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime && workMode === "standard"
-      && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
-      && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
+    if (this.#downloadArtifactOffered(workMode)) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
     const traceSearchTool = traceSearchDefinition(this.binding.companyId);
     if (traceSearchTool) definitions.push(traceSearchTool);
@@ -1841,6 +1839,7 @@ export class PaperclipRunnerToolAuthority {
       let unchangedSinceBind: CallApiBoundContext | undefined = input.files?.length ? undefined : current;
       const result = await executeRunnerApi(input, { ...context, workMode: current.issue.workMode }, {
         apiUrl, token, callKey,
+        downloadArtifactOffered: current.issue.workMode === "standard" && this.#downloadArtifactOffered(this.binding.workMode ?? "standard"),
         beforeDispatch: async () => {
           const fresh = unchangedSinceBind ?? await this.#boundContext();
           unchangedSinceBind = undefined;
@@ -2460,6 +2459,13 @@ export class PaperclipRunnerToolAuthority {
       saveResponse: async () => { throw new Error("Saved result reads cannot create assets"); },
     });
     return fitRunnerToolResultPage({ ...response, apiOperationId: operationId }, maxBytes);
+  }
+
+  /** definitions() advertises download_artifact on this condition, and call_api replies name it on the same one. */
+  #downloadArtifactOffered(workMode: string): boolean {
+    return !this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime && workMode === "standard"
+      && Boolean(this.binding.workspaceRoot) && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
+      && (this.binding.executionTargetKind === "remote" ? Boolean(this.binding.installRemoteArtifact) : process.platform === "linux");
   }
 
   #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool"): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> {
