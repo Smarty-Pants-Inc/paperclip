@@ -1,3 +1,4 @@
+// Fork: export calls name their requester ("system": no requester); only that argument changed.
 // Fork-only suite: every writer of an inbox:read grant. The grant lets an agent read other people's
 // inboxes, so (1) the RAW scope is checked before any normalization and "everyone" must be an explicit
 // null, (2) no writer widens an existing narrower grant, and (3) it is conferred ONLY by a person with
@@ -182,7 +183,7 @@ describeEmbeddedPostgres("inbox:read grant writers (fork)", () => {
     const service = companyPortabilityService(ctx.db);
     const include = { company: false, agents: true, projects: false, issues: false, skills: false };
 
-    const exported = await service.exportBundle(f.companyId, { include });
+    const exported = await service.exportBundle(f.companyId, { include }, { requester: "system" });
 
     const byName = (name: string) => exported.manifest.agents.find((agent) => agent.name === name)!;
     expect(byName("Everyone Reader").permissionGrants.filter((grant) => grant.permissionKey === "inbox:read")).toEqual([{ permissionKey: "inbox:read", scope: null }]);

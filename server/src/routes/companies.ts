@@ -587,15 +587,16 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company exports");
     const body = companyPortabilityExportSchema.parse(req.body);
     const allowExternalInstructions = await assertExternalInstructionExportAllowed(req, companyId, body);
-    const result = await portability.exportBundle(companyId, body, { allowExternalInstructions });
+    const result = await portability.exportBundle(companyId, body, { requester: req.actor, allowExternalInstructions }); // Fork: requester
     res.json(result);
   });
 
   router.get("/:companyId/export/fidelity", async (req, res) => {
     const companyId = req.params.companyId as string;
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company export fidelity");
-    const counts = await collectExportFidelityCounts(db, companyId);
-    res.json(buildExportFidelityReport(companyId, counts));
+    // Fork: counts only what this requester may read, and says so.
+    const counts = await collectExportFidelityCounts(db, companyId, req.actor);
+    res.json(buildExportFidelityReport(companyId, counts, req.actor));
   });
 
   /**
@@ -1201,7 +1202,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company exports");
     const body = companyPortabilityExportSchema.parse(req.body);
     const allowExternalInstructions = await assertExternalInstructionExportAllowed(req, companyId, body);
-    const preview = await portability.previewExport(companyId, body, { allowExternalInstructions });
+    const preview = await portability.previewExport(companyId, body, { requester: req.actor, allowExternalInstructions }); // Fork: requester
     res.json(preview);
   });
 
@@ -1210,7 +1211,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     await assertSameCompanyCeoAgentOrBoard(req, companyId, "company exports");
     const body = companyPortabilityExportSchema.parse(req.body);
     const allowExternalInstructions = await assertExternalInstructionExportAllowed(req, companyId, body);
-    const result = await portability.exportBundle(companyId, body, { allowExternalInstructions });
+    const result = await portability.exportBundle(companyId, body, { requester: req.actor, allowExternalInstructions }); // Fork: requester
     res.json(result);
   });
 

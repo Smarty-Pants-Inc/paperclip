@@ -463,13 +463,13 @@ describe("company portability routes", () => {
       1,
       companyId,
       exportRequest,
-      { allowExternalInstructions: false },
+      { requester: expect.anything(), allowExternalInstructions: false }, // Fork: the route now names its requester
     );
     expect(mockCompanyPortabilityService.exportBundle).toHaveBeenNthCalledWith(
       2,
       companyId,
       exportRequest,
-      { allowExternalInstructions: false },
+      { requester: expect.anything(), allowExternalInstructions: false }, // Fork: the route now names its requester
     );
   });
 
@@ -560,7 +560,7 @@ describe("company portability routes", () => {
     expect(mockCompanyPortabilityService.exportBundle).toHaveBeenCalledWith(
       companyId,
       exportRequest,
-      { allowExternalInstructions: true },
+      { requester: expect.anything(), allowExternalInstructions: true }, // Fork: the route now names its requester
     );
   });
 
@@ -609,7 +609,7 @@ describe("company portability routes", () => {
     expect(mockCompanyPortabilityService.exportBundle).toHaveBeenCalledWith(
       companyId,
       selectedAgentRequest,
-      { allowExternalInstructions: false },
+      { requester: expect.anything(), allowExternalInstructions: false }, // Fork: the route now names its requester
     );
   });
 
@@ -648,7 +648,7 @@ describe("company portability routes", () => {
     expect(mockCompanyPortabilityService.exportBundle).toHaveBeenCalledWith(
       companyId,
       companyOnlyRequest,
-      { allowExternalInstructions: false },
+      { requester: expect.anything(), allowExternalInstructions: false }, // Fork: the route now names its requester
     );
   });
 
