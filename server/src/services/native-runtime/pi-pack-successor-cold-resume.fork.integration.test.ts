@@ -7,7 +7,7 @@ import { agentTaskSessions, completionContracts, heartbeatRunEvents, heartbeatRu
 import type { NativeExecutionInputV1, NativeRuntimeContextSnapshot } from "@paperclipai/paperclip-runner";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { nativeProviderPackAdmissionPending, recordNativeProviderPackAdmission, rememberAdmittedNativeProviderPack } from "./native-provider-pack-admission.js";
-import { createNativeSessionBackend, createRunnerdCodexTransport, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
+import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 import { resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { PI_PACK_ADMISSION_SCHEMA } from "./remote-provider-pack.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
@@ -170,7 +170,9 @@ describeEmbeddedPostgres("cold resume of a kept Pi conversation onto a declared 
     } finally { await session.close({ reason: "finished" }); }
   }, 30_000);
 
-  it("requires the exact v8 assignment and writer when a new Pi model takes a declared pack successor", async () => {
+  // Fork: the saved pack still names the predecessor's model, even across a lifecycle change.
+  it.each(["prompt only", "idle window", "idle window and prompt", "per turn to warm"])(
+    "requires the exact assignment and writer when a new Pi model takes a declared pack successor: %s", async change => {
     const { runId, issueId, native } = await fixture.seedRun(randomUUID());
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const root = join(runtimeRoot, runId);
@@ -187,9 +189,14 @@ describeEmbeddedPostgres("cold resume of a kept Pi conversation onto a declared 
           contract: { revision: "1", objective: "Test", criteria: [{ id: "resume", requirement: "Resume" }] } } });
       return value;
     };
-    const old = execution(runId, "fixture/first", savedContext);
+    const crossing = change.includes("prompt");
+    const old = execution(runId, "fixture/first", crossing ? savedContext : liveContext);
     const nextId = randomUUID();
     const current = execution(nextId, "fixture/second", liveContext);
+    if (change !== "prompt only") {
+      if (change !== "per turn to warm") old.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+      current.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 1_800_000 };
+    }
     const binding = { companyId, agentId, sessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId,
       environmentLeaseId: native.environmentLeaseId, remoteCwd: root, providerDigest: nativeSha256(old.provider), workspaceId: native.environmentLeaseId };
     const launch = { stateDirectory: root, binding, reattach: false, current: () => x,
@@ -204,7 +211,16 @@ describeEmbeddedPostgres("cold resume of a kept Pi conversation onto a declared 
         piPackPredecessorMatches(old, current, writer, true, undefined, false, false, { piLegacyMcpDigest: digest }),
     });
     expect(() => select(randomUUID(), savedContext.mcp.digest)).toThrow(/authority/);
-    expect(() => select(runId, "0".repeat(64))).toThrow(/authority/);
+    if (crossing) expect(() => select(runId, "0".repeat(64))).toThrow(/authority/);
+    const matches = (next: typeof current) => piPackPredecessorMatches(old, next, runId, true,
+      undefined, false, false, { piLegacyMcpDigest: savedContext.mcp.digest });
+    expect(matches({ ...current, binding: { ...current.binding, issueId: randomUUID() } })).toBe(false);
+    expect(matches({ ...current, provider: old.provider })).toBe(false);
+    expect(matches({ ...current, provider: { kind: "codex", model: "other" } })).toBe(false);
+    const changed = structuredClone(current);
+    changed.runtimeContext.connectionInstructions = { text: "Other guidance", digest: sha("Other guidance").slice(7) };
+    changed.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(changed.runtimeContext);
+    expect(matches(changed)).toBe(false);
     const selected = select(runId, savedContext.mcp.digest);
     expect(selected.predecessor).toEqual({ runId, providerPackDigest: x.digest, successorDigest: y.digest });
     expect(selected.manifest.digest).toBe(y.digest);

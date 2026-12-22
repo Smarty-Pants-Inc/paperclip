@@ -65,10 +65,12 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     };
     const refresh = (await describeRunnerdNativeSessionBackend(execution(runId, current, true))).capabilities.toolRefreshOnResume === true;
     expect(refresh).toBe(true);
-    function compare(options: { from?: NativeRuntimeContextSnapshot; to?: NativeRuntimeContextSnapshot; pi?: boolean; refresh?: boolean; tool?: string; thread?: string;
+    type Lifecycle = ReturnType<typeof execution>["session"]["lifecyclePolicy"];
+    function compare(options: { lifecycle?: [Lifecycle, Lifecycle]; from?: NativeRuntimeContextSnapshot; to?: NativeRuntimeContextSnapshot; pi?: boolean; refresh?: boolean; tool?: string; thread?: string;
       selection?: { model: string; level: "high" | "xhigh" } } = {}) {
       const old = execution(savedId, options.from ?? prior, options.pi ?? true);
       const next = execution(runId, options.to ?? current, options.pi ?? true);
+      if (options.lifecycle) [old.session.lifecyclePolicy, next.session.lifecyclePolicy] = options.lifecycle;
       if (options.selection) {
         old.provider = { kind: "pi_rpc", model: "paperclip/test-model", piRpcThinkingLevel: "high" };
         next.provider = { kind: "pi_rpc", model: options.selection.model, piRpcThinkingLevel: options.selection.level };
@@ -76,8 +78,9 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
           .not.toBe(nativeControllerMigrationDescriptor(next, remoteV20).configDigest);
         if (old.provider.model !== next.provider.model) {
           // A changed model must also prove the retained pack's exact predecessor.
-          expect.soft(piPackPredecessorMatches(old, next, savedId, refresh, undefined, false, false, { piLegacyMcpDigest: prior.mcp.digest })).toBe(true);
-          expect(piPackPredecessorMatches(old, next, savedId, refresh)).toBe(false);
+          expect(piPackPredecessorMatches(old, next, savedId, refresh, undefined, false, false, { piLegacyMcpDigest: prior.mcp.digest })).toBe(true);
+          if (old.runtimeContext.prompt.revision !== next.runtimeContext.prompt.revision)
+            expect(piPackPredecessorMatches(old, next, savedId, refresh)).toBe(false);
         }
       }
       // Selection binds the comparison to the saved assignment, not the next run's grants.
@@ -116,12 +119,17 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     expect(result.warm).toBe(true);
   });
 
-  realProcessIt.each(["declarations", "level", "model", "model and level"])(
+  realProcessIt.each(["declarations", "level", "model", "model and level", "model and idle", "model, idle and prompt", "model and per-turn to warm"])(
     "cold Pi rotation sends current declarations on thread/resume before the next turn: %s", async change => {
     const { compare, current, savedId, runId, sessionId } = await prepare();
     const root = join(home.home, `rotation-${runId}`), log = join(root, "requests"), proxy = join(root, "pi-proxy");
     const model = change.includes("model") ? "paperclip/second-model" : "paperclip/test-model";
     const level = change.includes("level") ? "xhigh" : "high";
+    // Fork: the retained pack's model changes alongside the environment's policy.
+    const policyChange = change.includes("idle") || change.includes("per-turn");
+    const previousPolicy = change.includes("per-turn") ? { mode: "per_turn" as const, idleTimeoutMs: null }
+      : { mode: "warm" as const, idleTimeoutMs: policyChange ? 300_000 : 60_000 };
+    const currentPolicy = { mode: "warm" as const, idleTimeoutMs: policyChange ? 1_800_000 : 60_000 };
     await mkdir(root);
     const args = [fakeCodexAppServer, "--state-file", join(root, "provider"), "--request-log", log, "--durable-turn-ids"];
     await writeFile(proxy, `#!/bin/sh\nexec ${args.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(" ")}\n`, { mode: 0o700 });
@@ -131,20 +139,20 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       codexArgs: args.slice(1), piProxyPath: proxy, piRpcModel: resume ? model : "paperclip/test-model", runtimeContext,
       ...(change !== "declarations" ? { piRpcThinkingLevel: resume ? level : "high" } : {}),
       prpIdentity: { runnerInstanceId: "runner", environmentLeaseId: "lease", normalizedSessionId: sessionId,
-        runId: id, turnId: `turn-${id}`, itemId: `item-${id}` }, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+        runId: id, turnId: `turn-${id}`, itemId: `item-${id}` }, lifecyclePolicy: resume ? currentPolicy : previousPolicy,
       ...(resume ? { resumeDynamicTools: [tool("call_api")] } : {}),
     });
-    const turn = async (bundle: ReturnType<typeof open>) => {
+    const turn = async (bundle: ReturnType<typeof open>, text = "Check this task") => {
       const events = bundle.transport.notifications()[Symbol.asyncIterator]();
-      await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Check this task" }] });
+      await bundle.transport.request("turn/start", { input: [{ type: "text", text }] });
       for (;;) {
         const event = await events.next();
         if (event.done) throw new Error("Runner closed before turn/completed");
         if (event.value.method === "turn/completed") return;
       }
     };
-    const before = { ...prior, instructions: current.instructions };
-    expect(canonicalNativeRuntimeContextDigest(before)).toBe(prior.aggregateDigest);
+    const before = policyChange && !change.includes("prompt") ? current : { ...prior, instructions: current.instructions };
+    expect(canonicalNativeRuntimeContextDigest(before)).toBe(before.aggregateDigest);
     const first = open(savedId, before);
     let second: ReturnType<typeof open> | undefined;
     try {
@@ -152,17 +160,19 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
         dynamicTools: [tool("resolve_review")] })).thread as { id: string };
       await turn(first);
       await first.transport.close();
-      const { checkpoint, warm } = compare({ thread: thread.id,
+      const { checkpoint, warm } = compare({ thread: thread.id, from: before, lifecycle: [previousPolicy, currentPolicy],
         ...(change !== "declarations" ? { selection: { model, level } } : {}) });
       expect.soft(warm).toBe(true);
       expect(checkpoint?.sessionId).toBe(thread.id);
       second = open(runId, current, true);
       await second.transport.request("thread/read", { threadId: checkpoint!.sessionId });
-      await turn(second);
+      const message = "Continue the interrupted check.";
+      await turn(second, message);
       const frames = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
         .filter(frame => ["thread/start", "thread/resume", "turn/start"].includes(frame.method));
       expect(frames.map(frame => frame.method)).toEqual(["thread/start", "turn/start", "thread/resume", "turn/start"]);
       expect(frames[2].params.threadId).toBe(thread.id);
+      expect(frames.flatMap(frame => frame.params.input ?? []).filter((item: { text?: string }) => item.text === message)).toHaveLength(1);
       if (change !== "declarations") {
         expect(second.evidence().runnerPid).not.toBe(first.evidence().runnerPid);
         // Runner names the model on thread/resume, then the level on turn/start.
