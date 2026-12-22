@@ -26,6 +26,7 @@ const SUMMARY_ACTOR_KEY_REGISTRY = {
   isInstanceAdmin: true,
   ignoreInstanceAdmin: true,
   ignoreOwnerPrimary: true,
+  inboxDelegate: true,
   canManageExperimentalSettings: true,
   supportSession: true,
   keyId: true,
@@ -254,6 +255,8 @@ export function buildAttentionSummaryCacheKey(
       for (const key of Object.keys(actor)) {
         if (!KNOWN_SUMMARY_ACTOR_KEYS.has(key)) return null;
       }
+      // Fork: what an agent reads as a person through an inbox grant is never kept for that person or the other way round.
+      if (actor.inboxDelegate) return null;
       const actorRecord = actor as Express.Request["actor"] & AuthorizationActor;
       canonicalActor = {
         type: actorRecord.type,

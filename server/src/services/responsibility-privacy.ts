@@ -42,6 +42,7 @@ export function actsForThePerson(actor: { type: string; source?: unknown }) {
 export function dashboardConversationReadable(actor: AuthorizationActor, issue: DashboardConversationFields) {
   if (isSkillTestTaskHiddenFrom(actor, issue)) return false;
   if (!isPersonalDashboardConversation(issue.originKind ?? null)) return true;
+  if (actor.inboxDelegate && !ownerRuleCoversTask(issue) && !dashboardConversationReadable(actor.inboxDelegate, issue)) return false;
   const ownerId = issue.originKind === "responsibility_dashboard" ? issue.originId : issue.responsibleUserId;
   if (!ownerId) return false;
   if (actor.type === "board") return actor.userId === ownerId && (ownerRuleCoversTask(issue) || !actsForThePerson(actor));
@@ -55,7 +56,11 @@ const personalConversationKinds = sql.join(
   sql`, `,
 );
 
-export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }) {
+export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }): SQL<boolean> {
+  if ("inboxDelegate" in actor && actor.inboxDelegate) {
+    const { inboxDelegate, ...person } = actor;
+    return sql<boolean>`(${dashboardConversationCondition(person)} and (${ownerRuleCoversTaskCondition} or ${dashboardConversationCondition(inboxDelegate)}))`;
+  }
   const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
   const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null} and ${actsForThePerson(actor) ? ownerRuleCoversTaskCondition : sql`true`}`
     : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}

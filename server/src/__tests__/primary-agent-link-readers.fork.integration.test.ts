@@ -246,4 +246,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     }
     expect.soft((await call(await signedIn(w.ada), `/api/issues/${open}`)).status).toBe(200);
   }, 60_000);
+
+  it("an agent that may read a person's inbox gets it without the thread, on both ways, and another member gets nothing of it", async () => {
+    const { db } = server, { companyId } = w;
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: w.worker, membershipRole: "member", status: "active" });
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "agent", principalId: w.worker, permissionKey: "inbox:read" });
+    // Ada took part in both tasks, and her agent's last failed run was on the thread.
+    await db.insert(activityLog).values([w.thread, w.ordinary].map((entityId) => ({ companyId, actorType: "user", actorId: w.ada, action: "issue.inbox_touched", entityType: "issue", entityId })));
+    const failed = await run(w.thread, "failed", { error: w.secret, contextSnapshot: { issueId: w.thread, summary: w.secret } });
+    const own = await call(await signedIn(w.ada), `/api/companies/${companyId}/inbox/mine`);
+    expect.soft({ status: own.status, task: own.json.issues.some((row: { id: string }) => row.id === w.thread), failure: own.text.includes(failed) }).toEqual({ status: 200, task: true, failure: true });
+    const workersTask = await task({ title: "Worker's task", visibility: "open", privacyRootIssueId: null, responsibleUserId: w.olu, assigneeAgentId: w.worker });
+    const reader = asAgent(w.worker, await run(workersTask, "running", { agentId: w.worker, responsibleUserId: w.olu }), w.olu);
+    const inbox = await call(reader, `/api/agents/me/inboxes/${w.ada}`);
+    expect.soft({ status: inbox.status, ordinary: inbox.text.includes(w.ordinary), thread: holds(inbox.text) }).toEqual({ status: 200, ordinary: true, thread: false });
+    const older = await call(reader, `/api/agents/me/inbox/mine?userId=${w.ada}`);
+    expect.soft({ status: older.status, thread: holds(older.text) }).toEqual({ status: 200, thread: false });
+    const bens = await call(await signedIn(w.ben), `/api/companies/${companyId}/inbox/mine`);
+    expect.soft({ status: bens.status, thread: holds(bens.text) }).toEqual({ status: 200, thread: false });
+  }, 60_000);
 });

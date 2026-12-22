@@ -85,6 +85,8 @@ export type AuthorizationActor =
     onBehalfOfMemberships?: Array<{ companyId: string; membershipRole?: string | null; status?: string }>;
     isInstanceAdmin?: boolean;
     ignoreInstanceAdmin?: boolean;
+    /** Fork: who really asks, when an agent reads a person's inbox as that person. It only narrows: a link thread needs both to be its readers. */
+    inboxDelegate?: AuthorizationActor;
     /** A destructive request must pass the original privacy checks without owner-primary reach. */
     ignoreOwnerPrimary?: boolean;
     agentId?: string | null;

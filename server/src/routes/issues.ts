@@ -10113,7 +10113,8 @@ export function issueRoutes(
     };
     await handleInboxMineSnapshot(req, res, companyId, {
       userId: targetUserId,
-      actor: viewer,
+      // The grant opens the person's inbox, not their private link thread: that stays with its own readers.
+      actor: Object.assign(viewer, { inboxDelegate: req.actor }),
       // Whose inbox, read by which agent in which run: no item contents, only how many items.
       onRead: (body) => recordAgentInboxRead(db, req, companyId, targetUserId, body.issues.length),
     });
