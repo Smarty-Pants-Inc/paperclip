@@ -63,7 +63,7 @@ import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure }
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
-import { recordedUserStopRequestSql } from "../acknowledged-native-stop.js";
+import { hasRecordedUserStopRequest, recordedUserStopRequestSql } from "../acknowledged-native-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
@@ -1827,8 +1827,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           runId: run.id,
           attemptedStatus: "failed",
           currentStatus: failedRunWrite.run?.status ?? null,
+          stopRecorded: failedRunWrite.run ? hasRecordedUserStopRequest(failedRunWrite.run) : null,
         },
-        "skipping late adapter failure finalization because the run already left running state",
+        "skipping late adapter failure finalization because the status write was not confirmed",
       );
       return;
     }
@@ -2311,8 +2312,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           runId,
           attemptedStatus: "failed",
           currentStatus: setupFailureWrite.run?.status ?? null,
+          stopRecorded: setupFailureWrite.run ? hasRecordedUserStopRequest(setupFailureWrite.run) : null,
         },
-        "skipping late setup failure finalization because the run already left running state",
+        "skipping late setup failure finalization because the status write was not confirmed",
       );
     } else {
       await setWakeupStatus(run.wakeupRequestId, "failed", {
