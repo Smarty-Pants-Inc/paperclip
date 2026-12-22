@@ -1,4 +1,4 @@
-import { dashboardConversationCondition, dashboardConversationReadable } from "./responsibility-privacy.js";
+import { dashboardConversationCondition, dashboardConversationReadable, ownerRuleCoversTask, ownerRuleCoversTaskCondition } from "./responsibility-privacy.js";
 import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import {
   readCachedActiveMembership,
@@ -885,6 +885,10 @@ function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
     and exists (select 1 from ${companyMemberships} m where m.company_id = ${issues.companyId}
       and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
 }
+/** Fork: what an owner's primary agent reads: every task but another person's link thread; for that one, the ordinary rule. */
+function beyondOwnerRule(actor: AuthorizationActor): SQL<boolean> {
+  return sql<boolean>`(${ownerRuleCoversTaskCondition} or (${dashboardConversationCondition(actor)} and ${issuePrivacyCondition(actor)}))`;
+}
 export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: AuthorizationActor, issue: IssuePrivacyRow) {
   const owner = await ownerPrimaryAccess(db, actor, issue.companyId);
   if (!owner && supportsPreparedStatements(db)) {
@@ -894,7 +898,8 @@ export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: Au
       .then(rows => rows.length > 0);
   }
   return db.select({ id: issues.id }).from(issues)
-    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), owner ? undefined : issuePrivacyCondition(actor)))
+    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId),
+      owner ? beyondOwnerRule(actor) : issuePrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
 }
 
@@ -1221,6 +1226,27 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
 }
 
+/**
+ * Whether this actor may use a primary agent link half as its sender: an agent on a live run in the half's
+ * company, with a standard credential, not narrowed to anyone but the link's person, that is now the current
+ * primary agent of the link's person as an active member. Never `decidePrimaryAgentControl`: a worker acting for
+ * the person, another person's primary agent and an agent with no person are all refused here. The messaging
+ * layer adds the run's own responsible person and its post-lock checks on top.
+ */
+export async function currentPrimaryAgentLinkSender(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+  companyId: string,
+  link: { companyId: string; userId: string },
+): Promise<boolean> {
+  if (actor.type !== "agent" || !actor.agentId || !actor.runId || actor.companyId !== companyId) return false;
+  if (link.companyId !== companyId) return false;
+  if (actor.keyScope && actor.keyScope.kind !== "standard") return false;
+  if (actor.authorizingUserId && actor.authorizingUserId !== link.userId) return false;
+  const owners = await primaryAgentOwners(db, companyId, actor.agentId);
+  return owners.some((owner) => owner.userId === link.userId);
+}
+
 /** Resolve the agent's current primary binding, never the person who happened to start its run.
  * Management and redacted session reads additionally require the primary agent of an owner or admin. */
 export async function agentPeerAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string,
@@ -1303,7 +1329,7 @@ export function memberIssueReadSqlCondition(userId: SQL): SQL<boolean> {
 export async function issueListReadAccess(db: AuthorizationDb, actor: AuthorizationActor) {
   const generation = actor.companyId ? await readOwnerPrimaryGeneration(db, actor, actor.companyId) : null;
   const readCondition = generation !== null
-    ? sql<boolean>`${issues.companyId} = ${actor.companyId}`
+    ? sql<boolean>`(${issues.companyId} = ${actor.companyId} and ${beyondOwnerRule(actor)})`
     : await ordinaryIssueReadCondition(db, actor);
   return { readCondition, generation };
 }
@@ -4169,7 +4195,17 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
     }
     // The privacy layer is last: keep all earlier authorization and interaction decisions.
-    if (intersectedDecision.allowed && readActor?.ownerPrimary === true) return intersectedDecision;
+    // Fork: the owner rule ends here, except for the thread of a person's primary agent link, which goes on to the ordinary checks.
+    if (intersectedDecision.allowed && readActor?.ownerPrimary === true) {
+      const task = input.action === "issue:read" && input.resource.type === "issue" ? input.resource : null;
+      if (!task?.issueId || (task.originKind !== undefined && ownerRuleCoversTask(task))) return intersectedDecision;
+      // The caller named no kind: the stored task of this company says it. Without one the ordinary checks decide.
+      const retained = readSnapshot?.issues.get(task.issueId);
+      const [stored] = task.originKind !== undefined ? [] : retained?.companyId === task.companyId ? [retained]
+        : await db.select({ originKind: issues.originKind }).from(issues)
+          .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.issueId))).limit(1);
+      if (stored && ownerRuleCoversTask(stored)) return intersectedDecision;
+    }
     if (
       input.action === "project:read"
       && input.resource.type === "project"
