@@ -14,7 +14,6 @@ import {
   SETUP_FAILURE_CODES,
 } from "./continuation-cause.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
-import { QUEUED_RUN_STALLED_CODE } from "./heartbeat/stalled-queued-run.js";
 import {
   NATIVE_AGENT_BLOCKER_CONTINUATION_CODE,
   NATIVE_AGENT_BLOCKER_HANDOFF_CODE,
@@ -98,11 +97,11 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   ...mapFailureCodes(DEDICATED_WAIT_RETRY_FAILURE_CODES, "platform_error"),
   [NATIVE_SANDBOX_DISK_FULL]: "platform_error",
   [NATIVE_RUN_PAYLOAD_TOO_LARGE]: "platform_error",
-  [QUEUED_RUN_STALLED_CODE]: "platform_error",
   [REVIEWED_CHAT_BINDING_NOT_READY]: "platform_error",
   // Kept as literals to avoid circular/side-effectful imports from heavy scheduler,
   // vendor-runner, and recovery modules; agent-task-run-telemetry.test.ts verifies
   // coverage against their canonical exports.
+  queued_run_stalled: "platform_error",
   workspace_git_scan_cancelled: "platform_error",
   workspace_git_scan_failed: "platform_error",
   workspace_git_scan_output_limit: "platform_error",
@@ -154,6 +153,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
 
   // Missing access / user setup / credentials
   configuration_incomplete: "missing_access",
+  pi_model_provider_required: "missing_access",
   ephemeral_execution_configuration_required: "missing_access",
   slack_configuration_incomplete: "missing_access",
   signing_secret_unconfigured: "missing_access",
