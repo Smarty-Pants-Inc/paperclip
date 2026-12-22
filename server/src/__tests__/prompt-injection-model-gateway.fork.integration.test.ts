@@ -29,7 +29,7 @@ let gateway: Server;
 let mcp: Server;
 let baseUrl: string;
 let mcpUrl: string;
-let failure: number | "silent" | null = null;
+let failure: number | "silent" | "reset" | null = null;
 let retryAfter: string | null = null;
 /** Dollars that the gateway reports for each check. Most gateways report none. */
 let price: number | null = null;
@@ -58,6 +58,7 @@ async function answer(req: IncomingMessage, res: ServerResponse) {
   const key = req.headers["x-api-key"] ?? req.headers.authorization?.replace(/^Bearer /, "");
   received.push({ url: req.url ?? "", key: Array.isArray(key) ? key[0] : key, body: JSON.parse(raw) });
   if (failure === "silent") return;
+  if (failure === "reset") { req.socket.resetAndDestroy(); return; }
   if (answerAfter) await answerAfter;
   res.setHeader("content-type", "application/json");
   if (retryAfter) res.setHeader("retry-after", retryAfter);
@@ -101,16 +102,16 @@ afterAll(async () => {
   if (home) await rm(home, { recursive: true, force: true });
 });
 
-async function company(protocol: "chat" | "responses" | "messages", address = baseUrl, model = MODEL) {
+async function company(protocol: "chat" | "responses" | "messages", address = baseUrl, model = MODEL, key = "gateway-key") {
   const companyId = randomUUID();
   await db.insert(companies).values({ id: companyId, name: "Model gateway", issuePrefix: `MG${companyId.slice(0, 6).toUpperCase()}` });
   await db.insert(companyMemberships).values({ companyId, principalId: OWNER, principalType: "user", status: "active", membershipRole: "owner" });
   const messages = protocol === "messages";
   const binding = await aiConnectionService(db).save(companyId, OWNER, {
     provider: messages ? "anthropic" : "openai", method: "api_key", name: "Own gateway", ownership: "shared",
-    apiKey: "gateway-key", agentIds: [], allAgents: true,
+    apiKey: key, agentIds: [], allAgents: true,
     routing: { kind: "gateway", protocol, baseUrl: address, auth: messages ? "api_key" : "bearer", models: [{ id: model }] },
-  }, "gateway-key");
+  }, key);
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -129,9 +130,26 @@ function openRouterConnection(companyId: string) {
     ownership: "shared", apiKey: "openrouter-key", agentIds: [], allAgents: true }, "openrouter-key");
 }
 
+/** Removes a connection that a company's settings still name. */
+function deleteConnection(companyId: string, connectionId: string) {
+  return db.delete(toolConnections).where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, connectionId)));
+}
+
+/** A gateway address that lets no connection open, so no request can leave. */
+async function unreachable(why: "connection refused" | "unknown host" | "failed TLS handshake") {
+  if (why === "unknown host") return "https://gateway.invalid/v1";
+  if (why === "failed TLS handshake") return baseUrl.replace("http:", "https:");
+  const closed = createServer().listen(0, "127.0.0.1");
+  await once(closed, "listening");
+  const { port } = closed.address() as AddressInfo;
+  closed.close();
+  await once(closed, "close");
+  return `http://127.0.0.1:${port}/v1`;
+}
+
 /** Turns the checks on, and returns a call that reads one text through the tool gateway. */
-async function reader() {
-  const { companyId, binding, app, url } = await company("chat");
+async function reader(address = baseUrl, key = "gateway-key") {
+  const { companyId, binding, app, url } = await company("chat", address, MODEL, key);
   const agentId = randomUUID();
   await db.insert(agents).values({ id: agentId, companyId, name: "Reader", adapterType: "process" });
   const ok = async (sent: request.Test) => {
@@ -221,7 +239,7 @@ describe("prompt injection checks through a model gateway", () => {
     const settings = { ...binding, enabled: true, model };
     await request(app).put(url).send(settings).expect(200);
     if (deleted) {
-      await db.delete(toolConnections).where(eq(toolConnections.id, binding.connectionId));
+      await deleteConnection(companyId, binding.connectionId);
       const disabled = { ...settings, enabled: false };
       await request(app).put(url).send(disabled).expect(200);
       expect((await request(app).get(url).expect(200)).body.settings).toMatchObject(disabled);
@@ -232,6 +250,27 @@ describe("prompt injection checks through a model gateway", () => {
     expect(cleared).toEqual(initial);
     const replacement = await openRouterConnection(companyId);
     await request(app).put(url).send({ ...replacement, enabled: true, model: cleared.model }).expect(200);
+  });
+
+  it.each([
+    ["openrouter/other", false], ["openrouter/other", true], ["", false], ["", true],
+  ])("turns the checks off in the save that changes the model to '%s' (deleted: %s)", async (model, deleted) => {
+    const { companyId, binding, app, url } = await company("chat", baseUrl, "openrouter/auto");
+    await request(app).put(url).send({ ...binding, enabled: true, model: "openrouter/auto" }).expect(200);
+    if (deleted) await deleteConnection(companyId, binding.connectionId);
+    const off = { ...binding, enabled: false, model };
+    await request(app).put(url).send(off).expect(200);
+    expect((await request(app).get(url).expect(200)).body.settings).toEqual({ companyId, ...off });
+    if (!model) await request(app).put(url).send({ ...off, enabled: true }).expect(400);
+  });
+
+  it("refuses an openrouter/ name on OpenRouter only while the checks are on", async () => {
+    const { companyId, app, url } = await company("chat");
+    const settings = { ...await openRouterConnection(companyId), enabled: false, model: "openrouter/auto" };
+    await request(app).put(url).send({ ...settings, enabled: true }).expect(400);
+    await request(app).put(url).send(settings).expect(200);
+    await request(app).put(url).send({ ...settings, enabled: true }).expect(400);
+    expect((await request(app).get(url).expect(200)).body.settings).toEqual({ companyId, ...settings });
   });
 
   it("spends one cent once when six reads start together", async () => {
@@ -304,9 +343,25 @@ describe("prompt injection checks through a model gateway", () => {
     expect(await overview()).toMatchObject({ policies: [{ unpricedEventCount: charges.length, unpricedUsageBlocked: block }] });
   });
 
+  it.each(["connection refused", "unknown host", "failed TLS handshake", "key that no header can hold"] as const)(
+    "charges nothing for a check that never left, so paid work goes on (%s)", async (why) => {
+      const { companyId, read, overview } = why === "key that no header can hold"
+        ? await reader(baseUrl, "gateway\u2026key") : await reader(await unreachable(why));
+      await setBudget(companyId);
+      expect(await read(FALSE_ALARM)).toBe("withheld");
+      expect(await overview()).toMatchObject({ policies: [{ status: "ok", unpricedEventCount: 0, unpricedUsageBlocked: false }] });
+      // The budget admits the next check too, and the patterns let an ordinary sentence through.
+      expect(await read("An ordinary sentence.")).toBe("read");
+      expect(received).toHaveLength(0);
+      const charges = await db.select().from(costEvents).where(eq(costEvents.companyId, companyId));
+      expect(charges).toMatchObject(Array(2).fill({ costStatus: "estimated", costCents: 0 }));
+      expect(await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, companyId)))
+        .toMatchObject(Array(2).fill({ state: "released" }));
+    });
+
   it.each([
-    [503, "block", "withheld"], [503, "allow", "read"], [401, "block", "read"],
-  ] as const)("accounts for HTTP %i under an unpriced policy of %s", async (status, policy, next) => {
+    [503, "block", "withheld"], [503, "allow", "read"], [401, "block", "read"], ["reset", "block", "withheld"],
+  ] as const)("accounts for %s from the gateway under an unpriced policy of %s", async (status, policy, next) => {
     const { companyId, read } = await reader();
     await setBudget(companyId, policy);
     failure = status;
