@@ -1290,7 +1290,9 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
   useEffect(() => {
     if (!mentionActive) return;
 
-    const updatePosition = () => requestAnimationFrame(checkMention);
+    const updatePosition = () => requestAnimationFrame(() => {
+      if (mentionStateRef.current) checkMention();
+    });
     const viewport = window.visualViewport;
 
     viewport?.addEventListener("resize", updatePosition);

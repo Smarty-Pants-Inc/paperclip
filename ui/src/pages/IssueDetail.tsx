@@ -16,6 +16,7 @@ import { agentChatOwnerId, useAgentChatViewer, type AgentChatViewer } from "@/ho
 import { ownerLabel, useReadOnlyPrimaryConversation } from "@/components/SidebarPrimaryAgents";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
 import type { ExecutionBlocker, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
@@ -77,7 +78,6 @@ import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
-import { detailTitleClassName } from "@/lib/detailTypography";
 import {
   lazy,
   memo,
@@ -85,6 +85,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -121,6 +122,7 @@ import { classifySendFailure } from "../lib/pending-send";
 import { startConfirmedIssueTextRead, useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "../hooks/useTaskCancellation";
 import { describeInteractionResolutionFailure, interactionResolutionErrorMessage } from "../lib/interaction-resolution-error";
+import { acknowledgementOfCard } from "../lib/question-card";
 import { approvalsApi } from "../api/approvals";
 import { activityApi, type RunForIssue } from "../api/activity";
 import {
@@ -168,7 +170,6 @@ import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import {
   assigneeValueFromSelection,
-  formatAssigneeUserLabel,
   formatUserLabel,
   suggestedCommentAssigneeValue,
 } from "../lib/assignees";
@@ -262,11 +263,6 @@ import {
   type IssueCommentReassignment,
   type OptimisticIssueComment,
 } from "../lib/optimistic-issue-comments";
-import {
-  clearIssueExecutionRun,
-  removeLiveRunById,
-  upsertInterruptedRun,
-} from "../lib/optimistic-issue-runs";
 import { useProjectOrder } from "../hooks/useProjectOrder";
 import { isEligibleRecentTask, recordRecentTask } from "../lib/recent-tasks";
 import { modelStillUnavailableToast } from "../lib/model-retry-refusal";
@@ -384,14 +380,6 @@ import {
 } from "@/components/ui/tooltip";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { formatIssueActivityAction } from "@/lib/activity-format";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
@@ -450,7 +438,6 @@ import {
   type Agent,
   type FeedbackVote,
   type Issue,
-  type IssueRecoveryAction,
   type IssueAttachment,
   type IssueComment,
   type IssueRecentComments,
@@ -476,6 +463,7 @@ import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
+import { announceSameTaskRoute } from "@/lib/open-route.fork";
 
 
 const LazyIssuesList = lazy(() =>
@@ -796,15 +784,6 @@ function summarizeLiveRuns(
   };
 }
 
-function dedupeLiveRunsById(liveRuns: readonly LiveRunForIssue[]) {
-  const seen = new Set<string>();
-  return liveRuns.filter((run) => {
-    if (seen.has(run.id)) return false;
-    seen.add(run.id);
-    return true;
-  });
-}
-
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value))
     return null;
@@ -827,11 +806,6 @@ function usageNumber(usage: Record<string, unknown> | null, ...keys: string[]) {
     if (typeof value === "number" && Number.isFinite(value)) return value;
   }
   return 0;
-}
-
-function truncate(text: string, max: number): string {
-  if (text.length <= max) return text;
-  return text.slice(0, max - 1) + "\u2026";
 }
 
 function isMarkdownFile(file: File) {
@@ -1213,6 +1187,18 @@ export function useTaskDetailInterfaceMode(conversationMode = false) {
   };
 }
 
+// Only a mobile task chat locks the page unconditionally. Desktop chats
+// (including Classic) lock it while the visual keyboard is open.
+function TaskDocumentViewport({ mobile }: { mobile: boolean }) {
+  // Descendants measure the viewport in their first layout effects.
+  useInsertionEffect(() => {
+    const root = document.documentElement;
+    root.dataset.taskViewport = mobile ? "mobile" : "keyboard";
+    return () => { delete root.dataset.taskViewport; };
+  }, [mobile]);
+  return null;
+}
+
 export function IssueDetailLoadingState({
   headerSeed,
   titleEditor,
@@ -1239,6 +1225,7 @@ export function IssueDetailLoadingState({
   }
   if (taskChatShellEnabled) {
     return <div data-task-chat-shell="" className="flex h-full min-h-0 w-full flex-1 flex-col">
+      <TaskDocumentViewport mobile={isMobile} />
       <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
     </div>;
   }
@@ -1497,8 +1484,8 @@ type IssueDetailChatTabProps = {
   initialHistoryError?: boolean;
   onRetryInitialHistory?: () => void;
   locallyQueuedCommentRunIds: ReadonlyMap<string, string>;
-  /** Saved plain sends that the server is expected to steer into this live run, by comment id. */
-  expectedSteerCommentRunIds: ReadonlyMap<string, string>;
+  /** Plain sends that the server is expected to steer into this live run, by the send's request id. */
+  expectedSteerRequestRunIds: ReadonlyMap<string, string>;
   interactions: IssueThreadInteraction[];
   documents: IssueDocumentSummary[];
   createdTasks: Issue[];
@@ -1563,6 +1550,8 @@ type IssueDetailChatTabProps = {
     options?: { allowSharing?: boolean; reason?: string },
   ) => Promise<void>;
   onAdd: TaskChatThreadProps["onAdd"];
+  /** Sends a message from the plain chat composer (stored in plain format). */
+  onPlainAdd: TaskChatThreadProps["onAdd"];
   onImageUpload: (file: File) => Promise<string>;
   onAttachImage: (file: File) => Promise<IssueAttachment | void>;
   onInterruptQueued: (runId: string | null, expected?: QueuedInterruptWitness) => Promise<IssueQueuedCommentQueue | void>;
@@ -1679,7 +1668,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   initialHistoryError = false,
   onRetryInitialHistory,
   locallyQueuedCommentRunIds,
-  expectedSteerCommentRunIds,
+  expectedSteerRequestRunIds,
   interactions,
   documents,
   createdTasks,
@@ -1723,6 +1712,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   queuedCommentReason,
   onVote,
   onAdd,
+  onPlainAdd,
   onImageUpload,
   onAttachImage,
   onInterruptQueued,
@@ -1798,7 +1788,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       || (!animateWelcome && !firstUserComment)), [interactions, animateWelcome, firstUserComment]);
   // Preserve master's Classic Task Interface seam: Streamlined UI changes the
   // TaskChatThread presentation but never swaps it for IssueChatThread.
-  const { classicTaskInterfaceEnabled, streamlinedTaskDetailEnabled } =
+  const { classicTaskInterfaceEnabled } =
     useTaskDetailInterfaceMode(!!conversationMode);
   const ThreadComponent = classicTaskInterfaceEnabled
     ? LazyIssueChatThread
@@ -1851,7 +1841,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       keepPreviousDataForSameQueryTail<LiveRunForIssue[]>(issueQueryRef),
   });
   const resolvedLiveRuns = liveRuns ?? [];
-  const liveRunCount = resolvedLiveRuns.length;
   const activeRunQueryEnabled =
     !!executionRunId || issueStatus === "in_progress";
   const {
@@ -1944,7 +1933,6 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     setLocalInterruptPlacements(new Map());
     setClassicQueuedDeliveryError(null);
   }, [issueId]);
-  const hasLiveRuns = liveRunCount > 0 || !!resolvedActiveRun;
   const linkedRunsKey = historyExpanded
     ? queryKeys.issues.runs(issueQueryRef)
     : recentIssueRunWindowQueryKey(issueQueryRef);
@@ -2842,13 +2830,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         (retriedIds.has(comment.id) && !returnedIds.has(comment.id)) ||
         steerReceipts.has(comment.id);
       const inThread = sent || incomingIds.has(comment.id) || afterStopCommentIds.has(comment.id);
-      const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment &&
-        (comment.chatDeliveryPreview === "interrupt" ||
-          (comment.chatDeliveryPreview === "steer" && queuedMessageAutoSteerDelayMs === 0));
-      // A saved plain send stays "Sending into this reply" until the steer lands, unless the server
-      // refuses it for now (its queue lists it without steering available, or holds it for the next run)
-      // or its run ended first.
-      const expectedSteerRunId = expectedSteerCommentRunIds.get(comment.id);
+      const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment && comment.chatDeliveryPreview === "interrupt";
+      // While the target run is live, only unsupported steering or a hold on this message rules out the expected steer.
+      const expectedSteerRunId = comment.clientRequestId ? expectedSteerRequestRunIds.get(comment.clientRequestId) : undefined;
       const expectedSteer = Boolean(expectedSteerRunId && liveRunIds.has(expectedSteerRunId) &&
         !queuedCommentHeldFromLiveReply(authoritativeQueuedCommentQueue, comment.id));
       // "Sending into this reply" only while a steer is under way: the person's own Steer, or one the server's
@@ -2893,8 +2877,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
-    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, queuedMessageAutoSteerDelayMs,
-    expectedSteerCommentRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
+    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity,
+    expectedSteerRequestRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
@@ -3431,12 +3415,14 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             composerDisabledReason={readOnlyLine ? null : conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
             composerHint={composerHint}
             onVote={viewedPrimaryConversation ? undefined : onVote}
-            onAdd={onAdd}
+            // The task chat's composer is plain text: its messages are shown exactly as typed.
+            onAdd={classicTaskInterfaceEnabled ? onAdd : onPlainAdd}
             imageUploadHandler={onImageUpload}
             onAttachImage={onAttachImage}
             onInterruptQueued={interruptQueuedComments}
             queuedCommentQueue={visibleQueuedCommentQueue}
             chatSteeringDisposition={authoritativeQueuedCommentQueue?.steeringDisposition}
+            chatSendWouldSteer={authoritativeQueuedCommentQueue?.sendWouldSteer}
             chatDeliveryHeld={Boolean(authoritativeQueuedCommentQueue?.queueId || authoritativeQueuedCommentQueue?.executionWait ||
               authoritativeQueuedCommentQueue?.entries.some(entry => entry.automaticHold))}
             sentCommentIds={sentCommentIds}
@@ -4043,7 +4029,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const [locallyQueuedCommentRunIds, setLocallyQueuedCommentRunIds] = useState<
     Map<string, string>
   >(() => new Map());
-  const [expectedSteerCommentRunIds, setExpectedSteerCommentRunIds] = useState<
+  const [expectedSteerRequestRunIds, setExpectedSteerRequestRunIds] = useState<
     Map<string, string>
   >(() => new Map());
   const [pendingCommentComposerFocusKey, setPendingCommentComposerFocusKey] =
@@ -4161,6 +4147,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => window.clearTimeout(timer);
   }, [issueId, contentPaintedAt]);
   const postPaintReady = !taskChatShellEnabled || contentPaintedAt !== null || postPaintFallbackReady;
+  // Restored task content stays held until the session is verified (see the hold below).
+  // The person has not seen a task held that way, so it is marked read only once its
+  // content is painted: the time-based fallback also runs while the content is hidden.
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, issueId);
+  const [heldIssueId, setHeldIssueId] = useState<string | null>(null);
+  useEffect(() => {
+    if (holdSavedPaint && issueId) setHeldIssueId(issueId);
+  }, [holdSavedPaint, issueId]);
+  const readReceiptReady = !holdSavedPaint
+    && (heldIssueId === issueId ? contentPaintedAt !== null : postPaintReady);
   const [conversationSecondaryReadyIssueId, setConversationSecondaryReadyIssueId] = useState<string | null>(null);
   useEffect(() => {
     if (!paginatedConversation || !issueId || !postPaintReady) {
@@ -4415,7 +4411,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     );
   }, [issue?.id, taskInterfaceSettingsLoaded, taskRouteReady]);
 
-  useScheduleIssueDetailContentPaint(Boolean(classicTaskInterfaceEnabled && issue && !commentsLoading));
+  useScheduleIssueDetailContentPaint(Boolean(classicTaskInterfaceEnabled && issue && !commentsLoading && !holdSavedPaint));
   const linkedCommentPending = Boolean(
     linkedCommentId &&
     !comments.some((comment) => comment.id === linkedCommentId) &&
@@ -4587,10 +4583,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     if (!hasLiveRuns && locallyQueuedCommentRunIds.size > 0) {
       setLocallyQueuedCommentRunIds(new Map());
     }
-    if (!hasLiveRuns && expectedSteerCommentRunIds.size > 0) {
-      setExpectedSteerCommentRunIds(new Map());
+    if (!hasLiveRuns && expectedSteerRequestRunIds.size > 0) {
+      setExpectedSteerRequestRunIds(new Map());
     }
-  }, [hasLiveRuns, locallyQueuedCommentRunIds.size, expectedSteerCommentRunIds.size]);
+  }, [hasLiveRuns, locallyQueuedCommentRunIds.size, expectedSteerRequestRunIds.size]);
   const sourceBreadcrumb = useMemo(
     () =>
       readIssueDetailBreadcrumb(issueId, location.state, location.search) ?? {
@@ -5342,6 +5338,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: Boolean(assignmentActivityRef && currentUserId && issue?.assigneeUserId === currentUserId && mentionPoolReady),
   });
 
+  // Fork: with nobody to suggest, the composer keeps the task's current assignee. An empty suggestion used to
+  // start it on "No assignee", so a plain comment on your own task cleared its assignee.
   const suggestedAssigneeValue = useMemo(
     () =>
       suggestedCommentAssigneeValue(
@@ -5350,8 +5348,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         currentUserId,
         undefined,
         assignmentActivity,
-      ),
-    [issue, comments, optimisticComments, currentUserId, assignmentActivity],
+      ) || actualAssigneeValue,
+    [issue, comments, optimisticComments, currentUserId, assignmentActivity, actualAssigneeValue],
   );
 
   const threadComments = useMemo(
@@ -6295,8 +6293,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
   const chatDraftKey = conversationAgent && issue ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : null;
   const addComment = useAccountBoundMutation({
-    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery }: {
+    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery, bodyFormat }: {
       body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; chatDelivery?: ChatSendDelivery;
+      bodyFormat?: "plain";
     }, { assertCurrentAccount }) => {
       const draft = chatDraftKey && clientRequestId ? loadDraftSubmission(chatDraftKey) : null;
       const resubmitted = draft && draft.attemptId === clientRequestId ? draft.stoppedCommentIds : undefined;
@@ -6327,9 +6326,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const explicitDelivery = postedChatDelivery(chatDelivery);
       // The composer sends the person's exact text; the server must not decode a
       // literal `\n` in it (a single-line command or a Windows path).
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted);
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted, bodyFormat);
     },
-    onMutate: async ({ body, reopen, interrupt, clientRequestId, chatDelivery }) => {
+    onMutate: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, chatDelivery, bodyFormat }) => {
       // Start cache cancellation immediately but do not put it in front of the
       // optimistic echo. The new-runner startup placeholder must paint in the
       // same frame as send, even when an in-flight comments query is slow to
@@ -6353,15 +6352,22 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             companyId: issue.companyId,
             issueId: issue.id,
             body,
+            bodyFormat,
             authorUserId: currentUserId,
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
           })
         : null;
 
+      // Steering is text only. The page still posts Steer to override a saved Interrupt, but
+      // a file waits in the tray from its first echo. Never change the request to Queue.
+      const preview = attachmentIds?.length && chatDelivery?.mode === "steer" ? "queue" : chatDelivery?.mode;
+      const expectedSteer = preview === "steer" && Boolean(queuedComment) &&
+        instanceExperimentalSettings?.enableQueuedMessageSteerCountdown !== true;
+      if (expectedSteer && clientRequestId) setExpectedSteerRequestRunIds(current => new Map(current).set(clientRequestId, queuedComment!.id));
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: chatDelivery?.mode }]);
+        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]);
       }
       if (previousIssue) {
         queryClient.setQueryData(
@@ -6375,9 +6381,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       return {
         optimisticCommentId: optimisticComment?.clientId ?? null,
         queuedCommentTargetRunId: queuedComment?.id ?? null,
-        // The composer chose steer (explicitly, or by default into this live reply): the server steers it.
-        expectedSteer: chatDelivery?.mode === "steer" && Boolean(queuedComment) &&
-          instanceExperimentalSettings?.enableQueuedMessageSteerCountdown !== true,
+        expectedSteer,
         previousIssue,
         targetIssue: loadedIssue ?? previousIssue ?? null,
       };
@@ -6421,12 +6425,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           });
         }
       }
-      if (context?.queuedCommentTargetRunId) {
-        (context.expectedSteer ? setExpectedSteerCommentRunIds : setLocallyQueuedCommentRunIds)((current) => {
-          const next = new Map(current);
-          next.set(comment.id, context.queuedCommentTargetRunId!);
-          return next;
-        });
+      if (context?.queuedCommentTargetRunId && !context.expectedSteer) {
+        setLocallyQueuedCommentRunIds(current => new Map(current).set(comment.id, context.queuedCommentTargetRunId!));
       }
       // The server can have a newer live reply than our optimistic snapshot.
       if (context?.queuedCommentTargetRunId || comment.chatInterrupt?.status === "not_applied") {
@@ -6654,7 +6654,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         tone: "success",
       });
     },
-    onError: (err) => {
+    onError: (err, { interaction }) => {
+      // Ours: a settled card refetches and goes; a Seen card's thin line then shows no error at all.
+      const settled = describeInteractionResolutionFailure(err).kind === "settled";
+      if (settled) invalidateIssueDetail();
+      if (settled && interaction.kind === "ask_user_questions" && acknowledgementOfCard(interaction)) return;
       pushToast({
         title: "Submit failed",
         body: interactionResolutionErrorMessage(err),
@@ -6797,6 +6801,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       attachmentIds,
       clientRequestId,
       runSettings,
+      bodyFormat,
     }: {
       body: string;
       reopen?: boolean;
@@ -6805,6 +6810,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       attachmentIds?: string[];
       clientRequestId?: string;
       runSettings?: ComposerRunSettings;
+      bodyFormat?: "plain";
     }, { assertCurrentAccount }) => {
       const freshIssue = runSettings && !reassignment
         ? await issuesApi.getCore(issueId!, { cache: "no-store", fresh: true })
@@ -6814,6 +6820,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         comment: body,
         // The composer's exact text: the route keeps a literal `\n` in it (the flag is not stored).
         literalComment: true,
+        ...(bodyFormat ? { commentBodyFormat: bodyFormat } : {}),
         commentClientRequestId: clientRequestId,
         ...(attachmentIds?.length ? { attachmentIds } : {}),
         ...(reassignment ? {
@@ -6835,7 +6842,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ...(interrupt ? { interrupt } : {}),
       });
     },
-    onMutate: async ({ body, reopen, reassignment, interrupt, clientRequestId }) => {
+    onMutate: async ({ body, reopen, reassignment, interrupt, clientRequestId, bodyFormat }) => {
       // Cache cancellation can wait on an active request for several seconds.
       // Start it now, but paint the optimistic echo before awaiting it so a
       // reassignment never clears the composer into an empty thread.
@@ -6858,6 +6865,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             companyId: issue.companyId,
             issueId: issue.id,
             body,
+            bodyFormat,
             authorUserId: currentUserId,
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
@@ -7524,11 +7532,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         location.search,
       );
       const taskPath = createIssueDetailPath(canonicalRef);
+      const pathname = taskCompany
+        ? `/${taskCompany.issuePrefix}${taskPath}`
+        : taskPath;
+      // Fork: loadedIssue is this route's task, so an open being timed continues.
+      announceSameTaskRoute(location.pathname, pathname);
       navigate(
         {
-          pathname: taskCompany
-            ? `/${taskCompany.issuePrefix}${taskPath}`
-            : taskPath,
+          pathname,
           search: legacyQuery ? "" : location.search,
           hash: location.hash,
         },
@@ -7552,7 +7563,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ]);
 
   useEffect(() => {
-    if (!issueId || !issue?.id || !postPaintReady) return;
+    if (!issueId || !issue?.id || !readReceiptReady) return;
     if (issue.conversationAgentId) return;
     const receipt = readReceiptRef.current?.issueId === issue.id
       ? readReceiptRef.current
@@ -7564,7 +7575,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     receipt.attemptedSessionAt = sessionUpdatedAt;
     pendingReadReceiptsRef.current.set(issue.id, receipt);
     markIssueRead.mutate(receipt);
-  }, [issueId, issue?.id, issue?.conversationAgentId, sessionUpdatedAt, readReceiptRevision, postPaintReady]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [issueId, issue?.id, issue?.conversationAgentId, sessionUpdatedAt, readReceiptRevision, readReceiptReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const mediaGalleryItems = useMemo<GalleryMediaItem[]>(() => {
     const items: GalleryMediaItem[] = [];
@@ -7855,8 +7866,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const goToInboxShortcutTimeoutRef = useRef<number | null>(null);
   const canQuickArchiveFromInbox = !issue?.hiddenAt;
 
+  // Fork: a task held until the identity answer does not take this page's own keys (y archives it; g c and
+  // g f open its message box and files): its composer is not on screen, so a typed word would act on the task.
+  // The app-wide shortcuts are the layout's and stay on, as on every page.
   useEffect(() => {
-    if (!issue?.id || !canQuickArchiveFromInbox) return;
+    if (!issue?.id || !canQuickArchiveFromInbox || holdSavedPaint) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       const action = resolveInboxQuickArchiveKeyAction({
         armed: canQuickArchiveFromInbox,
@@ -7881,9 +7895,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [archiveFromInbox, canQuickArchiveFromInbox, issue?.id]);
+  }, [archiveFromInbox, canQuickArchiveFromInbox, holdSavedPaint, issue?.id]);
 
   useEffect(() => {
+    if (holdSavedPaint) return;
     const clearArmTimeout = () => {
       if (goToInboxShortcutTimeoutRef.current !== null) {
         window.clearTimeout(goToInboxShortcutTimeoutRef.current);
@@ -7972,6 +7987,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     };
   }, [
     fileViewerEnabled,
+    holdSavedPaint,
     navigate,
     sourceBreadcrumb.href,
   ]);
@@ -8384,8 +8400,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     [feedbackDataSharingPreference, feedbackVoteMutation],
   );
-  const handleChatAdd = useCallback(
+  const submitChatMessage = useCallback(
     async (
+      bodyFormat: "plain" | undefined,
       body: string,
       reopen?: boolean,
       reassignment?: CommentReassignment,
@@ -8400,7 +8417,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }
       // A swarm request always uses the comments endpoint, which checks it.
       const submission = nativeCommand
-        ? addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, nativeCommand })
+        ? addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, nativeCommand, bodyFormat })
         : !issue?.conversationAgentId && (reassignment || runSettings)
           ? addCommentAndReassign.mutateAsync({
               body,
@@ -8409,9 +8426,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               attachmentIds,
               clientRequestId,
               runSettings,
+              bodyFormat,
             }).then(result => result.comment ?? undefined)
           : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings,
-              chatDelivery: issue?.conversationAgentId ? delivery : undefined });
+              chatDelivery: issue?.conversationAgentId ? delivery : undefined, bodyFormat });
       pendingCommentSubmissionRef.current = submission;
       try {
         return await submission;
@@ -8423,6 +8441,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     [addComment, addCommentAndReassign, issue?.conversationAgentId],
   );
+  const handleChatAdd = useCallback<TaskChatThreadProps["onAdd"]>(
+    (...args) => submitChatMessage(undefined, ...args), [submitChatMessage]);
+  const handlePlainChatAdd = useCallback<TaskChatThreadProps["onAdd"]>(
+    (...args) => submitChatMessage("plain", ...args), [submitChatMessage]);
   const handleCommentImageUpload = useCallback(
     async (file: File) => {
       const attachment = await uploadAttachment.mutateAsync({ file });
@@ -8893,6 +8915,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       ) ?? null
     );
   }, [activePauseHold, issue]);
+  // Saved task data, titles and editors stay behind the loading shell while the
+  // server is reachable and the live identity read has not yet verified the restored
+  // session. In a declared outage they show as before.
+  if (holdSavedPaint)
+    return <IssueDetailLoadingState headerSeed={null} />;
 
   // The loaded task stays on screen while a refetch fails (the connection
   // banner explains the outage); the skeleton covers an outage before the
@@ -9846,6 +9873,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               : "max-w-3xl space-y-6"
           }
         >
+          {(taskChatShellEnabled || (!isMobile && resolvedDetailTab === "chat")) && (
+            <TaskDocumentViewport mobile={isMobile} />
+          )}
           {error && coreIssueQuery.data && !isTransientError(error) ? (
             <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
               Some task details could not be loaded.
@@ -10390,7 +10420,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     void refetchWorkProducts();
                   }}
                   locallyQueuedCommentRunIds={locallyQueuedCommentRunIds}
-                  expectedSteerCommentRunIds={expectedSteerCommentRunIds}
+                  expectedSteerRequestRunIds={expectedSteerRequestRunIds}
                   interactions={interactions}
                   documents={issue.documentSummaries ?? []}
                   createdTasks={threadCreatedTasks}
@@ -10495,6 +10525,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   queuedCommentReason={queuedCommentReason}
                   onVote={handleCommentVote}
                   onAdd={handleChatAdd}
+                  onPlainAdd={handlePlainChatAdd}
                   onImageUpload={handleCommentImageUpload}
                   onAttachImage={handleCommentAttachImage}
                   onInterruptQueued={handleInterruptQueuedRun}

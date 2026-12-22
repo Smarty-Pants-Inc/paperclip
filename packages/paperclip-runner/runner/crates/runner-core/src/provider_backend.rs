@@ -41,6 +41,18 @@ const PROVIDER_STATE_SCHEMA: &str = "paperclip.runner.codex-provider-state.v1";
 pub const CODEX_PROVIDER_STATE_FILE: &str = "codex-provider-state.json";
 const MAX_PROVIDER_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EVENTS_PER_POLL: usize = 128;
+/// How long the runner may hold streamed text deltas to merge them, in ms.
+/// Unset, unparsable or 0 means off: one event per provider chunk, as before.
+/// The server sets it from its own environment only (never from an agent).
+pub const RUN_EVENT_COALESCE_ENV: &str = "PAPERCLIP_RUN_EVENT_COALESCE_MS";
+const MAX_RUN_EVENT_COALESCE_MS: u64 = 1_000;
+
+/// The hold the runner's environment asks for, bounded to 0..=1000 ms.
+pub(crate) fn run_event_coalesce_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(0, |ms| ms.min(MAX_RUN_EVENT_COALESCE_MS))
+}
 // One accepted semantic call can produce an input and a result event. Normal
 // traffic cannot consume the additional capacity required to diagnose a
 // receipt-limit stop, settle every retained call, and record the provider plus
@@ -1458,6 +1470,9 @@ fn goal_control_event_payload(
     payload
 }
 
+#[path = "provider_event_coalescing.rs"]
+mod coalescing;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct CodexProviderState {
@@ -1569,6 +1584,8 @@ struct CodexProviderState {
     queued_events: VecDeque<PolledEvent>,
     #[serde(default = "initial_provider_event_seq")]
     next_provider_event_seq: u64,
+    #[serde(skip)]
+    delta_stream: coalescing::DeltaStream,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1661,6 +1678,7 @@ impl CodexProviderState {
             pending_events: VecDeque::new(),
             queued_events: VecDeque::new(),
             next_provider_event_seq: initial_provider_event_seq(),
+            delta_stream: Default::default(),
         }
     }
 
@@ -1984,6 +2002,8 @@ impl CodexProviderState {
                 "Codex provider event backlog exceeds its durable limit",
             ));
         }
+        // A later event makes the previous FIFO tail immutable.
+        self.delta_stream = Default::default();
         let sequence = self.next_provider_event_seq;
         self.next_provider_event_seq = sequence
             .checked_add(1)
@@ -2367,6 +2387,8 @@ pub struct CodexCommandExecutor {
     unsaved_trace_interpretations: Vec<NormalizationTrace>,
     /// Turn-local and rebuilt from the stream, so it is never saved.
     reasoning_owners: CodexReasoningOwners,
+    /// The delta hold in ms (RUN_EVENT_COALESCE_ENV); 0 is off.
+    delta_coalesce_hold_ms: u64,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
 }
@@ -2392,6 +2414,7 @@ impl CodexCommandExecutor {
             unsaved_acknowledgement: std::cell::Cell::new(false),
             unsaved_trace_interpretations: Vec::new(),
             reasoning_owners: CodexReasoningOwners::default(),
+            delta_coalesce_hold_ms: 0,
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
         }
@@ -2399,6 +2422,8 @@ impl CodexCommandExecutor {
 
     pub fn with_runner_config(state_dir: impl Into<PathBuf>, config: &DurableRunnerConfig) -> Self {
         let mut executor = Self::new(state_dir);
+        executor.delta_coalesce_hold_ms =
+            run_event_coalesce_ms(std::env::var(RUN_EVENT_COALESCE_ENV).ok().as_deref());
         executor.event_identity = Some(ProviderEventIdentity::from_config(config));
         executor.opencode_launch_profile = config.opencode_launch_profile.clone();
         executor.cursor_cloud_launch_profile = config.cursor_cloud_launch_profile.clone();
@@ -3540,7 +3565,16 @@ impl CodexCommandExecutor {
                         // trustworthy success notification to replay. Terminate it
                         // conservatively so the controller cannot wait forever or
                         // mistake an unknown outcome for success.
-                        let restart_continuable = restart_lost_turn_is_continuable(&provider_label);
+                        // Pi reports the exact turn a restored process lost with a typed
+                        // recoverable error. An absent, rejected or different turn is not a
+                        // verified restart loss and receives no continuation.
+                        let restart_continuable = if provider_label == "pi_rpc" {
+                            previous_active_turn_id.is_some()
+                                && provider.restored_restart_lost_turn_id()
+                                    == previous_active_turn_id.as_deref()
+                        } else {
+                            restart_lost_turn_is_continuable(&provider_label)
+                        };
                         let result_ids = self.startup_terminal_result_ids.as_ref();
                         let pending_terminal_result = provider_label == "pi_rpc"
                             && result_ids.is_some_and(|(call_id, op)| {
@@ -4185,6 +4219,17 @@ impl CodexCommandExecutor {
                     && config.model.is_some()
                 {
                     next_state.config.model = config.model.clone();
+                }
+                // Fork: a kept Pi session can move to a successor provider pack, whose driver
+                // has its own path. On the same condition as the model (a fresh run, and no
+                // provider process), the next launch runs the controller's command. A relative
+                // path is not taken, so the profile check below refuses it like any other change.
+                if config.provider == "pi_rpc"
+                    && self.awaiting_new_run_attach
+                    && next_state.provider_process_generation > 0
+                    && config.command.is_absolute()
+                {
+                    next_state.config.command = config.command.clone();
                 }
             }
             if config != next_state.config {
@@ -5999,6 +6044,20 @@ impl CodexCommandExecutor {
         })))
     }
 
+    fn ready_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
+        if let Some(error) = &self.startup_evidence_error {
+            return Err(error.clone());
+        }
+        self.save_before_provider_writes(false)?;
+        self.save_acknowledged_events()?;
+        Ok(self
+            .state
+            .iter()
+            .flat_map(|state| state.pending_events.iter().take(state.ready_event_count()))
+            .cloned()
+            .collect())
+    }
+
     fn poll_provider(&mut self) -> Result<(), DurableRunnerError> {
         self.restore()?;
         // `restore_checked` records that the durable file was loaded even when
@@ -6050,7 +6109,7 @@ impl CodexCommandExecutor {
             && self
                 .state
                 .as_ref()
-                .is_some_and(|state| !state.pending_events.is_empty())
+                .is_some_and(|state| state.ready_event_count() > 0)
         {
             return Ok(());
         }
@@ -6549,6 +6608,7 @@ impl CodexCommandExecutor {
                         }
                     }
                     let trace_first_event_sequence = state.next_provider_event_seq;
+                    let mut merged_into = None;
                     if restart_lost_turn_id.is_some()
                         && (!state.active_terminal_tool_rejected
                             || state.active_terminal_tool_rejection_retryable)
@@ -6574,6 +6634,18 @@ impl CodexCommandExecutor {
                         for event in normalized {
                             state.push_receipt_limit_cleanup_event(event)?;
                         }
+                    } else if self.delta_coalesce_hold_ms > 0
+                        && normalized.len() == 1
+                        && normalized[0].event_type == "item.delta"
+                        && matches!(
+                            state.config.provider.as_str(),
+                            "codex" | "opencode" | "pi_rpc"
+                        )
+                    {
+                        merged_into = state.push_stream_delta(
+                            normalized.pop().expect("one delta"),
+                            self.delta_coalesce_hold_ms,
+                        )?;
                     } else {
                         state.extend_events(normalized)?;
                     }
@@ -6586,6 +6658,7 @@ impl CodexCommandExecutor {
                         .map(|identity| {
                             (trace_first_event_sequence..trace_last_event_sequence)
                                 .map(provider_event_id)
+                                .chain(merged_into)
                                 .map(|event_id| identity.source_event_id(&event_id))
                                 .collect::<Vec<_>>()
                         })
@@ -6689,10 +6762,19 @@ impl CodexCommandExecutor {
                         .provider
                         .as_ref()
                         .and_then(|provider| provider.last_output_age_ms());
+                    let last_rpc_frames = self
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.recent_rpc_frames())
+                        .unwrap_or_default();
                     let stderr_tail = self
                         .provider
                         .as_mut()
                         .map(|provider| provider.recent_stderr_tail());
+                    let exit_path = self
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.exit_path_diagnostic(exit_code, signal));
                     self.provider = None;
                     if !success {
                         let state = self
@@ -6712,6 +6794,8 @@ impl CodexCommandExecutor {
                                 "signal": signal,
                                 "lastOutputAgeMs": last_output_age_ms,
                                 "stderrTail": stderr_tail,
+                                "lastRpcFrames": last_rpc_frames,
+                                "exitPath": exit_path,
                                 "processGeneration": process_generation,
                             }),
                         });
@@ -6844,6 +6928,11 @@ impl CommandExecutor for CodexCommandExecutor {
                 self.save_acknowledged_events()?;
             }
             self.restore()?;
+            // A command (including Stop, steer and drain) ends the stream
+            // even if it never emits an event of its own.
+            if let Some(state) = self.state.as_mut() {
+                state.delta_stream = Default::default();
+            }
             if self.awaiting_new_run_attach
                 && !matches!(
                     command.command_type.as_str(),
@@ -6959,7 +7048,7 @@ impl CommandExecutor for CodexCommandExecutor {
 
     fn poll_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
         self.poll_provider()?;
-        self.retained_events()
+        self.ready_events()
     }
 
     fn poll_disconnected_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
@@ -6974,22 +7063,15 @@ impl CommandExecutor for CodexCommandExecutor {
         {
             self.poll_current_provider_with_control(false)?;
         }
-        self.retained_events()
+        self.ready_events()
     }
 
     fn retained_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
-        if let Some(error) = &self.startup_evidence_error {
-            return Err(error.clone());
+        // Explicit drains and failure recovery must see the entire FIFO.
+        if let Some(state) = self.state.as_mut() {
+            state.delta_stream = Default::default();
         }
-        self.save_before_provider_writes(false)?;
-        self.save_acknowledged_events()?;
-        Ok(self
-            .state
-            .as_ref()
-            .into_iter()
-            .flat_map(|state| state.pending_events.iter())
-            .cloned()
-            .collect())
+        self.ready_events()
     }
 
     fn maintain_disconnected_provider(
@@ -7038,11 +7120,12 @@ impl CommandExecutor for CodexCommandExecutor {
             return None;
         }
         self.provider.as_ref().map(|provider| {
-            provider.event_source().with_buffered(
-                self.state
-                    .as_ref()
-                    .is_some_and(|state| !state.pending_events.is_empty()),
-            )
+            let mut source = provider.event_source();
+            if let Some(state) = self.state.as_ref().filter(|s| !s.pending_events.is_empty()) {
+                source.wake_at = state.delta_stream.until;
+                source = source.with_buffered(state.ready_event_count() > 0);
+            }
+            source
         })
     }
 
@@ -7073,7 +7156,7 @@ impl CommandExecutor for CodexCommandExecutor {
             .state
             .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
-        if count > state.pending_events.len() {
+        if count > state.ready_event_count() {
             return Err(DurableRunnerError::invalid(
                 "provider event acknowledgement exceeded the pending prefix",
             ));
@@ -9602,6 +9685,7 @@ done
             pending_events: VecDeque::new(),
             queued_events: VecDeque::new(),
             next_provider_event_seq: initial_provider_event_seq(),
+            delta_stream: Default::default(),
         };
         assert!(state.validate().is_err());
     }

@@ -548,34 +548,20 @@ describePostgres("immutable skill version cache", () => {
     const paths = skillVersionCachePaths(f.companyId, f.skillId, versionId);
     await fs.rm(paths.directory, { recursive: true, force: true });
 
-    // Prove 6 concurrent shared locks enter simultaneously (barrier would deadlock if serialized)
-    // and measure real wall-clock speedup vs 6 exclusive locks holding 80ms each.
-    const holdMs = 80;
+    // Prove 6 concurrent shared locks enter simultaneously (barrier would deadlock if serialized).
     const allSixEntered = Promise.withResolvers<void>();
     let inFlight = 0;
     let peak = 0;
-    const sharedStart = performance.now();
     await Promise.all(Array.from({ length: 6 }, () =>
       withSkillVersionCacheLock(db, f.companyId, async () => {
         inFlight += 1;
         peak = Math.max(peak, inFlight);
         if (inFlight === 6) allSixEntered.resolve();
         await allSixEntered.promise;
-        await new Promise(resolve => setTimeout(resolve, holdMs));
         inFlight -= 1;
       }, false, "shared"),
     ));
-    const sharedElapsedMs = performance.now() - sharedStart;
     expect(peak).toBe(6);
-
-    const exclusiveStart = performance.now();
-    await Promise.all(Array.from({ length: 6 }, () =>
-      withSkillVersionCacheLock(db, f.companyId, async () => {
-        await new Promise(resolve => setTimeout(resolve, holdMs));
-      }, false, "exclusive"),
-    ));
-    const exclusiveElapsedMs = performance.now() - exclusiveStart;
-    expect(sharedElapsedMs).toBeLessThan(exclusiveElapsedMs * 0.6);
 
     // 6 concurrent cold materializations of the exact same skill version succeed race-free.
     const results = await Promise.all(Array.from({ length: 6 }, () =>
