@@ -45,6 +45,7 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
   if (event || result) return null;
   const journal = await loadNativeRunnerCheckpoint(db, { companyId, issueId, runId });
   if (!journal || journal.predecessor || journal.workCommandIds.length !== 1) return null;
+  if ([...journal.records.keys()].filter(key => key.startsWith("command:")).length !== 3) return null;
   const identity = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
   if (!identity || !matches(live, identity) || identity.runId !== runId || identity.runnerInstanceId !== prior.runnerInstanceId ||
       identity.environmentLeaseId !== prior.environmentLeaseId || identity.normalizedSessionId !== kept.nativeSessionId) return null;
