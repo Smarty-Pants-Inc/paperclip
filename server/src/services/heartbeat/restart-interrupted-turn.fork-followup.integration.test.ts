@@ -211,7 +211,8 @@ it.each([...shouldCarry, ...shouldHold, "answered", "new session", "later attemp
       // The Steer clears the queue checks and reaches delivery, which only the missing live session refuses.
       const steer = createBoardQueuedCommentSteering(db, { requireQueueHead: true });
       await expect(steer({ issue, actor: user, targetRunId: run.id, queueId: board.queueId!,
-        revision: board.revision, commentId: later.id })).rejects.not.toMatchObject({ code: "queued_response_requires_fresh_session" });
+        revision: board.revision, commentId: later.id })).rejects.toMatchObject({ name: "NativeSessionSteeringError",
+        code: "steering_temporarily_unavailable", message: "The active native session is not attached." });
       const reload = createDb(postgres.connectionString);
       try {
         const [saved] = await reload.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, board.queueId!));
