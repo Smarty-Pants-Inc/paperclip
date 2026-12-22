@@ -136,7 +136,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     ).returning();
     [runs.caller, runs.outputOwner, runs.registryOwner, runs.quoting, runs.broken] = rows.map(row => row.id);
     // A valid empty deny list: these cases search unfiltered apart from the deny list, which lists no run.
-    denyBody = JSON.stringify({ format: "trace-search-deny/v1", company_id: companyId, runs: {} });
+    denyBody = JSON.stringify({ format: "trace-search-deny/v2", company_id: companyId, runs: {}, unknown: {} });
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=s3://trace-search-deny/trace-search/deny.json`);
   });
 
