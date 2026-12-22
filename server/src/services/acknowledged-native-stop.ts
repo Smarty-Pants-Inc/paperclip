@@ -176,6 +176,12 @@ export async function acknowledgedNativeApiStopExecutionHasStopped(db: Db, run: 
 export async function acknowledgedNativeStopExecutionHasStopped(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "nativeIssueId" | "status" | "resultJson" | "processPid" | "processGroupId">) {
   if (!isAcknowledgedNativeStop(run)) return false;
+  return nativeStopExecutionHasStopped(db, run);
+}
+
+/** Fork: the cleanup proof itself, also for a Stop that the system made (superseded-review-stop.ts). */
+export async function nativeStopExecutionHasStopped(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "processPid" | "processGroupId">) {
   const leases = await db.select().from(environmentLeases).where(and(
     eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
   ));
