@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { setInterval } from "node:timers/promises";
 import { chatEndpoints } from "@paperclipai/db";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it, onTestFinished } from "vitest";
@@ -11,6 +11,7 @@ import { chatWebhookBodyParser } from "../../middleware/chat-webhook-body.js";
 import { chatWebhookRoutes } from "../../routes/chat-channels.js";
 import { chatChannelService } from "../../services/chat-channels.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { incomingWakeWorkQuery } from "../../services/idle-incoming-wake.js";
 import { createChatChannelHarness } from "./harness.js";
 import { boardActor, describeEmbeddedPostgres, routesApp } from "./providers.js";
 
@@ -40,6 +41,8 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
     let installed = false;
     let listedAt = 0;
     let accepted = false;
+    let holdList: ((release: () => void) => void) | undefined;
+    const holdNextList = () => new Promise<() => void>((resolve) => { holdList = resolve; });
     const github = createServer((req, res) => {
       const call = `${req.method} ${req.url}`;
       calls.push(call);
@@ -61,6 +64,11 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
         case "GET /installation/repositories?per_page=100&page=1":
           return reply(200, { repositories: [{ id: 17, owner, full_name: "example/project" }] });
         case "GET /app/hook/deliveries?per_page=100":
+          if (holdList) {
+            holdList(() => reply(200, [delivery]));
+            holdList = undefined;
+            return;
+          }
           if (!listedAt) {
             listedAt = Date.now();
             if (scenario === "failed list") return reply(503, {});
@@ -118,7 +126,12 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
     const advance = (tab = api, status = 200) => tab.post(`${path}/github/setup`).expect(status);
     const read = async () => (await api.get(path).expect(200)).body.setup.webhookVerifiedAt;
     expect(await read()).toBeFalsy();
-    return { endpoint, calls, attempts, ping, read, advance, openTab, accepted: () => accepted };
+    const remove = () => api.post(`${path}/setup`).send({ action: "remove" }).expect(200);
+    const blocksIdle = async () => (await h.db.execute<{ blocked: boolean }>(sql`
+      SELECT EXISTS (${incomingWakeWorkQuery("chat_endpoints")}
+        AND endpoint.company_id = ${companyId}::uuid AND endpoint.id = ${endpoint.id}::uuid) AS blocked
+    `))[0].blocked;
+    return { endpoint, calls, attempts, ping, read, advance, openTab, remove, blocksIdle, holdNextList, accepted: () => accepted };
   }
 
   it.each(["late ping", "failed list", "refused redelivery"] as const)(
@@ -146,14 +159,15 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
   it("does not contact GitHub for Cloud, active, paused, archived or verified setups", async () => {
     const flow = await register("late ping");
     expect((await flow.advance()).body.state).toBe("verify");
-    const { id } = flow.endpoint;
+    const { id, companyId } = flow.endpoint;
+    const scope = and(eq(chatEndpoints.companyId, companyId), eq(chatEndpoints.id, id));
     const [saved] = await h.readChatEndpointsById(id);
     const setup = saved.setup;
     const update = (status: typeof saved.status, cloud = false) =>
       h.db.update(chatEndpoints).set({
         status,
         setup: cloud ? { ...setup, github: { ...setup.github!, cloudRegistrationId: randomUUID() } } : setup,
-      }).where(eq(chatEndpoints.id, id));
+      }).where(scope);
     flow.calls.length = 0;
     await update("verifying", true);
     expect((await flow.advance()).body.state).toBe("verify");
@@ -166,8 +180,53 @@ describeEmbeddedPostgres("GitHub App setup ping", () => {
     await update("verifying");
     await flow.ping(true).expect(200);
     await h.db.update(chatEndpoints).set({ setup: sql`jsonb_set(${chatEndpoints.setup}, '{step}', '"test"')` })
-      .where(eq(chatEndpoints.id, id));
+      .where(scope);
     expect((await flow.advance()).body.state).toBe("identity");
     expect(flow.calls).toEqual([]);
   });
+
+  it("allows idle after removing a verified App", async () => {
+    const flow = await register("late ping");
+    expect((await flow.advance()).body.state).toBe("verify");
+    await flow.ping(true).expect(200);
+    expect(await flow.read()).toEqual(expect.any(String));
+    // Give the SDK the bot ID so initialization needs no external discovery.
+    const previous = process.env.GITHUB_BOT_USER_ID;
+    process.env.GITHUB_BOT_USER_ID = "12345";
+    try {
+      expect((await flow.advance()).body.state).toBe("identity");
+    } finally {
+      if (previous === undefined) delete process.env.GITHUB_BOT_USER_ID;
+      else process.env.GITHUB_BOT_USER_ID = previous;
+    }
+    await flow.remove();
+    expect(await flow.blocksIdle()).toBe(false);
+  });
+
+  it("allows idle after removing an unverified App while the delivery list is open", async () => {
+    const flow = await register("late ping");
+    expect((await flow.advance()).body.state).toBe("verify");
+    const listing = flow.holdNextList();
+    const { api } = flow.openTab();
+    for await (const _ of setInterval(5_000)) {
+      const advance = api.post(`/api/chat-endpoints/${flow.endpoint.id}/github/setup`).then(res => res.status);
+      const first = await Promise.race([listing, advance]);
+      if (typeof first === "number") {
+        expect(first).toBe(200); // Still in the registration cooldown.
+        continue;
+      }
+      let blocked;
+      try {
+        await flow.remove();
+        blocked = await flow.blocksIdle();
+      } finally {
+        first();
+      }
+      expect(await advance).toBe(404);
+      expect(flow.attempts).toEqual([]);
+      expect(blocked).toBe(false);
+      expect(await flow.blocksIdle()).toBe(false);
+      break;
+    }
+  }, 60_000);
 });
