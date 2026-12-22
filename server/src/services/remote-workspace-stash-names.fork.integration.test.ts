@@ -78,28 +78,97 @@ describe("a restored workspace has every Git stash by name", () => {
     expect(await stashes(restored)).toEqual(["stash@{0}: On main: older = older"]);
   }, 120_000);
 
-  it("when the repository borrows its objects from another one", async () => {
+  const borrowed = async () => {
     const lender = path.join(base, "lender");
     await repository(lender);
     await git(base, "clone", "-q", "--shared", lender, workspace);
     await stash(workspace, "older", "newer");
     await git(workspace, "repack", "-q", "-d");
+  };
 
+  it("when the repository borrows its objects from another one", async () => {
+    await borrowed();
     await saveAndRestore();
 
     expect(await stashes(restored)).toEqual(["stash@{0}: On main: newer = newer", "stash@{1}: On main: older = older"]);
   }, 120_000);
 
-  it("except one whose commit is gone, which does not stop the save", async () => {
+  it("refuses the save if Git cannot fetch an intact older stash", async () => {
+    await borrowed();
+    // Let the mirror clone finish, then have Git itself disallow the local fetch.
+    const bin = path.join(base, "bin"), real = (await run("sh", ["-c", "command -v git"])).stdout.trim();
+    await fs.mkdir(bin);
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+case " $* " in *" fetch "*) export GIT_ALLOW_PROTOCOL=https ;; esac
+exec "${real}" "$@"
+`, { mode: 0o755 });
+
+    await expect(save(`${bin}:${process.env.PATH}`)).rejects.toMatchObject({ stderr: "remote_workspace_archive_failed: exit=128 program=git" });
+    await saveAndRestore();
+    expect(await stashes(restored)).toEqual(["stash@{0}: On main: newer = newer", "stash@{1}: On main: older = older"]);
+  }, 120_000);
+
+  const looseObject = async (name: string) => {
+    const id = await git(workspace, "rev-parse", name);
+    return path.join(workspace, ".git", "objects", id.slice(0, 2), id.slice(2));
+  };
+
+  it("reports a corrupt older stash tree as an invalid Git repository", async () => {
     await repository(workspace);
-    await stash(workspace, "oldest", "gone", "newest");
-    const gone = await git(workspace, "rev-parse", "stash@{1}");
-    await fs.rm(path.join(workspace, ".git", "objects", gone.slice(0, 2), gone.slice(2)));
+    await stash(workspace, "older", "newer");
+    const tree = await looseObject("stash@{1}^{tree}");
+    await fs.chmod(tree, 0o600);
+    await fs.writeFile(tree, "damaged");
+
+    await expect(save()).rejects.toMatchObject({ stderr: "remote_workspace_archive_invalid_git_repository" });
+  }, 120_000);
+
+  it("except those whose commit or file is gone, which do not stop the save", async () => {
+    await repository(workspace);
+    await stash(workspace, "oldest", "file gone", "commit gone", "newest");
+    for (const name of ["stash@{1}", "stash@{2}:notes.txt"]) await fs.rm(await looseObject(name));
 
     await saveAndRestore();
 
     expect(await stashes(restored)).toEqual(["stash@{0}: On main: newest = newest", "stash@{1}: On main: oldest = oldest"]);
     expect(await git(restored, "fsck", "--connectivity-only", "--no-dangling")).toBe("");
+  }, 120_000);
+
+  it("omits only the stashes with a missing file or commit even when Git reports a stale alternate", async () => {
+    await repository(workspace);
+    await stash(workspace, "oldest", "file gone", "commit gone", "newest");
+    for (const name of ["stash@{1}", "stash@{2}:notes.txt"]) await fs.rm(await looseObject(name));
+    await fs.writeFile(path.join(workspace, ".git", "objects", "info", "alternates"), `${path.join(base, "deleted", ".git", "objects")}\n`);
+
+    await saveAndRestore();
+
+    expect(await stashes(restored)).toEqual(["stash@{0}: On main: newest = newest", "stash@{1}: On main: oldest = oldest"]);
+  }, 120_000);
+
+  it("omits only the stash whose parent was lost when the lender deleted a branch and repacked", async () => {
+    const source = path.join(base, "source"), lender = path.join(base, "lender.git");
+    await repository(source);
+    await git(source, "checkout", "-qb", "feature");
+    await fs.writeFile(path.join(source, "feature.txt"), "feature\n");
+    await git(source, "add", "feature.txt");
+    await git(source, "commit", "-qm", "feature");
+    await git(source, "checkout", "-q", "main");
+    await git(base, "clone", "-q", "--bare", source, lender);
+    await git(lender, "gc", "-q");
+    await git(base, "clone", "-q", "--shared", lender, workspace);
+    await stash(workspace, "oldest");
+    await git(workspace, "checkout", "-q", "origin/feature");
+    await stash(workspace, "borrowed");
+    await git(workspace, "checkout", "-q", "main");
+    await stash(workspace, "newest");
+
+    // Repack drops the parent but leaves it in the lender's commit-graph. fsck reports both errors.
+    await git(lender, "branch", "-qD", "feature");
+    await git(workspace, "fetch", "-q", "--prune");
+    await git(lender, "repack", "-q", "-a", "-d");
+    await saveAndRestore();
+
+    expect(await stashes(restored)).toEqual(["stash@{0}: On main: newest = newest", "stash@{1}: On main: oldest = oldest"]);
   }, 120_000);
 
   it("and a repository without a stash keeps a ref below refs/stash", async () => {

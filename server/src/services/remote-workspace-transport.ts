@@ -327,8 +327,8 @@ function remoteWorkspaceTreeSizeLimit() {
  * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
  * save whose fingerprint matches returns that receipt without reading the files; the server then accepts it
  * only if it names the committed parent snapshot exactly. Any other case runs the full capture.
- * Older captures left out the log of the Git stashes. A folder that has one gets another fingerprint than it had then,
- * so a record from such a capture does not match, and every other folder keeps its record.
+ * A Git stash log changes the fingerprint so records from older captures that omitted the log do not match.
+ * A separate Git directory under `.paperclip-runtime` is outside the walk, so the workspace gets no record.
  */
 const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
 const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
@@ -336,12 +336,20 @@ const ensureCaptureCacheDir=async root=>{let p=root;for(const s of ['.paperclip-
   await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe_capture_cache');}return p;};
 const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=crypto.createHash('sha256'),until=Date.now()+ms;let entries=0,newest=0n;
   const top=await fs.lstat(root,{bigint:true});hash.update(['.',top.mode,top.dev,top.ino].join('\0')+'\n');const rootReal=await fs.realpath(root);
-  const inside=async p=>{const real=await fs.realpath(p).catch(()=>null);return real!==null&&(real===rootReal||real.startsWith(rootReal+path.sep));};
+  // A gitfile can point anywhere, not just below .git. Check its actual common directory for a stash log.
+  const stat=async p=>fs.lstat(p).catch(e=>{if(e.code!=='ENOENT')throw e;return null;});
+  const covered=async(p,common)=>{const real=await fs.realpath(p),rel=path.relative(rootReal,real);
+    if(['..','.paperclip-runtime'].includes(rel.split(path.sep)[0]))return false;
+    if(!common){const link=path.join(real,'commondir'),s=await stat(link);
+      if(s)return s.isFile()&&await covered(path.resolve(real,(await fs.readFile(link,'utf8')).trimEnd()),true);}
+    let item=real;for(const name of ['logs','refs','stash']){item=path.join(item,name);const s=await stat(item);
+      if(!s)return true;if(s.isSymbolicLink())return false;if(name==='stash'&&s.isFile())hash.update('stash log saved\n');}
+    return true;};
   // Git state the capture reads but this walk cannot see (a linked worktree's admin directory, a shared common
   // directory or alternate objects elsewhere, a link inside Git storage) makes the tree uncoverable: no record, no reuse.
   const gitCovered=async(dir,name,s,abs)=>{if(s.isSymbolicLink())return false;
-    if(name==='.git'&&s.isFile()){const m=/^gitdir:[ \t]*(.+?)[ \t]*$/m.exec(await fs.readFile(abs,'utf8'));return Boolean(m)&&await inside(path.resolve(dir,m[1]));}
-    if(name==='commondir'&&s.isFile())return await inside(path.resolve(dir,(await fs.readFile(abs,'utf8')).trim()));
+    if(name==='.git'&&s.isFile()){const m=/^gitdir: ([^\r\n]+)[\r\n]*$/.exec(await fs.readFile(abs,'utf8'));return Boolean(m)&&await covered(path.resolve(dir,m[1]),false);}
+    if(name==='commondir'&&s.isFile())return await covered(path.resolve(dir,(await fs.readFile(abs,'utf8')).trimEnd()),true);
     if(name==='alternates'&&s.isFile()&&path.basename(dir)==='info'&&path.basename(path.dirname(dir))==='objects')return s.size===0n;
     return true;};
   const walk=async rel=>{const dir=rel?path.join(root,rel):root;for(const name of (await fs.readdir(dir)).sort()){

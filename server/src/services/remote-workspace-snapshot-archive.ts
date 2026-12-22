@@ -117,8 +117,16 @@ export async function workspaceArchive(input: {
         GIT_DIR: undefined, GIT_COMMON_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined,
         GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_CONFIG_COUNT: "0", GIT_TEMPLATE_DIR: undefined,
         GIT_AUTHOR_NAME: "Paperclip", GIT_COMMITTER_NAME: "Paperclip", GIT_AUTHOR_EMAIL: "workspace@paperclip.invalid", GIT_COMMITTER_EMAIL: "workspace@paperclip.invalid",
-        GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000", GIT_NO_LAZY_FETCH: "1" },
-    }, (error, stdout) => error ? reject(error) : inputError ? reject(inputError) : resolve(stdout));
+        GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000", GIT_NO_LAZY_FETCH: "1", ...(args[0] === "fsck" && { LC_ALL: "C" }) },
+    }, (error, stdout) => {
+      // Require an explicit missing object on stdout. A stale alternate can also write to stderr.
+      if (args[0] === "fsck" && typeof error?.code === "number" && (error.code & 2) !== 0
+        && /^missing (?:blob|tree|commit) [0-9a-f]+$/mu.test(stdout)) {
+        Object.assign(error, { missingObject: true });
+      }
+      if (error || inputError) reject(error ?? inputError);
+      else resolve(stdout);
+    });
     // Git can exit before it reads all of its input, for example when it
     // rejects a ref update. The write then fails with EPIPE. Report git's own
     // failure; the input error matters only if git claims success.
@@ -745,13 +753,27 @@ export async function workspaceArchive(input: {
         const stashes = (stashLogs.get(relative) ?? await stashLog(repo, refs))
           .match(/^[0-9a-f]+ [0-9a-f]+ [^\n]*\n/gmu)?.map(row => ({ row, object: row.split(" ")[1]! })) ?? [];
         if (stashes.length) {
-          const gitFailed = (error: { code?: unknown }) => typeof error?.code === "number" ? false : Promise.reject(error);
-          const whole = (...objects: string[]) => git(restoredRepo, ["rev-list", "--objects", "--quiet", "--missing=allow-promisor", ...objects, "--not", "--all"])
-            .then(() => true, gitFailed);
+          const connected = (...objects: string[]) => git(restoredRepo, ["rev-list", "--objects", "--quiet", "--missing=allow-promisor", ...objects, "--not", "--all"]);
+          const whole = (...objects: string[]) => connected(...objects)
+            .then(() => true, (error: { code?: unknown }) => typeof error?.code === "number" ? false : Promise.reject(error));
+          // Only the source can confirm a missing stash commit or a missing object reachable from it.
+          const lost = async (object: string) => await git(repo, ["cat-file", "--batch-check"], `${object}\n`) === `${object} missing\n`
+            || git(repo, ["fsck", "--connectivity-only", "--no-dangling", "--no-reflogs", object])
+              .then(() => false, (error: { missingObject?: boolean }) => error.missingObject === true);
           const all = await whole(...stashes.map(stash => stash.object));
           let log = "", previous = "";
           for (const { row, object } of stashes) {
-            if (!all && !await whole(object) && (offline || !await fetchObject(object).then(() => whole(object), gitFailed))) continue;
+            if (!all && !await whole(object)) {
+              try {
+                if (!offline) await fetchObject(object);
+                await connected(object);
+              } catch (error) {
+                if (await lost(object)) continue;
+                // Let the usual integrity check name a damaged loose object before reporting a Git failure.
+                if (!singlePass) await verifyGitObjects(restoredRepo);
+                throw error;
+              }
+            }
             log += (previous || "0".repeat(object.length)) + row.slice(row.indexOf(" "));
             previous = object;
           }
