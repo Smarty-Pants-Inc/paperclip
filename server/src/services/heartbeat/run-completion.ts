@@ -29,6 +29,7 @@ import {
   isCloudTrialExhaustedError,
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
+import { piModelRefusedBeforeTurn } from "../native-runtime/failed-before-provider-turn.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
@@ -2359,7 +2360,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // run's own wake asked for a fresh session.
           // A refused crash resume never opened a turn. Re-publishing the pointer
           // from preparation would undo a concurrent Reset Sessions or a new writer.
-          const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+          // Fork: a rejected model never wrote the inherited thread or its settings.
+          const sessionUntouched = piModelRefusedBeforeTurn(livenessRun) || (livenessRun.contextSnapshot?.requireSameSession === true &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
