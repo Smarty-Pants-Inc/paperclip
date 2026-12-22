@@ -359,6 +359,26 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     await after.end();
   }, 120_000);
 
+  it("an API key of the agent that names the person's live chat run is refused; only the run's own token proves the run", async () => {
+    const w = await world();
+    const key = await ok(w.asP("post", `/agents/${w.SP}/keys`).send({ name: "stored key" }));
+    await say(w);
+    const own = await turn(w);
+    const byKey = (verb: Verb, path: string) => request(app)[verb](`/api${path}`).set("Authorization", `Bearer ${key.token}`)
+      .set("x-paperclip-run-id", own.runId);
+    const asKeyWithNoRun = { card: [403, "interaction_human_only", "pending"], approval: [403, "board_access_required", "pending"], inbox: 403 };
+    expect(await tries(w, byKey)).toEqual(asKeyWithNoRun);
+    // The same while a message is being steered into the turn, when the run's own token has to wait.
+    const [message] = await ctx.db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, w.chat));
+    const [steer] = await ctx.db.insert(runIdentityContexts).values({ companyId: w.companyId, runId: own.runId, revision: 101,
+      responsibleUserId: w.P, messageId: message!.id, cause: "steering", correlationId: "steer-101", status: "pending" })
+      .returning({ id: runIdentityContexts.id });
+    expect(await tries(w, byKey)).toEqual(asKeyWithNoRun);
+    await ctx.db.update(runIdentityContexts).set({ status: "rejected" }).where(eq(runIdentityContexts.id, steer!.id));
+    expect(await tries(w, own.asSP)).toEqual(answered);
+    await own.end();
+  }, 120_000);
+
   it("a message with no mark, as every message from before the update, does not count", async () => {
     const w = await world();
     await say(w);

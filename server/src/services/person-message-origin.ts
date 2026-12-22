@@ -260,6 +260,7 @@ const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 /** The credential of one request, as the server authenticated it. */
 export type PersonMessageRequestActor = {
   type?: string | null;
+  source?: string | null;
   agentId?: string | null;
   companyId?: string | null;
   runId?: string | null;
@@ -269,10 +270,10 @@ export type PersonMessageRequestActor = {
 };
 
 /**
- * Whether one request of an agent comes from origin A: the request names a live run of this agent in this company,
- * acting for the person, with the agent's own credential (no outside authorizer, a standard key scope), and the
+ * Whether one request of an agent comes from origin A: the request carries the token of a live run of this agent in this
+ * company, acting for the person, with the agent's own credential (no outside authorizer, a standard key scope), and the
  * person's own message in their own chat with this agent started that run with nothing else joined
- * (evaluatePersonMessageOrigin, the same test the answers use). An agent key with no run, a run that has ended, a
+ * (evaluatePersonMessageOrigin, the same test the answers use). An agent key, a run that has ended, a
  * routine, a monitor, an assignment, another agent's comment, a continuation, a mixed wake, a retry without its own
  * record and a run whose person came from the company's default are not origin A.
  */
@@ -284,6 +285,8 @@ export async function requestFromPersonMessage(
   const runId = actor.runId?.trim();
   if (actor.type !== "agent" || actor.agentId !== input.agentId || actor.companyId !== input.companyId) return false;
   if (!runId || !RUN_ID_RE.test(runId)) return false;
+  // Only the run's own token proves the run; an API key names one in a header.
+  if (actor.source !== "agent_jwt") return false;
   if (actor.authorizingUserId) return false;
   if (actor.keyScope && actor.keyScope.kind !== "standard") return false;
   if (actor.onBehalfOfUserId?.trim() !== input.personUserId) return false;

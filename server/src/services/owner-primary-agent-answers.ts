@@ -39,7 +39,7 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * own judgment where the person's words allow it, and leaves a card for the person when it needs their word.
  *
  * The checks, all of which must hold (every check of today still runs in the routes and services as before):
- * - the actor: an agent with a standard credential, in its own live run, active, with no outside authorizer
+ * - the actor: an agent with a standard credential, by its own live run's token, active, with no outside authorizer
  *   (low trust is refused by the routes' containment check before this runs);
  * - the binding: the agent is the current primary agent of the run's responsible person P in this company, and P
  *   is an active member with a role other than viewer;
@@ -256,6 +256,8 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   const { actor, companyId, card } = input;
   // The actor: an agent with a standard credential in this company, with no outside authorizer.
   if (actor.type !== "agent" || !actor.agentId || !actor.runId?.trim()) return NOT_APPLICABLE;
+  // Only the run's own token proves the run. An API key names one in a header, so it is answered as a key with no run.
+  if (actor.source !== "agent_jwt") return NOT_APPLICABLE;
   // The agent's own company is the card's: an agent of another company is never anyone's agent here.
   if (actor.companyId !== companyId) return NOT_APPLICABLE;
   // A credential that acts for no person is no person's agent: nothing is read for it.
