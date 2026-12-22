@@ -759,7 +759,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       const outputSecretStore = createRunOutputSecretStore(db);
       // Fork: the conversation and its files can still hold the value a secret had before its new version. Register it for
       // this run too, so its log, transcript and tool calls mask it as they mask the current one.
-      identityRedactor.addSecretValues(await earlierSecretValues(db, { companyId: run.companyId,
+      identityRedactor.addSecretValues(await earlierSecretValues(db, { companyId: run.companyId, issueId,
         secretManifest: parseObject(context.paperclipSecrets).manifest, registered: input.runtime.registeredTaskValues ?? [],
         known: identityRedactor.secretSources }));
       const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
