@@ -214,15 +214,20 @@ test("a held saved task is marked read only after it is painted in front", async
   let releaseSession!: () => void;
   const sessionGate = new Promise<void>(resolve => { releaseSession = resolve; });
   try {
+    // The first visit marks the task read by itself; its request must be over before the later ones are counted.
+    const isRead = (sent: { method(): string; url(): string }) =>
+      sent.method() === "POST" && new URL(sent.url()).pathname === `/api/issues/${data.issue.id}/read`;
+    const firstVisitRead = page.waitForResponse(response => isRead(response.request()), { timeout: 45_000 });
     await page.goto(data.route);
     await expect(content).toBeVisible({ timeout: 30_000 });
     await expect(page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]')).toBeVisible({ timeout: 30_000 });
 
+    await firstVisitRead;
     const reads: string[] = [];
     const archives: string[] = [];
     page.on("request", sent => {
       if (new URL(sent.url()).pathname === `/api/issues/${data.issue.id}/inbox-archive`) archives.push(sent.method());
-      if (sent.method() === "POST" && new URL(sent.url()).pathname === `/api/issues/${data.issue.id}/read`) reads.push(sent.url());
+      if (isRead(sent)) reads.push(sent.url());
     });
     await page.addInitScript(() => {
       const frame = window.requestAnimationFrame.bind(window);
