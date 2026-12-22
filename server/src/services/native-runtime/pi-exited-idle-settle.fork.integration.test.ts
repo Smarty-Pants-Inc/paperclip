@@ -80,7 +80,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
       } finally { await box.close(); }
     }, 180_000);
 
-  realProcessIt.each(["hydration", "live runner journal", "live provider journal", "copied runner journal",
+  realProcessIt.each(["hydration", "torn history", "rewritten history", "appended history", "live runner journal", "live provider journal", "copied runner journal",
     "copied provider journal", "lost second archive", "changed turn", "changed thread", "regressed cursor",
     "other sandbox", "still running"])(
     "the next turn respects the suspended cut: %s", async fault => {
@@ -89,7 +89,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
       const state = box.runnerState, reply = "First turn: remember the orchard.";
       const copied: string[] = [];
       let tars = 0, changed = false;
-      let privateCopy: string | undefined;
+      let privateCopy: string | undefined, suspendedCopy: string | undefined;
       try {
         const first = await box.send({ reply, pack: box.packA });
         const pid = Number((await readFile(join(state, "runner-process.identity"), "utf8")).split("\n")[1]);
@@ -132,8 +132,25 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           const cut = JSON.parse(await readFile(join(state, "runner-state.json"), "utf8"));
           copied.push(cut.lifecycle);
           if (cut.lifecycle === "suspended" && fault === "lost second archive") throw new Error("fixture lost the suspended archive");
-          const result = await sync(operations);
           const transcript = relative(state, box.transcriptPath);
+          if (cut.lifecycle === "suspended" && fault.endsWith("history")) {
+            // Only the view on the box changes during the actual transfer.
+            // Neither journal nor the received archive is edited.
+            suspendedCopy = join(dirname(dirname(archive.targetPath)), "current", "runner", transcript);
+            const full = await readFile(box.transcriptPath, "utf8");
+            expect(full).toContain(reply);
+            expect(await readFile(privateCopy!, "utf8")).toBe(full);
+            const visible = fault === "torn history" ? full.split("\n")[0] + "\n"
+              : fault === "rewritten history" ? full.replace("orchard", "pasture")
+              : full + JSON.stringify({ type: "custom", customType: "suspension" }) + "\n";
+            await writeFile(box.transcriptPath, visible);
+            try {
+              const transferred = await sync(operations);
+              expect(await readFile(join(archive.targetPath, transcript), "utf8")).toBe(visible);
+              return transferred;
+            } finally { await writeFile(box.transcriptPath, full); }
+          }
+          const result = await sync(operations);
           expect(await readFile(join(archive.targetPath, transcript), "utf8")).toContain(reply);
           if (cut.lifecycle === "ready") privateCopy = join(dirname(dirname(archive.targetPath)), "current", "runner", transcript);
           if (cut.lifecycle === "suspended" && fault.endsWith("journal")) {
@@ -155,7 +172,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(paths).toHaveLength(0);
           expect(copied, proof).toEqual([]);
           expect(second.result?.exitCode, proof).toBe(0);
-        } else if (fault === "hydration") {
+        } else if (fault === "hydration" || fault === "appended history") {
           expect(second.error, proof).toBeNull();
           expect(second.result?.exitCode).toBe(0);
           expect(second.profile.sessionCheckpoint.identity.sessionId).toBe(first.profile.sessionCheckpoint.identity.sessionId);
@@ -170,6 +187,16 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
             expect(tars).toBeGreaterThan(0);
             expect(paths).toEqual([expect.stringContaining("tar")]);
             expect(String(second.error), proof).toContain("runner_remote_checkpoint_snapshot_failed: source_changed");
+          } else if (fault.endsWith("history")) {
+            expect(copied, proof).toEqual(["ready", "suspended"]);
+            const full = await readFile(box.transcriptPath, "utf8");
+            const published = await readFile(suspendedCopy!, "utf8").catch((err: NodeJS.ErrnoException) => {
+              if (err.code !== "ENOENT") throw err;
+              return undefined;
+            });
+            expect(published, "must not publish the torn transcript").toBeUndefined();
+            expect(await readFile(privateCopy!, "utf8")).toEqual(full);
+            expect(String(second.error), proof).toContain("export_session_identity_conflict");
           } else if (["changed turn", "changed thread", "regressed cursor"].includes(fault)) {
             expect(changed, proof).toBe(true);
             expect(String(second.error), proof).toContain("runner_warm_checkpoint_state_changed");

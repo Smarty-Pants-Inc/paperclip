@@ -26397,7 +26397,7 @@ async function createRunnerdBackendWithinSessionClaim(
   const checkpointRemoteRunner = createRunCheckpointRemoteRunner(ownCheckpointRunCtx, true);
   // Fork: suspension changes lifecycle and can acknowledge more events, but
   // must not change the idle predecessor, replace its thread or lose its cut.
-  let idleArchiveCut: { acknowledged: number; identity: string } | undefined;
+  let idleArchiveCut: { acknowledged: number; identity: string; history: SavedPiTurn } | undefined;
   let loggedIdleSavePath = false;
   const idleIdentity = (runner: Record<string, unknown>, provider: Record<string, unknown>) =>
     canonicalJson({ runner: REMOTE_RUNNER_IDENTITY_FIELDS.map(key => runner[key]), provider });
@@ -26594,9 +26594,20 @@ async function createRunnerdBackendWithinSessionClaim(
                     || readBoundedNativeFile(resolve(pendingRoot, "runner", runnerProviderStateFilename(input.execution)), REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") !== verified.providerBytes) {
                     throw new Error("runner_warm_checkpoint_state_changed");
                   }
+                  // Fork: stable journals cannot prove the entire transcript was
+                  // hydrated. Suspension may append, never replace the ready prefix.
                   if (boatPi && warm?.custody === false) {
+                    const providerSessionId = verified.providerSessionIdentity.providerSessionId;
+                    if (typeof providerSessionId !== "string") throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
+                    const normalizedSessionId = nativeSessionKey(input.execution);
+                    const prefix = await savedPiHistory({ root: pendingRoot, normalizedSessionId, providerSessionId,
+                      signal: input.executionContext?.signal ?? new AbortController().signal });
                     idleArchiveCut = { acknowledged: Number(verified.runnerState.ackedSourceSeq),
-                      identity: idleIdentity(verified.runnerState, verified.providerSessionIdentity) };
+                      identity: idleIdentity(verified.runnerState, verified.providerSessionIdentity),
+                      history: { normalizedSessionId, providerSessionId, prefix } };
+                  } else if (suspendedIdle && idleArchiveCut) {
+                    await savedPiHistory({ ...idleArchiveCut.history, root: pendingRoot,
+                      signal: input.executionContext?.signal ?? new AbortController().signal });
                   }
                   if (handover) {
                     handover.staging = { root: pendingRoot, publishMode };
