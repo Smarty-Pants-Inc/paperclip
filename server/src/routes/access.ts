@@ -116,10 +116,15 @@ import {
   bindInvitedPrimaryAgent,
   invitePrimaryAgent,
   invitePrimaryAgentDisclosure,
-  invitePrimaryAgentMessage,
+  recordedInviteDecision,
   withoutPrimaryAgentNaming,
 } from "../services/invite-primary-agent.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import {
+  invalidateMembershipReadCache,
+  invalidatePermissionGrantReadCache,
+  withUncachedMembershipReads,
+} from "../services/membership-read-cache.js";
 import {
   collapseDuplicatePendingHumanJoinRequests,
   findReusableHumanJoinRequest,
@@ -3669,23 +3674,20 @@ export function accessRoutes(
           (m) => m.get(invite.invitedByUserId!)?.name ?? null
         )
       : null;
+    // A used link may name its agent only to the account on its own request. An email snapshot
+    // or another request reused during a rejoin is not proof that this account used this link.
+    const userId = isLocalImplicit(req) ? "local-board" : req.actor.type === "board" ? req.actor.userId : null;
+    const ownRequest = userId && inviteJoinRequest?.inviteId === invite.id &&
+      findReusableHumanJoinRequest([inviteJoinRequest], { requestingUserId: userId });
+    const canFinishPrimaryAgent = ownRequest && ownRequest.status === "approved" && userId && invite.companyId &&
+      invitePrimaryAgent(invite) && !(await recordedInviteDecision(db, invite.companyId, userId, invite.id));
     res.json({
       ...toInviteSummaryResponse(req, token, invite, companyBranding, opts.authPublicBaseUrl),
       invitedByUserName: inviterName,
       joinRequestStatus: inviteJoinRequest?.status ?? null,
       joinRequestType: inviteJoinRequest?.requestType ?? null,
-      // Told before acceptance: the agent that accepting makes this person's primary agent. Once the invite is used,
-      // only to the person whose join request is this invite's own, as the accept route's replay allows. A rejoin that
-      // reused an older join request leaves the invite none of its own, and then no one is told.
-      primaryAgent: !invite.acceptedAt || (inviteJoinRequest?.inviteId === invite.id && inviteJoinRequest.requestType === "human" && findReusableHumanJoinRequest(
-        [inviteJoinRequest],
-        {
-          requestingUserId: isLocalImplicit(req) ? "local-board" : req.actor.userId ?? null,
-          requestEmailSnapshot: await resolveActorEmail(db, req),
-        },
-      ))
-        ? await invitePrimaryAgentDisclosure(db, invite)
-        : null,
+      primaryAgent: !invite.acceptedAt || ownRequest ? await invitePrimaryAgentDisclosure(db, invite) : null,
+      ...(canFinishPrimaryAgent ? { canFinishPrimaryAgent: true } : {}),
     });
   });
 
@@ -3962,10 +3964,9 @@ export function accessRoutes(
       ) {
         throw unauthorized("Authenticated user is required");
       }
-      if (
-        requestType === "human" &&
-        actorHasActiveUserMembership(req, companyId)
-      ) {
+      const named = requestType === "human" ? invitePrimaryAgent(invite) : null;
+      const alreadyMember = requestType === "human" && actorHasActiveUserMembership(req, companyId);
+      if (alreadyMember && !(named && inviteAlreadyAccepted)) {
         throw conflict("You already belong to this company");
       }
       if (requestType === "agent" && !req.body.agentName) {
@@ -3983,16 +3984,13 @@ export function accessRoutes(
         requestType === "human"
           ? req.actor.userId ?? "local-board"
           : null;
+      // Keep email-based reuse for plain invites. It must never choose who receives a named agent.
+      const joinIdentity = { requestingUserId: actorRequestingUserId, requestEmailSnapshot: named ? null : actorEmail };
       const canReplayHumanInviteAccept =
         inviteAlreadyAccepted &&
         requestType === "human" &&
         existingJoinRequestForInvite?.requestType === "human" &&
-        Boolean(
-          findReusableHumanJoinRequest([existingJoinRequestForInvite], {
-            requestingUserId: actorRequestingUserId,
-            requestEmailSnapshot: actorEmail,
-          })
-        );
+        Boolean(findReusableHumanJoinRequest([existingJoinRequestForInvite], joinIdentity));
       const adapterType = req.body.adapterType ?? null;
       if (requestType === "agent") {
         assertLegacyAgentInviteAdapterType(
@@ -4010,10 +4008,14 @@ export function accessRoutes(
       ) {
         throw notFound("Invite not found");
       }
+      if (alreadyMember && (existingJoinRequestForInvite?.status !== "approved" ||
+          !actorRequestingUserId || await recordedInviteDecision(db, companyId, actorRequestingUserId, invite.id))) {
+        throw conflict("You already belong to this company");
+      }
       // An invite that names the person's primary agent is accepted only with that agent confirmed, so the person was
       // told before anything is written. A missing or different confirmation changes nothing. Checked after the replay
       // check above, so a consumed invite tells its agent only to the person who accepted it.
-      if (requestType === "human" && invitePrimaryAgent(invite)) {
+      if (named?.agentId) {
         const confirmed = (req.body.confirmPrimaryAgentId as string | null | undefined) ?? null;
         if (confirmed?.toLowerCase() !== invite.primaryAgentId?.toLowerCase()) {
           const primaryAgent = await invitePrimaryAgentDisclosure(db, invite);
@@ -4023,6 +4025,27 @@ export function accessRoutes(
           );
         }
       }
+      const binding = named && actorRequestingUserId
+        ? { ...named, companyId, userId: actorRequestingUserId, inviteId: invite.id }
+        : null;
+      if (binding && existingJoinRequestForInvite?.status === "approved") {
+        // Approval may have happened on a different server. A cached non-member must not
+        // replay the invite's role and grants over the person's actual membership.
+        const active = alreadyMember || (await withUncachedMembershipReads(
+          () => access.getMembership(companyId, "user", binding.userId),
+        ))?.status === "active";
+        if (active) {
+          if (!alreadyMember) {
+            const scope = { companyId, userId: binding.userId };
+            invalidateMembershipReadCache(db, scope);
+            invalidatePermissionGrantReadCache(db, scope);
+          }
+          const primaryAgent = await bindInvitedPrimaryAgent(db, binding);
+          res.status(202).json({ ...toJoinRequestResponse(existingJoinRequestForInvite), primaryAgent });
+          return;
+        }
+      }
+
       const replayJoinRequestId = inviteAlreadyAccepted
         ? existingJoinRequestForInvite?.id ?? null
         : null;
@@ -4120,70 +4143,59 @@ export function accessRoutes(
                   )
                 )
                 .orderBy(desc(joinRequests.createdAt)),
-              {
-                requestingUserId: actorRequestingUserId,
-                requestEmailSnapshot: actorEmail
-              }
+              joinIdentity,
             )
           : null;
       let created = !inviteAlreadyAccepted
-        ? existingHumanJoinRequest
-          ? await db.transaction(async (tx) => {
-              await tx
-                .update(invites)
-                .set({ acceptedAt: new Date(), updatedAt: new Date() })
-                .where(
-                  and(
-                    eq(invites.id, invite.id),
-                    isNull(invites.acceptedAt),
-                    isNull(invites.revokedAt)
-                  )
-                );
-              return existingHumanJoinRequest;
-            })
-          : await db.transaction(async (tx) => {
-              await tx
-                .update(invites)
-                .set({ acceptedAt: new Date(), updatedAt: new Date() })
-                .where(
-                  and(
-                    eq(invites.id, invite.id),
-                    isNull(invites.acceptedAt),
-                    isNull(invites.revokedAt)
-                  )
-                );
+        ? await db.transaction(async (tx) => {
+          const claim = await tx
+            .update(invites)
+            .set({ acceptedAt: new Date(), updatedAt: new Date() })
+            .where(
+              and(
+                eq(invites.id, invite.id),
+                isNull(invites.acceptedAt),
+                isNull(invites.revokedAt)
+              )
+            );
+          // PostgreSQL rechecks the predicate after a competing claim commits. Only the
+          // winner may reuse or create a human request, grant access and decide the binding.
+          if (requestType === "human" && claim.count === 0) throw notFound("Invite not found");
+          if (existingHumanJoinRequest) return existingHumanJoinRequest;
 
-              await notifyRetentionWork(tx, "join_request");
-              const row = await tx
-                .insert(joinRequests)
-                .values({
-                  inviteId: invite.id,
-                  companyId,
-                  requestType,
-                  status: "pending_approval",
-                  requestIp: requestIp(req),
-                  requestingUserId:
-                    requestType === "human"
-                      ? req.actor.userId ?? "local-board"
-                      : null,
-                  requestEmailSnapshot:
-                    requestType === "human" ? actorEmail : null,
-                  agentName:
-                    requestType === "agent" ? req.body.agentName : null,
-                  adapterType: requestType === "agent" ? adapterType : null,
-                  capabilities:
-                    requestType === "agent"
-                      ? req.body.capabilities ?? null
-                      : null,
-                  agentDefaultsPayload:
-                    requestType === "agent" ? persistedJoinDefaultsPayload : null,
-                  claimSecretHash,
-                  claimSecretExpiresAt
-                })
-                .returning()
-                .then((rows) => rows[0]);
-              return row;
-            })
+          await notifyRetentionWork(tx, "join_request");
+          const insert = tx
+            .insert(joinRequests)
+            .values({
+              inviteId: invite.id,
+              companyId,
+              requestType,
+              status: "pending_approval",
+              requestIp: requestIp(req),
+              requestingUserId:
+                requestType === "human"
+                  ? req.actor.userId ?? "local-board"
+                  : null,
+              requestEmailSnapshot:
+                requestType === "human" ? actorEmail : null,
+              agentName:
+                requestType === "agent" ? req.body.agentName : null,
+              adapterType: requestType === "agent" ? adapterType : null,
+              capabilities:
+                requestType === "agent"
+                  ? req.body.capabilities ?? null
+                  : null,
+              agentDefaultsPayload:
+                requestType === "agent" ? persistedJoinDefaultsPayload : null,
+              claimSecretHash,
+              claimSecretExpiresAt
+            });
+          // Another account's pending request may still hold this email. Do not approve it
+          // or consume the link: a failed insert must roll the claim back.
+          const [row] = await (named ? insert.onConflictDoNothing() : insert).returning();
+          if (!row) throw conflict("A pending join request already exists for this account or email.");
+          return row;
+        })
         : await writeJoinRequestChange(db, tx => tx
             .update(joinRequests)
             .set({
@@ -4346,21 +4358,7 @@ export function accessRoutes(
           joinRequest: created,
           companyId,
         });
-        // The invite names the person's primary agent: bound now, with no one else's step, unless they have one.
-        const named = invitePrimaryAgent(invite);
-        if (named && created.requestingUserId) {
-          const outcome = await bindInvitedPrimaryAgent(db, {
-            companyId,
-            userId: created.requestingUserId,
-            inviteId: invite.id,
-            agentId: named.agentId,
-            namedByUserId: named.namedByUserId,
-          });
-          primaryAgent = {
-            ...outcome,
-            message: outcome.code ? invitePrimaryAgentMessage(outcome.code) : null,
-          };
-        }
+        if (binding) primaryAgent = await bindInvitedPrimaryAgent(db, binding);
       }
 
       const response = {

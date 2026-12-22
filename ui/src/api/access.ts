@@ -24,6 +24,11 @@ type InviteSummary = {
   joinRequestType?: JoinRequest["requestType"] | null;
   /** The agent that accepting makes this person's primary agent, when the invite names one. */
   primaryAgent?: { id: string; name: string } | null;
+  canFinishPrimaryAgent?: boolean;
+};
+
+type HumanJoinRequestAccepted = JoinRequest & {
+  primaryAgent?: { bound: boolean; agentId: string | null; code: string | null; message: string | null };
 };
 
 type AcceptInviteInput =
@@ -306,7 +311,7 @@ export const accessApi = {
     api.get<InviteOnboardingManifest>(`/invites/${token}/onboarding`),
 
   acceptInvite: (token: string, input: AcceptInviteInput) =>
-    api.post<AgentJoinRequestAccepted | JoinRequest | { bootstrapAccepted: true; userId: string }>(
+    api.post<AgentJoinRequestAccepted | HumanJoinRequestAccepted | { bootstrapAccepted: true; userId: string }>(
       `/invites/${token}/accept`,
       input,
     ),

@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { activityLog, agentMemberships, agents, companyMemberships, invites, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { conflict, unprocessable } from "../errors.js";
 import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
@@ -33,7 +33,9 @@ export type InvitePrimaryAgentCode =
   /** At acceptance: the person's membership was archived or suspended before the binding took its locks. */
   | "person_not_active_member"
   /** The person accepting already has a primary agent in the company: it is never replaced. */
-  | "person_has_primary_agent";
+  | "person_has_primary_agent"
+  /** A previous acceptance bound this agent; the preference has since changed. */
+  | "primary_agent_binding_ended";
 
 export type InvitePrimaryAgentOutcome =
   | { bound: true; agentId: string; code: null }
@@ -48,13 +50,15 @@ const MESSAGES: Record<InvitePrimaryAgentCode, string> = {
   primary_agent_namer_not_admin: "The person who named this agent is no longer an instance admin, so it was not set.",
   person_not_active_member: "You are no longer an active member of this company, so the agent was not set.",
   person_has_primary_agent: "You already have a primary agent in this company. It was not changed.",
+  primary_agent_binding_ended: "This invite set your main agent before. That assignment ended and this invite cannot restore it.",
 };
 
 /** The agent an invite names for its person, and who named it, or null. Only a human invite names one. */
 export function invitePrimaryAgent(invite: {
   allowedJoinTypes: string; primaryAgentId: string | null; primaryAgentNamedByUserId: string | null;
-}): { agentId: string; namedByUserId: string | null } | null {
-  if (invite.allowedJoinTypes !== "human" || !invite.primaryAgentId) return null;
+}): { agentId: string | null; namedByUserId: string | null } | null {
+  // Deleting the agent clears its foreign key but not the fact that this invite named one.
+  if (invite.allowedJoinTypes !== "human" || (!invite.primaryAgentId && !invite.primaryAgentNamedByUserId)) return null;
   return { agentId: invite.primaryAgentId, namedByUserId: invite.primaryAgentNamedByUserId };
 }
 
@@ -78,7 +82,7 @@ export async function invitePrimaryAgentDisclosure(db: Db, invite: {
   companyId: string | null; allowedJoinTypes: string; primaryAgentId: string | null; primaryAgentNamedByUserId: string | null;
 }): Promise<{ id: string; name: string } | null> {
   const named = invitePrimaryAgent(invite);
-  if (!named || !invite.companyId) return null;
+  if (!named?.agentId || !invite.companyId) return null;
   const [agent] = await db.select({ id: agents.id, name: agents.name }).from(agents)
     .where(and(eq(agents.companyId, invite.companyId), eq(agents.id, named.agentId))).limit(1);
   return agent ?? null;
@@ -127,12 +131,14 @@ export async function assertInviteMayNamePrimaryAgent(tx: Db, companyId: string,
   if (named) return refuse("primary_agent_for_another_person", 409);
 }
 
-/** This invite's binding of the person is already on record: a replayed accept has nothing left to do. */
-async function boundByInvite(db: Db, companyId: string, userId: string, inviteId: string): Promise<boolean> {
-  const [entry] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+/** Both decisions are final. Read the earliest in case an older release recorded more than one. */
+export async function recordedInviteDecision(db: Db, companyId: string, userId: string, inviteId: string) {
+  const [entry] = await db.select({ action: activityLog.action, details: activityLog.details }).from(activityLog).where(and(
     eq(activityLog.companyId, companyId), eq(activityLog.entityType, "user_preference"), eq(activityLog.entityId, userId),
-    eq(activityLog.action, "primary_agent.bound_from_invite"), sql`${activityLog.details} ->> 'inviteId' = ${inviteId}`)).limit(1);
-  return Boolean(entry);
+    inArray(activityLog.action, ["primary_agent.bound_from_invite", "primary_agent.invite_binding_refused"]),
+    sql`${activityLog.details} ->> 'inviteId' = ${inviteId}`,
+  )).orderBy(activityLog.createdAt, activityLog.id).limit(1);
+  return entry;
 }
 
 /**
@@ -144,38 +150,51 @@ async function boundByInvite(db: Db, companyId: string, userId: string, inviteId
  * invite is recorded like any other. Accepting the same used invite again changes and records nothing more.
  */
 export async function bindInvitedPrimaryAgent(db: Db, input: {
-  companyId: string; userId: string; inviteId: string; agentId: string; namedByUserId: string | null;
-}): Promise<InvitePrimaryAgentOutcome> {
+  companyId: string; userId: string; inviteId: string; agentId: string | null; namedByUserId: string | null;
+}): Promise<InvitePrimaryAgentOutcome & { message: string | null }> {
   const { companyId, userId, inviteId, agentId } = input;
   const result = await db.transaction(async tx => {
     const txDb = tx as unknown as Db;
     const publications: ActivityPublication[] = [];
-    const agent = await lockAgent(txDb, companyId, agentId);
+    const agent = agentId ? await lockAgent(txDb, companyId, agentId) : null;
     await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
     const [preference] = await tx.select().from(userCompanyPreferences).where(and(
       eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId))).for("update");
     const current = preference?.primaryAgentId ?? null;
+    const bound = (id: string) => ({ outcome: { bound: true, agentId: id, code: null } as const, publications });
+    const refused = (code: InvitePrimaryAgentCode) => ({ outcome: { bound: false, agentId: null, code } as const, publications });
+
+    // The preference lock serializes completions even when the agent has been deleted.
+    const prior = await recordedInviteDecision(txDb, companyId, userId, inviteId);
+    if (prior?.action === "primary_agent.invite_binding_refused") {
+      return refused(prior.details?.code as InvitePrimaryAgentCode);
+    }
     // Read under the locks, as when an instance admin sets it: a membership archived while this waited is seen.
     const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
       eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
       eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
-    const code: InvitePrimaryAgentCode | null = !member ? "person_not_active_member"
-      : current && current !== agentId ? "person_has_primary_agent"
-      // Decided again now: the naming counts only while its namer is still an instance admin.
-      : !(await isInstanceAdminNow(txDb, input.namedByUserId)) ? "primary_agent_namer_not_admin"
-      : !agent ? "primary_agent_not_in_company"
-      : unavailable(agent) ? "primary_agent_unavailable"
-      : await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeInactive: true }) ? "primary_agent_taken"
-      : null;
-    if (code) {
+    if (prior) {
+      if (!member) return refused("person_not_active_member");
+      return agent && current === agent.id ? bound(agent.id) : refused("primary_agent_binding_ended");
+    }
+
+    async function recordRefusal(code: InvitePrimaryAgentCode) {
       const { publication } = await persistActivity(txDb, {
         companyId, actorType: "user", actorId: userId, action: "primary_agent.invite_binding_refused",
         entityType: "user_preference", entityId: userId, details: { inviteId, code },
       });
       publications.push(publication);
-      return { outcome: { bound: false, agentId: null, code } as InvitePrimaryAgentOutcome, publications };
+      return refused(code);
     }
-    if (current === agentId && await boundByInvite(txDb, companyId, userId, inviteId)) return { outcome: { bound: true, agentId, code: null } as InvitePrimaryAgentOutcome, publications };
+    if (!member) return recordRefusal("person_not_active_member");
+    if (!agent || !agentId) return recordRefusal("primary_agent_not_in_company");
+    if (current && current !== agentId) return recordRefusal("person_has_primary_agent");
+    // Keeping the person's own agent is not a new assignment.
+    if (!current && !(await isInstanceAdminNow(txDb, input.namedByUserId))) return recordRefusal("primary_agent_namer_not_admin");
+    if (unavailable(agent)) return recordRefusal("primary_agent_unavailable");
+    if (await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeInactive: true })) {
+      return recordRefusal("primary_agent_taken");
+    }
     // Only archived members' bindings can be left here (the owner check refused the rest): they end with this one.
     publications.push(...await retireOtherBindings(txDb, companyId, agentId, userId, "user", userId));
     // The person follows their primary agent, as when they choose it themselves.
@@ -194,13 +213,9 @@ export async function bindInvitedPrimaryAgent(db: Db, input: {
       entityType: "user_preference", entityId: userId, details: { inviteId, namedByUserId: input.namedByUserId },
     });
     publications.push(publication);
-    return { outcome: { bound: true, agentId, code: null } as InvitePrimaryAgentOutcome, publications };
+    return bound(agentId);
   });
   for (const publication of result.publications) publishActivity(publication);
-  return result.outcome;
-}
-
-/** The message for an outcome's code, for the person who accepted. */
-export function invitePrimaryAgentMessage(code: InvitePrimaryAgentCode) {
-  return MESSAGES[code];
+  const { outcome } = result;
+  return { ...outcome, message: outcome.code ? MESSAGES[outcome.code] : null };
 }

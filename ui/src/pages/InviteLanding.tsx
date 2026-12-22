@@ -225,7 +225,9 @@ export function InviteLandingPage() {
   const [agentName, setAgentName] = useState("");
   const [adapterType, setAdapterType] = useState<AgentAdapterType>("claude_local");
   const [capabilities, setCapabilities] = useState("");
-  const [result, setResult] = useState<{ kind: "bootstrap" | "join"; payload: unknown } | null>(null);
+  const [result, setResult] = useState<{
+    kind: "bootstrap" | "join"; payload: unknown; agentNotice: string | null;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [authFeedback, setAuthFeedback] = useState<AuthFeedback | null>(null);
   const [autoAcceptStarted, setAutoAcceptStarted] = useState(false);
@@ -246,6 +248,8 @@ export function InviteLandingPage() {
     queryKey: queryKeys.access.invite(token),
     queryFn: () => accessApi.getInvite(token),
     enabled: token.length > 0,
+    // Fetch alongside the session, but never keep a used link's disclosure for another visit.
+    gcTime: 0,
   });
 
   // Whose list this is, is no longer this page's problem: the entry is keyed by
@@ -309,7 +313,11 @@ export function InviteLandingPage() {
   const inviteJoinRequestType = invite?.joinRequestType ?? null;
   // Fork: an invite may name the agent that accepting makes this person's primary agent. The page says so before the
   // person accepts, never accepts it on its own, and sends the agent it showed as the person's confirmation.
-  const namedPrimaryAgent = invite?.primaryAgent ?? null;
+  // Another server may have approved the join before this server's company list caught up.
+  const finishing = invite?.canFinishPrimaryAgent === true;
+  const openOnly = isCurrentMember && !finishing;
+  const namedPrimaryAgent = openOnly ? null : invite?.primaryAgent ?? null;
+  const decided = inviteJoinRequestStatus === "approved" && !invite?.canFinishPrimaryAgent;
   const canCompleteAcceptedHumanInvite =
     inviteJoinRequestType === "human" &&
     (inviteJoinRequestStatus === "pending_approval" || inviteJoinRequestStatus === "approved");
@@ -330,6 +338,7 @@ export function InviteLandingPage() {
     (!inviteJoinRequestStatus || canCompleteAcceptedHumanInvite) &&
     !isCheckingExistingMembership &&
     !isCurrentMember &&
+    !finishing &&
     !namedPrimaryAgent &&
     !result &&
     error === null;
@@ -349,7 +358,7 @@ export function InviteLandingPage() {
       if (isCheckingExistingMembership) {
         throw new Error("Checking your organization access. Try again in a moment.");
       }
-      if (isCurrentMember) {
+      if (openOnly) {
         throw new Error("This account already belongs to the organization.");
       }
       if (invite.inviteType === "bootstrap_ceo" || invite.allowedJoinTypes !== "agent") {
@@ -370,13 +379,20 @@ export function InviteLandingPage() {
       setError(null);
       clearPendingInviteToken(token);
       const asBootstrap = isBootstrapAcceptancePayload(payload);
-      setResult({ kind: asBootstrap ? "bootstrap" : "join", payload });
+      const outcome = "primaryAgent" in payload ? payload.primaryAgent : null;
+      // An older server can approve the join without answering the agent question.
+      const agentNotice = outcome?.bound === false
+        ? `This invite did not set your main agent. ${outcome.message ?? ""}`.trim()
+        : !outcome && (invite?.primaryAgent || invite?.canFinishPrimaryAgent)
+          ? "The server did not confirm your main agent. Check your settings or ask an instance admin."
+          : null;
+      setResult({ kind: asBootstrap ? "bootstrap" : "join", payload, agentNotice });
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
       await queryClient.invalidateQueries({ queryKey: queryKeys.access.currentBoardAccess });
       await queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
       if (invite?.companyId && isApprovedHumanJoinPayload(payload, showsAgentForm)) {
         setSelectedCompanyId(invite.companyId, { source: "manual" });
-        navigate("/", { replace: true });
+        if (!agentNotice) navigate("/", { replace: true });
       }
     },
     onError: (err) => {
@@ -406,6 +422,9 @@ export function InviteLandingPage() {
     onSuccess: async () => {
       setAuthFeedback(null);
       rememberPendingInviteToken(token);
+      // The signed-out summary of a used link cannot tell us which agent to confirm.
+      // Refresh it as the signed-in account before allowing any automatic acceptance.
+      if (invite?.joinRequestStatus) await inviteQuery.refetch();
       await queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
       await queryClient.invalidateQueries({ queryKey: queryKeys.health });
       await queryClient.invalidateQueries({ queryKey: queryKeys.access.currentBoardAccess });
@@ -416,7 +435,8 @@ export function InviteLandingPage() {
       // originally carried, which #11488 made both unnecessary and weaker.
       const { companies: freshCompanies } = await fetchCompanyListForCurrentAccount(queryClient);
 
-      if (invite?.companyId && freshCompanies.some((company) => company.id === invite.companyId)) {
+      // On a used link the signed-in read can offer a missing decision. Wait for it.
+      if (invite?.companyId && !invite.joinRequestStatus && freshCompanies.some((company) => company.id === invite.companyId)) {
         clearPendingInviteToken(token);
         setSelectedCompanyId(invite.companyId, { source: "manual" });
         navigate("/", { replace: true });
@@ -448,14 +468,67 @@ export function InviteLandingPage() {
 
   const joinButtonLabel = useMemo(() => {
     if (!invite) return "Continue";
-    if (isCurrentMember) return "Open organization";
+    if (finishing) return "Finish invite";
+    if (openOnly) return "Open organization";
     if (invite.inviteType === "bootstrap_ceo") return "Accept invite";
     if (showsAgentForm) return "Submit request";
     return sessionQuery.data ? "Accept invite" : "Continue";
-  }, [invite, isCurrentMember, sessionQuery.data, showsAgentForm]);
+  }, [invite, finishing, openOnly, sessionQuery.data, showsAgentForm]);
 
   if (!token) {
     return <div className="mx-auto max-w-xl py-10 text-sm text-destructive">Invalid invite token.</div>;
+  }
+
+  // Keep the acceptance result ahead of membership and invite refetches. A refusal
+  // is still a successful join, but only the person's click should dismiss it.
+  if (result?.kind === "join") {
+    const payload = result.payload as JoinRequest & {
+      primaryAgent?: { code: string | null };
+      claimSecret?: string;
+      claimApiKeyPath?: string;
+      onboarding?: Record<string, unknown>;
+    };
+    const claimSecret = typeof payload.claimSecret === "string" ? payload.claimSecret : null;
+    const claimApiKeyPath = typeof payload.claimApiKeyPath === "string" ? payload.claimApiKeyPath : null;
+    const onboardingTextUrl = readNestedString(payload.onboarding, ["textInstructions", "url"]);
+    const joinedNow = !showsAgentForm && payload.status === "approved";
+
+    return (
+      joinedNow ? (
+        <div className={uiStyle("min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100", "min-h-screen bg-background px-6 py-12 text-foreground")}>
+          <div className={`mx-auto max-w-md ${uiStyle("border border-zinc-800 bg-zinc-950", "rounded-dialog border border-border bg-card")} p-6`}>
+            <div className="flex items-center gap-3">
+              <InviteCompanyLogo
+                companyDisplayName={companyDisplayName}
+                companyLogoUrl={companyLogoUrl}
+                className={uiStyle("h-12 w-12 border border-zinc-800 rounded-none", "h-12 w-12 border border-border rounded-none")}
+              />
+              <h1 className="text-lg font-semibold">
+                {payload.primaryAgent?.code === "person_not_active_member" ? "Invite accepted" : "You joined the organization"}
+              </h1>
+            </div>
+            {result.agentNotice ? (
+              <p role="status" className="mt-4 text-sm" data-testid="invite-primary-agent-not-set">
+                {result.agentNotice}
+              </p>
+            ) : null}
+            <div className="mt-4">
+              <Button asChild className="w-full rounded-none">
+                <Link to="/">Open Paperclip</Link>
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <AwaitingJoinApprovalPanel
+          companyDisplayName={companyDisplayName}
+          companyLogoUrl={companyLogoUrl}
+          claimSecret={claimSecret}
+          claimApiKeyPath={claimApiKeyPath}
+          onboardingTextUrl={onboardingTextUrl}
+        />
+      )
+    );
   }
 
   if (inviteQuery.isLoading || healthQuery.isLoading || sessionQuery.isLoading) {
@@ -477,14 +550,6 @@ export function InviteLandingPage() {
         </div>
       </div>
     );
-  }
-
-  if (
-    inviteJoinRequestStatus === "approved" &&
-    inviteJoinRequestType === "human" &&
-    isCurrentMember
-  ) {
-    return <div className="mx-auto max-w-xl py-10 text-sm text-muted-foreground">Opening organization...</div>;
   }
 
   if (inviteJoinRequestStatus === "pending_approval" && !canCompleteAcceptedHumanInvite) {
@@ -523,48 +588,6 @@ export function InviteLandingPage() {
           </div>
         </div>
       </div>
-    );
-  }
-
-  if (result?.kind === "join") {
-    const payload = result.payload as JoinRequest & {
-      claimSecret?: string;
-      claimApiKeyPath?: string;
-      onboarding?: Record<string, unknown>;
-    };
-    const claimSecret = typeof payload.claimSecret === "string" ? payload.claimSecret : null;
-    const claimApiKeyPath = typeof payload.claimApiKeyPath === "string" ? payload.claimApiKeyPath : null;
-    const onboardingTextUrl = readNestedString(payload.onboarding, ["textInstructions", "url"]);
-    const joinedNow = !showsAgentForm && payload.status === "approved";
-
-    return (
-      joinedNow ? (
-        <div className={uiStyle("min-h-screen bg-zinc-950 px-6 py-12 text-zinc-100", "min-h-screen bg-background px-6 py-12 text-foreground")}>
-          <div className={`mx-auto max-w-md ${uiStyle("border border-zinc-800 bg-zinc-950", "rounded-dialog border border-border bg-card")} p-6`}>
-            <div className="flex items-center gap-3">
-              <InviteCompanyLogo
-                companyDisplayName={companyDisplayName}
-                companyLogoUrl={companyLogoUrl}
-                className={uiStyle("h-12 w-12 border border-zinc-800 rounded-none", "h-12 w-12 border border-border rounded-none")}
-              />
-              <h1 className="text-lg font-semibold">You joined the organization</h1>
-            </div>
-            <div className="mt-4">
-              <Button asChild className="w-full rounded-none">
-                <Link to="/">Open Paperclip</Link>
-              </Button>
-            </div>
-          </div>
-        </div>
-      ) : (
-        <AwaitingJoinApprovalPanel
-          companyDisplayName={companyDisplayName}
-          companyLogoUrl={companyLogoUrl}
-          claimSecret={claimSecret}
-          claimApiKeyPath={claimApiKeyPath}
-          onboardingTextUrl={onboardingTextUrl}
-        />
-      )
     );
   }
 
@@ -621,8 +644,9 @@ export function InviteLandingPage() {
               <div className={uiStyle("border border-zinc-800 p-4", "border border-border p-4")} data-testid="invite-primary-agent">
                 <div className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-zinc-500", "text-muted-foreground")}`}>Your main agent</div>
                 <p className={uiStyle("mt-2 text-sm leading-6 text-zinc-100", "mt-2 text-sm leading-6 text-foreground")}>
-                  When you accept, {namedPrimaryAgent.name} becomes your main agent in {companyDisplayName}, and you follow it.
-                  After that, only an instance admin can change it.
+                  {decided
+                    ? `This invite named ${namedPrimaryAgent.name}. Accepting again will not change your main agent.`
+                    : `When you accept, ${namedPrimaryAgent.name} becomes your main agent in ${companyDisplayName}, and you follow it. An existing main agent will not be replaced.`}
                 </p>
               </div>
             ) : null}
@@ -846,7 +870,9 @@ export function InviteLandingPage() {
               <div className="space-y-4">
                 <div>
                   <h2 className="text-lg font-semibold">
-                    {isCurrentMember
+                    {finishing
+                      ? "Finish setting up your main agent"
+                      : openOnly
                       ? "Already in this organization"
                       : shouldAutoAcceptHumanInvite
                       ? "Completing organization access"
@@ -857,11 +883,13 @@ export function InviteLandingPage() {
                   <p className={uiStyle("mt-1 text-sm text-zinc-400", "mt-1 text-sm text-muted-foreground")}>
                     {shouldAutoAcceptHumanInvite
                       ? `Granting your access to ${companyDisplayName}.`
-                      : isCurrentMember
+                      : finishing
+                      ? "Your request was approved. Finish this invite to confirm your main agent."
+                      : openOnly
                       ? `This account already belongs to ${companyDisplayName}.`
                       : `This will ${
                           invite.inviteType === "bootstrap_ceo" ? "finish setting up Paperclip" : `grant or complete your access to ${companyDisplayName}`
-                        }${namedPrimaryAgent ? ` and make ${namedPrimaryAgent.name} your main agent there` : ""}.`}
+                        }${namedPrimaryAgent && !decided ? ` and make ${namedPrimaryAgent.name} your main agent there` : ""}.`}
                   </p>
                 </div>
                 {error ? <p className={uiStyle("text-xs text-red-400", "text-xs text-destructive")}>{error}</p> : null}
@@ -874,7 +902,7 @@ export function InviteLandingPage() {
                     className="w-full rounded-none"
                     disabled={acceptMutation.isPending}
                     onClick={() => {
-                      if (isCurrentMember && invite.companyId) {
+                      if (openOnly && invite.companyId) {
                         clearPendingInviteToken(token);
                         setSelectedCompanyId(invite.companyId, { source: "manual" });
                         navigate("/", { replace: true });

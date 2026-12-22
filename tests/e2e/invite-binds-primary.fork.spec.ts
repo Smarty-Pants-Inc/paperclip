@@ -3,14 +3,16 @@ import path from "node:path";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
 // A person's agent becomes their primary agent at their first sign-in, with no one else's click.
-// Two made-up people on a throwaway authenticated server: Ann signs up first and claims the instance (so she is its
+// Three made-up people on a throwaway authenticated server: Ann signs up first and claims the instance (so she is its
 // instance admin), makes a TEST company, hires "Bea's assistant" and invites Bea with an invite that names it. Bea opens
 // the invite link, is told which agent becomes hers, creates her account, accepts, and lands with that agent as her own.
+// Cid's agent goes to someone else before he accepts: he joins, and the page tells him that it was not set, and why.
 // Each person's browser is filmed.
 
 const VIDEO_DIR = path.resolve("test-results/invite-binds-primary/videos");
 const runId = Date.now();
 const ann = { name: "Ann Archer", email: `ann-${runId}@example.test`, password: "invite-binds-ann-password" };
+const cid = { name: "Cid Cole", email: `cid-${runId}@example.test`, password: "invite-binds-cid-password" };
 const bea = { name: "Bea Burns", email: `bea-${runId}@example.test`, password: "invite-binds-bea-password" };
 
 async function filmedPage(browser: Browser, who: string): Promise<{ context: BrowserContext; page: Page }> {
@@ -56,6 +58,7 @@ test("a person's agent, named in their invite, is their primary agent when they 
   test.setTimeout(240_000);
   const a = await filmedPage(browser, "1-ann");
   const b = await filmedPage(browser, "2-bea");
+  const c = await filmedPage(browser, "3-cid");
   try {
     // Ann signs up on the auth page and claims the new server: she is its instance admin.
     await a.page.goto("/auth");
@@ -113,10 +116,50 @@ test("a person's agent, named in their invite, is their primary agent when they 
     expect(await ok(a.page, "GET", `/api/companies/${company.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: annAgent.id });
     await a.page.goto(`/${company.issuePrefix}/dashboard`);
     await expect(workspaceNav(a.page).getByRole("link", { name: "Ann's assistant" })).toBeVisible({ timeout: 45_000 });
+
+    // Cid's invite names his agent. He opens it and is told so; then Ann makes that agent her own, before he accepts.
+    const cidAgent = await hire("Cid's assistant");
+    const toCid = await ok<{ invitePath: string }>(a.page, "POST", `/api/companies/${company.id}/invites`, {
+      allowedJoinTypes: "human", humanRole: "operator", primaryAgentId: cidAgent.id,
+    });
+    await c.page.goto(toCid.invitePath);
+    await expect(c.page.getByTestId("invite-primary-agent")).toContainText("Cid's assistant becomes your main agent", { timeout: 45_000 });
+    const annId = (await ok<{ user: { id: string } }>(a.page, "GET", "/api/auth/get-session")).user.id;
+    await ok(a.page, "PUT", `/api/companies/${company.id}/primary-agents/${annId}`, { primaryAgentId: cidAgent.id });
+    await c.page.getByLabel("Name").fill(cid.name);
+    await c.page.getByLabel("Email").fill(cid.email);
+    await c.page.getByLabel("Password").fill(cid.password);
+    await c.page.getByRole("button", { name: "Create account and continue" }).click();
+    const accept = c.page.getByRole("button", { name: "Accept invite" });
+    await expect(accept).toBeVisible({ timeout: 45_000 });
+    const accepted = c.page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/accept"));
+    const refreshed = c.page.waitForResponse(async r =>
+      r.url().endsWith("/api/companies?scope=accessible") && r.ok() &&
+      (await r.json() as Array<{ id: string }>).some(row => row.id === company.id));
+    await accept.click();
+    expect((await accepted).status()).toBe(202);
+    await refreshed;
+    // The page stays even after the membership list refreshes. He goes on only when he chooses to.
+    await expect(c.page.getByTestId("invite-primary-agent-not-set")).toContainText("That agent is already another person's primary agent.");
+    await expect(c.page.getByRole("heading", { name: "You joined the organization" })).toBeVisible();
+    await c.page.getByRole("link", { name: "Open Paperclip" }).click();
+    await expect(c.page).not.toHaveURL(/\/invite\//, { timeout: 45_000 });
+    expect(await ok(c.page, "GET", `/api/companies/${company.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: null });
+
+    // Bea is already a member. Even an unused invite must not promise her another agent.
+    const next = await hire("Another assistant");
+    const unused = await ok<{ invitePath: string }>(a.page, "POST", `/api/companies/${company.id}/invites`, {
+      allowedJoinTypes: "human", humanRole: "operator", primaryAgentId: next.id,
+    });
+    await b.page.goto(unused.invitePath);
+    await expect(b.page.getByRole("heading", { name: "Already in this organization" })).toBeVisible({ timeout: 45_000 });
+    await expect(told).toHaveCount(0);
+    await expect(b.page.getByRole("button", { name: "Open organization" })).toBeVisible();
   } catch (error) {
     throw withoutTokens(error);
   } finally {
     await a.context.close();
     await b.context.close();
+    await c.context.close();
   }
 });
