@@ -156,7 +156,7 @@ export async function invalidateReassignedCrash(tx: Db, companyId: string, issue
 
 export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
   /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
-  sessionKept: boolean; requireSameSession?: true; savedPiCut?: true };
+  sessionKept: boolean; requireSameSession?: true; savedPiCut?: true; piCutDecisionId?: string };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
 export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string;
@@ -196,6 +196,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
     sessionKept: freshContinuationKeepsSession(record.evidence), ...(saved && { savedPiCut: true as const }),
+    ...(typeof record.evidence.piCutDecisionId === "string" && { piCutDecisionId: record.evidence.piCutDecisionId }),
     ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}) };
 }
 

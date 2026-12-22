@@ -22,7 +22,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { crashDecisionCurrent, crashSourceStillSaved, piCutDecisionPending, piCutWatchdog } from "../native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, crashSourceStillSaved, taskDecisionWait, piCutWatchdog } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
@@ -270,6 +270,7 @@ import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
 import type { issueTreeControlService } from "../issue-tree-control.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
+import { freshContinuationSupersededSql } from "../../agent-run-cancellation.js";
 import { classifyRunAttemptTrigger, type budgetService } from "../budgets.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import type { instanceSettingsService } from "../instance-settings.js";
@@ -2302,6 +2303,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
         return { ownsIssue, blocked: true };
       };
+      // Fork: leave a queued cut waiting if a decision arrived after admission.
+      if (issueId && context.piCutDecisionId && (!run.retryOfRunId ||
+          await taskDecisionWait(tx, run.companyId, issueId, run.retryOfRunId))) return declined("issue_waiting_for_response");
       if (issueId && savedDecision(run) && !await savedRunCurrent(tx, run, "claim")) {
         savedClaimRefused = true;
         return declined("saved_request_changed");
@@ -2329,7 +2333,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const [previous] = await tx.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
           issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
           errorCode: heartbeatRuns.errorCode,
-          supersededByFreshContinuation: sql<boolean>`${heartbeatRuns.resultJson} ? 'freshContinuationSupersededAt'`,
+          supersededByFreshContinuation: freshContinuationSupersededSql(),
           contextIssueId: sql<unknown>`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`,
         })
           .from(heartbeatRuns).where(and(
@@ -5862,7 +5866,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             if (cut) {
               if ((!keptCrash && action.evidence.piCutNoCheckpoint !== true) ||
-                  await piCutDecisionPending(tx as unknown as Db, issue.companyId, issue.id)) return { kind: "deferred" as const };
+                  await taskDecisionWait(tx as unknown as Db, issue.companyId, issue.id, sourceRunId)) return { kind: "deferred" as const };
               automaticCut = true;
               enrichedContextSnapshot.piCutDecisionId = action.evidence.piCutDecisionId;
             }
@@ -6017,12 +6021,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
           const pendingContinuation = maintenance && shouldCheckUndeliveredContinuation ? await readPending() : readyContinuation;
-          if (savedPiCut && (!pendingContinuation || await piCutDecisionPending(tx as unknown as Db, issue.companyId, issue.id)))
-            return { kind: "deferred" as const };
+          if (savedPiCut && !pendingContinuation) return { kind: "deferred" as const };
           // Run detail names one failed run. Never substitute another run's crash decision.
           const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
             opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;
           if (continuationToDeliver) {
+            // Fork: a Send can take the cut's pending delivery before the worker does.
+            // Keep the receipt behind the same decision, including after settlement.
+            if (continuationToDeliver.piCutDecisionId && !opts.failedRunId && !opts.taskRetryRequestId &&
+                enrichedContextSnapshot.forceFreshSession !== true) {
+              if (await taskDecisionWait(tx as unknown as Db, issue.companyId, issue.id, continuationToDeliver.sourceRunId)) {
+                if (executionWaitRequestId || !wakeCommentId) return { kind: "deferred" as const };
+                return deferBlockedExecution({ ...continuationHold(), recoveryActionId: continuationToDeliver.recoveryActionId });
+              }
+              enrichedContextSnapshot.piCutDecisionId = continuationToDeliver.piCutDecisionId;
+            }
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
             // Move Forward and run-detail Retry both request fresh implicitly. Never withdraw /new.
             if (continuationToDeliver.requireSameSession && (opts.taskRetryRequestId || opts.failedRunId) && !failedChatRetry

@@ -21,6 +21,8 @@ import { approvalService } from "../approvals.js";
 import { prepareIssueMonitorUpdate } from "../issue-monitors.js";
 import { wakeWaitersOfStalledIssues } from "../recovery/blocker-stall-wakeups.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { findNativeSessionResumeRun, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 
 describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
   beforeEach(() => { vi.stubEnv("PAPERCLIP_PI_CUT_CONTINUATION", "on"); });
@@ -113,9 +115,7 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\nedit\n");
     expect((await conversationOwedInputs(t.db, t.companyId, [t.issueId])).has(t.issueId)).toBe(false);
     expect(await readResult()).toEqual(original);
-    const { freshContinuationSupersededAt, ...rest } = await readRun();
-    expect(freshContinuationSupersededAt).toEqual(expect.any(String));
-    expect(rest).toEqual(prior);
+    expect(await readRun()).toEqual(prior);
   }, 120_000);
 
   realProcessIt.each(["unlinked", "writer changed", "rejected"] as const)("a second chat message waits for an approval: %s", async outcome => {
@@ -161,6 +161,83 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     expect(await t.db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, t.companyId),
       eq(issueComments.issueId, t.issueId), eq(issueComments.authorAgentId, t.agentId), eq(issueComments.createdByRunId, reply.id)))).toHaveLength(1);
     expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\nedit\n");
+  }, 120_000);
+
+  realProcessIt.each(["pending Send", "rejected automatic", "rejected Send", "rejected after resume"] as const)(
+    "an approval linked after settlement holds the cut chat: %s", async order => {
+      const t = await task("cut", "chat", undefined, "in_review");
+      t.edits.holdClaim = true;
+      await settleUnrecoverableExecutions(t.db, new Date());
+      const decisions = approvalService(t.db);
+      const links = issueApprovalService(t.db);
+      const link = async () => {
+        const approval = await decisions.create(t.companyId, { type: "request_board_approval", status: "pending",
+          requestedByAgentId: t.agentId, payload: { title: "Proceed?" } });
+        await links.link(t.issueId, approval!.id, { userId: t.owner });
+        if (order !== "pending Send") expect((await decisions.reject(approval!.id, t.owner)).applied).toBe(true);
+      };
+      if (order === "rejected after resume") t.edits.afterResume = link;
+      else await link();
+      if (order !== "rejected automatic") {
+        await issueService(t.db).addComment(t.issueId, "Check the green ledger.", { userId: t.owner },
+          { authorType: "user", clientRequestId: randomUUID() });
+        await deliverConversationComments(t.db, { companyId: t.companyId, id: t.issueId, conversationAgentId: t.agentId }, t.heartbeat.wakeup);
+      }
+      await pass(t);
+      await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+      t.edits.holdClaim = false;
+      await t.recover("ok");
+      expect((await links.listApprovalsForIssue(t.issueId)).map(a => a.status)).toEqual([order === "pending Send" ? "pending" : "rejected"]);
+      expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
+      if (order !== "rejected after resume") {
+        expect(await t.runs()).toHaveLength(2);
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      }
+      if (order === "pending Send" || order === "rejected Send") {
+        expect(await t.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, t.companyId), eq(agentWakeupRequests.agentId, t.agentId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution")))).toHaveLength(1);
+      }
+      if (order === "pending Send") {
+        const [approval] = await links.listApprovalsForIssue(t.issueId);
+        await links.unlink(t.issueId, approval!.id);
+        await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+        await exact(t);
+        expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\nedit\n");
+      }
+    }, 120_000);
+
+  realProcessIt.each(["old", "relinked"] as const)("a refusal before the cut: %s", async order => {
+    let approvalId: string;
+    const t = await task("cut", "chat", async ({ db, companyId, issueId, agentId, owner }) => {
+      const decisions = approvalService(db);
+      const approval = await decisions.create(companyId, { type: "request_board_approval", status: "pending",
+        requestedByAgentId: agentId, payload: { title: "Proceed?" } });
+      approvalId = approval!.id;
+      await issueApprovalService(db).link(issueId, approvalId, { userId: owner });
+      expect((await decisions.reject(approvalId, owner)).applied).toBe(true);
+    }, "in_review");
+    await t.settle();
+    if (order === "old") return exact(t);
+    const links = issueApprovalService(t.db);
+    await links.unlink(t.issueId, approvalId!);
+    await links.link(t.issueId, approvalId!, { userId: t.owner });
+    expect(await t.recover("ok")).toHaveLength(2);
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
+  }, 120_000);
+
+  realProcessIt("the settled cut fences a stale checkpoint claim but not its one delivered successor", async () => {
+    const t = await task("cut");
+    await t.settle();
+    const stale = randomUUID();
+    const source = await findNativeSessionResumeRun(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId,
+      normalizedSessionId: t.crashed.nativeSessionId!, currentRunId: stale, beforeCreatedAt: new Date() });
+    expect(source).toMatchObject({ id: t.crashed.id, supersededByFreshContinuation: true });
+    const execution = parseNativeExecutionInput(source!.runnerProfileJson.nativeExecutionInput);
+    expect(rebindNativeSessionCheckpoint({ previousRun: source!, currentExecution: {
+      ...execution, binding: { ...execution.binding, runId: stale },
+    } })).toBeNull();
+    await exact(t);
   }, 120_000);
 
   realProcessIt("a changed message is still owed on the retained chat", async () => {

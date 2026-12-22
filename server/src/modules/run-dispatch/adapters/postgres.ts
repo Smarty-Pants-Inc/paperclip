@@ -1948,7 +1948,8 @@ export function createPostgresRunDispatchAdapter(
         if (run.status !== input.expectedStatus || run.costAccountedAt || dispatchStopped(run) || !claim.handedOffAt
           || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
           return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
-        if (input.enforceContinuationOwnership && (automaticCrashResume(run.contextSnapshot ?? {}) || savedDecision(run))) {
+        // Fork: a cut can be carried by a new message, not just its automatic wake.
+        if (input.enforceContinuationOwnership && (automaticCrashResume(run.contextSnapshot ?? {}) || savedDecision(run) || run.contextSnapshot?.piCutDecisionId)) {
           const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
             eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId))));
           if (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx, run, "dispatch")) return { admitted: false as const, reason: "The task changed before Runner launch." };

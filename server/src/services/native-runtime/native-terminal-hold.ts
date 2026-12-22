@@ -1,9 +1,8 @@
 import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
-import { activityLog, agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { activityLog, agentTaskSessions, approvals, heartbeatRunEvents, heartbeatRuns, issueApprovals, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
-import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { readRunCancellation } from "../run-cancellation.js";
 import { hasRequestedStopMark } from "../explicit-native-continuation.js";
@@ -193,13 +192,23 @@ export function piCutWatchdog() {
     sql`${issueRecoveryActions.evidence}->>'piCutDecisionId' is not null`)!;
 }
 
-// A linked approval or interaction need not change the task's status version.
-export async function piCutDecisionPending(db: Db, companyId: string, issueId: string) {
-  if (await hasPendingLinkedApproval(db, companyId, issueId)) return true;
+// Fork: a linked decision need not change the task version. Recheck the same
+// waits under the task lock at settlement and when starting either carrier.
+// Only a cut also waits for a refusal linked or decided since that turn ended.
+export async function taskDecisionWait(db: Db, companyId: string, issueId: string, cutRunId?: string) {
+  const [approval] = await db.select({ status: approvals.status }).from(issueApprovals).innerJoin(approvals, and(
+    eq(approvals.companyId, companyId), eq(approvals.id, issueApprovals.approvalId)))
+    .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId),
+      or(inArray(approvals.status, ["pending", "revision_requested"]), cutRunId ? and(eq(approvals.status, "rejected"),
+        exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, cutRunId),
+          sql`greatest(${approvals.decidedAt}, ${issueApprovals.createdAt}) >= ${heartbeatRuns.finishedAt}`)))) : undefined)))
+    .limit(1);
+  if (approval) return approval.status === "rejected" ? "approval_rejected" : "approval_pending";
   const [pending] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
     eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
-  return Boolean(pending);
+  return pending ? "question_pending" : null;
 }
 
 // Fork: the chat publisher and the release writer require the same positive proof.

@@ -51,7 +51,7 @@ import {
 } from "../../../services/pre-provider-input-carry.js";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
-import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
+import { agentRunSupersededByFreshContinuation, freshContinuationSupersededSql } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
 import { pendingHeldReview } from "../../../services/held-github-review.js";
@@ -2103,6 +2103,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
               `,
         );
         const lockedIssueIds = Array.from(lockedRows, (row) => String(row.id));
+        // Fork: a cut's settlement is on the watchdog. Recheck after the task lock
+        // so a late release cannot recreate the hold or promote a stale claim.
+        const superseded = agentRunSupersededByFreshContinuation(run) || (run.status === "cancelled" && run.driverKind === "pi_rpc" &&
+          (await tx.select({ fenced: freshContinuationSupersededSql() }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, run.id))))[0]?.fenced);
 
         // A run the fresh-continuation fallback replaced is settled for good: its
         // finalization may stay terminal_failure (restart recovery ended it), and
@@ -2126,7 +2131,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const obsoleteStall = input.resumeStrandedQueue && await hasObsoleteStallReceipt(tx, run, contextIssueId);
         // So does a refused waiter that ended at its bound before any provider turn: it has no result to commit.
         const refusedWaiterEnd = input.resumeStrandedQueue && !obsoleteStall && await hasRefusedWaiterEndReceipt(tx, run, contextIssueId);
-        if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)
+        if (input.resumeStrandedQueue && run.runtimeMode === "native" && !superseded
           && !settledHoldRelease && !obsoleteStall && !refusedWaiterEnd) {
           const [finalized] = contextIssueId && run.nativeIssueId === contextIssueId
             ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
@@ -2140,7 +2145,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // continuation in a new isolated workspace (or an abandoned remote epoch)
         // reuses none of them, so they no longer hold the task's next turn; any
         // other replacement still waits for them.
-        const isolatedReplacement = agentRunSupersededByFreshContinuation(run)
+        const isolatedReplacement = superseded
           ? await freshContinuationIsolatesRun(tx, { companyId: input.companyId, runId: run.id }) : false;
         if (!isolatedReplacement && await nativeManualAdmissionHoldsExecution(tx, { companyId: input.companyId, runId: run.id })) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
@@ -2220,7 +2225,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           issueStatus: issueRow?.status ?? "",
           hasAssigneeUser: Boolean(issueRow?.assigneeUserId),
           assigneeAgentMatchesRunAgent: issueRow?.assigneeAgentId === run.agentId,
-          legacyExecutionNeedsReconciliation: evidence.kind === "complete" && !agentRunSupersededByFreshContinuation(run) &&
+          legacyExecutionNeedsReconciliation: evidence.kind === "complete" && !superseded &&
             await legacyExecutionNeedsReconciliationWithEvidence(tx as unknown as Db, evidence.run),
           // An operator stop never promotes old queued work by itself. The
           // next explicit wake adopts those messages atomically when it
@@ -2315,7 +2320,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         }
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
-        const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
+        const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !superseded
           && !settledHoldRelease && !obsoleteStall && !refusedWaiterEnd;
         const ownRetryId = holdBranch ? await ownRetryTheDrainPromotes(tx, deps, db, run, issueRow,
           Boolean(isolatedReplacement && isolatedReplacement.continuationPending)) : null;

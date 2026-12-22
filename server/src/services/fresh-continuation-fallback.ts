@@ -2,7 +2,7 @@ import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
+  agentTaskSessions, agentWakeupRequests, agents, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -35,7 +35,6 @@ import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
-import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
@@ -48,7 +47,7 @@ import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-ru
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
 import { failedAtRunnerStageUpload, pinKeptRestart } from "./native-runtime/kept-restart-source.fork.js";
 import { appliedPiCutDecision, crashDecisionCurrent, crashSourceStillSaved, isSystemHeldProviderCrash,
-  NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, piCutWatchdog } from "./native-runtime/native-terminal-hold.js";
+  NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, piCutWatchdog, taskDecisionWait } from "./native-runtime/native-terminal-hold.js";
 import { hasRequestedStopMark } from "./explicit-native-continuation.js";
 import { personStoppedRun } from "./native-runtime/native-status-retry-supersession.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode, isRecoveryRun }
@@ -428,17 +427,10 @@ function holdRunId(evidence: Record<string, unknown>): string | null {
 
 /** Task-level waits that belong to a person. Read under the task lock. */
 async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
-  run: typeof heartbeatRuns.$inferSelect }): Promise<string | null> {
+  run: typeof heartbeatRuns.$inferSelect; cut?: boolean }): Promise<string | null> {
   const { companyId, issue, run } = input;
-  const [approval] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
-    eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, companyId),
-  )).where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issue.id),
-    inArray(approvals.status, ["pending", "revision_requested"]))).limit(1);
-  if (approval) return "approval_pending";
-  const [question] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
-    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
-    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
-  if (question) return "question_pending";
+  const wait = await taskDecisionWait(tx, companyId, issue.id, input.cut ? run.id : undefined);
+  if (wait) return wait;
   const [agent] = await tx.select({ status: agents.status, lifecycleState: agents.lifecycleState }).from(agents)
     .where(and(eq(agents.companyId, companyId), eq(agents.id, run.agentId)));
   if (!agent || ["paused", "terminated", "pending_approval"].includes(agent.status) || agent.lifecycleState !== "ready")
@@ -991,15 +983,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         (!cut.evidence.crashSession || !await crashSourceStillSaved(tx, binding))) {
       return { kind: "person_owned", reason: "session_changed" };
     }
-    // Fork: declining a linked approval is not permission to dispatch the
-    // interrupted chat or the message saved while that decision was pending.
-    if (issue.conversationAgentId === run.agentId && issue.conversationUserId) {
-      const [refusal] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
-        eq(approvals.companyId, companyId), eq(approvals.id, issueApprovals.approvalId), eq(approvals.status, "rejected"),
-        sql`${approvals.decidedAt} >= ${run.finishedAt.toISOString()}::timestamptz`))
-        .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issue.id))).limit(1);
-      if (refusal) return { kind: "person_owned", reason: "approval_rejected" };
-    }
   }
   const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause || Boolean(cut) });
   if (personOwnedReason) return { kind: "person_owned", reason: personOwnedReason };
@@ -1010,7 +993,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (holds.some(hold => blocksExecution(hold) && isHumanGate(hold) && !hold.evidence.executionReconciliation)
     || holds.some(hold => hold.ownerUserId || hold.evidence.ownerGoneAttestation || hold.evidence.explicitUserContinuation))
     return { kind: "person_owned", reason: "operator_decision_recorded" };
-  const taskWait = await personOwnedTaskWait(tx, { companyId, issue, run });
+  const taskWait = await personOwnedTaskWait(tx, { companyId, issue, run, cut: Boolean(cut) });
   // A person's refused Git-state Retry still restores the last saved files while
   // the agent's question or an approval waits: restoring starts no turn and
   // leaves that wait for the person (R53).
@@ -1269,7 +1252,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   );
   // The replaced run loses its write authority: its agent may still be alive
   // in an unreachable sandbox, and only the continuation may act on the task.
-  await tx.update(heartbeatRuns).set({
+  // Fork: a committed Pi cut is already cancelled. Its watchdog above owns
+  // the supersession fence; leave the original result intact.
+  if (!cut) await tx.update(heartbeatRuns).set({
     // Fork: pin both release paths to the same receipt checked under the lock.
     resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ [FRESH_CONTINUATION_SUPERSEDED_KEY]: now.toISOString(),
       ...(review ? { supersedingReviewWakeId: review.id } : {}) })}::jsonb`,

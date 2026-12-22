@@ -3833,7 +3833,8 @@ export function heartbeatService(
       const admitReplacementRunnerLaunch = async () => {
         const admission = await runDispatch.admitReplacementRunnerLaunch({
           runId: run.id, companyId: run.companyId, expectedStatus: "running",
-          enforceContinuationOwnership: automaticCrash || Boolean(saved),
+          // Fork: an owner's Send may have taken over the cut before its worker.
+          enforceContinuationOwnership: automaticCrash || Boolean(saved || context.piCutDecisionId),
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
