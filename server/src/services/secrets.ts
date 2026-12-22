@@ -867,7 +867,8 @@ function deriveSecretNameFromExternalRef(externalRef: string) {
   return name.split("/").filter(Boolean).at(-1) ?? name;
 }
 
-function canonicalizeBinding(binding: EnvBinding): CanonicalEnvBinding {
+// Fork: exported for the comparison in scoped-environment-names.ts.
+export function canonicalizeBinding(binding: EnvBinding): CanonicalEnvBinding {
   if (typeof binding === "string") {
     return { type: "plain", value: binding };
   }
