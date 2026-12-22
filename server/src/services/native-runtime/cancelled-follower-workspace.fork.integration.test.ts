@@ -23,7 +23,7 @@ import type { StorageService } from "../../storage/types.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
-import { recordWorkspaceConfigFreshnessOperation } from "../heartbeat/workspaces.js";
+import { buildEffectiveRunWorkspaceConfigMetadata, recordWorkspaceConfigFreshnessOperation, resolveExecutionWorkspaceConfigFreshness } from "../heartbeat/workspaces.js";
 import { workspaceOperationService } from "../workspace-operations.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
@@ -198,12 +198,17 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
       executionWorkspaceId: reserved.id, phase: "remote_workspace_save", status: "running", startedAt: new Date() } as never);
     const recorder = workspaceOperationService(db).createRecorder({ companyId: ids.company, heartbeatRunId: runId,
       executionWorkspaceId: reserved.id, issueId: ids.issue });
-    if (options.configurationRow === "succeeded") await recordWorkspaceConfigFreshnessOperation({ recorder, runId,
-      hasExistingWorkspace: true, reuseRequested: true, workspaceReused: true, configSnapshotRefreshed: true,
-      previousWorkspaceId: reserved.id, activeWorkspaceId: reserved.id,
-      decision: { action: "refresh", shouldReuseExisting: true, shouldRefreshConfigSnapshot: true,
-        reasons: ["execution workspace configuration changed: environment"], changedCategories: ["environment"],
-        storedFingerprint: "before", inferredFingerprint: null, nextFingerprint: "after", storedFingerprintPresent: true } });
+    if (options.configurationRow === "succeeded") {
+      // The server's own decision about a changed environment. A remote workspace stays in use, also when it says "replace".
+      const settings = (environment: string) => buildEffectiveRunWorkspaceConfigMetadata({ mode: "isolated_workspace", projectId: null,
+        projectWorkspaceId: null, strategyType: "project_primary", workspaceStrategy: null, repoUrl: null, repoRef: null,
+        configSnapshot: null, environment, realization: null });
+      const decision = resolveExecutionWorkspaceConfigFreshness({ hasExistingWorkspace: true, existingWorkspaceMetadata: null,
+        inferredMetadata: settings("before"), nextMetadata: settings("after") });
+      expect(decision.changedCategories).toEqual(["environment"]);
+      await recordWorkspaceConfigFreshnessOperation({ recorder, runId, decision, hasExistingWorkspace: true, reuseRequested: true, workspaceReused: true,
+        configSnapshotRefreshed: decision.shouldRefreshConfigSnapshot, previousWorkspaceId: reserved.id, activeWorkspaceId: reserved.id });
+    }
     // A controller that stopped while it recorded the row leaves it running.
     if (options.configurationRow === "running") await db.insert(workspaceOperations).values({ companyId: ids.company, heartbeatRunId: runId,
       executionWorkspaceId: reserved.id, phase: "workspace_config_freshness", status: "running", startedAt: new Date() });
