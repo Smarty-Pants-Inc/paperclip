@@ -43,8 +43,10 @@ export async function personRetryCheckpoint(db: Db, binding: Binding, lostBefore
   } else if (receipt.reason !== "retry_failed_run" || receipt.retryOf !== sourceId) return;
 
   const proof = await untouchedWriter(db, { companyId, agentId, issueId, sourceId, runId });
+  // The proof lists every loss back to the writer, newest first. They
+  // need not be linked by a retry receipt: two independent starts can fail.
   return proof ? { writerId: proof.writerId, writerDigest: proof.writerDigest, writerEventsDigest: proof.writerEventsDigest,
-    digest: nativeSha256({ binding, receipt, proof }) } : undefined;
+    firstLossId: proof.uploads.at(-1), digest: nativeSha256({ binding, receipt, proof }) } : undefined;
 }
 
 /** A Retry interrupted before selection still has the old-worker reset.
