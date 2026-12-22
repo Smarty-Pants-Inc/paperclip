@@ -56,6 +56,8 @@ export interface HeartbeatTaskContextInput {
     trustPreset: Pick<TrustPresetResolution, "kind">;
     experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean };
   };
+  /** Fork: the start's own table, when its caller opened one (keepMaskedTexts). */
+  providerExcerpts?: ProviderExcerpts;
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
     getPinnedSkillTestContext: RunPreparation["getPinnedSkillTestContext"];
@@ -156,7 +158,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Fork: the native continuation read state and the parked-input opening are written to the run's own context.
   delete context.nativeContinuationReadState;
   let parkedWithheld: string[] = [];
-  const providerExcerpts: ProviderExcerpts = new WeakMap();
+  const providerExcerpts: ProviderExcerpts = input.providerExcerpts ?? new WeakMap();
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
       summaryPromise,

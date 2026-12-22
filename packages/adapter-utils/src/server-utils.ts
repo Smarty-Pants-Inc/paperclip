@@ -2829,6 +2829,9 @@ function renderPaperclipWakePromptBody(
       ? normalized.comments.filter((comment) => comment.id && comment.body.trim() && continuation.messages.some((message) =>
         message.id === comment.id && !message.deleted && message.body.trim() === comment.body.trim()))
       : [];
+    // Fork: put only previously read requests first. A stable sort keeps
+    // the person's chosen queue order within each group.
+    wakeCommentsInHistory.sort((a, b) => Number(b.readByEarlierTurn) - Number(a.readByEarlierTurn));
     const shownAbove = new Set<string>();
     for (const [index, comment] of wakeCommentsInHistory.entries()) {
       if (!comment.id) continue;

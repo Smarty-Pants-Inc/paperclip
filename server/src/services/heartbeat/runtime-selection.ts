@@ -36,6 +36,7 @@ import {
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
+import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -775,7 +776,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         }) : Promise.resolve(null),
         // An exact crash resume requires the task's current pointer. Reset Sessions
         // removes that authority even though retryOfRunId still names a checkpoint.
-        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true
+        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true && context.preTurnRetrySession == null
           ? measureRunPhase("runtime_selection.resume", () => db
               .select({
                 id: heartbeatRuns.id,
@@ -853,6 +854,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
             }));
+      // Fork: the stock selector must independently find the pinned writer.
+      // A late turn on the failed follower cannot promote its staged copy.
+      const retry = parseObject(persistedRunnerProfile.personRetryCheckpoint);
+      if (retry.digest && previousNativeRun && (previousNativeRun.id !== retry.writerId ||
+        nativeSha256(previousNativeRun.runnerProfileJson.sessionCheckpoint) !== retry.writerDigest ||
+        nativeSha256(await checkpointEvents(db, agent.companyId, [previousNativeRun.id])) !== retry.writerEventsDigest)) {
+        return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId: null, previousNativeRun: null };
+      }
       return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun };
     };
     const executionMode =
@@ -1014,6 +1023,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const requestedNativeSessionId =
       run.nativeSessionId ?? resumableTaskSessionId;
     // The wake requests an exact resume; the committed watchdog delivery authorizes it.
+    const keepPreTurnSession = context.preTurnRetrySession != null;
     const crash = context.requireSameSession === true
       ? await readKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id }) : undefined;
     if (portable) pluginTaskDescription = portable.description;
@@ -1084,7 +1094,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           executionTargetKind: executionTarget?.kind ?? "local",
           codeModeEnabled: input.config.codeModeEnabled === true,
           lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
-          requireSameSession: crash !== undefined, keptPiCrash: crash,
+          requireSameSession: keepPreTurnSession || crash !== undefined, keptPiCrash: crash,
         });
       }
       if (nativeExecution.provider.kind === "claude_managed") {
@@ -1266,10 +1276,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 configuredSecretGuidance(input.config.configuredSecretNames ?? []),
               ].filter(Boolean).join("\n\n");
             const assignment = [taskMarkdownText, ownSections].filter(Boolean).join("\n\n");
+            // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
+            // Fork: masked once for this prompt. It holds the task's whole history.
+            const maskedWake = maskForProvider(context.paperclipWake);
+            const maskedContinuation = parseObject(parseObject(maskedWake).executionContinuation);
             const assignmentDigest = nativeAssignmentDigest({ brief: nativeReviewRequest ? null : context.paperclipTaskBriefSha256,
-              sections: ownSections, wakeIssue: parseObject(maskForProvider(context.paperclipWake)).issue,
-              wakeDecisions: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).humanResponses,
-              wakeOutcomes: parseObject(parseObject(maskForProvider(context.paperclipWake)).executionContinuation).interactionOutcomes });
+              sections: ownSections, wakeIssue: parseObject(maskedWake).issue,
+              wakeDecisions: maskedContinuation.humanResponses, wakeOutcomes: maskedContinuation.interactionOutcomes });
             const built = buildNativeExecutionInput({
               onDeliveredContinuationMessages: (prompt, delivered, bootstrap) => deliveredContinuationByPrompt.set(prompt, { delivered, bootstrap }),
               onOpeningHumanResponses: (prompt, responses) => openingResponsesByPrompt.set(prompt, responses),
@@ -1278,9 +1291,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               runId: run.id,
               issue: { ...(nativeReviewRequest ? { ...issueRef, title: `Review: ${issueRef.title}`, description: nativeReviewRequest } : issueRef), conversationAgentId: issueContext?.conversationAgentId },
               taskPrompt: assignment,
+              // Fork: a failed provider terminal can only be rebound with the accepted-transport pin.
+              resumeAcceptedTurn: resumedSession && previousNativeRun?.errorCode === "native_provider_terminal_failed",
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(maskForProvider(context.paperclipTaskCommunicationGuidance)),
-              // The wake as the workspace preparation last left it (it can restore the continuation into it), masked.
-              wakePayload: maskForProvider(context.paperclipWake),
+              wakePayload: maskedWake,
               turnContext: context.paperclipTurnContext,
               githubInstructionSkillKeys: runScopedMentionedSkillKeys,
               resumedSession,
@@ -1374,7 +1388,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
       // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
       // never answered by archiving the session and opening a replacement.
-      const keptSessionBlockerContinuation = context.forceFreshSession !== true
+      const keptSessionBlockerContinuation = keepPreTurnSession || context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
           || context.livenessContinuationReason === "native_agent_blocker_continuation"
           // Fork: the Pi driver's tool-call cap continuation keeps its task session too (native-tool-call-limit.ts).
@@ -1512,7 +1526,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
     // Ours: the run's record keeps the continuation's masked projection, with its revision evidence (withheld-answers.ts).
     const storedContinuation = await storedContinuationProjection(db, context.executionContinuation,
-      { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
+      { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, providerExcerpts });
     let ownershipHeld = false;
     const selectNative = () => measureRunTransaction(db, "runtime_selection", async (tx) => {
       ownershipHeld = false;
@@ -1602,7 +1616,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             runtimeMode: "native",
             // Full renders save their bounded projection; delta renders keep
             // the full baseline of messages already held by the same session.
-            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: storedContinuation })}::jsonb` } : {}),
+            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
+              executionContinuation: storedContinuation,
+              // Fork: retire the compatibility reset only together with an
+              // actual rebound checkpoint. A lost Retry can then be retried.
+              ...(nativeResumeCheckpoint && previousNativeRun && taskResumeSessionId === persistedNativeSessionId &&
+                parseObject(lockedProfile.personRetryCheckpoint).writerId === previousNativeRun.id
+                ? { forceFreshSession: false } : {}),
+            })}::jsonb` } : {}),
             legacyProcessSettlement: null,
             controllerBootId: null,
             controllerLeaseExpiresAt: null,

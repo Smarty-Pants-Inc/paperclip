@@ -48,6 +48,7 @@ import {
   type ThreadDetailView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
@@ -998,6 +999,7 @@ export function headlessChannelsSchemasRoutes(
         return;
       }
 
+      if (b.visibility === "private") assertNewPrivateRootAllowed("task");
       let labelPatch: Record<string, string> | undefined;
       if (b.labels !== undefined || b.kvLabels !== undefined) {
         labelPatch = validateWritableKvLabelsOrThrow({
@@ -1115,6 +1117,10 @@ export function headlessChannelsSchemasRoutes(
       const committedEvents: BoardEventView[] = [];
 
       const updatedView = await db.transaction(async (tx) => {
+        // A move must read its project under the same lock as an ordinary edit.
+        if (nextProjectId && newPrivateRootsDisabled()) {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${targetIssue.companyId}`}, 0))`);
+        }
         const [locked] = await tx
           .select()
           .from(issues)
