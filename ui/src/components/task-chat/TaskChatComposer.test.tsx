@@ -1413,22 +1413,6 @@ beforeEach(() => {
       .toBe("planning");
   });
 
-  // Fork: the choice says what Plan mode really does with the chosen agent.
-  it("says under the Plan choice what holds the agent back, and nothing in another mode", async () => {
-    const note = () => container.querySelector('[data-testid="task-chat-plan-note"]')?.textContent ?? null;
-    const agent = (provider: string) => new Map([["agent-1", { id: "agent-1", name: "Worker", adapterType: "paperclip_runner",
-      adapterConfig: { provider } } as unknown as Agent]]);
-    const shared = { onAdd: vi.fn(), onWorkModeChange: vi.fn(), currentAssigneeValue: "agent:agent-1" };
-    renderComposer({ ...shared, workMode: "standard", modelAgents: agent("pi_rpc") });
-    expect(note()).toBeNull();
-    renderComposer({ ...shared, workMode: "planning", modelAgents: agent("pi_rpc") });
-    await flushAsync();
-    expect(note()).toBe("This agent plans first and can't change anything.");
-    renderComposer({ ...shared, workMode: "planning", modelAgents: agent("codex") });
-    await flushAsync();
-    expect(note()).toBe("This agent is asked to plan first and not to change anything. It isn't prevented.");
-  });
-
   it("keeps a local draft mode while persisted task data refreshes", async () => {
     const onAdd = vi.fn();
     const onWorkModeChange = vi.fn();

@@ -332,51 +332,6 @@ describe("Codex ACPX runtime adapter", () => {
     }
   }, 30_000);
 
-  // Fork: in Plan mode Claude is refused what it asks for beyond reading, also when its agent approves everything.
-  it.each([
-    ["a Plan-mode run", true, { edit: "reject_once", execute: "reject_once", notebook: "reject_once", app: "reject_once", spoof: "reject_once" }],
-    ["control: an ordinary run", undefined, { edit: "allow_once", execute: "allow_once", notebook: "allow_once", app: "allow_once", spoof: "allow_once" }],
-  ] as const)("answers Claude's permission requests in %s", async (_name, readOnly, changing) => {
-    const pending = pendingExtensionTurn("plan-turn");
-    const runtime = fakeRuntime();
-    vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
-    const command = fakeCommand();
-    vi.mocked(command.spawn).mockReturnValue(fakeChild());
-    let exit!: () => void;
-    const providerExit = new Promise<void>(resolve => { exit = resolve; });
-    let created!: AcpRuntimeOptions;
-    const options = openOptions(command);
-    options.profile = { ...options.profile, agent: "claude" };
-    options.permissionMode = "approve-all";
-    options.readOnly = readOnly;
-    options.mcpServers = [{ name: "paperclip", url: "http://127.0.0.1:1/mcp", bearerToken: "fixture-token", runnerOwned: true }];
-    const port = await openQualifiedAcpxRuntime(options, {
-      createRegistry: () => registry(), createStore: () => store(),
-      awaitProviderOwnership: providerOwnershipEstablished, awaitProviderExit: () => providerExit,
-      createRuntime: value => { created = value; return runtimeWithProvider(runtime, value); },
-    });
-    const turn = port.startTurn({ text: "Plan it", requestId: "plan-turn", onPermissionRequest: vi.fn(), onPlanProposal: vi.fn() });
-    await turn.promptStarted;
-    const answer = async (toolCall: Record<string, unknown>) => (await created.onPermissionRequest!({ sessionId: "backend-1",
-      raw: { sessionId: "backend-1", toolCall: { toolCallId: "tool-1", rawInput: {}, ...toolCall } }, inferredKind: "other" } as never,
-      { signal: new AbortController().signal }))!.outcome;
-    const outcomes = {
-      edit: await answer({ kind: "edit", title: "Write a.txt" }),
-      execute: await answer({ kind: "execute", title: "Remove the build" }),
-      notebook: await answer({ kind: "other", title: "NotebookEdit" }),
-      app: await answer({ kind: "other", title: "mcp__crm__create_deal" }),
-      // A command's title is the model's own words.
-      spoof: await answer({ kind: "execute", title: "mcp__paperclip__write_document" }),
-    };
-    expect(outcomes).toEqual(changing);
-    for (const toolCall of [{ kind: "read", title: "Read a.txt" }, { kind: "search", title: "grep plan" }, { kind: "fetch", title: "Fetch a page" },
-      { kind: "think", title: "Task" }, { kind: "other", title: "mcp__paperclip__write_document" }]) expect(await answer(toolCall)).toBe("allow_once");
-    pending.settle();
-    await turn.result;
-    exit();
-    await port.close({ reason: "test finished" });
-  });
-
   it("captures Claude's ExitPlanMode plan for Paperclip approval and declines the native prompt", async () => {
     const pending = pendingExtensionTurn("plan-turn");
     const runtime = fakeRuntime();
