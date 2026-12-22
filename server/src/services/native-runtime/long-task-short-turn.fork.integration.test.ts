@@ -25,6 +25,7 @@ type Run = typeof heartbeatRuns.$inferSelect;
 type Shown = { id: string; authorType: string; body: string; bodyTruncated?: boolean; note?: string };
 /** One turn as the provider received it. */
 type Turn = { thread: string; compact: boolean; text: string; messages: Shown[] };
+type Sent = { comment: { id: string }; turn: Turn };
 
 const json = (value: unknown) => (value ?? {}) as Record<string, any>;
 /** What a turn says beside a message it carries whole after an earlier one showed it cut. */
@@ -306,6 +307,63 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
   }, 300_000);
 
+  /** Ten messages of a person of 13 KB each: more than a long opening has room for. */
+  async function tenNotes(t: Awaited<ReturnType<typeof task>>) {
+    const notes = [];
+    for (let index = 0; index < 10; index += 1) notes.push(await t.say(`Note ${index}: ${"n".repeat(13_000)} END OF NOTE ${index}`));
+    return notes;
+  }
+
+  // Nothing came before the first opening, so no turn tells which messages are new. A person's messages that no agent has
+  // written after are. The next turn, which no message starts, carries the ones that the opening left out.
+  realProcessIt.each(["codex", "pi_rpc"] as const)("owes a person's messages that the very first opening left out (%s)", async provider => {
+    const t = await task({ provider, history: 6 });
+    const notes = await tenNotes(t);
+    const first = await t.send("Please check all ten.");
+    expect(first.turn.compact).toBe(false);
+    const missed = notes.filter((_note, index) => !first.turn.text.includes(`END OF NOTE ${index}`));
+    expect(missed.length, "messages the first opening left out").toBeGreaterThan(1);
+    await wakeWithoutMessage(t);
+    const second = (await t.turns()).at(-1)!;
+    expect(second).toMatchObject({ compact: true, thread: first.turn.thread });
+    // Not the old history, which the agent has answered: that stays left out and counted.
+    expect(second.messages).toEqual(missed.map(({ id, body }) => expect.objectContaining({ id, body })));
+    const third = await t.send("Which are missing?");
+    expect(t.ids(third.turn)).toEqual([third.comment.id]);
+  }, 300_000);
+
+  realProcessIt("owes a person's messages that the first opening of a new conversation left out", async () => {
+    const t = await task();
+    const first = await t.send("Please check April.");
+    const notes = await tenNotes(t);
+    const second = await t.send("Please check all ten.", { context: { forceFreshSession: true } });
+    expect(second.turn.thread).not.toBe(first.turn.thread);
+    expect(second.turn.compact).toBe(false);
+    const missed = notes.filter((_note, index) => !second.turn.text.includes(`END OF NOTE ${index}`));
+    expect(missed.length, "messages the opening left out").toBeGreaterThan(1);
+    const third = await t.send("Which are missing?");
+    expect(third.turn).toMatchObject({ compact: true, thread: second.turn.thread });
+    expect(said(third.turn)).toEqual([...missed, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    const fourth = await t.send("And May.");
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+  }, 300_000);
+
+  // No agent ever wrote on this task. More than a short turn can hold is not owed: the long form would come at every wake.
+  realProcessIt("does not return to the long form on a task whose long history is all a person's", async () => {
+    const t = await task();
+    await t.db.update(issueComments).set({ authorType: "user", authorAgentId: null, authorUserId: t.avery }).where(eq(issueComments.issueId, t.issueId));
+    const sent: Sent[] = [];
+    for (const body of ["Please check April.", "And May.", "And June."]) sent.push(await t.send(body));
+    expect(sent.map(({ turn }) => turn.compact)).toEqual([false, true, true]);
+    // The newest of those that the opening left out, without a gap.
+    const missed = t.old.filter((_id, index) => !sent[0]!.turn.text.includes(`Entry ${index}: `));
+    const came = t.ids(sent[1]!.turn).slice(0, -1);
+    process.stderr.write(`[a person's history] left out ${missed.length}, followed ${came.length}, in ${Buffer.byteLength(sent[1]!.turn.text)} bytes\n`);
+    expect(came.length).toBeGreaterThan(50);
+    expect(came).toEqual(missed.slice(-came.length));
+    expect(t.ids(sent[2]!.turn)).toEqual([sent[2]!.comment.id]);
+  }, 300_000);
+
   realProcessIt("cuts one message that is over the short turn's limit, with its id and the call that reads it", async () => {
     const t = await task();
     await t.send("Please check April.");
@@ -346,6 +404,46 @@ child.on('exit', code => process.exit(code ?? 0));
     // Each of the two that comes whole now is older than messages the conversation has.
     expect([second, third, fourth].map(({ turn }) => notes(turn.messages)))
       .toEqual([[], [[big[0]!.id, SHORTENED_BEFORE_LATER], [big[1]!.id, SHORTENED_BEFORE_LATER]], []]);
+  }, 300_000);
+
+  // Not one of them fits whole beside the others' long cuts. Each turn still carries at least one whole, also when every
+  // wake brings a long message of its own.
+  realProcessIt.each([[11, 100_000, 10], [3, 230_000, 10], [2, 239_000, 10], [3, 230_000, 18_000]] as const)(
+    "sends each of %i messages of %i characters whole, as its turns say (wakes of %i)", async (count, size, wakeSize) => {
+      const t = await task();
+      await t.send("Please check April.");
+      const big: Array<typeof issueComments.$inferSelect> = [];
+      for (let index = 0; index < count; index += 1) {
+        big.push(await t.say(`Table ${index}: ${"t".repeat(size - 40)} END OF TABLE ${index}`, index % 2 ? t.avery : t.blake));
+      }
+      const waiting = new Set(big.map(({ id }) => id)), left: number[] = [];
+      while (waiting.size) {
+        const { turn, comment } = await t.send(`Next: ${"w".repeat(wakeSize)}`);
+        expect(turn.compact).toBe(true);
+        expect(t.ids(turn), "every one that waits, in the order of writing").toEqual([...big.filter(({ id }) => waiting.has(id)), comment].map(({ id }) => id));
+        for (const message of turn.messages) if (!message.bodyTruncated) {
+          expect(message.body).toBe([...big, comment].find(({ id }) => id === message.id)!.body);
+          waiting.delete(message.id);
+        }
+        expect(/(\d+) earlier messages? (?:is|are) shortened here/.exec(turn.text)?.[1] ?? "0", "what the turn says").toBe(String(waiting.size));
+        expect(waiting.size, `whole in turn ${left.length + 1}`).toBeLessThan(left.at(-1) ?? count);
+        left.push(waiting.size);
+      }
+      process.stderr.write(`[${count} x ${size}, wakes of ${wakeSize}] still to come after each turn: ${left.join(", ")}\n`);
+      const last = await t.send("Anything missing?");
+      expect(t.ids(last.turn)).toEqual([last.comment.id]);
+    }, 300_000);
+
+  // Another agent's message is shown once and never follows: the room for a person's long one is not taken from it.
+  realProcessIt("does not cut another agent's message to make room for the ones that follow whole", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const note = await t.say(`Rates: ${"r".repeat(15_000)} END OF RATES`, t.helper);
+    const big = [await t.say(`Table 0: ${"t".repeat(239_000)}`), await t.say(`Table 1: ${"t".repeat(239_000)}`)];
+    const sent: Sent[] = [];
+    for (const body of ["And May.", "And June.", "And July.", "And August."]) sent.push(await t.send(body));
+    const whole = sent.map(({ turn }) => turn.messages.filter(message => !message.bodyTruncated).map(({ id }) => id));
+    expect(whole).toEqual([[note.id], [big[1]!.id], [big[0]!.id], []].map((ids, index) => [...ids, sent[index]!.comment.id]));
   }, 300_000);
 
   // The third message, which wakes the agent, corrects the second. The three are over the limit together.
@@ -505,14 +603,19 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(said(fourth.turn)).toEqual([long.comment, fourth.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
   }, 300_000);
 
-  /** Ten messages of a person, too long for one long opening, that a turn no message started then carries whole. */
-  async function notesBeforeTurn(t: Awaited<ReturnType<typeof task>>) {
-    const notes = [];
-    for (let index = 0; index < 10; index += 1) notes.push(await t.say(`Note ${index}: ${"n".repeat(12_000)} END OF NOTE ${index}`));
+  /** The task's own next wake: no message starts this turn. */
+  async function wakeWithoutMessage(t: Awaited<ReturnType<typeof task>>) {
     await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
       requestedByActorType: "system", payload: { issueId: t.issueId },
       contextSnapshot: { issueId: t.issueId, taskId: t.issueId, source: "issue.continuation", wakeReason: "issue_continuation_needed" } });
     await t.drain();
+  }
+
+  /** Ten messages of a person, too long for one long opening, that a turn no message started then carries whole. */
+  async function notesBeforeTurn(t: Awaited<ReturnType<typeof task>>) {
+    const notes = [];
+    for (let index = 0; index < 10; index += 1) notes.push(await t.say(`Note ${index}: ${"n".repeat(12_000)} END OF NOTE ${index}`));
+    await wakeWithoutMessage(t);
     return notes;
   }
   const wholeIn = (turns: Turn[], notes: Array<{ id: string }>) =>

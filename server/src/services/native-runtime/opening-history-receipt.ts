@@ -26,7 +26,7 @@ export type OpeningHistory = {
   /** Carried cut, also when it is owed. A person's message is sent again while it is that person's newest. */
   cut: Revisions;
   /** Not told, though left out or cut: a message the run was woken for, and a person's message that no earlier turn
-   * told the conversation of. The next turn carries it. */
+   * told the conversation of or that no agent has written after. The next turn carries it. */
   owed: Revisions;
 };
 /** One entry for each form the runner may submit: the resumed turn's, and the bootstrap a failed resume falls back to. */
@@ -42,6 +42,13 @@ export const isPersonMessage = (message: Pick<Message, "authorType" | "createdBy
 /** The messages this turn must not only name: those the run was woken for, and a person's messages the conversation was never told of. */
 const mustTellIds = (continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">) =>
   new Set([...(continuation.originCommentIds ?? []), ...(continuation.resumeDelta?.owedMessageIds ?? [])]);
+
+/** A person's messages since the last one of an agent or a run. The task's whole history has no other sign of what is
+ * new when no earlier turn told the conversation anything: at the first opening, and in a new thread. */
+function unansweredMessages(history: readonly Message[]) {
+  const lastAnswer = history.findLastIndex(message => message.authorType !== "system" && !isPersonMessage(message));
+  return history.slice(lastAnswer + 1).filter(message => isPersonMessage(message) && !message.deleted);
+}
 
 /** The messages that go whole in a later turn when an opening carries them cut. */
 export function messagesOwedWhole(continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">) {
@@ -59,11 +66,16 @@ export function openingHistory(input: {
   continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">;
   /** Whether a short turn could carry this message whole. */
   fitsShortTurn: (message: Message) => boolean;
+  /** The newest of these messages that short turns can bring whole. Owing more would bring the long form back at every wake. */
+  newestInShortTurn: (messages: Message[]) => Message[];
 }): OpeningHistory | null {
   const shown = new Map(input.shown.map(message => [message.id, message]));
   const mustTell = mustTellIds(input.continuation), owedWhole = messagesOwedWhole(input.continuation);
   const cut: Revisions = {}, owed: Revisions = {};
   let leftOut = 0;
+  if (input.of === "snapshot") {
+    for (const { id } of input.newestInShortTurn(unansweredMessages(input.source).filter(message => !shown.has(message.id)))) mustTell.add(id);
+  }
   for (const message of input.source) {
     const carried = shown.get(message.id);
     if (!carried) {

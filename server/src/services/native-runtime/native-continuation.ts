@@ -33,17 +33,38 @@ function cutMessage(message: DeltaMessage, maxChars: number, issueId: string): D
     JSON.stringify({ id: issueId, commentId: message.id })}, before you act on it.]\n${message.body.slice(head - maxChars)}` };
 }
 
+/** Fork: a long message is cut to this many characters, and to the second number when that leaves no room. */
+const DELTA_CUT_MAX_CHARS = [CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, 2_000] as const;
+
+/** Fork: the newest of these messages that short turns can bring whole, one after the other: one turn shows them all cut
+ * beside any of them whole, and half of it stays free for what is written until then. */
+export function newestInShortTurn(messages: DeltaMessage[]): DeltaMessage[] {
+  let cuts = 0, largest = 0;
+  const tooOld = messages.findLastIndex((message) => {
+    cuts += commandBytes(JSON.stringify(cutMessage(message, DELTA_CUT_MAX_CHARS[1], "")));
+    if (fitsShortTurn(message)) largest = Math.max(largest, commandBytes(JSON.stringify(message)));
+    return cuts > NATIVE_CONTINUATION_PROMPT_MAX_BYTES / 2 || cuts + largest > NATIVE_CONTINUATION_PROMPT_MAX_BYTES - 4_000;
+  });
+  return messages.slice(tooOld + 1);
+}
+
 /**
  * Fork: the new messages of a kept conversation when they are over the short turn's limit. Every one stays in the turn:
  * in the order of writing: the wake's own and then the newest go whole while there is room, the others are cut. The turn
- * says how many of those follow whole in a later one. Null when even that is too large.
+ * says how many of those follow whole in a later one. When the long cuts leave no room for any that waited before this
+ * wake, the short cuts make room, so that the turns come to an end. Null when even that is too large.
  */
 function boundDeltaMessages(messages: DeltaMessage[], input: { issueId: string; wakeCommentIds: ReadonlySet<string>;
   followsWhole: (message: DeltaMessage) => boolean; render: (messages: DeltaMessage[], shortened: number) => string }): string | null {
-  for (const maxChars of [CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, 2_000]) {
-    const bounded = messages.map((message) => cutMessage(message, maxChars, input.issueId));
+  const follows = messages.map(input.followsWhole);
+  let best: { messages: DeltaMessage[]; shortened: number } | null = null;
+  for (const maxChars of DELTA_CUT_MAX_CHARS) {
+    // The short cuts that make room are for the messages that follow whole: any other is shown only now.
+    const bounded = messages.map((message, index) =>
+      cutMessage(message, best && !follows[index] ? DELTA_CUT_MAX_CHARS[0] : maxChars, input.issueId));
     let room = NATIVE_CONTINUATION_PROMPT_MAX_BYTES - commandBytes(input.render(bounded, messages.length));
     if (room < 0) continue;
+    const cut = messages.flatMap((message, index) => follows[index] && bounded[index] !== message ? [index] : []);
     const newestFirst = messages.map((_message, index) => index).reverse();
     for (const index of [...newestFirst.filter((at) => input.wakeCommentIds.has(messages[at]!.id)),
       ...newestFirst.filter((at) => !input.wakeCommentIds.has(messages[at]!.id))]) {
@@ -52,9 +73,12 @@ function boundDeltaMessages(messages: DeltaMessage[], input: { issueId: string; 
       bounded[index] = messages[index]!;
       room -= extra;
     }
-    return input.render(bounded, messages.filter((message, index) => bounded[index] !== message && input.followsWhole(message)).length);
+    const isWhole = (index: number) => bounded[index] === messages[index];
+    const shortened = cut.filter((index) => !isWhole(index)).length;
+    if (!best || shortened < best.shortened) best = { messages: bounded, shortened };
+    if (!shortened || cut.some((index) => isWhole(index) && !input.wakeCommentIds.has(messages[index]!.id))) break;
   }
-  return null;
+  return best && input.render(best.messages, best.shortened);
 }
 
 /** Wakes whose event is the wake itself, taken by a kept session as a compact turn framed by the wake's reason. */

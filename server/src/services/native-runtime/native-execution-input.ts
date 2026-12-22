@@ -1,7 +1,7 @@
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
-import { buildNativeContinuationPrompt, fitsShortTurn } from "./native-continuation.js";
+import { buildNativeContinuationPrompt, fitsShortTurn, newestInShortTurn } from "./native-continuation.js";
 import { openingHistory, openingHistoryReceipt, type OpeningHistory, type OpeningHistoryReceipt } from "./opening-history-receipt.js";
 import { nativeSha256 } from "./canonical.js";
 import type {
@@ -477,7 +477,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     const historyOf = (of: OpeningHistory["of"], shown: ExecutionContinuationEnvelope["messages"] | undefined, noted: number) => {
       const messages = of === "snapshot" ? source?.messages : source?.resumeDelta?.messages;
       return source && Array.isArray(messages) && Array.isArray(shown)
-        ? openingHistory({ of, source: messages, shown, noted, continuation: source, fitsShortTurn }) : null;
+        ? openingHistory({ of, source: messages, shown, noted, continuation: source, fitsShortTurn, newestInShortTurn }) : null;
     };
     const boundedHistory = (of: OpeningHistory["of"], bounded: ExecutionContinuationEnvelope | null) =>
       historyOf(of, bounded?.messages, bounded?.coverage?.omitted?.messages ?? 0);
