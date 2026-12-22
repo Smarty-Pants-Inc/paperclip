@@ -21,7 +21,7 @@ import { startLoopbackObjectStore } from "../__tests__/helpers/loopback-object-s
 import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
 
 const BUCKET = "run-log-closed-whole";
-type Refusal = { method: string; matches: (key: string) => boolean; once: boolean; met: () => void; until?: Promise<void> };
+type Refusal = { method: string; matches: (key: string) => boolean; once: boolean; met: () => void; until?: Promise<void>; missing?: boolean };
 
 /** Passes every request on to the object store, except the ones that a test wants refused, or held for a while. */
 async function startDoor(target: string) {
@@ -35,8 +35,9 @@ async function startDoor(target: string) {
     } else if (refusal) {
       if (refusal.once) refusals.delete(refusal);
       req.resume().once("end", () => {
-        res.writeHead(403, { "content-type": "application/xml" });
-        res.end("<Error><Code>AccessDenied</Code></Error>");
+        res.writeHead(refusal.missing ? 404 : 403, { "content-type": "application/xml" });
+        res.end(refusal.missing ? "<Error><Code>NoSuchKey</Code></Error>" :
+          "<Error><Code>AccessDenied</Code><Message>provider_detail_marker</Message></Error>");
         refusal.met();
       });
       return;
@@ -50,12 +51,12 @@ async function startDoor(target: string) {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   return {
     endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-    refuse(refusal: Pick<Refusal, "method" | "matches"> & { once?: boolean }) {
-      let met!: () => void;
+    refuse(refusal: Pick<Refusal, "method" | "matches" | "missing"> & { once?: boolean }) {
+      let met!: () => void, count = 0;
       const reached = new Promise<void>(resolve => { met = resolve; });
-      const entry = { once: false, ...refusal, met };
+      const entry = { once: false, ...refusal, met() { count++; met(); } };
       refusals.add(entry);
-      return { reached, lift: () => { refusals.delete(entry); } };
+      return { reached, get count() { return count; }, lift: () => { refusals.delete(entry); } };
     },
     /** The next such request arrives at the store only after `release`. */
     hold(request: Pick<Refusal, "method" | "matches">) {
@@ -81,25 +82,34 @@ const environment = {
 const companyId = randomUUID(), agentId = randomUUID(), person = randomUUID();
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
-let api: ChildProcess;
-let apiUrl: string, cookie: string;
+const off = { PAPERCLIP_REPAIR_CLOSED_RUN_LOGS: "false" };
+const readers: ChildProcess[] = [];
+let reader: { apiUrl: string; cookie: string }, otherReader: typeof reader;
+
+async function startReader(userId: string, env: Record<string, string>) {
+  await db.insert(authUsers).values({ id: userId, name: "Reader", email: `${userId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+  await db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+  const api = startProcess("../__tests__/fixtures/run-log-reader-api.fork.ts", { RUN_LOG_API_DATABASE_URL: database.connectionString, ...env });
+  readers.push(api);
+  const { apiUrl } = await answer(api) as { apiUrl: string };
+  api.send({ signIn: userId });
+  const { cookie } = await answer(api) as { cookie: string };
+  return { apiUrl, cookie };
+}
 
 beforeAll(async () => {
   database = await startEmbeddedPostgresTestDatabase("run-log-closed-whole-");
   db = createDb(database.connectionString);
   await db.insert(companies).values({ id: companyId, name: "Logs", issuePrefix: "LOG" });
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner" });
-  await db.insert(authUsers).values({ id: person, name: "Reader", email: `${person}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
-  await db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
-  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person, status: "active", membershipRole: "owner" });
-  api = startProcess("../__tests__/fixtures/run-log-reader-api.fork.ts", { RUN_LOG_API_DATABASE_URL: database.connectionString });
-  ({ apiUrl } = await answer(api) as { apiUrl: string });
-  api.send({ signIn: person });
-  ({ cookie } = await answer(api) as { cookie: string });
+  reader = await startReader(person, {});
+  otherReader = await startReader(randomUUID(), off);
 }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
 afterAll(async () => {
-  if (api?.exitCode === null) {
+  for (const api of readers) {
+    if (api.exitCode !== null || api.signalCode !== null) continue;
     const exited = once(api, "exit");
     api.send("close");
     await exited;
@@ -112,9 +122,9 @@ afterAll(async () => {
 });
 
 /** One of the server's processes, from its TypeScript source. */
-function startProcess(file: string, env: Record<string, string>) {
+function startProcess(file: string, env: Record<string, string>, capture = false) {
   return fork(fileURLToPath(new URL(file, import.meta.url)), { execArgv: ["--import", import.meta.resolve("tsx")],
-    stdio: ["ignore", "ignore", "inherit", "ipc"], env: { ...process.env, ...environment, LOG_LEVEL: "fatal", ...env } });
+    stdio: ["ignore", capture ? "pipe" : "ignore", "inherit", "ipc"], env: { ...process.env, ...environment, LOG_LEVEL: "fatal", ...env } });
 }
 async function answer(child: ChildProcess): Promise<unknown> {
   const ended = new AbortController();
@@ -142,10 +152,13 @@ async function startRun() {
   const binding = { companyId, runId, issueId, agentId, sessionId: randomUUID(), sourceInstanceId: randomUUID(),
     controlPlaneSourceInstanceId: randomUUID(), completionContractId: randomUUID(), completionContractSha256: "fixture" };
   let sent = 0;
-  async function controller({ takeover = false, exportsEvents = true } = {}) {
+  async function controller({ takeover = false, exportsEvents = true, capture = false, env = {} } = {}) {
     const child = startProcess("../__tests__/fixtures/run-log-end-controller.fork.ts", {
-      RUN_LOG_CONTROLLER: JSON.stringify({ databaseUrl: database.connectionString, runId, binding, takeover, exportsEvents }) });
-    const exited = once(child, "exit");
+      ...env, ...(capture ? { NODE_ENV: "production", PAPERCLIP_LOG_LEVEL: "warn" } : {}),
+      RUN_LOG_CONTROLLER: JSON.stringify({ databaseUrl: database.connectionString, runId, binding, takeover, exportsEvents }) }, capture);
+    let output = "";
+    child.stdout?.setEncoding("utf8").on("data", chunk => { output += chunk; });
+    const exited = Promise.all([once(child, "exit"), child.stdout && once(child.stdout, "end")]);
     onTestFinished(async () => { child.kill("SIGKILL"); await exited; });
     await answer(child);
     let commands = 0;
@@ -157,6 +170,7 @@ async function startRun() {
       if (reply.error) throw new Error(reply.error);
     };
     return {
+      get output() { return output; },
       emit: async (shape: Shape) => {
         sent++;
         await tell({ do: "event", event: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceInstanceId: binding.sourceInstanceId,
@@ -197,7 +211,7 @@ const warnings = async (runId: string) => (await db.select({ level: heartbeatRun
   .where(eq(heartbeatRunEvents.runId, runId))).filter(({ level }) => level === "warn").map(({ payload }) => payload?.reason);
 
 /** The run's row, and its log as a person reads it, through the server's own route. */
-async function ended(runId: string) {
+async function ended(runId: string, { apiUrl, cookie } = reader) {
   let content = "", offset: number | undefined = 0;
   while (offset !== undefined) {
     const response: Response = await fetch(`${apiUrl}/api/heartbeat-runs/${runId}/log?offset=${offset}&limitBytes=1000000`,
@@ -329,8 +343,7 @@ it("completes a log that was closed short, by adding the missing events at its e
   await second.end();
   const short = await endOf(run.runId);
   expect(objects.publications(run.runId).at(-1)).toMatchObject({ end: short.logBytes, closed: true });
-  const rows = () => db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.runId)).orderBy(heartbeatRunEvents.seq);
-  const rowsBefore = await rows();
+  const rowsBefore = await runEvents(run.runId);
 
   // Two pages open at once: both get the whole log, and no event is in it twice.
   const [log, other] = await Promise.all([ended(run.runId), ended(run.runId)]);
@@ -338,7 +351,7 @@ it("completes a log that was closed short, by adding the missing events at its e
   expect(other.content).toBe(log.content);
   expect(log.bytes).toBeGreaterThan(short.logBytes!);
   expect(createHash("sha256").update(Buffer.from(log.content).subarray(0, short.logBytes!)).digest("hex")).toBe(short.logSha256);
-  expect(await rows()).toEqual(rowsBefore);
+  expect((await runEvents(run.runId)).filter(row => row.payload?.reason !== "native_log_reopened")).toEqual(rowsBefore);
   expect(await endOf(run.runId)).toEqual({ status: "succeeded", logBytes: log.bytes, logSha256: null });
 }, 120_000);
 
@@ -350,12 +363,143 @@ it("completes a short log also when its reader leaves", async () => {
   await second.end();
   const { logBytes } = await endOf(run.runId);
   const adding = door.hold({ method: "PUT", matches: run.isSegment });
-  const reader = new AbortController();
-  const read = fetch(`${apiUrl}/api/heartbeat-runs/${run.runId}/log?offset=0&limitBytes=1000000`, { headers: { cookie, origin: apiUrl }, signal: reader.signal });
+  const abort = new AbortController();
+  const { apiUrl, cookie } = reader;
+  const read = fetch(`${apiUrl}/api/heartbeat-runs/${run.runId}/log?offset=0&limitBytes=1000000`, { headers: { cookie, origin: apiUrl }, signal: abort.signal });
   await adding.reached;
-  reader.abort();
+  abort.abort();
   await expect(read).rejects.toThrow();
   adding.release();
   await objects.published(run.runId, ({ end, closed }) => closed && end > logBytes!);
   expect((await ended(run.runId)).events).toEqual(all(run.sent));
+}, 120_000);
+
+async function closedRun() {
+  const run = await startRun();
+  const controller = await run.controller();
+  await controller.emit(text("before close"));
+  await controller.end("finish", true);
+  const closed = await endOf(run.runId);
+  expect(closed.logSha256).toBeTruthy();
+  return { ...run, controller, closed };
+}
+
+const runEvents = (runId: string) => db.select().from(heartbeatRunEvents)
+  .where(eq(heartbeatRunEvents.runId, runId)).orderBy(heartbeatRunEvents.seq);
+const reopenings = async (runId: string) => (await runEvents(runId)).filter(row => row.payload?.reason === "native_log_reopened");
+
+it("keeps a good digest when the store reports a missing head once", async () => {
+  const { runId, closed } = await closedRun();
+  const writes = objects.writes(runId);
+  const missing = door.refuse({ method: "GET", matches: key => key.includes(`/${runId}/head.json`), once: true, missing: true });
+  const log = await ended(runId);
+  expect(missing.count).toBe(1);
+  expect(log.sha256).toBe(closed.logSha256);
+  expect(log.row).toEqual(closed);
+  expect(objects.writes(runId)).toBe(writes);
+  expect(await reopenings(runId)).toEqual([]);
+}, 120_000);
+
+it("finds the first late event after completing a diagnostic-only log", async () => {
+  const run = await startRun();
+  const controller = await run.controller();
+  await controller.line("[paperclip-runner] diagnostic only\n");
+  await objects.published(run.runId, ({ end }) => end > 0);
+  // Losing the digest read leaves the size unknown. The first page completes the log with no native events.
+  const denied = door.refuse({ method: "GET", matches: run.isSegment, once: true });
+  await controller.end("finish", true);
+  expect(denied.count).toBe(1);
+  expect((await endOf(run.runId)).logBytes).toBeNull();
+  const first = await ended(run.runId);
+  expect(first.events).toEqual([]);
+  expect(first.row.logBytes).toBe(first.bytes);
+  await controller.emit(text("first source row"));
+  expect((await ended(run.runId)).events).toEqual([1]);
+  expect((await ended(run.runId)).events).toEqual([1]);
+}, 120_000);
+
+it("uses only a fixed failure code in the completion warning", async () => {
+  const run = await startRun();
+  await run.firstControllerDies([text("before")]);
+  const denied = door.refuse({ method: "GET", matches: run.isSegment });
+  const second = await run.controller({ takeover: true, capture: true });
+  await denied.reached;
+  await second.emit(text("after"));
+  await second.end();
+  denied.lift();
+  expect(await warnings(run.runId)).toContain("native_log_short_at_run_end");
+  const warning = second.output.split("\n").find(line => line.includes("the log lacks committed events"));
+  expect(warning).toContain('"failure":"native_run_log_export_failed"');
+  expect(second.output).not.toContain("provider_detail_marker");
+}, 120_000);
+
+it.each(["head", "segment"])("backs off across page reads and processes when the store refuses a %s write", async kind => {
+  const { runId, controller, isSegment } = await closedRun();
+  await controller.emit(text("missing"));
+  const denied = door.refuse({ method: "PUT", matches: kind === "head" ? key => key.includes(`/${runId}/head.json`) : isSegment });
+  try {
+    const prefix = await ended(runId);
+    expect(prefix.events).toEqual([1]);
+    expect(prefix.row.logBytes).toBeNull();
+    const attempts = denied.count, writes = objects.writes(runId);
+    expect(attempts).toBeGreaterThan(0);
+    for (const page of [reader, otherReader, reader]) expect((await ended(runId, page)).content).toBe(prefix.content);
+    expect(denied.count).toBe(attempts);
+    expect(objects.writes(runId)).toBe(writes);
+  } finally { denied.lift(); }
+}, 120_000);
+
+it("records the old seal and both cursors just once when two readers reopen the same log", async () => {
+  const { runId, controller, closed, isSegment } = await closedRun();
+  await controller.emit(text("after close"));
+  const before = await runEvents(runId);
+  const [first, last] = before.filter(row => row.sourceEventId !== null);
+  const adding = door.hold({ method: "PUT", matches: isSegment });
+  const pages = Promise.all([ended(runId), ended(runId)]);
+  await adding.reached;
+  const open = await endOf(runId);
+  const receipts = await reopenings(runId);
+  adding.release();
+  const [log, other] = await pages;
+  expect(open).toMatchObject({ logBytes: null, logSha256: null });
+  expect(receipts).toMatchObject([{
+    companyId, runId, agentId, eventType: "lifecycle", stream: "system", sourceEventId: null,
+    payload: { oldLogBytes: closed.logBytes, oldLogSha256: closed.logSha256, lastLoggedSeq: first!.seq, newestSourceSeq: last!.seq },
+  }]);
+  expect(log.events).toEqual([1, 2]);
+  expect(other.content).toBe(log.content);
+  const writes = objects.writes(runId);
+  expect((await ended(runId)).content).toBe(log.content);
+  expect(objects.writes(runId)).toBe(writes);
+  expect(await runEvents(runId)).toEqual([...before, ...receipts]);
+}, 120_000);
+
+it("can disable closed-log comparison without disabling completion or open-log recovery", async () => {
+  const run = await startRun();
+  await run.firstControllerDies([text("before")]);
+  const denied = door.refuse({ method: "GET", matches: run.isSegment, once: true });
+  const second = await run.controller({ takeover: true, env: off });
+  await denied.reached;
+  await second.emit(text("before end"));
+  await second.end("finish", true);
+  const closed = await endOf(run.runId);
+  await second.emit(text("late"));
+  const writes = objects.writes(run.runId);
+  const prefix = await ended(run.runId, otherReader);
+  expect(prefix.events).toEqual([1, 2]);
+  expect(closed).toEqual(whole("succeeded", prefix));
+  expect(objects.writes(run.runId)).toBe(writes);
+  expect(await reopenings(run.runId)).toEqual([]);
+  expect((await ended(run.runId)).events).toEqual([1, 2, 3]);
+
+  const open = await startRun();
+  const writer = await open.controller({ env: off });
+  await writer.emit(text("open"));
+  await objects.published(open.runId, ({ end }) => end > 0);
+  door.refuse({ method: "GET", matches: open.isSegment, once: true });
+  await writer.end();
+  expect((await endOf(open.runId)).logBytes).toBeNull();
+  const recovered = await ended(open.runId, otherReader);
+  expect(recovered.events).toEqual([1]);
+  expect(recovered.row.logBytes).toBe(recovered.bytes);
 }, 120_000);

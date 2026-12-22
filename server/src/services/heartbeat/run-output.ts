@@ -265,10 +265,10 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       throw new Error("Run log backend is not supported");
     const previousStore = run.logStore ?? undefined;
     const spanOptIn = process.env.PAPERCLIP_RUN_LOG_SPANS_IN_S3 === "true";
-    const reportRecordingFailure = async (err?: unknown) => {
+    const reportRecordingFailure = async () => {
       if (recordingFailureReported) return;
       recordingFailureReported = true;
-      logger.warn({ err, runId }, "Run log persistence is incomplete: a run log write failed");
+      logger.warn({ failure: "object_log_persistence_failed", runId }, "Run log persistence is incomplete: a run log write failed");
       await appendRunEvent(currentRun, {
         eventType: "lifecycle",
         stream: "system",
@@ -312,8 +312,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           }
         }
         if (publishFailure) logger.warn({ ...publishFailure, runId }, "Committed run span live publication failed");
-      } catch (err) {
-        await reportRecordingFailure(err);
+      } catch {
+        await reportRecordingFailure();
       }
     };
     let writer!: RunLogHandle;
@@ -485,7 +485,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         // remote checkpoint line, on that run without reopening its log or masking other write failures.
         if (!(err instanceof Error && err.message === "Object run log writer is closed" && stream === "stderr" &&
           /^\[paperclip-runner\] (?:transport mode=(?:provider_ingress state=[a-z_]+|(?:provider_ingress|plugin_task) dial_refused)\b|remote checkpoint\b)/.test(redacted))) {
-          return reportRecordingFailure(err);
+          return reportRecordingFailure();
         }
         const message = compactRunLogChunk(redactCurrentUserText(redacted, currentUserRedactionOptions)).trimEnd();
         logger.info({ runId, diagnostic: message }, "Retained runner transport diagnostic");
@@ -557,11 +557,10 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           }, NATIVE_LOG_COMPLETION_MS);
         })]);
         return true;
-      } catch (err) {
+      } catch {
         completing.catch(() => undefined);
-        // Only a code: the text of a database or storage error can hold row contents or a signed address.
-        const failure = err instanceof Error && /^[a-z][a-z0-9_]*$/.test(err.message) ? err.message : "native_run_log_export_failed";
-        logger.warn({ failure, runId },
+        // Provider text is not safe even when it looks like a code.
+        logger.warn({ failure: "native_run_log_export_failed", runId },
           "Run log persistence is incomplete: the log lacks committed events at the run's end and stays open");
         await appendRunEvent(currentRun, {
           eventType: "lifecycle",
@@ -660,8 +659,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           if (!runLogStore.enqueue) throw new Error("run_span_enqueue_unavailable");
           const { committed } = await runLogStore.enqueue(writer, { ...envelope, spanEvents, preservesSourceCoverage: true });
           void committed.catch(reportRecordingFailure);
-        } catch (err) {
-          void reportRecordingFailure(err);
+        } catch {
+          void reportRecordingFailure();
         }
         spanEvents = [];
         bytes = envelopeBytes;

@@ -186,17 +186,27 @@ says so. The next read of the log completes it.
 An event can still commit while the log closes, or after it. An earlier release could
 also close a log that lacked everything since a controller change. So a read that
 reaches the end of a closed native log compares the source cursor in the log's head
-with the run's newest exportable row. If the log is behind, the run's row gives up the
-size and digest, and the same recovery adds the missing events at the end. Stored
-bytes and event rows never change. The new size is recorded without a digest.
+with the run's newest exportable row. Only a closed head at the recorded size with
+an earlier cursor can reopen the log. A missing or mismatched head leaves the size
+and digest intact. The transaction that clears them records the old seal and the
+comparison in a lifecycle event. Recovery adds the missing events at the end and
+records the new size without a digest. No stored byte or existing event row changes.
+Before any event rows are removed, every log must have been compared with its rows.
+
+Closed-log comparison is on by default. To stop it without a new build, set
+`PAPERCLIP_REPAIR_CLOSED_RUN_LOGS=false` on each API process and restart it.
+This does not disable open-log recovery, live export retries or the comparison at
+run end.
 
 A read waits at most eight seconds for its log to be completed, because a run page
 gives up after 15. The work goes on for up to two minutes, also when the reader has
 left, and the next read has its result. A browser that already holds the end of an
-ended run's log asks again only after a reload. A process serves a log as it is for
-ten minutes after it found that the log does not match its rows or is too large to
-compare, and for one minute when another process has taken the log over. An
-`interrupted` run is not completed.
+ended run's log asks again only after a reload. After a failed write, readers serve
+the published prefix for 30 seconds. The pause doubles on further failures up to
+600 seconds. Unproven coverage, corrupt source rows and timeouts pause repair for
+600 seconds; a writer conflict pauses it for 60. The pause travels with the open
+log across processes. A successful close never delays comparison of a late event,
+even when the log contained only diagnostics. An `interrupted` run is not completed.
 
 To repair a known short log, read its last page through
 `GET /api/heartbeat-runs/{id}/log`, and read it again after two minutes if it is large.
@@ -220,9 +230,10 @@ reads and one final metadata update, with no new per-record SQL on the normal
 contiguous output path. Raw optional capture can still be incomplete after a crash.
 Credential-update, retained-cleanup, and trace-reprojection records have separate
 source namespaces and do not enter this log export. Corrupt canonical records
-fail integrity validation. Shared on-demand repair has a 30-second lifetime;
-cancellation removes a waiting reader and aborts storage work when no readers
-remain. It preserves already published cursors so a later request can resume.
+fail integrity validation. A repair started by feedback or a comment lookup has a
+30-second lifetime. Cancellation aborts that work only if no readers remain. A log
+page keeps the repair alive even after its reader leaves. Published cursors survive
+so a later request can resume.
 Live export and recovery both redact the existing agent identity and known run
 secrets before publication. Recovery reads existing identity material without
 provisioning a key. If best-effort repair loses ownership or fails, ordinary log
