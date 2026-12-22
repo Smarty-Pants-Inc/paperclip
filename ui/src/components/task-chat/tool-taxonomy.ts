@@ -156,18 +156,17 @@ export function humanizeToolName(name: string | undefined | null): string {
   return sentenceCase(identifierWords(mcp?.name ?? raw));
 }
 
-/** "app_google_sheets_get_values_v0123456789ab" (the runner's name for an assigned app tool) → "google_sheets_get_values". */
-export function assignedToolTitle(name: string): string {
-  const title = /^app_(?:mcp_)?(.+?)(?:_v?[0-9a-f]{12})?$/.exec(name.replace(/^mcp__paperclip__/, ""))?.[1];
-  return title ?? name;
+/**
+ * Ours. The words in the runner's name for an assigned app tool, which ends in one or two digests:
+ * "app_calendar_list_events_0123456789ab_v0123456789ab" → "calendar_list_events". Undefined for any other name.
+ */
+function assignedToolTitle(name: string): string | undefined {
+  return /^app_(?:mcp_)?(.+?)(?:_v?[0-9a-f]{12})+$/.exec(name)?.[1];
 }
 
-/**
- * A subject a person can read in one line. Raw arguments ("ref: v1.27Ob…, limit: 5"), what was masked in them and the
- * runner's own folders say nothing about the work: the row then keeps its words alone ("Read a saved result").
- */
+/** A subject a person can read: one with a masked value or a folder of the runner's own says nothing about the work. */
 export function readableSubject(subject: string | undefined): string | undefined {
-  return subject && !/^[a-z_]\w*: |\*\*\*REDACTED\*\*\*|\.paperclip-runtime\//.test(subject) ? subject : undefined;
+  return subject && !/\*\*\*REDACTED\*\*\*|\[REDACTED\]|\.paperclip-runtime\//.test(subject) ? subject : undefined;
 }
 
 /** Humanized MCP tool segment for both mcp__server__tool and mcp.server.tool. */
@@ -270,28 +269,29 @@ const EXACT_ACTIONS: Record<string, ExactAction> = {
   comment_on_approval: { action: "post", running: "Commenting on an approval", completed: "Commented on an approval" },
   schedule_wake: { action: "create", running: "Scheduling a wake-up", completed: "Scheduled a wake-up", family: "wait" },
   generic_api_request: { action: "request", running: "Calling the Paperclip API", completed: "Called the Paperclip API" },
-  // Ours: the runner's own tools that had no words yet.
+  // Ours: the runner's own tools that had no words yet. None of them reads or edits a file of the work, so a finished
+  // group counts them as tools ("other"), not as files read or edited.
   call_api: { action: "request", running: "Calling the Paperclip API", completed: "Called the Paperclip API", family: "other" },
-  search_api: { action: "search", running: "Searching the Paperclip API", completed: "Searched the Paperclip API" },
-  save_api_response: { action: "create", running: "Saving a file", completed: "Saved a file" },
-  read_tool_result: { action: "read", running: "Reading a saved result", completed: "Read a saved result" },
-  paperclip_search_assigned_tools: { action: "search", running: "Searching for a tool", completed: "Searched for a tool", group: group("tool_search", "tool search", "tool searches") },
-  paperclip_call_assigned_tool: { action: "other", running: "Using a connected tool", completed: "Used a connected tool" },
-  connections_search: { action: "search", running: "Searching for a connection", completed: "Searched for a connection" },
-  connection_request: { action: "request", running: "Asking for a connection", completed: "Asked for a connection" },
-  comment_on_task: { action: "post", running: "Commenting on a task", completed: "Commented on a task" },
-  send_chat_message: { action: "post", running: "Sending a message", completed: "Sent a message" },
-  search_traces: { action: "search", running: "Searching past sessions", completed: "Searched past sessions" },
-  load_skill: { action: "read", running: "Loading a skill", completed: "Loaded a skill" },
+  search_api: { action: "search", running: "Searching the Paperclip API", completed: "Searched the Paperclip API", family: "other" },
+  save_api_response: { action: "create", running: "Saving a file", completed: "Saved a file", family: "other" },
+  read_tool_result: { action: "read", running: "Reading a saved result", completed: "Read a saved result", family: "other" },
+  paperclip_search_assigned_tools: { action: "search", running: "Searching for a tool", completed: "Searched for a tool", family: "other", group: group("tool_search", "tool search", "tool searches") },
+  paperclip_call_assigned_tool: { action: "other", running: "Using a connected tool", completed: "Used a connected tool", family: "other" },
+  connections_search: { action: "search", running: "Searching for a connection", completed: "Searched for a connection", family: "other" },
+  connection_request: { action: "request", running: "Asking for a connection", completed: "Asked for a connection", family: "other" },
+  comment_on_task: { action: "post", running: "Commenting on a task", completed: "Commented on a task", family: "other" },
+  send_chat_message: { action: "post", running: "Sending a message", completed: "Sent a message", family: "other" },
+  search_traces: { action: "search", running: "Searching past sessions", completed: "Searched past sessions", family: "other" },
+  load_skill: { action: "read", running: "Loading a skill", completed: "Loaded a skill", family: "other" },
   hire_agent: { action: "create", running: "Hiring an agent", completed: "Hired an agent", family: "agent" },
-  reassign_task: { action: "update", running: "Reassigning a task", completed: "Reassigned a task" },
-  prepare_repository: { action: "read", running: "Preparing a repository", completed: "Prepared a repository" },
-  propose_pull_request: { action: "create", running: "Proposing a pull request", completed: "Proposed a pull request" },
-  download_artifact: { action: "read", running: "Downloading a file", completed: "Downloaded a file" },
-  attach_record_file: { action: "create", running: "Attaching a file", completed: "Attached a file" },
-  select_workspace: { action: "open", running: "Choosing a workspace", completed: "Chose a workspace", family: "read" },
-  submit_complaint: { action: "post", running: "Sending a complaint", completed: "Sent a complaint" },
-  submit_suggestion: { action: "post", running: "Sending a suggestion", completed: "Sent a suggestion" },
+  reassign_task: { action: "update", running: "Reassigning a task", completed: "Reassigned a task", family: "other" },
+  prepare_repository: { action: "read", running: "Preparing a repository", completed: "Prepared a repository", family: "other" },
+  propose_pull_request: { action: "create", running: "Proposing a pull request", completed: "Proposed a pull request", family: "other" },
+  download_artifact: { action: "read", running: "Downloading a file", completed: "Downloaded a file", family: "other" },
+  attach_record_file: { action: "create", running: "Attaching a file", completed: "Attached a file", family: "other" },
+  select_workspace: { action: "open", running: "Choosing a workspace", completed: "Chose a workspace", family: "other" },
+  submit_complaint: { action: "post", running: "Sending a complaint", completed: "Sent a complaint", family: "other" },
+  submit_suggestion: { action: "post", running: "Sending a suggestion", completed: "Sent a suggestion", family: "other" },
 };
 
 const ACTION_PREFIXES: Record<Action, readonly string[]> = {
@@ -435,10 +435,12 @@ export function toolActivityPresentation(input: ToolActivityPresentationInput): 
   const semanticName = (parsedMcp?.name ?? rawName).trim();
   const words = identifierWords(semanticName);
   const key = normalizedKey(semanticName);
+  // Ours: an app's tool keeps the app's own words. It is never one of our tools, whatever it is called ("send_message").
+  const appTitle = assignedToolTitle(semanticName);
   const exact = EXACT_ACTIONS[key];
   const operationAction = OPERATION_ACTIONS[(input.operation ?? "").trim().toLowerCase()];
   const inferred = inferredAction(words);
-  const action = exact?.action ?? operationAction ?? inferred ?? "other";
+  const action = exact?.action ?? (appTitle ? "other" : operationAction ?? inferred ?? "other");
   const confidence: ToolClassificationConfidence = exact
     ? "exact"
     : operationAction
@@ -448,7 +450,7 @@ export function toolActivityPresentation(input: ToolActivityPresentationInput): 
         : isGenericToolName(semanticName)
           ? "unnamed"
           : "fallback";
-  const displayName = isGenericToolName(semanticName) ? "Unnamed tool" : humanizeToolName(semanticName);
+  const displayName = isGenericToolName(semanticName) ? "Unnamed tool" : humanizeToolName(appTitle ?? semanticName);
   const identifierLikeName = /^[A-Za-z][A-Za-z0-9_.:-]*$/.test(semanticName);
   const objectWords = inferred && identifierLikeName && words.length > 1 ? words.slice(1) : [];
   const object = objectWords.length ? sentenceCase(objectWords).replace(/^./, (letter) => letter.toLowerCase()) : undefined;
