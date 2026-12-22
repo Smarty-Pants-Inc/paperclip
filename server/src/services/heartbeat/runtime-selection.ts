@@ -1,6 +1,6 @@
 import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
-import { isNativeSessionId, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import { isNativeSessionId, piLiveAppComparison, savedAssignedAppDigest, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -1371,9 +1371,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const savedExecution = parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput) as unknown as NativeExecutionInput;
       if (toolRefreshOnResume && !vetoPiPromptComposition && taskResumeSessionId && taskResumeSessionId === requestedNativeSessionId &&
           nativeRuntimeResolution.profile.backend === "pi_rpc" && liveAppContext(nativeRuntimeContext) &&
-          "runtimeContext" in savedExecution && savedExecution.runtimeContext?.prompt?.revision === "paperclip-execution.v8" &&
-          savedExecution.runtimeContext.mcp?.assignmentSetId?.startsWith("sha256:")) {
-        piLegacyMcpDigest = savedExecution.runtimeContext.mcp.digest;
+          "runtimeContext" in savedExecution) {
+        piLegacyMcpDigest = savedAssignedAppDigest(savedExecution.runtimeContext);
       }
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         piLegacyMcpDigest, vetoPiPromptComposition,

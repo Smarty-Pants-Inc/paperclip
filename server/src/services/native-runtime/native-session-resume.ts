@@ -1217,6 +1217,15 @@ export function piConnectionNoticeMoved(
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
+// Fork: the releases that saved a Pi run with its assigned tool set. The last of them already wrote prompt v9.
+const ASSIGNED_APP_PROMPTS: ReadonlySet<string> = new Set(["paperclip-execution.v8", "paperclip-execution.v9"]);
+
+/** The assigned tool set that a saved Pi context names, when it was written before live discovery. */
+export function savedAssignedAppDigest(saved: NativeRuntimeContextSnapshot | undefined): string | undefined {
+  return saved?.prompt && ASSIGNED_APP_PROMPTS.has(saved.prompt.revision) && saved.mcp?.assignmentSetId?.startsWith("sha256:")
+    ? saved.mcp.digest : undefined;
+}
+
 // Fork: verify the selected legacy assignment and its owner. Only the comparison
 // copy gets the live contract; no old tool declarations are carried forward.
 export function piLiveAppComparison(previous: NativeExecutionInput, current: NativeExecutionInput,
@@ -1229,7 +1238,7 @@ export function piLiveAppComparison(previous: NativeExecutionInput, current: Nat
       previous.session.normalizedSessionId !== current.session.normalizedSessionId ||
       !("runtimeContext" in previous && "runtimeContext" in current)) return previous;
   const saved = previous.runtimeContext, next = current.runtimeContext;
-  if (saved.prompt.revision !== "paperclip-execution.v8" || saved.mcp.assignmentSetId !== `sha256:${digest}` ||
+  if (!ASSIGNED_APP_PROMPTS.has(saved.prompt.revision) || saved.mcp.assignmentSetId !== `sha256:${digest}` ||
       saved.mcp.digest !== digest || (saved.mcp.bindingId !== null && saved.mcp.bindingId !== `native-mcp:${previous.binding.runId}`) ||
       !liveAppContext(next) || next.mcp.bindingId !== null || next.mcp.digest !== createHash("sha256").update(LIVE_APP_CONTRACT).digest("hex")) return previous;
   const projected = { ...saved, mcp: next.mcp };

@@ -7,7 +7,7 @@ import { agents, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { createRemoteMcpToolFixture, createToolGatewayDbHarness, describeToolGatewayEmbeddedPostgres } from "./helpers/tool-gateway-service-harness.js";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { buildNativeRuntimeContext, resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
-import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
+import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint, savedAssignedAppDigest } from "../services/native-runtime/native-session-resume.js";
 import { matchesRemoteWarmExecution } from "../services/native-runtime/native-session-executor.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { canonicalNativeRuntimeContextDigest, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, describeRunnerdNativeSessionBackend, type NativeRuntimeContextSnapshot } from "../vendor/paperclip-runner/index.js";
@@ -70,7 +70,7 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       const next = execution(runId, options.to ?? current, options.pi ?? true);
       // Selection binds the comparison to the saved assignment, not the next run's grants.
       const authority = { toolRefreshOnResume: options.refresh ?? refresh,
-        piLegacyMcpDigest: (options.from ?? prior).prompt.revision === "paperclip-execution.v8" ? prior.mcp.digest : undefined };
+        piLegacyMcpDigest: savedAssignedAppDigest(options.from ?? prior) && prior.mcp.digest };
       const previousRun = { id: savedId, companyId, agentId, nativeSessionId: sessionId, runnerProfileJson: {
         nativeExecutionInput: old, nativeToolContractFingerprint: options.tool ?? remoteV20,
         sessionCheckpoint: { backendKind: "runner", driverKind: old.session.driverKind, sessionId: options.thread ?? "kept", providerSessionId: options.thread ?? "kept",
@@ -102,6 +102,27 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     const result = compare();
     expect.soft(result.checkpoint?.sessionId).toBe("kept");
     expect(result.warm).toBe(true);
+  });
+
+  it("keeps the conversation of a release that already wrote this prompt, still with assigned tools", async () => {
+    const { compare, current } = await prepare();
+    const saved = { ...prior, prompt: current.prompt };
+    saved.aggregateDigest = canonicalNativeRuntimeContextDigest(saved);
+    expect(saved.prompt.revision).toBe("paperclip-execution.v9");
+    expect(saved.mcp.assignmentSetId).toMatch(/^sha256:/);
+    const result = compare({ from: saved });
+    expect.soft(result.checkpoint?.sessionId).toBe("kept");
+    expect.soft(result.warm).toBe(true);
+    // Everything else about the saved context is compared as before.
+    const denied = { checkpoint: null, warm: false };
+    expect(compare({ from: saved, refresh: false })).toEqual(denied);
+    expect(compare({ from: saved, tool: "wrong-contract" })).toEqual(denied);
+    const edited = { ...saved, instructions: { ...saved.instructions, bundle: { ...saved.instructions.bundle, digest: "b".repeat(64) } } };
+    edited.aggregateDigest = canonicalNativeRuntimeContextDigest(edited);
+    expect(compare({ from: edited })).toEqual(denied);
+    const later = { ...saved, prompt: { ...saved.prompt, revision: "paperclip-execution.v10" } };
+    later.aggregateDigest = canonicalNativeRuntimeContextDigest(later);
+    expect(compare({ from: later })).toEqual(denied);
   });
 
   realProcessIt("cold Pi rotation sends current declarations on thread/resume before the next turn", async () => {
