@@ -1,5 +1,8 @@
 // Fork: a retained Pi conversation is not a failed provider just because a new Runner never signed in.
-import { readFile } from "node:fs/promises";
+import { cp, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { requestTaskRetry } from "../task-retry.js";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { WebSocketServer } from "ws";
@@ -18,9 +21,15 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
   let starts = 0, failures = 0, stop = false;
   let stopped: Promise<unknown> | undefined;
   const failedLaunches: Array<{ connections: number; commands: string[] }> = [];
-  const task = piCrashFixture(async ({ execution, db }) => {
+  const task = piCrashFixture(async ({ execution, db, root }) => {
     const { companyId, runId } = execution.binding;
-    return { controlPlaneRegistration: async authority => {
+    const copy = join(root, "saved-before-sign-in");
+    if (starts === 1 && failures === 2) {
+      // A different local allocation holds the original turn's exact state.
+      // On the person's Retry, start from that copy, not the failed Runner root.
+      await cp(join(root, execution.session.normalizedSessionId!), copy, { recursive: true, errorOnExist: true, force: false });
+    }
+    return { ...(starts === 3 && failures === 2 ? { stateDirectory: copy } : {}), controlPlaneRegistration: async authority => {
       if (++starts === 1 || starts > failures + 1) return registerRunnerPrpAuthority({ companyId, runId, authority });
       // A real Runner listens on one port. The advertised endpoint accepts
       // the WebSocket elsewhere but never sends a PRP greeting.
@@ -93,6 +102,17 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
       const [pointer] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, t.agentId));
       expect(pointer?.sessionParamsJson?.sessionId).toBe(t.first.nativeSessionId);
       expect(starts).toBe(3);
+      const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
+        actorSource: "local_implicit", observedRunId: t.crashed.id, idempotencyKey: randomUUID() });
+      expect(retry.accepted).toBe(true);
+      await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
+      const runs = await t.drain();
+      expect(starts).toBe(4);
+      expect(runs).toHaveLength(3);
+      expect(runs[2]?.contextSnapshot?.forceFreshSession).not.toBe(true);
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+      expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
       return;
     }
     expect(calls).toEqual(["thread/start:-", t.resume]);

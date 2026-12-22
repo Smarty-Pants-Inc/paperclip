@@ -4,12 +4,13 @@ import { join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
-  heartbeatRuns, issueComments, issues, issueRecoveryActions } from "@paperclipai/db";
+  executionWorkspaces, heartbeatRuns, issueComments, issues, issueRecoveryActions } from "@paperclipai/db";
 import { fakeCodexAppServer, nativeRestartFixture, waitForCondition } from "./native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { instanceSettingsService } from "../../services/instance-settings.js";
 import { attentionService } from "../../services/attention.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { contextCompactionService, contextCompactionSupport } from "../../services/context-compaction.js";
@@ -97,6 +98,17 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner,
       ...(duringCrash === "chat" ? { conversationAgentId: agentId, conversationUserId: owner, conversationState: "active" } : {}) });
+    if (firstFault === "ingress") {
+      // Fork: the replacement box receives the same task-owned workspace, not a new task.
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+      const cwd = join(root, "task");
+      await mkdir(cwd);
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: issueId,
+        mode: "isolated_workspace", strategyType: "isolated_workspace", name: "Task files", status: "active", cwd,
+        providerType: "local_fs", providerRef: cwd }).returning();
+      await db.update(issues).set({ executionWorkspaceId: workspace!.id, executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "project_primary" } } }).where(eq(issues.id, issueId));
+    }
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     let originalRunId: string | undefined;
