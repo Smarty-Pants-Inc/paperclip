@@ -194,7 +194,7 @@ async function taskResult(tx: Connection, task: Issue) {
  * This permits a reporting turn without reopening Done or reviving cancellation. */
 export async function isCompletedOnboardingHandoffWake(db: Connection, input: {
   companyId: string; issueId: string; agentId: string; reason: string | null;
-  contextSnapshot: Record<string, unknown>;
+  contextSnapshot: { completedChildIssueId?: unknown };
 }) {
   if (input.reason !== "issue_children_completed" || typeof input.contextSnapshot.completedChildIssueId !== "string") return false;
   const [source] = await db.select().from(issues).where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)));

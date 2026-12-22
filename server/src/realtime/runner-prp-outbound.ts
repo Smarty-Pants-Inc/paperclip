@@ -3,18 +3,37 @@ import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "../services/native-runtime/nat
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import type {
   DurablePrpControlPlane,
+  PrpAuthStage,
   PrpWireConnection,
   TransportCloseReason,
 } from "../vendor/paperclip-runner/index.js";
 
-const DEFAULT_STARTUP_DEADLINE_MS = 60_000;
+// Fork: a sandbox provider's edge can shut out every new connection from this server for about 65 s at a time (HTTP
+// 429, or a refused or held dial). A start waits past one whole shut-out instead of giving up inside it; the Runner's
+// one-use bootstrap ticket lives longer than this wait (RUNNER_LAUNCH_TICKET_TTL_MS).
+const DEFAULT_STARTUP_DEADLINE_MS = 120_000;
 const DEFAULT_RECOVERY_GRACE_MS = REMOTE_RUNNER_RECONNECT_GRACE_MS;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
 // Before the first authentication runnerd is usually still starting, and it
 // listens within tens of ms of its start: redial on a short fixed step for a
 // bounded number of dials, then fall back to the recovery backoff.
-const STARTUP_REDIAL_MS = 100, STARTUP_FAST_REDIALS = 30;
+// Fork: each dial that meets a port not open yet counts toward the shut-out above, and most dials of an ordinary start
+// did. Measured on 396 production starts, a Runner listens about 0.3 s after the first dial, so that dial waits 300 ms
+// and the next ones come every 250 ms (they were 100 ms) for the same 3 s.
+const STARTUP_FIRST_DIAL_MS = 300, STARTUP_REDIAL_MS = 250, STARTUP_FAST_REDIALS = 12;
+// Fork: a dial the provider's edge turned away is not a Runner still starting, and dialling faster can prolong the
+// shut-out. A 429 waits for its Retry-After as sent, or these steps; a refused or held dial starts as low as a starting Runner's
+// redial, since the first dials of an ordinary start can meet a port that is not open yet, and doubles from there.
+// Every wait is jittered so runs do not return together.
+const RATE_LIMITED_REDIAL_MS = [2_000, 4_000, 8_000] as const;
+const REFUSED_REDIAL_MS = [100, 150, 250, 500, 1_000, 2_000, 4_000, 8_000] as const;
+// The last dial of a wait starts no later than this before the deadline, so its 15 s handshake and the sign-in still fit.
+// A refusal of that dial ends the wait. (A shorter wait keeps a quarter of itself.) A Retry-After is obeyed as sent while
+// it leaves 5 s to sign in. One that ends later ends the wait at once: no dial comes before the time the edge asked for.
+const FINAL_REDIAL_RESERVE_MS = 20_000, RETRY_AFTER_RESERVE_MS = 5_000;
+// Fork: a Node timer can wake a millisecond or two before the time it was set for, so the last dial counts as the last within this slack.
+const TIMER_EARLY_MS = 10;
 // A runner can legitimately stay silent for many minutes while its provider
 // waits on a long foreground tool call. Protocol pings distinguish that quiet
 // but live runner from a half-open connection (for example a preview proxy that
@@ -28,14 +47,27 @@ export type RunnerIngressFailureCode =
   | "runner_ingress_auth_failed"
   | "runner_connection_lease_expired";
 
+export type RunnerIngressSignInStage = "endpoint_dialed" | PrpAuthStage;
+
+export interface RunnerIngressSignInProgress {
+  readonly stage: RunnerIngressSignInStage | null;
+  readonly outcome: "deadline" | "rejected" | "unavailable" | "closed";
+  readonly httpStatus?: number;
+  readonly closeCode?: number;
+  readonly attempts?: number;
+}
+
 export class RunnerIngressConnectionError extends Error {
+  readonly signInProgress?: RunnerIngressSignInProgress;
+
   constructor(
     readonly code: RunnerIngressFailureCode,
     message: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { signInProgress?: RunnerIngressSignInProgress },
   ) {
-    super(`${code}: ${message}`, options);
+    super(`${code}: ${message}`, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "RunnerIngressConnectionError";
+    this.signInProgress = options?.signInProgress;
   }
 }
 
@@ -77,10 +109,10 @@ export class WsJsonWireConnection implements PrpWireConnection {
     });
   }
 
-  sendJson(value: unknown): void {
-    if (this.socket.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify(value));
-    }
+  sendJson(value: unknown): boolean {
+    if (this.socket.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify(value));
+    return true;
   }
 
   close(code = 1000): void {
@@ -278,20 +310,30 @@ async function closeOwnedWire(wire: WsJsonWireConnection): Promise<void> {
 async function openEndpoint(input: {
   endpoint: RunnerIngressEndpoint;
   signal: AbortSignal;
+  /** Fork: no handshake outlives the wait it belongs to. */
+  deadline: number;
   onWire: (wire: WsJsonWireConnection) => void;
 }): Promise<{ wire: WsJsonWireConnection; statusCode: number | null }> {
   validateEndpoint(input.endpoint);
   return await new Promise((resolve, reject) => {
     let statusCode: number | null = null;
+    const handshakeMs = Math.max(1, Math.min(15_000, input.deadline - Date.now()));
     const socket = new WebSocket(input.endpoint.websocketUrl, {
       headers: endpointHeaders(input.endpoint),
       followRedirects: false,
       perMessageDeflate: false,
       maxPayload: MAX_FRAME_BYTES,
-      handshakeTimeout: 15_000,
+      handshakeTimeout: handshakeMs,
     });
     const wire = new WsJsonWireConnection(socket);
+    // Fork: the client's own handshake timer starts again with every byte that arrives; this one doesn't.
+    const cut = setTimeout(() => {
+      input.signal.removeEventListener("abort", onAbort);
+      reject(Object.assign(new Error("Opening handshake has timed out"), { statusCode }));
+      socket.terminate();
+    }, handshakeMs);
     const onAbort = () => {
+      clearTimeout(cut);
       wire.close(1001);
       reject(
         new RunnerIngressConnectionError(
@@ -302,6 +344,7 @@ async function openEndpoint(input: {
     };
     input.signal.addEventListener("abort", onAbort, { once: true });
     socket.once("unexpected-response", (_request, response) => {
+      clearTimeout(cut);
       statusCode = response.statusCode ?? null;
       response.resume();
       input.signal.removeEventListener("abort", onAbort);
@@ -309,14 +352,17 @@ async function openEndpoint(input: {
       reject(
         Object.assign(new Error("runner_ingress_upgrade_rejected"), {
           statusCode,
+          retryAfterMs: retryAfterMs(response.headers["retry-after"]),
         }),
       );
     });
     socket.once("open", () => {
+      clearTimeout(cut);
       input.signal.removeEventListener("abort", onAbort);
       resolve({ wire, statusCode });
     });
     socket.once("error", (error) => {
+      clearTimeout(cut);
       input.signal.removeEventListener("abort", onAbort);
       reject(Object.assign(error, { statusCode }));
     });
@@ -374,6 +420,24 @@ async function waitForPrpReady(input: {
   return false;
 }
 
+/** Fork: how the provider's edge turned a dial away, or null when the failure says nothing about it. */
+function edgeRefusal(endpoint: RunnerIngressEndpoint, error: unknown, statusCode: number | null): "rate_limited" | "refused" | null {
+  if (endpoint.kind !== "authenticated_websocket") return null;
+  if (statusCode !== null) return statusCode === 429 ? "rate_limited" : null;
+  const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code?: unknown }).code) : "";
+  return ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EPIPE"].includes(code)
+    || (error instanceof Error && /Opening handshake has timed out/i.test(error.message)) ? "refused" : null;
+}
+
+/** Fork: a Retry-After in whole seconds (a day at most) or as an HTTP date; anything else is ignored. */
+function retryAfterMs(value: unknown): number | null {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (/^\d+$/.test(text)) return Math.min(Number(text), 86_400) * 1_000;
+  const at = /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(text) ? Date.parse(text) : NaN;
+  return Number.isNaN(at) ? null : Math.max(0, at - Date.now());
+}
+
 export interface RunnerPrpOutboundHandle {
   readonly ready: Promise<void>;
   /** Rejects only when active-run recovery has exhausted its fixed budget. */
@@ -391,6 +455,8 @@ export function connectRunnerPrpIngress(input: {
   authority: DurablePrpControlPlane;
   endpoint: RunnerIngressEndpoint;
   startupDeadlineMs?: number;
+  /** Fork: the Runner was launched a moment ago and may not listen yet; one held from before already does. */
+  runnerJustLaunched?: boolean;
   recoveryGraceMs?: number;
   /** How often to ping an authenticated runner connection. */
   livenessIntervalMs?: number;
@@ -401,6 +467,9 @@ export function connectRunnerPrpIngress(input: {
     state: "connecting" | "authenticated" | "reconnecting" | "failed" | "closed",
     failureCode?: RunnerIngressFailureCode,
   ) => void;
+  /** Fork: the provider's edge turned a dial away and the next one waits. Carries no address and no provider text. */
+  /** Fork: `redialInMs` is null for the refusal that ends the wait. */
+  onDialRefused?: (refusal: { httpStatus: number | null; refusals: number; redialInMs: number | null }) => void;
 }): RunnerPrpOutboundHandle {
   const abort = new AbortController();
   const ownedWires = new Set<WsJsonWireConnection>();
@@ -428,28 +497,83 @@ export function connectRunnerPrpIngress(input: {
   void failure.catch(() => undefined);
   void ready.catch(() => undefined);
 
+  const signInStageRank: Record<RunnerIngressSignInStage, number> = {
+    endpoint_dialed: 0,
+    auth_hello_received: 1,
+    challenge_sent: 2,
+    auth_response_received: 3,
+    welcome_sent: 4,
+  };
+  let reachedSignInStage: RunnerIngressSignInStage | null = null;
+  let lastHttpStatus: number | null = null;
+  let lastCloseCode: number | null = null;
+  let signInAttempts = 0;
+  let currentAttachment: ReturnType<DurablePrpControlPlane["attachWireConnection"]> | null = null;
+  const recordSignInStage = (stage: unknown) => {
+    if (typeof stage !== "string" || !(stage in signInStageRank)) return;
+    const next = stage as RunnerIngressSignInStage;
+    if (reachedSignInStage === null || signInStageRank[next] > signInStageRank[reachedSignInStage]) {
+      reachedSignInStage = next;
+    }
+  };
+  const recordAttachmentStage = () => {
+    try {
+      recordSignInStage(currentAttachment?.authProgress?.().stage);
+    } catch {
+      // Diagnostics never change admission or reconnect behavior.
+    }
+  };
+  const currentSignInProgress = (
+    outcome: RunnerIngressSignInProgress["outcome"],
+  ): RunnerIngressSignInProgress => ({
+    stage: reachedSignInStage,
+    outcome,
+    ...(lastHttpStatus !== null ? { httpStatus: lastHttpStatus } : {}),
+    ...(lastCloseCode !== null ? { closeCode: lastCloseCode } : {}),
+    ...(signInAttempts > 0 ? { attempts: signInAttempts } : {}),
+  });
+
   const loop = (async () => {
     let attempt = 0;
     let consecutiveRefreshes = 0;
+    let refusals = 0;
     let recoveryDeadline = startupDeadline;
+    let waitMs = input.startupDeadlineMs ?? DEFAULT_STARTUP_DEADLINE_MS;
+    if (input.runnerJustLaunched) await delay(STARTUP_FIRST_DIAL_MS, abort.signal);
     // A runner whose connection lease lapsed exits without another
     // authenticated frame. Keep the authority's reason so the run log and the
     // terminal error name it instead of a generic transport loss.
     let leaseFailureCode: RunnerIngressFailureCode | null = null;
     while (!abort.signal.aborted) {
+      const dialledAt = Date.now();
       try {
-        input.onStateChange?.(attempt === 0 ? "connecting" : "reconnecting");
+        input.onStateChange?.(attempt + refusals === 0 ? "connecting" : "reconnecting");
         if (abort.signal.aborted) return;
+        signInAttempts += 1;
+        // A frame dispatched after the readiness wait (for example the welcome
+        // leaving its checkpoint queue just before the peer drops) must enter
+        // the high-water mark before the attachment reference is cleared.
+        recordAttachmentStage();
+        currentAttachment = null;
         const opened = await openEndpoint({
           endpoint,
           signal: abort.signal,
+          deadline: recoveryDeadline,
           onWire: (wire) => {
             ownedWires.add(wire);
             wire.socket.once("close", () => ownedWires.delete(wire));
           },
         });
         if (abort.signal.aborted) return;
+        lastHttpStatus = opened.statusCode;
+        lastCloseCode = null;
+        recordSignInStage("endpoint_dialed");
+        opened.wire.socket.once("close", (code) => {
+          lastCloseCode = typeof code === "number" ? code : null;
+        });
         const attachment = input.authority.attachWireConnection(opened.wire);
+        currentAttachment = attachment;
+        recordAttachmentStage();
         const authenticated = await waitForPrpReady({
           isAuthenticated: attachment.isAuthenticated,
           whenAuthenticated: attachment.whenAuthenticated,
@@ -457,6 +581,7 @@ export function connectRunnerPrpIngress(input: {
           deadline: recoveryDeadline,
           signal: abort.signal,
         });
+        recordAttachmentStage();
         if (!authenticated) {
           opened.wire.close(1008);
           throw new RunnerIngressConnectionError(
@@ -472,6 +597,7 @@ export function connectRunnerPrpIngress(input: {
         input.onStateChange?.("authenticated");
         if (abort.signal.aborted) return;
         attempt = 0;
+        refusals = 0;
         consecutiveRefreshes = 0;
         leaseFailureCode = null;
         stopLiveness = opened.wire.monitorLiveness({
@@ -486,6 +612,7 @@ export function connectRunnerPrpIngress(input: {
         }
         if (abort.signal.aborted) return;
         recoveryDeadline = Date.now() + recoveryGraceMs;
+        waitMs = recoveryGraceMs;
         const leaseFailure = input.authority.connectionLeaseFailure ?? null;
         if (leaseFailure) {
           leaseFailureCode = "runner_connection_lease_expired";
@@ -498,10 +625,14 @@ export function connectRunnerPrpIngress(input: {
         // failure promise (an unobserved rejection here can terminate Node).
         if (abort.signal.aborted) return;
         let failure: unknown = error;
-        const statusCode =
+        recordAttachmentStage();
+        const rawStatusCode =
           typeof error === "object" && error !== null && "statusCode" in error
-            ? Number((error as { statusCode?: unknown }).statusCode)
+            ? (error as { statusCode?: unknown }).statusCode
             : null;
+        const statusCode = typeof rawStatusCode === "number"
+          && Number.isInteger(rawStatusCode) && rawStatusCode > 0 ? rawStatusCode : null;
+        if (statusCode !== null) lastHttpStatus = statusCode;
         const authRejected = statusCode === 401 || statusCode === 403;
         const shouldRefresh =
           authRejected ||
@@ -529,24 +660,39 @@ export function connectRunnerPrpIngress(input: {
             failure = refreshError;
           }
         }
-        if (Date.now() >= recoveryDeadline) {
+        const refusal = edgeRefusal(endpoint, error, statusCode);
+        const asked = refusal !== null && Number((error as { retryAfterMs?: number | null }).retryAfterMs) || 0;
+        const now = Date.now(), lastDialAt = recoveryDeadline - Math.min(FINAL_REDIAL_RESERVE_MS, waitMs / 4),
+          latestAskedAt = recoveryDeadline - Math.min(RETRY_AFTER_RESERVE_MS, waitMs / 16);
+        if (now >= recoveryDeadline - TIMER_EARLY_MS
+          || (refusal !== null && (asked > 0 ? now + asked > latestAskedAt : dialledAt >= lastDialAt - TIMER_EARLY_MS))) {
+          if (refusal !== null) input.onDialRefused?.({ httpStatus: statusCode, refusals: refusals + 1, redialInMs: null });
           // A lapsed lease is the root cause even when a later reconnect
           // fails authentication; keep that failure as the cause.
+          const signInProgress = currentSignInProgress(
+            leaseFailureCode !== null ? "deadline" : authRejected ? "rejected" : "deadline",
+          );
           const terminal =
             leaseFailureCode !== null
               ? new RunnerIngressConnectionError(
                   leaseFailureCode,
                   "The runner's connection lease expired before it was renewed.",
-                  { cause: failure },
+                  { cause: failure, signInProgress },
                 )
               : failure instanceof RunnerIngressConnectionError
-              ? failure
+              ? new RunnerIngressConnectionError(
+                  failure.code,
+                  failure.message.startsWith(`${failure.code}: `)
+                    ? failure.message.slice(failure.code.length + 2)
+                    : failure.message,
+                  { cause: failure, signInProgress },
+                )
               : new RunnerIngressConnectionError(
                   statusCode === 401 || statusCode === 403
                     ? "runner_ingress_auth_failed"
                     : "runner_ingress_unavailable",
                   "Runner ingress connection failed.",
-                  { cause: failure },
+                  { cause: failure, signInProgress },
                 );
           if (!readySettled) {
             readySettled = true;
@@ -556,9 +702,20 @@ export function connectRunnerPrpIngress(input: {
           failureReject(terminal);
           return;
         }
-        const fast = !readySettled && attempt < STARTUP_FAST_REDIALS;
+        if (refusal !== null) {
+          const steps = refusal === "rate_limited" ? RATE_LIMITED_REDIAL_MS : REFUSED_REDIAL_MS;
+          const redialInMs = Math.max(1, Math.round(asked > 0
+            ? Math.min(asked * (1 + random() * 0.25), latestAskedAt - now)
+            : Math.min(steps[Math.min(refusals, steps.length - 1)]! * (0.75 + random() * 0.5), lastDialAt - now)));
+          refusals += 1;
+          input.onDialRefused?.({ httpStatus: statusCode, refusals, redialInMs });
+          await delay(redialInMs, abort.signal);
+          continue;
+        }
+        // Fork: only where the launch can't say when its Runner listens; anywhere else the backoff is enough.
+        const fast = input.runnerJustLaunched === true && !readySettled && attempt < STARTUP_FAST_REDIALS;
         const base = fast ? STARTUP_REDIAL_MS : RECONNECT_DELAYS_MS[
-          Math.min(readySettled ? attempt : attempt - STARTUP_FAST_REDIALS, RECONNECT_DELAYS_MS.length - 1)
+          Math.min(readySettled || !input.runnerJustLaunched ? attempt : attempt - STARTUP_FAST_REDIALS, RECONNECT_DELAYS_MS.length - 1)
         ]!;
         attempt += 1;
         await delay(Math.max(1, Math.round(base * (0.75 + random() * 0.5))), abort.signal);
@@ -586,6 +743,7 @@ export function connectRunnerPrpIngress(input: {
           new RunnerIngressConnectionError(
             "runner_ingress_unavailable",
             "Runner ingress was closed before it became ready.",
+            { signInProgress: currentSignInProgress("closed") },
           ),
         );
       }

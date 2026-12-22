@@ -1,0 +1,94 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
+import { json, send, setup } from "./agent-chat.shared";
+
+test.setTimeout(150_000);
+
+function createSql() {
+  const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
+  const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
+  return postgres(config.database.connectionString, { max: 1 });
+}
+
+/** One ended run of this chat, written as the server writes it, `secondsAgo` before now. */
+async function endedRun(sql: ReturnType<typeof createSql>, input: { companyId: string; agentId: string; issueId: string; secondsAgo: number;
+  status: "failed" | "cancelled"; errorCode: string; error: string; started: boolean }) {
+  const id = randomUUID();
+  const ended = new Date(Date.now() - input.secondsAgo * 1_000);
+  const began = new Date(ended.getTime() - (input.started ? 280_000 : 100));
+  await sql`
+    insert into heartbeat_runs (id, company_id, agent_id, scope_kind, issue_id, invocation_source, trigger_detail, status,
+      started_at, finished_at, error, error_code, runtime_mode, context_snapshot, created_at, updated_at)
+    values (${id}::uuid, ${input.companyId}::uuid, ${input.agentId}::uuid, 'issue', ${input.issueId}::uuid, 'automation', 'system',
+      ${input.status}, ${input.started ? began.toISOString() : null}::timestamptz, ${ended.toISOString()}::timestamptz,
+      ${input.error}, ${input.errorCode}, 'legacy',
+      ${sql.json({ issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented" })},
+      ${began.toISOString()}::timestamptz, ${ended.toISOString()}::timestamptz)`;
+  return id;
+}
+
+async function chatWithOneReply(page: Page, request: APIRequestContext) {
+  const f = await setup(request);
+  await page.goto(f.route);
+  await send(page, "First question.");
+  let chat: any;
+  await expect.poll(async () => {
+    chat = await json(await request.get(f.chatPath));
+    if (!chat) return 0;
+    const comments = await json(await request.get(`/api/issues/${chat.id}/comments`)) as any[];
+    return comments.filter(comment => comment.authorAgentId === f.agent.id).length;
+  }, { timeout: 60_000 }).toBeGreaterThan(0);
+  await expect.poll(async () => (await json(await request.get(`/api/companies/${f.company.id}/live-runs`))).length, { timeout: 30_000 }).toBe(0);
+  return { f, chat };
+}
+const strip = (page: Page) => page.getByRole("status", { name: "Task status" });
+
+// A reply failed, and the turn that should have followed it was cancelled before it started, because the chat had just been
+// marked blocked. Nothing holds the chat any more: a message starts an ordinary turn. The strip said "Press Retry to continue."
+test("a stopped chat that nothing holds asks for a message, not for Retry, and a message continues it", async ({ page, request }) => {
+  const { f, chat } = await chatWithOneReply(page, request);
+  const sql = createSql();
+  try {
+    const run = { companyId: f.company.id, agentId: f.agent.id, issueId: chat.id };
+    await endedRun(sql, { ...run, secondsAgo: 2, status: "failed", errorCode: "adapter_failed", error: "Native session failed", started: true });
+    const named = await endedRun(sql, { ...run, secondsAgo: 1, status: "cancelled", errorCode: "issue_not_in_progress", started: false,
+      error: "Cancelled because resolved-interaction continuation issue is no longer in_progress (current status: blocked) before the queued run could start" });
+    await sql`update issues set status = 'blocked', updated_at = now() where id = ${chat.id}::uuid`;
+
+    const detail = await json(await request.get(`/api/issues/${chat.id}`));
+    expect(detail.interruption, "the server names the cancelled turn").toMatchObject({ state: "failed", observedRunId: named, observedRunStatus: "cancelled" });
+    expect(detail.executionBlocker ?? null, "nothing holds the chat").toBeNull();
+
+    await page.reload();
+    await expect(strip(page)).toHaveText("Send a message to continue.", { timeout: 30_000 });
+    await expect(page.getByText(/press retry/i)).toHaveCount(0);
+
+    await send(page, "Second question.");
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${chat.id}/comments`)) as any[])
+      .filter(comment => comment.authorAgentId === f.agent.id).length, { timeout: 60_000 }).toBeGreaterThan(1);
+    await expect(strip(page)).toHaveCount(0, { timeout: 30_000 });
+  } finally {
+    await sql.end();
+    await f.restore();
+  }
+});
+
+// The reply to the person's own message failed: Retry can try that reply again, so it stays on offer.
+test("a chat whose last reply failed still offers Retry", async ({ page, request }) => {
+  const { f } = await chatWithOneReply(page, request);
+  try {
+    await json(await request.patch(`/api/agents/${f.agent.id}`, { data: {
+      adapterConfig: { command: process.execPath, args: ["-e", "process.exit(1)"], graceSec: 1 } } }));
+    await send(page, "Second question.");
+    await expect.poll(async () => {
+      const chat = await json(await request.get(f.chatPath));
+      return (await json(await request.get(`/api/issues/${chat.id}`))).interruption?.observedRunStatus;
+    }, { timeout: 60_000 }).toBe("failed");
+    await expect(page.getByTestId("task-execution-retry").first()).toBeEnabled({ timeout: 30_000 });
+  } finally {
+    await f.restore();
+  }
+});

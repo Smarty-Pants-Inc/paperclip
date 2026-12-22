@@ -86,6 +86,15 @@ including when live tool refresh would otherwise retain that session. Active
 turns retain the snapshot with which they started. Older native snapshots without
 this field remain valid. No AGENTS.md or shared harness home is modified.
 
+Pi can keep a task conversation when an installed connection becomes unavailable
+or returns under the same grant. Paperclip verifies the saved guidance and app
+skills against that source, then checks the rest of the session as usual. A
+changed grant, reassignment or guidance edit is not an availability change.
+If a policy hides previously delivered instructions, the next turn gets a generic
+notice, not the connection name or its old text. The launch uses only the current
+instructions and skills. This does not authorize any tool or allow an old
+process to keep its previous skill set.
+
 Custom integration contracts:
 
 - **HTTP adapter:** the JSON request contains top-level `connectionInstructions`

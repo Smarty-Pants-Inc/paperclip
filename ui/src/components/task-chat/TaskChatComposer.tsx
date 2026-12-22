@@ -1107,15 +1107,9 @@ export function TaskChatComposer({
   // Phone row: the text keeps a readable minimum width (index.css). When the
   // controls beside it leave less, the text takes its own line above them.
   const [phoneRowElement, setPhoneRowElement] = useState<HTMLDivElement | null>(null);
-  const phoneRowFit = useRef("");
-  const fitPhoneRow = useCallback((force = false) => {
+  const fitPhoneRow = useCallback(() => {
     const row = phoneRowElement;
     if (!row) return;
-    // The fit depends on the row width and the controls beside the text, not on the text.
-    const controls = Array.from(row.children).filter(child => child.getAttribute("data-testid") !== "task-chat-composer-input");
-    const key = [row.clientWidth, ...controls.map(group => `${group.querySelectorAll("*").length}:${group.textContent}`)].join("|");
-    if (!force && key === phoneRowFit.current) return;
-    phoneRowFit.current = key;
     // The one-line trial must not shorten the row even for this measure: a
     // shorter composer moves the thread a reader is following.
     const own = row.getAttribute("data-input-line") === "own";
@@ -1125,8 +1119,6 @@ export function TaskChatComposer({
     if (row.scrollWidth > row.clientWidth) row.setAttribute("data-input-line", "own");
     if (own) row.style.minHeight = minHeight;
   }, [phoneRowElement]);
-  // A render can add or remove a control (Stop, delivery menu, mode chip).
-  useLayoutEffect(() => fitPhoneRow());
   useLayoutEffect(() => {
     const row = phoneRowElement;
     if (!row) return;
@@ -1135,18 +1127,23 @@ export function TaskChatComposer({
     const mutations = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => fitPhoneRow());
     for (const group of controls) mutations?.observe(group, { childList: true, characterData: true, subtree: true });
     // The row width, and a control group's size (label fonts), can change without a mutation.
-    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(entries => fitPhoneRow(entries.some(entry => entry.target !== row)));
+    const sizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => fitPhoneRow());
     sizes?.observe(row);
     for (const group of controls) sizes?.observe(group);
     return () => { mutations?.disconnect(); sizes?.disconnect(); };
   }, [phoneRowElement, fitPhoneRow]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
+  // Ours: a card can leave by itself (a Seen card moves under its note). Take focus only when the person used this card and nothing else has focus.
+  const usedTakeoverIdRef = useRef<string | null>(null);
+  const markTakeoverUsed = () => { usedTakeoverIdRef.current = takeover?.id ?? null; };
+  const previousTakeoverIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {
-      requestAnimationFrame(() => editorRef.current?.focus());
+    if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit && usedTakeoverIdRef.current === previousTakeoverIdRef.current) {
+      requestAnimationFrame(() => { if (!document.activeElement || document.activeElement === document.body) editorRef.current?.focus(); });
     }
     previousTakeoverVisibleRef.current = takeoverVisible;
-  }, [queuedEdit, takeoverVisible]);
+    previousTakeoverIdRef.current = takeoverVisible ? takeover?.id ?? null : null;
+  }, [queuedEdit, takeover?.id, takeoverVisible]);
 
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
@@ -1161,6 +1158,11 @@ export function TaskChatComposer({
   const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.defaultMode === "interrupt" ? "Send now, stop this reply"
     : offerDelivery?.waitsForReply || offerDelivery?.defaultMode === "queue" ? "Send, after this reply" : "Send";
   const SendControlGroup = splitSend ? "div" : Fragment;
+  // The controls beside the text, from props and state alone: a render that changes none of them does not touch layout.
+  const phoneControls = [pendingMode, Boolean(onWorkModeChange), showAssignee && !conversationMode, showAssignee ? assigneeLabel : "",
+    (showAssignee || showConversationModel) && Boolean(companyId && modelAgents), modelRetry ? modelRetry.pending : null,
+    showSecondaryStop, showStop, splitSend, noteOnly].join("|");
+  useLayoutEffect(() => fitPhoneRow(), [fitPhoneRow, phoneControls]);
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
 
@@ -1774,6 +1776,8 @@ export function TaskChatComposer({
           inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}
           data-onboarding-choices-animation={onWelcomeChoicesRevealed ? "true" : undefined}
           onClick={scrubbedCompact ? expandFromScrub : undefined}
+          onClickCapture={markTakeoverUsed}
+          onKeyDownCapture={markTakeoverUsed}
           onAnimationEnd={event => {
             if (revealChoices && event.target === event.currentTarget && document.visibilityState === "visible") {
               onWelcomeChoicesRevealed?.();

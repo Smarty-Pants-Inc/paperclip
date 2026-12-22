@@ -14,7 +14,7 @@ import {
 } from "@paperclipai/db";
 import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
-import { firstApprovalIssueId } from "./approval-visibility.js";
+import { firstApprovalIssueId, readableApprovalResponsibleUserId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
 import { loadDecisionLane } from "./attention-decision-lane.js";
@@ -135,6 +135,7 @@ async function loadApprovalLane(
       .select({
         id: approvals.id,
         linkedIssueId: firstApprovalIssueId(),
+        readableApprovalUserId: readableApprovalResponsibleUserId(),
         type: approvals.type,
         status: approvals.status,
         requestedByAgentId: approvals.requestedByAgentId,
@@ -262,6 +263,7 @@ type ActiveRecoveryActionFact = {
   id: string; companyId: string; issueId: string; sourceIssueId: string; status: string;
   ownerType: string; ownerAgentId: string | null; ownerUserId: string | null; createdAt: Date;
   systemHeld: boolean;
+  fileHold: boolean;
   makerHeld: boolean;
   providerRunId: string | null;
 };
@@ -295,7 +297,9 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       cause: issueRecoveryActions.cause,
       fingerprint: issueRecoveryActions.fingerprint,
       evidence: summaryOnly
-        ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
+        ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board')
+            and ${issueRecoveryActions.cause} in ('native_provider_usage_limit', 'native_restart_recovery_blocked')
+            then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
         : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
       nextAction: summaryOnly
         ? dismissedRecoveryIssueIds.length > 0
@@ -322,9 +326,10 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
-      systemHeld: row.systemHeld, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
+      systemHeld: row.systemHeld, fileHold: row.fileHold, makerHeld: row.makerHeld, providerRunId: row.providerRunId,
     });
-    if (HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
+    // Fork: a resolved save can name the board while a check is pending. It is not an open board action.
+    if (row.status !== "resolved" && HUMAN_RECOVERY_OWNER_SET.has(row.ownerType)) recoveryRows.push(row);
   }
   return { recoveryRows, allActiveRecoveryIssueIds, activeRecoveryActionFacts };
 }
@@ -910,7 +915,8 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         .map((row) => row.issueId)
         .filter((id) => !alreadyLoaded(id));
       const allNeededIssueIds = [...neededExecutionIssueIds, ...neededInteractionIssueIds];
-      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0;
+      // Recovery cards on chat tasks need their conversation issue row too.
+      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0 || pre.recoveryRows.length > 0;
 
       // Project/workspace context is loaded only for the final visible page in
       // `attention.ts`; keep this lookup lean (`includeContext = false`) for

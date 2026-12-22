@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { eq, sql } from "drizzle-orm";
@@ -25,10 +27,26 @@ const SHORT_VALUE = "kw7q2";
 
 type FakeVector = { key: string; metadata: Record<string, string | number> };
 
+function listen(server: Server): Promise<string> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as AddressInfo;
+      resolve(`http://127.0.0.1:${port}`);
+    });
+  });
+}
+
+function close(server: Server): Promise<void> {
+  return new Promise(resolve => server.close(() => resolve()));
+}
+
 describe("search_traces withholds hits that hold a value registered anywhere in the company", () => {
   let db: schema.Db;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let directory: string;
+  let s3Server: Server;
+  let denyBody = "{}";
   let companyId: string;
   let agentId: string;
   const runs: Record<"caller" | "outputOwner" | "registryOwner" | "quoting" | "broken", string> = {} as never;
@@ -57,13 +75,40 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
 
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), "trace-search-registered-"));
+    s3Server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (request.method === "GET" && url.pathname === "/trace-search-deny/trace-search/deny.json") {
+        const bytes = Buffer.from(denyBody);
+        response.writeHead(200, { "content-type": "application/json", "content-length": String(bytes.length) });
+        response.end(bytes);
+        return;
+      }
+      // The same edge answers the role the server assumes to read the list.
+      if (request.method === "POST") {
+        response.writeHead(200, { "content-type": "text/xml" });
+        response.end(`<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials>`
+          + `<AccessKeyId>test-query-key</AccessKeyId><SecretAccessKey>test-query-secret</SecretAccessKey>`
+          + `<SessionToken>test-query-token</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration>`
+          + `</Credentials></AssumeRoleResult></AssumeRoleResponse>`);
+        return;
+      }
+      response.writeHead(404, { "content-type": "application/xml" });
+      response.end("<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>");
+    });
+    const s3Url = await listen(s3Server);
+    vi.stubEnv("AWS_ENDPOINT_URL_S3", s3Url);
+    vi.stubEnv("AWS_ENDPOINT_URL_STS", s3Url);
+    vi.stubEnv("AWS_ACCESS_KEY_ID", "test-access-key");
+    vi.stubEnv("AWS_SECRET_ACCESS_KEY", "test-secret-key");
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_ENABLED", "true");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_BUCKET", "trace-search-test-bucket");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "arn:aws:iam::000000000000:role/test-trace-query");
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(directory, "storage"));
     database = await startEmbeddedPostgresTestDatabase("trace-search-registered-");
     db = schema.createDb(database.connectionString);
 
@@ -90,6 +135,9 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       })),
     ).returning();
     [runs.caller, runs.outputOwner, runs.registryOwner, runs.quoting, runs.broken] = rows.map(row => row.id);
+    // A valid empty deny list: these cases search unfiltered apart from the deny list, which lists no run.
+    denyBody = JSON.stringify({ format: "trace-search-deny/v2", company_id: companyId, runs: {}, unknown: {} });
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=s3://trace-search-deny/trace-search/deny.json`);
   });
 
   beforeEach(() => {
@@ -99,6 +147,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
   afterAll(async () => {
     vi.restoreAllMocks();
     await database?.cleanup();
+    await close(s3Server);
     vi.unstubAllEnvs();
     if (directory) await rm(directory, { recursive: true, force: true });
   });
