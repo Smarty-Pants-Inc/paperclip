@@ -57,6 +57,7 @@ import {
   isAcknowledgedNativeStop,
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
+  type RecordedStopRequest,
 } from "../acknowledged-native-stop.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
@@ -1988,6 +1989,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       cancelledByActorType: options.resultJson?.cancelledByActorType,
       cancelledByUserId: options.resultJson?.cancelledByUserId,
     };
+    // Saved whole with the Stop: the executor may end the run before this call does, and then ends it as asked here.
+    // An Interrupt so keeps the queue whose message it sends.
+    const stopRequest: RecordedStopRequest = { reason, errorCode: options.errorCode, resultJson: options.resultJson,
+      suppressImmediateRecovery: options.suppressImmediateRecovery, eventMessage: options.eventMessage, eventPayload: options.eventPayload };
     const stopIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     // The issue-comment route admits an agent's interrupt only from the run agent's
     // hiring manager: the same deliberate Stop as a person's, so the same checks apply.
@@ -2071,7 +2076,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         await notifyScheduledRetryCancellation(tx, { companyId: run!.companyId, runId });
         const [fenced] = await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-            ...attribution, executionCancellation: { state: "requested", requestedAt }, ...guardedCancellation,
+            ...attribution, executionCancellation: { state: "requested", requestedAt, request: stopRequest }, ...guardedCancellation,
           })}::jsonb`,
         }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, run!.companyId),
           inArray(heartbeatRuns.status, cancellableStatuses))).returning();

@@ -9,7 +9,7 @@ import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueC
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
-import { hasRecordedUserStopRequest } from "./acknowledged-native-stop.js";
+import { hasRecordedUserStopRequest, recordedStopRequest } from "./acknowledged-native-stop.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -2535,9 +2535,10 @@ export function heartbeatService(
     const settleRecordedUserStop = async () => {
       const stopped = stillPreparing() ? await getRun(run.id).catch(() => null) : null;
       if (stopped?.status !== "running" || !hasRecordedUserStopRequest(stopped)) return;
-      await cancelRunInternal(run.id, "Cancelled by a user", {
+      const request = recordedStopRequest(stopped);
+      await cancelRunInternal(run.id, request?.reason ?? "Cancelled by a user", { ...request,
         nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() },
-        resultJson: { cancelledByActorType: "user", cancelledByUserId: stopped.resultJson?.cancelledByUserId },
+        resultJson: { ...request?.resultJson, cancelledByActorType: "user", cancelledByUserId: stopped.resultJson?.cancelledByUserId },
       }).catch(error => logger.warn({ err: error, runId: run.id },
         "a Stop recorded during a failed preparation is left to its own request and recovery"));
     };
