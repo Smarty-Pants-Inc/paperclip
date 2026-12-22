@@ -103,6 +103,8 @@ interface TaskChatThreadViewProps {
   items: TaskChatItem[];
   /** Unacknowledged mid-run sends stay below the run, not inside its group. */
   pinnedInputIds?: ReadonlySet<string>;
+  /** Fork: a chat's messages of persons in send order. None is ever drawn below one that comes after it here. */
+  inputOrder?: ReadonlyMap<string, number>;
   inputHeardPoints?: ReadonlyMap<string, RunHeardPoint>;
   runOutputRuns?: ReadonlyMap<string, string>;
   /**
@@ -661,6 +663,7 @@ export function TaskChatThreadView({
   onboardingWelcomeAnimation,
   historyVisible = true,
   pinnedInputIds,
+  inputOrder,
   inputHeardPoints,
   runOutputRuns,
   header,
@@ -721,7 +724,7 @@ export function TaskChatThreadView({
       return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
     });
   }, [compactedItems, retryMarkers, executionNotice]);
-  const { items: builtItems, tailOpening, segmentOpening } = useMemo<{ items: TaskChatItem[]; tailOpening?: string; segmentOpening?: string }>(() => {
+  const { items: builtItems, tailOpening, segmentOpening, placedPins } = useMemo<{ items: TaskChatItem[]; tailOpening?: string; segmentOpening?: string; placedPins?: ReadonlySet<string> }>(() => {
     const visible = groupedItems.filter(item => !pinnedInputIds?.has(item.id));
     // At the receipt, the bubble is already below everything authored before
     // it. Freeze it there; later run items can then be placed after it. This
@@ -734,18 +737,36 @@ export function TaskChatThreadView({
         authoredBeforeHeard(taskChatAuthoredAt(item) ?? Infinity, taskChatAuthoredEventSeq(item), point));
       visible.splice(Math.max(index, before + 1), 0, input!);
     }
+    // Fork: the agent can hear a later message while an earlier one still waits. The earlier one then stands directly
+    // before it, and stays there when its own reply comes: a message is never drawn below one that was sent after it.
+    const placedPins = new Set<string>();
+    if (inputOrder?.size) {
+      const inputs = groupedItems.filter(item => inputOrder.has(item.id)).sort((a, b) => inputOrder.get(b.id)! - inputOrder.get(a.id)!);
+      let later: TaskChatItem | undefined;
+      for (const input of inputs) {
+        const index = visible.indexOf(input);
+        const laterIndex = later ? visible.indexOf(later) : -1;
+        if (index < 0 && laterIndex < 0) continue;
+        if (index < 0) { visible.splice(laterIndex, 0, input); placedPins.add(input.id); }
+        else if (laterIndex >= 0 && index > laterIndex) { visible.splice(index, 1); visible.splice(laterIndex, 0, input); }
+        later = input;
+      }
+    }
     // Adjacency is a property of the drawn rows, after pinning and heard-point
     // placement. A streaming segment occupies the tail's slot before its final.
-    if (!fastReplies) return { items: visible };
+    if (!fastReplies) return { items: visible, placedPins };
     const last = visible.at(-1);
     const openSegment = last?.kind === "turn" && last.id === fastReplies.segmentId &&
       last.sourceRunId === fastReplies.tailRunId && !last.finalResponse && !last.summary.failed;
     const grouped = groupFastReplies(openSegment ? visible.slice(0, -1) : visible, fastReplies.comments, fastReplies);
-    return openSegment ? { items: [...grouped.items, last], segmentOpening: grouped.tailOpening } : grouped;
-  }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns, fastReplies]);
+    return openSegment ? { items: [...grouped.items, last], segmentOpening: grouped.tailOpening, placedPins } : { ...grouped, placedPins };
+  }, [groupedItems, pinnedInputIds, inputOrder, inputHeardPoints, runOutputRuns, fastReplies]);
   const visibleItems = useSharedRows(builtItems, item => `${item.kind}:${item.id}`);
   const tail = typeof renderTail === "function" ? renderTail(tailOpening) : renderTail;
-  const pinnedItems = useMemo(() => groupedItems.filter(item => pinnedInputIds?.has(item.id)), [groupedItems, pinnedInputIds]);
+  const pinnedItems = useMemo(() => {
+    const pinned = groupedItems.filter(item => pinnedInputIds?.has(item.id) && !placedPins?.has(item.id));
+    return inputOrder?.size ? pinned.sort((a, b) => (inputOrder.get(a.id) ?? Infinity) - (inputOrder.get(b.id) ?? Infinity) || 0) : pinned;
+  }, [groupedItems, pinnedInputIds, placedPins, inputOrder]);
   const pluginEmbedRunByItemId = useMemo(() => {
     const drawnByRunnerSegment = new Set<string>();
     for (const item of visibleItems) {

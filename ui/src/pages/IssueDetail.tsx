@@ -117,7 +117,7 @@ import {
 } from "@/hooks/useSharedPolling";
 import { api, ApiError } from "../api/client";
 import { pluginsApi } from "../api/plugins";
-import { issuesApi, type QueuedInterruptWitness } from "../api/issues";
+import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "../api/issues";
 import { classifySendFailure } from "../lib/pending-send";
 import { startConfirmedIssueTextRead, useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "../hooks/useTaskCancellation";
@@ -3065,8 +3065,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     async (runId: string | null, expected?: QueuedInterruptWitness) => {
       const queuedComments = effectiveQueuedCommentQueue?.targetRunId === runId
         ? effectiveQueuedCommentQueue.entries.map((entry) => entry.comment)
-          // Fork: a chat delivers the one message named here, or the first when nothing runs; the others keep waiting.
-          .filter((comment, index) => !conversationMode || (expected ? comment.id === expected.target.commentId : runId !== null || index === 0))
+          // Fork: a chat delivers the one message named here; the others keep waiting, with their Edit and Delete.
+          .filter((comment) => !conversationMode || !expected || comment.id === expected.target.commentId)
         : commentsWithRunMeta.filter(
             (comment) => comment.queueState === "queued" && comment.queueTargetRunId === runId,
           );
@@ -3074,7 +3074,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const anchorAt = new Date().toISOString();
       setClassicQueuedDeliveryError(null);
       try {
-        const updatedQueue = expected ? await onInterruptQueued(runId, expected) : await onInterruptQueued(runId);
+        // Fork: after Stop the end of the stopped run changes the queue's revision under the button. Read the queue as it
+        // is now, and send only the message whose button was pressed: never the one behind it.
+        const current = conversationMode && expected && runId === null ? await issuesApi.getQueuedComments(issueId) : null;
+        if (current && current.entries[0]?.comment.id !== expected!.target.commentId) throw new Error("This message is no longer the next one.");
+        const witness = current ? queuedInterruptWitness(current, expected!.target.commentId) : expected;
+        const updatedQueue = witness ? await onInterruptQueued(runId, witness) : await onInterruptQueued(runId);
         setConsumedQueuedCommentIds((current) => new Set([...current, ...ids]));
         setLocalInterruptPlacements((current) => {
           const next = new Map(current);

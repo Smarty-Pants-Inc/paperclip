@@ -805,6 +805,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 const NONE_WAITING: ReadonlySet<string> = new Set();
+const NO_INPUT_ORDER: ReadonlyMap<string, number> = new Map();
 /** From the end of a message's wait in the queue to the read that names its run. */
 const LEFT_QUEUE_GRACE_MS = 8_000;
 
@@ -2742,13 +2743,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return run ? [[comment.id, toMs(run.createdAt)] as const] : [];
   })), [conversationMode, comments, runs, openingInputsByRun, pinnedInputIds]));
 
-  // Fork: waiting messages stand in the order the server delivers them, which is the order sent unless someone changed it.
-  const waitingPlaces = useSameEntries(useMemo(() => {
-    const waiting = (queuedMessageQueue?.entries ?? []).map(entry => entry.comment).filter(comment => waitingInLogCommentIds.has(comment.id));
-    const ms = Math.max(...waiting.map(comment => toMs(comment.createdAt)));
-    const inSendOrder = waiting.every((comment, index) => index === 0 || toMs(comment.createdAt) >= toMs(waiting[index - 1]!.createdAt));
-    return new Map(inSendOrder ? [] : waiting.map((comment, index) => [comment.id, ms + index / 1_000] as const));
-  }, [queuedMessageQueue, waitingInLogCommentIds]));
+  // Fork: the one order of the messages persons sent in a chat, for the waiting and the delivered alike. It is the order
+  // sent; waiting ones whose order was changed elsewhere stand in the order the server delivers them.
+  const inputOrder = useSameEntries(useMemo(() => {
+    if (!conversationMode) return NO_INPUT_ORDER;
+    const at = new Map(comments.flatMap(comment => comment.deletedAt || comment.authorType !== "user" || returnedCommentIds.has(comment.id)
+      ? [] : [[comment.id, toMs(comment.createdAt)] as const]));
+    const waiting = (queuedMessageQueue?.entries ?? []).flatMap(({ comment }) => waitingInLogCommentIds.has(comment.id) && at.has(comment.id) ? [comment.id] : []);
+    const times = waiting.map(id => at.get(id)!).sort((a, b) => a - b);
+    waiting.forEach((id, index) => at.set(id, times[index]!));
+    const place = new Map(waiting.map((id, index) => [id, index]));
+    return new Map([...at].sort(([a, atA], [b, atB]) => atA - atB || (place.get(a) ?? 0) - (place.get(b) ?? 0) || a.localeCompare(b)).map(([id], index) => [id, index] as const));
+  }, [conversationMode, comments, returnedCommentIds, queuedMessageQueue, waitingInLogCommentIds]));
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId: builtSteeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringOpeningSlotByCommentId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
@@ -3198,7 +3204,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
             ? toMs(comment.conversationAnchorAt)
             // A steered input sent before the opening read sits at the opening, after its work (rank).
-            : steeringOpeningSlotByCommentId.get(comment.id)?.ms ?? Math.max(toMs(comment.createdAt), (isInput && (waitingPlaces.get(comment.id) ?? waitedInputRunStarts.get(comment.id))) || 0),
+            : steeringOpeningSlotByCommentId.get(comment.id)?.ms ?? Math.max(toMs(comment.createdAt), (isInput && waitedInputRunStarts.get(comment.id)) || 0),
         rank: isInput ? steeringOpeningSlotByCommentId.get(comment.id)?.rank ?? 0 : 0,
         // A standalone opening reply can share its request's exact send time.
         // Input wins that tie even when the saved reply has no sequence yet.
@@ -3466,7 +3472,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     heldPaperclipRunnerFinalText,
     tailOwnerStartedAtMs,
     waitedInputRunStarts,
-    waitingPlaces,
   ]);
 
   const legacyTimelineAnchorsByRun = useMemo(() => {
@@ -6860,8 +6865,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       return {
         always: isNext && interrupt && !targetRunId && state === "deferred" && !queuedMessageQueue.executionWait
           ? <TaskChatSendWaitingMessage messageId={item.id} atOnce={isUserStop(newestLinkedRunId ?? "")}
-            // The stopped run's end changes the queue's revision under the button, so this reads the queue as it is now.
-            onSend={async () => { await onInterruptQueued?.(null); }} /> : undefined,
+            onSend={interrupt} /> : undefined,
         onHover: <TaskChatWaitingMessageActions messageId={item.id}
           onSteer={isNext ? steer : undefined}
           onInterrupt={isNext && !steer && targetRunId && steeringDisposition !== "temporarily_unavailable" ? interrupt : undefined}
@@ -6998,6 +7002,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
                         scrollingHistory={scrollingHistory}
                         pinnedInputIds={pinnedInputIds}
+                        inputOrder={inputOrder}
                         inputHeardPoints={inputHeardPoints}
                         runOutputRuns={placementItemRuns}
                         transcriptKind={conversationMode ? "agent" : "task"}

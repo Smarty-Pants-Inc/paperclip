@@ -115,6 +115,17 @@ test("a text sent while the reply starts stays in the feed until steered", async
   }
 });
 
+/** The messages stand in the conversation in this order, once each, and stay so. */
+async function expectOrder(page: Page, messages: string[]) {
+  const history = page.getByTestId("task-chat-history-content");
+  for (const message of messages) await expect(history.getByText(message, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+  for (let look = 0; look < 6; look += 1) {
+    const drawn = (await history.innerText()).split("\n").filter((line) => messages.includes(line));
+    expect(drawn).toEqual(messages);
+    await page.waitForTimeout(500);
+  }
+}
+
 const file = "Use this checklist as well.";
 const queued = "Write the summary later.";
 const orders = ["file text queue", "file queue text", "queue file text", "queue text file", "text queue file", "text file queue", "file text queue (starting)"];
@@ -167,7 +178,12 @@ for (const order of orders) {
       for (const waiting of [file, queued]) await expect(history.getByText(waiting, { exact: true }).first()).toBeVisible();
       await expect(history.getByText("checklist.txt").first()).toBeVisible();
       await expect(page.getByTestId(/^task-chat-queued-message-/)).toHaveCount(0);
+      // The text is in the reply and the two others wait: all three still stand in the order sent, also after a reload.
+      const sentOrder = order.split(" ").slice(0, 3).map((action) => action === "file" ? file : action === "queue" ? queued : text);
+      await expectOrder(page, sentOrder);
       expect(await placements(page)).toEqual(expected);
+      await page.reload();
+      await expectOrder(page, sentOrder);
     } finally {
       rmSync(join(chat.dir, "hold"), { force: true });
       await chat.stop();
@@ -175,7 +191,7 @@ for (const order of orders) {
   });
 }
 
-for (const ending of ["answer now", "into this reply", "Stop"]) {
+for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the first is deleted elsewhere"]) {
   test(`messages waiting for the next reply keep their place: ${ending}`, async ({ page }, info) => {
     const next = "Then list the open points.";
     const chat = await openChat(page, { queued, next });
@@ -202,7 +218,7 @@ for (const ending of ["answer now", "into this reply", "Stop"]) {
       await expect(waiting).toHaveCount(2, { timeout: 20_000 });
       await history.getByText(queued, { exact: true }).first().hover();
       await page.screenshot({ path: info.outputPath("waiting.png") });
-      if (ending === "Stop") {
+      if (ending.startsWith("Stop")) {
         // A hosted run proves its end when its computer is gone, moments after it ended; this local fixture has none, so the
         // page is given that receipt then.
         await page.route(/\/api\/heartbeat-runs\/[^/]+$/, async (route) => {
@@ -222,6 +238,26 @@ for (const ending of ["answer now", "into this reply", "Stop"]) {
         await expect(page.getByTestId("task-chat-composer-send")).toBeVisible();
         await page.screenshot({ path: info.outputPath("stopped.png") });
         await inOrder();
+        if (ending !== "Stop") {
+          // Between the press and the read of the queue another window deletes the message. The one behind it is never sent.
+          const listed = /\/api\/issues\/[^/]+\/queued-comments$/;
+          await page.route(listed, async (route) => {
+            await page.unroute(listed);
+            const url = route.request().url();
+            const queue = await json(await page.request.get(url));
+            const [first] = queue.entries;
+            expect(first.comment.body).toBe(queued);
+            await json(await page.request.delete(`${url}/${first.comment.id}`, { data: { queueId: queue.queueId, revision: queue.revision } }));
+            await route.continue();
+          });
+          await sendNow.click();
+          await expect(history.getByText(queued, { exact: true })).toHaveCount(0, { timeout: 30_000 });
+          await page.waitForTimeout(3_000);
+          await expect(history.getByText("Checking the plan now.")).toHaveCount(1);
+          await expect(waiting).toHaveCount(1);
+          await expect(history.getByText(next, { exact: true })).toBeVisible();
+          return;
+        }
         await sendNow.click();
         await expect(history.getByText("Checking the plan now.")).toHaveCount(2, { timeout: 60_000 });
       } else if (ending === "answer now") {
@@ -237,6 +273,8 @@ for (const ending of ["answer now", "into this reply", "Stop"]) {
       await page.waitForTimeout(3_000);
       await page.screenshot({ path: info.outputPath("after.png") });
       await inOrder();
+      await page.reload();
+      await expectOrder(page, [queued, next]);
     } finally {
       await chat.stop();
     }
