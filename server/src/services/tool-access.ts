@@ -2846,7 +2846,8 @@ export function toolAccessService(
       (!remoteMcpConnector || (baseConfig.url === retainedConfig.url && genericAuthKind === retainedConnection.authKind)),
     );
     // The same app, address, kind of sign-in and owner, with a new value for each stored key: only the key changes. It becomes the next
-    // version of the stored one. A dedicated agent's key is set up anew below, because a new setup may choose another agent.
+    // version of the stored one. A dedicated agent's key is set up anew below, because a new setup may choose another agent. So is a
+    // connection with a secret address: a new address is not tried by asking at the stored one.
     const storedKeyPaths = (requestedResumeConnection?.credentialRefs ?? []).map(credentialRefConfigPath);
     const suppliedKeyPaths = Object.keys(credentialValues).filter((path) => credentialValues[path]!.trim());
     if (
@@ -2855,6 +2856,7 @@ export function toolAccessService(
       requestedResumeConnection.authKind === "api_key" && genericAuthKind === "api_key" &&
       requestedGrantKind !== "agent" && previousGrantKind === requestedGrantKind &&
       baseConfig.url === retainedConfig.url &&
+      requestedResumeConnection.credentialRefs.every((ref) => ref.placement === "header") &&
       storedKeyPaths.length > 0 && storedKeyPaths.length === suppliedKeyPaths.length &&
       storedKeyPaths.every((path) => suppliedKeyPaths.includes(path))
     ) {
@@ -2862,7 +2864,7 @@ export function toolAccessService(
       await assertAppAcceptsCredentials(connection, credentialValues, actor);
       const updated = await replaceStoredCredentials(connection, companyId, { credentialValues }, actor, {
         // Finishing the setup keeps the access that was saved for this app.
-        preserveAccess: retainedCustomMcpHasSavedProfile, agentInstructions: input.agentInstructions,
+        preserveAccess: retainedCustomMcpHasSavedProfile, agentInstructions: input.agentInstructions, setup: true,
       });
       forgetMcpHttpSessions(updated.id);
       emitConnectionUpdated(updated, connection, "gallery");
@@ -4324,6 +4326,12 @@ export function toolAccessService(
       await catalogDiscovery.remoteTools(connection, headers, actor, undefined, [], { live: true, trial: true });
     } catch (error) {
       if (isCallerAuthorizationFailure(error, actor)) throw error;
+      const answered = error instanceof HttpError ? asRecord(error.details).status : undefined;
+      if (answered === 401 || answered === 403) {
+        throw retainMcpConnectionFailure(error, unprocessable("The app didn't accept the new key, so nothing was changed. The old key stays in use.", {
+          code: "connection_key_not_accepted", connectionId: connection.id,
+        }));
+      }
       const failure = sanitizeHttpFailure(error);
       throw retainMcpConnectionFailure(error, new HttpError(healthFailureHttpStatus(failure), failure.message, {
         code: failure.code, ...unreachableServerRemediation(error, actor),
@@ -4369,7 +4377,12 @@ export function toolAccessService(
     companyId: string,
     input: { credentialValues: Record<string, string> },
     actor?: ActorInfo,
-    alongside: { preserveAccess?: boolean; agentInstructions?: typeof toolConnections.$inferSelect["agentInstructions"] } = {},
+    alongside: {
+      preserveAccess?: boolean;
+      agentInstructions?: typeof toolConnections.$inferSelect["agentInstructions"];
+      /** Setting an app up again records a personal change, and gives the shared default access back if it had been revoked. */
+      setup?: boolean;
+    } = {},
   ): Promise<typeof toolConnections.$inferSelect> {
     await assertCredentialDestination(db, connection);
     assertSupportedConnection(connection);
@@ -4534,6 +4547,12 @@ export function toolAccessService(
             createdByUserId: personalIdentity.subjectUserId,
           });
         }
+        if (alongside.setup) await tx.insert(toolAccessAuditEvents).values({
+          companyId, connectionId: connection.id, actorType: "user", actorId: personalIdentity.subjectUserId, outcome: "success",
+          action: personalIdentity.grant ? "connection_grant.updated" : "connection_grant.created",
+          reasonCode: personalIdentity.grant ? "personal_identity_reconnected" : "personal_identity_created",
+          details: { kind: "user", credentialSecretRefCount: credentialSecretRefs.length },
+        });
       }
       if (agentGrant) {
         const authorizer = await reauthorizeAgentGrant(tx, agentGrant, { authorizingUserId: connectionActorUserId(actor) });
@@ -4561,6 +4580,7 @@ export function toolAccessService(
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
+      if (alongside.setup && !grantIdentity) await ensureDefaultOrganizationGrant(nextConnection!, tx);
       await syncConnectionCredentialBindings(tx, nextConnection,
         grantIdentity ? credentialSecretRefs : []);
       return nextConnection;

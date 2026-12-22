@@ -3,10 +3,10 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  companies, companySecrets, companySecretVersions, connectionGrants, createDb, toolConnections,
+  companies, companySecrets, companySecretVersions, connectionGrants, createDb, toolAccessAuditEvents, toolConnections,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -42,6 +42,9 @@ describe("Change sign-in method on a connected custom app", () => {
         registration_endpoint: `${origin}/register`, response_types_supported: ["code"], code_challenge_methods_supported: ["S256"] });
     }
     const key = Object.keys(names).find((value) => req.headers.authorization === `Bearer ${value}` || req.headers["x-kite-key"] === value);
+    // An address of the app may hold a key too; then that one has to be right as well.
+    const addressed = new URL(req.url ?? "/", origin).searchParams.get("key");
+    if (addressed !== null && !names[addressed]) return res.writeHead(403).end();
     if (!key && refusal === "plain") return res.writeHead(403).end();
     if (!key) return res.writeHead(401, { "WWW-Authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"` }).end();
     if (slow?.key === key) { slow.asked(); await slow.answer; }
@@ -84,20 +87,20 @@ describe("Change sign-in method on a connected custom app", () => {
     return { asked: wasAsked, answer: () => { slow = null; answer(); } };
   }
 
-  async function connect(grantKind: "organization" | "user" = "organization", options: { path?: string; companyId?: string } = {}) {
+  async function connect(grantKind: "organization" | "user" = "organization", options: { path?: string; companyId?: string; address?: string } = {}) {
     const companyId = options.companyId ?? randomUUID(), keyPath = options.path ?? field;
     if (!options.companyId) await db.insert(companies).values({ id: companyId, name: "Kites", issuePrefix: `KT${companyId.slice(0, 6).toUpperCase()}` });
     const before = new Set((await db.select({ id: companySecrets.id }).from(companySecrets).where(eq(companySecrets.companyId, companyId))).map((row) => row.id));
     const path = `/api/companies/${companyId}/tools/apps`;
     const input = { name: "Kites", link, authMode: keyPath === field ? "bearer" : "custom_headers", grantKind };
     const { body } = await request(board).post(`${path}/connect`)
-      .send({ ...input, credentialValues: { [keyPath]: original } }).expect(201);
+      .send({ ...input, link: options.address ?? link, credentialValues: { [keyPath]: original } }).expect(201);
     const id: string = body.connectionId;
     const finish = (enabled: string[] = body.catalog.map((entry: { id: string }) => entry.id)) => request(board).post(`${path}/${id}/finish`)
       .send({ access: "all_agents", enabledCatalogEntryIds: enabled }).expect(200);
     await finish();
-    const change = (value: string) => request(board).post(`${path}/connect`)
-      .send({ ...input, applicationId: body.application.id, reconnectConnectionId: id, credentialValues: { [keyPath]: value } });
+    const change = (value: string, more: Record<string, string> = {}) => request(board).post(`${path}/connect`)
+      .send({ ...input, applicationId: body.application.id, reconnectConnectionId: id, credentialValues: { [keyPath]: value, ...more } });
     const row = async () => {
       const [{ status, enabled, authKind, config, credentialRefs, credentialSecretRefs, healthStatus }] = await db.select().from(toolConnections).where(eq(toolConnections.id, id));
       return { status, enabled, authKind, config, credentialRefs, credentialSecretRefs, healthStatus };
@@ -166,7 +169,7 @@ describe("Change sign-in method on a connected custom app", () => {
       refusal = how;
       try {
         const refused = await change(randomUUID());
-        expect(refused.status, JSON.stringify(refused.body)).toBeGreaterThanOrEqual(400);
+        expect.soft({ status: refused.status, code: refused.body.details?.code }).toEqual({ status: 422, code: "connection_key_not_accepted" });
       } finally { refusal = "plain"; }
       expect(await row()).toEqual(before);
       expect(before).toMatchObject({ status: "active", enabled: true, authKind: "api_key", healthStatus: "ok" });
@@ -228,6 +231,38 @@ describe("Change sign-in method on a connected custom app", () => {
     expect((await company.versions()).filter((version) => version.id === company.secret.id))
       .toEqual([{ id: company.secret.id, version: 1, value: "original", status: "current" }]);
     await company.check("original");
+  });
+
+  it("gives the company's own access back, if it had been taken away, along with the new key", async () => {
+    const { id, url, change, expectRotated } = await connect();
+    const access = () => db.select().from(connectionGrants).where(and(eq(connectionGrants.connectionId, id), eq(connectionGrants.isDefault, true)));
+    const [granted] = await access();
+    expect(granted).toMatchObject({ status: "active" });
+    await request(board).delete(`${url}/grants/${granted!.id}`).expect(200);
+    expect(await access()).toEqual([]);
+    await change(replacement).expect(201);
+    expect(await access()).toMatchObject([{ kind: "organization", status: "active", revokedAt: null, credentialSecretRefs: granted!.credentialSecretRefs }]);
+    await expectRotated();
+  });
+
+  it("records the change of a personal key", async () => {
+    const { id, change } = await connect("user");
+    const recorded = async () => (await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.connectionId, id)))
+      .filter((event) => event.action.startsWith("connection_grant.")).map(({ action, reasonCode, details }) => ({ action, reasonCode, details }));
+    expect(await recorded()).toEqual([{ action: "connection_grant.created", reasonCode: "personal_identity_created", details: { kind: "user", credentialSecretRefCount: 1 } }]);
+    await change(replacement).expect(201);
+    expect(await recorded()).toContainEqual({ action: "connection_grant.updated", reasonCode: "personal_identity_reconnected", details: { kind: "user", credentialSecretRefCount: 1 } });
+    expect(await recorded()).toHaveLength(2);
+  });
+
+  it("never stores a new secret address that the app was not asked at", async () => {
+    const { url, change, row, secrets } = await connect("organization", { address: `${link}?key=${original}` });
+    const before = await row();
+    expect(before.credentialRefs.map((ref) => ref.placement).sort()).toEqual(["header", "url"]);
+    const stored = await secrets();
+    const answer = await change(replacement, { "remote.url": `${link}?key=${randomUUID()}` });
+    if (answer.status >= 400) { expect(await row()).toEqual(before); expect(await secrets()).toEqual(stored); }
+    await request(board).post(`${url}/health-check`).expect(200);
   });
 
   it("keeps the access that was saved for the app when the change is finished", async () => {
