@@ -32,7 +32,7 @@ const object = (value: unknown): Record<string, unknown> =>
 export function holdOwnsBlockedStatus(
   action: Pick<typeof issueRecoveryActions.$inferSelect, "evidence" | "createdAt">,
   issue: Pick<typeof issues.$inferSelect, "id" | "status" | "statusVersion" | "lastStatusDecisionId" | "blockedTransitionAt">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt"> & { errorCode?: string | null },
 ): boolean {
   const block = nativeWorkspaceFinalizationBlockSchema.safeParse(action.evidence.workspaceFinalizationBlock);
   // A native no-replay hold records the Blocked status version its run's failure set.
@@ -43,7 +43,10 @@ export function holdOwnsBlockedStatus(
       && block.data.statusVersion === Number(issue.statusVersion) && block.data.priorDecisionId === issue.lastStatusDecisionId
     : action.evidence.nativeFailureBlock !== undefined
       ? failureBlock.runId === run.id && failureBlock.statusVersion === Number(issue.statusVersion)
-      : action.evidence.workspaceFinalizationBlock === undefined && issue.lastStatusDecisionId === null && blockedAt !== undefined
+      // Fork: the release of a review that the system stopped sets no Blocked without a receipt. Without one the block is
+      // somebody else's, however close in time.
+      : run.errorCode !== "github_review_superseded"
+        && action.evidence.workspaceFinalizationBlock === undefined && issue.lastStatusDecisionId === null && blockedAt !== undefined
         && run.finishedAt !== null && blockedAt >= run.finishedAt.getTime() - 1_000 && blockedAt <= action.createdAt.getTime() + 60_000);
 }
 
