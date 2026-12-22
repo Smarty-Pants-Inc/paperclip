@@ -19,18 +19,26 @@ export function readPiDriverCommandCapability(metadata: Record<string, unknown>)
   return Array.isArray(metadata.piRunAttachCapabilities) && metadata.piRunAttachCapabilities.includes("driver_command");
 }
 
-// Prints two fields, never the file: a provider state can be large and can hold a provider's credentials.
-const SAVED_PI_DRIVER_SCRIPT = `const s=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));
-const c=s.schema==="paperclip.runner.codex-provider-state.v1"&&s.config&&s.config.provider==="pi_rpc"?s.config:{};
-process.stdout.write(JSON.stringify({command:c.command??null,model:c.model??null}))`;
+/** A Pi driver's place in every pack. */
+export const PI_PACK_DRIVER_PATH = "dist/cli/pi-rpc-command.sh";
+
+// Prints two fields, never the file: a provider state can be large and can hold a provider's credentials. An error of the
+// parser quotes the file, so a failed read says only that it failed. The size limit is the one of the common reader.
+const SAVED_PI_DRIVER_SCRIPT = `try{const f=require("node:fs"),d=f.openSync(process.argv[1],f.constants.O_RDONLY|f.constants.O_NOFOLLOW),t=f.fstatSync(d);
+if(!t.isFile()||t.size>16777216)throw 0;const s=JSON.parse(f.readFileSync(d,"utf8"));
+const c=s&&s.schema==="paperclip.runner.codex-provider-state.v1"&&s.config&&s.config.provider==="pi_rpc"?s.config:{};
+process.stdout.write(JSON.stringify({command:c.command??null,model:c.model??null}))}catch{process.stderr.write("saved_pi_driver_unreadable");process.exitCode=1}`;
 
 /** The driver command and the model in a stopped Runner's own provider state on its box: what a Runner accepted last. Null
- * when the state can't be read or names no absolute path. */
-export async function readRemotePiDriver(runner: Pick<CommandManagedRuntimeRunner, "execute">, statePath: string): Promise<{ command: string; model: string | null } | null> {
+ * when the state can't be read, or names anything but the driver of a pack in one of `packRoots`: the box can write that
+ * file, and the Runner starts what the attachment names. */
+export async function readRemotePiDriver(runner: Pick<CommandManagedRuntimeRunner, "execute">, statePath: string,
+  packRoots: readonly string[]): Promise<{ command: string; model: string | null } | null> {
   const read = await runner.execute({ command: "node", args: ["-e", SAVED_PI_DRIVER_SCRIPT, statePath], bypassSession: true, timeoutMs: 10_000 });
   if (read.exitCode !== 0 || read.timedOut) return null;
   const { command, model } = JSON.parse(read.stdout) as { command: unknown; model: unknown };
-  return typeof command === "string" && posix.isAbsolute(command) ? { command, model: typeof model === "string" ? model : null } : null;
+  return typeof command === "string" && packRoots.some(root => command === posix.join(root, PI_PACK_DRIVER_PATH))
+    ? { command, model: typeof model === "string" ? model : null } : null;
 }
 
 /** From the attachment runnerd accepted, and the root of the pack this run was admitted on. */
