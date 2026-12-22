@@ -834,6 +834,8 @@ export function CoordinatorNeedsYou() {
   const counts = { decisions: 0, problems: 0, updates: 0 };
   for (const item of currentItems) if (!endedProblems.has(`${item.sourceKind}:${item.subject.id}`)) counts[needsYouSection(item)]++;
   const summarySections = (Object.keys(counts) as NeedsYouSection[]).filter(section => counts[section] > 0);
+  // Fork: when only ended cards are left, the line that counted them keeps its room, so that they stay where they are.
+  const keepsSummaryRoom = summarySections.length === 0 && currentItems.length > 0 && endedProblems.size > 0;
 
   const sectionHeading = (section: NeedsYouSection) => <h2 className="text-base font-medium" data-needs-you-section={section}>
     {NEEDS_YOU_SECTIONS[section].title}
@@ -890,6 +892,7 @@ export function CoordinatorNeedsYou() {
         return <span key={section}>{index ? " · " : ""}{counts[section]} {counts[section] === 1 ? label.slice(0, -1) : label}</span>;
       })}
     </p> : null}
+    {keepsSummaryRoom ? <p className="text-sm" aria-hidden="true">{"\u00a0"}</p> : null}
     {feedWaiting ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Loading decisions…</p> : null}
     {feedView.kind === "error" ? <QueryErrorState error={feedView.error} onRetry={feedView.retry} /> : null}
     {!feedWaiting && feedView.kind !== "error" && currentItems.length === 0 && (

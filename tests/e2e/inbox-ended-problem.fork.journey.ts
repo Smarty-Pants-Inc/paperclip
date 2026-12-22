@@ -96,8 +96,16 @@ for (const width of [1280, 393]) test(`a problem that ends by itself keeps its p
   await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "blocked", unblockDescriptor: { owner: "board", action: "Choose who does it." } } }));
   await expect(card(titles[2]!)).toHaveCount(1, { timeout: 45_000 });
   await expect(card(titles[2]!)).not.toHaveAttribute("data-attention-ended", "true");
+  // It is the last live one: the line above the cards has nothing left to count, and still no card moves.
+  await expect(page.locator("[data-needs-you-summary]")).toHaveText("1 problem");
+  // Its card has just come in: measure it once it stands still.
+  const top = async () => Math.round((await card(titles[2]!).boundingBox())!.y);
+  let last = await top();
+  await expect.poll(async () => { const before = last; last = await top(); return last === before; }, { intervals: [300] }).toBe(true);
   await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "todo" } }));
   await expect(card(titles[2]!)).toHaveAttribute("data-attention-ended", "true", { timeout: 45_000 });
+  await expect(page.locator("[data-needs-you-summary]")).toHaveCount(0);
+  expect(Math.abs(await top() - last), "the last card stays where it was").toBeLessThanOrEqual(1);
 
   // Another view and back: what had ended is gone.
   const views = page.getByRole("navigation", { name: "Inbox views" }).getByRole("link");
