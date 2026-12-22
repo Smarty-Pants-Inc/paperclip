@@ -1,6 +1,7 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, issueWatchdogs, type Db } from "@paperclipai/db";
+import { STUCK_TASK_INSTRUCTIONS } from "./recovery/stuck-task-instructions.js";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import type { providerHoldRuns } from "./attention-provider-limits.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -129,12 +130,23 @@ export function explicitBlockerCandidateCondition(tableAlias?: "bi") {
   return sql`(${issues.status} <> 'done' or ${issues.executionWorkspaceId} is not null)`;
 }
 
+/** Fork: an agent asked to get a stuck task moving is not progress on that task.
+ * It reads stuck until it moves. A watchdog that a person or an agent set still counts, also one saved with this
+ * rule's own text. The review left behind by a rule that was switched off does not. */
+export function notStuckTaskReview(id: SQL = sql`${issues.id}`, companyId: SQL = sql`${issues.companyId}`, originKind: SQL = sql`${issues.originKind}`) {
+  return sql`(${originKind} <> 'task_watchdog' or not exists (select 1 from ${issueWatchdogs}
+    where ${issueWatchdogs.companyId} = ${companyId} and ${issueWatchdogs.watchdogIssueId} = ${id} and ${issueWatchdogs.instructions} = ${STUCK_TASK_INSTRUCTIONS}
+      and (${issueWatchdogs.status} = 'disabled' or ${issueWatchdogs.updatedByUserId} is null and ${issueWatchdogs.updatedByAgentId} is null)))`;
+}
+
 /** Canonical open non-hidden child-blocker predicate shared between the probe and BFS. */
 export function openChildBlockerCondition(tableAlias?: "child") {
   if (tableAlias) {
-    return sql`${sql.raw(tableAlias)}.hidden_at is null and ${sql.raw(tableAlias)}.status not in ('done', 'cancelled')`;
+    return sql`${sql.raw(tableAlias)}.hidden_at is null and ${sql.raw(tableAlias)}.status not in ('done', 'cancelled')
+      and ${notStuckTaskReview(sql.raw(`${tableAlias}.id`), sql.raw(`${tableAlias}.company_id`), sql.raw(`${tableAlias}.origin_kind`))}`;
   }
-  return sql`${issues.hiddenAt} is null and ${issues.status} not in ('done', 'cancelled')`;
+  return sql`${issues.hiddenAt} is null and ${issues.status} not in ('done', 'cancelled')
+    and ${notStuckTaskReview()}`;
 }
 
 /** Canonical live heartbeat-run status predicate shared between the probe and evidence queries. */

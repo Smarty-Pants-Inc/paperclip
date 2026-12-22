@@ -33,6 +33,7 @@ export const DELIVERY_QUEUES = {
   assignedWorkInvariant: "assigned-work-invariant",
   resolvedDependencies: "resolved-dependencies",
   taskWatchdogs: "task-watchdogs",
+  stuckTasks: "stuck-tasks",
   staleIssueLocks: "stale-issue-locks",
   scheduledRetryDispatch: "scheduled-retry-dispatch",
   queuedRunDispatch: "queued-run-dispatch",

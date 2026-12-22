@@ -286,6 +286,8 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableInteractiveDecisionViews === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
+  const enableStuckTaskQuietPeriod = experimentalQuery.data?.enableStuckTaskQuietPeriod === true;
+  const enableAgentsFirstStuckTasks = experimentalQuery.data?.enableAgentsFirstStuckTasks === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
   const enablePaperclipDeveloperMode =
     experimentalQuery.data?.enablePaperclipDeveloperMode === true;
@@ -303,6 +305,8 @@ export function InstanceExperimentalSettings() {
     "autoRestartDevServerWhenIdle",
     "enableManagedSandboxOnly",
     "enablePaperclipDeveloperMode",
+    "enableStuckTaskQuietPeriod",
+    "enableAgentsFirstStuckTasks",
     "enableServerInfoDebugView",
     "enableIssuePlanDecompositions",
   ] satisfies InstanceFeatureKey[]).some(isVisible);
@@ -857,6 +861,34 @@ export function InstanceExperimentalSettings() {
               ) : null}
             </ExperimentalSettingCard>
           ) : null}
+
+          <ExperimentalToggleCard
+            heading="h3"
+            title="Quiet Period for Stuck Tasks"
+            description="Show a person's card for a stuck task only when it has been stuck for 30 minutes. Questions, approvals and sign-ins still show at once."
+            checked={enableStuckTaskQuietPeriod}
+            onCheckedChange={(checked) =>
+              toggleMutation.mutate({ enableStuckTaskQuietPeriod: checked })
+            }
+            disabled={toggleMutation.isPending}
+            settingKey="enableStuckTaskQuietPeriod"
+            managed={managedKeys.enableStuckTaskQuietPeriod}
+            ariaLabel="Toggle quiet period for stuck tasks experimental setting"
+          />
+
+          <ExperimentalToggleCard
+            heading="h3"
+            title="Agents First for Stuck Tasks"
+            description="During the quiet period, ask a stuck task's agent, then each manager up the reporting chain. Needs Quiet Period for Stuck Tasks."
+            checked={enableAgentsFirstStuckTasks}
+            onCheckedChange={(checked) =>
+              toggleMutation.mutate({ enableAgentsFirstStuckTasks: checked })
+            }
+            disabled={toggleMutation.isPending}
+            settingKey="enableAgentsFirstStuckTasks"
+            managed={managedKeys.enableAgentsFirstStuckTasks}
+            ariaLabel="Toggle agents first for stuck tasks experimental setting"
+          />
 
           <ExperimentalToggleCard
             heading="h3"
