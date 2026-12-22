@@ -15587,6 +15587,7 @@ async function executePaperclipNativeSessionAttempt(
   let crashResumeOpened = false;
   // Fork: the retry budget belongs to the launch, not the provider conversation.
   let signInStopped = false;
+  const signInAction = "The Runner could not resume the saved Pi conversation. Automatic retries stopped. Check the computer connection, then retry the task.";
   const startupContextBeforeClaim = nativeSessionStartups.get(input.execution.binding.runId)?.executionContext;
   try {
     attempt = await trace.measure(
@@ -17942,10 +17943,12 @@ async function executePaperclipNativeSessionAttempt(
             retryRunnerSignIn: async (failure, saved, retried) => {
               if (runnerExecution.provider.kind !== "pi_rpc" || failure.failureClass || failure.providerFailure) return false;
               const authority = failedRunnerSignIn(failure.cause);
-              if (!authority) return false;
+              // A second unclassified launch failure (e.g. acquiring the endpoint)
+              // is not a provider rejection either. Never fall through to a third launch.
+              if (!authority && !retried) return false;
               if (startupForAdmission?.stopRequested) throw new NativeCancellationPendingRecoveryError();
               const { runId, companyId } = runnerExecution.binding;
-              if (!retried && failure.runnerExitConfirmed === true && attempt === 1 && !input.restartRecovery && !remoteWarmRecovery
+              if (authority && !retried && failure.runnerExitConfirmed === true && attempt === 1 && !input.restartRecovery && !remoteWarmRecovery
                 && !retainedTransition && !claimedStopCleanup && saved.providerSessionId && saved.activeTurnId == null
                 && await controlPlane.provesNoRunProviderWork({ signal: AbortSignal.timeout(30_000) }).catch(() => false)
                 && await restoreUnconnectedPiAttach({ db: input.db, execution: runnerExecution, authority,
@@ -17958,7 +17961,8 @@ async function executePaperclipNativeSessionAttempt(
                 return true;
               }
               signInStopped = true;
-              throw failure.cause;
+              if (authority) throw failure.cause;
+              throw new Error("Runner could not restart the saved Pi conversation after sign-in failed.", { cause: failure.cause });
             },
             onSessionAdmission: async () => {
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
@@ -19388,6 +19392,7 @@ async function executePaperclipNativeSessionAttempt(
                     ? "Provider files could not be verified after two read attempts. Inspect the retained workspace and command transport before retrying the original run."
                   : sourceFailureCode === "runner_task_admission_rejected"
                     ? RUNNER_TASK_ADMISSION_REJECTED_ACTION
+                  : signInStopped ? signInAction
                   : sourceFailureCode === "runner_ingress_access_rejected"
                     ? "The computer provider rejected access. Restore the environment's credentials or permissions before retrying. Automatic retries are stopped."
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
@@ -19615,6 +19620,7 @@ async function executePaperclipNativeSessionAttempt(
               ? nativeCleanupRefusalAction(completedTurnCleanup)
               : sourceFailureCode === "runner_task_admission_rejected"
                 ? RUNNER_TASK_ADMISSION_REJECTED_ACTION
+              : signInStopped ? signInAction
               : sourceFailureCode === "runner_ingress_access_rejected"
                 ? "The computer provider rejected access. Restore the environment's credentials or permissions before retrying. Automatic retries are stopped."
               : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
