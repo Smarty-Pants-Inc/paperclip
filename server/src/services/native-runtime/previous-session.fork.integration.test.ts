@@ -15,6 +15,8 @@ import { buildNativeHarnessBackupManifest } from "./native-session-executor.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 const tool = "read_previous_session";
+const notOffered = { outcome: "failed", code: "reader_not_offered",
+  message: "The previous-session reader is not available to this run. Continue from the task's current state." };
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
 describeEmbeddedPostgres("fresh native conversation: previous session", () => {
@@ -204,7 +206,7 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
     await t.db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(eq(heartbeatRuns.id, t.runId));
     expect(await t.firstInput()).not.toContain(tool);
     expect(t.authority.definitions()).not.toContainEqual(expect.objectContaining({ name: tool }));
-    await expect(t.read()).rejects.toMatchObject({ status: 403 });
+    expect(await t.read()).toEqual(notOffered);
   });
 
   it.each(["generation", "agent", "task"] as const)("no prior conversation across a different %s", async other => {
@@ -213,8 +215,8 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
     expect(input).toContain("Continue the inspection.");
     expect(input).not.toContain(tool);
     expect(t.authority.definitions()).not.toContainEqual(expect.objectContaining({ name: tool }));
-    await expect(t.read()).rejects.toMatchObject({ status: 403 });
-    await expect(t.read({ runId: t.runId })).rejects.toMatchObject({ status: 403 });
+    expect(await t.read()).toEqual(notOffered);
+    expect(await t.read({ runId: t.runId })).toEqual(notOffered);
   });
 
   it("pages only verified messages, withholds company values and audits the read", async () => {
