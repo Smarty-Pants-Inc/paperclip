@@ -9915,7 +9915,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   observedRunPending={observedRunPending}
                   observedAgentId={interruptionRun?.agentId} assigneeAgentId={issue.assigneeAgentId}
                   observedSandboxStopPending={interruptionRun?.environment?.driver === "sandbox" && interruptionRun.environmentLease?.failureReason === "sandbox_stop_pending"}
-                  blocker={recoveryDisplay.noticeBlocker}
+                  blocker={recoveryDisplay.noticeBlocker} nothingHeld={!issue.executionBlocker && !issue.activeRecoveryAction}
                   issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}
                   agentConfigHref={issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId) ? agentDetailHref(agentRouteRef(agentMap.get(issue.assigneeAgentId)!), "runtime") : undefined}
                   preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}
