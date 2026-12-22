@@ -1,13 +1,13 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
-import type { DurablePrpControlPlane, RunnerProcessResult } from "../control-plane/durable-prp-control-plane.js";
+import { DurablePrpControlPlane, type RunnerProcessResult } from "../control-plane/durable-prp-control-plane.js";
 import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 
@@ -101,6 +101,10 @@ async function warmSession(input: { handler: (call: number) => Promise<Reply>; c
   return {
     runId: `run-unanswered-${id}`, core: () => authority!, stateFile: join(root, "control-plane", "control-plane-state.json"), traceFile, turn, runnerState, sealed, handled: () => handled,
     sessionBytes: () => sha(sessionFile), runnerPid: () => children[0]!.pid!,
+    runnerEnded: () => children[0]!.exitCode !== null || children[0]!.signalCode !== null,
+    /** What a new controller finds in the saved journal. It refuses a file that is not valid. */
+    reloadedCommands: () => new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), identity: authority!.store.state.identity,
+      expectedRunnerVersion: "0.0.0", expectedRunnerDigest: `sha256:${"0".repeat(64)}` }).store.state.commands.map(({ type, status }) => ({ type, status })),
     attach: (runId: string) => (bundle.transport as unknown as { attachRun(next: { runId: string; turnId: string; itemId: string }): Promise<void> })
       .attachRun({ runId, turnId: `${runId}-turn`, itemId: `${runId}-item` }),
     /** The controller goes away; a new one adopts the same Runner and looks up the receipts of the earlier one's calls. */
@@ -224,23 +228,27 @@ it("goes on to suspend and refuse when the journal has no room for every unanswe
   const session = await warmSession({ handler: never, calls: 4 });
   try {
     await session.turn(session.runId, 4);
-    // Fill the journal up to one free slot with settled finishes, which it never evicts. The first write takes that
-    // slot, the second takes the place of the one evictable command (session.open), and the third finds no room.
-    const { commands } = session.core().store.state;
-    while (commands.length < 499) commands.unshift({ ...commands[0]!, commandId: `command_filler_${commands.length}`, type: "semantic_tool.result",
-      status: "completed", payload: { callId: `filler-${commands.length}`, operationId: "paperclip_finish", result: {}, isError: false } });
+    // Fill the journal up to one free slot with drains that the Runner acknowledged, which it never evicts. The first write
+    // takes that slot, the second takes the place of the one evictable command (session.open), and the third finds no room.
+    const core = session.core();
+    while (core.store.state.commands.length < 499) {
+      const { commandId } = core.queueCommand("runner.drain", {}, undefined, true);
+      await vi.waitFor(() => expect(core.commandOutcome(commandId)?.status).toBe("completed"), { timeout: 10_000, interval: 1 });
+    }
     const before = await session.sessionBytes();
     const refusal = await session.close();
     expect(refusal).toMatchObject({ code: "native_session_close_unrecoverable", semanticToolsSettled: false, missingProof: "tool_results_settled",
       settlement: { runnerSuspended: true, semanticTools: { persistenceFailed: true, callbacksRunning: 2,
         failures: [{ stage: "persist_result", code: "command_journal_full", operationId: "get_task_context" }] } } });
-    expect(session.toolResults().filter(result => result.isError)).toEqual(Array.from({ length: 2 }, () => ({ status: "completed", isError: true, code: "semantic_tool_result_expired" })));
+    expect(session.toolResults()).toEqual(Array.from({ length: 2 }, () => ({ status: "completed", isError: true, code: "semantic_tool_result_expired" })));
+    expect(session.reloadedCommands().slice(-3)).toEqual([{ type: "semantic_tool.result", status: "completed" },
+      { type: "semantic_tool.result", status: "completed" }, { type: "runner.suspend", status: "completed" }]);
     // The rest of the close still ran: the Runner suspended, and its unsettled state and session file were sealed.
     expect(await session.runnerState()).toMatchObject({ lifecycle: "suspended" });
     expect(session.sealed).toEqual([before]);
     expect(session.handled()).toBe(4);
   } finally { await session.dispose(); }
-}, 60_000);
+}, 120_000);
 
 it.each([
   { fault: "the new file cannot be made", block: (file: string) => renameSync(dirname(file), `${dirname(file)}.away`),
@@ -259,7 +267,7 @@ it.each([
   try {
     await session.turn(session.runId, 4);
     const before = await session.sessionBytes();
-    const saved = readFileSync(file, "utf8");
+    const saved = session.reloadedCommands();
     block(file);
     blocked = true;
     const refusal = await session.close();
@@ -267,8 +275,7 @@ it.each([
     expect(refusal).toMatchObject({ code: "native_session_close_unrecoverable", semanticToolsSettled: false, missingProof: "tool_results_settled",
       settlement: { runnerSuspended: true, semanticTools: { persistenceFailed: true, callbacksRunning: 4,
         failures: [{ stage: "persist_result", operationId: "get_task_context" }] } } });
-    const commands = (state: string) => (JSON.parse(state) as { commands: Array<{ type: string; status: string }> }).commands.map(({ type, status }) => ({ type, status }));
-    expect(commands(readFileSync(file, "utf8"))).toEqual([...commands(saved), { type: "runner.suspend", status: "completed" }]);
+    expect(session.reloadedCommands()).toEqual([...saved, { type: "runner.suspend", status: "completed" }]);
     expect(session.toolResults()).toEqual([]);
     // The Runner suspended, its unsettled state was sealed, and both trace files end with their closing record.
     expect(await session.runnerState()).toMatchObject({ lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null });
@@ -279,6 +286,40 @@ it.each([
     }
     expect(session.handled()).toBe(4);
   } finally { clearInterval(poll); clearTimeout(limit); unblock(); await session.dispose(); }
+}, 60_000);
+
+it.each([
+  // The new file is in place, but the directory entry cannot be synced: nobody knows which file a crash would leave.
+  { fault: "it is unknown which file is saved", clearsAfterFailure: true, saved: [{ type: "semantic_tool.result", status: "pending" }],
+    block: (file: string) => chmodSync(dirname(file), 0o300), clear: (file: string) => chmodSync(dirname(file), 0o700) },
+  { fault: "no write works until the close is over", clearsAfterFailure: false, saved: [],
+    block: (file: string) => chmodSync(dirname(file), 0o500), clear: (file: string) => chmodSync(dirname(file), 0o700) },
+])("stops the Runner, finishes the trace and seals nothing when the suspend cannot be journaled ($fault)", async ({ clearsAfterFailure, saved, block, clear }) => {
+  const session = await warmSession({ handler: never, calls: 4 });
+  const file = session.stateFile;
+  const settlement = () => session.core().semanticToolSettlementDiagnostics() as { persistenceFailed: boolean };
+  const poll = setInterval(() => { if (clearsAfterFailure && settlement().persistenceFailed) clear(file); }, 1);
+  try {
+    await session.turn(session.runId, 4);
+    const before = await session.sessionBytes();
+    const journal = session.reloadedCommands();
+    block(file);
+    const refusal = await session.close();
+    clear(file);
+    expect(refusal).toMatchObject({ code: "native_session_close_unrecoverable", semanticToolsSettled: false, missingProof: "suspended",
+      settlement: { runnerSuspended: false, runnerRetained: false, semanticTools: { persistenceFailed: true, callbacksRunning: 4 } } });
+    // The Runner is stopped, and nothing new is sealed: the last good checkpoint stays.
+    expect(session.runnerEnded()).toBe(true);
+    expect(session.sealed).toEqual([]);
+    expect(await session.sessionBytes()).toBe(before);
+    // This controller closes its own trace file. The Runner's has no closing record, so the trace never passes as complete.
+    const lastRecord = (trace: string) => (JSON.parse(readFileSync(trace, "utf8").trimEnd().split("\n").at(-1)!) as { kind: string }).kind;
+    expect(lastRecord(`${session.traceFile}.rehydration`)).toBe("trace_status");
+    expect(lastRecord(session.traceFile)).not.toBe("trace_status");
+    // A new controller can load the journal, and it holds no outcome as delivered.
+    expect(session.reloadedCommands()).toEqual([...journal, ...saved]);
+    expect(session.handled()).toBe(4);
+  } finally { clearInterval(poll); clear(file); await session.dispose(); }
 }, 60_000);
 
 it("never records an outcome for a call whose turn is still open: a Stop in the middle of a turn is refused and says why", async () => {
