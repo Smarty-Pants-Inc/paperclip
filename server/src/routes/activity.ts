@@ -20,7 +20,12 @@ import { logActivity } from "../services/activity-log.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
-import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
+import {
+  isCloudSupportSession,
+  withoutGoogleActivityDetailsForSupportSession,
+  withoutGoogleRunContentForSupportSession,
+  withoutHiddenCommentInputOriginsForSupportSession,
+} from "../services/cloud-support-session.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { withoutActedVia } from "../services/activity-origin.js";
@@ -439,7 +444,10 @@ export function activityRoutes(db: Db) {
         typeof req.query.commentIds === "string" && req.query.commentIds ? req.query.commentIds.split(",") : [],
       );
       if (!parsed.success) throw badRequest("commentIds must contain at most 100 UUIDs");
-      res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data));
+      const facts = await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data);
+      res.json(isCloudSupportSession(req.actor)
+        ? await withoutHiddenCommentInputOriginsForSupportSession(db, req.actor, issue.companyId, facts)
+        : facts);
       return;
     }
     const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));

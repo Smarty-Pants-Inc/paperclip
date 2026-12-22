@@ -19,6 +19,7 @@ import {
   withoutGoalTextForSupportSession,
   withoutGoogleRunContentForSupportSession,
   withoutHandoffTextForSupportSession,
+  withoutHiddenCommentInputOriginsForSupportSession,
   withoutRecoveryTextForSupportSession,
 } from "../services/cloud-support-session.js";
 import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-access/connections/google-content-retention.js";
@@ -9284,6 +9285,17 @@ export function issueRoutes(
           }),
       });
 
+      if (isCloudSupportSession(req.actor)) {
+        const facts = await withoutHiddenCommentInputOriginsForSupportSession(
+          db, req.actor, companyId, [...inputFactsByIssue.values()].flat(),
+        );
+        let offset = 0;
+        for (const [issueId, rows] of inputFactsByIssue) {
+          inputFactsByIssue.set(issueId, facts.slice(offset, offset + rows.length));
+          offset += rows.length;
+        }
+      }
+
       const emptyMarkers: ReadonlySet<string> = new Set<string>();
       const recentCommentsByIssue = new Map<string, Awaited<ReturnType<typeof readRecentComments>>>();
       for (const issue of readableIssues) {
@@ -9497,9 +9509,12 @@ export function issueRoutes(
             latestCommentId: window.latestCommentId,
             hasMore: window.hasMore,
           };
+      const facts = inputFactsByIssue.get(issue.id) ?? [];
       return {
         recentComments: redactForIssue(issue.id, payload),
-        commentInputFacts: inputFactsByIssue.get(issue.id) ?? [],
+        commentInputFacts: isCloudSupportSession(req.actor)
+          ? await withoutHiddenCommentInputOriginsForSupportSession(db, req.actor, issue.companyId, facts)
+          : facts,
       };
     };
     const readSingleRecentActivity = async () => {

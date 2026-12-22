@@ -17,7 +17,7 @@ import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { WebSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issues, principalPermissionGrants, type Db } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issues, principalPermissionGrants, toolApplications, toolCallEvents, toolConnections, type Db } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -546,6 +546,25 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(activityLog).values({ companyId, actorType: "user", actorId: userId, action: "tool_example.noted", entityType: "issue", entityId: issueId,
       details: { note: "Hidden from support." }, actedVia: { kind: "user_key", keyId, keyName: KEY_NAME } });
 
+    // A comment names a run that used Google Workspace in the snippet logged by the comment route.
+    const agentId = randomUUID(), runId = randomUUID(), applicationId = randomUUID(), connectionId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Example Worker" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, invocationSource: "assignment", status: "succeeded" });
+    await db.insert(toolApplications).values({ id: applicationId, companyId, name: "Google Workspace", type: "mcp_http" });
+    await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId, name: "Google Workspace",
+      uid: `google-workspace/${connectionId}`, transport: "mcp_remote", config: { sourceTemplateKey: "google-workspace" } });
+    await db.insert(toolCallEvents).values({ companyId, connectionId, runId, eventType: "call_completed" });
+    const commented = await request(origin).post(`/api/issues/${issueId}/comments`).set(withKey(token)).send({ body: `Please check run ${runId}.` });
+    expect(commented.status, failure(commented)).toBe(201);
+    const fact = (await taskActivity(userId, issueId)).find((row) => row.action === "issue.comment_added" && row.details?.commentId === commented.body.id);
+    expect(String(fact?.details?.bodySnippet).includes(runId)).toBe(true);
+
+    // Two tasks with comments exercise the batched query. The second comment's origin stays visible.
+    const other = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId)).send({ title: "Check the labels", status: "todo" });
+    expect(other.status, failure(other)).toBe(201);
+    const ordinary = await request(origin).post(`/api/issues/${other.body.id}/comments`).set(withKey(token)).send({ body: "Labels checked." });
+    expect(ordinary.status, failure(ordinary)).toBe(201);
+
     // Paperclip staff arrive with Cloud's trusted headers and the support marker; this one may read the company in full.
     const staffId = `staff-${randomUUID().slice(0, 8)}`;
     await db.insert(authUsers).values({ id: staffId, name: "Example Staff", email: `${staffId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -573,6 +592,36 @@ const support = await getEmbeddedPostgresTestSupport();
         };
         expect(await read(asPerson(userId))).toEqual({ view, actorId: userId, details: true, actedVia: { kind: "user_key", keyId, keyName: KEY_NAME } });
         expect(await read(support)).toEqual({ view, actorId: userId, details: false, actedVia: null });
+      }
+
+      const activity = await request(origin).get(views.task.path).set(support);
+      expect(activity.status, failure(activity)).toBe(200);
+      const hidden = (activity.body as ActivityRow[]).find((row) => row.id === fact!.id);
+      expect(hidden?.details === null).toBe(true);
+      const inputs = {
+        "comment-inputs": `/api/issues/${issueId}/activity?view=comment-inputs&commentIds=${commented.body.id}`,
+        "issue chat-bootstrap": `/api/issues/${issueId}/chat-bootstrap`,
+        "company chat-bootstrap": `/api/companies/${companyId}/issues/chat-bootstrap?ids=${issueId},${other.body.id}`,
+      };
+      const expected = { kind: "user_key", keyId, keyName: KEY_NAME };
+      for (const [view, path] of Object.entries(inputs)) {
+        const read = async (headers: Record<string, string>) => {
+          const res = await request(origin).get(path).set(headers);
+          expect(res.status, `${view}: ${failure(res)}`).toBe(200);
+          if (view === "company chat-bootstrap") {
+            const otherRows = res.body.items[1].commentInputFacts as ActivityRow[];
+            expect(otherRows.find((row) => row.details?.commentId === ordinary.body.id)?.actedVia, view).toEqual(expected);
+          }
+          const rows = (Array.isArray(res.body) ? res.body : (res.body.items?.[0] ?? res.body).commentInputFacts) as ActivityRow[];
+          const row = rows.find((entry) => entry.id === fact!.id);
+          expect(row?.actorId, view).toBe(userId);
+          return row!.actedVia;
+        };
+        expect(await read(asPerson(userId)), view).toEqual(expected);
+        const via = await read(support);
+        const text = JSON.stringify([via]);
+        expect.soft({ isNull: via === null, hasId: text.includes(keyId), hasName: text.includes(KEY_NAME) }, view)
+          .toEqual({ isNull: true, hasId: false, hasName: false });
       }
     } finally {
       if (previousToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;

@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { issues, toolConnections, toolInvocations, type Db } from "@paperclipai/db";
+import { issues, toolConnections, toolInvocations, type activityLog, type Db } from "@paperclipai/db";
 import { isGoogleWorkspaceSourceTemplateKey } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { googleConnectionIdsSql } from "./tool-access/connections/google-technical-information.js";
@@ -352,6 +352,20 @@ export async function withoutGoogleActivityDetailsForSupportSession<T extends {
       || (row.actorType === "user" && !row.action.startsWith("tool"));
     return isHidden || !hasKnownSource ? withoutActivityContent(row) : row;
   });
+}
+
+/** A comment input fact must show the same origin as the corresponding activity entry. */
+export async function withoutHiddenCommentInputOriginsForSupportSession(
+  db: Pick<Db, "select">,
+  actor: SupportSessionActor,
+  companyId: string,
+  rows: Array<typeof activityLog.$inferSelect>,
+) {
+  const attributed = rows.filter((row) => row.actedVia !== null);
+  if (attributed.length === 0) return rows;
+  const filtered = await withoutGoogleActivityDetailsForSupportSession(db, actor, companyId, attributed);
+  const origins = new Map(filtered.map((row) => [row.id, row.actedVia]));
+  return rows.map((row) => ({ ...row, actedVia: origins.get(row.id) ?? null }));
 }
 
 function withoutActivityContent<T extends object>(row: T): T {
