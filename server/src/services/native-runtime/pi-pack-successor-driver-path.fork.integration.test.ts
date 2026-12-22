@@ -257,7 +257,7 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
     let turns = 0;
 
     /** The person's next message: one run of the conversation on the pack the environment maps now. */
-    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean }) => {
+    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string> }) => {
       let runId = first.runId, runnerInstanceId = native.runnerInstanceId;
       if (turns++ > 0) {
         runId = randomUUID();
@@ -313,8 +313,8 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: message.pack.root }));
       const outcome = await executePaperclipNativeSession({ db, execution, useRunnerd: true, runnerInstanceId, runnerIngressAuthorized: true,
         runnerRemoteBinaryPath: message.runnerd ?? defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: message.pack.root,
-        runnerEnvironment: { PATH: process.env.PATH!, ...(message.planning ? { PAPERCLIP_PI_DISABLED_TOOLS: '["web_search"]', PAPERCLIP_PI_SUBAGENTS: "on",
-          PAPERCLIP_CONFIGURED_ENV_KEYS: '["PAPERCLIP_PI_DISABLED_TOOLS","PAPERCLIP_PI_SUBAGENTS"]' } : {}) }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
+        runnerEnvironment: { PATH: process.env.PATH!, ...(message.configured ? { ...message.configured,
+          PAPERCLIP_CONFIGURED_ENV_KEYS: JSON.stringify(Object.keys(message.configured).sort()) } : {}) }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
         onLog: async (stream, line) => { logs.push(`${stream}: ${line.trim().slice(0, 400)}`); },
       }).then(result => ({ result, error: null }), (error: unknown) => ({ result: null, error }));
       if (!message.expectFailure) expect(outcome.result, `${String(outcome.error)}\n${logs.slice(-15).join("\n")}`).toMatchObject({ exitCode: 0, timedOut: false });
@@ -432,19 +432,26 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
     } finally { await chat.close(); }
   }, 180_000);
 
-  realProcessIt("a Plan-mode run starts Pi without the tools that change something, and the next Plan run continues that conversation", async () => {
+  realProcessIt("a Plan-mode run starts Pi without the tools that change something, and the next Plan run and the work after it continue that conversation", async () => {
     const chat = await conversation({ born: "baked" });
     try {
-      const first = await chat.send({ reply: "First plan.", pack: chat.packA, planning: true });
+      // A project, a routine or the agent itself may set the same names: in Plan mode the server's word counts.
+      const configured = { PAPERCLIP_PI_DISABLED_TOOLS: '["web_search"]', PAPERCLIP_PI_READ_ONLY: "off", PAPERCLIP_PI_SUBAGENTS: "on" };
+      const first = await chat.send({ reply: "First plan.", pack: chat.packA, planning: true, configured });
       await chat.park();
-      const second = await chat.send({ reply: "Second plan.", pack: chat.packA, planning: true });
+      const second = await chat.send({ reply: "Second plan.", pack: chat.packA, planning: true, configured });
+      // Pi is still running and has only the tools of the plan. The work needs its own start.
+      const work = await chat.send({ reply: "Done.", pack: chat.packA, configured });
       const log = await chat.driverLog();
       // The driver's own read-only start, and for a driver from before that setting the list it knows, with the agent's own entries.
       const readOnly = { event: "read only", readOnly: "on", disabled: ["web_search", "bash", "powershell", "edit", "write"], subagents: "off" };
-      expect(log.filter(entry => entry.event === "read only")).toEqual([expect.objectContaining(readOnly), expect.objectContaining(readOnly)]);
+      expect(log.filter(entry => entry.event === "read only")).toEqual([expect.objectContaining(readOnly), expect.objectContaining(readOnly),
+        expect.objectContaining({ readOnly: "off", disabled: ["web_search"], subagents: "on" })]);
+      expect(new Set(log.filter(entry => entry.event === "read only").map(entry => entry.pid)).size).toBe(3);
       const opened = log.find(entry => entry.event === "thread/start")!;
-      expect(log.filter(entry => entry.event === "thread/resume")).toEqual([expect.objectContaining({ thread: opened.thread, replies: ["First plan."] })]);
-      expect([first, second].map(run => run.result?.summary)).toEqual(["First plan.", "Second plan."]);
+      expect(log.filter(entry => entry.event === "thread/resume")).toEqual([expect.objectContaining({ thread: opened.thread, replies: ["First plan."] }),
+        expect.objectContaining({ thread: opened.thread, replies: ["First plan.", "Second plan."] })]);
+      expect([first, second, work].map(run => run.result?.summary)).toEqual(["First plan.", "Second plan.", "Done."]);
     } finally { await chat.close(); }
   }, 180_000);
 

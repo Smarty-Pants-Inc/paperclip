@@ -4,10 +4,11 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { asc, eq } from "drizzle-orm";
 import { expect } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { agentInstructionsService } from "../agent-instructions.js";
 import { heartbeatService } from "../heartbeat.js";
 
 const MODEL = "example/model";
@@ -63,11 +64,19 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model: MODEL, lifecycleMode }, runtimeConfig: {}, permissions: {} });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Look at April", status: "in_progress", priority: "medium",
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const { adapterConfig } = await agentInstructionsService(db).materializeManagedBundle(agent!, { "AGENTS.md": "Work carefully." });
+    await db.update(agents).set({ adapterConfig }).where(eq(agents.id, agentId));
+    // A project may set the same name. The agent's own directory is the server's word.
+    const projectId = randomUUID();
+    await db.insert(projects).values({ id: projectId, companyId, name: "Reports", status: "in_progress",
+      env: { AGENT_HOME: { type: "plain", value: "/elsewhere" } } } as typeof projects.$inferInsert);
+    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Look at April", status: "in_progress", priority: "medium",
       workMode: "standard", assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
 
+    const homes: (string | undefined)[] = [];
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
-    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: (execution, context) => {
       const { runId } = execution.binding, contract = execution.completionContract.contract;
       const planning = "executionMode" in execution && execution.executionMode === "plan";
       const backend = (async () => {
@@ -77,6 +86,7 @@ child.on('exit', code => process.exit(code ?? 0));
             criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
           evidence: [], verification: [], attentionRequests: [],
           artifacts: planning ? [{ kind: "native_provider_plan", ref: "<proposed_plan>\n1. Read it.\n</proposed_plan>" }] : [] }));
+        homes.push(context?.runnerEnvironment?.().AGENT_HOME);
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
           const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: MODEL,
             runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [],
@@ -118,6 +128,7 @@ child.on('exit', code => process.exit(code ?? 0));
     const lines = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line) as [string, string, number]);
     expect(lines.map(([what, thread]) => [what, thread])).toEqual([["new", "conversation-1"], ["turn", "conversation-1"],
       ["resumed", "conversation-1"], ["turn", "conversation-1"], ["resumed", "conversation-1"], ["turn", "conversation-1"]]);
+    expect(homes.map(home => home?.includes(`/agents/${agentId}/`))).toEqual([true, true, true]);
     // Pi reads its tools at its start, so the process of one mode never serves the other.
     expect(new Set(lines.map(([, , pid]) => pid)).size).toBe(3);
   }, 200_000);
