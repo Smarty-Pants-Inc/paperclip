@@ -108,7 +108,7 @@ import {
   type WorkspaceStorageRetryCode,
 } from "../workspace-provider-failure.js";
 import { assertAttachedPortableTask, readyPortableTaskSource, unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
-import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
+import { environmentTaskOperationSchema, environmentTaskResultSchema, readEnvironmentSyncErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
   createPluginRunnerTaskOwner,
@@ -1362,7 +1362,7 @@ type WarmNativeSession = {
   ingressOwner?: NativeWarmIngressOwner;
   onReleased: () => void;
   sessionCheckpointPersisted?: (snapshot: PersistedNativeSession) => void;
-  checkpointWarm?: (runId: string, isIdle: () => boolean) => Promise<boolean>;
+  checkpointWarm?: (runId: string, isIdle: () => boolean, onRefused?: (error: unknown) => void) => Promise<boolean>;
   checkpointInFlight?: Promise<void>;
   preparationClose?: WarmPreparationClose;
   /** Only the hand-over close waiting for this transfer may consume its unpublished directory. */
@@ -1921,7 +1921,28 @@ function currentHandoverCapture(scope: string) {
   return capture;
 }
 
-function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession): void {
+/** Fork: how long a failed idle save waits until it is tried again, while the same idle Runner keeps its sandbox. */
+export const WARM_CHECKPOINT_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 300_000];
+
+/** Fork: the wait a refused save asks for (`retryAfterMs`), 0 without one: on the failure itself, on what caused it, or in the
+ * diagnostic of a sandbox plug-in's transfer error. */
+function refusedSaveAsksForMs(refusal: unknown): number {
+  let askedMs = 0;
+  const pending = [refusal], seen = new Set<unknown>();
+  while (pending.length > 0 && seen.size < 16) {
+    const error = pending.shift();
+    if (!(error instanceof Error) || seen.has(error)) continue;
+    seen.add(error);
+    const diagnostic = readEnvironmentSyncErrorDiagnostic(error) ? record(record((error as { data?: unknown }).data).diagnostic) : {};
+    for (const asked of [(error as { retryAfterMs?: unknown }).retryAfterMs, diagnostic.retryAfterMs]) {
+      if (typeof asked === "number" && Number.isFinite(asked)) askedMs = Math.max(askedMs, asked);
+    }
+    pending.push(error.cause);
+  }
+  return askedMs;
+}
+
+function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession, retries = 0): void {
   const checkpoint = entry.checkpointWarm;
   if (!checkpoint) return;
   const runId = entry.runId;
@@ -1931,13 +1952,27 @@ function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession): voi
     && !entry.released && !executingRunnerdSessionScopes.has(scope);
   // Release runs inside execution; its existing settlement event marks the
   // first safe capture opportunity, without a poll or an admission wait.
+  let saved = false, refusal: unknown;
   const saving = Promise.resolve(warmNativeCheckpoints.get(scope)).then(() => settled).then(async () => {
-    if (isIdle()) await checkpoint(runId, isIdle);
+    if (isIdle()) saved = await checkpoint(runId, isIdle, error => { refusal = error; });
   }).catch(error => {
+    refusal = error;
     logger.warn({ err: error, runId }, "warm runner checkpoint skipped");
   }).finally(() => {
     if (warmNativeCheckpoints.get(scope) === saving) warmNativeCheckpoints.delete(scope);
     if (entry.checkpointInFlight === saving) delete entry.checkpointInFlight;
+    // Fork: until this save succeeds the finished turn exists in the sandbox alone, for as long as the Runner stays idle.
+    // One refused download must not leave it so. A new turn, a close or a hand-over ends the row: it saves by itself.
+    const delay = WARM_CHECKPOINT_RETRY_DELAYS_MS[retries];
+    if (saved || delay === undefined || !isIdle()) return;
+    // A refusal that asks for more time than that is obeyed: the idle close or the next message saves later.
+    const askedMs = refusedSaveAsksForMs(refusal);
+    if (askedMs > delay) {
+      logger.info({ runId, attempt: retries + 1, delayMs: delay, askedMs }, "warm runner checkpoint is not tried again: the refusal asks for a longer wait");
+      return;
+    }
+    logger.info({ runId, attempt: retries + 1, delayMs: delay }, "warm runner checkpoint will be tried again");
+    setTimeout(() => { if (isIdle()) startWarmNativeCheckpoint(scope, entry, retries + 1); }, delay).unref();
   });
   warmNativeCheckpoints.set(scope, saving);
   entry.checkpointInFlight = saving;
@@ -23613,7 +23648,7 @@ type ManagedRunnerdBackend = NativeSessionBackend & {
   bindManagedSession(session: NativeSession, options?: { releaseResumeOnly: true }): NativeSession;
   bindDiagnosticSession?(session: NativeSession): void;
   sessionCheckpointPersisted?(snapshot: PersistedNativeSession): void;
-  checkpointWarm?(runId: string, isIdle: () => boolean): Promise<boolean>;
+  checkpointWarm?(runId: string, isIdle: () => boolean, onRefused?: (error: unknown) => void): Promise<boolean>;
   providerAdmissionPersisted?(signal?: AbortSignal): Promise<void>;
   providerAdmissionRequired?(): boolean;
   providerTurnNeverIssued?(): boolean;
@@ -26402,7 +26437,7 @@ async function createRunnerdBackendWithinSessionClaim(
     onBackupStored: () => void,
     // custody: only the flag-gated warm release capture saves custody. The exited-predecessor proof never does:
     // it runs before exitedIdlePredecessor is known, so its stamp would land on this run's lease.
-    warm?: { runId: string; isIdle: () => boolean; custody: boolean },
+    warm?: { runId: string; isIdle: () => boolean; custody: boolean; onRefused?: (error: unknown) => void },
   ): Promise<boolean> => {
     const activeRemoteRunner = runCtx.remoteCommandRunner ?? remoteCommandRunner;
     if (
@@ -26697,6 +26732,7 @@ async function createRunnerdBackendWithinSessionClaim(
       if (!warm) throw error;
       if (failedTransfer !== undefined && failedTransfer.error === error && await usePublishedIdleTurn(failedTransfer.state)) return true;
       if (!warm.custody) throw new Error(idleCaptureRefusal);
+      warm.onRefused?.(error);
       return false;
     }
     return true;
@@ -27653,9 +27689,9 @@ async function createRunnerdBackendWithinSessionClaim(
       } else diagnostics.bind(session);
     },
     checkpointWarm: warmHarnessCheckpointEnabled(input.execution, input.runnerExecutionTarget)
-      ? async (runId, isIdle) => replacementBackend?.checkpointWarm
-        ? replacementBackend.checkpointWarm(runId, isIdle)
-        : persistRemoteRunnerCheckpoint("settled", ownCheckpointRunCtx, () => undefined, { runId, isIdle, custody: true })
+      ? async (runId, isIdle, onRefused) => replacementBackend?.checkpointWarm
+        ? replacementBackend.checkpointWarm(runId, isIdle, onRefused)
+        : persistRemoteRunnerCheckpoint("settled", ownCheckpointRunCtx, () => undefined, { runId, isIdle, custody: true, onRefused })
       : undefined,
     sessionCheckpointPersisted: snapshot => {
       if (replacementBackend) return replacementBackend.sessionCheckpointPersisted?.(snapshot);
