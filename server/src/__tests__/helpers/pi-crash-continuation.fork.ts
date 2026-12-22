@@ -24,7 +24,8 @@ import { models } from "@paperclipai/adapter-codex-local";
 export function piCrashFixture() {
   const fixture = nativeRestartFixture();
   async function task(firstFault: "exit" | "timeout" | "policy" | "cut" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat",
-    beforeCut?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string; runId: string }) => Promise<void>,
+    beforeCut?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string; runId: string;
+      heartbeat: ReturnType<typeof heartbeatService> }) => Promise<void>,
     messageStatus?: "blocked" | "in_review" | "todo") {
     const chatStatus = duringCrash === "chat" ? messageStatus : undefined;
     const { companyId, runtimeRoot, temporary } = fixture.current;
@@ -81,7 +82,12 @@ createInterface({input:child.stdout}).on('line', line => {
 });
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
-  if (${Boolean(chatStatus)} && method === 'turn/start') appendFileSync(${JSON.stringify(join(root, "deliveries"))}, (JSON.stringify(params).includes('Check the blue ledger.') ? 'message' : 'other')+'\\n');
+  if (${Boolean(chatStatus)} && method === 'turn/start') {
+    const text = JSON.stringify(params);
+    const delivery = text.includes('Check the blue ledger.') ? 'message' : text.includes('Check the green ledger.') ? 'edit'
+      : text.includes('Finish the interrupted reply') ? 'continue' : 'other';
+    appendFileSync(${JSON.stringify(join(root, "deliveries"))}, delivery+'\\n');
+  }
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'turn/start') appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
   if (method === 'thread/start' || method === 'thread/resume') {
@@ -166,7 +172,7 @@ child.on('exit', code => process.exit(code ?? 0));
           if (result.recovered && beforeCut) {
             const hook = beforeCut;
             beforeCut = undefined;
-            await hook({ db, companyId, agentId, issueId, owner, runId: execution.binding.runId });
+            await hook({ db, companyId, agentId, issueId, owner, runId: execution.binding.runId, heartbeat });
           }
           if (result.recovered) await edits.afterResume?.();
           if (result.failureClass === "provider_process_crashed" && (duringCrash === "publication" || duringCrash === "reset")) {

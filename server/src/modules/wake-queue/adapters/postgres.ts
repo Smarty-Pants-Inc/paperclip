@@ -41,7 +41,7 @@ import { nativeManualAdmissionHoldsExecution } from "../../../services/native-ru
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
-import { appliedPiCutDecision, piCheckpointSession, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { unrequestedPiCut, piCheckpointSession, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasNewerIssueRun } from "../../../services/native-runtime/native-run-ownership.js";
 import { eligibleIssueMonitorWait } from "../../../services/issue-monitors.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -95,7 +95,7 @@ import { executionRetryAccounting } from "../../../services/execution-recovery-a
 import { issueService, resolveChatOriginPublicationBindings } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
-import { admitExplicitNativeContinuation, hasRequestedStopMark } from "../../../services/explicit-native-continuation.js";
+import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
@@ -1436,17 +1436,16 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   // Fork: a cancelled Pi turn that nobody asked to stop leaves its own continuation,
   // not a board block. A control's mark wins even if its terminal also says unknown.
   const binding = { companyId: issue.companyId, issueId: issue.id, agentId: run.agentId, runId: run.id };
-  const cancellation = readRunCancellation(run.resultJson);
-  // Enable writing the new receipt only after every controller understands it.
-  const cut = process.env.PAPERCLIP_PI_CUT_CONTINUATION === "on" && committed?.decisionId &&
-    run.driverKind === "pi_rpc" && run.nativeIssueId === issue.id &&
-    run.status === "cancelled" && run.errorCode === "cancelled" && cancellation?.source === "unknown" &&
-    cancellation.expected === false && cancellation.initiator.type === "system" && !hasRequestedStopMark(run) &&
-    !await personStoppedRun(tx, run) && await appliedPiCutDecision(tx, binding, committed.decisionId);
+  const cut = committed?.decisionId && await unrequestedPiCut(tx, run, issue.id, committed.decisionId);
+  const after = run.resultJson?.statusVersionAfter, dispatched = run.resultJson?.piDispatchStatusVersion;
+  // Only positive evidence that another decision won can retire the request silently.
+  // An unchanged parked task or a missing version still needs the visible hold below.
+  const newerDecision = typeof after === "number" && (issue.statusVersion > after ||
+    (typeof dispatched === "number" && issue.statusVersion > dispatched) ||
+    (issue.status === "blocked" && issue.blockedTransitionAt && run.startedAt && issue.blockedTransitionAt > run.startedAt));
+  if (cut && (existing.length || issue.assigneeUserId || newerDecision || await hasNewerIssueRun(tx, binding))) return true;
   let repeatedCut = false;
-  if (cut) {
-    if (existing.length || issue.status !== "in_progress" || issue.assigneeUserId ||
-        issue.statusVersion !== run.resultJson?.statusVersionAfter || await hasNewerIssueRun(tx, binding)) return true;
+  if (cut && issue.status === "in_progress" && issue.statusVersion === after) {
     const [prior] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), piCutWatchdog(),

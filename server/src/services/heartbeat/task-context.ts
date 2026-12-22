@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { logger } from "../../middleware/logger.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
-import { companies, heartbeatRuns as heartbeatRunsTable, issues as issuesTable } from "@paperclipai/db";
+import { companies, heartbeatRunEvents, heartbeatRuns as heartbeatRunsTable, issues as issuesTable } from "@paperclipai/db";
+import { withQueuedCommentIdsInRunContext } from "../../lib/queued-comment-context.js";
+import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
 import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
@@ -89,6 +91,29 @@ async function tasksHeldByOtherRuns(db: Db, input: { companyId: string; agentId:
   ].join("\n");
 }
 
+// Fork: the reply is still owed to these ids. Only the *prompt* skips an unchanged,
+// whole message already accepted by the exact chat session the watchdog kept.
+async function acceptedChatInput(db: Db, input: HeartbeatTaskContextInput,
+  rows: Awaited<ReturnType<typeof readHeartbeatWakeComments>>) {
+  const { issueContext: issue, context } = input.task;
+  if (!rows.length || !issue || !isConversation(issue) || issue.conversationAgentId !== input.agent.id ||
+      context.requireSameSession !== true || context.source !== "execution.reconciled") return [];
+  const { companyId, id: agentId } = input.agent;
+  const kept = await readKeptPiCrash(db, { companyId, agentId, issueId: issue.id, runId: input.run.id });
+  if (!kept?.cancelledTurn) return [];
+  const [prior] = await db.select({ comments: sql<unknown>`${heartbeatRunsTable.contextSnapshot}#>'{paperclipWake,comments}'` })
+    .from(heartbeatRunsTable).innerJoin(heartbeatRunEvents, and(eq(heartbeatRunEvents.companyId, companyId),
+      eq(heartbeatRunEvents.runId, heartbeatRunsTable.id), eq(heartbeatRunEvents.eventType, "turn.accepted")))
+    .where(and(eq(heartbeatRunsTable.companyId, companyId), eq(heartbeatRunsTable.agentId, agentId),
+      eq(heartbeatRunsTable.nativeIssueId, issue.id), eq(heartbeatRunsTable.id, kept.sourceRunId),
+      sql`${heartbeatRunsTable.contextSnapshot}->>'conversationSessionGeneration' = ${String(issue.conversationSessionGeneration)}`,
+      sql`${heartbeatRunsTable.contextSnapshot}->>'source' = 'issue.comment'`)).limit(1);
+  const accepted = Array.isArray(prior?.comments) ? prior.comments.map(parseObject) : [];
+  return rows.filter(row => !row.deletedAt && row.authorType === "user" && row.authorUserId === issue.conversationUserId &&
+    accepted.some(comment => comment.id === row.id && comment.bodyTruncated === false && comment.body === row.body &&
+      parseObject(comment.author).id === row.authorUserId)).map(row => row.id);
+}
+
 /** Rebuilds task prompt fields on the run's context; acquires no execution resources. */
 export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskContextInput) {
   const { run, agent } = input;
@@ -107,8 +132,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const isSkillTest = parseObject(context.paperclipAgentJwtScope).kind === "skill_test";
   const exposeLowTrustRaw = trustPreset.kind === "low_trust_review";
-  const wakeCommentId = deriveCommentId(context, null);
-  const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
+  const latest = deriveCommentId(context, null);
+  const commentIds = [...new Set([...extractWakeCommentIds(context), ...(latest ? [latest] : [])])];
   const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
   const interactionId = readNonEmptyString(context.interactionId);
   const acceptedPlan = (() => {
@@ -156,6 +181,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // Fork: the native continuation read state and the parked-input opening are written to the run's own context.
   delete context.nativeContinuationReadState;
   let parkedWithheld: string[] = [];
+  let accepted: string[] = [];
   const providerExcerpts: ProviderExcerpts = new WeakMap();
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
@@ -177,7 +203,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     // A checkbox confirmation's selection whose option ids hold a registered value is left out, as its card is, before any
     // copy of the context is built or masked.
     if (issueRef) await leaveOutRefusedSelection(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context);
-    const continuationContext: Record<string, unknown> = { ...context };
+    accepted = await acceptedChatInput(db, input, wakeCommentsRead.value);
+    const continuationContext = accepted.length
+      ? withQueuedCommentIdsInRunContext(context, commentIds.filter(id => !accepted.includes(id))) : { ...context };
     if (continuationSummaryValue) {
       continuationContext.paperclipContinuationSummary = {
         key: safeContinuationSummaryValue!.key,
@@ -415,6 +443,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   if (pinnedSkillTestRead.status === "rejected") throw pinnedSkillTestRead.reason;
   if (wakeComments.status === "rejected") throw wakeComments.reason;
   const wakeCommentRows = wakeComments.value;
+  const wakeCommentId = accepted.length ? commentIds.findLast(id => !accepted.includes(id)) : latest;
   const selectedWakeComment = issueRef && wakeCommentId ? wakeCommentRows.find(comment => comment.id === wakeCommentId && comment.issueId === issueRef.id) ?? null : null;
   const wakeCommentContext = selectedWakeComment ? {
     id: selectedWakeComment.id,
@@ -661,7 +690,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
   context.paperclipCodeModeEnabled = codeModeOn;
-  const assignmentPrefix = liveVoiceTaskPrefix;
+  const assignmentPrefix = liveVoiceTaskPrefix + (accepted.length
+    ? "Finish the interrupted reply to the user's message already in this conversation. Do not repeat completed actions.\n\n" : "");
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   // Keep other tasks in the shared-connection read record even when their notice travels in compact events.

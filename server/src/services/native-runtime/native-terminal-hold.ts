@@ -5,6 +5,9 @@ import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-d
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { readRunCancellation } from "../run-cancellation.js";
+import { hasRequestedStopMark } from "../explicit-native-continuation.js";
+import { personStoppedRun } from "./native-status-retry-supersession.js";
 
 /**
  * A native run that stops before it finishes on its assignee's open task leaves a terminal hold. The system owns
@@ -194,6 +197,18 @@ export async function piCutDecisionPending(db: Db, companyId: string, issueId: s
     eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
     eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
   return Boolean(pending);
+}
+
+// Fork: the chat publisher and the release writer require the same positive proof.
+export async function unrequestedPiCut(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "agentId" | "nativeIssueId" | "runtimeMode" | "driverKind" | "status" | "errorCode" | "resultJson" | "contextSnapshot">,
+  issueId: string, decisionId: unknown) {
+  if (process.env.PAPERCLIP_PI_CUT_CONTINUATION !== "on" || run.runtimeMode !== "native" || run.driverKind !== "pi_rpc" ||
+      run.nativeIssueId !== issueId || run.status !== "cancelled" || run.errorCode !== "cancelled") return false;
+  const cancel = readRunCancellation(run.resultJson);
+  return cancel?.source === "unknown" && !cancel.expected && cancel.initiator.type === "system" && !hasRequestedStopMark(run) &&
+    !await personStoppedRun(db, run) && await appliedPiCutDecision(db,
+      { companyId: run.companyId, agentId: run.agentId, runId: run.id, issueId }, decisionId);
 }
 
 export async function appliedPiCutDecision(db: Db, binding: RunBinding, decisionId: unknown) {

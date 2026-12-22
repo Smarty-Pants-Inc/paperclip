@@ -8,6 +8,7 @@ import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
+import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { issueApprovalService } from "../issue-approvals.js";
 import { wakeWaitersOfStalledIssues } from "../recovery/blocker-stall-wakeups.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -53,6 +54,7 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     const t = await task("cut", "chat", undefined, status);
     await decision(t);
     expect(t.crashed.resultJson?.issueStatusAfter).toBe("in_progress");
+    expect(t.crashed.resultJson?.piDispatchStatusVersion).toBe(t.crashed.resultJson?.statusVersionAfter);
     expect(t.crashed.contextSnapshot?.wakeCommentId).toEqual(expect.any(String));
     const reads = await t.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, t.companyId), eq(heartbeatRunEvents.runId, t.crashed.id),
@@ -62,8 +64,34 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
       eq(agentTaskSessions.companyId, t.companyId), eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)));
     expect.soft(pointer?.last).toBe(t.crashed.id);
     await exact(t);
-    expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\nother\n");
+    expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\ncontinue\n");
+    const reply = (await t.runs())[2]!;
+    expect(reply.contextSnapshot?.wakeCommentId).toBe(t.crashed.contextSnapshot?.wakeCommentId);
+    expect(await t.db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, t.companyId),
+      eq(issueComments.issueId, t.issueId), eq(issueComments.authorAgentId, t.agentId), eq(issueComments.createdByRunId, reply.id)))).toHaveLength(1);
+    expect((await conversationOwedInputs(t.db, t.companyId, [t.issueId])).has(t.issueId)).toBe(false);
     expect(await t.status()).toBe("in_review");
+  }, 120_000);
+
+  realProcessIt("a changed message is still owed on the retained chat", async () => {
+    const t = await task("cut", "chat", undefined, "in_review");
+    await t.db.update(issueComments).set({ body: "Check the green ledger.", updatedAt: new Date() }).where(and(
+      eq(issueComments.companyId, t.companyId), eq(issueComments.issueId, t.issueId), eq(issueComments.authorUserId, t.owner),
+      eq(issueComments.id, String(t.crashed.contextSnapshot?.wakeCommentId))));
+    await exact(t);
+    expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\nedit\n");
+  }, 120_000);
+
+  realProcessIt.each(["stop", "reset"] as const)("a chat %s before the cut never republishes the old session", async change => {
+    const t = await task("cut", "chat", async ({ db, agentId, issueId, runId, heartbeat }) => {
+      if (change === "reset") expect((await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }))?.clearedTaskSessions).toBe(1);
+      else await db.insert(personStopReceipts).values({ runId });
+    }, "in_review");
+    await pass(t);
+    expect(await t.runs()).toHaveLength(2);
+    const [pointer] = await t.db.select({ last: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+      eq(agentTaskSessions.companyId, t.companyId), eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId)));
+    expect(pointer?.last ?? null).toBe(change === "reset" ? null : t.first.id);
   }, 120_000);
 
   realProcessIt("a second cut in chat leaves one visible hold", async () => {
@@ -80,21 +108,27 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     const t = await task("cut", undefined, undefined, status);
     await decision(t);
     expect(t.crashed.resultJson?.issueStatusAfter).toBe(status);
-    expect((await t.runs()).map(r => r.contextSnapshot?.wakeReason)).toHaveLength(2);
+    expect(t.crashed.resultJson?.piDispatchStatusVersion).toBe(t.crashed.resultJson?.statusVersionAfter);
+    await pass(t);
+    expect(await t.runs()).toHaveLength(2);
     expect(await board(t)).toHaveLength(1);
     expect((await t.cards()).map(c => c.sourceKind)).toContain("recovery_action");
   }, 120_000);
 
   realProcessIt("an older cancellation without statusVersionAfter stays visible", async () => {
-    const t = await task("cut", undefined, async ({ db }) => {
-      // Replay the older controller's terminal shape at the persistence boundary.
+    const t = await task("cut", undefined, async ({ db, companyId, runId }) => {
+      // Replay the older controller's terminal shape only for this disposable run.
       await db.execute(sql`create function omit_cut_version() returns trigger language plpgsql as $$begin
-        new.result_json := new.result_json - 'statusVersionAfter'; return new; end$$`);
-      await db.execute(sql`create trigger omit_cut_version before update of result_json on heartbeat_runs
-        for each row when (new.result_json->>'finalizationReasonCode' = 'cancellation_run_only') execute function omit_cut_version()`);
+        if new.id = tg_argv[0]::uuid and new.company_id = tg_argv[1]::uuid then
+          new.result_json := new.result_json - 'statusVersionAfter';
+        end if; return new; end$$`);
+      await db.execute(sql.raw(`create trigger omit_cut_version before update of result_json on heartbeat_runs
+        for each row when (new.result_json->>'finalizationReasonCode' = 'cancellation_run_only') execute function omit_cut_version('${runId}', '${companyId}')`));
     });
     await decision(t);
     expect(t.crashed.resultJson).not.toHaveProperty("statusVersionAfter");
+    await pass(t);
+    expect(await t.runs()).toHaveLength(2);
     expect(await board(t)).toHaveLength(1);
     expect((await t.cards()).map(c => c.sourceKind)).toContain("recovery_action");
   }, 120_000);
