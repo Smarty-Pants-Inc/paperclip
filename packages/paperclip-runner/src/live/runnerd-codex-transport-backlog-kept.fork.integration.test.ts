@@ -1,12 +1,15 @@
 // What a Runner has been told is saved must reach the driver, under the turn it belongs to: when the next run attaches, when
 // the next turn starts, when the turn ended meanwhile, and when this controller is lost as well.
 import { describe, expect, it, vi } from "vitest";
+import type { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
 import { runnerDeliveryOf } from "../drivers/codex/app-server-transport.js";
 import { semanticInputSha256 } from "../drivers/semantic-tool-receipt.js";
 import { makeDriver } from "../drivers/codex/codex-app-server-driver.test-support.js";
 import type { SyntheticEvent } from "../../test/support/synthetic-runner-peer.js";
 import { backlog, identity, range, readThrough, session, type Bundle, type Notifications } from "../../test/support/runner-backlog-session.js";
+
+type AttachOptions = NonNullable<Parameters<Awaited<ReturnType<typeof session>>["attach"]>[0]>;
 
 /** Finished items: every one is in the journal's checkpoint and becomes one event of the run's transcript. */
 const items = (count: number, bytes = 40): SyntheticEvent[] => Array.from({ length: count }, (_, index) => ({ eventType: "item.completed",
@@ -20,7 +23,7 @@ const gaps = (seen: number[]) => seen.flatMap((sourceSeq, index) => index === 0 
   : [`after ${seen[index - 1]}: ${sourceSeq} (${sourceSeq - seen[index - 1]! - 1} missing)`]);
 
 /** The Runner worked, and perhaps ended its turn, while no controller was attached; the next controller is about to look. */
-async function absence(events: SyntheticEvent[], ended: boolean, extra: Parameters<Awaited<ReturnType<typeof session>>["attach"]>[0] = {}) {
+async function absence(events: SyntheticEvent[], ended: boolean, extra: AttachOptions = {}) {
   const worked = await session();
   const { runner, first, attach, applied, restore } = worked;
   const turnId = runner.activeTurnId!;
@@ -40,6 +43,18 @@ async function recover(second: Bundle, input: { root: string; turnId: string; ru
     providerSessionId: input.runner.providerSessionId, activeTurnId: input.turnId, lastSourceSequence: 0, workingDirectory: input.root } as never);
   if (!recovery.recovered || recovery.session === undefined) throw new Error(`not recovered: ${recovery.reason}`);
   return recovery.session;
+}
+
+const tasks = async (count: number) => { for (let index = 0; index < count; index += 1) await new Promise<void>(resolve => { setImmediate(resolve); }); };
+
+/** Until the Runner has cut its connection and the controller has handled what came over it, and a few tasks more. */
+async function connectionLost(runner: { cutAfterSourceSeq: number | null }, core: () => DurablePrpControlPlane): Promise<void> {
+  await vi.waitFor(() => {
+    expect(runner.cutAfterSourceSeq).toBeNull();
+    expect(core().activeRunnerConnectionCount()).toBe(0);
+  }, { timeout: 10_000 });
+  await core().flushCheckpoint();
+  await tasks(20);
 }
 
 /** Until the Runner's cursor has come to rest: at its last event, or where the controller leaves the rest with it. */
@@ -167,6 +182,27 @@ describe("the next turn starts before the driver has read the last one's backlog
     expect(seen.filter(event => event.turnId !== turnId).map(event => event.sourceSeq)).toEqual([last + 1]);
   }, 40_000);
 
+  it("leaves them under it as well when the connection is down as the next turn is asked for", async () => {
+    const { runner, first, core } = await session();
+    const turnId = runner.activeTurnId!, notifications = first.transport.notifications()[Symbol.asyncIterator]();
+    const start = runner.lastSourceSeq;
+    await readThrough(notifications, start);
+    runner.disconnect();
+    runner.emit(...items(3_000));
+    runner.completeTurn();
+    const last = runner.lastSourceSeq;
+    runner.cutAfterSourceSeq = start + 1_200;
+    void runner.reconnect();
+    await connectionLost(runner, core);
+    const starting = first.transport.request("turn/start", { input: [{ type: "text", text: "Go on." }] });
+    await tasks(20);
+    void runner.reconnect();
+    const seen = await readTurns(notifications, last + 1);
+    await starting;
+    expect(seen.map(event => event.sourceSeq)).toEqual(range(start + 1, last + 1));
+    expect(seen.filter(event => event.turnId !== turnId).map(event => event.sourceSeq)).toEqual([last + 1]);
+  }, 40_000);
+
   it("starts no turn while the Runner still keeps a part of the last one's backlog, and then under the right turns", async () => {
     const { runner, second, turnId, acked, last, notifications } = await absence(items(9_000), true, { turnStartTimeoutMs: 1_500 });
     // The end of the turn is behind more than the journal holds: the driver is told that the turn is still running.
@@ -209,8 +245,10 @@ describe("a further turn that the provider began itself while no controller was 
     { count: 3_000, provider: "acpx", acpxAgent: "claude", providerStartedTurns: true },
     { count: 9_000, provider: "acpx", acpxAgent: "claude", providerStartedTurns: true },
     { count: 3_000, provider: "codex" }, { count: 9_000, provider: "codex" },
-  ] as const)("comes after the end of the one before it: %o", async ({ count, ...profile }) => {
-    const { runner, first, attach, applied, restore } = await session();
+    // The connection breaks after so many: before the Runner has told which turn is running, and after.
+    { count: 3_000, provider: "codex", brokenAfter: [1_200] }, { count: 3_000, provider: "codex", brokenAfter: [1_200, 2_000] },
+  ] as Array<{ count: number; brokenAfter?: number[] } & AttachOptions>)("comes after the end of the one before it: %o", async ({ count, brokenAfter = [], ...profile }) => {
+    const { runner, first, attach, applied, restore, core } = await session();
     const turnId = runner.activeTurnId!;
     await first.detachControllerForRestart();
     await restore();
@@ -220,11 +258,19 @@ describe("a further turn that the provider began itself while no controller was 
     const ended = runner.lastSourceSeq;
     runner.startOwnTurn("own-turn");
     runner.emit(...items(40));
+    if (brokenAfter.length > 0) runner.cutAfterSourceSeq = acked + brokenAfter[0]!;
     const second = attach({ ...applied(acked), ...profile, resumeActiveTurnId: turnId });
     const read = async () => (await second.transport.request("thread/read", {}) as { thread: { turns: Array<{ id: string; status: string }> } }).thread.turns
       .map(turn => `${turn.id === turnId ? "first" : turn.id} ${turn.status}`);
     // Behind a long backlog the driver learns of the end, and of the turn after it, when it reads them.
-    expect(await read()).toEqual(count > 2_048 ? ["first inProgress"] : ["first completed", "own-turn inProgress"]);
+    const told = read();
+    for (const [index] of brokenAfter.entries()) {
+      await connectionLost(runner, core);
+      const next = brokenAfter[index + 1];
+      if (next !== undefined) runner.cutAfterSourceSeq = acked + next;
+      void runner.reconnect();
+    }
+    expect(await told).toEqual(count > 2_048 ? ["first inProgress"] : ["first completed", "own-turn inProgress"]);
     const notifications = second.transport.notifications()[Symbol.asyncIterator]();
     const seen = await readTurns(notifications, runner.lastSourceSeq);
     expect(await read()).toEqual(["first completed", "own-turn inProgress"]);

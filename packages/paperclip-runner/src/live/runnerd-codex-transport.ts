@@ -5549,9 +5549,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const clock = this.#admissionClock ?? new RunnerStallLedger();
     const lastDeadline = clock.now() + stallMs + RUNNER_REPLAY_PROGRESS_MAX_EXTENSION_MS;
     let progressAt = core.committedEventProgressAt(), stalledSince = clock.now();
-    // Fork: more events than that are waited for as long as they are the Runner's backlog and none is held.
+    // Fork: more events than that are waited for as long as a part of the Runner's backlog is missing and none is held.
     while (this.#core === core && turnStarts.behind(core.store.state.committedEvents)
-      && (this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2 || this.#backlogIsArriving()) && !core.holdsEvents) {
+      && (this.#deferredTurnStartEvents.length < MAX_NOTIFICATION_COUNT / 2 || this.#backlogIsMissing()) && !core.holdsEvents) {
       this.#throwIfFailed();
       if (this.#closed) throw new Error("runnerd transport closed while replaying Runner events");
       const now = clock.now(), latestProgressAt = core.committedEventProgressAt();
@@ -10043,8 +10043,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         if (this.#deferredTurnStartEvents.length > 0) return "held";
-        // Fork: not before the turn's own backlog is here.
-        if (!this.#backlogIsArriving()) this.#settleRestoredStoppedTurn(core, null);
+        this.#settleRestoredStoppedTurn(core, null);
         return "none";
       }
       if (!leavingRun && this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs)) return "held";
@@ -10520,10 +10519,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
-  /** Fork: whether events of the backlog that the connected Runner brought are still to be committed. */
-  #backlogIsArriving(): boolean {
-    const core = this.#core;
-    return core !== null && core.store.state.ackedSourceSeq < core.replayedThroughSourceSeq && core.activeRunnerConnectionCount() > 0;
+  /** Fork: whether events of the backlog that the Runner announced at its last sign-in are still to come, connected or not. */
+  #backlogIsMissing(): boolean {
+    return this.#core !== null && this.#core.store.state.ackedSourceSeq < this.#core.replayedThroughSourceSeq;
   }
 
   /**
@@ -10542,8 +10540,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   /** Fork: wait until the Runner's backlog is here and mapped; whether there was anything to wait for. */
   async #awaitBacklog(deadline: number): Promise<boolean> {
-    const waited = this.#backlogIsArriving();
-    while (this.#backlogIsArriving()) {
+    const waited = this.#backlogIsMissing();
+    while (this.#backlogIsMissing()) {
       this.#assertStartupOpen();
       this.#throwIfFailed();
       if (this.#waitNow() >= deadline)
