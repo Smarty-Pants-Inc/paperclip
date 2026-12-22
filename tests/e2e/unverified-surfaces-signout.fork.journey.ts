@@ -113,15 +113,25 @@ async function seedSurfaceFixture(browser: Browser, origin: string, config: stri
   const company = await post(page.request, "companies", { name: companyName });
   const scope = `companies/${company.id}`;
   const agent = await post(page.request, `${scope}/agents`, {
-    name: agentName, adapterType: "process", adapterConfig: { command: "true" },
-    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+    name: agentName, adapterType: "process",
+    adapterConfig: { command: process.execPath, args: [path.resolve("tests/e2e/fixtures/agent-chat.mjs")], graceSec: 1 },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
   });
   const primary = await page.request.put(`${origin}/api/${scope}/primary-agent/me`, {
     headers, data: { primaryAgentId: agent.id },
   });
   expect(primary.ok(), `set primary agent: ${primary.status()}`).toBe(true);
   const chat = await post(page.request, `${scope}/chats/${agent.id}`, {});
-  await post(page.request, `issues/${chat.id}/comments`, { body: chatPreview, clientRequestId: randomUUID() });
+  // The agent's own run writes the reply that the surfaces show; the member's message does not hold its text.
+  await post(page.request, `issues/${chat.id}/comments`, {
+    body: `fixture:${Buffer.from(JSON.stringify({ action: "reply", text: chatPreview })).toString("base64url")}`,
+    clientRequestId: randomUUID(),
+  });
+  await expect.poll(async () => {
+    const listed = await (await page.request.get(`${origin}/api/issues/${chat.id}/comments?order=asc`)).json();
+    const comments: { authorAgentId?: string | null; body: string }[] = Array.isArray(listed) ? listed : listed.comments ?? [];
+    return comments.some(comment => comment.authorAgentId && comment.body.includes(chatPreview));
+  }, { timeout: 60_000 }).toBe(true);
   const task = await post(page.request, `${scope}/issues`, {
     title: taskTitle, description: "Surface fixture", status: "todo", priority: "medium", assigneeUserId: userId,
   });
