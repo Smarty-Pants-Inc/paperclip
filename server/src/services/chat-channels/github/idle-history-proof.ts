@@ -8,6 +8,14 @@ function completedIngress(a: string): string {
       AND ${a}.result->>'code' IN ('github_webhook_ingress_runtime_superseded', 'github_webhook_recovery_source_changed'))`;
 }
 
+/**
+ * A review request line (kind github_review_request) is a receipt: its review,
+ * wake and check hold their own state. A review sweep claim (kind
+ * github_review_sweep) is settled once its result says whether it started; one
+ * with no result holds while its start may still run, and no longer once the
+ * sweep's 15 minutes of grace have passed, the mark of a server that stopped
+ * between the claim and its result.
+ */
 export function completedGithubAction(a: string): string {
   return `(${a}.kind = 'github_omission_navigation' AND ${a}.status = 'processed' AND ${a}.result IS NULL
       AND ${a}.payload->>'version' = '1' AND ${a}.payload->>'preparedTextSha256' ~ '^[a-f0-9]{64}$'
@@ -61,6 +69,10 @@ export function completedGithubAction(a: string): string {
       OR (${a}.status = 'failed' AND ${a}.result->>'retryable' = 'false' AND EXISTS (
         SELECT 1 FROM chat_github_release_alarms alarm WHERE alarm.endpoint_id = ${a}.endpoint_id
           AND alarm.alarm_key = ${a}.result->>'alarm'))))
+    OR (${a}.kind = 'github_review_request' AND ${a}.status = 'processed'
+      AND ${a}.provider_action_id = 'github-review-request:' || (${a}.payload->>'deliveryId'))
+    OR (${a}.kind = 'github_review_sweep' AND ${a}.status = 'processed' AND (jsonb_typeof(${a}.result->'started') = 'boolean'
+      OR (${a}.result IS NULL AND ${a}.created_at <= now() - interval '15 minutes')))
     OR (${a}.kind = 'github_webhook_recovery' AND (
       (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('not_eligible_for_recovery', 'source_changed_or_unavailable'))
       OR (${a}.status = 'processed' AND EXISTS (SELECT 1 FROM chat_actions ingress
