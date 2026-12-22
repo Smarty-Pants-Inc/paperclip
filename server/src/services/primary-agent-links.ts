@@ -172,20 +172,10 @@ function halfIn(companyId: string, linkId: string) {
 
 type LinkSettings = { enabled: boolean; killSwitchOn: boolean };
 
-/**
- * The instance guard (off by default) and the kill switch: two columns of the settings row, read through instance
- * settings. Inside a transaction they are read uncached; outside, through the settings cache.
- */
+/** The instance guard (off by default) and the kill switch: two columns of the settings row, read as they are now. */
 async function readLinkSettings(db: Db): Promise<LinkSettings> {
-  const settings = instanceSettingsService(db);
-  const [general, experimental] = await Promise.all([
-    settings.getGeneral({ db }),
-    settings.getExperimental({ db }),
-  ]);
-  return {
-    enabled: experimental.enablePrimaryAgentLinks === true,
-    killSwitchOn: general.primaryAgentLinksStopped === true,
-  };
+  const { enabled, stopped } = await instanceSettingsService(db).getLinkSwitches();
+  return { enabled, killSwitchOn: stopped };
 }
 
 /** The company's own setting (on by default): read live, never written onto a link. */

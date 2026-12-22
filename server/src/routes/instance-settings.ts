@@ -158,7 +158,7 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
-    const settings = await svc.get();
+    const settings = await svc.get({ withLinkSwitches: true });
     res.json({ ...settings, experimental: visibleExperimental(settings.experimental, req) });
   });
 
@@ -211,7 +211,7 @@ export function instanceSettingsRoutes(
     // General settings (e.g. feedbackDataSharingPreference) are readable by any
     // authenticated org member or instance admin. Only PATCH requires instance-admin.
     assertBoardOrgAccess(req);
-    res.json(await svc.getGeneral());
+    res.json(await svc.getGeneral({ withLinkSwitches: true }));
   });
 
   router.patch(
@@ -240,7 +240,7 @@ export function instanceSettingsRoutes(
       const hidden = getHiddenSettings();
       await assertNoHiddenSettingChanges(
         req.body,
-        () => svc.getGeneral(),
+        () => svc.getGeneral({ withLinkSwitches: true }),
         (field) => hidden.has(`instance.general.${field}`),
       );
       const changesLinkKillSwitch = Object.prototype.hasOwnProperty.call(req.body, "primaryAgentLinksStopped");
@@ -278,7 +278,7 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings/experimental", async (req, res) => {
     assertBoardOrgAccess(req);
-    res.json(visibleExperimental(await svc.getExperimental(), req));
+    res.json(visibleExperimental(await svc.getExperimental({ withLinkSwitches: true }), req));
   });
 
   router.patch(
@@ -303,7 +303,7 @@ export function instanceSettingsRoutes(
       const hidden = getHiddenSettings();
       await assertNoHiddenSettingChanges(
         req.body,
-        () => svc.getExperimental(),
+        () => svc.getExperimental({ withLinkSwitches: true }),
         (field) =>
           hidden.has("instance.experimental") || hidden.has(`instance.experimental.${field}`),
       );
