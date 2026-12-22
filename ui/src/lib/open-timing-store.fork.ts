@@ -35,11 +35,17 @@ function done(tx: IDBTransaction) {
   });
 }
 
-// A page that comes back from the browser's back/forward memory writes nothing more: its opening is over. A transaction
-// that begins in that instant makes the browser discard the returning page and load it anew. The last write on leaving
-// (hard-open.fork.ts, a capture listener) runs before this one.
+// A page the browser puts into its back/forward memory stops in the middle of whatever it was doing. If that is a
+// transaction here, it keeps its lock, and the browser discards the page as soon as the next chat asks for the same
+// lock. So a page takes no unfinished reservation with it, and it writes nothing more when it comes back: its opening is
+// over. The last write on leaving (hard-open.fork.ts, a capture listener) runs before this and needs no further callback.
 let over = false;
-window.addEventListener("pagehide", event => { if (event.persisted) over = true; });
+let reserving: IDBTransaction | undefined;
+window.addEventListener("pagehide", event => {
+  if (!event.persisted) return;
+  over = true;
+  try { reserving?.abort(); } catch { /* It has committed already. */ }
+});
 
 // Reserve a ring position while the page is alive. IndexedDB serializes this
 // across tabs. On pagehide there may be no further callbacks, so the final
@@ -50,7 +56,7 @@ async function reserve(placeholder: Sample, ready: (slot: Slot) => void) {
   const db = await connect();
   if (over) return db.close();
   try {
-    const tx = db.transaction([NEXT, STORE], "readwrite");
+    const tx = reserving = db.transaction([NEXT, STORE], "readwrite");
     const cursor = tx.objectStore(NEXT);
     const next = cursor.get(0);
     next.onsuccess = () => {
@@ -58,6 +64,8 @@ async function reserve(placeholder: Sample, ready: (slot: Slot) => void) {
       cursor.put((key + 1) % LIMIT, 0);
       // Keep an interrupted write distinguishable from zero work and from the old slot.
       tx.objectStore(STORE).put(placeholder, key);
+      tx.commit?.(); // Without it the lock is held until this page runs again.
+      reserving = undefined;
       ready({ db, key });
     };
     await done(tx);
