@@ -161,6 +161,34 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
     expect(rows.map(seen)).toEqual([rowOf(w, asked, name)]);
   }, 60_000);
 
+  // The answer passes its first check, then waits for the task's lock. What changes meanwhile counts when it goes on.
+  const meanwhile = {
+    "the agent's run has finished": (tx: Pick<typeof ctx.db, "update">, w: World, _issueId: string) =>
+      tx.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, w.runId)),
+    "the task has gone private to the person": (tx: Pick<typeof ctx.db, "update">, _w: World, issueId: string) =>
+      tx.update(issues).set({ visibility: "private" }).where(eq(issues.id, issueId)),
+  };
+  it.each(Object.keys(meanwhile).flatMap(change => names.map(name => [change, name] as const)))(
+    "refuses an answer that waited for the task's lock when %s: %s", async (change, name) => {
+      const w = await setup();
+      const [kind, payload, verb, body] = answers[name];
+      const asked = await w.card(kind, payload);
+      const before = await asked.read();
+      let response!: Promise<request.Response>;
+      await ctx.db.transaction(async tx => {
+        await tx.select().from(issues).where(eq(issues.id, asked.issueId)).for("update");
+        response = asked.answer(w.agent, verb, body).then(r => r);
+        await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
+          where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`)).length, { timeout: 10_000 }).toBe(1);
+        await meanwhile[change as keyof typeof meanwhile](tx, w, asked.issueId);
+      });
+      const result = await response;
+      const after = await asked.read();
+      expect({ http: result.status, status: after.status, forPerson: after.resolvedForUserId, events: (await asked.events()).length })
+        .toEqual({ http: 403, status: "pending", forPerson: null, events: 0 });
+      expect(after).toEqual(before);
+    }, 60_000);
+
   it("writes one row for each part of a review, also when a repeated verdict changes nothing", async () => {
     const w = await setup();
     const asked = await w.card("request_item_verdicts", sections);

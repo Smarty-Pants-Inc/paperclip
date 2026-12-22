@@ -6557,8 +6557,9 @@ export function issueThreadInteractionService(
       assertIssueOpenForInteractionResolution(issue);
       const data = submitIssueThreadInteractionVerdictsSchema.parse(input);
       const submission = await db.transaction(async (tx) => {
-        await mutationOptions.beforeResolveInTransaction?.(tx);
+        // Fork: takes the task's lock first, as for confirmations, so the check below reads what holds after the wait.
         await assertInteractionRunWriteAllowed(tx as unknown as Db, issue, actor, [JSON.stringify(input)]);
+        await mutationOptions.beforeResolveInTransaction?.(tx);
         // Match completion/confirmation ordering: issue -> interaction -> output.
         // A pending multi-item review can contain already-approved output slots,
         // so a replay must not lock those outputs ahead of task completion.
