@@ -14,7 +14,7 @@ import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
-  issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+  issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -314,6 +314,23 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const { environmentRuntimeService } = await import("../environment-runtime.js");
     const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
     const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    // The watchdog hands off while the file worker still has the box open.
+    // Its first check sees a running save, not yet the exhausted restore.
+    let checkedDuringSave = false;
+    if (shape === "upload and card") {
+      type Call = (plugin: string, method: string, ...args: unknown[]) => Promise<unknown>;
+      const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
+      manager.call = async (plugin, method, ...args) => {
+        if (method === "environmentResumeLease" && !checkedDuringSave) {
+          await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 5 * 60_000));
+          const [check] = await t.db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(sql`
+            ${issueRecoveryActions.companyId} = ${t.companyId} and ${issueRecoveryActions.evidence}->>'runId' = ${failed.id}
+            and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = 'saved_work_recovery_running'`);
+          checkedDuringSave = !!check;
+        }
+        return call.call(manager, plugin, method, ...args);
+      };
+    }
     // Let the file worker run on each side of the interruption's hand-off.
     for (const minute of readFailed ? [60] : [2, 5, 12, 18, 32]) {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
@@ -339,6 +356,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       const runs = await t.drain();
       if (runs.at(-1)?.status === "succeeded") break;
     }
+    if (shape === "upload and card") expect(checkedDuringSave).toBe(true);
     if (card) {
       const answer = (await t.runs()).at(-1)!;
       expect(answer.status, answer.error ?? "card answer").toBe("succeeded");
