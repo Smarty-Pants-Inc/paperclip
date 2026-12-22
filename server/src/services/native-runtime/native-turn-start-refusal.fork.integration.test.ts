@@ -47,6 +47,9 @@ const requests = new Map();
 const KNOWN = 'codex-thread-1', threads = ${JSON.stringify(threads)};
 let thread = KNOWN;
 const say = entry => appendFileSync(threads, JSON.stringify(entry)+'\\n');
+// Each conversation's own file, kept as the real Pi keeps it: only appended to, a model_change line at EVERY resume, in every
+// mode and before any message, and the message of every turn that reaches the provider.
+const keep = entry => appendFileSync(${JSON.stringify(root)}+'/'+thread+'.jsonl', JSON.stringify(entry)+'\\n');
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line.replaceAll(JSON.stringify(KNOWN), JSON.stringify(thread))), request = requests.get(frame.id);
   requests.delete(frame.id);
@@ -65,9 +68,9 @@ createInterface({input:process.stdin}).on('line', line => {
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'turn/start') appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
   if (method === 'thread/start') thread = 'conversation-' + (readFileSync(threads, 'utf8').split('"new"').length);
-  if (method === 'thread/start') say([thread, 'new']);
-  if (method === 'thread/resume') say([thread = params.threadId, 'resumed']);
-  if (method === 'turn/start') say([params.threadId, params.collaborationMode?.mode ?? 'default']);
+  if (method === 'thread/start') { say([thread, 'new']); keep({ type: 'session' }); }
+  if (method === 'thread/resume') { say([thread = params.threadId, 'resumed']); keep({ type: 'model_change' }); }
+  if (method === 'turn/start') { say([params.threadId, params.collaborationMode?.mode ?? 'default']); keep({ type: 'message', input: params.input }); }
   child.stdin.write(line.replaceAll(JSON.stringify(thread), JSON.stringify(KNOWN))+'\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
@@ -142,9 +145,10 @@ child.on('exit', code => process.exit(code ?? 0));
       await drain();
     }
     const conversations = async () => (await readFile(threads, "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as [string, string]);
+    const conversation = (name: string) => readFile(join(root, `${name}.jsonl`), "utf8");
     const close = async () => { for (const bundle of transports.splice(0)) await bundle.transport.close().catch(() => undefined); };
     const presentation = async () => taskInterruptionPresentation(db, (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!);
-    return { db, heartbeat, companyId, issueId, owner, runs, drain, later, say, conversations, close, presentation, turns: () => readFile(turns, "utf8") };
+    return { db, heartbeat, companyId, issueId, owner, runs, drain, later, say, conversations, conversation, close, presentation, turns: () => readFile(turns, "utf8") };
   }
 
   /** The run's own row and its coordinator: one start, no resume, and the reason in plain words. */
@@ -182,26 +186,37 @@ child.on('exit', code => process.exit(code ?? 0));
     const t = await planTask(undefined, "standard");
     const [first] = await t.runs();
     expect(first).toMatchObject({ status: "succeeded" });
+    const before = await t.conversation("conversation-1");
+    expect(before).toContain("Plan April");
     await t.say("planning", "Make a plan for May first.");
     const refused = (await t.runs()).at(-1)!;
     expect(refused).toMatchObject({ status: "failed", errorCode: "native_turn_start_refused" });
+    // The refused start resumed the task's conversation. What stood there is unchanged, and nothing of the refused message came in.
+    const after = await t.conversation("conversation-1");
+    expect(after).toBe(`${before}{"type":"model_change"}\n`);
+    expect(after).not.toContain("Make a plan for May first.");
     await t.db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, t.issueId));
     const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
       actorSource: "session", idempotencyKey: randomUUID(), observedRunId: refused.id });
     await t.heartbeat.resumeTaskRetry(t.companyId, (receipt as { requestId: string }).requestId);
     await t.drain();
     expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "failed", "succeeded"]);
-    // The refused start opened a conversation of its own and asked nothing in it.
+    // The refused start asked nothing in it, and the Retry goes on in it.
     expect(await t.conversations()).toEqual([["conversation-1", "new"], ["conversation-1", "default"],
-      ["conversation-2", "new"], ["conversation-1", "resumed"], ["conversation-1", "default"]]);
+      ["conversation-1", "resumed"], ["conversation-1", "resumed"], ["conversation-1", "default"]]);
+    expect((await t.conversation("conversation-1")).startsWith(after)).toBe(true);
   }, 280_000);
 
   realProcessIt("a message after a refused Plan turn, back in the old mode, goes on in the same conversation", async () => {
     const t = await planTask(undefined, "standard");
     await t.say("planning", "Make a plan for May first.");
+    const refused = await t.conversation("conversation-1");
     await t.say("standard", "Then just do it.");
     expect((await t.runs()).map(run => [run.status, run.errorCode])).toEqual([["succeeded", null], ["failed", "native_turn_start_refused"], ["succeeded", null]]);
     expect((await t.conversations()).slice(-2)).toEqual([["conversation-1", "resumed"], ["conversation-1", "default"]]);
+    const now = await t.conversation("conversation-1");
+    expect(now.startsWith(refused)).toBe(true);
+    expect(now.slice(refused.length)).toContain("Then just do it.");
   }, 280_000);
 
   for (const lifecycleMode of ["per_turn", "warm"]) realProcessIt(`Codex answers a task that a person switches to Plan mode and back (${lifecycleMode})`, async () => {
