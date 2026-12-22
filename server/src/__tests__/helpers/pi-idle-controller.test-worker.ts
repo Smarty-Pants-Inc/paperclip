@@ -7,7 +7,7 @@ import { executePaperclipNativeSession } from "../../services/native-runtime/nat
 import { boxRunner } from "./pi-box-runner.js";
 
 process.once("message", async (input: {
-  connectionString: string; pid: number; url: string; generation: string;
+  connectionString: string; pid: number; privatePids: boolean; url: string; generation: string;
   options: Parameters<typeof executePaperclipNativeSession>[0];
 }) => {
   const api = createServer((_request, response) => response.writeHead(404).end());
@@ -18,7 +18,7 @@ process.once("message", async (input: {
     const target = input.options.runnerExecutionTarget;
     if (target?.kind !== "remote" || target.transport !== "sandbox") throw new Error("expected a remote sandbox");
     const result = await executePaperclipNativeSession({ ...input.options, db,
-      runnerExecutionTarget: { ...target, runner: boxRunner({ pid: input.pid }), async getRunnerIngressEndpoint({ path }) {
+      runnerExecutionTarget: { ...target, runner: boxRunner(input), async getRunnerIngressEndpoint({ path }) {
         const endpoint = { kind: "authenticated_websocket" as const, websocketUrl: `${input.url}${path}`, secretHeaders: [],
           generation: input.generation, refresh: async () => endpoint, close: async () => {} };
         return endpoint;

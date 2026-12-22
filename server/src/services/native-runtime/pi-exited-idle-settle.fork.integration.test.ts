@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { appendFile, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { expect } from "vitest";
 import { realProcessIt, stopOwnedProcessGroup } from "../../__tests__/helpers/native-restart.js";
@@ -10,6 +10,76 @@ import { nativeSessionFailureSourceCode } from "./native-session-executor.js";
 // the same box, proves the idle Runner gone and launches it only to suspend.
 suite("a restored Boat box loses its idle Runner before suspension", () => {
   const conversation = usePiBox();
+
+  realProcessIt.each(["new boot", "same boot", "marker disappeared", "same boot marker disappeared",
+    "missing at first read", "linked marker", "replaced marker", "reappeared as file", "reappeared as link"])(
+    "proves the predecessor boot: %s", async fault => {
+      // A private PID namespace keeps the real reaper and the unrelated
+      // service in this disposable box, away from the host process table.
+      const box = await conversation({ born: "uploaded", provider: "boat", separateController: true, privatePids: true });
+      const marker = join(box.runnerState, "runner-process.identity");
+      try {
+        const first = await box.send({ reply: "The submitted turn.", pack: box.packA });
+        const previous = await readFile(marker, "utf8"), pid = Number(previous.split("\n")[1]);
+        expect(pid).toBeGreaterThan(2);
+        const stopped = await box.runner.execute({ command: process.execPath, args: ["-e", `
+          const fs = require('node:fs'), pid = Number(process.argv[1]);
+          if (fs.readFileSync('/proc/1/comm', 'utf8').trim() !== 'bwrap' ||
+              !fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').includes(process.argv[2])) process.exit(1);
+          process.kill(-pid, 'SIGKILL');`, String(pid), box.remoteCwd] });
+        expect(stopped.exitCode).toBe(0);
+        // The old disk names the preceding boot. Start an unrelated service
+        // of the same user, orphaned to PID 1 after the last journal sample.
+        if (!fault.startsWith("same boot")) {
+          const old = previous.replace(/linux:[a-f0-9-]+:/, `linux:${randomUUID()}:`);
+          expect(old).not.toBe(previous);
+          await writeFile(marker, old);
+        }
+        const service = await box.runner.execute({ command: "sh", args: ["-c",
+          "setsid tail -f /dev/null </dev/null >/dev/null 2>&1 & echo $!"] });
+        const servicePid = Number(service.stdout);
+        expect(servicePid).toBeGreaterThan(2);
+        if (fault === "missing at first read") await rename(marker, `${marker}.old`);
+        let moved = false, reappeared = false, reaps = 0;
+        const execute = box.runner.execute.bind(box.runner);
+        box.runner.execute = async request => {
+          if (!moved && request.args?.[2] === "paperclip-runner-recovery-check" &&
+              (fault.endsWith("disappeared") || fault.startsWith("reappeared") || fault === "linked marker" || fault === "replaced marker")) {
+            moved = true;
+            await rename(marker, `${marker}.old`);
+            if (fault === "linked marker") await symlink(`${marker}.old`, marker);
+            if (fault === "replaced marker") await writeFile(marker, previous.replace(/^[^\n]+/, randomUUID()));
+          }
+          if (moved && !reappeared && fault.startsWith("reappeared") && request.args?.[0] === "/proc/sys/kernel/random/boot_id") {
+            reappeared = true;
+            if (fault === "reappeared as link") await symlink(`${marker}.absent`, marker);
+            else await writeFile(marker, previous);
+          }
+          if (request.args?.[2] === "paperclip-runner-predecessor-reap") reaps++;
+          return execute(request);
+        };
+        const next = await box.send({ reply: "The follow-up.", pack: box.packA, expectFailure: true });
+        const proof = box.logs.filter(line => line.includes("[paperclip-runner]")).slice(-6).join("\n");
+        expect((await execute({ command: "cat", args: [`/proc/${servicePid}/comm`] })).stdout.trim()).toBe("tail");
+        if (fault === "new boot" || fault === "marker disappeared") {
+          expect(next.error, proof).toBeNull();
+          expect(reaps).toBe(0);
+          expect(next.profile.sessionCheckpoint.identity.sessionId).toBe(first.profile.sessionCheckpoint.identity.sessionId);
+          expect(await box.transcript()).toEqual(["The submitted turn.", "The follow-up."]);
+        } else {
+          expect(next.error, proof).not.toBeNull();
+          expect(await box.transcript()).toEqual(["The submitted turn."]);
+          if (fault === "same boot") {
+            expect(reaps).toBe(1);
+            expect(proof).toMatch(/lineage_unattributed_orphan.*tail/);
+            expect(proof).not.toContain("/dev/null");
+          }
+        }
+        if (fault.endsWith("disappeared")) expect(moved).toBe(true);
+        if (fault.startsWith("reappeared")) expect(reappeared).toBe(true);
+      } finally { await box.close(); }
+    }, 180_000);
+
   realProcessIt.each(["hydration", "live runner journal", "live provider journal", "copied runner journal",
     "copied provider journal", "lost second archive", "changed turn", "changed thread", "regressed cursor",
     "other sandbox", "still running"])(
@@ -80,7 +150,9 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const proof = JSON.stringify({ copied, tars, error: String(second.error),
           code: second.error ? nativeSessionFailureSourceCode(second.error) : null,
           diagnostics: box.logs.filter(line => line.includes("[paperclip-runner]")).slice(-5) });
+        const paths = box.logs.filter(line => line.includes("Exited idle Runner save:"));
         if (fault === "still running") {
+          expect(paths).toHaveLength(0);
           expect(copied, proof).toEqual([]);
           expect(second.result?.exitCode, proof).toBe(0);
         } else if (fault === "hydration") {
@@ -88,6 +160,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(second.result?.exitCode).toBe(0);
           expect(second.profile.sessionCheckpoint.identity.sessionId).toBe(first.profile.sessionCheckpoint.identity.sessionId);
           expect({ copied, tars }).toEqual({ copied: ["ready", "suspended"], tars: 0 });
+          expect(paths).toEqual([expect.stringContaining("provider archive")]);
           expect(log.filter(row => row.event === "thread/resume").at(-1)).toMatchObject({ thread: original.thread, replies: [reply] });
           expect(log.filter(row => row.event === "turn/start").map(row => row.thread)).toEqual([original.thread, original.thread]);
           expect(await box.transcript()).toEqual([reply, "Second turn."]);
@@ -95,6 +168,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           if (fault === "other sandbox") {
             expect(copied).toEqual([]);
             expect(tars).toBeGreaterThan(0);
+            expect(paths).toEqual([expect.stringContaining("tar")]);
             expect(String(second.error), proof).toContain("runner_remote_checkpoint_snapshot_failed: source_changed");
           } else if (["changed turn", "changed thread", "regressed cursor"].includes(fault)) {
             expect(changed, proof).toBe(true);

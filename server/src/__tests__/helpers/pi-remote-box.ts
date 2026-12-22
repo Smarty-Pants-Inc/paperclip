@@ -145,7 +145,7 @@ child.on("exit", code => process.exit(code ?? 0));
 }
 
 /** A running box. Its first process joins the box's own loopback to a socket outside, as a sandbox provider's router does. */
-async function startBox(root: string, bakedPack: string | null) {
+async function startBox(root: string, bakedPack: string | null, privatePids = false) {
   const socket = join(root, "ingress.sock"), router = join(root, "router.cjs");
   await writeFile(router, `
 const { createConnection, createServer } = require("node:net");
@@ -155,12 +155,18 @@ createServer(outer => {
   outer.pipe(inner).pipe(outer);
 }).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
 `);
-  const init = spawn("bwrap", [...boxArguments(bakedPack), "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
-  const pid = await new Promise<number>((resolve, reject) => {
+  const isolation = privatePids ? ["--unshare-pid", "--proc", "/proc", "--info-fd", "3"] : [];
+  const init = spawn("bwrap", [...boxArguments(bakedPack), ...isolation, "--die-with-parent", "--", process.execPath, router],
+    { stdio: ["ignore", "pipe", "inherit", "pipe"] });
+  // The router announces readiness with its in-box PID. nsenter needs
+  // the outer PID of the namespace owner, from bwrap itself.
+  const outer = privatePids ? once(init.stdio[3]!, "data") : null;
+  const routerPid = await new Promise<number>((resolve, reject) => {
     init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
-    init.stdout.setEncoding("utf8").once("data", line => resolve(Number(line)));
+    init.stdout!.setEncoding("utf8").once("data", line => resolve(Number(line)));
   });
-  return { pid, socket, async stop() {
+  const pid: number = outer ? JSON.parse(String((await outer)[0]))["child-pid"] : routerPid;
+  return { pid, privatePids, socket, async stop() {
     const stopped = new Promise(resolve => init.once("close", resolve));
     process.kill(pid, "SIGKILL");
     await stopped;
@@ -203,7 +209,7 @@ export function usePiBox() {
   const environment = nativeRestartFixture();
 
   /** One conversation in one box: born on pack A (baked into the box, or uploaded), with pack B sealed as A's successor. */
-  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean }) {
+  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean; privatePids?: boolean }) {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const first = await environment.seedRun(randomUUID());
     const { db, issueId, native, preparedProfile } = first;
@@ -218,7 +224,7 @@ export function usePiBox() {
     const uploadedPack = join(remoteCwd, ".paperclip-runtime/paperclip-runner/provider-pack");
     const environmentId = randomUUID(), providerLeaseId = randomUUID();
     await db.insert(environments).values({ id: environmentId, name: `Box ${first.runId}`, driver: "sandbox" });
-    const box = await startBox(workspace, input.born === "baked" ? packA.root : null);
+    const box = await startBox(workspace, input.born === "baked" ? packA.root : null, input.privatePids);
     const tunnel = await ingress(workspace, box);
     const runner = boxRunner(box);
     const provider = input.provider ?? "test-container";
@@ -304,7 +310,7 @@ export function usePiBox() {
               if (item.error) reject(new Error(item.error));
               if (item.result) resolve(item.result);
             });
-            child.send({ connectionString: environment.current.temporary.connectionString, pid: box.pid,
+            child.send({ connectionString: environment.current.temporary.connectionString, pid: box.pid, privatePids: box.privatePids,
               url: tunnel.url, generation: providerLeaseId, options: { ...options, runnerExecutionTarget: { ...target, runner: undefined } } });
           });
         } finally {

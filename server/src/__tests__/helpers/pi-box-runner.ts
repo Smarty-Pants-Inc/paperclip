@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 
 /** Every command runs inside the box; files cross by copy. */
-export function boxRunner(box: { pid: number }): CommandManagedRuntimeRunner {
+export function boxRunner(box: { pid: number; privatePids?: boolean }): CommandManagedRuntimeRunner {
   const sync: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({
     operations: await Promise.all(operations.map(async ({ operationId, files }) => {
       let bytesTransferred = 0;
@@ -26,7 +26,7 @@ export function boxRunner(box: { pid: number }): CommandManagedRuntimeRunner {
     })) });
   return { syncIn: sync, syncOut: sync, async execute({ command, args = [], cwd, env, stdin, timeoutMs }) {
     const startedAt = new Date().toISOString();
-    const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
+    const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", ...(box.privatePids ? ["--pid"] : []), "--target", String(box.pid),
       `--wdns=${cwd ?? "/"}`, "--", command, ...args], { env: { ...process.env, ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
     child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
