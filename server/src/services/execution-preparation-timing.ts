@@ -129,6 +129,7 @@ export type ExecutionPhase =
   | "workspace.snapshot.sandbox_upload" | "workspace.snapshot.sandbox_extract"
   | "workspace.remote.export_cleanup" | "workspace.remote.snapshot_lookup" | "workspace.remote.retired_check"
   | "workspace.remote.snapshot_download" | "workspace.remote.directory_prepare" | "workspace.remote.repositories"
+  | "workspace.remote.repositories_early"
   | "workspace.remote.recovery_attachments" | "workspace.remote.commit" | "workspace.remote.provision"
   | "workspace.remote.initial_stage" | "workspace.remote.initial_save"
   | "environment.acquire.settle_wait" | "environment.acquire.fingerprint" | "environment.acquire.pass_over"
