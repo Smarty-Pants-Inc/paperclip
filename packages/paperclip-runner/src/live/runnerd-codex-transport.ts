@@ -6662,13 +6662,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
+      let controllerRetired = true;
       try { await this.#retireControllerForRecovery(deadline); }
       catch (retirementError) {
+        controllerRetired = false;
         this.#diagnostic(`controller retirement after failed close is unconfirmed: ${String(retirementError)}`);
       }
       this.#failedCloseCheckpoint = this.#pendingCloseCheckpointRetry;
       this.#pendingCloseCheckpointRetry = null;
-      void this.#reportRunnerGone();
+      // Fork: a controller that may still write this session's journal keeps the next one waiting, also without a Runner.
+      if (controllerRetired) void this.#reportRunnerGone();
       throw error;
     }
   }

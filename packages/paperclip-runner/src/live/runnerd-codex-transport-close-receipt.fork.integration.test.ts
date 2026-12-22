@@ -17,10 +17,13 @@ const closes = {
   "after a checkpoint that was saved only the second time": { provider: [], receipts: 1, gone: 0 },
   "after a checkpoint that was never saved": { provider: [], receipts: 0, gone: 0 },
   "after the Runner was lost in its turn": { provider: ["--linger-after-turn-start"], receipts: 0, gone: 1 },
+  "that could not release its route, while its controller still wrote its journal": { provider: [], receipts: 0, gone: 0 },
+  "that could not release its route, and nothing else": { provider: [], receipts: 0, gone: 1 },
   "after a Runner that stopped answering, whose stop was refused": { provider: [], receipts: 0, gone: 0 },
   "that keeps the state in the caller's directory, without checkpoints": { provider: [], receipts: 1, gone: 0 },
   "that keeps the state only in its own temporary directory, which it removes": { provider: [], receipts: 0, gone: 1 },
 } as const;
+const refusedRelease = "that could not release its route";
 const refusedStop: keyof typeof closes = "after a Runner that stopped answering, whose stop was refused";
 
 it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeof closes)[])("gives a close its receipt only with a suspended Runner and a saved checkpoint: %s", async close => {
@@ -35,7 +38,11 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
     controlPlaneRegistration: !checkpoints ? undefined : async authority => {
       await authority.start();
       return {
-        release: async () => {},
+        release: async () => {
+          if (!close.startsWith(refusedRelease)) return;
+          if (closes[close].gone === 0) authority.drainPendingConnectionProcessing = () => new Promise(() => {});
+          throw new Error("fixture: route release failed");
+        },
         checkpoint: async settlement => {
           if (settlement === "settled" && refusedSaves-- > 0) { steps.push("save refused"); throw new Error("fixture: checkpoint storage unavailable"); }
           steps.push(`saved ${settlement}`);
@@ -78,13 +85,20 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
       const second = await transport.close().then(() => "closed", error => String(error));
       if (refusedSaves > 0) expect(second).toContain("fixture: checkpoint storage unavailable");
       else expect(second).toBe("closed");
+    } else if (close.startsWith(refusedRelease)) {
+      expect(first).toContain(closes[close].gone ? "fixture: route release failed" : "Controller journal drain timed out");
+      expect(bundle.evidence().runnerExited).toBe(true);
     } else expect(first).toBe("closed");
     expect(receipts()).toBe(closes[close].receipts);
     // Told just after the close, which does not wait for it.
     if (closes[close].gone) await vi.waitFor(() => expect(steps).toContain("gone"), { timeout: 5_000, interval: 10 });
-    else expect(steps).not.toContain("gone");
+    else {
+      // A probe that would tell it has long answered by then.
+      if (close.startsWith(refusedRelease)) await new Promise(resolve => setTimeout(resolve, 1_000));
+      expect(steps).not.toContain("gone");
+    }
     if (receipts() && checkpoints) expect(steps.slice(0, steps.indexOf("receipt"))).toContain("saved settled");
-    else expect(steps).not.toContain("saved settled");
+    else if (close !== "that could not release its route, and nothing else") expect(steps).not.toContain("saved settled");
     // What a crash stop reports as well, and why it is no receipt.
     if (close === "after the Runner was lost in its turn") expect(steps).toContain("timings");
     if (close === refusedStop) expect(bundle.evidence().runnerExited).toBe(false);
