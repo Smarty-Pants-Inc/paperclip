@@ -289,8 +289,6 @@ export function InstanceExperimentalSettings() {
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
   const enablePaperclipDeveloperMode =
     experimentalQuery.data?.enablePaperclipDeveloperMode === true;
-  const enableSimplifiedEnglishInteractions =
-    experimentalQuery.data?.enableSimplifiedEnglishInteractions === true;
   const enableFirstTaskPlanProposal =
     experimentalQuery.data?.enableFirstTaskPlanProposal === true;
   const enableCloudTrialInference =
@@ -674,19 +672,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableRecords"
           managed={managedKeys.enableRecords}
           ariaLabel="Toggle Record Databases experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Simplified English Interactions"
-          description="Instruct agents to write user interactions (plan confirmations, questions, suggested tasks, checkbox prompts) in ASD-STE100 Simplified Technical English, with brief context on what information the decision needs and what happens for each choice."
-          checked={enableSimplifiedEnglishInteractions}
-          onCheckedChange={(checked) =>
-            toggleMutation.mutate({ enableSimplifiedEnglishInteractions: checked })
-          }
-          disabled={toggleMutation.isPending}
-          settingKey="enableSimplifiedEnglishInteractions"
-          managed={managedKeys.enableSimplifiedEnglishInteractions}
-          ariaLabel="Toggle simplified english interactions experimental setting"
         />
 
         <ExperimentalToggleCard

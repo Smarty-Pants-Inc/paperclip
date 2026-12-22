@@ -326,6 +326,41 @@ test("agent-only saved chat clears and never shows saved text after server-side 
     } finally {
       otherRest.open();
     }
+
+    // The chat's own first read is refused with 403 while the identity read is still pending. The server answers
+    // a lost membership with 404 (saved-chat-signin covers it), so this one answer is made here.
+    const refusedContext = await browser.newContext({ storageState, serviceWorkers: "block" });
+    contexts.push(refusedContext);
+    const refused = await refusedContext.newPage();
+    const refusedFrames: Frame[] = [];
+    const refusedRest = gate();
+    let refusals = 0;
+    await refused.route("**/api/**", async route => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname === `/api/companies/by-prefix/${company.issuePrefix}/chats/${agent.id}/bootstrap`) {
+        refusals += 1;
+        return route.fulfill({ status: 403, json: { error: "Forbidden" } });
+      }
+      if (pathname !== "/api/health") await refusedRest.pending;
+      return route.continue();
+    });
+    await installFrameSampler(refused, [text], refusedFrames);
+    try {
+      await refused.goto(url, { waitUntil: "commit" });
+      await expect.poll(() => refusals, { timeout: 30_000 }).toBeGreaterThan(0);
+      await expect.configure({ soft: true }).poll(async () => {
+        const audit = await storageAudit(refused, { userId, text, chatId: chat.id, identifier: chat.identifier });
+        return { userKeyCount: audit.userKeys.length, textRecordCount: audit.textRecords.length };
+      }, { timeout: 8_000, message: "saved records cleared by a 403 on the chat's own read" }).toEqual({ userKeyCount: 0, textRecordCount: 0 });
+      await expect.poll(() => refusedFrames.length, { timeout: 30_000 }).toBeGreaterThan(60);
+      const shown = refusedFrames.filter(frame => frame.exposed.length > 0).length;
+      console.log("agent-chat-signout-saved", JSON.stringify({
+        utc: new Date().toISOString(), scenario: "chat-read-403-first", frames: refusedFrames.length, exposedFrames: shown,
+      }));
+      expect.soft(shown, "saved text shown before or after a 403 on the chat's own read").toBe(0);
+    } finally {
+      refusedRest.open();
+    }
   } finally {
     for (const context of contexts) await context.close().catch(() => {});
     await stop();

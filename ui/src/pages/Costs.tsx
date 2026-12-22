@@ -3,6 +3,7 @@ import { DecisionHistory } from "../components/decision-models/DecisionHistory";
 import { SubscriptionCostCard, SubscriptionTokenUsage } from "../components/SubscriptionCostCard";
 import { subscriptionsApi } from "../api/subscriptions";
 import { useSearchParams } from "@/lib/router";
+import { modelTotalsLabel, useModelAnswers } from "@/lib/model-answers";
 import { CostEstimateLabel } from "../components/CostEstimateLabel";
 import { CostAmount } from "../components/CostAmount";
 import { CostByUserTable } from "../components/CostByUserTable";
@@ -217,6 +218,7 @@ export function Costs({
   lockTab = false,
   hideBudgetsTab = false,
 }: CostsProps = {}) {
+  const modelAnswers = useModelAnswers();
   const { selectedCompanyId, selectedCompany } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
@@ -1081,7 +1083,7 @@ export function Costs({
                                           <div className="truncate font-medium text-foreground">
                                             {providerDisplayName(modelRow.provider)}
                                             <span className="mx-1 text-border">/</span>
-                                            <span className="font-mono">{modelRow.model}</span>
+                                            <span className="font-mono">{modelTotalsLabel(modelAnswers, modelRow.model)}</span>
                                           </div>
                                           <div className="truncate text-muted-foreground">
                                             {providerDisplayName(modelRow.biller)} · {billingTypeDisplayName(modelRow.billingType)}
