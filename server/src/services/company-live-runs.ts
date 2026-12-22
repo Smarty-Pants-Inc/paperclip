@@ -89,6 +89,7 @@ const KNOWN_ACTOR_KEYS: Record<keyof Required<AuthorizationActor>, true> = {
   ignoreInstanceAdmin: true,
   ignoreOwnerPrimary: true,
   inboxDelegate: true,
+  linkThreadId: true,
   agentId: true,
   companyId: true,
   keyId: true,

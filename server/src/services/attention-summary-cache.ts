@@ -27,6 +27,7 @@ const SUMMARY_ACTOR_KEY_REGISTRY = {
   ignoreInstanceAdmin: true,
   ignoreOwnerPrimary: true,
   inboxDelegate: true,
+  linkThreadId: true,
   canManageExperimentalSettings: true,
   supportSession: true,
   keyId: true,
@@ -277,6 +278,7 @@ export function buildAttentionSummaryCacheKey(
         keyScope: canonicalizeCacheKeyValue(actorRecord.keyScope ?? null),
         keyScopes: canonicalizeCacheKeyValue(actorRecord.keyScopes ?? null),
         runId: actorRecord.runId ?? null,
+        linkThreadId: actorRecord.linkThreadId ?? null,
         hasCompanyAccess: Array.isArray(actorRecord.companyIds)
           ? actorRecord.companyIds.includes(companyId)
           : null,

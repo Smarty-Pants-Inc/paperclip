@@ -28,6 +28,7 @@ export function ownerRuleCoversTask(issue: { originKind?: string | null } | null
 export const ownerRuleCoversTaskCondition = sql<boolean>`${issues.originKind} is distinct from ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)}`;
 
 export type DashboardConversationFields = {
+  id?: string | null;
   originKind?: string | null;
   originId?: string | null;
   responsibleUserId?: string | null;
@@ -47,6 +48,7 @@ export function dashboardConversationReadable(actor: AuthorizationActor, issue: 
   if (!ownerId) return false;
   if (actor.type === "board") return actor.userId === ownerId && (ownerRuleCoversTask(issue) || !actsForThePerson(actor));
   return actor.type === "agent" && !!issue.assigneeAgentId && actor.agentId === issue.assigneeAgentId
+    && (ownerRuleCoversTask(issue) || actor.linkThreadId === undefined || (!!issue.id && actor.linkThreadId === issue.id))
     && (!actor.onBehalfOfUserId || actor.onBehalfOfUserId === ownerId)
     && (!actor.authorizingUserId || actor.authorizingUserId === ownerId);
 }
@@ -64,6 +66,8 @@ export function dashboardConversationCondition(actor: AuthorizationActor | { typ
   const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
   const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null} and ${actsForThePerson(actor) ? ownerRuleCoversTaskCondition : sql`true`}`
     : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}
+      and ${actor.linkThreadId === undefined ? sql`true` : actor.linkThreadId === null ? ownerRuleCoversTaskCondition
+        : sql`(${ownerRuleCoversTaskCondition} or ${issues.id} = ${actor.linkThreadId}::uuid)`}
       and ${actor.onBehalfOfUserId ? sql`${owner} = ${actor.onBehalfOfUserId}` : sql`true`}
       and ${actor.authorizingUserId ? sql`${owner} = ${actor.authorizingUserId}` : sql`true`}` : sql`false`;
   // Strictly true or false: callers like approvalReadSqlCondition and

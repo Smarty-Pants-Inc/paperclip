@@ -312,6 +312,13 @@ const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}
 
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
+/** Fork: a key names its run in a header. The link thread that run works on, when it is this agent's run in this company; otherwise none. */
+async function linkThreadOfRun(db: Db, input: { companyId: string; agentId: string; runId: string | undefined }): Promise<string | null> {
+  if (!input.runId || !isUuidLike(input.runId)) return null;
+  const [run] = await loadAgentRunAuthentication(db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId });
+  return run?.linkThreadId ?? null;
+}
+
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
   const boardAuth = boardAuthService(db);
   const touchAgentApiKey = createDebouncedKeyToucher((keyId) =>
@@ -606,6 +613,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ...(claims.authorizing_user_id ? { authorizingUserId: claims.authorizing_user_id } : {}),
         identityContextId: identityRun?.activeIdentityContextId ?? null,
         onBehalfOfMemberships,
+        linkThreadId: identityRun?.linkThreadId ?? null,
         source: "agent_jwt",
       };
       next();
@@ -659,6 +667,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         userId: responsibleUserId,
       }),
       runId: runIdHeader || undefined,
+      linkThreadId: await linkThreadOfRun(db, { companyId: key.companyId, agentId: key.agentId, runId: runIdHeader }),
       source: "agent_key",
     };
     if (isCloudManagedInstance() && req.actor.onBehalfOfMemberships?.length) {

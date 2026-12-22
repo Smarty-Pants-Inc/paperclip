@@ -1,8 +1,9 @@
 // test-budget:allow-standalone-db: exercise the real routes with real rows, sessions, keys and stored files.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  agentApiKeys,
   activityLog, agentRuntimeState, agents, agentTaskSessions, assets, authUsers, boardApiKeys, companies, companyLogos, companyMemberships, heartbeatRuns,
   instanceUserRoles, issueComments, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, primaryAgentLinks, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
@@ -272,11 +273,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
 
   it("an API answer with the thread in it is never saved as a file: an explicit save is refused, and a long answer stays out of the store", async () => {
     const { db, apiUrl, storage } = server, { companyId } = w;
-    // Ada's agent works on an ordinary task and reads her thread from there: a file would go by the readers of that ordinary run.
-    const work = await task({ title: "Ordinary work" }), runId = await run(work, "running", { runtimeMode: "native", nativeIssueId: work });
-    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, work));
-    await initializeRunIdentity(db, { companyId, runId, issueId: work, responsibleUserId: w.ada, cause: "instruction" });
-    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: w.adasAgent, issueId: work, runId, apiUrl, storage, apiToolsEnabled: true });
+    // A file goes by the readers of the run that made it, today; the thread's words are not left to that. Ada's agent works on an ordinary task, and in the thread.
+    const work = await task({ title: "Ordinary work" });
+    const working = async (issueId: string) => {
+      const runId = await run(issueId, "running", { runtimeMode: "native", nativeIssueId: issueId });
+      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+      await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: w.ada, cause: "instruction" });
+      return new PaperclipRunnerToolAuthority(db, { companyId, agentId: w.adasAgent, issueId, runId, apiUrl, storage, apiToolsEnabled: true });
+    };
+    let authority = await working(work);
     const api = (tool: "call_api" | "save_api_response", operationId: string, pathParams?: Record<string, string>, more: Record<string, unknown> = {}) =>
       authority.execute({ tool, callId: randomUUID(), arguments: { operationId, ...(pathParams ? { pathParams } : {}), ...more } }) as Promise<any>;
     const files = async () => (await db.select({ id: assets.id }).from(assets).where(eq(assets.companyId, companyId))).length;
@@ -286,6 +291,9 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     expect.soft(await api("save_api_response", comments, { id: work })).toHaveProperty("artifact.artifactId");
     expect.soft(await api("call_api", comments, { id: work })).toHaveProperty("artifact.artifactId");
 
+    // From the ordinary run the thread is not there at all.
+    expect.soft(await api("call_api", comments, { id: w.thread })).toMatchObject({ ok: false, status: 404 });
+    authority = await working(w.thread);
     const attachment = await attach(w.thread, `${w.secret} file`);
     const before = await files();
     for (const [operationId, pathParams, more] of [[comments, { id: w.thread }], ["GET /api/issues/{id}", { id: w.thread }], ["GET /api/heartbeat-runs/{runId}", { runId: w.threadRun }],
@@ -312,6 +320,40 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     expect.soft(await files()).toBe(before);
     const ben = await call(await signedIn(w.ben), `/api/issues/${w.thread}/comments`);
     expect.soft({ status: ben.status, thread: holds(ben.text) }).toEqual({ status: 404, thread: false });
+    await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, w.thread));
+  }, 60_000);
+
+  it("the person's agent reads the thread only in a run on that thread: not in another run, not from their chat, not with a key alone", async () => {
+    const { db } = server, { companyId } = w, search = `/api/companies/${companyId}/search?q=${encodeURIComponent("Quillfeather")}&scope=all`;
+    const key = async (agentId: string, userId: string) => {
+      const token = `agent-${randomUUID()}`;
+      await db.insert(agentApiKeys).values({ companyId, agentId, name: "Made-up key", keyHash: sha256(token), responsibleUserId: userId });
+      return { authorization: `Bearer ${token}` };
+    };
+    const chat = await task({ title: "Chat with Ada's agent", originKind: "agent_conversation", conversationAgentId: w.adasAgent, conversationUserId: w.ada, conversationState: "active", visibility: "open", privacyRootIssueId: null });
+    const here = await run(w.thread, "running"), elsewhere = await run(w.ordinary, "running"), inChat = await run(chat, "running");
+    const theirs = await run(w.thread, "running", { agentId: w.worker });
+    const reads = async (reader: Reader) => {
+      const roads = { task: `/api/issues/${w.thread}`, comments: `/api/issues/${w.thread}/comments`, run: `/api/heartbeat-runs/${w.threadRun}`,
+        list: `/api/companies/${companyId}/issues?view=compact&limit=200`, search };
+      const seen: Record<string, boolean> = {};
+      for (const [road, path] of Object.entries(roads)) seen[road] = holds((await call(reader, path)).text);
+      return seen;
+    };
+    const all = { task: true, comments: true, run: true, list: true, search: true };
+    const none = { task: false, comments: false, run: false, list: false, search: false };
+    const byKey = await key(w.adasAgent, w.ada);
+    // The same agent, one right after the other: a list read in the thread's run is not handed to the next one.
+    expect.soft({ from: "the thread", ...await reads(asAgent(w.adasAgent, here, w.ada)) }).toEqual({ from: "the thread", ...all });
+    expect.soft({ from: "another task", ...await reads(asAgent(w.adasAgent, elsewhere, w.ada)) }).toEqual({ from: "another task", ...none });
+    expect.soft({ from: "the person's chat", ...await reads(asAgent(w.adasAgent, inChat, w.ada)) }).toEqual({ from: "the person's chat", ...none });
+    expect.soft({ from: "a key in the thread's run", ...await reads({ ...byKey, "x-paperclip-run-id": here }) }).toEqual({ from: "a key in the thread's run", ...all });
+    expect.soft({ from: "a key alone", ...await reads(byKey) }).toEqual({ from: "a key alone", ...none });
+    expect.soft({ from: "a key that names another agent's run", ...await reads({ ...byKey, "x-paperclip-run-id": theirs }) }).toEqual({ from: "a key that names another agent's run", ...none });
+    // It still sees its ordinary private work there, and the person sees the thread as before.
+    expect.soft((await call(asAgent(w.adasAgent, inChat, w.ada), `/api/issues/${w.ordinary}`)).status).toBe(200);
+    expect.soft(holds((await call(await signedIn(w.ada), `/api/issues/${w.thread}/comments`)).text)).toBe(true);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(inArray(heartbeatRuns.id, [here, elsewhere, inChat, theirs]));
   }, 60_000);
 
   it("an agent that is no longer the person's main agent does not see its old task list for some seconds more", async () => {
@@ -337,7 +379,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
       await db.update(primaryAgentLinks).set({ primaryAgentId: former, endedAt: null, endedReason: null }).where(eq(primaryAgentLinks.id, link));
       await db.update(issues).set({ assigneeAgentId: former }).where(eq(issues.id, w.thread));
       const work = await task({ title: "Work of the former agent", assigneeAgentId: former });
-      const reader = asAgent(former, await run(work, "running", { agentId: former }), w.ada);
+      const reader = asAgent(former, await run(w.thread, "running", { agentId: former }), w.ada);
       const list = async () => {
         const response = await fetch(`${server.apiUrl}/api/companies/${companyId}/issues?view=compact&limit=200`, { headers: reader });
         const text = await response.text();

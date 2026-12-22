@@ -94,6 +94,12 @@ export type AuthorizationActor =
     keyId?: string | null;
     keyScope?: AgentApiKeyScope | null;
     runId?: string | null;
+    /**
+     * Fork: for a call of an agent, the link thread its run works on, or null when that run works on something else or there is none.
+     * A link thread opens to its agent only in a run on that very thread: what a run reads stands in its own record, which every
+     * reader of the run's task may open. Unset inside the server, where a run is prepared.
+     */
+    linkThreadId?: string | null;
     onBehalfOfUserId?: string | null;
     /** A Paperclip support session in a customer's workspace. */
     supportSession?: boolean;

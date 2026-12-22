@@ -222,7 +222,11 @@ that person, with a standard credential.
 
 - Each server keeps one private thread for the link: the person's, assigned to their
   current primary agent there. Only those two read it, whatever another agent may read
-  for its owner. No grant names it, and no feed row holds its title or
+  for its owner. The agent reads it only in a run whose own task is that thread: what a
+  run reads stands in its record, which every reader of the run's task may open. In any
+  other run, the person's chat included, and with a key that names no such run, the
+  thread is not there for it. For the same reason a message sent from an open task or
+  from the chat can be read there; a private one is sent from the thread. No grant names it, and no feed row holds its title or
   text; the rows about a run's box carry its bare id, as for every private task.
   The person reads it signed in: a board key or an assistant connection that acts for
   them does not. It is in no company export, with none of its files, an agent's sessions

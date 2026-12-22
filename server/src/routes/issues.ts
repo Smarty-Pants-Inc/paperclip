@@ -3616,6 +3616,8 @@ function issueListActorIdentity(req: Request, companyId: string) {
       req.actor.onBehalfOfUserId ?? "no-responsible-user",
       onBehalfMembership?.status ?? "no-responsible-user-status",
       onBehalfMembership?.membershipRole ?? "no-responsible-user-role",
+      // Fork: a run on a link thread sees that thread; the same agent's other runs do not, so they never share a read.
+      ...(req.actor.linkThreadId ? [`link-thread:${req.actor.linkThreadId}`] : []),
       ...origin,
     ].join(":");
     return { actorType: "agent", key, hash: shortHash(key) };
