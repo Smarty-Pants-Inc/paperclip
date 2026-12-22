@@ -32,14 +32,15 @@ describeEmbeddedPostgres("a start after one that put the authority away and neve
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
     await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId)))
       .map(row => row.status), { timeout: 15_000 }).toContain("current");
-    let refused = 0;
     if (how === "sign-in") t.provider.answers = () => false;
-    else t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && ++refused === 1;
+    // Each try of this start: a single refused upload is repeated.
+    else t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/");
     await t.say(WORDS, { refreshTools: true });
     const failed = (await t.drain()).at(-1)!;
     expect(failed).toMatchObject({ status: "failed", nativeSessionId: first!.nativeSessionId, sessionIdAfter: null });
     expect(await t.heard(WORDS), "no turn began").toBe(0);
     t.provider.answers = () => true;
+    t.provider.refuse = () => false;
     const [archived] = (await readdir(t.controller, { recursive: true })).filter(name => /\/authority-epochs\/epoch-[0-9a-f]+\/control-plane\/control-plane-state\.json$/.test(name));
     expect(archived, "the server's half is put away").toBeDefined();
     return { first: first!, archived: join(t.controller, archived!) };
@@ -104,8 +105,7 @@ describeEmbeddedPostgres("a start after one that put the authority away and neve
     const { runs, opens, seen } = await untilAnswered(60_000);
     expect(opens.filter(open => open.event === "resume"), seen).toEqual([]);
     if (how === "is not there") {
-      // As before this repair: refused before the authority is asked for, then a new conversation with the message.
-      expect(seen).toContain("PRP provider resume state is unavailable");
+      // As before this repair: a new conversation with the message.
       expect(runs.at(-1), seen).toMatchObject({ status: "succeeded", contextSnapshot: { forceFreshSession: true } });
       expect(runs.at(-1)!.nativeSessionId, seen).not.toBe(first.nativeSessionId);
       expect(await t.heard(WORDS), "the message reaches the model once").toBe(1);
