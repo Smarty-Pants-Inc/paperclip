@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
-import { expect, it } from "vitest";
+import { beforeEach, expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns,
   issueComments, issues, issueThreadInteractions, runIdentityContexts, userCompanyPreferences,
@@ -9,10 +9,23 @@ import {
 import { issueRoutes } from "../routes/issues.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("a card's answer by the person's own primary agent", () => {
   const ctx = useEmbeddedPostgres("owner-card-answers-");
+  beforeEach(() => {
+    // A registered value is encrypted with a key kept in the home folder.
+    const home = createIsolatedTestHome();
+    const previous = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = home.home;
+    return () => {
+      if (previous === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previous;
+      home.cleanup();
+    };
+  });
 
   /** The person with the switch on, their primary agent in a run their own chat message started, and an agent that raises cards. */
   async function setup() {
@@ -74,7 +87,7 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
       const read = async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0]!;
       const events = async () => (await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
         eq(activityLog.entityId, issueId)))).filter(row => row.action.startsWith("issue.thread_interaction_"));
-      return { id, issueId, answer, read, events };
+      return { id, issueId, sourceRunId, answer, read, events };
     }
     return { companyId, userId, agentId, askerId, runId, commentId, person, agent, card };
   }
@@ -182,5 +195,19 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
     await asked.answer(w.person, verb).expect(200);
     expect(await asked.read()).toMatchObject({ status: `${verb}ed`, resolvedByUserId: w.userId, resolvedForUserId: null });
     expect(await written()).toMatchObject({ events: 1, tasks: verb === "accept" ? 1 : 0 });
+  }, 60_000);
+
+  it.each(names)("returns the agent its answered card without a value registered for the task: %s", async (name) => {
+    const [kind, payload, verb, body, status] = answers[name];
+    const value = "QWRTXYZMNPKLHGVJQWRTXYZMNPKL";
+    for (const via of ["agent", "person"] as const) {
+      const w = await setup();
+      const asked = await w.card(kind, { ...payload, prompt: `Use ${value}?`, title: `Use ${value}?` });
+      await createRunSecretRedactionRegistry(ctx.db).register(w.companyId, asked.sourceRunId, value);
+      const response = await asked.answer(w[via], verb, body);
+      expect({ http: response.status, id: response.body.id, status: response.body.status, holdsValue: response.text.includes(value) })
+        .toEqual({ http: 200, id: asked.id, status, holdsValue: via === "person" });
+      expect(JSON.stringify((await asked.read()).payload)).toContain(value);
+    }
   }, 60_000);
 });

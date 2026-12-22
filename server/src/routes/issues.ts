@@ -21970,7 +21970,7 @@ export function issueRoutes(
         });
       }
 
-      res.json(interaction);
+      res.json(await agentVisibleCard(req, interaction));
     },
   );
 
