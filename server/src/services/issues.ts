@@ -100,6 +100,7 @@ import {
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
   assertValidCreatedFromIssueId,
@@ -674,7 +675,12 @@ async function resolveCommentCreatedByRun(
   const existing = await dbOrTx
     .select({
       id: heartbeatRuns.id,
-      contextSnapshot: heartbeatRuns.contextSnapshot,
+      // Every key isExternalChatPresentationContext reads.
+      contextSnapshot: heartbeatRunJsonKeys(
+        heartbeatRuns.contextSnapshot,
+        ["source", "externalChatContinuation", "paperclipWake"],
+        { paperclipWake: ["externalInteractionContinuation"] },
+      ),
     })
     .from(heartbeatRuns)
     .where(
