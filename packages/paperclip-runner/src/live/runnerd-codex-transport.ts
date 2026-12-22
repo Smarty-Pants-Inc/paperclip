@@ -2163,6 +2163,12 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   opencodeProxySha256?: string;
   opencodeRuntimeDirectory?: string;
   piProxyPath?: string;
+  /**
+   * Fork (pi_rpc): whether the Runner this launch starts takes a new driver command on a cold run.attach
+   * (its build metadata's `piRunAttachCapabilities`). An older Runner refuses the whole attachment, so without
+   * this answer a kept session keeps its recorded command.
+   */
+  runnerTakesPiDriverCommand?: () => boolean;
   piRuntimeDirectory?: string;
   piResourcesDirectory?: string;
   environment?: NodeJS.ProcessEnv;
@@ -8356,6 +8362,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // Pi selects the model at thread open, from this cloned successor profile.
         const profile = record(runAttachTemplate.provider);
         if (profile.kind === "pi_rpc" && profile.provider === "pi_rpc") profile.model = this.options.piRpcModel;
+      }
+      // Fork (pi_rpc): the conversation may have moved to a successor pack since its first attachment, whose command this
+      // template still names. The relaunched Runner starts the provider from this attachment, so it carries this launch's
+      // own driver. A source attachment reaches a live Runner, whose provider keeps the driver it runs.
+      if (!environmentPrepared && preparesProviderLaunch && provider === "pi_rpc" && rotatedAuthority && !sourceAttachmentTarget
+        && this.options.piProxyPath && this.options.runnerTakesPiDriverCommand?.() === true) {
+        const profile = record(runAttachTemplate.provider);
+        if (profile.kind === "pi_rpc" && profile.provider === "pi_rpc") profile.command = this.options.piProxyPath;
       }
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
       if (sourceAttachmentTarget) {
