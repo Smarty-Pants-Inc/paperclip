@@ -4,14 +4,14 @@ import { hasUnverifiedSession, subscribeCachedSession } from "@/lib/cached-sessi
 import { useConnectivity } from "@/lib/connectivity";
 
 /** Reactive read of the persisted-session verification gate. */
-export function useUnverifiedSession(client: QueryClient): boolean {
+export function useUnverifiedSession(client: QueryClient | null | undefined): boolean {
   const subscribe = useCallback(
-    (listener: () => void) => subscribeCachedSession(client, listener),
+    (listener: () => void) => client ? subscribeCachedSession(client, listener) : () => {},
     [client],
   );
   return useSyncExternalStore(
     subscribe,
-    () => hasUnverifiedSession(client),
+    () => client ? hasUnverifiedSession(client) : false,
     () => false,
   );
 }
@@ -26,18 +26,20 @@ export function useUnverifiedSession(client: QueryClient): boolean {
  * `viewKey` names what this view is showing, for example the task or agent. A
  * view shown during the outage stays shown when the connection returns, so
  * recovering does not hide it again and lose its local state. That release
- * belongs to this mounted view and this key only: a view opened later, or this
- * one moved to other content, waits for the identity answer like any other.
+ * belongs to this mounted view and to its uninterrupted display of this key: a
+ * view opened later, one moved to other content, or one that comes back to the
+ * first content waits for the identity answer like any other. A view without a
+ * key names no content, so it is never released.
  */
-export function useHoldUnverifiedSavedPaint(client: QueryClient, viewKey: string | null | undefined): boolean {
+export function useHoldUnverifiedSavedPaint(client: QueryClient | null | undefined, viewKey: string | null | undefined): boolean {
   const sessionUnverified = useUnverifiedSession(client);
   const { status } = useConnectivity();
   const [shownInOutage, setShownInOutage] = useState<string | null>(null);
-  const key = viewKey ?? "";
+  const key = viewKey || null;
   const inOutage = sessionUnverified && status !== "online";
   useEffect(() => {
     if (inOutage) setShownInOutage(key);
-    else if (!sessionUnverified) setShownInOutage(null);
+    else setShownInOutage(shown => (sessionUnverified && shown === key ? shown : null));
   }, [inOutage, key, sessionUnverified]);
-  return sessionUnverified && status === "online" && shownInOutage !== key;
+  return sessionUnverified && status === "online" && (key === null || shownInOutage !== key);
 }
