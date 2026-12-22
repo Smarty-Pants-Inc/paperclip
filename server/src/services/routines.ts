@@ -84,7 +84,7 @@ import type { AuthorizationActor } from "./authorization.js";
 import { issueService } from "./issues.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
-import { secretService } from "./secrets.js";
+import { assertAgentEnvBindingChangesAllowed, secretService } from "./secrets.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { parseCron, validateCron } from "./cron.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -2902,6 +2902,9 @@ export function routineService(
             strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
             fieldPath: "env",
           });
+      if (actor.agentId && env) {
+        assertAgentEnvBindingChangesAllowed(null, env);
+      }
       const variables = syncRoutineVariablesWithTemplate(
         [input.title, input.description],
         sanitizeRoutineVariableInputs(input.variables),
@@ -3000,6 +3003,9 @@ export function routineService(
               strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
               fieldPath: "env",
             });
+      if (actor.agentId && nextEnv !== undefined && nextEnv !== null) {
+        assertAgentEnvBindingChangesAllowed(existing.env, nextEnv);
+      }
       const requestedStatus = patch.status ?? existing.status;
       if (patch.status === "active") {
         assertRoutineCanEnable(patch.status, nextAssigneeAgentId);
@@ -3511,6 +3517,9 @@ export function routineService(
 
       const snapshot = routineRevisionSnapshotSchema.parse(targetRevision.snapshot) as RoutineRevisionSnapshotV1;
       const routineSnapshot = snapshot.routine;
+      if (actor.agentId) {
+        assertAgentEnvBindingChangesAllowed(existingRoutine.env, routineSnapshot.env);
+      }
       await assertRestorableAssignee(existingRoutine.companyId, routineSnapshot.assigneeAgentId, actor);
       const result = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
