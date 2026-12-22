@@ -6,7 +6,6 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE, readKeptPiCrash } from "./native-terminal-hold.js";
-import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
 const sha = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
@@ -37,8 +36,8 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
       eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.driverKind, "pi_rpc"), eq(heartbeatRuns.status, "failed"),
       eq(heartbeatRuns.errorCode, NATIVE_PROVIDER_CRASH_HOLD_CAUSE)));
   const crash = failed?.detail?.providerCrash as { failedStage?: unknown } | undefined;
-  if (crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false ||
-      await readProviderAttemptOutcome(db, { runId, sinceSeq: 0 }) !== "provider_not_started") return null;
+  if (crash?.failedStage !== "thread_open" || failed?.detail?.providerEventsExist !== false) return null;
+  // Includes both acceptance events and every progress event, in this company only.
   const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES))).limit(1);
   const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
@@ -68,7 +67,7 @@ async function failedAttachIdentity({ db, execution }: Run, prior: DurableRecove
 // that survived a lost reply is safe to finish only if it still names the same file.
 const files = `
 const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
-const [live, archived, liveHash, archiveHash, destination, promote] = process.argv.slice(1);
+const [live, archived, liveHash, archiveHash, destination] = process.argv.slice(1);
 function check(ok) { if (!ok) process.exit(1); }
 function directory(p) { check(fs.lstatSync(p).isDirectory()); }
 function read(p) {
@@ -85,25 +84,34 @@ const readPair = files + `
 process.stdout.write(read(live).toString('base64') + '\\n' + read(archived).toString('base64'));
 `;
 const movePair = files + `
-function move(source, target, digest) {
-  verify(source, digest);
-  try { fs.linkSync(source, target); } catch (e) { if (e.code !== 'EEXIST') throw e; }
-  const a = fs.lstatSync(source), b = fs.lstatSync(target);
-  check(a.isFile() && b.isFile() && a.dev === b.dev && a.ino === b.ino);
-  verify(target, digest);
-  fs.unlinkSync(source);
-  verify(target, digest);
+function linked(p, file) {
+  const stat = fs.lstatSync(p, { bigint: true });
+  return stat.isFile() && stat.dev === file.dev && stat.ino === file.ino;
 }
 verify(live, liveHash); verify(archived, archiveHash);
 const dir = path.dirname(destination);
 try { fs.mkdirSync(dir, {mode: 0o700}); } catch (e) { if (e.code !== 'EEXIST') throw e; }
 directory(dir);
-if (promote === 'yes') {
-  move(archived, destination, archiveHash);
-  move(live, archived, liveHash);
-} else move(live, destination, liveHash);
-verify(archived, promote === 'yes' ? liveHash : archiveHash);
-verify(destination, promote === 'yes' ? archiveHash : liveHash);
+try { fs.linkSync(live, destination); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+const file = fs.lstatSync(destination, { bigint: true });
+check(file.isFile() && linked(live, file));
+verify(destination, liveHash);
+// Never unlink the public live name. Capture whatever now occupies it privately.
+const capture = fs.mkdtempSync(path.join(dir, '.capture-'));
+const held = path.join(capture, 'runner-state.json');
+fs.renameSync(live, held);
+if (!linked(held, file) || !linked(destination, file)) {
+  // An intervening writer keeps its bytes even if the name is already taken again.
+  fs.linkSync(held, live);
+  process.exit(1);
+}
+verify(held, liveHash);
+check(linked(destination, file));
+fs.unlinkSync(held);
+fs.rmdirSync(capture);
+verify(archived, archiveHash);
+verify(destination, liveHash);
+check(!fs.lstatSync(live, { throwIfNoEntry: false }));
 process.stdout.write('archived:' + liveHash + ':' + archiveHash);
 `;
 
@@ -128,21 +136,12 @@ export async function resolveRunnerAuthorityCollision(input: {
         !Number.isSafeInteger(state.lastControllerCommandSeq) || Number(state.lastControllerCommandSeq) < 0) {
       throw new Error("runner_remote_authority_archive_failed");
     }
-    return { state, hash: sha(bytes), seq: Number(state.lastControllerCommandSeq) };
+    return { state, hash: sha(bytes) };
   });
-  if (!live || !archived || !matches(archived.state, prior)) return null;
-  const dir = posix.dirname(archivedStatePath);
-  let destination: string;
-  let promote = false;
-  if (matches(live.state, prior)) {
-    if (live.seq === archived.seq) return null;
-    promote = live.seq > archived.seq;
-    destination = posix.join(dir, `runner-state.${(promote ? archived : live).hash.slice(0, 12)}.json`);
-  } else {
-    const failed = input.current && await failedAttachIdentity(input.current, prior, live.state);
-    if (!failed) return null;
-    destination = posix.join(posix.dirname(dir), `epoch-${keyOf(failed)}`, "runner-state.json");
-  }
-  const answer = await execute(movePair, live.hash, archived.hash, destination, promote ? "yes" : "no");
-  return answer === `archived:${live.hash}:${archived.hash}` ? (promote ? live : archived).state : null;
+  if (!live || !archived || !matches(archived.state, prior) || live.state.runId === prior.runId || !input.current) return null;
+  const failed = await failedAttachIdentity(input.current, prior, live.state);
+  if (!failed) return null;
+  const destination = posix.join(posix.dirname(posix.dirname(archivedStatePath)), `epoch-${keyOf(failed)}`, "runner-state.json");
+  const answer = await execute(movePair, live.hash, archived.hash, destination);
+  return answer === `archived:${live.hash}:${archived.hash}` ? archived.state : null;
 }
