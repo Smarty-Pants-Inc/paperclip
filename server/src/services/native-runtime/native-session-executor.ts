@@ -26387,6 +26387,11 @@ async function createRunnerdBackendWithinSessionClaim(
     onLog: input.onLog,
   };
   const checkpointRemoteRunner = createRunCheckpointRemoteRunner(ownCheckpointRunCtx, true);
+  // Fork: suspension changes lifecycle and can acknowledge more events, but
+  // must not change the idle predecessor, replace its thread or lose its cut.
+  let idleArchiveCut: { acknowledged: number; identity: string } | undefined;
+  const idleIdentity = (runner: Record<string, unknown>, provider: Record<string, unknown>) =>
+    canonicalJson({ runner: REMOTE_RUNNER_IDENTITY_FIELDS.map(key => runner[key]), provider });
   const persistRemoteRunnerCheckpoint = async (
     settlement: "settled" | "unsettled",
     runCtx: {
@@ -26412,7 +26417,14 @@ async function createRunnerdBackendWithinSessionClaim(
     )
       return false;
     if (warm && !warm.isIdle()) return false;
-    const inspectCheckpointState = () => inspectRemoteHarnessState("live", warm ? "idle_ready" : "suspended", activeRemoteRunner);
+    // Fork: after the exited idle Pi Runner is relaunched only to suspend,
+    // its own settled save is still on the same hydrating Boat disk. Read
+    // both journals for this copy too, never for a later warm attachment.
+    const boatPi = input.execution.provider.kind === "pi_rpc" && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
+    const suspendedIdle = boatPi && !warm && settlement === "settled" && runCtx === ownCheckpointRunCtx
+      ? exitedIdlePredecessor : null;
+    const inspectCheckpointState = () => inspectRemoteHarnessState("live",
+      warm ? "idle_ready" : suspendedIdle ? "idle_suspended" : "suspended", activeRemoteRunner);
     const durableStorage = warm ? null : durableNativeHarnessStorage();
     const currentAuthority = sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch;
     const captureToken = warm?.custody ? warmNativeSessions.get(sessionScopeId)?.ownerToken : undefined;
@@ -26504,6 +26516,13 @@ async function createRunnerdBackendWithinSessionClaim(
                   throw new Error("runner_harness_state_mismatch: checkpoint_identity_incomplete");
                 }
                 if (warm && verified.runnerState.runId !== warm.runId) throw new Error("runner_warm_checkpoint_owner_changed");
+                if (suspendedIdle && (!idleArchiveCut || !input.remoteWarmRecovery ||
+                    REMOTE_RUNNER_IDENTITY_FIELDS.some(key => verified.runnerState?.[key] !== input.remoteWarmRecovery?.identity[key]) ||
+                    Number(verified.runnerState.ackedSourceSeq) < idleArchiveCut.acknowledged ||
+                    idleIdentity(verified.runnerState, verified.providerSessionIdentity) !== idleArchiveCut.identity ||
+                    checkpointable.runnerBytes !== verified.runnerBytes || checkpointable.providerBytes !== verified.providerBytes)) {
+                  throw new Error("runner_warm_checkpoint_state_changed");
+                }
                 mkdirSync(pendingRoot, { recursive: true, mode: 0o700 });
                 for (const directory of persistenceProfile.directories) {
                   const sourcePath = remotePersistencePath(directory);
@@ -26542,25 +26561,28 @@ async function createRunnerdBackendWithinSessionClaim(
                     // After the idle writer has exited, let Boat archive the runner tree once.
                     // A preliminary tar can fail as restored files hydrate on first read.
                     // The live and copied journal comparisons below still fence the save.
-                    providerSnapshot: warm?.custody === false && input.execution.provider.kind === "pi_rpc"
-                      && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat",
+                    providerSnapshot: boatPi && (warm?.custody === false || suspendedIdle !== null),
                   }));
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
                   }
                 }
-                if (warm) {
+                if (warm || suspendedIdle) {
                   const after = await inspectCheckpointState();
                   completedAt = new Date().toISOString();
                   // The hand-over timer reserves this owner before awaiting its copy. That reservation
                   // is not a new turn. It can take the staging, but never bypass either journal check.
-                  const waiting = warm.custody ? currentHandoverCapture(sessionScopeId) : undefined;
-                  const handover = waiting && waiting.runId === warm.runId && waiting.ownerToken === captureToken
+                  const waiting = warm?.custody ? currentHandoverCapture(sessionScopeId) : undefined;
+                  const handover = waiting && waiting.runId === warm?.runId && waiting.ownerToken === captureToken
                     && waiting.epoch === currentAuthority && (!mapsFileModes || publishMode !== undefined) ? waiting : undefined;
-                  if ((!warm.isIdle() && !handover) || !after.complete || after.runnerBytes !== verified.runnerBytes || after.providerBytes !== verified.providerBytes
+                  if ((warm && !warm.isIdle() && !handover) || !after.complete || after.runnerBytes !== verified.runnerBytes || after.providerBytes !== verified.providerBytes
                     || readBoundedNativeFile(resolve(pendingRoot, "runner", "runner-state.json"), NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8") !== verified.runnerBytes
                     || readBoundedNativeFile(resolve(pendingRoot, "runner", runnerProviderStateFilename(input.execution)), REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES, "provider_state_too_large").toString("utf8") !== verified.providerBytes) {
                     throw new Error("runner_warm_checkpoint_state_changed");
+                  }
+                  if (boatPi && warm?.custody === false) {
+                    idleArchiveCut = { acknowledged: Number(verified.runnerState.ackedSourceSeq),
+                      identity: idleIdentity(verified.runnerState, verified.providerSessionIdentity) };
                   }
                   if (handover) {
                     handover.staging = { root: pendingRoot, publishMode };
