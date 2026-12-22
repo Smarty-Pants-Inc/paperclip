@@ -1,39 +1,43 @@
 // Fork suite. A terminal hold written in the same failure transaction as the
 // system's own save of that run stays the system's while the save and the
 // fresh continuation can act: no stall wake, no Inbox card for the task the
-// system continues by itself. Real Postgres; the failure transaction is the
-// native executor's, with a prepared workspace.
+// system continues by itself. Real Postgres, real runnerd, PRP and the fake
+// Codex app server behind a fault proxy; no backend method is replaced.
 import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { expect } from "vitest";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import {
-  agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, environmentLeases, environments,
-  heartbeatRuns, issueApprovals, issueRecoveryActions, issues, nativeRunFinalizations,
+  agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb,
+  environmentLeases, environments, heartbeatRuns, issueApprovals, issueRecoveryActions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
-import { NativeProviderTerminalFailure } from "../vendor/paperclip-runner/index.js";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
 import { attentionService } from "../services/attention.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { expediteFreshContinuationChecks } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
+import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
 import { executePaperclipNativeSession } from "../services/native-runtime/native-session-executor.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
 import { failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../services/system-recovery-state.js";
 import { updateSystemRecovery } from "../services/system-recovery.js";
-import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
+import { registerRunnerPrpAuthority } from "../realtime/runner-prp-ws.js";
+import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
 
-describeAttentionEmbeddedPostgres("a terminal hold written beside the system's save of its run", () => {
-  const h = createAttentionServiceHarness();
+describeEmbeddedPostgres("a terminal hold written beside the system's save of its run", () => {
+  const fixture = nativeRestartFixture();
 
   type Mode = "native_provider_terminal_failed" | "native_session_retry_exhausted" | "ambiguous" | "native_checkpoint_resume_refused";
 
   /** The native executor ends the run itself, with a prepared workspace the same transaction saves. */
   async function failWithSave(mode: Mode, priorBootstraps = 0) {
-    const db = h.db;
+    const { temporary, runtimeRoot } = fixture.current;
+    const db = createDb(temporary.connectionString);
     const companyId = randomUUID(), agentId = randomUUID(), leadId = randomUUID(), userId = randomUUID(), runId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Recovery", issuePrefix: `R${companyId.slice(0, 7)}`, defaultResponsibleUserId: userId });
@@ -54,28 +58,44 @@ describeAttentionEmbeddedPostgres("a terminal hold written beside the system's s
       contextSnapshot: { issueId, taskId: issueId, ...(mode === "native_checkpoint_resume_refused" ? { requireSameSession: true } : {}) } }).returning();
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     const leaseId = randomUUID(), providerLeaseId = randomUUID();
+    const root = join(runtimeRoot, `saved-work-${runId}`);
+    const work = join(root, "work");
+    await mkdir(work, { recursive: true });
     const native = await prepareNativeHeartbeatRun({ db, run: run!, issue: issue!, environmentLeaseId: leaseId });
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
+    await db.insert(environments).values({ name: `Prepared workspace ${runId}`, driver: "sandbox" });
+    const [environment] = await db.select().from(environments).where(eq(environments.name, `Prepared workspace ${runId}`));
+    await db.insert(environmentLeases).values({ id: leaseId, environmentId: environment!.id, companyId, issueId, heartbeatRunId: runId,
+      provider: "daytona", providerLeaseId, status: "active", leasePolicy: "ephemeral",
+      metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } });
     const execution: NativeExecutionInputV1 = {
       schema: "paperclip.native-execution-input.v1", binding: { companyId, runId, issueId, agentId, executionWorkspaceId: runId },
       provider: { kind: "codex", model: "test-model" },
       task: { identifier: issueId, title: issue!.title, description: null, prompt: "Prepare the notes.", workMode: "standard" },
-      workspace: { cwd: tmpdir(), repoUrl: null, repoRef: null, branchName: null },
+      workspace: { cwd: work, repoUrl: null, repoRef: null, branchName: null },
       session: { normalizedSessionId: native.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1,
         lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) },
       interactionResponses: [], credentialBindings: [],
     };
-    const [environment] = await db.insert(environments).values({ name: `Prepared workspace ${runId}`, driver: "sandbox" }).returning();
-    await db.insert(environmentLeases).values({ id: leaseId, environmentId: environment!.id, companyId, issueId, heartbeatRunId: runId,
-      provider: "daytona", providerLeaseId, status: "active", leasePolicy: "ephemeral",
-      metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } });
     await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution,
       nativeWorkspaceSync: { schema: "paperclip.native-workspace-sync/v3", state: "prepared", descriptorSha256: "a".repeat(64),
         baselineSha256: "b".repeat(64), finalHostSha256: null, workspaceId: runId, leaseId, providerLeaseId,
         remoteCwd: "/work", resourceDisposition: "destroy" } } }).where(eq(heartbeatRuns.id, runId));
+
+    // The provider is the real fake Codex app server. The startup modes make the provider
+    // refuse its bootstrap; the turn modes give a real completion report the server rejects.
+    const resultFile = join(root, "result.json");
+    await mkdir(root, { recursive: true });
+    const { revision, criteria } = execution.completionContract.contract;
+    await writeFile(resultFile, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+      summary: "Completed the task.", completionClaim: {
+        contractRevision: revision, objectiveSatisfied: mode !== "native_provider_terminal_failed" && mode !== "ambiguous",
+        criteria: criteria.map(c => ({ criterionId: c.id, status: mode === "native_provider_terminal_failed" || mode === "ambiguous" ? "unknown" : "satisfied", evidenceRefs: [] })), remainingWork: [] },
+      evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+
     const holds = () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     const saveHold = async () => (await holds()).find(row => row.fingerprint === `native-workspace:${runId}`)!;
     const terminalHold = async (cause?: string) => (await holds()).filter(row => row.evidence.runId === runId
@@ -83,37 +103,60 @@ describeAttentionEmbeddedPostgres("a terminal hold written beside the system's s
       .sort((a, b) => Number(b.status === "active" || b.status === "escalated") - Number(a.status === "active" || a.status === "escalated")
         || b.createdAt.getTime() - a.createdAt.getTime() || (a.id < b.id ? 1 : -1))[0]!;
     const coordinator = async () => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
-    async function attempt(failure: Error, leaseOwner?: string) {
-      const abort = async () => { throw failure; };
-      await expect(executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, leaseOwner,
-        backend: { descriptor: abort, openSession: abort } })).rejects.toThrow();
+    let attemptNumber = 0;
+    async function attempt(leaseOwner?: string) {
+      attemptNumber += 1;
+      const normalizedSessionId = execution.session.normalizedSessionId!;
+      const directory = join(root, normalizedSessionId, `attempt-${attemptNumber}`);
+      const home = join(directory, "home");
+      await mkdir(home, { recursive: true });
+      const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
+      try {
+        const backend = createNativeSessionBackend(execution, { runnerInstanceId: native.runnerInstanceId,
+          completionFeedback: result => nativeCompletionFeedback(db, runId, result),
+          codexTransportFactory: () => {
+            const bundle = createRunnerdCodexTransport({
+              runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer,
+              codexArgs: ["--state-file", join(directory, "provider-state.json"), "--terminal-result-file", resultFile,
+                "--durable-turn-ids", ...(mode === "native_session_retry_exhausted" || mode === "native_checkpoint_resume_refused"
+                  ? ["--reject-thread-start", "unclassified_provider_initialize_failure"] : [])],
+              stateDirectory: directory, environment: { CODEX_HOME: home, PATH: process.env.PATH }, sourceCodexHome: home,
+              lifecyclePolicy: execution.session.lifecyclePolicy,
+              prpIdentity: { runnerInstanceId: native.runnerInstanceId!, environmentLeaseId: leaseId,
+                normalizedSessionId, runId, turnId: `turn-${runId}`, itemId: `item-${runId}` },
+              controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
+            });
+            transports.push(bundle);
+            return bundle.transport;
+          } });
+        await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, leaseOwner,
+          backend }).catch(() => undefined);
+      } finally {
+        for (const bundle of transports.splice(0)) await bundle.transport.close().catch(() => undefined);
+      }
     }
     let leaseOwner: string | undefined;
-    const transient = () => new Error("provider_initialize_timeout");
     for (let n = 1; n <= priorBootstraps; n++) {
-      await attempt(transient(), leaseOwner);
+      await attempt(leaseOwner);
       const retry = await coordinator();
       expect(retry).toMatchObject({ phase: "retryable_failure", attempt: n });
       const claims = await claimNativeSessionResumptions({ db, runIds: [runId], runnerInstanceId: native.runnerInstanceId,
         now: retry.nextAttemptAt!, onError: error => { throw error; } });
       leaseOwner = claims[0]!.leaseOwner;
     }
-    const final = mode === "native_provider_terminal_failed"
-      ? new NativeProviderTerminalFailure("provider_failed", false)
-      : mode === "ambiguous" ? new Error("runner_remote_process_identity_unavailable") : transient();
-    await attempt(final, leaseOwner);
+    await attempt(leaseOwner);
     const finalCoordinator = await coordinator();
     expect(finalCoordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+    if (mode === "ambiguous") expect(finalCoordinator.failureDetail).toMatchObject({ recoveryMode: "ambiguous_state" });
     if (mode === "native_provider_terminal_failed") {
       // The safe-replacement pass already refused this run for fresh continuation, so the disposition pass owns it.
       await db.update(nativeRunFinalizations).set({
         failureDetail: { ...(finalCoordinator.failureDetail ?? {}), replacementDenied: "provider_failure_meaning_unverified" },
       }).where(eq(nativeRunFinalizations.runId, runId));
     }
-    const expectedCause = mode === "ambiguous" ? "native_session_interrupted"
-      : mode === "native_session_retry_exhausted" ? mode
-      : mode;
-    expect(finalCoordinator.failureCode, "the failure is classified by the executor").toBe(mode === "ambiguous" ? "native_session_interrupted" : mode);
+    const expectedCause = mode === "native_provider_terminal_failed" || mode === "ambiguous"
+      ? "native_provider_terminal_failed" : mode;
+    expect(finalCoordinator.failureCode, "the failure is classified by the executor").toBe(expectedCause);
     const terminal = await terminalHold(expectedCause);
     expect(terminal, "the failure transaction writes the terminal hold").toMatchObject({ kind: "active_run_watchdog", cause: expectedCause });
     const save = await saveHold();
@@ -152,11 +195,11 @@ describeAttentionEmbeddedPostgres("a terminal hold written beside the system's s
       expect(await updateSystemRecovery(db, { companyId, issueId, runId, actionId: save.id }, previous, next)).toBe(true);
       return next;
     };
-    return { companyId, issueId, runId, agentId, userId, leaseId, parentId: parent!.id, holds, saveHold, terminalHold, coordinator,
+    return { db, companyId, issueId, runId, agentId, userId, leaseId, parentId: parent!.id, holds, saveHold, terminalHold, coordinator,
       cards, stallSweepWakes, completeSave };
   }
 
-  it.each(["native_provider_terminal_failed", "native_session_retry_exhausted"] as const)(
+  realProcessIt.each(["native_provider_terminal_failed", "native_session_retry_exhausted"] as const)(
     "%s: the system keeps the hold quiet while it saves and continues the task", async mode => {
     const f = await failWithSave(mode, mode === "native_session_retry_exhausted" ? 2 : 0);
 
@@ -171,9 +214,9 @@ describeAttentionEmbeddedPostgres("a terminal hold written beside the system's s
 
     // The save completes; the same system pass continues the task in a fresh run.
     await f.completeSave("complete");
-    await h.db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.id, f.leaseId));
-    await h.db.transaction(tx => expediteFreshContinuationChecks(tx as unknown as typeof h.db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId }));
-    await settleUnrecoverableExecutions(h.db);
+    await f.db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.id, f.leaseId));
+    await f.db.transaction(tx => expediteFreshContinuationChecks(tx as unknown as typeof f.db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId }));
+    await settleUnrecoverableExecutions(f.db);
     expect(await f.cards()).toEqual([]);
     expect(await f.terminalHold(mode)).toMatchObject({ status: "resolved", ownerType: "system", outcome: "restored" });
     const continuations = (await f.holds()).filter(row => (row.evidence.freshContinuation as { sourceRunId?: string } | undefined)?.sourceRunId === f.runId);
@@ -181,26 +224,27 @@ describeAttentionEmbeddedPostgres("a terminal hold written beside the system's s
       evidence: { freshContinuation: { sourceRunId: f.runId, trigger: "recovery_refused" }, continuationDelivery: "pending" } }]);
 
     // The recorded continuation still starts the same fresh run.
-    await h.db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+    await f.db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
       args: ["-e", "console.log('continued notes')"], cwd: process.cwd() } }).where(eq(agents.id, f.agentId));
-    const heartbeat = heartbeatService(h.db);
-    await deliverReconciledExecutions(h.db, heartbeat.wakeup);
-    await deliverReconciledExecutions(h.db, heartbeat.wakeup);
+    const heartbeat = heartbeatService(f.db);
+    await deliverReconciledExecutions(f.db, heartbeat.wakeup);
+    await deliverReconciledExecutions(f.db, heartbeat.wakeup);
     await heartbeat.drainActiveRunExecutions();
-    const continued = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    const continued = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
     expect(continued).toMatchObject([{ status: "succeeded", contextSnapshot: { wakeReason: "issue_recovery_action_restored", forceFreshSession: true } }]);
     expect(await f.cards()).toEqual([]);
     expect((await f.stallSweepWakes()).wakes).toEqual([]);
-  }, 120_000);
+  }, 180_000);
 
-  it("keeps the ambiguous-interruption shape as it is: zero cards and zero wakes", async () => {
+  realProcessIt("keeps the ambiguous-state hold system-owned while the save acts: zero cards and zero wakes", async () => {
     const f = await failWithSave("ambiguous");
-    expect(await f.terminalHold("native_session_interrupted")).toMatchObject({ ownerType: "system", status: "active" });
+    expect(await f.terminalHold("native_provider_terminal_failed")).toMatchObject({ ownerType: "system", status: "active",
+      evidence: { recoveryMode: "ambiguous_state" } });
     expect(await f.cards()).toEqual([]);
     expect((await f.stallSweepWakes()).wakes).toEqual([]);
   }, 120_000);
 
-  it("keeps a person-owned checkpoint refusal the board's, even beside the same save", async () => {
+  realProcessIt("keeps a person-owned checkpoint refusal the board's, even beside the same save", async () => {
     const f = await failWithSave("native_checkpoint_resume_refused");
     expect(await f.terminalHold()).toMatchObject({ ownerType: "board", status: "active",
       cause: "native_checkpoint_resume_refused" });
@@ -208,7 +252,7 @@ describeAttentionEmbeddedPostgres("a terminal hold written beside the system's s
     expect((await f.stallSweepWakes()).wakes.length).toBeGreaterThan(0);
   }, 120_000);
 
-  it("a save that fails hands to the board once, with one card", async () => {
+  realProcessIt("a save that fails hands to the board once, with one card", async () => {
     const f = await failWithSave("native_provider_terminal_failed");
     await f.completeSave("exhausted");
     const cards = await f.cards();
@@ -217,18 +261,18 @@ describeAttentionEmbeddedPostgres("a terminal hold written beside the system's s
     expect(first.wakes).toHaveLength(1);
     // The same pass again wakes nobody new.
     expect((await f.stallSweepWakes()).wakes).toHaveLength(1);
-    await settleUnrecoverableExecutions(h.db);
+    await settleUnrecoverableExecutions(f.db);
     expect(new Set((await f.cards()).map(card => card.key)).size).toBe(1);
   }, 120_000);
 
-  it("a refused continuation hands the hold to the board once, with one card", async () => {
+  realProcessIt("a refused continuation hands the hold to the board once, with one card", async () => {
     const f = await failWithSave("native_provider_terminal_failed");
     await f.completeSave("complete");
-    const [approval] = await h.db.insert(approvals).values({ companyId: f.companyId, type: "request_board_approval",
+    const [approval] = await f.db.insert(approvals).values({ companyId: f.companyId, type: "request_board_approval",
       status: "pending", payload: {} }).returning();
-    await h.db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval!.id });
-    await settleUnrecoverableExecutions(h.db);
-    await settleUnrecoverableExecutions(h.db);
+    await f.db.insert(issueApprovals).values({ companyId: f.companyId, issueId: f.issueId, approvalId: approval!.id });
+    await settleUnrecoverableExecutions(f.db);
+    await settleUnrecoverableExecutions(f.db);
     expect(await f.terminalHold()).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "board" });
     const cards = await f.cards();
     expect(new Set(cards.map(card => card.key)).size).toBe(1);

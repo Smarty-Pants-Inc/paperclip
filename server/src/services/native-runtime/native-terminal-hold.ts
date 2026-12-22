@@ -20,7 +20,8 @@ export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified"
  */
 export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
 /** A terminal failure whose failure transaction also records the system's save of that run's files. */
-export const NATIVE_SAVED_WORK_HOLD_CAUSES = ["native_provider_terminal_failed", "native_session_retry_exhausted"] as const;
+export const NATIVE_SAVED_WORK_HOLD_CAUSES = ["native_provider_terminal_failed", "native_session_retry_exhausted",
+  "native_restart_recovery_blocked"] as const;
 export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
   ...NATIVE_SAVED_WORK_HOLD_CAUSES];
 
@@ -156,6 +157,20 @@ export const NATIVE_TERMINAL_HOLD_HANDOFF_MS = HELD_RECOVERY_BOUND_MS;
  * The system's own save of the same run is still able to act (or has completed and the fresh continuation can act).
  * An exhausted save has handed back to the board and no longer covers this terminal hold.
  */
+export function savedWorkspaceForRunCondition() {
+  return sql<boolean>`exists (
+    select 1 from issue_recovery_actions saved
+    where saved.company_id = ${issueRecoveryActions.companyId}
+      and saved.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and saved.kind = 'active_run_watchdog'
+      and saved.fingerprint = 'native-workspace:' || (${issueRecoveryActions.evidence}->>'runId')
+      and saved.status = 'resolved'
+      and saved.evidence ? 'systemRecovery'
+      and saved.evidence #>> '{systemRecovery,schema}' = 'paperclip.system-recovery.v1'
+      and saved.evidence #>> '{systemRecovery,sourceRunId}' = ${issueRecoveryActions.evidence}->>'runId'
+  )`;
+}
+
 function savedWorkspaceStillSystems() {
   return sql<boolean>`exists (
     select 1 from issue_recovery_actions saved
@@ -184,8 +199,16 @@ export function systemHeldNativeTerminalHoldCondition() {
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
     or(
       and(eq(issueRecoveryActions.status, "active"),
-        inArray(issueRecoveryActions.cause, [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE])),
-      and(eq(issueRecoveryActions.status, "active"), inArray(issueRecoveryActions.cause, [...NATIVE_SAVED_WORK_HOLD_CAUSES]),
+        inArray(issueRecoveryActions.cause, [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE]),
+        // A newer same-run continuation written beside the system's save is
+        // covered only while that save still systems. An exhausted save hands
+        // the newest same-run hold to the board; it no longer covers this one.
+        or(sql`not (${savedWorkspaceForRunCondition()})`, savedWorkspaceStillSystems())),
+      and(eq(issueRecoveryActions.status, "active"),
+        inArray(issueRecoveryActions.cause, [...NATIVE_SAVED_WORK_HOLD_CAUSES]),
+        savedWorkspaceStillSystems()),
+      and(eq(issueRecoveryActions.status, "active"),
+        eq(issueRecoveryActions.cause, "native_restart_recovery_blocked"),
         savedWorkspaceStillSystems()),
       // A third attempt can escalate the same interruption after two retryable bootstrap failures.
       and(

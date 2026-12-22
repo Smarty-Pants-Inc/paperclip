@@ -80,7 +80,7 @@ export {
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
   NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
-  runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition,
+  runOnlyCancellationCondition, savedWorkspaceForRunCondition, systemHeldNativeTerminalHoldCondition,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
@@ -1327,7 +1327,10 @@ export async function settleUnrecoverableExecutions(
         // A legacy preparation that outlived its controller or lease reached
         // this refusal without cleanup proof. Hand it off, never acknowledge it.
         const abandonedStop = run.runtimeMode === "legacy" && isLegacyPreparationWait(action);
-        const handOff = current && action.ownerType === "system" && (abandonedStop || NATIVE_HANDOFF_CAUSES.includes(action.cause));
+        const restartSaved = action.cause !== "native_restart_recovery_blocked" || (await tx
+          .select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+          .where(and(eq(issueRecoveryActions.id, action.id), savedWorkspaceForRunCondition())).limit(1)).length > 0;
+        const handOff = current && action.ownerType === "system" && (abandonedStop || (restartSaved && NATIVE_HANDOFF_CAUSES.includes(action.cause)));
         await tx
           .update(issueRecoveryActions)
           .set({

@@ -2583,6 +2583,18 @@ export async function claimNativeRestartRecoveries(input: {
               eq(issues.checkoutRunId, row.run.id),
             ),
           );
+        if (!preserveExecutionBinding) await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun);
+        // The hold is the system's only while the same transaction recorded the
+        // run's save and system recovery adopted it; otherwise a person owns it.
+        const savedWorkspace = !preserveExecutionBinding && (await tx.select({ id: issueRecoveryActions.id })
+          .from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, row.run.companyId),
+            eq(issueRecoveryActions.sourceIssueId, row.coordinator.issueId),
+            eq(issueRecoveryActions.fingerprint, `native-workspace:${row.run.id}`),
+            eq(issueRecoveryActions.status, "resolved"),
+            eq(issueRecoveryActions.ownerType, "system"),
+            sql`${issueRecoveryActions.evidence} ? 'systemRecovery'`,
+          )).limit(1)).length > 0;
         if (
           preserveExecutionBinding || (row.issueAssigneeAgentId === row.run.agentId &&
           !["done", "cancelled"].includes(row.issueStatus))
@@ -2593,7 +2605,7 @@ export async function claimNativeRestartRecoveries(input: {
             companyId: row.run.companyId,
             sourceIssueId: row.coordinator.issueId,
             kind: "active_run_watchdog",
-            ownerType: "board",
+            ownerType: savedWorkspace ? "system" : "board",
             returnOwnerAgentId: row.run.agentId,
             cause: "native_restart_recovery_blocked",
             fingerprint: `native-restart:${row.run.id}`,
@@ -2613,7 +2625,6 @@ export async function claimNativeRestartRecoveries(input: {
             wakePolicy: null,
             supersedeOnIdentityChange: true,
           });
-        if (!preserveExecutionBinding) await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun);
         return { kind: "blocked", runId: row.run.id, reason } as const;
       }
 
