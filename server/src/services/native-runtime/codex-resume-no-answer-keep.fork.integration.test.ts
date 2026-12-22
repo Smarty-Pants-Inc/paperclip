@@ -34,7 +34,7 @@ describeEmbeddedPostgres("Codex conversation recovery", () => {
   realProcessIt.each(["default off block", "default off reset", "off name refused", "answered", "state unavailable", "no answer", "repeat", "backlog", "blocked", "reset", "provider",
     "direct adapter", "reset during setup", "blocked after resume", "blocked before checkout",
     "reset at selection", "provider after queue", "reset after queue", "blocked after queue", "person comments first",
-    "name refused",
+    "name refused", "default off read failed", "blocked during second silence", "disabled during second silence",
     "disabled before settlement", "disabled before delivery", "disabled after queue"] as const)("thread/resume: %s", async fault => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
@@ -42,6 +42,9 @@ describeEmbeddedPostgres("Codex conversation recovery", () => {
     const toggle = (enabled: boolean) => settings.updateExperimental({ enableCodexResumeTimeoutRecovery: enabled });
     const off = fault.startsWith("default off") || fault === "off name refused";
     const missingState = fault === "state unavailable" || fault.endsWith("name refused");
+    const duringSilence = fault.endsWith("during second silence");
+    const healthy = fault === "answered" || fault === "default off read failed";
+    let failedRead = false;
     if (!off) await toggle(true);
     expect(await codexResumeTimeoutEnabled(db)).toBe(!off);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -57,7 +60,7 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JS
 createInterface({input:process.stdin}).on('line', line => {
   const {method, params} = JSON.parse(line);
   if (['thread/start','thread/resume','turn/start'].includes(method)) appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
-  if (method === 'thread/resume' && (${fault === "repeat"} || (${fault !== "answered" && !missingState} && !existsSync(withheld)))) {
+  if (method === 'thread/resume' && (${fault === "repeat" || duringSilence} || (${!healthy && !missingState} && !existsSync(withheld)))) {
     writeFileSync(withheld, 'first');
     return;
   }
@@ -90,7 +93,14 @@ child.on('exit', code => process.exit(code ?? 0));
         // Reopen the original durable root, or a new empty allocation when no state survived.
         // A fresh open always has its own directory; never overwrite the old one.
         const directory = recovery?.persistedSession && !missingState ? firstRun! : runId;
-        const bundle = createRunnerdCodexTransport({ codexResumeTimeoutEnabled: () => codexResumeTimeoutEnabled(db),
+        const bundle = createRunnerdCodexTransport({ codexResumeTimeoutEnabled: async () => {
+          if (fault !== "default off read failed") return codexResumeTimeoutEnabled(db);
+          // A read-only connection refuses SELECT FOR SHARE. Only the rollout probe fails.
+          return db.transaction(async tx => {
+            await tx.execute(sql`set transaction read only`);
+            return codexResumeTimeoutEnabled(tx).catch(error => { failedRead = true; throw error; });
+          });
+        },
           runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: command,
           codexArgs: [], stateDirectory: join(root, directory), lifecyclePolicy: execution.session.lifecyclePolicy,
           resumeProviderSession: recovery?.persistedSession, providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
@@ -194,6 +204,14 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(opened).toEqual(["thread/start:-", "thread/start:-"]);
       expect(next.status).toBe("succeeded");
       expect(next.runnerProfileJson?.sessionContinuity).toBeUndefined();
+      return;
+    }
+    if (fault === "default off read failed") {
+      expect(failedRead).toBe(true);
+      expect(opened).toEqual(["thread/start:-", resume]);
+      expect(next.status).toBe("succeeded");
+      expect(events).toContainEqual({ type: "session.resumed" });
+      expect(notices).toHaveLength(0);
       return;
     }
     if (off) {
@@ -339,14 +357,20 @@ child.on('exit', code => process.exit(code ?? 0));
             expect(response.status, response.body.error).toBe(200);
           }
         };
-        if (fault.endsWith("after queue")) holdClaim = true;
+        if (duringSilence) {
+          await deliverReconciledExecutions(db, heartbeat.wakeup);
+          await expect.poll(async () => (await readFile(calls, "utf8")).trim().split("\n"),
+            { timeout: 15_000 }).toEqual([...methods, resume]);
+          await change();
+          await drain();
+        } else if (fault.endsWith("after queue")) holdClaim = true;
         else if (fault === "reset at selection") beforeSelection = change;
         else if (fault === "blocked before checkout") beforeCheckout = change;
         else if (fault === "reset during setup") duringSetup = change;
         else if (fault === "blocked after resume") afterResume = change;
         else await change();
         const deliver = async () => { await deliverReconciledExecutions(db, heartbeat.wakeup); await drain(); };
-        await deliver();
+        if (!duringSilence) await deliver();
         if (holdClaim) {
           expect(await successorsOfTimeout()).toMatchObject([{ status: "queued" }]);
           await change();
@@ -357,7 +381,12 @@ child.on('exit', code => process.exit(code ?? 0));
         expect(edited).toBe(true);
         const beforeSweep = await successorsOfTimeout();
         const log = async () => (await readFile(calls, "utf8")).trim().split("\n");
-        const expected = fault === "blocked after resume" ? [...methods, resume] : methods;
+        const expected = fault === "blocked after resume" || duringSilence ? [...methods, resume] : methods;
+        if (duringSilence) {
+          expect(beforeSweep).toHaveLength(1);
+          expect.soft(await notice(beforeSweep[0]!.id)).toHaveLength(0);
+          expect.soft(beforeSweep[0]!.runnerProfileJson?.sessionContinuity).toBeUndefined();
+        }
         expect.soft(await log()).toEqual(expected);
         expect.soft(beforeSweep.some(r => r.resultJson?.firstTurnDispatchCommitted || r.status === "succeeded")).toBe(false);
         if (fault.startsWith("provider") || fault === "direct adapter") expect.soft(backends).toEqual(["codex", "codex"]);
