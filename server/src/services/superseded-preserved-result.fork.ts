@@ -77,7 +77,12 @@ export async function resumeEarlierSavedAnswer(db: Db, issueId: string, trigger:
   }, first.id, first.payload?.interactionOrigin).catch(err => {
     if (!(err instanceof PersistedExecutionWaitRefusal)) throw err;
   });
-  return true;
+  // A refused answer is still queued. It cannot consume a person's Retry:
+  // that click may have a fresh-workspace strategy the answer did not.
+  const [after] = await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.id, first.id)));
+  return Boolean(after?.runId && after.status !== "deferred_issue_execution");
 }
 
 // The caller locks the task, action, coordinator and source. This proves
@@ -98,14 +103,19 @@ export async function savedResultRetirementProof(db: Db, issueId: string, run: S
     eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.sourceIssueId, issueId),
     eq(executionWorkspaces.id, saved.workspaceId))).for("share");
   const current = readRemoteWorkspaceAuthority(workspace?.metadata);
-  if (!current?.snapshotId || current.dirty || current.writerRunId) return null;
+  if (!current?.snapshotId) return null;
+  // An exhausted later writer may still own a dirty epoch. The earlier
+  // snapshot proves only the earlier save; require separate isolation of
+  // that exact later writer before admission can use this proof.
+  const isolateWriter = current.dirty && current.writerRunId === newer.id;
+  if ((current.dirty || current.writerRunId) && !isolateWriter) return null;
   const [snapshot] = await db.select({ generation: executionWorkspaceSnapshots.generation, epoch: executionWorkspaceSnapshots.epoch })
     .from(executionWorkspaceSnapshots).where(and(eq(executionWorkspaceSnapshots.companyId, companyId),
       eq(executionWorkspaceSnapshots.executionWorkspaceId, saved.workspaceId), eq(executionWorkspaceSnapshots.id, current.snapshotId),
       eq(executionWorkspaceSnapshots.status, "committed"))).for("share");
   if (!snapshot || snapshot.epoch > current.epoch || (current.snapshotId !== saved.snapshotId && snapshot.generation <= saved.generation)) return null;
   return { runId: run.id, resultId, newerRunId: newer.id, actionId: action.id, saved, committedSnapshotId: current.snapshotId,
-    committedGeneration: snapshot.generation, epoch: current.epoch };
+    committedGeneration: snapshot.generation, epoch: current.epoch, ...(isolateWriter ? { isolatedWriterId: newer.id } : {}) };
 }
 export type SavedResultRetirement = NonNullable<Awaited<ReturnType<typeof savedResultRetirementProof>>>;
 

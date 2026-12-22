@@ -566,13 +566,9 @@ export async function admitExplicitNativeContinuation(input: {
       const newer = completedResult && coordinator.phase === "terminal_failure" && run.runnerProfileJson?.remoteWorkspace != null &&
         ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"].includes(action.cause)
         ? await newerResultAttempt(db, companyId, issueId, run) : null;
-      if (newer) {
-        if (coordinator.failureCode !== action.cause || run.runtimeMode !== "native" || run.status !== "failed")
-          return blocked("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
+      if (newer && coordinator.failureCode === action.cause && run.runtimeMode === "native" && run.status === "failed") {
         const proof = await savedResultRetirementProof(db, issueId, run, action, newer, coordinator.resultId);
-        if (!proof) return blocked("workspace_repair_required",
-          "Your last run's files are not saved yet. Your request is saved and will continue when file recovery is verified.");
-        superseded.set(run.id, proof);
+        if (proof) superseded.set(run.id, proof);
       }
       const snapshotSettled = completedResult && freshIntent && action.id && recovery?.state === "complete"
         && await verifiedWorkspaceSnapshotReceipt(db, { companyId, issueId, runId: run.id,
@@ -589,7 +585,7 @@ export async function admitExplicitNativeContinuation(input: {
         && await canResumePreservedResultFinalization(db, companyId, run.id,
           ["scheduled", "running", "awaiting_evidence"].includes(recovery?.state ?? "") ? "pending" : "ready"))
         return blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
-      if (completedResult && !newer && !repairedTerminal && !(freshIntent && snapshotSettled)) {
+      if (completedResult && !superseded.has(run.id) && !repairedTerminal && !(freshIntent && snapshotSettled)) {
         // Nothing finishes the saved result while a stopped copyback owner is
         // unverified. The run's live retained recovery records that hold; name
         // its board action instead of an endless finalizing wait (RC-50).
@@ -610,7 +606,9 @@ export async function admitExplicitNativeContinuation(input: {
         // starts one new recovery generation (task-retry), so name that action
         // instead of an endless finalizing wait (RC-50b, s14).
         if (!live.length || !live.every(row => row.recoveryState === "exhausted"))
-          return blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
+          return newer ? blocked("workspace_repair_required",
+            "Your last run's files are not saved yet. Your request is saved and will continue when file recovery is verified.")
+            : blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
         // A save the workspace's Git state refuses cannot succeed again, and a
         // person cannot repair that state inside the sandbox (R53). Only a
         // person's authorized Retry clears it: its own recovery generation saves
@@ -844,6 +842,13 @@ export async function admitExplicitNativeContinuation(input: {
       workspaceId: retained.id, cwd: retained.cwd }
       : { mode: "fresh_isolated_workspace", retryIntentId: last.intent, sourceRunId: last.run.id,
         retainedSourceIds: [...new Set(freshCandidates.flatMap(candidate => candidate.leaseIds))] };
+  }
+  for (const { isolatedWriterId } of superseded.values()) {
+    if (isolatedWriterId && !(taskRetry?.sourceRunId === isolatedWriterId && readiness?.mode === "fresh_isolated_workspace"
+      && readiness.sourceRunId === isolatedWriterId && actions.some(action => {
+        const recovery = readSystemRecovery(action.evidence);
+        return recovery?.sourceRunId === isolatedWriterId && recovery.state === "exhausted";
+      }))) return blocked("workspace_repair_required", "The later run's files are not saved yet. Your request is saved.");
   }
   const nativeSources = sources.filter(run => run.runtimeMode === "native");
   const executedSources = sources.filter(run => run.runtimeMode === "native" || run.errorCode !== "execution_reconciliation_required" || run.startedAt);

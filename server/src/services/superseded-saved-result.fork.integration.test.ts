@@ -239,6 +239,101 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect((await expectOne(f)).id).toBe(next.id);
   }, 60_000);
 
+  it("an overtaken save preserves verified current copy-back outside the task's own directory", async () => {
+    const f = await seed({ newest: true });
+    const [other] = await db.insert(issues).values({ companyId: f.companyId, title: "Workspace owner" }).returning();
+    await db.update(executionWorkspaces).set({ sourceIssueId: other!.id }).where(eq(executionWorkspaces.id, f.workspaceId));
+    await db.insert(heartbeatRuns).values({ id: f.b, companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      contextSnapshot: { issueId: f.issueId }, status: "cancelled", errorCode: "execution_reconciliation_required", finishedAt: new Date() });
+    const [a] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.a));
+    expect(await verifiedWorkspaceRepairReceipt(db, a!)).toBe(f.source.operationId);
+    await f.send("Use the saved files");
+    expect(await f.successors()).toHaveLength(1);
+  });
+
+  it("an overtaken save preserves a person's Retry with a recovery snapshot", async () => {
+    const f = await seed();
+    await db.update(heartbeatRuns).set({ retryOfRunId: f.a }).where(eq(heartbeatRuns.id, f.c));
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, f.a));
+    const prefix = `${f.companyId}/workspace-recovery/${f.a}/${lease!.id}/`;
+    const file = (sha256: string, suffix: string) => ({ sha256, objectKey: prefix + sha256 + suffix, byteSize: 42 });
+    await db.update(workspaceOperations).set({ phase: "workspace_recovery_snapshot", metadata: {
+      schema: "paperclip.workspace-recovery-snapshot.v1", recoveryActionId: f.source.actionId, leaseId: lease!.id,
+      providerLeaseId: lease!.providerLeaseId, archive: file("a".repeat(64), ".tar"), manifest: file("b".repeat(64), ".jsonl"),
+    } }).where(eq(workspaceOperations.id, f.source.operationId));
+    await f.retry();
+    expect(await f.successors(), JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
+  });
+
+  it.each([true, false])("an overtaken save preserves Retry when the later writer spent its save budget (earlier hold: %s)", async held => {
+    const f = await seed();
+    if (!held) await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(),
+      evidence: { ...f.source.evidence, executionReconciliation: { state: "complete" } } }).where(eq(issueRecoveryActions.id, f.source.actionId));
+    const [hold] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, f.companyId),
+      eq(issueRecoveryActions.cause, reconciled)));
+    await db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence,
+      systemRecovery: { ...createSystemRecovery(f.c), state: "exhausted", phase: "preserve_files", attempts: 6, retriesUsed: 5,
+        failure: { code: "source_unavailable", retryClass: "use_alternative_strategy", evidenceFingerprint: "c".repeat(64) } },
+      workspaceRecovery: { ...f.source.evidence.workspaceRecovery, runId: f.c, status: "blocked" },
+    } }).where(eq(issueRecoveryActions.id, hold!.id));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+      '{remoteWorkspace,state}', '"prepared"'::jsonb)` }).where(eq(heartbeatRuns.id, f.c));
+    await db.update(workspaceOperations).set({ status: "failed" }).where(eq(workspaceOperations.heartbeatRunId, f.c));
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(jsonb_set(${executionWorkspaces.metadata} - 'remoteWorkspaceUnchangedBaseline',
+      '{remoteWorkspace,dirty}', 'true'::jsonb), '{remoteWorkspace,writerRunId}', to_jsonb(${f.c}::text))` }).where(eq(executionWorkspaces.id, f.workspaceId));
+    await f.retry();
+    const runs = await f.successors();
+    expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace", sourceRunId: f.c } });
+    const [old] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
+    expect(old?.metadata?.remoteWorkspace).toMatchObject({ dirty: true, writerRunId: f.c });
+  });
+
+  it.each(["exhausted", "lost files", "Git rest", "owner stop"])(
+    "an overtaken save preserves the existing way out: %s", async situation => {
+      const f = await seed({ missing: true });
+      // Retry is of the later failure, descended from the older failed save.
+      await db.update(heartbeatRuns).set({ retryOfRunId: f.a }).where(eq(heartbeatRuns.id, f.c));
+      await db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+        '{remoteWorkspace,state}', '"prepared"'::jsonb)` }).where(eq(heartbeatRuns.id, f.a));
+      const failure = situation === "lost files" ? { code: "source_unavailable", retryClass: "use_alternative_strategy" }
+        : situation === "Git rest" ? { code: "export_interrupted", retryClass: "user_action_required",
+          cause: { label: "git_operation_in_progress", code: null, status: null } }
+        : situation === "owner stop" ? { code: "copyback_stop_unconfirmed", retryClass: "recheck_evidence" }
+        : { code: "export_interrupted", retryClass: "retry_transient" };
+      await db.update(issueRecoveryActions).set({ evidence: { ...f.source.evidence,
+        systemRecovery: { ...f.source.evidence.systemRecovery, state: "exhausted", phase: "preserve_files", attempts: 6,
+          retriesUsed: 5, preservationOperationIds: [], failure: { ...failure, evidenceFingerprint: "e".repeat(64) } },
+        workspaceRecovery: { ...f.source.evidence.workspaceRecovery, status: "blocked" },
+        ...(situation === "owner stop" ? { workspaceOwnerRecovery: { state: "operator_required" } } : {})
+      } }).where(eq(issueRecoveryActions.id, f.source.actionId));
+      if (situation === "lost files") {
+        await f.retry();
+        const runs = await f.successors();
+        expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
+        expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ readiness: { mode: "fresh_isolated_workspace" } });
+      } else {
+        await f.send("Keep the existing recovery option.");
+        const [wake] = await f.wakes();
+        expect(wake?.payload?.executionWait).toMatchObject(situation === "owner stop" ? { reason: "workspace_owner_stop_required" }
+          : situation === "Git rest" ? { reason: "saved_work_user_action_required", message: expect.stringContaining("Git operation") }
+          : { reason: "saved_work_recovery_failed", message: expect.stringContaining("Retry to try again") });
+        expect(await f.successors()).toHaveLength(0);
+      }
+      expect((await f.coordinator()).failureCode).toBe(exhausted);
+    });
+
+  it("a refused earlier answer lets Retry record its own wait", async () => {
+    const f = await seed({ missing: true });
+    await f.answer();
+    await f.retry();
+    expect(await f.successors()).toHaveLength(0);
+    const [answer, retry] = await f.wakes();
+    expect(answer?.status).toBe("deferred_issue_execution");
+    expect(retry).toMatchObject({ status: "deferred_issue_execution", reason: "task_retry", runId: null,
+      payload: { executionWait: { reason: "workspace_repair_required", message: expect.stringContaining("not saved") } } });
+  });
+
   it("keeps the input and tells the truth when the old files cannot be verified", async () => {
     const f = await seed({ missing: true });
     await f.send("Continue when safe");
