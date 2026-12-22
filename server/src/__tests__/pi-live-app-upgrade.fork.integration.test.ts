@@ -8,7 +8,7 @@ import { createRemoteMcpToolFixture, createToolGatewayDbHarness, describeToolGat
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { buildNativeRuntimeContext, resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint, savedAssignedAppDigest } from "../services/native-runtime/native-session-resume.js";
-import { matchesRemoteWarmExecution } from "../services/native-runtime/native-session-executor.js";
+import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { canonicalNativeRuntimeContextDigest, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, describeRunnerdNativeSessionBackend, type NativeRuntimeContextSnapshot } from "../vendor/paperclip-runner/index.js";
 import { toolAccessService } from "../services/tool-access.js";
@@ -81,7 +81,7 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       return { checkpoint: rebindNativeSessionCheckpoint({ previousRun, currentExecution: next, executionTargetKind: "remote", ...authority }),
         warm: matchesRemoteWarmExecution(old, next, { ...authority, recordedPreviousToolContractFingerprint: options.tool ?? remoteV20, codeModeEnabled: false }) };
     }
-    return { compare, current, savedId, runId, sessionId };
+    return { compare, current, execution, savedId, runId, sessionId };
   }
 
   it("reads the new writer's live checkpoint without changing the original live digest", async () => {
@@ -123,6 +123,20 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     const later = { ...saved, prompt: { ...saved.prompt, revision: "paperclip-execution.v10" } };
     later.aggregateDigest = canonicalNativeRuntimeContextDigest(later);
     expect(compare({ from: later })).toEqual(denied);
+  });
+
+  it.each([["model", "high"], ["model and level", "xhigh"]] as const)(
+    "keeps that thread and its provider pack when the agent's %s changed since its last run", async (_change, level) => {
+    const { current, execution, savedId, runId } = await prepare();
+    const parts = { ...prior, prompt: current.prompt };
+    const saved = { ...parts, aggregateDigest: canonicalNativeRuntimeContextDigest(parts) } as NativeRuntimeContextSnapshot;
+    const old = execution(savedId, saved, true), next = execution(runId, current, true);
+    old.provider = { kind: "pi_rpc", model: "paperclip/test-model", piRpcThinkingLevel: "high" };
+    next.provider = { kind: "pi_rpc", model: "paperclip/second-model", piRpcThinkingLevel: level };
+    const pack = (digest?: string) => piPackPredecessorMatches(old, next, savedId, true, undefined, false, false, digest);
+    expect(pack(prior.mcp.digest)).toBe(true);
+    expect(pack()).toBe(false);
+    expect(pack("a".repeat(64))).toBe(false);
   });
 
   realProcessIt("cold Pi rotation sends current declarations on thread/resume before the next turn", async () => {
