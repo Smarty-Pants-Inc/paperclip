@@ -10,7 +10,8 @@ import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
  * A company with no entry has trace search disabled (definition omitted, direct calls refuse).
  * The object is read once per search call with a plain S3 GetObject client using the same query-role
  * credentials provider as the trace search's S3 Vectors client, never the deployment's general
- * storage provider (whose credentials must not reach this separate bucket).
+ * storage provider (whose credentials must not reach this separate bucket) and never the host's own
+ * default credentials: without a query role (PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN) search is refused.
  */
 export const TRACE_SEARCH_DENY_FORMAT = "trace-search-deny/v1";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -109,10 +110,8 @@ async function readObjectText(body: unknown): Promise<string> {
 export async function traceSearchDenyRuns(companyId: string, identity: TraceSearchQueryIdentity): Promise<Set<string>> {
   const location = traceSearchDenyLocation(companyId);
   if (!location) throw new Error("trace_search_deny_location_unset");
-  const client = new S3Client({
-    region: identity.region,
-    ...(identity.credentials ? { credentials: identity.credentials } : {}),
-  });
+  if (!identity.credentials) throw new Error("trace_search_deny_query_role_unset");
+  const client = new S3Client({ region: identity.region, credentials: identity.credentials });
   let text: string;
   try {
     const output = await client.send(new GetObjectCommand({ Bucket: location.bucket, Key: location.key }));
