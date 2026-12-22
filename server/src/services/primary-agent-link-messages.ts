@@ -478,7 +478,7 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
       return { row: unanswered ? await leaveUnanswered(tx, row) : await settleOutbound(tx, row, link, "undelivered", "deadline_passed") };
     }
     if (!evaluation.usable) {
-      if (evaluation.blocks.length === 1 && evaluation.blocks[0] === "needs_reissue") {
+      if (!unanswered && evaluation.blocks.length === 1 && evaluation.blocks[0] === "needs_reissue") {
         await tx.update(primaryAgentLinkMessages).set({ nextAttemptAt: null, updatedAt: now }).where(messageIn(row));
         return { row: { ...row, nextAttemptAt: null } };
       }

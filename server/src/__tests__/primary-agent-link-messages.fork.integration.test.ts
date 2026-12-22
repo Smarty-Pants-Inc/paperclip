@@ -1341,6 +1341,25 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await sides(p, id)).toMatchObject({ receiver: "delivered", copies: 1, wakes: 1 });
   });
 
+  it("asks again about a message that may have arrived after the link had to be re-issued", async () => {
+    const p = await linkedPerson("ulla");
+    const input = { body: "Is the shop open?", idempotencyKey: "reissue" };
+    s2.beforeAnswer(async (kind) => kind === "message");
+    let id: string;
+    try { id = (await send(s1, p.run, p.link1, input)).body.messageId; } finally { s2.beforeAnswer(null); }
+    await s1.db.update(primaryAgentLinks).set({ reissueNeededAt: new Date() }).where(eq(primaryAgentLinks.id, p.link1));
+    await s1.db.update(primaryAgentLinkMessages).set({ nextAttemptAt: new Date(0) }).where(eq(primaryAgentLinkMessages.messageId, id));
+    await workOnce(s1);
+    // Nothing is sent now, but it is looked at again by itself.
+    const resting = await outboxRow(s1, id);
+    expect([resting.state, resting.reason, resting.nextAttemptAt !== null]).toEqual(["not_confirmed", "may_have_arrived", true]);
+    expect((await request(s1.origin).post(`/api/companies/${w.a1}/primary-agent-links/${p.link1}/reissue`).set(asPerson(w.admin1)).send({})).status).toBe(200);
+    await s1.db.update(primaryAgentLinkMessages).set({ nextAttemptAt: new Date(0) }).where(eq(primaryAgentLinkMessages.messageId, id));
+    await workOnce(s1);
+    await expect.poll(async () => (await sides(p, id)).sender, { timeout: 10_000 }).toEqual(["delivered", null]);
+    expect(await sides(p, id)).toMatchObject({ copies: 1, wakes: 1 });
+  });
+
   it("greets a server that does not confirm ever more rarely while a message waits for it", async () => {
     const p = await linkedPerson("quinn");
     // The message waits because the other server is down. Then this side has to greet that server first, and gets no answer.
