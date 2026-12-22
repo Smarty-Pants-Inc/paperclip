@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
 import type { RunnerApiIo } from "./runner-api-client.js";
-import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
+import { RUNNER_API_RESPONSE_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 
 export const READ_TOOL_RESULT = "read_tool_result";
 // PRP permits ~510 KiB per command after encryption framing. Measure encoded
@@ -74,6 +74,25 @@ export async function captureRunnerToolResult(
     await settle?.(undefined, true).catch(() => undefined);
     throw new SemanticToolOutcomeUnknownError("The completed app-tool result could not be saved.", { cause: error });
   }
+}
+
+/**
+ * Fork: the answer to a completed call whose large result could not be saved. The outcome is known, so the call is
+ * settled like an API write whose response body was not captured: the answer is not an error, which would invite the
+ * agent to repeat the action. It holds nothing of the result.
+ */
+export function unsavedRunnerToolResult(error: unknown, result: unknown, options: { readOnly: boolean; presentation?: "claude" }) {
+  const cause = error instanceof Error ? error.cause : undefined;
+  const resultBytes = Buffer.byteLength(JSON.stringify(result));
+  const maxResultBytes = options.presentation === "claude" ? CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES : RUNNER_TOOL_RESULT_MAX_BYTES;
+  const size = `Its result (${resultBytes} bytes) is larger than one tool result can carry (${maxResultBytes} bytes) and could not be saved.`;
+  return {
+    responseCaptureError: cause instanceof RunnerApiResponseLimitError ? cause.code : "tool_result_not_saved",
+    resultBytes, maxResultBytes,
+    guidance: options.readOnly
+      ? `The tool completed. ${size} Ask for less, such as a smaller part, a filter or a lower limit, or read it again later.`
+      : `The action has been carried out. ${size} Do not repeat it to retrieve its result; inspect the current state instead.`,
+  };
 }
 
 function utf8Boundary(bytes: Buffer, end: number) {

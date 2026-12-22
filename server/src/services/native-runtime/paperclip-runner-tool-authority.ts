@@ -84,7 +84,7 @@ import { submitAgentCommentary } from "../agent-commentary.js";
 import { sendAgentChatMessage } from "../agent-chat-messages.js";
 import { ToolGatewayHttpError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
-import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES, unsavedRunnerToolResult } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { assertAgentTaskInAssigneeTrustBoundary } from "../assignee-trust-boundary.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacySelection, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
@@ -1111,7 +1111,16 @@ export class PaperclipRunnerToolAuthority {
         }
         throw formatAssignedToolGatewayError(error);
       }
-      return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), this.binding.assignedToolResultPresentation);
+      const presentation = this.binding.assignedToolResultPresentation;
+      // Fork: the action completed, so a failure to save its result is an answer. An unknown outcome would leave the
+      // call without one, and the session could then not be closed cleanly.
+      return captureRunnerToolResult(result, this.#responseCaptureIo("runner.assigned_tool"), presentation).catch(async (error: unknown) => {
+        const readOnly = await this.#isScriptToolCallReadOnly(call.tool, call.arguments).catch(() => false);
+        const answer = unsavedRunnerToolResult(error, result, { readOnly, presentation });
+        logger.warn({ runId: this.binding.runId, tool: call.tool, code: answer.responseCaptureError, resultBytes: answer.resultBytes },
+          "a completed tool call's large result could not be saved");
+        return answer;
+      });
     }
     if (isConnectorTool(call.tool)) {
       if (!this.#hasAssignedConnectorTool(call.tool)) throw forbidden("Connector tool is not available to this run");
@@ -2473,7 +2482,8 @@ export class PaperclipRunnerToolAuthority {
     let storageAttempted = false;
     return {
       reserveResponseCapture: async (wait) => {
-        const reservation = await this.#reserveApiResponseCapture(wait);
+        // Fork: an assigned tool has already run when its result is saved, so it waits for its slot.
+        const reservation = await this.#reserveApiResponseCapture(wait, source === "runner.assigned_tool");
         reservationId = reservation.id;
         return (completedBytes, cleaned) => reservation.settle(completedBytes, cleaned, storageAttempted);
       },
@@ -2525,9 +2535,20 @@ export class PaperclipRunnerToolAuthority {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${this.binding.companyId}`}, 0))`);
   }
 
-  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait) {
+  /** Fork: ends at the limit, when the run is stopped or no longer runs, and when this authority closes. */
+  async #waitForCompletedResultSlot(): Promise<() => void> {
+    const ended = new AbortController();
+    let poll: ReturnType<typeof setInterval> | undefined;
+    try {
+      return await waitForRunnerApiResponseSlot(this.binding.companyId, AbortSignal.any([this.#scriptAbortController.signal, ended.signal]), () => {
+        poll = setInterval(() => void this.#scriptRunState().catch((error: unknown) => ended.abort(error)), 1_000);
+      }, true);
+    } finally { clearInterval(poll); }
+  }
+
+  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, completedAction = false) {
     let waited = false;
-    const release = wait
+    const release = completedAction ? await this.#waitForCompletedResultSlot() : wait
       ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal, () => { waited = true; })
       : acquireRunnerApiResponseSlot(this.binding.companyId);
     let id: string | undefined;

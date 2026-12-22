@@ -19,6 +19,8 @@ export class RunnerApiResponseLimitError extends Error {
 export const RUNNER_API_CAPTURE_BUSY = "api_response_capture_busy";
 export const RUNNER_API_CAPTURE_WAIT_MS = 2_000;
 export const RUNNER_API_CAPTURE_RETRY_AFTER_SECONDS = "2";
+/** Fork: how long the result of a completed action waits for a slot. The action cannot be repeated to get its result. */
+export const RUNNER_COMPLETED_RESULT_WAIT_MS = 30_000;
 
 const PROCESS_CAPTURE_SLOTS = 4;
 const COMPANY_CAPTURE_SLOTS = 2;
@@ -32,7 +34,7 @@ function captureBusy() {
 // Hold a slot until the temporary file is removed, including storage upload.
 // These limits are per server process; the run byte budget is database-backed.
 const activeByCompany = new Map<string, number>();
-const waiters = new Set<{ companyId: string; admit: () => boolean }>();
+const waiters = new Set<{ companyId: string; completedAction: boolean; admit: () => boolean }>();
 let active = 0;
 function tryAcquireSlot(companyId: string): (() => void) | undefined {
   const companyActive = activeByCompany.get(companyId) ?? 0;
@@ -59,15 +61,19 @@ export function acquireRunnerApiResponseSlot(companyId: string): () => void {
   return release;
 }
 
-export async function waitForRunnerApiResponseSlot(companyId: string, signal: AbortSignal, onWait?: () => void): Promise<() => void> {
+// Fork: a completed action's result waits longer than a read, which can be sent again. Its body is already in memory,
+// so the bounds on waiting reads do not count it.
+export async function waitForRunnerApiResponseSlot(companyId: string, signal: AbortSignal, onWait?: () => void, completedAction = false): Promise<() => void> {
   signal.throwIfAborted();
   const release = tryAcquireSlot(companyId);
   if (release) return release;
-  if (waiters.size >= PROCESS_CAPTURE_WAITERS
-    || [...waiters].filter(waiter => waiter.companyId === companyId).length >= COMPANY_CAPTURE_WAITERS) throw captureBusy();
+  const reads = [...waiters].filter(waiter => !waiter.completedAction);
+  if (!completedAction && (reads.length >= PROCESS_CAPTURE_WAITERS
+    || reads.filter(waiter => waiter.companyId === companyId).length >= COMPANY_CAPTURE_WAITERS)) throw captureBusy();
   onWait?.();
 
-  const expiresAt = performance.now() + RUNNER_API_CAPTURE_WAIT_MS;
+  const waitMs = completedAction ? RUNNER_COMPLETED_RESULT_WAIT_MS : RUNNER_API_CAPTURE_WAIT_MS;
+  const expiresAt = performance.now() + waitMs;
   return new Promise((resolve, reject) => {
     const finish = () => {
       waiters.delete(waiter);
@@ -78,6 +84,7 @@ export async function waitForRunnerApiResponseSlot(companyId: string, signal: Ab
     const expire = () => { finish(); reject(captureBusy()); };
     const waiter = {
       companyId,
+      completedAction,
       admit: () => {
         if (performance.now() >= expiresAt) { expire(); return false; }
         const release = tryAcquireSlot(companyId);
@@ -87,7 +94,7 @@ export async function waitForRunnerApiResponseSlot(companyId: string, signal: Ab
         return true;
       },
     };
-    const timeout = setTimeout(expire, RUNNER_API_CAPTURE_WAIT_MS);
+    const timeout = setTimeout(expire, waitMs);
     waiters.add(waiter);
     signal.addEventListener("abort", abort, { once: true });
   });
