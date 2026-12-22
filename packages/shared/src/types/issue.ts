@@ -1273,6 +1273,8 @@ export interface IssueQueuedCommentQueue {
    * queue read (GET /issues/:id/queued-comments) of a chat.
    */
   sendWouldSteer?: boolean;
+  /** Every message the chat still holds, in delivery order; `entries` is only the next group. On a chat's queue read. */
+  waitingCommentIds?: string[];
   entries: IssueQueuedCommentEntry[];
   /** Current admission condition for a saved user continuation. */
   executionWait?: { reason: string; message: string } | null;
