@@ -19,7 +19,8 @@ import {
 import { forbidden } from "../errors.js";
 import { connectionGrantCredentialRef } from "./connection-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
-import { captureRunCompletionIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
+// Fork: captureRunIdentity, for the one-attempt read in runHasLiveGitHubGrant.
+import { captureRunCompletionIdentity, captureRunIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
 import {
   buildGitAuthInvocation,
   GIT_CREDENTIAL_TOKEN_ENV_KEY,
@@ -183,24 +184,20 @@ async function saveGitHubSummary(
     .where(eq(runIdentityContexts.id, context.id));
 }
 
-// Fork: presence check for lazy native GitHub bridge startup.
-/** Presence check for bridge startup: any active managed GitHub grant for the live run identity counts. */
+/** Fork: whether any GitHub operation of this run could select a live grant now. It decides only if a remote bridge
+ * is worth running; resolveGitHubOperationCredentials below stays the authority and reads again for each operation.
+ * One attempt: a steered identity that is not accepted yet throws, and the caller asks again. */
 export async function runHasLiveGitHubGrant(
   db: Db,
-  input: { companyId: string; agentId: string; runId: string; responsibleUserId?: string | null },
+  input: { companyId: string; agentId: string; runId: string },
 ): Promise<boolean> {
-  const { run, context } = await captureRunIdentityWithRetry(db, {
-    companyId: input.companyId,
-    agentId: input.agentId,
-    runId: input.runId,
+  const { run, context } = await captureRunIdentity(db, {
+    companyId: input.companyId, agentId: input.agentId, runId: input.runId,
   }, { readScope: "github_credentials" });
   if (!context) return false;
-  const responsibleUserId = input.responsibleUserId !== undefined
-    ? input.responsibleUserId
-    : context.cause === "company_default" ? null : context.responsibleUserId;
   const selection = await resolveManagedGitHubIdentitySelection(db, run.companyId, {
     agentId: run.agentId,
-    responsibleUserId,
+    responsibleUserId: context.cause === "company_default" ? null : context.responsibleUserId,
     allowStandingDelegation: false,
     anyLive: true,
   });

@@ -1,9 +1,8 @@
 import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../connection-credential-destination.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
-import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
-// Fork: active native GitHub access notices grant activation after commit.
-import { notifyGitHubGrantActivated } from "../../github-access-identity-events.js";
+// Fork: running GitHub bridges also hear about audience and installation changes.
+import { notifyGitHubAccessChange, notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
 import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import { connectionActorUserId } from "../actor.js";
@@ -300,6 +299,8 @@ replaceConnectionGrantMembers: async (
           .update(connectionGrants)
           .set({ updatedAt: new Date() })
           .where(eq(connectionGrants.id, grant.id));
+        // Fork: the audience decides whose runs may use a shared GitHub App.
+        if (connection.config.sourceTemplateKey === "github") notifyGitHubAccessChange(tx, connection.companyId);
         return inserted;
       });
       await db.insert(toolAccessAuditEvents).values({
@@ -511,10 +512,11 @@ replaceConnectionGrantMembers: async (
             createdByUserId: connectionActorUserId(actor),
           })
           .returning();
+        // Fork: running GitHub access follows the new grant.
+        if (connection.config.sourceTemplateKey === "github") notifyGitHubAccessChange(tx, connection.companyId);
         return created;
       });
       if (!grant) throw new Error("Failed to create connection installation");
-      if (connection.config?.sourceTemplateKey === "github") notifyGitHubGrantActivated({ companyId: connection.companyId });
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,
         connectionId: connection.id,

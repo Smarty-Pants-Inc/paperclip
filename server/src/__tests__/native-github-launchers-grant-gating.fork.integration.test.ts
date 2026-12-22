@@ -1,11 +1,14 @@
-import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { createServer, type Server } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { eq } from "drizzle-orm";
+import type { CommandManagedDuplexChannel } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { startAdapterExecutionTargetPaperclipBridge } from "@paperclipai/adapter-utils/execution-target";
 import { beforeAll, afterAll, expect, vi } from "vitest";
 import {
   agents,
@@ -28,6 +31,11 @@ import { createRunnerdCodexTransport } from "../vendor/paperclip-runner/index.js
 import { registerRunnerPrpAuthority } from "../realtime/runner-prp-ws.js";
 import { resolveManagedGitHubIdentitySelection } from "../services/git-credentials.js";
 import { resolveGitHubOperationCredentials, runHasLiveGitHubGrant } from "../services/github-operation-credentials.js";
+import { subscribeGitHubAccessChange } from "../services/github-connection-notifications.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { startCrossProcessWork } from "../services/cross-process-work.js";
+import { secretService } from "../services/secrets.js";
+import { toolAccessService } from "../services/tool-access.js";
 import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { githubCredentialsFixture } from "./helpers/github-credentials-fixture.js";
@@ -37,28 +45,10 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { createNativeGitHubAccess } from "../services/native-runtime/native-github-access.js";
 import { initializeRunIdentity, reconcileSteeredIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
 
-const vault = vi.hoisted(() => ({
-  installations: new Map<string, { account: { login: string }; repository_selection: "all" | "selected" }>(),
-  resolveUserSecretValue: vi.fn(async (_company: string, input: { responsibleUserId: string }) => ({
-    value: `personal-token-${input.responsibleUserId}`,
-  })),
-  resolveSecretValue: vi.fn(async () => "shared-token"),
-}));
 const runnerHooks = vi.hoisted(() => ({
   execute: null as null | ((input: any, callActual: (input: any) => Promise<any>) => Promise<any>),
   transport: null as null | ((options: any, actual: typeof createRunnerdCodexTransport) => any),
 }));
-vi.mock("../services/secrets.js", async (original) => {
-  const actual = await original<typeof import("../services/secrets.js")>();
-  return {
-    ...actual,
-    secretService: (db: Parameters<typeof actual.secretService>[0]) => ({
-      ...actual.secretService(db),
-      resolveSecretValue: vault.resolveSecretValue,
-      resolveUserSecretValue: vault.resolveUserSecretValue,
-    }),
-  };
-});
 vi.mock("../vendor/paperclip-runner/index.js", async (original) => {
   const actual = await original<typeof import("../vendor/paperclip-runner/index.js")>();
   return {
@@ -75,13 +65,45 @@ vi.mock("../services/native-runtime/native-session-executor.js", async (original
       runnerHooks.execute ? runnerHooks.execute(input, actual.executePaperclipNativeSession) : actual.executePaperclipNativeSession(input),
   };
 });
-vi.mock("../services/github-app-credentials.js", async (original) => ({
-  ...await original<typeof import("../services/github-app-credentials.js")>(),
-  resolveGitHubAppCredential: vi.fn(async (_db, connection: { id: string }) => ({
-    token: `app-token-${connection.id}`, expiresAt: Date.now() + 3_600_000,
-  })),
-  resolveGitHubAppInstallation: vi.fn(async (_db, connection: { id: string }) => vault.installations.get(connection.id)),
-}));
+/** GitHub itself, on a local port: it knows installations and mints a token that names the installation asked for.
+ * It never sees a grant, a run or a person, so it cannot decide who gets a token. */
+const gitHub = {
+  installations: new Map<string, string>(),
+  origin: "",
+  server: undefined as Server | undefined,
+  privateKey: generateKeyPairSync("rsa", {
+    modulusLength: 2048, privateKeyEncoding: { type: "pkcs8", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" },
+  }).privateKey,
+  async start() {
+    this.server = createServer((req, res) => {
+      req.resume();
+      const answer = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
+      const path = decodeURIComponent(req.url ?? "");
+      const [, id, tokens] = /^\/app\/installations\/(\d+)(\/access_tokens)?$/.exec(path) ?? [];
+      const login = id ? this.installations.get(id) : undefined;
+      if (login && tokens && req.method === "POST") {
+        return answer(201, { token: `installation-token-${id}`, expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+      }
+      if (login && !tokens) return answer(200, { account: { login }, app_slug: "fixture-app", repository_selection: "all" });
+      if (path === "/users/fixture-app[bot]") return answer(200, { id: 7, login: "fixture-app[bot]", type: "Bot" });
+      answer(404, { message: "Not Found" });
+    });
+    await new Promise<void>(resolve => this.server!.listen(0, "127.0.0.1", resolve));
+    const address = this.server.address();
+    if (!address || typeof address === "string") throw new Error("The local GitHub did not listen");
+    this.origin = `http://127.0.0.1:${address.port}`;
+    const network = globalThis.fetch;
+    vi.stubGlobal("fetch", ((input, init) => network(
+      typeof input === "string" && input.startsWith("https://api.github.com/") ? input.replace("https://api.github.com", this.origin) : input,
+      init,
+    )) as typeof fetch);
+  },
+  async stop() {
+    vi.unstubAllGlobals();
+    this.server?.closeAllConnections();
+    await new Promise<void>(resolve => this.server ? this.server.close(() => resolve()) : resolve());
+  },
+};
 
 const SCHEMA_VERSION = 1;
 const OWNER = "grant-owner";
@@ -136,28 +158,150 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
     return { companyId, connectionId };
   }
 
-  async function sharedApp(db: ReturnType<typeof createDb>, input: { companyId: string; agentId: string },
-    repositories: string, createdAt: Date) {
-    // The fixture's grant() takes a seed()-shaped input (UUID-typed ids); it reads only companyId and agentId, so the run and task ids are fresh.
-    const seeded = { ...input, runId: randomUUID(), issueId: randomUUID() } as Parameters<typeof credentials.grant>[0];
-    const selected = await credentials.grant(seeded, "App", true);
-    vault.installations.set(selected.connectionId, {
-      account: { login: repositories.trim().split("/")[0]! }, repository_selection: "all",
+  async function secret(db: ReturnType<typeof createDb>, companyId: string, value: string) {
+    const secretId = randomUUID();
+    await db.insert(companySecrets).values({
+      id: secretId, companyId, key: secretId, name: `Test GitHub secret ${secretId}`, scope: "company",
     });
-    await db.update(toolConnections).set({
-      credentialPolicy: "shared", createdAt,
-      config: { sourceTemplateKey: "github", connectionMethodKey: "app-installation", methodConfig: { repositories } },
-    }).where(eq(toolConnections.id, selected.connectionId));
-    await db.update(connectionGrants).set({
-      kind: "organization", subjectAgentId: null, providerTenant: {},
-      credentialSecretRefs: [{ secretId: selected.secretId, configPath: "credentials.privateKey", versionSelector: "latest" }],
-    }).where(eq(connectionGrants.id, selected.id));
-    await db.update(toolConnectionInstalls).set({ targetType: "company", targetId: input.companyId })
-      .where(eq(toolConnectionInstalls.connectionId, selected.connectionId));
-    return selected;
+    await secretService(db).rotate(secretId, { value });
+    return secretId;
   }
 
-  // Imported lazily after mocks are registered.
+  // The address of GitHub's own endpoint is checked without asking a name server.
+  const connections = (db: ReturnType<typeof createDb>) => toolAccessService(db, {
+    remoteHttpEndpointLookup: async () => [{ address: "140.82.112.21", family: 4 }],
+  });
+  const appConfig = (installationId: string, repositories: string) => ({
+    url: "https://api.githubcopilot.com/mcp/", sourceTemplateKey: "github", connectionMethodKey: "app-installation",
+    methodConfig: { appId: "123", installationId, repositories, permissionProfile: "author" },
+  });
+  let nextInstallation = 1000;
+
+  /** A company-wide GitHub App: its connection, its private key and, by the real writers, its grant. */
+  async function sharedApp(db: ReturnType<typeof createDb>, input: { companyId: string }, repositories: string, createdAt: Date) {
+    const { connectionId } = await configuredConnection(db);
+    const installationId = String(nextInstallation += 1);
+    gitHub.installations.set(installationId, repositories.trim().split("/")[0]!);
+    await db.update(toolConnections).set({ credentialPolicy: "shared", createdAt }).where(eq(toolConnections.id, connectionId));
+    const secretId = await secret(db, input.companyId, gitHub.privateKey);
+    const access = connections(db);
+    await access.updateConnection(connectionId, { config: appConfig(installationId, repositories) });
+    const grant = await access.addConnectionInstallation(connectionId, {
+      isDefault: true, credentialSecretRefs: [{ secretId, configPath: "credentials.privateKey", versionSelector: "latest" }],
+    });
+    return { id: grant.id, connectionId, installationId, token: `installation-token-${installationId}` };
+  }
+
+  /** The agent's own GitHub sign-in on an existing connection, through the writer that connecting uses. */
+  async function dedicatedGrant(db: ReturnType<typeof createDb>, connectionId: string, token: string) {
+    const { companyId, agentId } = fixture.current;
+    const secretId = await secret(db, companyId, token);
+    // The account GitHub reported at sign-in is there before the grant is active, as the OAuth callback writes both at once.
+    const [draft] = await db.insert(connectionGrants).values({
+      companyId, connectionId, kind: "agent", subjectAgentId: agentId, status: "revoked", credentialSecretRefs: [],
+      providerTenant: { github: { userId: USER_A, login: USER_A, installationCount: 1, repositoryCount: 1,
+        repositorySelection: "selected", installationIds: ["1"], installationOwnerLogins: [USER_A] } },
+    }).onConflictDoNothing().returning();
+    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+    const { current } = await createAgentGrantStore(db).upsertConnectAgentGrant({
+      companyId, connection: connection!, subjectAgentId: agentId,
+      credentialSecretRefs: [{ secretId, configPath: "oauth.access_token", versionSelector: "latest" }],
+    });
+    expect(draft ? current.id : draft).toBe(draft?.id);
+    return current;
+  }
+
+  /** People, no GitHub grant left from another case, and one running run. */
+  async function seedRun(db: ReturnType<typeof createDb>, responsibleUserId = USER_A) {
+    const { companyId, agentId } = fixture.current;
+    await db.update(companies).set({ defaultResponsibleUserId: OWNER }).where(eq(companies.id, companyId));
+    await membership(db, OWNER); await membership(db, USER_A); await membership(db, USER_B);
+    await db.delete(toolConnections).where(eq(toolConnections.companyId, companyId));
+    const issueId = await seedIssue(db, responsibleUserId);
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId, issueId, status: "running", contextSnapshot: { issueId },
+    });
+    await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId, cause: "instruction" });
+    return { companyId, agentId, issueId, runId };
+  }
+
+  type DuplexFixture = { fallbackUnavailable?: boolean };
+  /** The run's GitHub access in a sandbox, wired as the executor wires it: the grant is read, never supplied. */
+  async function openAccess(db: ReturnType<typeof createDb>, binding: Awaited<ReturnType<typeof seedRun>>,
+    options: { root?: string; launcherKey?: string; duplex?: DuplexFixture } = {}) {
+    const root = options.root ?? await mkdtemp(join(tmpdir(), "github-grant-access-"));
+    const commands: string[] = [];
+    const channels: CommandManagedDuplexChannel[] = [];
+    const started: (string | undefined)[] = [];
+    const base = remoteTarget(root, commands);
+    const target = options.duplex ? { ...base, enableSandboxDuplexBridge: true,
+      effectiveCapabilities: { ...base.effectiveCapabilities, duplexCommandStream: true },
+      runner: { ...base.runner, openDuplexChannel: async (input: { command: readonly string[] }) => {
+        const channel = localDuplexChannel(input.command, root);
+        channels.push(channel);
+        return channel;
+      } } } : base;
+    const access = await createNativeGitHubAccess({
+      scope: binding, target: target as never, cwd: root, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      resolveCredentials: request => resolveGitHubOperationCredentials(db, request),
+      hasLiveGitHubGrant: request => runHasLiveGitHubGrant(db, request),
+      onGitHubAccessChange: (request, listener) => subscribeGitHubAccessChange(db, request, listener),
+      launcherKey: options.launcherKey ?? randomUUID(), onLog: async () => undefined, deferTransportCheck: true,
+    }, async input => {
+      if (options.duplex?.fallbackUnavailable && input.enableSandboxDuplexBridge === false) {
+        started.push("refused");
+        throw new Error("fixture file bridge unavailable");
+      }
+      const bridge = await startAdapterExecutionTargetPaperclipBridge(input);
+      started.push(bridge?.env.PAPERCLIP_API_BRIDGE_MODE);
+      // The HTTP/2 channel greets and is then lost, before it carries a request.
+      if (bridge?.env.PAPERCLIP_API_BRIDGE_MODE === "http2_v1") {
+        channels.at(-1)!.stop();
+        await waitForCondition("the lost HTTP/2 channel to be seen", () => bridge.readRunDisposition?.().failed === true);
+      }
+      return bridge;
+    });
+    const release = access.activate(binding);
+    const broker = () => {
+      try { return JSON.parse(readFileSync(join(access.env.PAPERCLIP_GITHUB_LAUNCHER_DIR!, "broker.json"), "utf8")) as { url: string; token: string }; }
+      catch { return { url: "", token: "" }; }
+    };
+    return {
+      access, root, commands, started, release,
+      gh: (repository = "example-org/app") => runLauncherGh(root, access.env, ["api", `repos/${repository}`]),
+      polls: () => commands.filter(command =>
+        command.includes("paperclip-bridge/queue/requests") && command.includes('basename "$file"')).length,
+      bridgeStarted: () => commands.some(command => command.includes("paperclip-bridge") && command.includes("ready.json")),
+      published: () => waitForCondition("the GitHub broker to be published", () => Boolean(broker().url && broker().token), 20_000),
+      withdrawn: () => waitForCondition("the GitHub broker to be withdrawn", () => !broker().url && !broker().token, 20_000),
+      async close(closeOptions: { keepRoot?: boolean } = {}) {
+        release();
+        await access.stop();
+        if (!closeOptions.keepRoot) await rm(root, { recursive: true, force: true });
+      },
+    };
+  }
+
+  function localDuplexChannel(command: readonly string[], cwd: string): CommandManagedDuplexChannel {
+    const child = spawn(command[0]!, command.slice(1), { cwd, stdio: ["pipe", "pipe", "pipe"] });
+    const buffered: Buffer[] = [];
+    let onData: ((chunk: Uint8Array) => void) | undefined;
+    let onExit: ((exit: { exitCode: number | null }) => void) | undefined;
+    let exit: { exitCode: number | null } | undefined;
+    child.stdin.on("error", () => undefined);
+    child.stderr.resume();
+    child.stdout.on("data", (chunk: Buffer) => onData ? onData(chunk) : buffered.push(chunk));
+    const closed = new Promise<void>(resolve => child.once("close", code => { exit = { exitCode: code }; onExit?.(exit); resolve(); }));
+    return {
+      write: data => { child.stdin.write(data); },
+      onData: listener => { onData = listener; for (const chunk of buffered.splice(0)) listener(chunk); },
+      onExit: listener => { onExit = listener; if (exit) listener(exit); },
+      stop: () => { child.kill(); },
+      close: async () => { child.kill(); await closed; },
+    };
+  }
+
   const credentials = githubCredentialsFixture(() => createDb(fixture.current.temporary.connectionString));
 
   function writeStubGh() {
@@ -365,7 +509,8 @@ if (config.mode === 'steer') {
     }
   }
 
-  beforeAll(() => {
+  beforeAll(async () => {
+      await gitHub.start();
       originalPath = process.env.PATH;
       originalHome = process.env.HOME;
       stubBin = mkdtempSync(join(tmpdir(), "github-gh-stub-"));
@@ -384,6 +529,7 @@ if (config.mode === 'steer') {
     process.env.PATH = originalPath ?? process.env.PATH;
     process.env.HOME = originalHome ?? process.env.HOME;
     vi.unstubAllEnvs();
+    await gitHub.stop();
     await rm(stubBin, { recursive: true, force: true });
     await rm(ambientHome, { recursive: true, force: true });
   });
@@ -420,9 +566,10 @@ if (config.mode === 'steer') {
       await db.update(companies).set({ defaultResponsibleUserId: OWNER }).where(eq(companies.id, companyId));
       await membership(db, OWNER); await membership(db, USER_A); await membership(db, USER_B);
       const input = { companyId, agentId: fixture.current.agentId };
+      await db.delete(toolConnections).where(eq(toolConnections.companyId, companyId));
       const older = await sharedApp(db, input, "example-org/app", new Date("2026-01-01"));
       const newer = await sharedApp(db, input, "second-org/app", new Date("2026-02-01"));
-      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, older.id));
+      await connections(db).revokeConnectionGrant(older.connectionId, older.id);
       const selection = await resolveManagedGitHubIdentitySelection(db, companyId, {
         agentId: input.agentId, responsibleUserId: USER_A,
       });
@@ -436,7 +583,7 @@ if (config.mode === 'steer') {
       });
       const probe = readProbe(outFile);
       expect(probe.ghPath).toMatch(/(?:^|\/)github\/|paperclip-github-runtime\/native-github-/);
-      expect(probe.stdout).toContain(`token=[app-token-${newer.connectionId}]`);
+      expect(probe.stdout).toContain(`token=[${newer.token}]`);
       await rm(root, { recursive: true, force: true });
     } finally { await db.$client.end({ timeout: 1 }); }
   }, 120_000);
@@ -451,8 +598,7 @@ if (config.mode === 'steer') {
       const input = { companyId, agentId: fixture.current.agentId };
       const personal = await credentials.grant({ ...input, runId: randomUUID(), issueId: randomUUID() } as never, USER_B);
       expect(personal.id).toBeTruthy();
-      const actualSecrets = await vi.importActual<typeof import("../services/secrets.js")>("../services/secrets.js");
-      await actualSecrets.secretService(db).rotate(personal.secretId, { value: `personal-token-${USER_B}` });
+      await secretService(db).rotate(personal.secretId, { value: `personal-token-${USER_B}` });
       const issueId = await seedIssue(db, USER_A);
       const root = await mkdtemp(join(tmpdir(), "github-grant-probe-"));
       const beforeFile = join(root, "before.json");
@@ -485,68 +631,25 @@ if (config.mode === 'steer') {
     } finally { await db.$client.end({ timeout: 1 }); }
   }, 150_000);
   realProcessIt("ungranted idle run makes 0 bridge polls while a granted run polls", async () => {
-    const open = async (live: boolean) => {
-      const root = await mkdtemp(join(tmpdir(), "github-poll-probe-"));
-      const commands: string[] = [];
-      const runner = {
-        execute: async (input: { command: string; args?: string[]; cwd?: string; env?: Record<string, string>; stdin?: string }) => {
-          commands.push([input.command, ...(input.args ?? [])].join(" "));
-          const startedAt = new Date().toISOString();
-          const child = promisify(execFile)(input.command, input.args ?? [], {
-            cwd: input.cwd ?? root, env: { ...process.env, ...input.env },
-            timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
-          });
-          child.child.stdin?.on("error", () => undefined);
-          child.child.stdin?.end(input.stdin ?? "");
-          try {
-            const result = await child;
-            return { ...result, exitCode: 0, signal: null, timedOut: false, pid: child.child.pid ?? null, startedAt };
-          } catch (error) {
-            const failure = error as { code?: number | string; signal?: string | null; stdout?: string; stderr?: string };
-            return { exitCode: typeof failure.code === "number" ? failure.code : 1, signal: failure.signal ?? null,
-              timedOut: false, stdout: failure.stdout ?? "", stderr: failure.stderr ?? String(error),
-              pid: child.child.pid ?? null, startedAt };
-          }
-        },
-      };
-      const scope = { companyId: fixture.current.companyId, agentId: fixture.current.agentId, issueId: randomUUID() };
-      const target = {
-        kind: "remote" as const, transport: "sandbox" as const, environmentId: randomUUID(), leaseId: randomUUID(),
-        providerKey: "fixture", remoteCwd: root, streamRunLogs: false,
-        effectiveCapabilities: {
-          reusableLeases: true, nativeSyncIn: false, nativeSyncOut: false, persistentProcessSessions: false,
-          independentControlCommands: true, incrementalSessionOutput: false, concurrentSyncOperations: false,
-          duplexCommandStream: false, runnerWebSocketIngress: false,
-        },
-        sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "fixture-sandbox" },
-        runner,
-      };
-      const access = await createNativeGitHubAccess({
-        scope, target: target as never, cwd: root, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
-        resolveCredentials: async () => ({ status: "available", env: { GH_TOKEN: "granted-token" } }),
-        hasLiveGitHubGrant: async () => live,
-        launcherKey: randomUUID(), onLog: async () => undefined,
-      });
-      const release = access.activate({ ...scope, runId: randomUUID() });
-      const polls = () => commands.filter(command =>
-        command.includes("paperclip-bridge/queue/requests") && command.includes('basename "$file"')).length;
-      const bridgeStarted = () => commands.some(command =>
-        command.includes("paperclip-bridge") && command.includes("ready.json"));
-      return { root, access, release, polls, bridgeStarted };
-    };
-    const granted = await open(true);
-    const ungranted = await open(false);
+    const db = createDb(fixture.current.temporary.connectionString);
     try {
-      await vi.waitFor(() => expect(granted.polls()).toBeGreaterThanOrEqual(3), { timeout: 20_000 });
-      expect(granted.bridgeStarted()).toBe(true);
-      expect(ungranted.bridgeStarted()).toBe(false);
-      expect(ungranted.polls()).toBe(0);
-      console.log("POLL_COUNTS", JSON.stringify({ grantedPolls: granted.polls(), ungrantedPolls: ungranted.polls() }));
-    } finally {
-      granted.release(); ungranted.release();
-      await Promise.allSettled([granted.access.stop(), ungranted.access.stop()]);
-      await Promise.allSettled([rm(granted.root, { recursive: true, force: true }), rm(ungranted.root, { recursive: true, force: true })]);
-    }
+      const binding = await seedRun(db);
+      const { connectionId } = await configuredConnection(db);
+      const ungranted = await openAccess(db, binding);
+      try {
+        expect((await ungranted.gh()).stdout).toContain("token=[]");
+        const idle = { bridgeStarted: ungranted.bridgeStarted(), polls: ungranted.polls() };
+        await ungranted.close();
+        await dedicatedGrant(db, connectionId, "granted-token");
+        const granted = await openAccess(db, binding);
+        try {
+          await waitForCondition("the granted run's bridge to poll", () => granted.polls() >= 3, 20_000);
+          expect((await granted.gh()).stdout).toContain("token=[granted-token]");
+          expect(idle).toEqual({ bridgeStarted: false, polls: 0 });
+          console.log("POLL_COUNTS", JSON.stringify({ grantedPolls: granted.polls(), ungrantedPolls: idle.polls }));
+        } finally { await granted.close(); }
+      } finally { await ungranted.close(); }
+    } finally { await db.$client.end({ timeout: 1 }); }
   }, 120_000);
 
   realProcessIt("setup keeps the caller runnerEnvironment unchanged and the Runner request carries observability and GitHub keys", async () => {
@@ -590,73 +693,199 @@ if (config.mode === 'steer') {
   realProcessIt("a grant activated mid-run lets the active run get a token without a new run or Steer", async () => {
     const db = createDb(fixture.current.temporary.connectionString);
     try {
-      const { companyId, agentId } = fixture.current;
-      await db.update(companies).set({ defaultResponsibleUserId: OWNER }).where(eq(companies.id, companyId));
-      await membership(db, OWNER); await membership(db, USER_A); await membership(db, USER_B);
-      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.companyId, companyId));
+      const binding = await seedRun(db);
       const { connectionId } = await configuredConnection(db);
-      const issueId = await seedIssue(db, USER_A);
-      const runId = randomUUID();
-      await db.insert(heartbeatRuns).values({
-        id: runId, companyId, agentId, issueId, status: "running", contextSnapshot: { issueId },
-      });
-      await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: USER_A, cause: "instruction" });
-      const root = await mkdtemp(join(tmpdir(), "github-grant-live-"));
-      const commands: string[] = [];
-      const target = remoteTarget(root, commands);
-      const access = await createNativeGitHubAccess({
-        scope: { companyId, agentId, issueId, runId },
-        target: target as never,
-        cwd: root,
-        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
-        resolveCredentials: binding => resolveGitHubOperationCredentials(db, binding),
-        hasLiveGitHubGrant: (binding, responsibleUserId) => runHasLiveGitHubGrant(db, { ...binding, responsibleUserId }),
-        launcherKey: randomUUID(),
-        onLog: async () => undefined,
-      });
-      const release = access.activate({ companyId, agentId, issueId, runId });
+      const run = await openAccess(db, binding);
       try {
-        const before = await runLauncherGh(root, access.env, ["api", "repos/example-org/app"]);
-        expect(before.stdout).toContain("token=[]");
-        expect(commands.some(command => command.includes("paperclip-bridge") && command.includes("ready.json"))).toBe(false);
-
-        const secretId = randomUUID();
-        await db.insert(companySecrets).values({
-          id: secretId, companyId, key: secretId, name: "Test GitHub token", scope: "company",
-        });
-        const actualSecrets = await vi.importActual<typeof import("../services/secrets.js")>("../services/secrets.js");
-        await actualSecrets.secretService(db).rotate(secretId, { value: "shared-token" });
-        const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
-        const { current } = await createAgentGrantStore(db).upsertConnectAgentGrant({
-          companyId,
-          connection: connection!,
-          subjectAgentId: agentId,
-          credentialSecretRefs: [{ secretId, configPath: "oauth.access_token", versionSelector: "latest" }],
-        });
-        await db.update(connectionGrants).set({
-          providerTenant: { github: { userId: USER_A, login: USER_A, installationCount: 1, repositoryCount: 1,
-            repositorySelection: "selected", installationIds: ["1"], installationOwnerLogins: [USER_A] } },
-        }).where(eq(connectionGrants.id, current.id));
-
-        const launcherDirectory = access.env.PAPERCLIP_GITHUB_LAUNCHER_DIR!;
-        await waitForCondition("lazy GitHub transport to publish its broker", () => {
-          try {
-            const broker = JSON.parse(readFileSync(join(launcherDirectory, "broker.json"), "utf8"));
-            return Boolean(broker.url && broker.token);
-          } catch { return false; }
-        }, 20_000);
-        const after = await runLauncherGh(root, access.env, ["api", "repos/example-org/app"]);
-        expect(after.stdout).toContain("token=[shared-token]");
-        const [sameRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
-        expect(sameRun?.id).toBe(runId);
-        const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
-        expect(comments).toHaveLength(0);
-      } finally {
-        release();
-        await access.stop();
-        await rm(root, { recursive: true, force: true });
-      }
+        expect((await run.gh()).stdout).toContain("token=[]");
+        expect(run.bridgeStarted()).toBe(false);
+        await dedicatedGrant(db, connectionId, "shared-token");
+        await run.published();
+        expect((await run.gh()).stdout).toContain("token=[shared-token]");
+        const [sameRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, binding.issueId));
+        expect(sameRun?.id).toBe(binding.runId);
+        expect(await db.select().from(issueComments).where(eq(issueComments.issueId, binding.issueId))).toHaveLength(0);
+      } finally { await run.close(); }
     } finally { await db.$client.end({ timeout: 1 }); }
   }, 150_000);
 
+  // A second createDb on the same database is what another server process has: its writes reach this one only
+  // through PostgreSQL, and here no notice crosses.
+  realProcessIt("a grant revoked over another database connection refuses the next operation and ends the started bridge", async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    const elsewhere = createDb(fixture.current.temporary.connectionString);
+    try {
+      const binding = await seedRun(db);
+      const { connectionId } = await configuredConnection(db);
+      const grant = await dedicatedGrant(db, connectionId, "revocable-token");
+      const run = await openAccess(db, binding);
+      try {
+        await run.published();
+        expect((await run.gh()).stdout).toContain("token=[revocable-token]");
+        await connections(elsewhere).revokeConnectionGrant(connectionId, grant.id);
+        const refused = await run.gh();
+        console.log("REVOKED_NEXT_OPERATION", JSON.stringify({ stdout: refused.stdout.split("\n")[0], stderr: refused.stderr }));
+        expect(refused.stdout).toContain("token=[]");
+        expect(refused.stderr).toContain("GitHub access unavailable");
+        // The refused operation, not a notice, shows this process that its started bridge is out of date.
+        await run.withdrawn();
+        await waitForCondition("the host to stop polling", async () => {
+          const polls = run.polls();
+          expect((await run.gh()).stdout).toContain("token=[]");
+          return run.polls() === polls;
+        });
+        // Signed in again, the same run gets a new bridge.
+        await dedicatedGrant(db, connectionId, "renewed-token");
+        await run.published();
+        expect((await run.gh()).stdout).toContain("token=[renewed-token]");
+      } finally { await run.close(); }
+    } finally { await elsewhere.$client.end({ timeout: 1 }); await db.$client.end({ timeout: 1 }); }
+  }, 150_000);
+
+  realProcessIt("a run whose only grant is a shared GitHub App gets the App's token", async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    try {
+      const binding = await seedRun(db);
+      const app = await sharedApp(db, binding, "example-org/app", new Date("2026-01-01"));
+      const run = await openAccess(db, binding);
+      try {
+        expect((await run.gh()).stdout).toContain(`token=[${app.token}]`);
+      } finally { await run.close(); }
+    } finally { await db.$client.end({ timeout: 1 }); }
+  }, 150_000);
+
+  realProcessIt("a grant moved to another App installation serves only the new installation at the next operation", async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    const elsewhere = createDb(fixture.current.temporary.connectionString);
+    try {
+      const binding = await seedRun(db);
+      const app = await sharedApp(db, binding, "example-org/app", new Date("2026-01-01"));
+      const run = await openAccess(db, binding);
+      try {
+        await run.published();
+        expect((await run.gh()).stdout).toContain(`token=[${app.token}]`);
+        gitHub.installations.set("2002", "example-org");
+        await connections(elsewhere).updateConnection(app.connectionId, { config: appConfig("2002", "example-org/app") });
+        expect((await run.gh()).stdout).toContain("token=[installation-token-2002]");
+        // Moved to an installation of another owner, the grant no longer covers this repository: no token at all.
+        gitHub.installations.set("3003", "second-org");
+        await connections(elsewhere).updateConnection(app.connectionId, { config: appConfig("3003", "second-org/app") });
+        expect((await run.gh()).stdout).toContain("token=[]");
+        expect((await run.gh("second-org/app")).stdout).toContain("token=[installation-token-3003]");
+      } finally { await run.close(); }
+    } finally { await elsewhere.$client.end({ timeout: 1 }); await db.$client.end({ timeout: 1 }); }
+  }, 150_000);
+
+  for (const fallbackUnavailable of [false, true]) {
+    realProcessIt(`an idle bridge woken by a grant tries the file bridge once after HTTP/2 is lost (file bridge ${fallbackUnavailable ? "refused" : "works"})`, async () => {
+      const db = createDb(fixture.current.temporary.connectionString);
+      try {
+        const binding = await seedRun(db);
+        const { connectionId } = await configuredConnection(db);
+        const run = await openAccess(db, binding, { duplex: { fallbackUnavailable } });
+        try {
+          expect((await run.gh()).stdout).toContain("token=[]");
+          expect(run.started).toEqual([]);
+          expect(run.access.ready).toBe(true);
+          await dedicatedGrant(db, connectionId, "fallback-token");
+          if (fallbackUnavailable) {
+            // Like a failed start at session creation: anonymous now, and the next run gets a new session.
+            await waitForCondition("both transports to fail", () => run.started.length > 1 && !run.access.ready, 20_000);
+            expect((await run.gh()).stdout).toContain("token=[]");
+            expect(run.started).toEqual(["http2_v1", "refused"]);
+          } else {
+            await waitForCondition("the file bridge to serve", async () => (await run.gh()).stdout.includes("token=[fallback-token]"), 30_000);
+            expect(run.started).toEqual(["http2_v1", "queue_v1"]);
+            expect(run.access.ready).toBe(true);
+          }
+        } finally { await run.close(); }
+      } finally { await db.$client.end({ timeout: 1 }); }
+    }, 150_000);
+  }
+
+  realProcessIt("a grant activated in another server process wakes the idle bridge", async () => {
+    const url = fixture.current.temporary.connectionString;
+    const db = createDb(url);
+    // What a server does at startup when its database work crosses processes.
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db, crossProcessQueues: true, canRun: () => true, onError: error => { throw error; },
+    });
+    const stopListening = await startCrossProcessWork(db, url);
+    try {
+      const binding = await seedRun(db);
+      const { connectionId } = await configuredConnection(db);
+      // The person signed in before; the other process makes that sign-in the agent's active grant again.
+      const grant = await dedicatedGrant(db, connectionId, "elsewhere-token");
+      await connections(db).revokeConnectionGrant(connectionId, grant.id);
+      const run = await openAccess(db, binding);
+      try {
+        expect((await run.gh()).stdout).toContain("token=[]");
+        expect(run.bridgeStarted()).toBe(false);
+        const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+          import { createDb, toolConnections } from "@paperclipai/db";
+          import { eq } from "drizzle-orm";
+          const { createDeliveryWorkCoordinator } = await import("./src/services/delivery-work-coordinator.ts");
+          const { startCrossProcessWork } = await import("./src/services/cross-process-work.ts");
+          const { createAgentGrantStore } = await import("./src/services/tool-access/connections/agent-grant.ts");
+          const { url, companyId, agentId, connectionId, credentialSecretRefs } = JSON.parse(process.argv[1]);
+          const db = createDb(url);
+          const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => { throw error; } });
+          const stop = await startCrossProcessWork(db, url);
+          const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+          const { current } = await createAgentGrantStore(db).upsertConnectAgentGrant({ companyId, connection, subjectAgentId: agentId, credentialSecretRefs });
+          console.log("ACTIVATED " + current.id + " by " + process.pid);
+          await stop(); await coordinator.stop(); await db.$client.end({ timeout: 1 });
+        `, JSON.stringify({ url, companyId: binding.companyId, agentId: binding.agentId, connectionId, credentialSecretRefs: grant.credentialSecretRefs })],
+        { cwd: resolve(import.meta.dirname, "../.."), env: process.env, timeout: 90_000 });
+        expect(stdout).toContain(`ACTIVATED ${grant.id} by `);
+        expect(stdout).not.toContain(`by ${process.pid}`);
+        await run.published();
+        expect((await run.gh()).stdout).toContain("token=[elsewhere-token]");
+      } finally { await run.close(); }
+    } finally {
+      await stopListening();
+      await coordinator.stop();
+      await db.$client.end({ timeout: 1 });
+    }
+  }, 150_000);
+
+  realProcessIt("a pending Steer starts no bridge, and its acceptance starts one for the new person's grant", async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    try {
+      const binding = await seedRun(db);
+      const personal = await credentials.grant(binding as never, USER_B);
+      await secretService(db).rotate(personal.secretId, { value: "steered-token" });
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({
+        id: commentId, companyId: binding.companyId, issueId: binding.issueId, authorUserId: USER_B, body: "Use my GitHub",
+      });
+      const pending = await reserveSteeredIdentity(db, { companyId: binding.companyId, runId: binding.runId, issueId: binding.issueId, messageId: commentId });
+      const run = await openAccess(db, binding);
+      try {
+        expect((await run.gh()).stdout).toContain("token=[]");
+        expect({ bridgeStarted: run.bridgeStarted(), polls: run.polls() }).toEqual({ bridgeStarted: false, polls: 0 });
+        await reconcileSteeredIdentity(db, pending!);
+        await run.published();
+        expect((await run.gh()).stdout).toContain("token=[steered-token]");
+      } finally { await run.close(); }
+    } finally { await db.$client.end({ timeout: 1 }); }
+  }, 150_000);
+
+  realProcessIt("a superseded idle session does not take back or remove its successor's launchers", async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    try {
+      const binding = await seedRun(db);
+      const { connectionId } = await configuredConnection(db);
+      const launcherKey = randomUUID();
+      const superseded = await openAccess(db, binding, { launcherKey });
+      const successor = await openAccess(db, binding, { launcherKey, root: superseded.root });
+      try {
+        await dedicatedGrant(db, connectionId, "successor-token");
+        await successor.published();
+        await superseded.close({ keepRoot: true });
+        expect((await successor.gh()).stdout).toContain("token=[successor-token]");
+        expect(superseded.started).toEqual([]);
+      } finally { await superseded.close({ keepRoot: true }); await successor.close(); }
+    } finally { await db.$client.end({ timeout: 1 }); }
+  }, 150_000);
 });

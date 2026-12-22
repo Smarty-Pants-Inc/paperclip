@@ -404,7 +404,7 @@ export async function resolveManagedGitHubIdentitySelection(
     excludeGrantId?: string;
     explicitGrantId?: string;
     repository?: string;
-    /** Presence check only: any active grant counts, without requiring one unique account. */
+    /** Fork: presence only. Any grant some operation could select counts; never use the answer to serve one. */
     anyLive?: boolean;
   },
   // Separate from run context: only the gateway supplies this after matching an operator binding.
@@ -532,14 +532,15 @@ export async function resolveManagedGitHubIdentitySelection(
   let candidates = servingDedicated.length > 0 ? servingDedicated : dedicated.length > 0 && shared.length === 0 ? dedicated
     : disabledDedicated || dedicated.length > 0 ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
   const identitySource = dedicated.length > 0 || (shared.length > 0 && candidates === shared) ? "dedicated" as const : "personal" as const;
-  // Fork: presence check for lazy native GitHub bridge startup; any one active grant counts.
+  // Fork: whether any operation could select a live grant, for the lazy native GitHub bridge. The repository is
+  // not known yet, so with a dedicated grant the shared Apps count too: one of them can serve another repository.
+  // An App grant holds its private key, not an OAuth token.
   if (context.anyLive) {
-    const live = candidates.filter(grant => grant.id !== context.excludeGrantId && grant.status === "active"
-      && connectionsById.has(grant.connectionId)
-      && grant.credentialSecretRefs.some(ref => ref.configPath === "oauth.access_token"));
-    const selected = live[0];
-    return selected
-      ? { configured: true, identitySource, grant: selected, connection: connectionsById.get(selected.connectionId)! }
+    const selectable = dedicated.length > 0 ? [...dedicated, ...shared] : candidates;
+    const grant = selectable.find(grant => grant.status === "active" && grant.credentialSecretRefs.some(ref => ref.configPath
+      === (isGitHubAppConnection(connectionsById.get(grant.connectionId)!) ? "credentials.privateKey" : "oauth.access_token")));
+    return grant
+      ? { configured: true, identitySource, grant, connection: connectionsById.get(grant.connectionId)! }
       : { configured: true, identitySource, error: "No managed GitHub identity is available for this run" };
   }
   // Shared App installations authorize repositories, not GitHub user identities.

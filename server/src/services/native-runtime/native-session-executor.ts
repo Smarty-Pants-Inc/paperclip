@@ -199,8 +199,9 @@ import { createNativeDeliverableTextObservation } from "./native-deliverable-tex
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
 import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
-// Fork: presence check for lazy GitHub transport setup.
+// Fork: a remote GitHub bridge runs only while the run has a live grant.
 import { resolveGitHubOperationCredentials, runHasLiveGitHubGrant } from "../github-operation-credentials.js";
+import { subscribeGitHubAccessChange } from "../github-connection-notifications.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
 import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
 import { completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
@@ -16987,7 +16988,9 @@ async function executePaperclipNativeSessionAttempt(
           cwd: input.execution.workspace.cwd!,
           env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment, input.runnerExecutionTarget),
           resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
-          hasLiveGitHubGrant: (binding, responsibleUserId) => runHasLiveGitHubGrant(input.db, { ...binding, responsibleUserId }),
+          // Fork: whether the bridge runs, never what an operation gets; resolveCredentials reads the grant each time.
+          hasLiveGitHubGrant: (binding) => runHasLiveGitHubGrant(input.db, binding),
+          onGitHubAccessChange: (binding, listener) => subscribeGitHubAccessChange(input.db, binding, listener),
           onLog: input.onLog,
           launcherKey: nativeGitHubLauncherKey(input.execution),
           time: (step, work) => timeController(step, work),

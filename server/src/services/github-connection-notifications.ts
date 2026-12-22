@@ -1,14 +1,28 @@
-import { afterTransactionCommit, toolConnections, chatEndpoints, type Db } from "@paperclipai/db";
+import { toolConnections, chatEndpoints, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-// Fork: active native GitHub access notices grant credential changes after commit.
-import { notifyGitHubGrantActivated } from "./github-access-identity-events.js";
+// Fork: running GitHub bridges hear about grant changes.
+import { publishDatabaseWorkSettled, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 export async function notifyGitHubCredentialChange(transaction: object, connection: Pick<typeof toolConnections.$inferSelect, "config" | "companyId">) {
   if (connection.config.sourceTemplateKey !== "github") return;
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.connectionContinuity, connection.companyId);
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.connectionEvents, connection.companyId);
-  // Fork: wake lazy GitHub access handles once the grant write commits.
-  afterTransactionCommit(() => notifyGitHubGrantActivated({ companyId: connection.companyId }));
+  // Fork: a changed credential can also start or end a run's GitHub access.
+  notifyGitHubAccessChange(transaction, connection.companyId);
+}
+
+/** Fork: this transaction can change which GitHub grant the runs of a company, or one run, select. Sent when it
+ * commits, to this process and, where database work crosses processes, to the others. A hint only: every GitHub
+ * operation reads its grant itself, so a missed one never serves a revoked grant. */
+export function notifyGitHubAccessChange(transaction: object, companyOrRunId: string): void {
+  publishDatabaseWorkSettled(transaction, DELIVERY_QUEUES.githubAccess, companyOrRunId);
+}
+
+/** Fork: the receiving side of notifyGitHubAccessChange, for one run. */
+export function subscribeGitHubAccessChange(db: Db, run: { companyId: string; runId: string }, listener: () => void): () => void {
+  return subscribeDatabaseWork(db, DELIVERY_QUEUES.githubAccess, (event, changed) => {
+    if (event === "settled" && (!changed || changed.has(run.companyId) || changed.has(run.runId))) listener();
+  });
 }
 
 /** Company lifecycle changes only activate owners with a supported registration. */
