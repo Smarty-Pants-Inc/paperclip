@@ -18129,13 +18129,6 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onContinuityBreak: async (continuity) => {
-              // Fork: the admission receipt describes the attempted resume, not the
-              // replacement actually opened. Keep a bounded reason on the run itself.
-              await input.db.update(heartbeatRuns).set({
-                resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
-                  || '{"continuityBreak":{"reason":"provider_session_replaced_after_resume_failure"}}'::jsonb`,
-              }).where(and(eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-                eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.status, "running")));
               const atMs = Date.now();
               await trace.record({
                 name: "provider.session.continuity_break",
@@ -18159,6 +18152,18 @@ async function executePaperclipNativeSessionAttempt(
                 "stderr",
                 `[paperclip-runner] provider session continuity break: exact resume failed (${continuity.reason})${nativeProviderRefusalEvidence(continuity)?.text ?? ""}; old driver session=${continuity.previousDriverSessionId}, old provider session=${continuity.previousProviderSessionId ?? "unavailable"}, replacement driver session=${continuity.replacementDriverSessionId}, replacement provider session=${continuity.replacementProviderSessionId ?? "unavailable"}\n`,
               );
+              // Fork: the admission receipt describes the attempted resume, not the
+              // replacement actually opened. Keep a bounded reason on the run itself, after
+              // the trace and the log. The replacement is already open: a failed write here
+              // must neither hide them nor end the turn.
+              await input.db.update(heartbeatRuns).set({
+                resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+                  || '{"continuityBreak":{"reason":"provider_session_replaced_after_resume_failure"}}'::jsonb`,
+              }).where(and(eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+                eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.status, "running"))).catch(async (error: unknown) => {
+                  await input.onLog?.("stderr", `[paperclip-runner] the continuity reason was not saved on the run: ${
+                    redactOutputText(error instanceof Error ? error.message : String(error)).slice(-1_000)}\n`);
+                });
             },
             onSession: async (session) => {
               if (session && requireSameSession) crashResumeOpened = true;
