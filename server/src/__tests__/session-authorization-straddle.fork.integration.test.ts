@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { activityLog, agents, agentTaskSessions, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import failedWriter from "./fixtures/pi-routing-failed-writer.fork.json" with { type: "json" };
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
@@ -18,6 +18,14 @@ import {
   createToolGatewayDbHarness,
   describeToolGatewayEmbeddedPostgres,
 } from "./helpers/tool-gateway-service-harness.js";
+
+// These cases hold the rule from before conversation-keep-rule.fork.ts and its exact-match comparisons, which its switch gives back.
+const keepRuleSwitch = vi.hoisted(() => {
+  const name = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTINGS_CHANGE", before = process.env[name];
+  process.env[name] = "off";
+  return { name, before };
+});
+afterAll(() => { if (keepRuleSwitch.before === undefined) delete process.env[keepRuleSwitch.name]; else process.env[keepRuleSwitch.name] = keepRuleSwitch.before; });
 
 // A kept Pi session resumes under an authorization the saved native context needs (the availability notice that was part of its
 // connection instructions, or the skill versions it held), built by session preparation and checked byte for byte by the native
