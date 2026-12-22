@@ -224,9 +224,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     return box;
   };
   async function sync(box: Box, direction: "in" | "out", operations: { operationId: string; files: { sourcePath: string; targetPath: string;
-    kind: string; mode?: number; exclude?: string[] }[] }[]) {
+    kind: string; mode?: number; exclude?: string[] }[]; postUploadCommands?: { command: string; cwd?: string; timeoutMs?: number }[] }[]) {
     const done = [];
-    for (const { operationId, files } of operations) {
+    for (const { operationId, files, postUploadCommands } of operations) {
       let bytesTransferred = 0;
       for (const file of files) {
         const transfer = { direction, from: file.sourcePath, to: file.targetPath };
@@ -241,14 +241,19 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         if (file.mode) await chmod(target, file.mode);
         if (file.kind === "file") bytesTransferred += (await stat(target)).size;
       }
+      for (const { command, cwd, timeoutMs } of postUploadCommands ?? []) {
+        const { exitCode, stderr } = await execute(box, { command: "sh", args: ["-c", command], cwd, timeoutMs });
+        if (exitCode !== 0) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: `Boat command failed: ${stderr}` });
+      }
       done.push({ operationId, filesTransferred: files.length, bytesTransferred });
     }
     return { operations: done };
   }
   async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
-    env?: Record<string, string>; stdin?: string; timeoutMs?: number }) {
+    env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
+    stdout: string; stderr: string; timedOut: boolean }> {
     const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
-      `--wdns=${cwd ?? HOME}`, "--", command, ...args], { env: { PATH: process.env.PATH, HOME, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+      `--wdns=${cwd ?? HOME}`, "--", command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
     child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
