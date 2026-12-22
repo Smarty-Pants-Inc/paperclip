@@ -126,6 +126,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
         if (ordinaryThere) expect.soft({ name, path, ordinary: text.includes("Ada's ordinary private task") }).toEqual({ name, path, ordinary: true });
         expect.soft({ name, path, logo: Object.keys(exported.files ?? {}).some((file) => file.startsWith("images/company-logo")) }).toEqual({ name, path, logo: false });
         if (ordinaryThere && path === "exports") expect.soft({ name, openFile: text.includes(sha256(open)) }).toEqual({ name, openFile: true });
+        expect.soft({ name, path, said: warnings.filter((line) => line === "Private threads are left out of every export.").length }).toEqual({ name, path, said: 1 });
         // A selector that names the thread is answered as for a task that is not there.
         for (const warning of warnings.filter((line) => line.includes(w.thread) || line.includes(w.threadIdentifier))) {
           expect.soft(warning).toMatch(/^Issue selector ".*" was not found and was skipped\.$/);
