@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
-  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, heartbeatRuns,
-  issues, principalPermissionGrants, projects, userCompanyPreferences,
+  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, documentRevisions, documents, heartbeatRuns,
+  issueDocuments, issueThreadInteractions, issues, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
@@ -120,6 +120,35 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a task given to another per
     const title = `Batch ${randomUUID()}`;
     const result = await call(worker, "POST", `/companies/${companyId}/issues/batch`, { channel: "general", tasks: [{ key: "a", title, assigneeAgentId: main }] });
     expect(result.status, result.text).toBe(201);
+    await expectStarted((await byTitle(title))[0]!.id, worker);
+  });
+  it("starts a channel post", async () => {
+    const title = `Post ${randomUUID()}`;
+    const result = await call(worker, "POST", `/companies/${companyId}/channels/posts`, { channel: "general", title, status: "todo", assigneeAgentId: main });
+    expect(result.status, result.text).toBe(201);
+    await expectStarted((await byTitle(title))[0]!.id, worker);
+  });
+  it.each([["assign", { assigneeAgentId: main }], ["handoff", { assignee: main }]] as const)("starts a task given by %s", async (verb, body) => {
+    const id = await create(worker);
+    const result = await call(worker, "POST", `/issues/${id}/${verb}`, body);
+    expect(result.status, result.text).toBeLessThan(300);
+    await expectStarted(id, worker);
+  });
+  it("starts a task from an accepted plan", async () => {
+    const issueId = await create(worker);
+    const documentId = randomUUID(), revisionId = randomUUID(), { db } = server;
+    await db.insert(documents).values({ id: documentId, companyId, title: "Plan", format: "markdown", latestBody: "Deliver",
+      latestRevisionId: revisionId, latestRevisionNumber: 1 });
+    await db.insert(documentRevisions).values({ id: revisionId, companyId, documentId, revisionNumber: 1, title: "Plan", format: "markdown", body: "Deliver" });
+    await db.insert(issueDocuments).values({ companyId, issueId, documentId, key: "plan" });
+    await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation", status: "accepted",
+      continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Approve?", target: { type: "issue_document", issueId, documentId,
+        key: "plan", revisionId, revisionNumber: 1 } }, result: { version: 1, outcome: "accepted" }, resolvedAt: new Date(),
+      createdByUserId: asker, resolvedByUserId: asker });
+    const title = `Planned ${randomUUID()}`;
+    const result = await call(worker, "POST", `/issues/${issueId}/accepted-plan-decompositions`, {
+      acceptedPlanRevisionId: revisionId, children: [{ title, assigneeAgentId: main, status: "todo" }] });
+    expect(result.status, result.text).toBe(200);
     await expectStarted((await byTitle(title))[0]!.id, worker);
   });
 

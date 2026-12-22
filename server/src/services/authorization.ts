@@ -7,6 +7,7 @@ import {
   readCachedPermissionGrant,
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { forbidden } from "../errors.js";
 import type { Db } from "@paperclipai/db";
 import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";

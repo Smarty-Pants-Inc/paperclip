@@ -52,6 +52,7 @@ import { assignmentLabels, isWaitingPrimaryAgentHandover } from "../lib/primary-
 import { authorizationService } from "../services/authorization.js";
 import { logPrimaryAgentHandover } from "../services/primary-agent-handover-activity.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { wakeStartedHandovers } from "../services/headless-task-workflows.js";
 import {
   addChannelMember,
   dispatchManagedChannelPoolBestEffort,
@@ -415,6 +416,7 @@ export function headlessChannelsSchemasRoutes(
         primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
           assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
         });
+      if (result.created) await wakeStartedHandovers(db, heartbeat, actor, [result.issue.id]);
       if (
         result.created &&
         result.issue.status === "todo" &&
@@ -554,6 +556,7 @@ export function headlessChannelsSchemasRoutes(
         },
       );
       if (!result.idempotentReplay) {
+        await wakeStartedHandovers(db, heartbeat, actor, result.tasks.map((t) => t.issue.id));
         const channelIds = Array.from(
           new Set(
             result.tasks
@@ -1115,6 +1118,7 @@ export function headlessChannelsSchemasRoutes(
       const publications: ActivityPublication[] = [];
       const committedEvents: BoardEventView[] = [];
 
+      let startedHandover = false;
       const updatedView = await db.transaction(async (tx) => {
         const [locked] = await tx
           .select()
@@ -1140,6 +1144,7 @@ export function headlessChannelsSchemasRoutes(
           throw forbidden("Accept or withdraw the hand-over before changing this task.");
         }
         if (hold?.status) nextStatus = hold.status;
+        startedHandover = Boolean(hold && !hold.status);
         Object.assign(updates, hold?.issueFields);
         if ((statusChanging || assigneeChanging) && locked.claimTokenHash !== null) {
           const claimToken = extractClaimToken(
@@ -1349,6 +1354,7 @@ export function headlessChannelsSchemasRoutes(
       for (const evt of committedEvents) {
         publishCommittedBoardEvent(evt);
       }
+      if (startedHandover) await wakeStartedHandovers(db, heartbeat, actor, [updatedView.id]);
       if (nextStatus === "done") {
         await dispatchManagedChannelPoolsForCompletedIssueBestEffort(
           db,

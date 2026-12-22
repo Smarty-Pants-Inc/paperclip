@@ -1,4 +1,4 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assignmentLabels, isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
 import { authorizationService } from "./authorization.js";
@@ -123,6 +123,25 @@ async function wakeAssignedAgent(
     .catch(() => {
       // Best-effort wakeup; assignment is already durably committed
     });
+}
+
+/**
+ * Fork: batch tasks, channel posts and headless edits wake no assignee by themselves. A task they gave to another
+ * person's main agent starts at once, so wake it, once, after the commit. A waiting one is left to its owner.
+ */
+export async function wakeStartedHandovers(
+  db: Db,
+  heartbeat: ReturnType<typeof heartbeatService> | undefined,
+  actor: HeadlessActorContext,
+  issueIds: string[],
+): Promise<void> {
+  if (!issueIds.length || !actor.agentId) return;
+  const rows = await db.select().from(issues).where(and(eq(issues.companyId, actor.companyId), inArray(issues.id, issueIds),
+    eq(issues.handedOverByAgentId, actor.agentId), inArray(issues.status, ["todo", "in_progress"])));
+  for (const row of rows) {
+    if (!row.assigneeAgentId || isWaitingPrimaryAgentHandover(row)) continue;
+    await wakeAssignedAgent(heartbeat, { issueId: row.id, assigneeAgentId: row.assigneeAgentId, reason: "issue_assigned", actor });
+  }
 }
 
 export async function assignTask(
