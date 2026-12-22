@@ -42,6 +42,20 @@ export function skillsScanProjectsChangeTargetKey() {
   return "skills:scan-projects";
 }
 
+/** Whether `key` names a change this gate guards: every key above, and every old name (legacyTargetKeysFor). */
+function isChangeConsentTargetKey(key: string) {
+  return agentConfigurationChangeTargetId(key) !== null
+    || key === skillsScanProjectsChangeTargetKey()
+    || ["skill:", "skill-slug:", "skill-import:", "reflection-coach:"].some((prefix) => key.startsWith(prefix));
+}
+
+/** A card that asks a person to consent to such a change: the kind and the target that `assertConsented` reads. */
+export function isChangeConsentCard(card: { kind: string; payload?: unknown }) {
+  if (card.kind !== "request_confirmation") return false;
+  const target = (card.payload as { target?: { type?: unknown; key?: unknown } | null } | null | undefined)?.target;
+  return target?.type === "custom" && typeof target.key === "string" && isChangeConsentTargetKey(target.key);
+}
+
 export function touchesAgentProfileChangeConsentFields(patchData: Record<string, unknown>) {
   return AGENT_PROFILE_CHANGE_CONSENT_FIELDS.some((key) =>
     Object.prototype.hasOwnProperty.call(patchData, key),

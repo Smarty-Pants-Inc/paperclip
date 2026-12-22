@@ -1278,6 +1278,102 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     }
   }, 90_000);
 
+  /** The payload of a card that asks P to agree to a change of what `key` names, with the change shown. */
+  const consentTo = (key: string) => ({ ...CONFIRMATION, prompt: "Make this change?", acceptLabel: "Make it", rejectLabel: "Keep it",
+    target: { type: "custom", key, label: "The change" }, detailsMarkdown: "```diff\n-title: Worker\n+title: Lead worker\n```" });
+
+  it("A28: a card that asks P to consent to a change of another agent stays P's: SP's accept and reject are refused; P accepts it and the change is made once", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    // X may only suggest changes to another agent: a change needs an accepted card that shows it (the consent gate).
+    await ctx.db.insert(principalPermissionGrants).values({ companyId: w.companyId, principalType: "agent",
+      principalId: w.X, permissionKey: "agents:suggest-changes", scope: null });
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const forms: Record<string, () => ReturnType<typeof card>> = {
+      addressed: () => card(w, { payload: consentTo(`agent:${w.W}:profile`) }),
+      // Not addressed, on a task P made: P's by the fresh audience (`instigator`).
+      unaddressed: async () => card(w, { payload: consentTo(`agent:${w.W}:instructions`), addresseeUserId: null,
+        issueId: await task(w, { createdByAgentId: null, createdByUserId: w.P }) }),
+      "old key name": () => card(w, { payload: consentTo(`reflection-coach:agent-description:${w.W}`) }),
+    };
+    const outcomes: unknown[][] = [];
+    let refused: Awaited<ReturnType<typeof card>> | null = null;
+    for (const [form, make] of Object.entries(forms)) {
+      for (const verb of ["accept", "reject"]) {
+        const row = await make();
+        const res = await request(sp.http).post(`/api/issues/${row.issueId}/interactions/${row.id}/${verb}`).send({});
+        outcomes.push([form, verb, res.status, codeOf(res), await status(row.id)]);
+        refused ??= row;
+      }
+    }
+    expect(outcomes).toEqual(Object.keys(forms).flatMap(form => ["accept", "reject"].map(verb =>
+      [form, verb, 403, "change_consent_his_own", "pending"])));
+    // X's change in a later run of its own: refused while the card waits, made once after P accepts the same card himself.
+    const retitle = async (title: string) => {
+      const runId = randomUUID();
+      await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId: w.X, status: "running",
+        invocationSource: "assignment", issueId: w.work, startedAt: new Date(), contextSnapshot: { issueId: w.work } });
+      return request(app({ type: "agent", source: "agent_jwt", companyId: w.companyId, agentId: w.X, runId }))
+        .patch(`/api/agents/${w.W}`).send({ title });
+    };
+    expect((await retitle("Lead worker")).status).toBe(403);
+    const byP = await acceptCard(app(w.asP), refused!);
+    expect(byP.status, byP.text).toBe(200);
+    expect(byP.body).toMatchObject({ status: "accepted", resolvedByUserId: w.P, resolvedForUserId: null });
+    const changed = await retitle("Lead worker");
+    expect(changed.status, changed.text).toBe(200);
+    expect(changed.body.title).toBe("Lead worker");
+    expect((await retitle("Lead worker again")).status).toBe(403);
+  }, 90_000);
+
+  it("A28k: every key the consent gate knows is refused to SP, old names too; an ordinary confirmation is not", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const id = randomUUID();
+    const keys = [`agent:${id}:instructions`, `agent:${id}:profile`, `skill:${id}`, "skill-slug:launch-notes",
+      "skill-import:https://example.test/skills/launch-notes", "skills:scan-projects",
+      `reflection-coach:agent-instructions:${id}`, `reflection-coach:agent-description:${id}`,
+      `reflection-coach:company-skill:${id}`, "reflection-coach:company-skill-slug:launch-notes",
+      "reflection-coach:company-skill-import:launch-notes", "reflection-coach:company-skill-catalog:launch-notes",
+      "reflection-coach:company-skills:scan-projects"];
+    const outcomes: unknown[][] = [];
+    for (const key of keys) {
+      const row = await card(w, { payload: consentTo(key) });
+      const res = await acceptCard(sp.http, row);
+      outcomes.push([key, res.status, codeOf(res), await status(row.id)]);
+    }
+    expect(outcomes).toEqual(keys.map(key => [key, 403, "change_consent_his_own", "pending"]));
+    // Ordinary confirmations: one with no target, and one whose own target is not a change the gate guards.
+    for (const payload of [CONFIRMATION, consentTo("launch-note:draft-2")]) {
+      const row = await card(w, { payload });
+      const res = await acceptCard(sp.http, row);
+      expect(res.status, res.text).toBe(200);
+      expect(res.body).toMatchObject({ status: "accepted", resolvedByAgentId: w.SP, resolvedForUserId: w.P });
+    }
+  }, 90_000);
+
+  it("A28r: P's own reply in the chat, recorded by the relay on SP's card, is still P's consent: the change is made once", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    await ctx.db.insert(principalPermissionGrants).values({ companyId: w.companyId, principalType: "agent",
+      principalId: w.SP, permissionKey: "agents:suggest-changes", scope: null });
+    const earlier = await runFrom(w, w.SP, w.P, w.pChat);
+    const own = await card(w, { issueId: w.pChat, createdByAgentId: w.SP, sourceRunId: earlier.runId,
+      payload: consentTo(`agent:${w.W}:profile`) });
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    await ctx.db.update(issues).set({ executionRunId: sp.runId }).where(eq(issues.id, w.pChat));
+    const [reply] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: w.pChat,
+      authorUserId: w.P, authorType: "user", body: "Yes, make the change." }).returning();
+    const relayed = await request(sp.http).post(`/api/issues/${w.pChat}/interactions/${own.id}/resolve-from-comment`)
+      .send({ commentId: reply!.id, decision: "accept" });
+    expect(relayed.status, relayed.text).toBe(200);
+    const change = () => request(sp.http).patch(`/api/agents/${w.W}`).send({ title: "Lead worker" });
+    const changed = await change();
+    expect(changed.status, changed.text).toBe(200);
+    expect((await change()).status).toBe(403);
+  }, 60_000);
+
   it("the switch: only P signed in sets it, it writes and touches no grant, and agents cannot set it", async () => {
     const w = await world();
     const sp = await runFrom(w, w.SP, w.P, w.pChat);

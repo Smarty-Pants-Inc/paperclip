@@ -19,6 +19,7 @@ import {
 import { approvalSubmittedByAgentId } from "../lib/approval-records.js";
 import { resolveAttentionCardAudience } from "./attention-receipts.js";
 import { canActorReadApproval, issueReadSqlCondition, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
+import { isChangeConsentCard } from "./change-consent-gate.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { connectedAppQuestionLink } from "./connected-app-questions.js";
 import { issueApprovalService } from "./issue-approvals.js";
@@ -52,6 +53,8 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * - none of P's primary agents raised the card, requested the approval or submitted it (read in the card's
  *   company: a card's creator is an agent of that company, and so is P's primary agent there);
  * - the card is not marked `own_click_required`;
+ * - the card does not ask P to consent to a change of another agent or of a skill (change-consent-gate.ts): the consent
+ *   is P's own, and an older server's gate would count the agent's acceptance as P's;
  * - an approval is linked to a task, as the approval's own wake finds it;
  * - a company cap of `human_only` for that kind of card, or a quality review, keeps the card on-card (as the relay).
  *
@@ -118,6 +121,7 @@ export type OwnerPrimaryAgentRefusalCode =
   | "approval_requester_excluded"
   | "card_raised_by_owner_agent"
   | "own_click_required"
+  | "change_consent_his_own"
   | "app_question_his_own"
   | "approval_without_linked_task";
 
@@ -180,6 +184,8 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
   card_raised_by_owner_agent:
     "This agent or another primary agent of this person raised this card, so it waits for the person's own answer: they answer it on the card, or tell the agent that raised it in its own chat so it can record their reply.",
   own_click_required: "The asker marked this card for the person's own click; no agent can answer it for them.",
+  change_consent_his_own:
+    "This card asks the person to consent to a change of another agent or of a skill. Only the person answers it, on the card.",
   app_question_his_own:
     "A connected app asked this question, and its answer goes back to the app as the person's own. Only the person answers it, on the card.",
   approval_without_linked_task:
@@ -401,6 +407,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
       return refused("card_raised_by_owner_agent", baseDetails);
     }
     if (interaction.ownClickRequired) return refused("own_click_required", baseDetails);
+    if (isChangeConsentCard(interaction)) return refused("change_consent_his_own", baseDetails);
     // The relay's own limits: a company cap of human_only for this kind, or a quality review, stays on-card.
     const payload = readObject(interaction.payload);
     if (payload.qualityReview || await companyCapRequiresHuman(db, companyId, interaction.kind)) return NOT_APPLICABLE;
