@@ -44,7 +44,8 @@ import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
+import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemSignInWait } from "./native-runtime/native-terminal-hold.js";
+import { transferRetryAt } from "./native-runtime/transfer-retry-at.fork.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
@@ -787,7 +788,7 @@ const blocksExecution = (hold: typeof issueRecoveryActions.$inferSelect) =>
 function isOwnedReconciliationHold(hold: typeof issueRecoveryActions.$inferSelect, run: { error?: string | null }) {
   if (hold.kind === "stranded_assigned_issue") return false;
   const interruption = hold.kind === "active_run_watchdog" && ((RESTART_CLASS_FAILURE_CODES as readonly string[]).includes(hold.cause)
-    || isSystemHeldProviderCrash(hold)
+    || isSystemHeldProviderCrash(hold) || systemSignInWait(hold)
     // An older release held this controller launch gap as a pack incompatibility.
     || isLegacyLaunchUnpreparedFailure(hold.cause, run));
   if ((!(EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(hold.cause) && !interruption) || !blocksExecution(hold)) return false;
@@ -1203,6 +1204,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
     : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
   if (review && delivery !== "saved_input") return { kind: "not_applicable", reason: "review_already_delivered" };
+  // Fork: no third start in the same run and no automatic replacement.
+  // Revalidate the completed stop, undelivered attach and current writer
+  // before changing the workspace epoch or recording the continuation.
+  const signIn = run.errorCode === "runner_ingress_startup_failed" && coordinator?.failureDetail?.piSignInWait;
+  const signInWriter = signIn && owned.some(systemSignInWait)
+    ? await preTurnRetrySession(tx, { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, true) : null;
+  if (signIn && !signInWriter) return pending("sign_in_stop_pending", recheck)
+    ?? { kind: "person_owned", reason: "execution_reconciliation_required" };
+  if (signIn) {
+    const retryAt = transferRetryAt({ failedAt: run.finishedAt, runId: run.id, attempt: consecutive + 1 });
+    if (retryAt > now) return { kind: "backoff", retryAt };
+  }
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
@@ -1243,7 +1256,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: an undelivered attach left the saved workspace untouched. Settle the
   // exact stopped lease under the writer lock before fencing an unverified epoch.
   const retired = !review && !workspaceBindingInvalidated && remoteReference.success && remoteReference.data.state === "prepared" &&
-    (run.errorCode === "native_continuation_requires_reconciliation" ||
+    (run.errorCode === "native_continuation_requires_reconciliation" || !!signInWriter ||
       (run.errorCode === "native_session_interrupted" && run.contextSnapshot?.preTurnRetrySession != null)) && !unverified.length &&
     await tx.transaction(async savepoint => (await import("./remote-workspace-unchanged-release.js")).releaseUnchangedRemoteWorkspaceWriterById(
       savepoint, { companyId, runId: run.id, workspaceId: remoteReference.data.workspaceId, retiredAttachmentOnly: true }));
@@ -1270,7 +1283,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const handover = run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT;
   const untouched = !providerCrash && (stage || handover) && run.runtimeMode === "native" && run.contextSnapshot?.forceFreshSession !== true
     && await readProviderAttemptOutcome(tx, { companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started";
-  const preTurnWriter = providerCrash || stage || handover ? null : await preTurnRetrySession(tx, { companyId, issueId: issue.id,
+  const preTurnWriter = providerCrash || stage || handover ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
   const restart = !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
   const sessionKept = providerCrash || untouched || preTurnWriter !== null || restart || !!acceptedPin;
@@ -1401,6 +1414,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       evidence: { runId: run.id, originalFailureCode: run.errorCode ?? null, executionReconciliation: reconciliation,
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
+  }
+  // Fork: only the successfully released, unchanged writer can return its
+  // stopped box. Do not promote a fenced, replaced or unrecovered source.
+  if (signInWriter && retired && retired.authority.location && retired.authority.snapshotId) {
+    const { settleRecoveredWorkspaceRestoreHolds } = await import("./workspace-restore-hold-settlement.js");
+    await settleRecoveredWorkspaceRestoreHolds(tx, { companyId, issueId: issue.id, runId: run.id, actionId: primaryId },
+      { ...retired.authority.location, snapshotId: retired.authority.snapshotId });
   }
   const settleCoordinator = Boolean(
     coordinator && !coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase),

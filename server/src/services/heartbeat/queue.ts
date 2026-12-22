@@ -7352,6 +7352,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (opts.taskRetryRequestId && taskRetryActorId && personRetryQuestionSource && !owedBySource && !failedChatRetry) {
             const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
               eq(heartbeatRuns.id, personRetryQuestionSource.sourceRunId), eq(heartbeatRuns.agentId, agentId)));
+            // Fork: the Retry after an undelivered opening carries its own
+            // author's words as wake input, not just as historical context.
+            // Reuse the restart author, deletion and delivery checks below.
+            if (source && !personRetryQuestionSource.automatic && enrichedContextSnapshot.preTurnRetrySession &&
+                source.id === failedSource && source.responsibleUserId === taskRetryActorId) {
+              const opening = parseObject(source.contextSnapshot);
+              restartCommentIds = [...new Set([...extractWakeCommentIds(opening), ...queuedCommentIdsFromRunContext(opening)])];
+            }
             const carried = source
               ? await undeliveredPreProviderInput(tx as unknown as Db, { run: source, issueId: issue.id, author: taskRetryActorId }) : {};
             if (carriesInput(carried)) {

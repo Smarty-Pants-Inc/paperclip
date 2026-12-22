@@ -1,14 +1,22 @@
 // Fork: a file transfer the sandbox provider refuses before a turn never costs the conversation, and a person's
 // message reaches the model once. Real queue, worker, PostgreSQL, executor and Runner. The provider is a stand-in at
 // its plug-in's RPC edge: it refuses exactly the named transfer, in the plug-in's own words, which carry no status.
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
+import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
+import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
-import { FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
 import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 const WORDS = "Check April too.";
@@ -54,11 +62,14 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const last = (await t.runs()).at(-1)!;
     // A pass can observe a save still running and set the next check relative
     // to its supplied clock. Advance to that deadline, not the previous pass.
+    const signIn = last.errorCode === "runner_ingress_startup_failed";
     const checks = (await t.holds()).map(h => {
       const check = h.evidence.freshContinuationCheck as { nextCheckAt?: number; firstPendingAt?: number } | undefined;
-      return Math.max(check?.nextCheckAt ?? 0, (check?.firstPendingAt ?? 0) + FRESH_CONTINUATION_SAVED_WORK_BOUND_MS);
+      // An idle restore reaches the progress bound before the board deadline.
+      const bound = signIn ? FRESH_CONTINUATION_PROGRESS_BOUND_MS : FRESH_CONTINUATION_SAVED_WORK_BOUND_MS;
+      return Math.max(check?.nextCheckAt ?? 0, (check?.firstPendingAt ?? 0) + bound);
     });
-    const later = new Date(Math.max(Date.now() + 60 * 60_000, ...checks) + 1);
+    const later = new Date(Math.max(Date.now() + (signIn ? 2 : 60) * 60_000, ...checks) + 1);
     await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
       .where(sql`${nativeRunFinalizations.runId} = ${last.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
@@ -156,10 +167,17 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     let calls = 0;
     t.provider.resume = () => { calls++; return mode; };
     await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60 * 60_000));
-    await t.drain();
+    const runs = await t.drain();
     expect(calls).toBeGreaterThan(0);
     expect([...t.boxes.keys()]).toEqual([box]);
     expect(await t.heard(WORDS)).toBe(0);
+    // A refused resume can leave a scheduled retry. Close the task and
+    // stop its retry before another case advances this database's clock.
+    await t.db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, t.issueId));
+    for (const retry of runs.filter(run => run.status === "scheduled_retry")) {
+      await t.heartbeat.cancelRun(retry.id, "Stopped", { expectedStatus: "scheduled_retry" });
+    }
+    expect((await t.runs()).some(run => run.status === "scheduled_retry")).toBe(false);
   }, 120_000);
 
   boxIt.each([
@@ -219,7 +237,69 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(dialled).toBeGreaterThan(0);
     expect(await t.heard(WORDS), "no turn began").toBe(0);
     t.provider.answers = () => true;
+    expect((await t.holds()).find(h => h.cause === last.errorCode)).toMatchObject({ status: "active", ownerType: "system",
+      evidence: { piSignInWait: "await_remote_stop" } });
+    const { preTurnFailure } = await import("./pre-turn-session.js");
+    const binding = { companyId: t.companyId, issueId: t.issueId, runId: last.id };
+    expect(await preTurnFailure(t.db, binding)).toHaveProperty("retiredLeases");
+    const workspaceId = (last.runnerProfileJson!.remoteWorkspace as { workspaceId: string }).workspaceId;
+    for (const changed of ["files", "lease", "stop", "other task"]) {
+      const rollback = new Error(changed);
+      await expect(t.db.transaction(async tx => {
+        if (changed === "files") {
+          await tx.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata},
+            '{remoteWorkspaceUnchangedBaseline,snapshotId}', to_jsonb(${randomUUID()}::text))` }).where(eq(executionWorkspaces.id, workspaceId));
+        } else if (changed === "stop") {
+          await tx.update(heartbeatRuns).set({ resultJson: { cancelledByActorType: "user" } }).where(eq(heartbeatRuns.id, binding.runId));
+        } else if (changed === "lease") {
+          await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
+            .where(eq(environmentLeases.heartbeatRunId, binding.runId));
+        } else {
+          const [other] = await tx.insert(issues).values({ companyId: t.companyId, title: "A different ledger" }).returning();
+          await tx.update(environmentLeases).set({ issueId: other!.id }).where(eq(environmentLeases.heartbeatRunId, binding.runId));
+        }
+        if (changed !== "files") expect(await preTurnFailure(tx, binding)).toBeNull();
+        expect(await releaseUnchangedRemoteWorkspaceWriterById(tx, { ...binding, workspaceId, retiredAttachmentOnly: true })).toBeNull();
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
+    // Exercise the archive reader on copies. Neither the stopped Runner nor
+    // its predecessor may move when the live half has conflicting evidence.
+    const [box] = t.boxes.keys();
+    let checked = 0;
+    t.provider.beforeArchive = async (source, archive, root) => {
+      const original = await readFile(source, "utf8"), previous = await readFile(archive, "utf8");
+      const priorIdentity = inspectDurablePrpCheckpointHeader(await loadNativeRunnerCheckpointHeader(t.db,
+        { ...binding, runId: first.id }) ?? "")!;
+      const archiveKey = basename(dirname(archive)).slice("epoch-".length);
+      expect(createHash("sha256").update(JSON.stringify(priorIdentity)).digest("hex").slice(0, 24)).toBe(archiveKey);
+      const next = (await t.runs()).at(-1)!;
+      const execution = parseNativeExecutionInput(next.runnerProfileJson!.nativeExecutionInput);
+      for (const mutation of [{ lastControllerCommandSeq: 1 }, { normalizedSessionId: randomUUID() },
+        { environmentLeaseId: randomUUID() }, { lifecycle: "running" }]) {
+        const dir = join(root, randomUUID()), sourcePath = join(dir, "runner-state.json");
+        const archivedStatePath = join(dir, "authority-epochs", `epoch-${archiveKey}`, "runner-state.json");
+        await mkdir(dirname(archivedStatePath), { recursive: true });
+        const conflicting = JSON.stringify({ ...JSON.parse(original), ...mutation });
+        await writeFile(sourcePath, conflicting);
+        await writeFile(archivedStatePath, previous);
+        const decision = resolveRunnerAuthorityCollision({ sourcePath, archivedStatePath, archiveKey, priorIdentity,
+          current: { db: t.db, execution }, runner: { async execute({ command, args, timeoutMs }) {
+            const p = spawnSync(command, args ?? [], { encoding: "utf8", timeout: timeoutMs });
+            if (p.error) throw p.error;
+            return { exitCode: p.status, signal: p.signal, timedOut: false, stdout: p.stdout, stderr: p.stderr, pid: p.pid, startedAt: null };
+          } } });
+        if (mutation.lifecycle === "running") await expect(decision).rejects.toThrow("runner_remote_authority_archive_failed");
+        else expect(await decision).toBeNull();
+        expect(await readFile(sourcePath, "utf8")).toBe(conflicting);
+        expect(await readFile(archivedStatePath, "utf8")).toBe(previous);
+        checked++;
+      }
+    };
     for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass();
+    expect(checked).toBe(4);
+    expect([...t.boxes.keys()]).toEqual([box]);
+    expect(await t.runs()).toHaveLength(3);
     await expectSameConversation(first);
   }, 300_000);
 });

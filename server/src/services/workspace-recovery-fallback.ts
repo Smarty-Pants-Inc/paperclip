@@ -176,7 +176,7 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
   // Fork: do not quarantine or abandon a stopped, undelivered attachment
   // ahead of its own interruption hold. Its continuation rechecks the
   // journal, pointer and unchanged files together under the task lock.
-  if (run.status === "failed" && (run.errorCode === "native_continuation_requires_reconciliation" ||
+  if (run.status === "failed" && (run.errorCode === "native_continuation_requires_reconciliation" || run.errorCode === "runner_ingress_startup_failed" ||
       (run.errorCode === "native_session_interrupted" && run.contextSnapshot?.preTurnRetrySession != null))) {
     const [sibling] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, action.id), interruptionOwnsRetiredAttach()));

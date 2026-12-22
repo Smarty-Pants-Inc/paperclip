@@ -84,7 +84,7 @@ export {
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
   NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
-  runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition,
+  runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition, systemSignInWait, SIGN_IN_HANDOFF,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
@@ -910,7 +910,7 @@ function supersedingNativeWorkspaceHold(db: Db, input: {
   ));
 }
 
-export function unresolvedExecutionDispositions(db: Db, limit: number) {
+export function unresolvedExecutionDispositions(db: Db, limit: number, now = new Date()) {
   return db
     .select({ action: issueRecoveryActions })
     .from(issueRecoveryActions)
@@ -954,7 +954,7 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
         sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
         // A fresh continuation that backed off is checked again when due.
-        freshContinuationCheckDue(new Date()),
+        freshContinuationCheckDue(now),
         or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), and(
           eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativePhase, "terminal_failure"),
           eq(nativeRunFinalizations.phase, "terminal_failure"), isNull(nativeRunFinalizations.nextAttemptAt),
@@ -1038,7 +1038,8 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
         // A crash left the task in progress. Block only if the original task decision still stands.
         return handOffProviderCrash(tx as unknown as Db, action, "recovery_time_bound", now);
       }
-      await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now }).where(eq(issueRecoveryActions.id, id));
+      await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
+        ...(systemSignInWait(action) ? { nextAction: SIGN_IN_HANDOFF } : {}) }).where(eq(issueRecoveryActions.id, id));
       await notifyIssueGraphRecovery(tx, { companyId, issueId: sourceIssueId });
       await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_time_bound");
     });
@@ -1174,7 +1175,7 @@ export async function settleUnrecoverableExecutions(
   await handOffAgedNativeTerminalHolds(db, now);
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
-  const candidates = await unresolvedExecutionDispositions(db, 25);
+  const candidates = await unresolvedExecutionDispositions(db, 25, now);
   for (const { action: candidate } of candidates) {
     const runId = candidate.evidence.runId;
     if (typeof runId !== "string") continue;

@@ -94,6 +94,25 @@ export async function preTurnFailure(db: Reader, input: Source, purpose: "resume
   if (purpose === "publish" && row.detail?.beforeFirstTurn === true && row.detail.providerEventsExist === false &&
       (beforeRegistration || await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
         runnerInstanceId: row.runnerInstanceId }, "attach"))) return row;
+  // Fork: authentication failed against this run's own undelivered
+  // attachment. A local Runner must have exited; an unresolved remote
+  // shutdown cannot use this route until every box confirms its stop.
+  if (row.errorCode === "runner_ingress_startup_failed" && row.detail?.piSignInWait) {
+    if (row.phase !== "terminal_failure" || row.decisionId || row.detail.providerEventsExist !== false ||
+        !row.journal || checkpoint.cursor != null || record(checkpoint.identity).runId !== row.id ||
+        !await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
+          runnerInstanceId: row.runnerInstanceId }, "attach")) return null;
+    const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
+    if (!saved || saved.lastRunId === row.id || saved.sessionId !== row.sessionId ||
+        !saved.providerSessionId || saved.providerSessionId !== checkpoint.providerSessionId || saved.threadId !== checkpoint.sessionId ||
+        (row.inherited && saved.lastRunId !== row.inherited)) return null;
+    if (row.detail.piSignInWait === "process_exit") return row;
+    if (row.detail.piSignInWait !== "await_remote_stop") return null;
+    const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, row.companyId),
+      eq(environmentLeases.heartbeatRunId, row.id)));
+    if (!leases.length || !leases.every(lease => lease.issueId === row.issueId && hasRemoteTerminationReceipt(lease))) return null;
+    return { ...row, retiredLeases: leases.map(l => ({ id: l.id, providerLeaseId: l.providerLeaseId })) };
+  }
   // Fork: a retired follower can own a journal even though its Runner never
   // received the attach. Neither missing turn events nor a closed lease alone
   // proves this. Do not use the refused controller directory as a checkpoint.

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { requestTaskRetry } from "../task-retry.js";
 import { settleUnrecoverableExecutions, deliverReconciledExecutions } from "../execution-recovery-resolution.js";
+import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "./native-terminal-hold.js";
 import { issueService } from "../issues.js";
 import { once } from "node:events";
 import { createServer } from "node:net";
@@ -102,17 +103,18 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
       };
     } };
   });
-  realProcessIt.each(["one failure", "two failures", "automatic follow-up", "next message", "person stops", "marker gone",
+  realProcessIt.each(["one failure", "two failures", "automatic follow-up", "Retry after handoff", "next message", "person stops", "marker gone",
     "other run", "other session", "new generation", "restore committed", "second endpoint unavailable"])("the original session survives: %s", async fault => {
     starts = 0;
     failedLaunches.length = 0;
-    failures = ["two failures", "automatic follow-up", "next message"].includes(fault) ? 2 : 1;
+    const message = fault === "automatic follow-up" || fault === "Retry after handoff";
+    failures = message || fault === "two failures" || fault === "next message" ? 2 : 1;
     stop = fault === "person stops";
     marker = ["marker gone", "other run", "other session", "new generation", "restore committed"].includes(fault) ? fault : "";
     const changed = !!marker && marker !== "restore committed";
     lostEndpoint = fault === "second endpoint unavailable";
     stopped = undefined;
-    const t = await task("ingress");
+    const t = await task("ingress", message ? "opening" : undefined);
     await stopped;
     const [f] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, t.crashed.id));
     const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, t.crashed.id));
@@ -167,6 +169,13 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
           contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment.id, source: "issue.comment",
             wakeReason: "issue_commented" } });
       } else {
+        if (fault === "Retry after handoff") {
+          const [waiting] = await t.holds();
+          await settleUnrecoverableExecutions(t.db, new Date(waiting!.createdAt.getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS + 1));
+          expect(await t.holds()).toMatchObject([{ status: "active", ownerType: "board" }]);
+          expect((await t.cards()).length).toBeGreaterThan(0);
+          expect(await t.runs()).toHaveLength(2);
+        }
         const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
           actorSource: "local_implicit", observedRunId: t.crashed.id, idempotencyKey: randomUUID() });
         expect(retry.accepted).toBe(true);
@@ -179,6 +188,7 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
       expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
       expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
       expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
+      if (message) expect(await readFile(join(t.root, "deliveries"), "utf8")).toBe("0\n1\n");
       return;
     }
     expect(calls).toEqual(["thread/start:-", t.resume]);
