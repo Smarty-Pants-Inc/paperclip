@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
@@ -65,7 +66,7 @@ export async function providerInputRedactor(db: Db, input: {
  * Fork: what each text of one start became. A start masks the same long history at every step (the wake, the context,
  * each save, each prompt it builds), and each time costs the length of the history times the number of values. The table
  * keeps the work of the first time. It is memory of ONE start of ONE run: keepMaskedTexts opens it on that start's own
- * ProviderExcerpts, dropMaskedTexts ends it, and nothing of it is saved or logged.
+ * ProviderExcerpts, endMaskedTexts ends it, and nothing of its content is saved or logged.
  * - `set` is a digest over the run and the exact set of values. Any other set empties the table: no result outlives a
  *   change of the values, which are read from the database for every masker as before.
  * - The key is the whole original text. A text at an identifier's or a protocol key's place never comes here
@@ -76,8 +77,12 @@ type MaskedTexts = { set: string | null; texts: Map<string, string>; bytes: numb
 const maskedTexts = new WeakMap<ProviderExcerpts, MaskedTexts>();
 export const MASKED_TEXTS_MAX_BYTES = 64 * 1024 * 1024;
 
+/** How much masking one start did, for its one log line. Numbers only: never a text, a value or a part of one. */
+const maskingWork = new WeakMap<ProviderExcerpts, { passes: number; values: number; ms: number }>();
+
 export function keepMaskedTexts(start: ProviderExcerpts, maxBytes = MASKED_TEXTS_MAX_BYTES) {
   dropMaskedTexts(start);
+  maskingWork.set(start, { passes: 0, values: 0, ms: 0 });
   maskedTexts.set(start, { set: null, texts: new Map(), bytes: 0, maxBytes });
 }
 
@@ -86,6 +91,21 @@ export function dropMaskedTexts(start: ProviderExcerpts) {
   const table = maskedTexts.get(start);
   maskedTexts.delete(start);
   try { table?.texts.clear(); } catch { /* It is out of reach already. */ }
+}
+
+/**
+ * Ends the table of a run's start and logs what the start's masking cost: how many texts the table held at the end and
+ * their size in memory, how many inputs were masked against how many values, and the time spent on it. The read of the
+ * values from the database is not in that time. A second call for the same start, or a start that masked nothing, logs
+ * nothing.
+ */
+export function endMaskedTexts(start: ProviderExcerpts, runId: string) {
+  const work = maskingWork.get(start), table = maskedTexts.get(start);
+  const entries = table?.texts.size ?? 0, bytes = table?.bytes ?? 0;
+  maskingWork.delete(start);
+  dropMaskedTexts(start);
+  if (!work?.passes) return;
+  logger.info({ runId, entries, bytes, passes: work.passes, values: work.values, maskingMs: Math.round(work.ms) }, "masked the texts of a run's start");
 }
 
 /** The masker for one read of the values. `scope` names the run they were read for. */
@@ -121,7 +141,13 @@ export function providerTextMasker(values: string[], input: { scope: readonly (s
     }
     return masked;
   };
-  return Object.assign(<T>(value: T): T => maskProviderText(value, values, maskText, start), { values });
+  return Object.assign(<T>(value: T): T => {
+    const work = start && maskingWork.get(start);
+    if (!work) return maskProviderText(value, values, maskText, start);
+    const began = performance.now();
+    try { return maskProviderText(value, values, maskText, start); }
+    finally { work.passes += 1; work.values = values.length; work.ms += performance.now() - began; }
+  }, { values });
 }
 
 type SourceRange = { start: number; end: number };

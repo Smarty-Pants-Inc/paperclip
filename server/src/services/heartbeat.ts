@@ -611,7 +611,7 @@ import {
 
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
-import { dropMaskedTexts, keepMaskedTexts, maskProviderInputAfterEnvironment, type ProviderExcerpts } from "./provider-input-redaction.js";
+import { endMaskedTexts, keepMaskedTexts, maskProviderInputAfterEnvironment, type ProviderExcerpts } from "./provider-input-redaction.js";
 import { preparedContextSnapshot, withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
@@ -4564,7 +4564,7 @@ export function heartbeatService(
           },
         });
         // Every prompt and save of this start is made.
-        dropMaskedTexts(startExcerpts);
+        endMaskedTexts(startExcerpts, run.id);
         if (!runtimeSelection.selected) return;
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
@@ -5170,7 +5170,7 @@ export function heartbeatService(
             logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
       }
     } finally {
-      dropMaskedTexts(startExcerpts);
+      endMaskedTexts(startExcerpts, run.id);
       let legacyCleanupSettled = false;
       let cleanupCompleted = false;
       let retirementCleanupFailed = false;

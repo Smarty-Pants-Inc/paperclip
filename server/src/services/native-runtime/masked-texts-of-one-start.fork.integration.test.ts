@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { issueComments } from "@paperclipai/db";
 import { longTaskConversation } from "../../__tests__/helpers/long-task-conversation.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { logger } from "../../middleware/logger.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 
 // Fork suite. A start masks its task's history for the wake, the context, every save and every prompt it builds. It works
@@ -68,9 +69,10 @@ describeEmbeddedPostgres("a start masks each text of its task once (fork)", () =
   realProcessIt.each(["succeeded", "failed", "cancelled"] as const)("leaves nothing in a start's table once the start is over: %s", async ending => {
     const t = await longTaskConversation(fixture, { history: 60, bytes: 900, runs: 3, actionsPerRun: 2 });
     await createRunSecretRedactionRegistry(t.db).register(t.companyId, t.earlierRuns[0]!, `pw-${randomUUID()}`);
-    const tables: Array<{ texts: Map<string, string> }> = [], held: number[] = [], set = WeakMap.prototype.set;
+    const tables: Array<{ texts: Map<string, string> }> = [], held: number[] = [], started: string[] = [], set = WeakMap.prototype.set;
     t.hooks.beforeSelection = async runId => {
       held.push(tables.at(-1)?.texts.size ?? 0);
+      started.push(runId);
       if (ending === "cancelled") await t.heartbeat.cancelRun(runId);
       if (ending === "failed") throw new Error("the start fails here");
     };
@@ -80,10 +82,18 @@ describeEmbeddedPostgres("a start masks each text of its task once (fork)", () =
       if (value && typeof value === "object" && value.texts instanceof Map && "maxBytes" in value) tables.push(value);
       return set.call(this, key, value);
     } as typeof set;
+    const info = vi.spyOn(logger, "info");
+    let lines: Array<{ runId: string; entries: number }> = [];
     try {
       await t.heartbeat.resumeQueuedRuns();
       await t.heartbeat.drainActiveRunExecutions();
-    } finally { WeakMap.prototype.set = set; }
+      lines = info.mock.calls.filter(call => call[1 as never] === "masked the texts of a run's start").map(call => call[0] as never);
+    } finally { WeakMap.prototype.set = set; info.mockRestore(); }
+    // One line for each start, however it ended. The server starts a failed one again by itself, as another run.
+    expect(lines).toEqual(started.map(runId => ({ runId, entries: expect.any(Number), bytes: expect.any(Number), passes: expect.any(Number), values: 1,
+      maskingMs: expect.any(Number) })));
+    expect(new Set(started).size).toBe(started.length);
+    expect(lines.every(line => line.entries > 60)).toBe(true);
     expect((await t.runs()).find(run => run.contextSnapshot?.wakeCommentId === comment.id)!.status).toBe(ending);
     expect(held.length).toBeGreaterThan(0);
     expect(held.every(size => size > 60), `texts held in the middle of the start: ${held}`).toBe(true);

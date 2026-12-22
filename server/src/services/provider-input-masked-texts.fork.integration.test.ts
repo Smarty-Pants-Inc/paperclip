@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { dropMaskedTexts, keepMaskedTexts, PROVIDER_INPUT_ID_HOLDS_VALUE, providerTextMasker, type ProviderExcerpts } from "./provider-input-redaction.js";
+import { describe, expect, it, vi } from "vitest";
+import { logger } from "../middleware/logger.js";
+import { dropMaskedTexts, endMaskedTexts, keepMaskedTexts, PROVIDER_INPUT_ID_HOLDS_VALUE, providerTextMasker, type ProviderExcerpts } from "./provider-input-redaction.js";
 
 // Fork suite. One start keeps what each text became (keepMaskedTexts). Every case compares a masker that uses the table
 // with one that does not, so "the same" means the same bytes as masking anew.
@@ -161,6 +162,29 @@ describe("the masked texts of one start (fork)", () => {
     dropMaskedTexts(start);
     expect(twice(() => held), "the start is over").toBe(2);
     expect(twice(mask)).toBe(2);
+  });
+
+  it("logs one line for a start: how much was masked and how long it took, and nothing of the texts or values", () => {
+    const start: ProviderExcerpts = new WeakMap(), info = vi.spyOn(logger, "info").mockImplementation(() => undefined);
+    try {
+      keepMaskedTexts(start);
+      const mask = providerTextMasker([late, value], { scope, providerExcerpts: start });
+      mask({ body: text, again: text, other: `Entry 2: ${value}` });
+      expect(() => mask({ id: `pick-${value}` })).toThrow(PROVIDER_INPUT_ID_HOLDS_VALUE);
+      endMaskedTexts(start, "run-1");
+      endMaskedTexts(start, "run-1");
+      mask(text);
+      expect(info.mock.calls).toEqual([[{ runId: "run-1", entries: 2, bytes: expect.any(Number), passes: 2, values: 2, maskingMs: expect.any(Number) },
+        "masked the texts of a run's start"]]);
+      const [line] = info.mock.calls[0] as unknown as [{ bytes: number; maskingMs: number }];
+      expect(line.bytes).toBeGreaterThan(2 * text.length);
+      expect(line.maskingMs).toBeGreaterThanOrEqual(0);
+      for (const part of [value, late, "Entry", REDACTED, "pick"]) expect(JSON.stringify(info.mock.calls)).not.toContain(part);
+      // A start without registered values masks nothing, and says nothing.
+      keepMaskedTexts(start);
+      endMaskedTexts(start, "run-2");
+      expect(info).toHaveBeenCalledTimes(1);
+    } finally { info.mockRestore(); }
   });
 
   it.each(["get", "set", "clear"] as const)("masks anew when the table's %s fails", method => {
