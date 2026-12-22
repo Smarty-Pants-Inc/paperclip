@@ -16,6 +16,7 @@ import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../e
 import { issueService } from "../issues.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { issueApprovalService } from "../issue-approvals.js";
+import { prepareIssueMonitorUpdate } from "../issue-monitors.js";
 import { wakeWaitersOfStalledIssues } from "../recovery/blocker-stall-wakeups.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
@@ -172,6 +173,14 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
       expect(await t.runs()).toHaveLength(2);
       expect(await board(t)).toHaveLength(change === "unknown" ? 1 : 0);
       expect(await t.status()).toBe(review ? "in_review" : change === "person" ? "in_progress" : "blocked");
+      // The scheduler cases share this DB and advance its clock. Retire only this
+      // case's review monitor after proving the disposition stands.
+      if (review) await t.db.transaction(async tx => {
+        const scope = and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId));
+        const [task] = await tx.select().from(issues).where(scope).for("update");
+        expect(task?.monitorNextCheckAt).toBeInstanceOf(Date);
+        await tx.update(issues).set(prepareIssueMonitorUpdate(task!, null, { type: "board", userId: t.owner })).where(scope);
+      });
     }
   }, 120_000);
 
