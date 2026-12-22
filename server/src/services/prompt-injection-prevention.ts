@@ -4,12 +4,14 @@ import { and, asc, eq, inArray, lt, sql } from "drizzle-orm";
 import { agents, budgetReservations, companies, companyPromptInjectionPrevention,
   connectionGrantMembers, connectionGrants, promptInjectionInvocations, companySecrets, heartbeatRuns,
   runIdentityContexts, issues, projects, costEvents, toolConnections, type Db } from "@paperclipai/db";
-import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, aiConnectionMetadataSchema, decisionProviderForConnection,
-  updatePromptInjectionPreventionSchema, centsToUnits, unitsToCents,
+import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, aiConnectionCatalogSlug, aiConnectionMetadataSchema,
+  promptInjectionPreventionSchema, updatePromptInjectionPreventionSchema, centsToUnits, unitsToCents, type AiConnectionMetadata,
   type PromptInjectionPreventionSettings, type UpdatePromptInjectionPrevention, type PromptInjectionModelOutcome,
   type PromptInjectionFallbackReason, type PromptInjectionTestResult, type DecisionUsage } from "@paperclipai/shared";
 import { HttpError, forbidden } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { supportsPromptInjectionChecks } from "./prompt-injection-connection.js";
+import { clearPromptInjectionPause, promptInjectionPause, promptInjectionRetryPending, recordPromptInjectionOutcome } from "./prompt-injection-pause.js";
 import { withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
@@ -51,6 +53,10 @@ function unavailableReason(error: unknown): PromptInjectionFallbackReason | null
   }
   return null;
 }
+function pauseKeyFor(companyId: string, selection: { connectionId: string | null; grantId: string | null; model: string }) {
+  return [companyId, selection.connectionId, selection.grantId, selection.model].join(":");
+}
+
 export function promptInjectionPreventionService(db: Db, options: {
   provider?: typeof runPromptInjectionProvider; budgetHooks?: BudgetServiceHooks;
 } = {}) {
@@ -69,7 +75,7 @@ export function promptInjectionPreventionService(db: Db, options: {
     if (membershipResult.status === "rejected") throw membershipResult.reason;
     if (!membershipResult.value) throw forbidden();
     if (rowsResult.status === "rejected") throw rowsResult.reason;
-    return rowsResult.value.filter(row => row.ownership === "shared" && decisionProviderForConnection(row) === "openrouter");
+    return rowsResult.value.filter(row => row.ownership === "shared" && supportsPromptInjectionChecks(row));
   }
   async function resolveModelsConnection(companyId: string, userId: string, connectionId: string) {
     const connections = aiConnectionService(db);
@@ -100,7 +106,7 @@ export function promptInjectionPreventionService(db: Db, options: {
     if (rowsResult.status === "rejected") throw rowsResult.reason;
     const candidates = rowsResult.value.filter(({ connection }) => {
       const metadata = aiConnectionMetadataSchema.safeParse(connection.config.ai);
-      return metadata.success && decisionProviderForConnection(metadata.data) === "openrouter";
+      return metadata.success && supportsPromptInjectionChecks(metadata.data);
     });
     if (candidates.length === 0) throw forbidden();
     const grantIds = candidates.map(({ grant }) => grant.id);
@@ -133,11 +139,16 @@ export function promptInjectionPreventionService(db: Db, options: {
     });
   }
   async function configure(companyId: string, userId: string, input: UpdatePromptInjectionPrevention) {
-    const data = updatePromptInjectionPreventionSchema.parse(input);
+    const data = promptInjectionPreventionSchema.parse(input);
+    // A cleared selection has no model namespace. Older clients send the last gateway ID.
+    if (!data.connectionId) data.model = PROMPT_INJECTION_DEFAULT_MODEL;
     await withAccountingTransaction(db, companyId, async (tx, publications) => {
       const [previous] = await tx.select().from(companyPromptInjectionPrevention).where(eq(companyPromptInjectionPrevention.companyId, companyId));
       const disabling = !data.enabled && previous?.connectionId === data.connectionId && previous?.grantId === data.grantId;
-      if (!disabling && data.connectionId && data.grantId) await aiConnectionService(tx).selectPromptInjectionPrevention({ companyId, userId, connectionId: data.connectionId, grantId: data.grantId });
+      const selected = !disabling && data.connectionId && data.grantId
+        ? await aiConnectionService(tx).selectPromptInjectionPrevention({ companyId, userId, connectionId: data.connectionId, grantId: data.grantId }) : null;
+      // A gateway names its own models. With the checks on, an OpenRouter ID never starts with openrouter/.
+      if (selected?.metadata.routing?.kind !== "gateway") updatePromptInjectionPreventionSchema.parse(data);
       const values = { ...data, companyId, updatedAt: new Date() };
       await tx.insert(companyPromptInjectionPrevention).values(values).onConflictDoUpdate({ target: companyPromptInjectionPrevention.companyId, set: values });
       await logActivity(tx, { companyId, actorType: "user", actorId: userId, action: "prompt_injection_prevention.configured", entityType: "company", entityId: companyId, details: data }, publications);
@@ -185,7 +196,7 @@ export function promptInjectionPreventionService(db: Db, options: {
       sponsoredBackground: context.source === "gateway" && !userId });
     return { config, connection, userId, agentId, runId, identityContextId, issueId, projectId, admissionAgent, actorType: context.actorType, actorId: context.actorId, context };
   }
-  async function settle(invocation: typeof promptInjectionInvocations.$inferSelect, outcome: PromptInjectionProviderOutcome) {
+  async function settle(invocation: typeof promptInjectionInvocations.$inferSelect, outcome: PromptInjectionProviderOutcome, dispatched?: AiConnectionMetadata) {
     await withBudgetSpan("budget.accounting.settlement", () => withOperationAccountingTransaction(db, invocation.companyId, async (tx, publications) => {
       const receipt = outcome.receipt;
       // Keep dispatch identity on the invocation even if its task or agent was
@@ -209,6 +220,19 @@ export function promptInjectionPreventionService(db: Db, options: {
         if (!existing || outcome.errorCode === "interrupted") return;
         if (current.errorCode !== "interrupted" && (existing.costStatus !== "unpriced" || receipt.costStatus === "unpriced")) return;
       }
+      const unpriced = receipt.costStatus === "unpriced";
+      // Recovery has no dispatch snapshot. Even a live gateway reply may arrive after the
+      // record disappeared: don't release an unpriced hold on a missing or unreadable route.
+      let stored: AiConnectionMetadata | undefined;
+      if (!dispatched || (unpriced && dispatched.routing?.kind === "gateway")) {
+        const [row] = await tx.select({ config: toolConnections.config }).from(toolConnections).where(and(
+          eq(toolConnections.companyId, invocation.companyId), eq(toolConnections.id, invocation.connectionId),
+          eq(toolConnections.connectionPurpose, "ai")));
+        stored = aiConnectionMetadataSchema.safeParse(row?.config?.ai).data;
+      }
+      const connection = dispatched ?? stored;
+      const biller = !connection ? "unknown" : connection.routing?.kind === "gateway"
+        ? aiConnectionCatalogSlug(connection.provider, connection.routing) : "openrouter";
       let event: { id: string };
       if (existing) {
         const receiptUsage = { inputTokens: receipt.inputTokens ?? current.inputTokens ?? 0, cachedInputTokens: 0,
@@ -235,22 +259,24 @@ export function promptInjectionPreventionService(db: Db, options: {
           }, publications);
         }
         event = existing;
-      } else event = await createCostEventInTransaction(tx, invocation.companyId, {
+      } else {
+        event = await createCostEventInTransaction(tx, invocation.companyId, {
         usageKind: "prompt_injection", responsibleUserId: invocation.responsibleUserId, ...links,
         // Run attribution lives on the invocation. Run receipt reconciliation must not ingest this independent charge.
         heartbeatRunId: null, idempotencyKey: `prompt-injection:${invocation.id}`,
-        provider: invocation.model.split("/")[0] || "openrouter", biller: "openrouter",
+        provider: biller === "openrouter" ? invocation.model.split("/")[0] || "openrouter" : biller, biller,
         billingType: "metered_api", costStatus: receipt.costStatus, model: invocation.model,
         inputTokens: receipt.inputTokens ?? 0, outputTokens: receipt.outputTokens ?? 0, costCents: receipt.costCents ?? "0",
         providerRequestId: receipt.providerRequestId, pricingProvenance: receipt.pricingProvenance, occurredAt: invocation.startedAt,
       }, publications, { actorType: invocation.actorType as "system" | "user" | "agent", actorId: invocation.actorId, agentId: links.agentId });
+      }
       const finishedAt = new Date();
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, invocation.companyId);
       await tx.update(promptInjectionInvocations).set({ status: outcome.verdict ? "succeeded" : receipt.costStatus === "unpriced" ? "unknown" : "failed",
         violation: outcome.verdict?.violation ?? null, findings: outcome.verdict?.findings ?? null, errorCode: outcome.errorCode ?? null, costEventId: event.id, providerRequestId: receipt.providerRequestId ?? current.providerRequestId,
         inputTokens: receipt.inputTokens ?? current.inputTokens, outputTokens: receipt.outputTokens ?? current.outputTokens, finishedAt, durationMs: Math.max(0, finishedAt.getTime() - invocation.startedAt.getTime()),
       }).where(and(eq(promptInjectionInvocations.companyId, invocation.companyId), eq(promptInjectionInvocations.id, invocation.id)));
-      if (receipt.costStatus !== "unpriced") await tx.update(budgetReservations).set({ state: outcome.noProviderWork ? "released" : "settled", settledAt: finishedAt }).where(and(
+      if (!unpriced || stored?.routing?.kind === "gateway") await tx.update(budgetReservations).set({ state: outcome.noProviderWork || unpriced ? "released" : "settled", settledAt: finishedAt }).where(and(
         eq(budgetReservations.companyId, invocation.companyId), eq(budgetReservations.promptInjectionInvocationId, invocation.id), eq(budgetReservations.state, "held"),
       ));
     }), { "budget.accounting.owner": "classifier" });
@@ -268,6 +294,10 @@ export function promptInjectionPreventionService(db: Db, options: {
     try { selected = await resolve(context, db, false, options.completeContext); context = selected.context; }
     catch (error) { const reason = unavailableReason(error); if (reason) return { status: "unavailable", reason }; throw error; }
     if (!promptInjectionRequestFits(prompt, selected.config.model)) return { status: "unavailable", reason: "input_too_large" };
+    // Settings samples bypass the pause. Only a passing pair on the same selection clears it.
+    const pauseKey = pauseKeyFor(context.companyId, selected.config);
+    const paused = context.source === "gateway" ? promptInjectionPause(pauseKey) : null;
+    if (paused) return { status: "unavailable", reason: paused };
     const secretId = selected.connection.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")?.secretId;
     const [credentialSnapshot] = secretId ? await db.select({ id: companySecrets.id, status: companySecrets.status, version: companySecrets.latestVersion })
       .from(companySecrets).where(and(eq(companySecrets.companyId, context.companyId), eq(companySecrets.id, secretId))) : [];
@@ -309,7 +339,12 @@ export function promptInjectionPreventionService(db: Db, options: {
       if (!currentSecret || currentSecret.status !== "active" || currentSecret.version !== credentialSnapshot.version)
         return { reason: "connection_unavailable" as const };
       const budgets = budgetServiceInTransaction(tx, publications);
-      const { block, policies, observations } = await budgets.evaluateAdmission(context.companyId, current.agentId, { projectId: current.projectId });
+      const { block, policies, observations } = await budgets.evaluateAdmission(context.companyId, current.agentId, {
+        projectId: current.projectId, serializeReservations: true,
+      });
+      // Another read may have received Retry-After while this one waited for its turn.
+      if (context.source === "gateway" && promptInjectionRetryPending(pauseKey))
+        return { reason: "provider_rate_limited" as const };
       const agent = current.admissionAgent;
       if (block || company.status !== "active" || (current.agentId && (!agent || agent.status === "paused" || agent.status === "terminated"))) return { reason: "budget_blocked" as const };
       const amount = policies.reduce((max, p) => { const n = centsToUnits(p.reservationCents); return n > max ? n : max; }, 0n);
@@ -339,8 +374,11 @@ export function promptInjectionPreventionService(db: Db, options: {
           ...providerUsageReceipt(), inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",
           pricingProvenance: { source: "unknown", evidence: "Caller cancelled before provider dispatch" },
         } }
-      : await providerCall({ credential, model: invocation.model, prompt, signal });
-    await settle(invocation, outcome);
+      : await providerCall({ credential, model: invocation.model, prompt, signal,
+        ...(selected.connection.metadata.routing?.kind === "gateway" ? { gateway: selected.connection.metadata } : {}) });
+    // A stopped caller says nothing about the connection.
+    if (!signal?.aborted) recordPromptInjectionOutcome(pauseKey, outcome, context.source);
+    await settle(invocation, outcome, selected.connection.metadata);
     signal?.throwIfAborted();
     const { inputTokens, outputTokens, costCents, costStatus } = outcome.receipt;
     const usage = { inputTokens, outputTokens, costCents, costStatus };
@@ -372,7 +410,17 @@ export function promptInjectionPreventionService(db: Db, options: {
         invocationId: result.invocationId, usage: result.usage, ...(result.status !== "classified" ? { reason: result.reason } : {}) });
       if (result.status !== "classified") break;
     }
-    return { passed: samples.length === 2 && samples.every(s => s.passed), samples };
+    const passed = samples.length === 2 && samples.every(s => s.passed);
+    if (passed) {
+      // Settings may change between samples. Clear only the selection that actually passed both.
+      const checked = await db.select({ connectionId: promptInjectionInvocations.connectionId,
+        grantId: promptInjectionInvocations.grantId, model: promptInjectionInvocations.model })
+        .from(promptInjectionInvocations).where(and(eq(promptInjectionInvocations.companyId, companyId),
+          inArray(promptInjectionInvocations.id, samples.map(sample => sample.invocationId!))));
+      const [first, second] = checked.map(row => pauseKeyFor(companyId, row));
+      if (first && first === second) clearPromptInjectionPause(first);
+    }
+    return { passed, samples };
   }
   return { settings, choices, resolveModelsConnection, configure, classify, test, recoverInterrupted, linkToolInvocation };
 }

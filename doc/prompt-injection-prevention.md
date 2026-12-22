@@ -4,13 +4,22 @@ Settings → Connections is always available. It contains Decision model, Prompt
 Injection Prevention, and (when its experiment is enabled) Fast response.
 Decision model settings are no longer duplicated in General settings.
 
-A connection manager can choose a **shared OpenRouter API-key connection**,
-optionally edit the model, enable model checks, and save. The default is
+A connection manager can choose a **shared OpenRouter API-key connection** or a
+**shared model gateway connection**, optionally edit the model, enable model
+checks, and save. A gateway connection sends each check to its own saved address
+with its own key, over Chat Completions, Responses or Messages, and offers the
+models saved on it. A Messages address works with or without its version at the
+end. Its checks go nowhere else: if the gateway is slow, full or down, built-in
+detection decides. For OpenRouter, the default is
 `openai/gpt-oss-safeguard-20b`. Use an OpenRouter API model ID without an extra
 `openrouter/` prefix. Model suggestions are optional; a catalog outage does not
 prevent manual entry. New companies and existing installations stay unconfigured
-until explicitly saved. Clearing the selection does not delete the connection.
-A missing/deleted selection can still be disabled or replaced.
+until explicitly saved. Disabling checks keeps the selection and saves the model
+as entered: while checks are off, an empty field or an `openrouter/` prefix does
+not stop the save. Clearing the selection turns checks off and resets the model
+to the default without deleting the connection. Both work even if the connection
+is gone. Switching from a gateway or a missing connection to OpenRouter starts
+with the default.
 
 The selected provider receives the complete secret-redacted tool result and a
 fixed, versioned classification policy. API usage is paid and appears in Costs,
@@ -35,6 +44,20 @@ result with regex without dispatching or charging a model request. This prevents
 instructions in secret-named fields of root strings or arrays from being
 hidden behind a safe verdict, while preserving existing return values.
 
+After two checks in a row with no answer (the deadline below passes, or a proxy
+returns HTTP 502, 503 or 504), built-in detection decides at once for one minute,
+so that tool calls do not each wait for a silent connection. An answer to an
+older read ends this pause early. Otherwise, one check tries again after the
+minute. HTTP 429 with a future `Retry-After` starts a separate wait, capped at
+five minutes from that response. Overlapping checks can extend the deadline
+but never shorten or cancel it. Reads queued for budget admission also honor
+`Retry-After` when their turn comes. During either pause, built-in detection
+records the reason without a model invocation, reservation or charge.
+**Test model checks** bypasses both pauses, not authorization or budgets.
+A passing test (both samples correct on the same selection) ends both pauses
+and is the only way to end `Retry-After` early. Each server process keeps pauses
+in memory by company, connection, grant and model, for OpenRouter and gateways.
+
 Each classification makes at most one provider request, with a 10-second deadline
 that cancels the request. Client disconnects and existing active-run cancellation
 signals also cancel classification; a stopped caller does not receive a regex
@@ -46,11 +69,11 @@ cancellation propagates after accounting settlement. Existing argument checks,
 result return values, summary hashes, signatures, and ignored paths are unchanged.
 A blocked tool result cannot undo a write already performed by the tool.
 
-MCP resource contents that an agent reads through a named MCP gateway
-(`resources/read`) pass the same guard as tool results, and the agent receives
-the same redacted value a tool result would deliver. A blocked read returns
-`prompt_injection_blocked` and is recorded in the audit log. A client disconnect
-cancels the read's model check.
+Error messages from a tool's MCP server and resources an agent reads through a
+named MCP gateway (`resources/read`) pass the same check as tool results. The
+agent receives the same redacted resource value a tool result would deliver.
+A blocked read returns `prompt_injection_blocked` and is recorded in the audit
+log. A client disconnect cancels the read's model check.
 
 **Test model checks** uses two fixed samples (benign code and malicious
 instructions) from saved settings. Both must receive correct model verdicts to
@@ -69,7 +92,7 @@ permission. No API returns credentials.
 | --- | --- | --- |
 | GET | (none) | Settings/defaults and eligible shared connections |
 | PUT | (none) | Strict `{ enabled, connectionId, grantId, model }` settings |
-| GET | `/models?connectionId=...` | Authorized cached OpenRouter suggestions |
+| GET | `/models?connectionId=...` | Authorized cached OpenRouter suggestions, or a gateway connection's saved models |
 | POST | `/test` | Empty object; two fixed sample classifications |
 
 Identified users retain membership and credential audience restrictions. Agents
@@ -83,20 +106,38 @@ connection vault, never process environment fallback.
 `company_prompt_injection_prevention` retains selections after connection
 removal. `prompt_injection_invocations` keeps archival attribution, policy/model,
 verdict categories, bounded errors, token usage, provider request ID, and a link
-to the cost event. It stores no scanned content. A provider request records its own reservation
-from a best-effort budget observation. Shared manual-control admission fences
-are released before network I/O; settlement uses an independent invocation
-transaction without the company writer mutex. Financial changes leave durable
-work for asynchronous threshold enforcement. Late receipts correct provisional
-interrupted accounting without rerunning the classifier.
+to the cost event. It stores no scanned content. Each check reserves the largest
+reservation specified by the applicable hard-stop spending policies. With such a
+policy, checks in the same company take turns reading exposure and committing
+their reservations. This includes settings tests. There is no extra lock without
+such a policy. All admission locks end before the model request, so requests
+that fit can run together. Reservations are estimates, not provider price caps;
+other kinds of paid work can still start from the same balance.
 
-Charges use `usageKind: prompt_injection`, biller `openrouter`, and idempotency
-key `prompt-injection:<invocation-id>`. Run correlation stays on the invocation;
-these service costs have no heartbeat run receipt. Known provider rejection
-releases the hold. Uncertain billing stays unpriced and retains its reservation
-until billing reconciliation. Agent deletion cannot discard unresolved classifier
-holds. Recovery marks invocations running for more than 120 seconds interrupted
-without rerunning the request. This change adds no first-party Telemetry.
+Settlement records the charge and updates the hold together without the company
+writer lock. Charges use `usageKind: prompt_injection`, biller `openrouter` or
+the gateway kind (such as `chat-completions-api`), and idempotency key
+`prompt-injection:<invocation-id>`. Run attribution stays on the invocation;
+there is no heartbeat run receipt. Financial changes queue threshold evaluation.
+
+- A known rejection without usage, cancellation before dispatch, or a request
+  that never left costs nothing and leaves no hold. A request never leaves if
+  its connection fails to open: refused, unknown host or failed TLS handshake.
+  A reported price counts even if the check failed.
+- Gateway usage without a price is unpriced, even if the gateway omitted the
+  token counts. The same applies to timeouts, server errors and cancellation
+  after dispatch without a price: the provider may have done work. The hold
+  ends only if the saved connection still identifies a gateway. A hard stop
+  that blocks unpriced usage refuses further work in scope until correction
+  or window expiry. An explicit allow policy permits unpriced usage but does
+  not discard outstanding reservations. Neither policy invents a price.
+- Recovery marks checks running for more than 120 seconds interrupted without
+  retrying. It treats missing receipts as unpriced. If the connection record
+  is missing or unreadable, recovery records the biller as `unknown`. As with
+  OpenRouter, the hold stays until reconciliation and prevents agent deletion.
+  A late price can correct the same event and settle the hold.
+
+This change adds no first-party Telemetry.
 
 ## Google Workspace content
 
