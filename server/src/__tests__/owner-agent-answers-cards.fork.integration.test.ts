@@ -22,6 +22,7 @@ import {
   channels,
   companies,
   companyMemberships,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueAccessGrants,
   issueComments,
@@ -35,6 +36,7 @@ import {
   userDecisionBehaviorEvents,
   userInboxAgentPolicies,
 } from "@paperclipai/db";
+import { registerRunnerPrpAuthority } from "../realtime/runner-prp-ws.js";
 import { agentRoutes } from "../routes/agents.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { attentionRoutes } from "../routes/attention.js";
@@ -47,6 +49,7 @@ import { toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
+import { registerLocalRuntimeApiServer } from "../runtime-api.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("a person's own primary agent answers that person's cards and approvals (fork)", () => {
@@ -1921,6 +1924,81 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect((await acceptCard(app(w.asP), made)).status).toBe(200);
     const ordinary = await acceptCard(sp.http, await raise(pTask));
     expect(ordinary.status, ordinary.text).toBe(200);
+  }, 60_000);
+
+  /**
+   * A run's live session, registered as the runner's connection registers it. No runner answers here: it takes every
+   * command at once, and `sent` keeps what the server sends into the live turn.
+   */
+  let listener: ReturnType<typeof createServer> | null = null;
+  async function liveSession(w: World, agentId: string, issueId: string, runId: string) {
+    if (!listener) {
+      listener = createServer();
+      registerLocalRuntimeApiServer(listener);
+      await new Promise<void>(resolve => listener!.listen(0, "127.0.0.1", resolve));
+      listener.unref();
+    }
+    await ctx.db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId }).where(eq(heartbeatRuns.id, runId));
+    const sent: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    await registerRunnerPrpAuthority({ companyId: w.companyId, issueId, agentId, runId, authority: {
+      store: { state: { identity: { runId } } },
+      queueCommand: (type: string, payload: Record<string, unknown>, commandId: string = randomUUID()) => {
+        sent.push({ type, payload });
+        return { commandId, controllerSeq: sent.length };
+      },
+      commandOutcome: () => ({ status: "completed", result: null }),
+    } as never });
+    return sent;
+  }
+  /** An event of the live session, saved on its run whole, or as the event's payload alone. */
+  let eventSeq = 0;
+  async function sessionEvent(w: World, agentId: string, runId: string, eventType: string, payload: Record<string, unknown>, whole = true) {
+    await ctx.db.insert(heartbeatRunEvents).values({ companyId: w.companyId, runId, agentId, seq: ++eventSeq, eventType,
+      payload: whole ? { prpEvent: { schema: "paperclip.prp.event.v1", eventType, sourceKind: "runner", runId, turnId: "turn-1", payload } } : payload });
+  }
+  /** SP answers a new card and a new approval, both P's. */
+  async function answersNow(w: World, http: ReturnType<typeof app>) {
+    const { card: raiseCard, approval: raiseApproval } = raising(w);
+    const pTask = await task(w, madeBy(w.P));
+    return { card: answerOf(await acceptCard(http, await raiseCard(pTask))), approval: await approve(http, (await raiseApproval([pTask])).id) };
+  }
+  const ANSWERED = { card: [200, null], approval: [200, null] };
+
+  it("A32: a question that P's agent asks in P's own chat is P's alone to answer on the run, not an instance admin's", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const asAdmin = { ...w.asK, isInstanceAdmin: true };
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const sent = await liveSession(w, w.SP, w.pChat, sp.runId);
+    const ask = (runId: string, agentId: string, requestId: string, requestKind: string) => sessionEvent(w, agentId, runId, "runtime_request.created",
+      { request: { requestId, requestKind, turnId: "turn-1", status: "pending" } });
+    const resolve = async (actor: unknown, runId: string, requestId: string, resolution: Record<string, unknown>) => {
+      const res = await request(app(actor)).post(`/api/heartbeat-runs/${runId}/runtime-requests/${requestId}/resolve`).send({ resolution });
+      return res.status === 202 ? 202 : [res.status, res.body.error];
+    };
+    const submit = { action: "submit", response: { schema: "paperclip.question_response.v1", answers: { next: ["Approve what waits."] } } };
+    const HIS_ALONE = [403, "Only the conversation owner can respond to chat interactions"];
+    await ask(sp.runId, w.SP, "ask-1", "runtime");
+    await ask(sp.runId, w.SP, "ask-2", "user_input");
+    await ask(sp.runId, w.SP, "ask-3", "elicitation");
+    expect([await resolve(asAdmin, sp.runId, "ask-1", submit), await resolve(asAdmin, sp.runId, "ask-2", { action: "decline" }),
+      await resolve(asAdmin, sp.runId, "ask-3", { action: "cancel" })]).toEqual([HIS_ALONE, HIS_ALONE, HIS_ALONE]);
+    expect(sent).toEqual([]);
+    // The same when only the run's context names the chat.
+    await ctx.db.update(heartbeatRuns).set({ issueId: null }).where(eq(heartbeatRuns.id, sp.runId));
+    expect(await resolve(asAdmin, sp.runId, "ask-1", submit)).toEqual(HIS_ALONE);
+    await ctx.db.update(heartbeatRuns).set({ issueId: w.pChat }).where(eq(heartbeatRuns.id, sp.runId));
+    // The question is still open: P answers it, and his agent then answers his card and his approval.
+    expect(await resolve(w.asP, sp.runId, "ask-1", submit)).toBe(202);
+    expect(sent.map(command => [command.type, command.payload.requestId])).toEqual([["request.resolve", "ask-1"]]);
+    expect(await answersNow(w, sp.http)).toEqual(ANSWERED);
+    // The board of a server without sign-in, and an instance admin on a permission prompt and on another agent's task.
+    expect(await resolve({ type: "board", source: "local_implicit", isInstanceAdmin: true }, sp.runId, "ask-2", { action: "decline" })).toBe(202);
+    await ask(sp.runId, w.SP, "allow-1", "permission_approval");
+    expect(await resolve(asAdmin, sp.runId, "allow-1", { action: "accept" })).toBe(202);
+    await liveSession(w, w.X, w.work, w.xRun);
+    await ask(w.xRun, w.X, "ask-4", "user_input");
+    expect(await resolve(asAdmin, w.xRun, "ask-4", { action: "decline" })).toBe(202);
   }, 60_000);
 
   it("A30: a card P raised himself stays P's after the review rule is dropped or the task leaves review and returns; X's card there does not", async () => {
