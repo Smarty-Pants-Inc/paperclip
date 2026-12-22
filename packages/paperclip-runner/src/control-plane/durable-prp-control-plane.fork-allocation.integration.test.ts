@@ -623,14 +623,9 @@ describe("completed tool results", () => {
       const bigCall = await answeredCall(core, runner, { callId: "call-decode-big", operationId: "get_task_context", sourceSeq: 1, result: big }, true);
       const smallCall = await answeredCall(core, runner, { callId: "call-decode-small", operationId: "get_task_context", sourceSeq: 2, result: small }, true);
       await core.flushCheckpoint();
-      // The stored header is a rollback snapshot. Only its delivery totals can lag the live state.
+      // What the database holds decodes (the server restores controller state from it) and re-captures the same records.
       const decoded = decodeDurablePrpCheckpoint(new Map(records));
-      const header = JSON.parse(records.get("header")!) as { state: Record<string, unknown> };
-      const { commandDeliveryCounts, duplicateCommandResults } = core.store.state;
-      Object.assign(header.state, { commandDeliveryCounts, duplicateCommandResults });
-      for (const [key, text] of records) {
-        expect(decoded.records.get(key), key).toBe(key === "header" ? JSON.stringify(header) : text);
-      }
+      for (const [key, text] of records) expect(decoded.records.get(key), key).toBe(text);
       expect(core.store.state.commands.find(entry => entry.commandId === smallCall.command.commandId)!.payload.result).toEqual(small);
       expect(JSON.stringify(core.store.state.commands.find(entry => entry.commandId === bigCall.command.commandId)!.payload).length).toBeLessThan(4_096);
     });
