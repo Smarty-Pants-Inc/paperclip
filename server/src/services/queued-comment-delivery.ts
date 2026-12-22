@@ -11,6 +11,9 @@ export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
 
+/** Fork: how far a run's saved end can lie before a message that the run did take (see firstTurnDeliveredSql). */
+export const RUN_END_CLOCK_DIFFERENCE = sql`interval '2 hours'`;
+
 /** Validate the whole saved queue, preserving order and original authors.
  * Call again under the task lock before adopting IDs into a new run.
  */
@@ -199,6 +202,8 @@ function replacedSwarmRequestSql(companyId: string) {
 export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[]; conversationSessionGeneration?: number | null;
   commentCondition?: SQL;
+  /** Fork: the only runs that can have taken these messages, when the caller knows them. No other run's context is opened. */
+  runIds?: string[];
 }): Promise<Array<{ id: string; runId: string; turnId: string | null }>> {
   if (input.commentIds.length === 0) return [];
   return tx.select({ id: issueComments.id, runId: heartbeatRuns.id,
@@ -213,6 +218,7 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
       isNull(issueComments.conversationSessionGeneration), sql`btrim(${issueComments.body}) <> '/new'`, input.commentCondition,
     )).where(and(
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      input.runIds ? inArray(heartbeatRuns.id, input.runIds) : undefined, // Fork
       sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
       eq(heartbeatRuns.status, "succeeded"), canDeliverOutsideOpeningSql(sql`${heartbeatRuns.contextSnapshot}`),
       // A message the run's end released back to its wake was not delivered by this run.
@@ -531,7 +537,7 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
   // "offset 0" keeps this a check per comment. Without it the planner joins, and reads every run's JSON before the end.
   return sql`exists (select 1 from ${heartbeatRuns} first_turn_run
       where first_turn_run.company_id = ${companyId} and first_turn_run.agent_id = ${agentId}
-        and (first_turn_run.finished_at is null or first_turn_run.finished_at >= ${issueComments.updatedAt} - interval '2 hours')
+        and (first_turn_run.finished_at is null or first_turn_run.finished_at >= ${issueComments.updatedAt} - ${RUN_END_CLOCK_DIFFERENCE})
         and (first_turn_run.native_issue_id = ${issueId} or first_turn_run.context_snapshot->>'issueId' = ${issueId})
         and not coalesce(first_turn_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'schema' = 'paperclip.first-turn-queued-input.v1'
