@@ -202,4 +202,16 @@ describe("main agent hand-over acceptance", () => {
     expect(await saved(id)).toMatchObject({ status: "backlog", assigneeAgentId: main, kvLabels: waiting });
     expect(await wakes(id)).toEqual([]);
   });
+
+  it("only the owner lifts the waiting mark, also on a task that left backlog without an acceptance", async () => {
+    const { id } = await handOver();
+    // Any other writer that moves the status: the mark still holds delivery, so it must still need the owner.
+    await server.db.update(issues).set({ status: "todo" }).where(eq(issues.id, id));
+    expect((await call(handing, `issues/${id}`, { status: "in_review" })).status).toBe(403);
+    expect((await call(handing, `issues/${id}`, { title: "Prune it now" })).status).toBe(403);
+    expect(await saved(id)).toMatchObject({ status: "todo", assigneeAgentId: main, kvLabels: waiting });
+    expect(await wakes(id)).toEqual([]);
+    expect((await call(owner, `issues/${id}`, { status: "todo" })).status).toBe(200);
+    expect(await saved(id)).toMatchObject({ status: "todo", assigneeAgentId: main, kvLabels: { topic: "orchard" } });
+  });
 });

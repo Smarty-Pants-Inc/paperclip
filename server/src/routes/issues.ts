@@ -275,7 +275,7 @@ import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import { emitArtifactCreatedAfterCommit } from "../services/product-telemetry.js";
 // Fork: shared with issueService.create, which also parks children of accepted plans.
-import { PRIMARY_AGENT_HANDOVER_WAIT_LABEL, PRIMARY_AGENT_HANDOVER_WAIT_VALUE } from "../lib/primary-agent-handover.js";
+import { assignmentLabels, isWaitingPrimaryAgentHandover, PRIMARY_AGENT_HANDOVER_WAIT_LABEL, PRIMARY_AGENT_HANDOVER_WAIT_VALUE } from "../lib/primary-agent-handover.js";
 import { isUniqueViolation } from "../db-errors.js";
 import type { StorageService } from "../storage/types.js";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
@@ -17314,10 +17314,10 @@ export function issueRoutes(
       }
 
       const nextStatus = updateFields.status ?? existing.status;
-      // Fork: ordinary backlog work is not a hand-over. Refuse early, then recheck the locked row.
+      // Fork: the reserved label alone is the delivery hold, so it alone decides who may lift it; ordinary backlog work
+      // is not a hand-over. Refuse early, then recheck the locked row.
       const existingHandoverWaitMarker = existing.kvLabels?.[PRIMARY_AGENT_HANDOVER_WAIT_LABEL];
-      const existingWaitingHandover = existing.status === "backlog"
-        && existingHandoverWaitMarker === PRIMARY_AGENT_HANDOVER_WAIT_VALUE;
+      const existingWaitingHandover = isWaitingPrimaryAgentHandover(existing);
       const assertHandoverOwner = async (runner: Parameters<typeof authorizationService>[0], agentId: string | null) => {
         if (await authorizationService(runner).primaryAgentHandoverNeedsOwner({
           actor: req.actor, companyId: existing.companyId, agentId,
@@ -17662,7 +17662,7 @@ export function issueRoutes(
       // Fork: keep the waiting label in sync as the hand-over waits, is accepted or is withdrawn.
       const leavingBacklog = updateFields.status !== undefined && updateFields.status !== "backlog";
       const nextHandoverWaiting = reassignWaitsForPrimaryAgentAcceptance
-        || (existingWaitingHandover && !assigneeWillChange && (updateFields.status ?? existing.status) === "backlog");
+        || (existingWaitingHandover && !assigneeWillChange && !leavingBacklog);
       const handoverMarkerPatch: Record<string, string | null> = {};
       if (nextHandoverWaiting && existingHandoverWaitMarker !== PRIMARY_AGENT_HANDOVER_WAIT_VALUE) {
         handoverMarkerPatch[PRIMARY_AGENT_HANDOVER_WAIT_LABEL] = PRIMARY_AGENT_HANDOVER_WAIT_VALUE;
@@ -17971,14 +17971,13 @@ export function issueRoutes(
                   throw conflict("The task closed before reassignment. Read the task again.");
                 }
                 if (leavingBacklog) {
-                  const waiting = lockedIssue.status === "backlog"
-                    && lockedIssue.kvLabels[PRIMARY_AGENT_HANDOVER_WAIT_LABEL] === PRIMARY_AGENT_HANDOVER_WAIT_VALUE;
+                  const waiting = isWaitingPrimaryAgentHandover(lockedIssue);
                   if (waiting !== existingWaitingHandover || (waiting && lockedIssue.assigneeAgentId !== existing.assigneeAgentId)) {
                     throw conflict("The hand-over changed. Read the task again before accepting it.");
                   }
                   if (waiting) {
                     await assertHandoverOwner(tx, lockedIssue.assigneeAgentId);
-                    lockedPatch.kvLabels = withPrimaryAgentHandoverWaitLabel(lockedPatch.kvLabels ?? lockedIssue.kvLabels, false);
+                    lockedPatch.kvLabels = assignmentLabels(lockedPatch.kvLabels ?? lockedIssue.kvLabels, null);
                   }
                 }
                 if (!needsLockedIssueHook) return;
