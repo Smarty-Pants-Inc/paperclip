@@ -2,27 +2,32 @@
 // the queue gate cancels that wake's run before it starts (`issue_not_in_progress`). That run did nothing, and its
 // answer is still owed to the agent, so it never followed the held run: the fresh continuation does, and it reads
 // the answer with the task's history.
-import { and, eq, sql, type SQL } from "drizzle-orm";
+import { and, eq, isNotNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
-import { neverStartedDispatchCancellationPredicate } from "./pre-dispatch-review-wait.js";
-import type { HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
+import { noRetainedExecutionPredicate, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
 
-/** The run was made by a resolved card of its own task, and no run has opened with that answer or read it. */
+/**
+ * The run was made by a resolved card of its own task, and no run has opened with that answer or read it since.
+ * Recovery reads this often: each step is a lookup by key, and events are read only for the task's runs since the
+ * answer. `offset 0` keeps the planner from turning either step into a scan of all runs or all events.
+ */
 const owesAnswer = (alias: HeartbeatRunSqlAlias): SQL => {
   const run = sql.raw(alias);
   return sql`exists (select 1 from issue_thread_interactions answer
-    where answer.company_id = ${run}.company_id and answer.id::text = ${run}.context_snapshot->>'interactionId'
-      and answer.issue_id::text = ${run}.context_snapshot->>'issueId'
+    where answer.id = ${canonicalExecutionUuid(sql`${run}.context_snapshot->>'interactionId'`)}
+      and answer.company_id = ${run}.company_id and answer.issue_id::text = ${run}.context_snapshot->>'issueId'
       and answer.status = ${run}.context_snapshot->>'interactionStatus' and answer.resolved_at is not null
-      and not exists (select 1 from heartbeat_runs opened where opened.company_id = answer.company_id
-        and opened.context_snapshot->>'issueId' = answer.issue_id::text
-        and opened.context_snapshot->>'interactionId' = answer.id::text
-        and opened.started_at is not null and opened.status in ('running', 'succeeded'))
-      and not exists (select 1 from heartbeat_run_events response_read
-        join heartbeat_runs reader on reader.id = response_read.run_id and reader.company_id = response_read.company_id
-        where response_read.company_id = answer.company_id and response_read.event_type = 'interaction.response_read'
-          and reader.context_snapshot->>'issueId' = answer.issue_id::text and reader.status in ('running', 'succeeded')
-          and response_read.payload->>'interactionId' = answer.id::text and response_read.created_at >= answer.resolved_at))`;
+      and not exists (select 1 from (
+          select since.id, since.context_snapshot->>'interactionId' as interaction_id from heartbeat_runs since
+          where since.company_id = answer.company_id and since.context_snapshot->>'issueId' = answer.issue_id::text
+            and since.started_at is not null and since.status in ('running', 'succeeded')
+            and coalesce(since.finished_at, 'infinity') >= answer.resolved_at offset 0) task_run
+        where task_run.interaction_id = answer.id::text or exists (select 1 from heartbeat_run_events response_read
+          where response_read.run_id = task_run.id and response_read.company_id = answer.company_id
+            and response_read.event_type = 'interaction.response_read'
+            and response_read.payload->>'interactionId' = answer.id::text
+            and response_read.created_at >= answer.resolved_at offset 0)))`;
 };
 
 const madeByResolvedCard = (alias: HeartbeatRunSqlAlias) => sql.raw(`${alias}.context_snapshot->>'mutation' = 'interaction'
@@ -32,7 +37,8 @@ const madeByResolvedCard = (alias: HeartbeatRunSqlAlias) => sql.raw(`${alias}.co
 export const answerCancelledWhileBlockedSql = (alias: HeartbeatRunSqlAlias): SQL => {
   // Bind the outer run first: the proof reads the table by its own name, which can also be the caller's alias.
   const neverStarted = sql`exists (select 1 from (select ${sql.raw(alias)}.id as id) cancelled_run
-    join ${heartbeatRuns} on ${heartbeatRuns.id} = cancelled_run.id where ${neverStartedDispatchCancellationPredicate()})`;
+    join ${heartbeatRuns} on ${heartbeatRuns.id} = cancelled_run.id
+    where ${and(eq(heartbeatRuns.runtimeMode, "legacy"), isNotNull(heartbeatRuns.finishedAt), noRetainedExecutionPredicate())})`;
   return sql`(case when ${sql.raw(alias)}.status = 'cancelled' and ${sql.raw(alias)}.error_code = 'issue_not_in_progress'
     and ${madeByResolvedCard(alias)} then ${neverStarted} and ${owesAnswer(alias)} else false end)`;
 };

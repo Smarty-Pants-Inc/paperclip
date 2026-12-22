@@ -6,7 +6,7 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, authUsers, companies, createDb, heartbeatRuns, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations,
+  agents, authUsers, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
@@ -198,14 +198,21 @@ suite("an answered question continues the task a failed run holds", () => {
     ["had started", { startedAt: new Date() }, {}],
     ["carried no answer", {}, { interactionId: undefined, mutation: undefined }],
     ["carried an answer that another run already opened with", {}, { opened: true }],
+    ["carried an answer that a running run already read", {}, { read: true }],
   ] as const)("still counts a later cancelled run that %s as the successor", async (_name, columns, context) => {
     const f = await heldWithOpenQuestion("held_run");
     const answered = { interactionId: f.questionId, interactionStatus: "answered", mutation: "interaction", wakeReason: "issue_commented" };
     await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, f.questionId, ANSWER, { userId });
     if ("opened" in context) await db.insert(heartbeatRuns).values(run({ issueId: f.issueId, status: "succeeded", createdAt: new Date(Date.now() - 7_200_000),
       startedAt: new Date(), finishedAt: new Date(), contextSnapshot: answered }));
+    if ("read" in context) {
+      const [reader] = await db.insert(heartbeatRuns).values(run({ issueId: f.issueId, status: "succeeded", createdAt: new Date(Date.now() - 7_200_000),
+        startedAt: new Date(Date.now() - 7_200_000), finishedAt: new Date() })).returning();
+      await db.insert(heartbeatRunEvents).values({ companyId, runId: reader!.id, agentId, seq: 1, eventType: "interaction.response_read",
+        payload: { issueId: f.issueId, interactionId: f.questionId, status: "answered" } });
+    }
     await db.insert(heartbeatRuns).values(run({ issueId: f.issueId, status: "cancelled", errorCode: "issue_not_in_progress", finishedAt: new Date(),
-      ...columns, contextSnapshot: "opened" in context ? answered : { ...answered, ...context } }));
+      ...columns, contextSnapshot: "opened" in context || "read" in context ? answered : { ...answered, ...context } }));
     await settleUnrecoverableExecutions(db);
     expect(await holdOf(f.holdId)).toMatchObject({ status: "active" });
     expect(await check(f.holdId)).toMatchObject({ kind: "successor_exists", nextCheckAt: null });
