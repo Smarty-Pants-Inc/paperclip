@@ -216,6 +216,10 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
   // upstream's (company, bound task, updated_at) expression index, as
   // chatRunMilestoneSource does; one conversation row per (company, task, agent)
   // keeps one row per run, as the former EXISTS fence did.
+  // PostgreSQL takes company and agent for independent, so it expects very few
+  // runs per agent and would walk all runs of the agent once for each chat.
+  // Compared as text, the agent cannot choose the index; the task does.
+  const sameAgent = sql`${heartbeatRuns.agentId}::text = open_chat.agent_id::text`; // Fork: compared as text on purpose
   return new Subquery(sql`
     with ${automaticConversationCtes(scope)},
     chat_milestone_runs as materialized (
@@ -245,7 +249,7 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
             on ${heartbeatRuns.companyId} = open_chat.company_id
             and ${boundRunIssueIdSql()} = open_chat.issue_id::text
             and ${boundRunIssueIdSql()} is not null
-            and ${heartbeatRuns.agentId} = open_chat.agent_id
+            and ${sameAgent}
           where ${heartbeatRuns.updatedAt} >= ${since.toISOString()}::timestamptz
             and ${heartbeatRuns.status} in (${sql.join(CHAT_MILESTONE_RUN_STATUSES.map((status) => sql`${status}`), sql`, `)})
             and exists (
