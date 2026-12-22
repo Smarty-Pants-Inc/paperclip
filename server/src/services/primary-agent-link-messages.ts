@@ -260,7 +260,7 @@ async function ensureThread(tx: Db, link: PrimaryAgentLinkRow, primaryAgentId: s
       if (thread.responsibleUserId !== link.userId) patch.responsibleUserId = link.userId;
       if (reopen && ["done", "cancelled"].includes(thread.status)) Object.assign(patch, { status: "todo", completedAt: null, cancelledAt: null });
       if (Object.keys(patch).length === 0) return thread;
-      const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() }).where(eq(issues.id, thread.id)).returning();
+      const [updated] = await tx.update(issues).set({ ...patch, updatedAt: new Date() }).where(issueIn(link.companyId, thread.id)).returning();
       return updated ?? thread;
     }
   }
@@ -274,8 +274,8 @@ async function ensureThread(tx: Db, link: PrimaryAgentLinkRow, primaryAgentId: s
     responsibleUserId: link.userId,
     trustExplicitResponsibleUserId: true,
   } as Parameters<ReturnType<typeof issueService>["create"]>[1]);
-  await tx.update(primaryAgentLinks).set({ threadIssueId: thread.id, updatedAt: new Date() }).where(eq(primaryAgentLinks.id, link.id));
-  const [created] = await tx.select().from(issues).where(eq(issues.id, thread.id));
+  await tx.update(primaryAgentLinks).set({ threadIssueId: thread.id, updatedAt: new Date() }).where(linkIn(link.companyId, link.id));
+  const [created] = await tx.select().from(issues).where(issueIn(link.companyId, thread.id));
   return created!;
 }
 
@@ -300,7 +300,7 @@ async function addThreadComment(tx: Db, input: {
     createdAt: now,
     updatedAt: now,
   }).returning();
-  await tx.update(issues).set({ updatedAt: now }).where(eq(issues.id, input.thread.id));
+  await tx.update(issues).set({ updatedAt: now }).where(issueIn(input.thread.companyId, input.thread.id));
   return comment!;
 }
 
@@ -314,16 +314,16 @@ async function repliesWithoutThePerson(tx: Db, link: Pick<PrimaryAgentLinkRow, "
     eq(primaryAgentLinkMessages.companyId, link.companyId), eq(primaryAgentLinkMessages.linkId, link.id),
     eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.sourceTaskId, link.threadIssueId),
     sql`${primaryAgentLinkMessages.createdAt} > coalesce(greatest(
-      (select max(c.created_at) from ${issueComments} c where c.issue_id = ${link.threadIssueId}::uuid and c.author_user_id = ${link.userId}),
-      (select max(m.created_at) from ${primaryAgentLinkMessages} m where m.link_id = ${link.id}::uuid and m.direction = 'outbound'
+      (select max(c.created_at) from ${issueComments} c where c.company_id = ${link.companyId}::uuid and c.issue_id = ${link.threadIssueId}::uuid and c.author_user_id = ${link.userId}),
+      (select max(m.created_at) from ${primaryAgentLinkMessages} m where m.company_id = ${link.companyId}::uuid and m.link_id = ${link.id}::uuid and m.direction = 'outbound'
         and m.source_task_id is distinct from ${link.threadIssueId}::uuid)), '-infinity'::timestamptz)`,
   ));
   return row?.count ?? 0;
 }
 
-async function messagesInLastHour(tx: Db, linkId: string) {
+async function messagesInLastHour(tx: Db, link: Pick<PrimaryAgentLinkRow, "id" | "companyId">) {
   const [row] = await tx.select({ count: sql<number>`count(*)::int` }).from(primaryAgentLinkMessages).where(and(
-    eq(primaryAgentLinkMessages.linkId, linkId), gte(primaryAgentLinkMessages.createdAt, new Date(Date.now() - 3_600_000)),
+    eq(primaryAgentLinkMessages.companyId, link.companyId), eq(primaryAgentLinkMessages.linkId, link.id), gte(primaryAgentLinkMessages.createdAt, new Date(Date.now() - 3_600_000)),
   ));
   return row?.count ?? 0;
 }
@@ -341,19 +341,30 @@ function blockedRefusal(evaluation: PrimaryAgentLinkEvaluation) {
 
 type MessageRow = typeof primaryAgentLinkMessages.$inferSelect;
 
+/** One row of a company, never by its id alone. */
+function messageIn(row: Pick<MessageRow, "companyId" | "id">) {
+  return and(eq(primaryAgentLinkMessages.companyId, row.companyId), eq(primaryAgentLinkMessages.id, row.id));
+}
+function linkIn(companyId: string, linkId: string) {
+  return and(eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.id, linkId));
+}
+function issueIn(companyId: string, issueId: string) {
+  return and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+}
+
 async function settleOutbound(tx: Db, row: MessageRow, link: PrimaryAgentLinkRow, state: Exclude<PrimaryAgentLinkMessageState, "not_confirmed">, rawReason: string | null, claimedMessageId?: string | null) {
   const reason = settlementReason(rawReason);
   const now = new Date();
   const [settled] = await tx.update(primaryAgentLinkMessages).set({
     state, reason, settledAt: now, nextAttemptAt: null, inFlightAt: null, updatedAt: now,
-  }).where(and(eq(primaryAgentLinkMessages.id, row.id), eq(primaryAgentLinkMessages.state, "not_confirmed"))).returning();
+  }).where(and(messageIn(row), eq(primaryAgentLinkMessages.state, "not_confirmed"))).returning();
   if (!settled) return null;
   if (row.commentId) {
     // The local copy shows where the message stands.
     await tx.update(issueComments).set({
       metadata: sql`jsonb_set(jsonb_set(${issueComments.metadata}, '{primaryAgentLink,state}', to_jsonb(${state}::text)),
         '{primaryAgentLink,reason}', coalesce(to_jsonb(${reason}::text), 'null'::jsonb))`,
-    }).where(and(eq(issueComments.id, row.commentId), sql`${issueComments.metadata} ? 'primaryAgentLink'`));
+    }).where(and(eq(issueComments.companyId, row.companyId), eq(issueComments.id, row.commentId), sql`${issueComments.metadata} ? 'primaryAgentLink'`));
   }
   await recordPrimaryAgentLinkAudit(tx, {
     companyId: row.companyId, linkId: row.linkId, event: "message_sent", direction: "outbound",
@@ -378,16 +389,17 @@ registerPrimaryAgentLinkStopHandler(async (tx, { companyId, linkIds, reason }) =
     ));
   }
   const waiting = await tx.select().from(primaryAgentLinkMessages).where(and(
-    inArray(primaryAgentLinkMessages.linkId, linkIds), eq(primaryAgentLinkMessages.direction, "outbound"),
-    eq(primaryAgentLinkMessages.state, "not_confirmed"),
+    eq(primaryAgentLinkMessages.companyId, companyId), inArray(primaryAgentLinkMessages.linkId, linkIds),
+    eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.state, "not_confirmed"),
   )).for("update");
   if (waiting.length === 0) return;
-  const links = await tx.select().from(primaryAgentLinks).where(inArray(primaryAgentLinks.id, [...new Set(waiting.map((row) => row.linkId))]));
+  const links = await tx.select().from(primaryAgentLinks)
+    .where(and(eq(primaryAgentLinks.companyId, companyId), inArray(primaryAgentLinks.id, [...new Set(waiting.map((row) => row.linkId))])));
   const byId = new Map(links.map((link) => [link.id, link]));
   for (const row of waiting) {
     if (row.inFlightAt) {
       await tx.update(primaryAgentLinkMessages).set({ reason: "cancel_requested", nextAttemptAt: null, updatedAt: new Date() })
-        .where(eq(primaryAgentLinkMessages.id, row.id));
+        .where(messageIn(row));
       continue;
     }
     const link = byId.get(row.linkId);
@@ -424,13 +436,13 @@ function settlementReason(value: string | null): string | null {
  * One attempt to hand a waiting message to the other half. It is sent only while its half is usable and the two
  * generations it was accepted on are still the confirmed ones; moved generations end it, unconfirmed ones first say `hello`.
  */
-async function attemptDelivery(db: Db, rowId: string, options: { helloFirst?: boolean } = {}): Promise<MessageRow | null> {
+async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "id">, options: { helloFirst?: boolean } = {}): Promise<MessageRow | null> {
   const prepared = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
-    const [peek] = await tx.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.id, rowId));
+    const [peek] = await tx.select().from(primaryAgentLinkMessages).where(messageIn(target));
     if (!peek || peek.direction !== "outbound" || peek.state !== "not_confirmed") return { row: peek ?? null };
     const evaluation = await evaluatePrimaryAgentLink(tx, peek.companyId, peek.linkId, { lock: true });
-    const [row] = await tx.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.id, rowId)).for("update");
+    const [row] = await tx.select().from(primaryAgentLinkMessages).where(messageIn(target)).for("update");
     if (!row || row.state !== "not_confirmed" || !evaluation) return { row: row ?? null };
     const link = evaluation.link;
     const now = new Date();
@@ -439,7 +451,7 @@ async function attemptDelivery(db: Db, rowId: string, options: { helloFirst?: bo
     if (row.deadlineAt && row.deadlineAt.getTime() <= now.getTime()) return { row: await settleOutbound(tx, row, link, "undelivered", "deadline_passed") };
     if (!evaluation.usable) {
       if (evaluation.blocks.length === 1 && evaluation.blocks[0] === "needs_reissue") {
-        await tx.update(primaryAgentLinkMessages).set({ nextAttemptAt: null, updatedAt: now }).where(eq(primaryAgentLinkMessages.id, row.id));
+        await tx.update(primaryAgentLinkMessages).set({ nextAttemptAt: null, updatedAt: now }).where(messageIn(row));
         return { row: { ...row, nextAttemptAt: null } };
       }
       return { row: await settleOutbound(tx, row, link, "cancelled", evaluation.blocks[0] ?? "link_paused") };
@@ -449,26 +461,26 @@ async function attemptDelivery(db: Db, rowId: string, options: { helloFirst?: bo
     }
     if (!evaluation.pairConfirmed) return { row, link, hello: true };
     const [comment] = row.commentId
-      ? await tx.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.id, row.commentId))
+      ? await tx.select({ body: issueComments.body }).from(issueComments).where(and(eq(issueComments.companyId, row.companyId), eq(issueComments.id, row.commentId)))
       : [];
     if (!comment || sha256Hex(comment.body) !== row.bodySha256) {
       return { row: await settleOutbound(tx, row, link, "cancelled", "local_copy_changed") };
     }
     const [inFlight] = await tx.update(primaryAgentLinkMessages).set({
       inFlightAt: now, lastAttemptAt: now, attempts: row.attempts + 1, nextAttemptAt: null, updatedAt: now,
-    }).where(eq(primaryAgentLinkMessages.id, row.id)).returning();
+    }).where(messageIn(row)).returning();
     return { row: inFlight!, link, body: comment.body };
   });
   if (!prepared.row || prepared.row.state !== "not_confirmed" || !("link" in prepared) || !prepared.link) return prepared.row;
   if ("hello" in prepared && prepared.hello) {
     if (options.helloFirst === false) return prepared.row;
     await announcePrimaryAgentLinkState(db, prepared.link.companyId, prepared.link.id);
-    const [after] = await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, prepared.link.id));
+    const [after] = await db.select().from(primaryAgentLinks).where(linkIn(prepared.link.companyId, prepared.link.id));
     const confirmed = after && after.peerGeneration !== null && after.confirmedGeneration === after.stopGeneration;
-    if (confirmed) return attemptDelivery(db, rowId, { helloFirst: false });
+    if (confirmed) return attemptDelivery(db, target, { helloFirst: false });
     await db.update(primaryAgentLinkMessages).set({ nextAttemptAt: retryAt(prepared.row.attempts + 1, new Date()), updatedAt: new Date() })
-      .where(and(eq(primaryAgentLinkMessages.id, rowId), eq(primaryAgentLinkMessages.state, "not_confirmed")));
-    const [row] = await db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.id, rowId));
+      .where(and(messageIn(target), eq(primaryAgentLinkMessages.state, "not_confirmed")));
+    const [row] = await db.select().from(primaryAgentLinkMessages).where(messageIn(target));
     return row ?? null;
   }
   const { row, link } = prepared;
@@ -492,8 +504,8 @@ async function attemptDelivery(db: Db, rowId: string, options: { helloFirst?: bo
   const settled = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     // The half first, then the message: the order every attempt and every stop takes.
-    await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(eq(primaryAgentLinks.id, row.linkId)).for("update");
-    const [current] = await tx.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.id, row.id)).for("update");
+    await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(linkIn(row.companyId, row.linkId)).for("update");
+    const [current] = await tx.select().from(primaryAgentLinkMessages).where(messageIn(row)).for("update");
     if (!current || current.state !== "not_confirmed") return current ?? null;
     const now = new Date();
     if (delivered && claimed === row.messageId) return settleOutbound(tx, current, link, "delivered", null);
@@ -510,7 +522,7 @@ async function attemptDelivery(db: Db, rowId: string, options: { helloFirst?: bo
     });
     const [waiting] = await tx.update(primaryAgentLinkMessages).set({
       inFlightAt: null, nextAttemptAt: retryAt(current.attempts, now), updatedAt: now,
-    }).where(eq(primaryAgentLinkMessages.id, current.id)).returning();
+    }).where(messageIn(current)).returning();
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.primaryAgentLinkMessages);
     return waiting ?? null;
   });
@@ -598,7 +610,8 @@ async function sendMessage(
 
     const messageId = primaryAgentLinkMessageId(link.id, context.source.id, input.idempotencyKey);
     const [prior] = await tx.select().from(primaryAgentLinkMessages).where(and(
-      eq(primaryAgentLinkMessages.linkId, link.id), eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.messageId, messageId),
+      eq(primaryAgentLinkMessages.companyId, link.companyId), eq(primaryAgentLinkMessages.linkId, link.id),
+      eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.messageId, messageId),
     )).for("update");
     if (prior) {
       if (prior.bodySha256 !== bodySha256 || (prior.inReplyToMessageId ?? null) !== inReplyTo) {
@@ -608,7 +621,7 @@ async function sendMessage(
     }
     if (!evaluation.usable) throw blockedRefusal(evaluation);
     if (!evaluation.pairConfirmed) return { needsHello: true as const };
-    if (await messagesInLastHour(tx, link.id) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR) {
+    if (await messagesInLastHour(tx, link) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR) {
       throw refuse(429, CODES.linkRateLimited, "Too many messages on this link in the last hour.");
     }
     if (context.source.id === link.threadIssueId && await repliesWithoutThePerson(tx, link) >= PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON) {
@@ -644,7 +657,7 @@ async function sendMessage(
     if ("needsHello" in accepted) throw refuse(409, CODES.linkPaused, "The other company's server has not confirmed this link yet.");
   }
   let row = accepted.row;
-  if (row.state === "not_confirmed") row = (await attemptDelivery(db, row.id)) ?? row;
+  if (row.state === "not_confirmed") row = (await attemptDelivery(db, row)) ?? row;
   return { receipt: receiptOf(row, accepted.threadIssueId, !accepted.created), created: accepted.created };
 }
 
@@ -683,9 +696,9 @@ async function requestWake(db: Db, row: MessageRow): Promise<boolean> {
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
       const [expired] = await tx.update(primaryAgentLinkMessages).set({ wakeState: "skipped", reason: "wake_expired", updatedAt: new Date() })
-        .where(and(eq(primaryAgentLinkMessages.id, row.id), eq(primaryAgentLinkMessages.wakeState, "pending"))).returning();
+        .where(and(messageIn(row), eq(primaryAgentLinkMessages.wakeState, "pending"))).returning();
       if (!expired) return;
-      const [link] = await tx.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, row.linkId));
+      const [link] = await tx.select().from(primaryAgentLinks).where(linkIn(row.companyId, row.linkId));
       await recordPrimaryAgentLinkAudit(tx, {
         companyId: row.companyId, linkId: row.linkId, event: "message_attempt", direction: "inbound",
         userId: link?.userId ?? null, primaryAgentId: link?.primaryAgentId ?? null, messageId: row.messageId,
@@ -696,14 +709,14 @@ async function requestWake(db: Db, row: MessageRow): Promise<boolean> {
     return true;
   }
   if (!wakeup) return false;
-  const [link] = await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, row.linkId));
-  const [comment] = row.commentId ? await db.select({ issueId: issueComments.issueId }).from(issueComments).where(eq(issueComments.id, row.commentId)) : [];
-  const [thread] = comment ? await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(eq(issues.id, comment.issueId)) : [];
+  const [link] = await db.select().from(primaryAgentLinks).where(linkIn(row.companyId, row.linkId));
+  const [comment] = row.commentId ? await db.select({ issueId: issueComments.issueId }).from(issueComments).where(and(eq(issueComments.companyId, row.companyId), eq(issueComments.id, row.commentId))) : [];
+  const [thread] = comment ? await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(issueIn(row.companyId, comment.issueId)) : [];
   const markWakeRefused = async (reason: string) => {
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
       const [skipped] = await tx.update(primaryAgentLinkMessages).set({ wakeState: "skipped", reason, updatedAt: new Date() })
-        .where(and(eq(primaryAgentLinkMessages.id, row.id), eq(primaryAgentLinkMessages.wakeState, "pending"))).returning();
+        .where(and(messageIn(row), eq(primaryAgentLinkMessages.wakeState, "pending"))).returning();
       if (!skipped) return;
       await recordPrimaryAgentLinkAudit(tx, {
         companyId: row.companyId, linkId: row.linkId, event: "message_attempt", direction: "inbound",
@@ -739,20 +752,21 @@ async function requestWake(db: Db, row: MessageRow): Promise<boolean> {
     }
     logger.warn({ linkId: row.linkId, messageId: row.messageId, err: error instanceof Error ? error.name : "Error" }, "primary agent link wake not yet asked");
   }
-  const [receipt] = await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, row.wakeRequestId));
+  const [receipt] = await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, row.companyId), eq(agentWakeupRequests.id, row.wakeRequestId)));
   if (!receipt) {
     await db.update(primaryAgentLinkMessages).set({ attempts: sql`${primaryAgentLinkMessages.attempts} + 1`, updatedAt: new Date() })
-      .where(and(eq(primaryAgentLinkMessages.id, row.id), eq(primaryAgentLinkMessages.wakeState, "pending")));
+      .where(and(messageIn(row), eq(primaryAgentLinkMessages.wakeState, "pending")));
     return false;
   }
   await db.update(primaryAgentLinkMessages).set({ wakeState: receipt.status === "skipped" ? "skipped" : "requested", updatedAt: new Date() })
-    .where(and(eq(primaryAgentLinkMessages.id, row.id), eq(primaryAgentLinkMessages.wakeState, "pending")));
+    .where(and(messageIn(row), eq(primaryAgentLinkMessages.wakeState, "pending")));
   return true;
 }
 
 async function inboundRefusal(tx: Db, link: PrimaryAgentLinkRow, messageId: string, inReplyTo: string | null, reason: string, peerGeneration: number | null) {
   const [settled] = await tx.select({ id: primaryAgentLinkAuditEvents.id }).from(primaryAgentLinkAuditEvents).where(and(
-    eq(primaryAgentLinkAuditEvents.linkId, link.id), eq(primaryAgentLinkAuditEvents.direction, "inbound"),
+    eq(primaryAgentLinkAuditEvents.companyId, link.companyId), eq(primaryAgentLinkAuditEvents.linkId, link.id), eq(primaryAgentLinkAuditEvents.direction, "inbound"),
     eq(primaryAgentLinkAuditEvents.messageId, messageId), eq(primaryAgentLinkAuditEvents.event, "message_received"),
   )).limit(1);
   if (settled) return;
@@ -780,7 +794,8 @@ async function receiveMessage({ db, link: verified, envelope }: Parameters<Prima
     if (!evaluation) return { answer: { status: 404, json: { error: "No link matches.", code: "no_link" } } };
     const link = evaluation.link;
     const [prior] = await tx.select().from(primaryAgentLinkMessages).where(and(
-      eq(primaryAgentLinkMessages.linkId, link.id), eq(primaryAgentLinkMessages.direction, "inbound"), eq(primaryAgentLinkMessages.messageId, messageId),
+      eq(primaryAgentLinkMessages.companyId, link.companyId), eq(primaryAgentLinkMessages.linkId, link.id),
+      eq(primaryAgentLinkMessages.direction, "inbound"), eq(primaryAgentLinkMessages.messageId, messageId),
     )).for("update");
     if (prior) {
       if (prior.bodySha256 !== bodySha256 || (prior.inReplyToMessageId ?? null) !== inReplyTo) {
@@ -797,7 +812,7 @@ async function receiveMessage({ db, link: verified, envelope }: Parameters<Prima
       await inboundRefusal(tx, link, messageId, inReplyTo, "stale_generation", envelope.generation);
       return { answer: { status: 409, json: { error: "This message was sent on generations that are no longer the confirmed ones.", code: "stale_generation", generation: link.stopGeneration } } };
     }
-    if (await messagesInLastHour(tx, link.id) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR) {
+    if (await messagesInLastHour(tx, link) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR) {
       return { answer: { status: 429, json: { error: "Too many messages on this link in the last hour.", code: "link_rate_limited" } } };
     }
     const thread = await ensureThread(tx, link, evaluation.primaryAgentId, true);
@@ -832,18 +847,18 @@ async function receiveMessage({ db, link: verified, envelope }: Parameters<Prima
 registerPrimaryAgentLinkWaitsForPersonReader(async (db, link) =>
   await repliesWithoutThePerson(db, link) >= PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON);
 
-registerPrimaryAgentLinkRunningWorkReader(async (db, linkIds) => {
+registerPrimaryAgentLinkRunningWorkReader(async (db, companyId, linkIds) => {
   const result = new Map<string, PrimaryAgentLinkRunningWork[]>();
   for (const linkId of linkIds) result.set(linkId, []);
   if (linkIds.length === 0) return result;
   const rows = await db.select({ linkId: primaryAgentLinkMessages.linkId, runId: agentWakeupRequests.runId })
     .from(primaryAgentLinkMessages)
-    .innerJoin(agentWakeupRequests, eq(agentWakeupRequests.id, primaryAgentLinkMessages.wakeRequestId))
-    .where(and(inArray(primaryAgentLinkMessages.linkId, linkIds), eq(primaryAgentLinkMessages.direction, "inbound"), isNotNull(agentWakeupRequests.runId)));
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, primaryAgentLinkMessages.companyId), eq(agentWakeupRequests.id, primaryAgentLinkMessages.wakeRequestId)))
+    .where(and(eq(primaryAgentLinkMessages.companyId, companyId), inArray(primaryAgentLinkMessages.linkId, linkIds), eq(primaryAgentLinkMessages.direction, "inbound"), isNotNull(agentWakeupRequests.runId)));
   const runIds = [...new Set(rows.map((row) => row.runId!).filter(Boolean))];
   if (runIds.length === 0) return result;
   const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, issueId: heartbeatRuns.issueId, startedAt: heartbeatRuns.startedAt })
-    .from(heartbeatRuns).where(and(inArray(heartbeatRuns.id, runIds), inArray(heartbeatRuns.status, ["queued", "running"])));
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runIds), inArray(heartbeatRuns.status, ["queued", "running"])));
   const byId = new Map(runs.map((run) => [run.id, run]));
   for (const row of rows) {
     const run = row.runId ? byId.get(row.runId) : undefined;
@@ -875,20 +890,22 @@ export function startPrimaryAgentLinkMessageWork(
     async run(signal) {
       requested = false;
       const now = new Date();
+      // One worker serves every company of this server, so these scans name none. Each row they find is then read and
+      // written with its own company.
       const pendingWakes = await db.select().from(primaryAgentLinkMessages)
         .where(eq(primaryAgentLinkMessages.wakeState, "pending")).orderBy(asc(primaryAgentLinkMessages.createdAt)).limit(OUTBOX_BATCH);
       for (const row of pendingWakes) {
         signal.throwIfAborted();
         await requestWake(db, row);
       }
-      const due = await db.select({ id: primaryAgentLinkMessages.id }).from(primaryAgentLinkMessages).where(and(
+      const due = await db.select({ companyId: primaryAgentLinkMessages.companyId, id: primaryAgentLinkMessages.id }).from(primaryAgentLinkMessages).where(and(
         eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.state, "not_confirmed"),
         isNull(primaryAgentLinkMessages.inFlightAt),
         or(lte(primaryAgentLinkMessages.nextAttemptAt, now), lte(primaryAgentLinkMessages.deadlineAt, now)),
       )).orderBy(asc(primaryAgentLinkMessages.nextAttemptAt)).limit(OUTBOX_BATCH);
-      for (const { id } of due) {
+      for (const row of due) {
         signal.throwIfAborted();
-        await attemptDelivery(db, id);
+        await attemptDelivery(db, row);
       }
       // An attempt left in flight by a stopped process is unknown, not lost: try it again with the same id.
       await db.update(primaryAgentLinkMessages).set({ inFlightAt: null, nextAttemptAt: now, updatedAt: now }).where(and(

@@ -382,7 +382,10 @@ async function verifyStatement(db: Db, statement: UnverifiedStatement, link: Pri
   await verifyStatementWithAnchor(db, statement, link, rawBody, now);
 }
 
-/** Include idle halves at startup. expiresAt already covers the last whole second of allowed skew. */
+/**
+ * Include idle halves at startup. expiresAt already covers the last whole second of allowed skew. For every company of this
+ * server on purpose: it takes expired replay keys by their time alone and reads nothing.
+ */
 export async function purgeExpiredLinkStatements(db: Db) {
   const seen = primaryAgentLinkSeenStatements;
   await db.delete(seen).where(lt(seen.expiresAt, new Date()));
@@ -568,9 +571,9 @@ async function handleAccountLinkExchangeWithOutcome(
   }
   const token = envelope.data.claimToken?.trim();
   if (!token) return unauthenticated(refusal(403, "claim_invalid", "A valid claim token is required."));
-  const [claim] = await db.select().from(primaryAgentAccountLinks).where(
-    eq(primaryAgentAccountLinks.claimTokenHash, sha256Hex(token)),
-  );
+  const [claim] = await db.select().from(primaryAgentAccountLinks).where(and(
+    eq(primaryAgentAccountLinks.companyId, statement.claims.to_company), eq(primaryAgentAccountLinks.claimTokenHash, sha256Hex(token)),
+  ));
   if (!claim) return unauthenticated(refusal(403, "claim_invalid", "The claim token is not valid."));
   if (statement.peerServer !== claim.peerServer || statement.peerCompanyId !== claim.peerCompanyId
     || statement.peerUserId !== claim.peerUserId || statement.claims.to_company !== claim.companyId
