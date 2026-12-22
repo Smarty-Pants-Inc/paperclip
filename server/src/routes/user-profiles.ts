@@ -22,6 +22,7 @@ import { notFound } from "../errors.js";
 import { visibleIssueCondition } from "../services/issue-visibility.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { assertCompanyAccess } from "./authz.js";
+import { dashboardActivityCondition } from "../services/responsibility-privacy.js";
 
 type CompanyUserRow = {
   id: string;
@@ -384,6 +385,8 @@ export function userProfileRoutes(db: Db) {
             eq(activityLog.companyId, companyId),
             eq(activityLog.actorType, "user"),
             eq(activityLog.actorId, userId),
+            // As the company feed: a person's own private entries show to them only.
+            dashboardActivityCondition(req.actor.type === "board" ? req.actor.userId : null),
           ),
         )
         .orderBy(desc(activityLog.createdAt))

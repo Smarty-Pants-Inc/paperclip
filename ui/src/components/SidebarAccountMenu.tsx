@@ -1,5 +1,6 @@
 import { useState, type CSSProperties } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import {
   BookOpen,
   Flag,
@@ -190,6 +191,8 @@ export function SidebarAccountMenu({
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "account-menu");
 
   const signOutMutation = useSignOut({ onSignedOut: closeNavigationChrome });
 
@@ -206,6 +209,10 @@ export function SidebarAccountMenu({
 
   function handleSignOut() {
     signOutMutation.mutate();
+  }
+
+  if (holdSavedPaint) {
+    return <div data-sidebar-account="" aria-hidden="true" className="bg-border/50 px-3 py-2 dark:bg-muted"><div className="h-9" /></div>;
   }
 
   return (

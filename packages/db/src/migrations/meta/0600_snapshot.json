@@ -1,4 +1,6 @@
 {
+  "id": "321f8c01-6cf6-4646-8b43-a01d2004a29a",
+  "prevId": "7671aaad-ada5-4fa2-9a94-d2d2aaf19c85",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -24305,12 +24307,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
-        },
-        "runtime_receipt": {
-          "name": "runtime_receipt",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         }
       },
       "indexes": {
@@ -38860,7 +38856,7 @@
       "checkConstraints": {
         "company_fast_responses_configured": {
           "name": "company_fast_responses_configured",
-          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null) or (\"company_fast_responses\".\"connection_id\" is null and \"company_fast_responses\".\"model\" is null))"
+          "value": "(\"company_fast_responses\".\"connection_id\" is null) = (\"company_fast_responses\".\"grant_id\" is null) and (not \"company_fast_responses\".\"enabled\" or (\"company_fast_responses\".\"connection_id\" is not null and \"company_fast_responses\".\"model\" is not null))"
         }
       },
       "isRLSEnabled": false
@@ -44419,6 +44415,22 @@
           "method": "btree",
           "where": "CASE WHEN jsonb_typeof(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') > 0 ELSE false END",
           "concurrently": true
+        },
+        "heartbeat_runs_held_interrupted_preparation_idx": {
+          "name": "heartbeat_runs_held_interrupted_preparation_idx",
+          "columns": [
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"heartbeat_runs\".\"status\" in ('interrupted', 'failed') AND \"heartbeat_runs\".\"runtime_mode\" = 'legacy' AND \"heartbeat_runs\".\"runtime_mode_resolved_at\" IS NULL AND \"heartbeat_runs\".\"execution_stage\" = 'preparing'",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -78984,6 +78996,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": "now()"
+        },
+        "reasoning_display": {
+          "name": "reasoning_display",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
         }
       },
       "indexes": {
@@ -84304,7 +84323,5 @@
     "columns": {},
     "schemas": {},
     "tables": {}
-  },
-  "id": "73557369-52f1-45b2-bcfb-51268132225b",
-  "prevId": "acd813ee-e8ab-40bb-99c4-4d3918f9dcb9"
+  }
 }

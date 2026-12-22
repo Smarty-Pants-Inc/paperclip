@@ -162,6 +162,7 @@ export type {
 export type {
   InstanceExecutionMode,
   InstanceExperimentalSettings,
+  ModelAnswerName,
   InstanceExperimentalSettingsWithManaged,
   InstanceGeneralSettings,
   InstanceSettings,

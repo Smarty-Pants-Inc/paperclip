@@ -41,7 +41,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & { retryOfRunId?: string | null };
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -158,6 +158,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
     return !canRefresh;
   })();
+  // Fork: every automatic restart path checks its claimed opening and
+  // visible task history here, before selecting a thread.
+  if (taskSession && issueRef && context.forceFreshSession !== true &&
+      (run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string")) {
+    const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
+    if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
+      issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context })) context.forceFreshSession = true;
+  }
   const earlyResetTaskSession =
     context.workspaceSelectionChanged === true ||
     willForceFreshForToolRefresh ||

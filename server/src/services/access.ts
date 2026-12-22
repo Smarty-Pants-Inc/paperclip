@@ -8,6 +8,7 @@ import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notificat
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
+import { retireConnectionIntentGrants } from "./tool-access/connection-intent-policies.js"; // Fork: member departure revokes personal grants.
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -29,8 +30,6 @@ import {
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
-import { APPROVALS_DECIDE_PERMISSION } from "./approvals-decide-grant.js";
-// Fork: approvals:decide is a person's own delegation to their current main agent; generic grant setters never write it.
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -296,6 +295,7 @@ export function accessService(db: Db) {
         .where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIdsToDelete)))
         .orderBy(companySecrets.id).for("update", { noWait: true });
     }
+    await retireConnectionIntentGrants(tx, companyId, grantIds); // Fork: identify affected agents before removing delegations.
     await lockAgentRuntimeEvents(tx, companyId, { allActive: true });
     const removedDelegations = grantIds.length === 0 ? [] : await tx
       .delete(connectionGrantDelegations)
@@ -1071,12 +1071,9 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
-    // Fork: approvals:decide is personal, so invitation, plugin and generic grant writers never carry it.
-    const keptGrants = grants.filter((grant) =>
-      grant.permissionKey !== APPROVALS_DECIDE_PERMISSION);
-    await assertInboxReadGrantScopes(db, companyId, keptGrants);
+    await assertInboxReadGrantScopes(db, companyId, grants);
     await db.transaction(async (tx) => {
-      await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, keptGrants);
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
@@ -1086,9 +1083,9 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.principalId, principalId),
           ),
         );
-      if (keptGrants.length === 0) return;
+      if (grants.length === 0) return;
       await tx.insert(principalPermissionGrants).values(
-        keptGrants.map((grant) => ({
+        grants.map((grant) => ({
           companyId,
           principalType,
           principalId,
