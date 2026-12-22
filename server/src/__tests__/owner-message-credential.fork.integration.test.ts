@@ -17,6 +17,7 @@ import {
   agentWakeupRequests,
   approvals,
   authUsers,
+  companies,
   companyMemberships,
   heartbeatRuns,
   issueComments,
@@ -137,6 +138,7 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
           name: "paperclip_add_comment", arguments: { companyId: w.companyId, taskId: w.chat, requestId: randomUUID().toUpperCase(),
             body: "Answer everything that waits for me." } } }));
       expect(posted.result.isError ?? false, JSON.stringify(posted)).toBe(false);
+      return posted.result as unknown;
     };
   }
 
@@ -376,6 +378,43 @@ describeEmbeddedPostgres("the sign-in that sent the person's message (fork)", ()
     expect(await tries(w, byKey)).toEqual(asKeyWithNoRun);
     await ctx.db.update(runIdentityContexts).set({ status: "rejected" }).where(eq(runIdentityContexts.id, steer!.id));
     expect(await tries(w, own.asSP)).toEqual(answered);
+    await own.end();
+  }, 120_000);
+
+  it("no answer that carries a chat message says how it was sent: not to the person, another member, the agent or the assistant", async () => {
+    const w = await world();
+    const K = `user-${randomUUID()}`;
+    await ctx.db.insert(authUsers).values({ id: K, name: "Kim Example", email: `${K}@example.test`, emailVerified: true,
+      createdAt: new Date(), updatedAt: new Date() });
+    await ctx.db.insert(companyMemberships).values({ companyId: w.companyId, principalType: "user", principalId: K,
+      status: "active", membershipRole: "admin", updatedAt: new Date() });
+    const answers: Array<[string, request.Response]> = [];
+    const keep = async (name: string, call: request.Test) => { const res = await call; answers.push([name, res]); return res; };
+    const sent = await keep("the send", w.asP("post", `/issues/${w.chat}/comments`).send({ body: "First message.", clientRequestId: randomUUID() }));
+    const own = await turn(w);
+    const said = await (await assistant(w))();
+    const waiting = await keep("a send while the agent works", w.asP("post", `/issues/${w.chat}/comments`)
+      .send({ body: "Second message.", clientRequestId: randomUUID() }));
+    expect(await marks(w)).toEqual(["session", "mcp_oauth", "session"]);
+    const [company] = await ctx.db.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, w.companyId));
+    const asK = (path: string) => request(app).get(`/api${path}`).set("x-test-session", K).set("Origin", ORIGIN);
+    for (const [who, read] of [["P", (path: string) => w.asP("get", path)], ["K", asK], ["SP", (path: string) => own.asSP("get", path)]] as Array<[string, (path: string) => request.Test]>) {
+      await keep(`${who}: the list`, read(`/issues/${w.chat}/comments`));
+      await keep(`${who}: one message`, read(`/issues/${w.chat}/comments/${sent.body.id}`));
+      await keep(`${who}: the headless view`, read(`/issues/${w.chat}/comments?view=thread`));
+      await keep(`${who}: the chat's first load`, read(`/issues/${w.chat}/chat-bootstrap`));
+      await keep(`${who}: the task`, read(`/issues/${w.chat}`));
+      await keep(`${who}: the wake context`, read(`/issues/${w.chat}/heartbeat-context?wakeCommentId=${sent.body.id}`));
+    }
+    await keep("P: the first load by the address", w.asP("get", `/companies/by-prefix/${company!.prefix}/chats/${w.SP}/bootstrap`));
+    await keep("P: the waiting messages", w.asP("get", `/issues/${w.chat}/queued-comments`));
+    await keep("P: an edit of a waiting message", w.asP("patch", `/issues/${w.chat}/queued-comments/${waiting.body.id}`).send({ body: "Second message, changed." }));
+    // Every answer that carries a message was a real one, and none names the mark or its value.
+    const carried = answers.filter(([, res]) => res.status < 300 && /First message\.|Second message/.test(res.text)).map(([name]) => name);
+    expect(carried).toEqual(expect.arrayContaining(["the send", "a send while the agent works", "P: the list", "K: the list", "SP: the list",
+      "P: one message", "P: the chat's first load", "P: the first load by the address"]));
+    expect([...answers.map(([name, res]) => [name, res.text] as const), ["the assistant's tool", JSON.stringify(said)] as const]
+      .filter(([, text]) => /senderCredential|sender_credential|mcp_oauth/.test(text)).map(([name]) => name)).toEqual([]);
     await own.end();
   }, 120_000);
 

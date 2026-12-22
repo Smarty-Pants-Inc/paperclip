@@ -55,6 +55,17 @@ export function messageCredentialOf(actor: {
   }
 }
 
+/**
+ * A message's row without its mark, for every answer or export that carries the row. How a person signed in to write a
+ * message is theirs; the mark is for the server's own checks.
+ */
+export function withoutSenderCredential<T extends object>(comment: T): T {
+  if (!("senderCredential" in comment)) return comment;
+  const visible = { ...comment };
+  delete (visible as { senderCredential?: unknown }).senderCredential;
+  return visible;
+}
+
 const MAY_ANSWER: ReadonlySet<string> = new Set<MessageCredential>([
   "session", "cloud_tenant", "cloud_support", "local_implicit", "board_key",
 ]);
