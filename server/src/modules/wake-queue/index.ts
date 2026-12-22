@@ -156,7 +156,7 @@ export function createWakeQueue(db: Db, deps: WakeQueueDeps) {
               throw new Error("wake-queue: admission does not match the locked issue");
             }
             const run = await admitFresh(input);
-            if (!run && input.explicitContinuationRunId) throw new FreshIssueAdmissionRollbackError();
+            if (!run && (input.explicitContinuationRunId || input.rollBackWithoutRun)) throw new FreshIssueAdmissionRollbackError();
             return run;
           }, deferBlockedWake),
         });

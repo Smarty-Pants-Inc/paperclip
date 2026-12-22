@@ -146,6 +146,8 @@ export type IssueAdmissionTarget = {
   issueId: string;
   durableChatRequest?: DurableChatWakeupRequest;
   deferWhilePaused?: (tx: IssueAdmissionDbTransaction, issue: IssueAdmissionRow) => Promise<boolean>;
+  /** Asked once, after every gate, when admission starts nothing: false rolls back what the gates wrote. */
+  keepsRefusal?: (tx: IssueAdmissionDbTransaction) => Promise<boolean>;
 };
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
@@ -409,7 +411,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           const sourceRunId = readNonEmptyString(parseObject(row.payload?.dependencyWait).runId);
           let decision: SavedDecision | null = null;
           // A person's message saved behind a stopped run's workspace hold. The drain promotes it, but never lifts the
-          // hold's block: the recovery callback hands that message to admission.
+          // hold's block: the recovery callback and the resolved-hold pass hand that message to admission.
           const stopMessage = await savedStopMessageMayStart(tx, { companyId, issueId, wake: row, releasedBy: run });
           if (stopMessage) {
             // This message alone waits for its person: the requests behind it do not.
@@ -1906,14 +1908,14 @@ export type IssueWakeContinuationResult = NonNullable<Awaited<ReturnType<typeof 
 
 export class FreshIssueAdmissionRollbackError extends Error {
   constructor() {
-    super("wake-queue: fresh issue admission aborted after continuation write");
+    super("wake-queue: issue admission started no run and is rolled back");
     this.name = "FreshIssueAdmissionRollbackError";
   }
 }
 
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
-    { companyId, issueId, durableChatRequest, deferWhilePaused }: IssueAdmissionTarget,
+    { companyId, issueId, durableChatRequest, deferWhilePaused, keepsRefusal }: IssueAdmissionTarget,
     evaluate: (tx: IssueAdmissionDbTransaction, stores: {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
@@ -1966,7 +1968,7 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId, issueId });
           },
         });
-        return evaluate(tx, {
+        const outcome = await evaluate(tx, {
           lockedIssue,
           lockIssue,
           recovery: {
@@ -2009,6 +2011,9 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           writer: createWakeAdmissionWriter(tx, companyId),
           fresh: createFreshIssueRunStore(tx, companyId),
         });
+        if ((outcome.kind === "skipped" || outcome.kind === "deferred") && await keepsRefusal?.(tx) === false)
+          throw new FreshIssueAdmissionRollbackError();
+        return outcome;
       }));
     } catch (error) {
       if (isExternalChatWaitAuthorizationContention(error) || error instanceof FreshIssueAdmissionRollbackError) return null;

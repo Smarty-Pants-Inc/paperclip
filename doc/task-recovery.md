@@ -153,15 +153,30 @@ The recovery callback, admission and the release drain all ask it, under the
 task lock:
 
 - The message may start while the task is Todo, In progress or In review, or
-  while it is blocked only by that hold. Admission lifts the hold's block in the
-  transaction that queues the run. Any newer block, and Done, Cancelled or
+  while it is blocked only by that hold. Any newer block, and Done, Cancelled or
   Backlog, keep the message saved.
+- The hold is the one the message's wait names, also under a Pause. It stays
+  locked until the decision commits. A message is matched to a hold by time only
+  when its wait names none.
+- Admission lifts the hold's block as its last step, together with the run it
+  queues. When a gate refuses (a daily limit, a budget, a paused agent, another
+  run of the task), the task keeps its block and the message stays saved. A gate
+  that blocks the task itself, for workspace settings that cannot run, replaces
+  the hold's block with its own, and the message then waits for a person.
+- Once the save is verified, the message's wait carries `awaitsStart`. The
+  periodic pass over resolved holds sends the message by that mark until it
+  starts, also when a gate has written its own reason into the wait. The first
+  refusal stays as the record. A later one that leaves the task as it was is
+  rolled back, so trying again adds no request, activity or comment.
 - The run carries the task version it was admitted at, and dispatch checks it
   until the first turn. If dispatch hands the message back, the run records the
   version it still owned, its own checkout included. The message starts again by
   itself only while the task is still at that version. After any other change it
   waits for new input from a person: their next message, a Retry, or a move that
   starts a run of its own, which takes the message along.
+- A newer message that already waits is such input, whether it was written before
+  or after the change. The older message then starts first, so a newer one never
+  overtakes it.
 
 The hold keeps refusing replay of the stopped work.
 

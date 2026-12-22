@@ -99,6 +99,8 @@ type FreshIssueRunInput = {
   /** A model correction repeats the saved turn, not newly queued input. */
   retryOnlySource?: boolean;
   explicitContinuationRunId: string | null;
+  /** Admission already changed the task for this run: without a run, nothing of it stays. */
+  rollBackWithoutRun?: boolean;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
   reconciledActionId?: string | null;

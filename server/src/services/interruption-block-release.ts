@@ -28,10 +28,10 @@ export function attributeBlock(entry: BlockEntry | undefined,
 
 type SourceRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt">;
 
-export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSelect,
-  actions: Array<typeof issueRecoveryActions.$inferSelect>, sources: SourceRun[], successorRunId: string | null,
-  details: { reason: string; requestId: string } | null = null): Promise<{ statusVersion: number } | null> {
-  if (task.status !== "blocked" || task.unblockDescriptor) return null;
+/** Whether the task's block is still the one these holds set: no person's block, no unblock action, no open blocker. */
+export async function interruptionBlockMayLift(db: Db, task: typeof issues.$inferSelect,
+  actions: Array<typeof issueRecoveryActions.$inferSelect>, sources: SourceRun[]): Promise<boolean> {
+  if (task.status !== "blocked" || task.unblockDescriptor) return false;
   const sourceFor = (action: typeof issueRecoveryActions.$inferSelect) =>
     sources.find(run => run.id === String(action.evidence.runId ?? action.evidence.sourceRunId));
   const blockedAt = task.blockedTransitionAt?.getTime();
@@ -40,7 +40,7 @@ export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSe
   const owned = actions.some(action => { const run = sourceFor(action); return run && holdOwnsBlockedStatus(action, task, run); })
     || (receiptless && task.lastStatusDecisionId === null && blockedAt !== undefined
       && sources.some(run => run.finishedAt !== null && blockedAt >= run.finishedAt.getTime() - 1_000));
-  if (!owned) return null;
+  if (!owned) return false;
   const [blockEntry] = blockedAt === undefined ? [] : await db.select({ actorType: activityLog.actorType,
     actorId: activityLog.actorId, agentId: activityLog.agentId, details: activityLog.details }).from(activityLog).where(and(
     eq(activityLog.companyId, task.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id),
@@ -48,12 +48,18 @@ export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSe
       and ${new Date(blockedAt + BLOCK_ATTRIBUTION_WINDOW_MS).toISOString()}::timestamptz`,
     blockedStatusDetailsSql(activityLog.details),
   )).orderBy(desc(activityLog.createdAt)).limit(1);
-  if (attributeBlock(blockEntry, task.assigneeAgentId) === "user") return null;
+  if (attributeBlock(blockEntry, task.assigneeAgentId) === "user") return false;
   const [openBlocker] = await db.select({ id: issueRelations.id }).from(issueRelations)
     .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
     .where(and(eq(issueRelations.companyId, task.companyId), eq(issueRelations.relatedIssueId, task.id),
       eq(issueRelations.type, "blocks"), sql`${issues.status} not in ('done', 'cancelled')`)).limit(1);
-  if (openBlocker) return null;
+  return !openBlocker;
+}
+
+export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSelect,
+  actions: Array<typeof issueRecoveryActions.$inferSelect>, sources: SourceRun[], successorRunId: string | null,
+  details: { reason: string; requestId: string } | null = null): Promise<{ statusVersion: number } | null> {
+  if (!await interruptionBlockMayLift(db, task, actions, sources)) return null;
   const lifted = await db.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null,
     updatedAt: new Date() }).where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id),
     eq(issues.status, "blocked"), eq(issues.statusVersion, task.statusVersion)))
