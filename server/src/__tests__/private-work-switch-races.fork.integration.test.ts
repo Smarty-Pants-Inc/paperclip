@@ -403,14 +403,27 @@ describe("private work across concurrent requests and restarts", () => {
 
   async function backgroundWrites(failure: string) {
     const name = "example.background";
-    await installReporter(api, home, name, company, closed, owner.id, failure);
+    await installReporter(api, home, name, company, closed, owner.id, other, failure);
     const path = `/plugins/${name}`;
     ok(await api("POST", `${path}/config`, { companyId: company, configJson: {} }));
-    const [job] = ok(await api("GET", `${path}/jobs`)) as unknown as { id: string }[];
+    const jobs = ok(await api("GET", `${path}/jobs`)) as unknown as { id: string; jobKey: string }[];
+    const trigger = async (key: string, message: string) => {
+      const job = jobs.find(entry => entry.jobKey === key);
+      expect(job, key).toBeDefined();
+      const start = server.log.length;
+      ok(await api("POST", `${path}/jobs/${job!.id}/trigger`, {}));
+      const logged = await server.readLog(start, line => line.includes(message));
+      expect.soft(logged.includes(failure), message).toBe(false);
+    };
     const start = server.log.length;
-    ok(await api("POST", `${path}/jobs/${job!.id}/trigger`, {}));
-    const jobLog = await server.readLog(start, line => line.includes("plugin job failed"));
-    expect.soft(jobLog.includes(failure), "job error log").toBe(false);
+    await trigger("report", "plugin job failed");
+    const report = await server.readLog(start, line => line.includes("Report write failed"));
+    expect.soft(JSON.parse(report).receivedTitle, "the worker received the original error").toBe(true);
+    expect.soft(report.includes(failure), "nested warning metadata").toBe(false);
+    expect.soft(server.log.slice(start).some(line => line.includes("Mailbox is full") && line.includes("orders")),
+      "the plugin's own words survive").toBe(true);
+    await trigger("background", "Unhandled rejection");
+    await trigger("session", "Failed to handle session event notification");
     const from = server.log.length;
     await task("Request a report");
     const eventLog = await server.readLog(from, line => line.includes("Event handler") && line.includes("issue.created"));

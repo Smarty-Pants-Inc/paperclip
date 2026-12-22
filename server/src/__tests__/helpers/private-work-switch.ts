@@ -209,7 +209,7 @@ export async function withFailures(db: ReturnType<typeof createDb>, run: (marker
 }
 
 // A job and an event use the SDK's actual error propagation, not the synchronous action response.
-export async function installReporter(api: Api, home: string, name: string, companyId: string, projectId: string, actorUserId: string, title: string) {
+export async function installReporter(api: Api, home: string, name: string, companyId: string, projectId: string, actorUserId: string, agentId: string, title: string) {
   const root = join(home, name);
   await mkdir(root);
   await writeFile(join(root, "package.json"), JSON.stringify({
@@ -218,8 +218,8 @@ export async function installReporter(api: Api, home: string, name: string, comp
   const manifest = {
     id: name, apiVersion: 1, version: "1.0.0", displayName: "Reports", description: "File reports",
     author: "Example", categories: ["automation"], entrypoints: { worker: "./worker.js" },
-    capabilities: ["issues.create", "events.subscribe", "jobs.schedule"],
-    jobs: [{ jobKey: "report", displayName: "File report", schedule: "0 0 1 1 *" }],
+    capabilities: ["issues.create", "events.subscribe", "jobs.schedule", "agent.sessions.create", "agent.sessions.send"],
+    jobs: ["report", "background", "session"].map(jobKey => ({ jobKey, displayName: jobKey, schedule: "0 0 1 1 *" })),
   };
   await writeFile(join(root, "manifest.js"), "export default " + JSON.stringify(manifest));
   const sdk = new URL("../../../node_modules/@paperclipai/plugin-sdk/dist/index.js", import.meta.url);
@@ -227,7 +227,30 @@ export async function installReporter(api: Api, home: string, name: string, comp
     import { definePlugin, runWorker } from ${JSON.stringify(sdk.href)};
     runWorker(definePlugin({ async setup(ctx) {
       const file = () => ctx.issues.create(${JSON.stringify({ companyId, projectId, title, actor: { actorUserId } })});
-      ctx.jobs.register("report", file);
+      ctx.jobs.register("report", async () => {
+        ctx.logger.error("Mailbox is full", { eventType: "mail.received", mailbox: "orders" });
+        try { await file(); }
+        catch (err) {
+          ctx.logger.warn("Report write failed", {
+            receivedTitle: err.message.includes(${JSON.stringify(title)}), details: [{ reason: err.message }],
+          });
+          throw err;
+        }
+      });
+      ctx.jobs.register("background", async () => { void file(); });
+      ctx.jobs.register("session", async () => {
+        const company = ${JSON.stringify(companyId)};
+        const session = await ctx.agents.sessions.create(${JSON.stringify(agentId)}, company, { reason: "Discuss a report" });
+        let filed = false;
+        await ctx.agents.sessions.sendMessage(session.sessionId, company, {
+          prompt: "Prepare a report",
+          onEvent: async () => {
+            if (filed) return;
+            filed = true;
+            await file();
+          },
+        });
+      });
       let sent = false;
       ctx.events.on("issue.created", async event => {
         if (sent || event.companyId !== ${JSON.stringify(companyId)}) return;

@@ -167,15 +167,27 @@ function contentFreeErrorCause(error: unknown): { name: string; code?: string | 
   return { name, ...(code !== undefined ? { code } : {}), ...(frames ? { stack: frames } : {}) };
 }
 
-/**
- * A task write error can come back from a worker through a job, a gateway call or the SDK's
- * event log. Keep the reply intact. Only the log gets diagnostics instead of the task text.
- */
-export function logPluginFailure(log: Logger, fields: Record<string, unknown>, message: string) {
-  if (!newPrivateRootsDisabled()) return log.error(fields, message);
-  if (typeof fields.eventType === "string") {
-    // The SDK repeats the message in its metadata stack. Keep neither.
-    return log.error({ pluginLogLevel: "error", eventType: fields.eventType }, "[plugin] Event handler failed");
+// The SDK can repeat a database message in an event, a rejected promise or a session
+// callback, including in a nested stack. Keep the plugin's own words before the query.
+function withoutQueryText(value: string): string {
+  const start = value.indexOf("Failed query:");
+  return start === -1 ? value : value.slice(0, start) + "Failed query: [REDACTED]";
+}
+
+function cleanWorkerField(value: unknown): unknown {
+  if (typeof value === "string") return withoutQueryText(value);
+  if (Array.isArray(value)) return value.map(cleanWorkerField);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cleanWorkerField(item)]));
+}
+
+/** Only change what goes to the server log, never the worker's error reply or job result. */
+export function logPluginMessage(log: Logger, fields: Record<string, unknown>, message: string, workerLevel?: string) {
+  const level = workerLevel === "warn" || workerLevel === "debug" || workerLevel === "error"
+    ? workerLevel : workerLevel === undefined ? "error" : "info";
+  if (!newPrivateRootsDisabled()) return log[level](fields, message);
+  if (workerLevel !== undefined) {
+    return log[level](cleanWorkerField(fields) as Record<string, unknown>, withoutQueryText(message));
   }
   const { err, ...context } = fields;
   log.error({ ...context, errorContext: contentFreeErrorCause(err) }, message);

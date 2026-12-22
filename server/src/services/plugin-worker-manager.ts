@@ -73,7 +73,7 @@ import {
   validateLoginSessionHome,
   type LoginCommandKey,
 } from "./login-command.js";
-import { logger, logPluginFailure } from "../middleware/logger.js";
+import { logger, logPluginMessage } from "../middleware/logger.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { context as otelContext } from "@opentelemetry/api";
 import { newPrivateRootsDisabled } from "./new-private-root.js";
@@ -3050,17 +3050,7 @@ export function createPluginWorkerHandle(
         pluginTimestamp: new Date().toISOString(),
       };
 
-      if (level === "error" && typeof meta?.eventType === "string") {
-        logPluginFailure(log, logFields, `[plugin] ${msg}`);
-      } else if (level === "error") {
-        log.error(logFields, `[plugin] ${msg}`);
-      } else if (level === "warn") {
-        log.warn(logFields, `[plugin] ${msg}`);
-      } else if (level === "debug") {
-        log.debug(logFields, `[plugin] ${msg}`);
-      } else {
-        log.info(logFields, `[plugin] ${msg}`);
-      }
+      logPluginMessage(log, logFields, `[plugin] ${msg}`, level);
       return;
     }
 

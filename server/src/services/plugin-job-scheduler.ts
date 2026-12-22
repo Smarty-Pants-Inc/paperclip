@@ -11,7 +11,7 @@ import { reconcilePluginJobClaims } from "./plugin-job-claims.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 import { parseCron, nextCronTick, validateCron } from "./cron.js";
 import { trackIdleWork } from "./task-admission.js";
-import { logger, logPluginFailure } from "../middleware/logger.js";
+import { logger, logPluginMessage } from "../middleware/logger.js";
 import {
   SINGLETON_LEADER_SCOPES,
   type SingletonLeaderScope,
@@ -207,7 +207,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       }, jobTimeoutMs);
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
-      logPluginFailure(log, { jobId: job.id, runId, err }, "plugin job failed");
+      logPluginMessage(log, { jobId: job.id, runId, err }, "plugin job failed");
     }
     const finishedAt = new Date();
     pendingSettlements.set(job.id, { persist: () => db.transaction(async tx => {
