@@ -16,8 +16,9 @@ import { logger } from "../middleware/logger.js";
  *   POST /companies/{companyId}/approvals for a plain approval with a linked task. A card or approval that another
  *   place makes has no record, and stays the person's own.
  * - A task's part of the state is `issues.owner_change_count`, which a database trigger raises when the task's user
- *   assignee, project or parent really changes, for the task and for every task above it, up to the top: the person of a
- *   task above can be the one whose card it is.
+ *   assignee, project, parent, channel or responsible person really changes, for the task and for every task above it, up
+ *   to the top: the person of a task above can be the one whose card it is. Who may read a task or a channel is not
+ *   counted.
  */
 
 /** The reasons, besides being the addressee, for which a card's fresh audience makes it a person's own. */

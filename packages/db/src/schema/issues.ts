@@ -50,8 +50,8 @@ export const issues = pgTable(
     scope: text("scope").$type<IssueScope>().notNull().default("board"),
     statusVersion: bigint("status_version", { mode: "number" }).notNull().default(0),
     /**
-     * How often the task's user assignee, project or parent has really changed. Only the database trigger
-     * paperclip_issue_owner_change raises it, in the same row update. A card or an approval that recorded whose it was
+     * How often the task's user assignee, project, parent, channel or responsible person has really changed. Only the
+     * database trigger paperclip_issue_owner_change raises it, in the same row update. A card or an approval that recorded whose it was
      * when it was made (recorded_task_state) compares it.
      */
     ownerChangeCount: integer("owner_change_count").notNull().default(0),

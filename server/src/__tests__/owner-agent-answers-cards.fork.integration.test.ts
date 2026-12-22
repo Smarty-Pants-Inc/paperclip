@@ -18,6 +18,8 @@ import {
   agentWakeupRequests,
   approvals,
   authUsers,
+  channelAccessMembers,
+  channels,
   companies,
   companyMemberships,
   heartbeatRuns,
@@ -258,7 +260,9 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await switchFor(w, w.asP, true);
     const items = [{ id: "intro", label: "Intro" }, { id: "pricing", label: "Pricing" },
       { id: "claims", label: "Claims", qualityReview: { key: "claims-check" } }];
+    // X's own run on the task has set its responsible person, as every run on a task does.
     const verdicts = await card(w, { kind: "request_item_verdicts", title: "Review the sections",
+      issueId: await task(w, { responsibleUserId: w.P }),
       payload: { version: 1, prompt: "Review each section", items, verdicts: ["approve", "reject"], requireReasonOn: ["reject"] } });
     const byP = await request(app(w.asP)).post(`/api/issues/${verdicts.issueId}/interactions/${verdicts.id}/verdicts`)
       .send({ verdicts: [{ id: "intro", verdict: "approve" }] });
@@ -276,6 +280,21 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(resultItems.find(item => item.id === "pricing")).toMatchObject({ resolvedByAgentId: w.SP, resolvedByRunId: sp.runId,
       resolvedForUserId: w.P });
     expect(resultItems.find(item => item.id === "pricing")!.resolvedByUserId).toBeUndefined();
+  }, 60_000);
+
+  it("A1w: on a task with no responsible person, the run that P's first item answer starts fills in P, and SP may not give the next item", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const items = [{ id: "intro", label: "Intro" }, { id: "pricing", label: "Pricing" }];
+    const verdicts = await card(w, { kind: "request_item_verdicts", title: "Review the sections",
+      payload: { version: 1, prompt: "Review each section", items, verdicts: ["approve", "reject"], requireReasonOn: ["reject"] } });
+    const verdict = (http: ReturnType<typeof app>, id: string) => request(http)
+      .post(`/api/issues/${verdicts.issueId}/interactions/${verdicts.id}/verdicts`).send({ verdicts: [{ id, verdict: "approve" }] });
+    expect((await verdict(app(w.asP), "intro")).status).toBe(200);
+    await expect.poll(async () => (await ctx.db.select({ userId: issues.responsibleUserId }).from(issues)
+      .where(eq(issues.id, verdicts.issueId)))[0]!.userId, { timeout: 15_000 }).toBe(w.P);
+    expect(answerOf(await verdict((await runFrom(w, w.SP, w.P, w.pChat)).http, "pricing"))).toEqual(NOT_THEIRS);
+    expect((await verdict(app(w.asP), "pricing")).status).toBe(200);
   }, 60_000);
 
   /** The task's own row, as the routes left it. */
@@ -1156,7 +1175,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await decisionPrioritization(w, true);
     try {
       const items = [{ id: "intro", label: "Intro" }, { id: "pricing", label: "Pricing" }];
-      const reviewCard = (title: string) => card(w, { kind: "request_item_verdicts", title,
+      // X's own run on the task has set its responsible person, as every run on a task does.
+      const reviewCard = async (title: string) => card(w, { kind: "request_item_verdicts", title, issueId: await task(w, { responsibleUserId: w.P }),
         payload: { version: 1, prompt: "Review each section", items, verdicts: ["approve", "reject"], requireReasonOn: ["reject"] } });
       const verdict = (http: ReturnType<typeof app>, row: { issueId: string; id: string }, id: string) =>
         request(http).post(`/api/issues/${row.issueId}/interactions/${row.id}/verdicts`).send({ verdicts: [{ id, verdict: "approve" }] });
@@ -1577,10 +1597,16 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect([answerOf(await acceptCard(sp.http, ofK)), await status(ofK.id)]).toEqual([NOT_THEIRS, "pending"]);
   }, 60_000);
 
-  it("A29e: a card that an agent raises with its request_human_input tool on P's task is answered by SP for P", async () => {
+  it.each([["P's task", false], ["a task whose responsible person was filled in when its run started", true]] as const)(
+    "A29e: a card that an agent raises with its request_human_input tool on %s is answered by SP for P", async (_name, filled) => {
     const w = await world();
     await switchFor(w, w.asP, true);
-    const pTask = await task(w, { createdByAgentId: null, createdByUserId: w.P });
+    const pTask = await task(w, filled ? FREE : { createdByAgentId: null, createdByUserId: w.P });
+    if (filled) {
+      await change((await runFrom(w, w.SP, w.P, w.pChat)).http, pTask, { assigneeAgentId: w.X });
+      await expect.poll(async () => (await ctx.db.select({ userId: issues.responsibleUserId }).from(issues)
+        .where(eq(issues.id, pTask)))[0]!.userId, { timeout: 15_000 }).toBe(w.P);
+    }
     const runId = randomUUID();
     await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId: w.X, status: "running", runtimeMode: "native",
       invocationSource: "assignment", issueId: pTask, nativeIssueId: pTask, startedAt: new Date(), contextSnapshot: { issueId: pTask } } as never);
@@ -1637,6 +1663,64 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const kept = await chain();
     await both("unchanged", kept.own, [[sp.http, kept.middle, { title: "Renamed", priority: "high" }]]);
     expect(outcomes.unchanged).toEqual([[200, null], [200, null]]);
+  }, 120_000);
+
+  it("A29g: a change of the task's channel or responsible person ends the record too", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { card: raise, approval: raiseApproval } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    /** A private channel that these people and agents may read, and nobody else. */
+    const channel = async (path: string, members: Array<["user" | "agent", string]>) => {
+      const [made] = await ctx.db.insert(channels).values({ companyId: w.companyId, path, visibility: "private" }).returning();
+      await ctx.db.insert(channelAccessMembers).values(members.map(([subjectType, subjectId]) =>
+        ({ companyId: w.companyId, channelId: made!.id, subjectType, subjectId })));
+      return made!.id;
+    };
+    const pats = await channel("pats", [["user", w.P], ["agent", w.SP], ["agent", w.X]]);
+    await channel("kims", [["user", w.K], ["agent", w.SP], ["agent", w.X]]);
+    const project = async (decisionOwnerUserId: string | null) => (await ctx.db.insert(projects)
+      .values({ companyId: w.companyId, name: `Launch ${randomUUID().slice(0, 8)}`, decisionOwnerUserId } as never).returning())[0]!.id;
+    const responsible = async (issueId: string) => (await ctx.db.select({ userId: issues.responsibleUserId }).from(issues)
+      .where(eq(issues.id, issueId)))[0]!.userId;
+    const HELD = { ...FREE, status: "backlog" };
+    const outcomes: Record<string, unknown> = {};
+    /** X's card and approval on the task: P's when made, not P's after `away`, and P's again after SP's `back`. */
+    const road = async (name: string, issueId: string, away: () => Promise<unknown>, back: () => Promise<unknown>) => {
+      const row = await raise(issueId);
+      const asked = await raiseApproval([issueId]);
+      await away();
+      const between = [answerOf(await acceptCard(sp.http, row)), await approve(sp.http, asked.id)];
+      await back();
+      const after = [answerOf(await acceptCard(sp.http, row)), await approve(sp.http, asked.id)];
+      outcomes[name] = { between: between.map(answer => answer[0]), after };
+    };
+
+    const one = await task(w, { ...HELD, projectId: await project(w.P) });
+    await road("K becomes responsible, then a private channel shuts K out", one, async () => {
+      await change(app(w.asK), one, { assigneeAgentId: w.W });
+      expect(await responsible(one)).toBe(w.K);
+    }, () => change(sp.http, one, { channel: "pats" }));
+
+    const two = await task(w, { ...HELD, projectId: await project(w.P), responsibleUserId: w.K, channelId: pats, scope: "channel" });
+    await road("taken out of the private channel, and put back", two,
+      () => change(app(w.asP), two, { channel: null }), () => change(sp.http, two, { channel: "pats" }));
+
+    const kProject = await project(w.K);
+    const three = await task(w, { ...HELD, projectId: kProject, responsibleUserId: w.P });
+    await road("P is responsible, moved to K's private channel, and taken out", three,
+      () => change(app(w.asK), three, { channel: "kims" }), () => change(sp.http, three, { channel: null }));
+
+    await ctx.db.update(companies).set({ defaultDecisionOwnerUserId: w.P }).where(eq(companies.id, w.companyId));
+    const open = await project(null);
+    const four = await task(w, { ...FREE, projectId: open });
+    await road("nobody is responsible, then a run fills in P", four,
+      () => ctx.db.update(projects).set({ decisionOwnerUserId: w.K } as never).where(eq(projects.id, open)), async () => {
+        await change(sp.http, four, { assigneeAgentId: w.W });
+        await expect.poll(() => responsible(four), { timeout: 15_000 }).toBe(w.P);
+      });
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(outcomes).map(name =>
+      [name, { between: [403, 403], after: [NOT_THEIRS, NOT_THEIRS] }])));
   }, 120_000);
 
   it("A30: a card P raised himself stays P's after the review rule is dropped or the task leaves review and returns; X's card there does not", async () => {
