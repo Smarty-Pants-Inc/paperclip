@@ -8,14 +8,27 @@ import type {
   TransportCloseReason,
 } from "../vendor/paperclip-runner/index.js";
 
-const DEFAULT_STARTUP_DEADLINE_MS = 60_000;
+// Fork: a sandbox provider's edge can shut out every new connection from this server for about 65 s at a time (HTTP
+// 429, or a refused or held dial). A start waits past one whole shut-out instead of giving up inside it; the Runner's
+// one-use bootstrap ticket lives longer than this wait (RUNNER_LAUNCH_TICKET_TTL_MS).
+const DEFAULT_STARTUP_DEADLINE_MS = 120_000;
 const DEFAULT_RECOVERY_GRACE_MS = REMOTE_RUNNER_RECONNECT_GRACE_MS;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
 // Before the first authentication runnerd is usually still starting, and it
 // listens within tens of ms of its start: redial on a short fixed step for a
 // bounded number of dials, then fall back to the recovery backoff.
-const STARTUP_REDIAL_MS = 100, STARTUP_FAST_REDIALS = 30;
+// Fork: 250 ms steps for the same 3 s (they were 100 ms): most dials of an ordinary start met a port not open yet, and
+// each one counts toward the shut-out above. A start waits about 0.1 s longer at most.
+const STARTUP_REDIAL_MS = 250, STARTUP_FAST_REDIALS = 12;
+// Fork: a dial the provider's edge turned away is not a Runner still starting, and dialling faster can prolong the
+// shut-out. A 429 waits for its Retry-After, or these steps; a refused or held dial starts as low as a starting Runner's
+// redial, since the first dials of an ordinary start can meet a port that is not open yet, and doubles from there.
+// Every wait is jittered so runs do not return together.
+const RATE_LIMITED_REDIAL_MS = [2_000, 4_000, 8_000] as const;
+const REFUSED_REDIAL_MS = [100, 150, 250, 500, 1_000, 2_000, 4_000, 8_000] as const;
+// The last dial of a wait keeps this much of the deadline for the sign-in that follows it.
+const FINAL_REDIAL_RESERVE_MS = 5_000;
 // A runner can legitimately stay silent for many minutes while its provider
 // waits on a long foreground tool call. Protocol pings distinguish that quiet
 // but live runner from a half-open connection (for example a preview proxy that
@@ -323,6 +336,7 @@ async function openEndpoint(input: {
       reject(
         Object.assign(new Error("runner_ingress_upgrade_rejected"), {
           statusCode,
+          retryAfterMs: retryAfterMs(response.headers["retry-after"]),
         }),
       );
     });
@@ -388,6 +402,20 @@ async function waitForPrpReady(input: {
   return false;
 }
 
+/** Fork: how the provider's edge turned a dial away, or null when the failure says nothing about it. */
+function edgeRefusal(endpoint: RunnerIngressEndpoint, error: unknown, statusCode: number | null): "rate_limited" | "refused" | null {
+  if (endpoint.kind !== "authenticated_websocket") return null;
+  if (statusCode !== null) return statusCode === 429 ? "rate_limited" : null;
+  const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code?: unknown }).code) : "";
+  return ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EPIPE"].includes(code)
+    || (error instanceof Error && /Opening handshake has timed out/i.test(error.message)) ? "refused" : null;
+}
+
+/** A Retry-After in whole seconds; a date or anything else is ignored. */
+function retryAfterMs(value: unknown): number | null {
+  return typeof value === "string" && /^\d{1,4}$/.test(value.trim()) ? Number(value.trim()) * 1_000 : null;
+}
+
 export interface RunnerPrpOutboundHandle {
   readonly ready: Promise<void>;
   /** Rejects only when active-run recovery has exhausted its fixed budget. */
@@ -415,6 +443,8 @@ export function connectRunnerPrpIngress(input: {
     state: "connecting" | "authenticated" | "reconnecting" | "failed" | "closed",
     failureCode?: RunnerIngressFailureCode,
   ) => void;
+  /** Fork: the provider's edge turned a dial away and the next one waits. Carries no address and no provider text. */
+  onDialRefused?: (refusal: { httpStatus: number | null; refusals: number; redialInMs: number }) => void;
 }): RunnerPrpOutboundHandle {
   const abort = new AbortController();
   const ownedWires = new Set<WsJsonWireConnection>();
@@ -481,6 +511,7 @@ export function connectRunnerPrpIngress(input: {
   const loop = (async () => {
     let attempt = 0;
     let consecutiveRefreshes = 0;
+    let refusals = 0;
     let recoveryDeadline = startupDeadline;
     // A runner whose connection lease lapsed exits without another
     // authenticated frame. Keep the authority's reason so the run log and the
@@ -537,6 +568,7 @@ export function connectRunnerPrpIngress(input: {
         input.onStateChange?.("authenticated");
         if (abort.signal.aborted) return;
         attempt = 0;
+        refusals = 0;
         consecutiveRefreshes = 0;
         leaseFailureCode = null;
         stopLiveness = opened.wire.monitorLiveness({
@@ -633,6 +665,21 @@ export function connectRunnerPrpIngress(input: {
           input.onStateChange?.("failed", terminal.code);
           failureReject(terminal);
           return;
+        }
+        const refusal = edgeRefusal(endpoint, error, statusCode);
+        if (refusal !== null) {
+          const steps = refusal === "rate_limited" ? RATE_LIMITED_REDIAL_MS : REFUSED_REDIAL_MS;
+          const asked = (error as { retryAfterMs?: number | null }).retryAfterMs ?? null;
+          const wait = asked !== null && asked > 0
+            ? asked * (1 + random() * 0.25)
+            : steps[Math.min(refusals, steps.length - 1)]! * (0.75 + random() * 0.5);
+          refusals += 1;
+          const remaining = recoveryDeadline - Date.now();
+          const redialInMs = Math.max(1, Math.round(Math.min(wait,
+            remaining > FINAL_REDIAL_RESERVE_MS ? remaining - FINAL_REDIAL_RESERVE_MS : remaining)));
+          input.onDialRefused?.({ httpStatus: statusCode, refusals, redialInMs });
+          await delay(redialInMs, abort.signal);
+          continue;
         }
         const fast = !readySettled && attempt < STARTUP_FAST_REDIALS;
         const base = fast ? STARTUP_REDIAL_MS : RECONNECT_DELAYS_MS[
