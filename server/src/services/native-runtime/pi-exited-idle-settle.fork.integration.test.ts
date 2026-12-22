@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { appendFile, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { expect } from "vitest";
 import { realProcessIt, stopOwnedProcessGroup } from "../../__tests__/helpers/native-restart.js";
@@ -10,6 +12,108 @@ import { nativeSessionFailureSourceCode } from "./native-session-executor.js";
 // the same box, proves the idle Runner gone and launches it only to suspend.
 suite("a restored Boat box loses its idle Runner before suspension", () => {
   const conversation = usePiBox();
+  realProcessIt.each(["spool", "linked state", "header only", "long header", "ready whitespace", "suspended whitespace", "short ready view",
+    "resume after refusal", "live after refusal", "missing after ready", "rewrite beyond header limit", "link inside backup"])(
+    "preserves the idle conversation: %s", async mode => {
+      const box = await conversation({ born: "uploaded", provider: "boat", separateController: true, spool: mode === "spool" });
+      const reply = "Remember the orchard.", state = box.runnerState;
+      try {
+        await box.send({ reply, pack: box.packA });
+        const pid = Number((await readFile(join(state, "runner-process.identity"), "utf8")).split("\n")[1]);
+        await stopOwnedProcessGroup(pid, box.remoteCwd);
+        if (mode === "linked state") {
+          const root = join(dirname(box.remoteCwd), "state");
+          await mkdir(root, { recursive: true });
+          await rename(root, `${root}-target`);
+          await symlink(`${root}-target`, root);
+        }
+        const lines = (await readFile(box.transcriptPath, "utf8")).trimEnd().split("\n");
+        if (mode === "header only") lines.splice(1);
+        if (mode === "long header" || mode === "rewrite beyond header limit") {
+          lines[0] = JSON.stringify({ ...JSON.parse(lines[0]!), title: "x".repeat(65536) });
+        }
+        const full = lines.join("\n") + "\n";
+        await writeFile(box.transcriptPath, full);
+        const sync = box.runner.syncOut!.bind(box.runner);
+        let privateCopy: string | undefined;
+        const cuts: string[] = [];
+        box.runner.syncOut = async operations => {
+          const archive = operations.flatMap(op => op.files).find(file => file.sourcePath === state && file.preserveSourceEntries);
+          if (!archive) return sync(operations);
+          const journal = join(state, "runner-state.json");
+          const cut = JSON.parse(await readFile(journal, "utf8")).lifecycle;
+          cuts.push(cut);
+          if (cuts.length === 1 && mode.endsWith("after refusal")) throw new Error("fixture archive unavailable");
+          if (mode === `${cut} whitespace`) await appendFile(journal, "\n");
+          const result = await sync(operations);
+          const member = relative(state, box.transcriptPath), copy = join(archive.targetPath, member);
+          if (cut === "ready") {
+            privateCopy = join(dirname(dirname(archive.targetPath)), "current", "runner", member);
+            if (mode === "short ready view") await writeFile(copy, lines[0] + "\n");
+          }
+          if (cut === "suspended") {
+            if (mode === "missing after ready") await rename(copy, `${copy}.old`);
+            if (mode === "rewrite beyond header limit") await writeFile(copy, full.replace("orchard", "pasture"));
+            if (mode === "link inside backup") {
+              await rename(copy, `${copy}.old`);
+              await symlink(`${copy}.old`, copy);
+            }
+          }
+          return result;
+        };
+        if (mode.endsWith("after refusal")) {
+          const failed = await box.send({ reply: "Unavailable.", pack: box.packA, expectFailure: true });
+          expect(failed.error, JSON.stringify(box.logs.slice(-5))).not.toBeNull();
+          expect(cuts).toEqual(["ready"]);
+          box.runner.syncOut = sync;
+          if (mode === "live after refusal") {
+            // Between the missing journal and its recheck the same Runner
+            // instance has a live replacement PID. Never replay across it.
+            const live = spawn(process.execPath, ["-e", "process.stdin.resume()"], { cwd: box.remoteCwd });
+            const exited = once(live, "exit");
+            let replaced = false;
+            try {
+              const execute = box.runner.execute.bind(box.runner);
+              box.runner.execute = async request => {
+                const result = await execute(request);
+                if (request.args?.[2] === "paperclip-runner-predecessor-reap" && result.stdout.includes("journal_unavailable")) {
+                  const path = join(state, "runner-process.identity"), marker = (await readFile(path, "utf8")).split("\n");
+                  const stat = await readFile(`/proc/${live.pid}/stat`, "utf8");
+                  marker[1] = String(live.pid);
+                  marker[4] = `linux:${(await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim()}:${stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[19]}`;
+                  await writeFile(path, marker.join("\n"));
+                  replaced = true;
+                }
+                return result;
+              };
+              const stopped = await box.send({ reply: "Must not start.", pack: box.packA, expectFailure: true });
+              expect(replaced).toBe(true);
+              expect(stopped.error).not.toBeNull();
+              expect(live.exitCode).toBeNull();
+              expect((await box.driverLog()).filter(row => row.event === "turn/start")).toHaveLength(1);
+            } finally { live.stdin.end(); await exited; }
+            return;
+          }
+        }
+        const second = await box.send({ reply: "Next answer.", pack: box.packA, expectFailure: true });
+        const log = await box.driverLog();
+        const proof = JSON.stringify({ cuts, error: String(second.error), logs: box.logs.filter(line => line.includes("[paperclip-runner]")).slice(-6) });
+        if (["missing after ready", "rewrite beyond header limit", "link inside backup"].includes(mode)) {
+          expect(cuts, proof).toEqual(["ready", "suspended"]);
+          expect(second.error, proof).not.toBeNull();
+          expect(await readFile(privateCopy!, "utf8")).toBe(full);
+          expect(log.filter(row => row.event === "turn/start")).toHaveLength(1);
+          return;
+        }
+        expect(second.error, proof).toBeNull();
+        expect(second.result?.exitCode).toBe(0);
+        if (mode === "spool") expect(box.logs.filter(line => line.includes("No stock Pi transcript"))).toHaveLength(1);
+        const thread = log.find(row => row.event === "thread/start")!.thread;
+        expect(log.filter(row => row.event === "thread/resume").at(-1)).toMatchObject({ thread, replies: mode === "header only" ? [] : [reply] });
+        expect(log.filter(row => row.event === "turn/start").map(row => row.thread)).toEqual([thread, thread]);
+      } finally { await box.close(); }
+    }, 180_000);
+
   realProcessIt.each(["hydration", "large backup", "torn history", "rewritten history", "appended history", "live runner journal", "live provider journal", "copied runner journal",
     "copied provider journal", "lost second archive", "changed turn", "changed thread", "regressed cursor",
     "other sandbox", "still running"])(
@@ -89,10 +193,11 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(await readFile(join(archive.targetPath, transcript), "utf8")).toContain(reply);
           if (cut.lifecycle === "ready") privateCopy = join(dirname(dirname(archive.targetPath)), "current", "runner", transcript);
           if (cut.lifecycle === "suspended" && fault.endsWith("journal")) {
-            // Valid JSON, same session and lifecycle, different bytes. Neither
-            // a change on the box nor a torn archive can pass by identity alone.
-            await appendFile(join(fault.startsWith("live") ? state : archive.targetPath,
-              fault.includes("runner") ? "runner-state.json" : "codex-provider-state.json"), "\n");
+            // Keep the same identity but change the state. Provider bytes
+            // are exact even when only their whitespace changed.
+            const root = fault.startsWith("live") ? state : archive.targetPath;
+            if (fault.includes("runner")) await writeFile(join(root, "runner-state.json"), JSON.stringify({ ...cut, nextSourceSeq: 1 }));
+            else await appendFile(join(root, "codex-provider-state.json"), "\n");
           }
           return result;
         };
