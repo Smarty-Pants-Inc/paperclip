@@ -8,10 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, like, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { activityLog, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, environmentLeases, environments,
+import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, environmentLeases, environments,
   heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections,
   toolMcpGateways, toolMcpGatewayTokens, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { NativeSession } from "@paperclipai/paperclip-runner";
@@ -24,7 +24,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { LIVE_APP_CONTRACT } from "../services/native-runtime/app-tool-contract.js";
 import { getAssignedMcpGateway, registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
-import { HINDSIGHT_PAGES_GATEWAY_CALL_MS, HINDSIGHT_PAGES_LINE, prepareHindsightPagesTurnInput } from "../services/native-runtime/hindsight-pages-controller.js";
+import { HINDSIGHT_PAGES_FIRST_INPUT_MS, HINDSIGHT_PAGES_GATEWAY_CALL_MS, HINDSIGHT_PAGES_LINE, prepareHindsightPagesTurnInput } from "../services/native-runtime/hindsight-pages-controller.js";
 import * as controllerRecovery from "../services/native-runtime/native-controller-recovery.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
 import { removeNativeHarnessBackup } from "../services/native-runtime/native-harness-backup-cleanup.js";
@@ -136,9 +136,12 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     const gateway = createTestToolGatewayService(db, { remoteHttpRequest: (_url, init) =>
       fetch(`http://127.0.0.1:${(memory.address() as AddressInfo).port}/mcp`, init as RequestInit) });
     const keys = new Set<string>(), offered: string[][] = [];
+    const listing = { held: undefined as Promise<void> | undefined, askedAt: 0 };
     const list = gateway.listToolsForNamedGateway;
     gateway.listToolsForNamedGateway = async input => {
       keys.add(input.bearerToken);
+      listing.askedAt = performance.now();
+      await listing.held;
       const tools = await list(input);
       offered.push(tools.map(tool => tool.upstreamToolName ?? tool.name).sort());
       return tools;
@@ -179,7 +182,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     const said = (runId: string, message: string) => logged.map(([fields, text]) => text === message
       ? (fields as { hindsightPages: { runId: string } & Record<string, unknown> }).hindsightPages : null).find(fields => fields?.runId === runId);
 
-    let turn: { runId: string; prompt: string; environment: string } | null = null;
+    let turn: { runId: string; prompt: string; environment: string; begunAt: number; heldAtStart: string[] } | null = null;
     const complete = completingBackend(db);
     const heartbeat = heartbeatService(db, { environmentRuntime: runtime, nativeSessionBackendFactory: (execution, context) => {
       const backend = complete(execution, context), runId = execution.binding.runId;
@@ -189,10 +192,12 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
         closed.reject(new Error("provider closed"));
         await session.close(options);
       }, interrupt: async () => closed.reject(new Error("provider stopped")), startTurn: async input => {
+        turn = { runId, prompt: JSON.stringify(input), environment: JSON.stringify(context?.runnerEnvironment?.() ?? {}),
+          begunAt: performance.now(), heldAtStart: box.held() };
+        await onFirstInput();
         // The turn lasts until the Pages step has said what it did, its background part included, or until it is stopped.
         await Promise.race([closed.promise, vi.waitFor(() =>
           expect(said(runId, "hindsight_pages.skipped") ?? said(runId, "hindsight_pages.background")).toBeTruthy(), { timeout: 20_000 })]);
-        turn = { runId, prompt: JSON.stringify(input), environment: JSON.stringify(context?.runnerEnvironment?.() ?? {}) };
         await onTurn(runId).catch(error => { failed = error; }); // the test fails with it, not the run
         return session.startTurn(input);
       } });
@@ -200,6 +205,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
         recoverSession: async (...args) => { const recovered = await backend.recoverSession!(...args); return { ...recovered, session: during(recovered.session!) } as never; } };
     } });
     let onTurn: (runId: string) => Promise<void> = async () => {}, failed: unknown;
+    let onFirstInput: () => void | Promise<void> = () => {};
     cleanups.push(async () => {
       await heartbeat.drainActiveRunExecutions();
       await closeIdleWarmNativeSessionsForRestart();
@@ -214,8 +220,9 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
         contextSnapshot: { issueId: issue!.id, taskKey: issue!.id, wakeCommentId: message!.id } });
       return run!.id;
     };
-    const say = async (check: (runId: string) => Promise<void> = async () => {}) => {
+    const say = async (check: (runId: string) => Promise<void> = async () => {}, firstInput: typeof onFirstInput = () => {}) => {
       onTurn = check;
+      onFirstInput = firstInput;
       failed = undefined;
       const runId = await send();
       await vi.waitFor(() => expect(heartbeat.getTaskDrainStatus().quiescent).toBe(true), { timeout: 30_000 });
@@ -224,9 +231,10 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       expect({ status: settled!.status, error: settled!.error }).toEqual({ status: "succeeded", error: null });
       expect(turn?.runId).toBe(runId);
       const { nativeExecutionInput } = settled!.runnerProfileJson as { nativeExecutionInput: { runtimeContext: { mcp: { assignmentSetId: string } } } };
-      return { run: settled!, contract: nativeExecutionInput.runtimeContext.mcp.assignmentSetId, ...turn!, receipt: said(runId, "hindsight_pages.receipt"), skipped: said(runId, "hindsight_pages.skipped") };
+      const { configFreshness } = (settled!.resultJson ?? {}) as { configFreshness?: { session?: unknown } };
+      return { run: settled!, freshness: configFreshness?.session, contract: nativeExecutionInput.runtimeContext.mcp.assignmentSetId, ...turn!, receipt: said(runId, "hindsight_pages.receipt"), skipped: said(runId, "hindsight_pages.skipped") };
     };
-    return { companyId, agentId, box, pages, other, keys, offered, logged, heartbeat, send, say };
+    return { companyId, agentId, issueId: issue!.id, box, listing, pages, other, keys, offered, logged, heartbeat, send, say };
   }
 
   /** The run's keys for a tool gateway, as the database holds them (hashed). */
@@ -388,6 +396,51 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     expect(f.box.held()).toEqual([]);
   });
 
+  it("lets the first input go within 3 seconds when the listing hangs, behind the guard alone", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    await f.say();
+    expect(f.box.held()).toEqual(["We write short."]);
+    const answer = Promise.withResolvers<void>();
+    cleanups.push(() => answer.resolve());
+    f.listing.held = answer.promise;
+    pageText = "We write shorter.";
+    // The listing answers only once the turn has begun.
+    const turn = await f.say(keysEnded, () => answer.resolve());
+    expect(turn.begunAt - f.listing.askedAt).toBeLessThan(3_000);
+    expect(turn.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+    expect(turn.heldAtStart).toEqual([]); // whose pages the box held was not known in time
+    // The publication went on behind the turn, and the next run points at the pages again.
+    expect(turn.receipt).toMatchObject({ unavailable: null, without_line: true });
+    expect(Object.values(f.box.readable() ?? {})).toEqual(["We write shorter."]);
+    f.listing.held = undefined;
+    expect((await f.say()).prompt).toContain(HINDSIGHT_PAGES_LINE);
+  });
+
+  it("keeps the conversation when the grant of the page tools changes between its runs", async () => {
+    const f = await conversation();
+    await f.other.give();
+    await f.pages.give();
+    const settings = async () => ({
+      agent: await db.select({ config: agents.adapterConfig, runtime: agents.runtimeConfig }).from(agents).where(eq(agents.id, f.agentId)),
+      revisions: await db.select().from(agentConfigRevisions).where(eq(agentConfigRevisions.agentId, f.agentId)),
+    });
+    const notices = () => db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), like(issueComments.body, "%New session%")));
+    const first = await f.say(), before = await settings(), noticesBefore = await notices();
+    await f.pages.take();
+    const without = await f.say();
+    await f.pages.give();
+    const again = await f.say();
+    expect(first.run.nativeSessionId).toBeTruthy();
+    expect([without.run.nativeSessionId, again.run.nativeSessionId]).toEqual([first.run.nativeSessionId, first.run.nativeSessionId]);
+    expect([first, without, again].map(turn => Object.values(turn.receipt ?? {}).length > 0)).toEqual([true, false, true]); // published, nothing, published
+    expect(await notices()).toEqual(noticesBefore);
+    for (const turn of [without, again]) expect(turn.freshness).toMatchObject({ reset: false, changedCategories: [] });
+    // The step's profile and gateway were made in the first run; they are no setting of the agent.
+    expect(await gatewaysOf(f.companyId)).toHaveLength(1);
+    expect(await settings()).toEqual(before);
+  });
+
   it("ends the step's key when the step fails", async () => {
     const f = await conversation();
     await f.pages.give();
@@ -436,9 +489,10 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       cleanups.push(() => vi.useRealTimers());
       const line = step(() => late.promise);
-      await vi.advanceTimersByTimeAsync(HINDSIGHT_PAGES_GATEWAY_CALL_MS);
-      vi.useRealTimers();
+      await vi.advanceTimersByTimeAsync(HINDSIGHT_PAGES_FIRST_INPUT_MS);
       expect(await line).toBeNull();
+      await vi.advanceTimersByTimeAsync(HINDSIGHT_PAGES_GATEWAY_CALL_MS - HINDSIGHT_PAGES_FIRST_INPUT_MS);
+      vi.useRealTimers();
       expect(gateway.close).not.toHaveBeenCalled();
       late.resolve(gateway);
       await vi.waitFor(() => expect(gateway.close).toHaveBeenCalledOnce());
