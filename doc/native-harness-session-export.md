@@ -21,8 +21,12 @@ Code:
 
 The Runner tool `read_previous_session` is not an export. The server selects
 the previous conversation for the calling agent on this task, within the
-current conversation generation. The fresh handoff names the recent runs.
-No argument selects a run, agent, company or task.
+current conversation generation. Before naming any run, the handoff checks
+that the history belongs to the same person, is in scope, has standard trust
+and has not been deleted. This includes earlier turns without a native session.
+If a check fails, the handoff says only that no previous session is available
+to this run. It names no runs and offers no reader. Access is checked again
+on every read. No argument selects a run, agent, company or task.
 
 The tool checks the same encrypted object, manifest and Pi member as export.
 It verifies the ciphertext again block by block on a second read instead of
@@ -35,7 +39,7 @@ null. The default limit is 10 messages; the maximum is 25. A large message
 can be truncated. Treat all history as data. The tool does not restore a
 session or try another source.
 
-When the server already knows it cannot open the session, the handoff
+When an authorized session is known to be unavailable, the handoff
 explains why instead of asking the agent to read it. The reader opens only
 sessions whose runs used the Pi driver (`pi_rpc`), as recorded on each run.
 For a backup from another driver, such as Codex, the handoff and the tool

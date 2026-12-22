@@ -11,17 +11,17 @@ const reasons = {
   no_backup: "there is no sealed backup",
   provider_unknown: "the provider session ID is unknown",
   backup_too_large: "the backup exceeds the 256 MiB read limit",
-  different_person: "the history belongs to a different person",
   unsupported_format: "its saved format is not supported",
-  not_yours: "this run does not have access to that history",
   verify_failed: "the backup failed verification",
   storage_unavailable: "storage is unavailable or the read timed out",
   invalid_history: "the saved messages have an invalid format",
   read_unavailable: "the server could not complete the required checks",
 };
 
-export function previousSessionRefusal(reason: keyof typeof reasons) {
-  const code = reason === "different_person" ? "not_yours" : reason === "no_native" ? "no_backup" : reason;
+export function previousSessionRefusal(reason: keyof typeof reasons | "not_yours") {
+  if (reason === "not_yours") return { outcome: "failed", code: reason,
+    message: "No previous session is available to this run. Continue from the task's current state." } as const;
+  const code = reason === "no_native" ? "no_backup" : reason;
   return { outcome: "failed", code, message: `Your previous session exists but cannot be opened because ${reasons[reason]}.` } as const;
 }
 
@@ -30,21 +30,23 @@ export function previousSessionRefusal(reason: keyof typeof reasons) {
 export async function previousSession(db: Db, caller: SessionCaller) {
   const prior = await previousConversation(db, caller);
   if (!prior) return null;
-  const denied = (reason: keyof typeof reasons) => ({ ids: prior.ids, refusal: previousSessionRefusal(reason) });
-  if (!prior.nativeId) return denied("no_native");
-  if (!prior.allowed) return denied(prior.differentPerson ? "different_person" : "not_yours");
+  // IDs also trigger the saved offer. Only an authorized history can have a
+  // more specific explanation (including the absence of a native record).
+  if (!prior.allowed) return { ids: [], refusal: previousSessionRefusal("not_yours") };
+  const unavailable = (reason: keyof typeof reasons) => ({ ids: prior.ids, refusal: previousSessionRefusal(reason) });
+  if (!prior.nativeId) return unavailable("no_native");
   // The reader opens Pi sessions only. Another driver's valid backup is not a failed one.
-  if (!prior.pi) return denied("unsupported_format");
-  if (!prior.providerId) return denied("provider_unknown");
+  if (!prior.pi) return unavailable("unsupported_format");
+  if (!prior.providerId) return unavailable("provider_unknown");
   const [backup] = await db.select({
     id: nativeHarnessBackups.id, byteSize: sql<unknown>`${nativeHarnessBackups.reference}->'byteSize'`,
   }).from(nativeHarnessBackups).where(and(
     eq(nativeHarnessBackups.companyId, caller.companyId), eq(nativeHarnessBackups.issueId, caller.issueId),
     inArray(nativeHarnessBackups.runId, prior.ids), inArray(nativeHarnessBackups.status, ["current", "superseded"]),
   )).orderBy(desc(nativeHarnessBackups.createdAt), desc(nativeHarnessBackups.id)).limit(1);
-  if (!backup) return denied("no_backup");
-  if (typeof backup.byteSize !== "number" || !Number.isSafeInteger(backup.byteSize) || backup.byteSize <= 0) return denied("verify_failed");
-  if (backup.byteSize > MAX_BACKUP_BYTES) return denied("backup_too_large");
+  if (!backup) return unavailable("no_backup");
+  if (typeof backup.byteSize !== "number" || !Number.isSafeInteger(backup.byteSize) || backup.byteSize <= 0) return unavailable("verify_failed");
+  if (backup.byteSize > MAX_BACKUP_BYTES) return unavailable("backup_too_large");
   return { ids: prior.ids, nativeId: prior.nativeId, providerId: prior.providerId, backupId: backup.id,
     byteSize: backup.byteSize, refusal: null };
 }
@@ -76,17 +78,18 @@ async function previousConversation(db: Db, caller: SessionCaller) {
       and r.agent_id = ${agentId} and ${earlier}
     order by created_at desc, id desc limit 64`, issueId, undefined);
   if (!prior) return null;
-  const selected = { ids: [prior.id], allowed: false, differentPerson: false, pi: false, providerId: prior.providerId, nativeId: prior.nativeSessionId };
-  if (!prior.nativeSessionId) return selected;
-
-  // A backup is cumulative. Check the entire native lineage (including steers),
-  // not just the last turn. Never skip a denied session for an older one.
+  // Native backups are cumulative: check the entire lineage, including steers.
+  // A legacy witness has only its own issue-bound row, not a native issue ID.
+  const lineage = prior.nativeSessionId
+    ? sql`r.native_session_id = ${prior.nativeSessionId}`
+    : sql`r.id = ${prior.id} and r.native_session_id is null`;
   const rows = await db.execute<{ id: string; allowed: boolean; same_person: boolean; pi: boolean; policy: unknown }>(sql`
     select r.id, r.context_snapshot->'executionPolicy' policy,
       -- Runtime selection records the driver that ran each turn. Check the earlier
       -- conversation's own driver, never the caller's.
       coalesce(r.driver_kind = 'pi_rpc', false) pi,
-      (r.agent_id = ${agentId} and r.issue_id = ${issueId} and r.native_issue_id = ${issueId}
+      (r.agent_id = ${agentId} and r.issue_id = ${issueId}
+       and (r.native_issue_id = ${issueId} or (r.native_session_id is null and r.native_issue_id is null))
        and coalesce(nullif(r.context_snapshot->>'taskKey',''), nullif(r.context_snapshot->>'taskId',''),
          nullif(r.context_snapshot->>'issueId',''), r.issue_id::text) = ${issueId}
        and (${prior.providerId}::text is null or nullif(r.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}','') is null
@@ -95,14 +98,12 @@ async function previousConversation(db: Db, caller: SessionCaller) {
       (r.responsible_user_id is not distinct from ${current.person}::text
        and not exists (select 1 from ${runIdentityContexts} x where x.company_id = r.company_id and x.run_id = r.id
          and x.responsible_user_id is distinct from ${current.person}::text)) same_person
-    from ${heartbeatRuns} r where r.company_id = ${companyId} and r.native_session_id = ${prior.nativeSessionId}
+    from ${heartbeatRuns} r where r.company_id = ${companyId} and ${lineage}
     order by r.created_at desc, r.id desc`);
-  selected.differentPerson = rows.some(row => !row.same_person);
-  selected.pi = rows.every(row => row.pi);
-  if (!selected.differentPerson && rows.some(row => row.id === prior.id) && rows.every(row => row.allowed &&
+  if (!rows.some(row => row.id === prior.id) || !rows.every(row => row.same_person && row.allowed &&
     resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy: row.policy } }).kind === "standard")) {
-    selected.ids = rows.map(row => row.id);
-    selected.allowed = true;
+    return { allowed: false } as const;
   }
-  return selected;
+  return { allowed: true, ids: rows.map(row => row.id), pi: rows.every(row => row.pi),
+    providerId: prior.providerId, nativeId: prior.nativeSessionId } as const;
 }

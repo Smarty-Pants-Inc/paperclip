@@ -53,7 +53,7 @@ export function renderNativeSessionHandoff(input: {
     ...(input.previousRunIds?.length ? [
       input.previousRefusal ? `${input.previousRefusal} Previous runs: ${input.previousRunIds.slice(0, 64).join(", ")}.`
         : `Read your previous session (runs: ${input.previousRunIds.slice(0, 64).join(", ")}${input.previousRunIds.length > 64 ? ", …" : ""}) with read_previous_session to pick up where you left off.`,
-    ] : []),
+    ] : input.previousRefusal ? [input.previousRefusal] : []),
     JSON.stringify({ schema: "paperclip.native-session-handoff.v1", issueId: input.issueId, generation: input.generation, truncated, omittedEntriesAtLeast: omitted, entries }),
   ].join("\n");
   const add = (entry: HandoffEntry) => {
