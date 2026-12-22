@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, useSyncExternalStore, type ReactNode, type MouseEventHandler } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode, type MouseEventHandler } from "react";
 import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useHoldUnverifiedSavedPaint, useUnverifiedSession } from "../hooks/useUnverifiedSession";
 import { queryKeys } from "../lib/queryKeys";
@@ -50,6 +50,8 @@ export interface BreadcrumbPanelControl {
 interface BreadcrumbProviderProps {
   children: ReactNode;
   companyName?: string | null;
+  /** The address of the page the crumbs describe. */
+  viewPath?: string | null;
 }
 
 const BreadcrumbContext = createContext<BreadcrumbContextValue | null>(null);
@@ -104,7 +106,7 @@ export function buildDocumentTitle(breadcrumbs: Breadcrumb[], companyName?: stri
   return parts.join(" • ");
 }
 
-export function BreadcrumbProvider({ children, companyName }: BreadcrumbProviderProps) {
+export function BreadcrumbProvider({ children, companyName, viewPath }: BreadcrumbProviderProps) {
   const client = useContext(QueryClientContext);
   const sessionUnverified = useUnverifiedSession(client);
   const sessionUserId = useCachedSessionUserId(client);
@@ -139,8 +141,8 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
   // nobody, or another person, the restored person's crumbs are dropped, so neither the sign-in page nor
   // the next account's page title inherits them.
   const leftRestoredAccount = restoredFor !== null && sessionUserId !== restoredFor;
-  // The crumbs shown in an outage stay shown on recovery; crumbs set after it wait like any page.
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(client, [companyName ?? "", ...breadcrumbs.map(crumb => crumb.label)].join("\u0000"));
+  // The crumbs shown in an outage stay shown on recovery, for as long as the page at this address stays open.
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(client, viewPath);
   const hideSavedChrome = holdSavedPaint || leftRestoredAccount;
   const visibleBreadcrumbs = hideSavedChrome ? EMPTY_BREADCRUMBS : breadcrumbs;
   const visibleCompanyName = hideSavedChrome ? null : companyName;
@@ -155,18 +157,21 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
     if (sessionUserId) setRestoredFor(null);
   }, [leftRestoredAccount, sessionUserId]);
 
+  // An address change re-renders this provider; the readers of the crumbs change only with the value.
+  const value = useMemo(() => ({
+    breadcrumbs: visibleBreadcrumbs,
+    setBreadcrumbs,
+    breadcrumbToolbar,
+    setBreadcrumbToolbar,
+    breadcrumbPanelControl,
+    setBreadcrumbPanelControl,
+    mobileToolbar,
+    setMobileToolbar,
+  }), [visibleBreadcrumbs, setBreadcrumbs, breadcrumbToolbar, setBreadcrumbToolbar, breadcrumbPanelControl, setBreadcrumbPanelControl, mobileToolbar, setMobileToolbar]);
+
   return (
     <BreadcrumbContext.Provider
-      value={{
-        breadcrumbs: visibleBreadcrumbs,
-        setBreadcrumbs,
-        breadcrumbToolbar,
-        setBreadcrumbToolbar,
-        breadcrumbPanelControl,
-        setBreadcrumbPanelControl,
-        mobileToolbar,
-        setMobileToolbar,
-      }}
+      value={value}
     >
       {children}
     </BreadcrumbContext.Provider>

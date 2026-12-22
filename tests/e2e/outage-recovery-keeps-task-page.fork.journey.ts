@@ -51,8 +51,12 @@ async function fixture(request: APIRequestContext) {
   const other = await json(await request.post(`/api/companies/${company.id}/issues`, {
     data: { title: "Another saved task", description: "Saved before the outage.", status: "backlog", assigneeAgentId: null, assigneeUserId: null },
   }));
+  // The same title as the first task: only its address and identifier tell them apart.
+  const twin = await json(await request.post(`/api/companies/${company.id}/issues`, {
+    data: { title: issue.title, description: "The same title, saved before the outage.", status: "backlog", assigneeAgentId: null, assigneeUserId: null },
+  }));
   const route = (item: { identifier: string }) => `/${company.issuePrefix}/issues/${item.identifier}`;
-  return { company, issue, other, route: route(issue), otherRoute: route(other) };
+  return { company, issue, other, twin, route: route(issue), otherRoute: route(other), twinRoute: route(twin) };
 }
 
 async function outage(page: Page) {
@@ -98,7 +102,7 @@ test("a task page restored in an outage stays mounted, and another saved task wa
   const sessionGate = new Promise<void>(resolve => { releaseSession = resolve; });
   const heading = (title: string) => page.getByTestId("issue-detail-header").getByRole("heading", { name: title, exact: true });
   try {
-    for (const route of [data.otherRoute, data.route]) {
+    for (const route of [data.twinRoute, data.otherRoute, data.route]) {
       await page.goto(route);
       await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
       // The composer opens once the page has read whether the task is paused; that read is then saved too.
@@ -127,12 +131,11 @@ test("a task page restored in an outage stays mounted, and another saved task wa
     await expect(header).toBeVisible();
     expect(await editorHandle.evaluate(node => node.isConnected)).toBe(true);
     await expect(editor).toContainText(draft);
-    // Move to the other saved task inside the same page load, still before identity answers.
-    await page.evaluate(route => {
-      history.pushState(null, "", route);
+    // Move inside the same page load, still before identity answers.
+    const open = (route: string) => page.evaluate(next => {
+      history.pushState(null, "", next);
       dispatchEvent(new PopStateEvent("popstate"));
-    }, data.otherRoute);
-    await expect(header).toHaveCount(0);
+    }, route);
     const framesShowing = (title: string) => page.evaluate(wanted => new Promise<number>(resolve => {
       let frames = 0;
       let painted = 0;
@@ -145,11 +148,18 @@ test("a task page restored in an outage stays mounted, and another saved task wa
       };
       requestAnimationFrame(sample);
     }), title);
-    expect.soft(await framesShowing(data.other.title), "frames showing another saved task before identity answered").toBe(0);
+    // A task with the same title as the one on screen: neither its page nor its browser title may show.
+    await open(data.twinRoute);
+    await expect.soft(header).toHaveCount(0);
+    expect.soft(await framesShowing(data.issue.title), "frames showing a same-titled task before identity answered").toBe(0);
     // Back to the first task: its page was closed in between, so it is a new view and waits too.
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${data.route}$`));
     expect.soft(await framesShowing(data.issue.title), "frames showing the first task again before identity answered").toBe(0);
+    await open(data.otherRoute);
+    expect.soft(await framesShowing(data.other.title), "frames showing another saved task before identity answered").toBe(0);
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(`${data.route}$`));
     releaseSession();
     await expect(header).toBeVisible();
     await expect(editor).toContainText(draft);
