@@ -489,6 +489,7 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -539,7 +540,7 @@ import {
   type IssueThreadInteractionResolverAudienceDecision,
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
-import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { assertAgentChatAddressee, resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js"; // Fork: the chat addressee rule.
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
   crossIssueInfluenceLimitError,
@@ -2264,6 +2265,8 @@ const UNCOUNTED_OWN_WORK_COMMENT_FIELDS: ReadonlySet<string> = new Set([
   "body", "clientRequestId", "attachmentIds", "kvLabels", "schemaBlocks", "authorType", "presentation", "metadata",
   "literalBody", "bodyFormat",
 ]);
+
+const PRIVATE_MARK_MAY_JOIN = new Set(["visibility", "title", "description", "projectId", "parentId"]);
 
 function sendsOnlyFields(body: Record<string, unknown>, allowed: ReadonlySet<string>) {
   return Object.keys(body).every((key) => body[key] === undefined || allowed.has(key));
@@ -15125,6 +15128,8 @@ export function issueRoutes(
         null;
       assertActorMayWriteIssueScope(req, createBody.scope);
       const resolveStructuredCreateFields = () => resolveStructuredIssueCreateFields(db, req, companyId, {
+        visibility: createBody.visibility, parentId: createBody.parentId, projectId: createAssignmentScope.projectId,
+        runId: createBody.originRunId ?? actor.runId,
         rawChannel,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
@@ -15599,6 +15604,7 @@ export function issueRoutes(
         patch: structuredChildPatch,
       } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
         rawChannel: rawChildChannel,
+        visibility: createBody.visibility, parentId: parent.id, projectId: childAssignmentScope.projectId,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
@@ -15806,6 +15812,13 @@ export function issueRoutes(
             ? { assigneeAgentId: normalizedAssigneeAgentId }
             : {}),
         };
+        if (newPrivateRootsDisabled() && childBody.channel) {
+          // Do not silently drop a private channel when a plan is resubmitted without its marks.
+          const { existingChannel, hasPrivateAncestor } =
+            await prepareCanonicalChannelForWrite(db, req, sourceIssue.companyId, childBody.channel);
+          if (existingChannel?.visibility === "private") childBody.channelId = existingChannel.id;
+          else if (hasPrivateAncestor) throw unprocessable("A plan cannot make a private channel. Make the channel, then send the plan again.");
+        }
         assertActorMayWriteIssueScope(req, childBody.scope);
         requestedChildren.push(childBody);
         assertNoAgentHostWorkspaceCommandMutation(
@@ -15838,9 +15851,10 @@ export function issueRoutes(
 
       const actor = getActorInfo(req);
       const normalizedChildren = [];
+      const generatedReviewIds = new Set<string>();
       for (const child of requestedChildren) {
         const executionPolicy = applyActorMonitorScheduledBy(
-          normalizeIssueExecutionPolicy(child.executionPolicy),
+          normalizeIssueExecutionPolicy(child.executionPolicy, generatedReviewIds),
           actor.actorType,
         );
         await assertCanManageIssueMonitor(
@@ -15904,6 +15918,8 @@ export function issueRoutes(
       const result = await svc.decomposeAcceptedPlan(sourceIssue.id, {
         acceptedPlanRevisionId: req.body.acceptedPlanRevisionId,
         children: normalizedChildren,
+        askedChildren: requestedChildren,
+        generatedReviewIds,
         ...(piLevelRefusalForNewClaim ? { assertNewClaimAllowed: async () => { throw piLevelRefusalForNewClaim; } } : {}),
         actorAgentId: actor.agentId,
         actorUserId: actor.actorType === "user" ? actor.actorId : null,
@@ -16645,6 +16661,13 @@ export function issueRoutes(
           if (!res.headersSent) res.status(404).json({ error: "Parent issue not found" });
           return;
         }
+      }
+      // With tasks.privacy set, a private mark may come only with what the one locked write below saves, and that write
+      // decides again. Anything else stops a run, saves a comment or makes a channel before it. An open task also needs a move.
+      if (req.body.visibility === "private" && newPrivateRootsDisabled() && (
+        !sendsOnlyFields(req.body, PRIVATE_MARK_MAY_JOIN) ||
+        (existing.visibility !== "private" && !req.body.projectId && !req.body.parentId))) {
+        assertNewPrivateRootAllowed("task");
       }
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
@@ -17672,7 +17695,7 @@ export function issueRoutes(
           : (updateFields.assigneeUserId as string | null);
       let expectedPersonalProjectResponsibleUserId: string | undefined;
       // Fork: a personal conversation is private and stays unfiled, as when it was made.
-      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined
+      if (req.body.visibility === "private" && !newPrivateRootsDisabled() && !existing.projectId && updateFields.projectId === undefined
         && !isPersonalDashboardConversation(existing.originKind ?? null)) {
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: existing.assigneeAgentId,
@@ -20925,6 +20948,8 @@ export function issueRoutes(
           "payload.secretProposal is server-owned metadata and cannot be supplied when creating an interaction",
         );
       }
+
+      if (req.actor.type === "agent") assertAgentChatAddressee(issue, req.body.addresseeUserId); // Fork: the same chat rule as the runner tool.
 
       // Plan-document confirmation targets are validated authoritatively inside
       // issueThreadInteractionService.create, which re-reads the plan document's

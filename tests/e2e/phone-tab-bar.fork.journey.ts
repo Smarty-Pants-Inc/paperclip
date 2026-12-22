@@ -26,7 +26,8 @@ async function geometry(page: Page, safe = 34) {
   expect(Math.abs(viewport.height - box.y - box.height - Math.max(8, safe))).toBeLessThanOrEqual(1);
   const items = nav(page).locator("a, button");
   await expect(items).toHaveCount(3);
-  expect(await items.evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label") ?? node.textContent))).toEqual(["Tasks", "Inbox, 104 items need attention", "New task"]);
+  // The Inbox label gains its count only when the attention summary arrives, after the items are shown.
+  await expect.poll(() => items.evaluateAll(nodes => nodes.map(node => node.getAttribute("aria-label") ?? node.textContent))).toEqual(["Tasks", "Inbox, 104 items need attention", "New task"]);
   for (const item of await items.all()) {
     const target = (await item.boundingBox())!;
     expect(target.height).toBeGreaterThanOrEqual(44);

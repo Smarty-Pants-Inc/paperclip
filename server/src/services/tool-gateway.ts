@@ -667,7 +667,7 @@ type RunCatalogCandidate = { id: string; connectionId: string; toolName: string 
 type UnkeptResult = { value: unknown; expiresAt: number };
 
 type ExecuteGatewayToolInput = (
-  | { runTarget: RunToolBinding & { ref: string; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
+  | { runTarget: RunToolBinding & { ref: string; preparedDirect?: ToolGatewayDescriptor; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
   | { runTarget?: never; tool: string }
 ) & {
   signal?: AbortSignal;
@@ -5102,11 +5102,37 @@ export function createToolGatewayService(
     return discoveryCodec(options.toolActionSigningSecret?.trim() || resolveToolActionSigningSecret(), session, "operation");
   }
 
+  // Fork: only a descriptor this gateway prepared for this run can renew a direct name.
+  // Neither the descriptor nor its identity is taken from the caller's arguments.
+  const directBindings = new WeakMap<ToolGatewayDescriptor, RunToolBinding & {
+    projectId: string | null; originalRef: string; catalogEntryId: string; connectionId: string;
+    name: string; digest: string; identityContextId: string | null; responsibleUserId: string | null; ref: string;
+  }>();
+
   async function verifyRunTool(
-    session: ToolGatewaySession, target: RunToolBinding & { ref: string }, signal?: AbortSignal, call?: { parameters?: unknown },
+    session: ToolGatewaySession, target: RunToolBinding & { ref: string; preparedDirect?: ToolGatewayDescriptor }, signal?: AbortSignal, call?: { parameters?: unknown },
   ) {
     const verified = await verifyRunToolBinding(session, target);
-    const reference = readRunToolReference(referenceCodec(session), target.ref);
+    const codec = referenceCodec(session);
+    let ref = target.ref;
+    const direct = target.preparedDirect && directBindings.get(target.preparedDirect);
+    if (direct && direct.originalRef === ref && direct.companyId === target.companyId && direct.agentId === target.agentId &&
+        direct.runId === target.runId && direct.issueId === target.issueId && direct.projectId === session.projectId &&
+        // The run changes hands when the provider accepts another person's message, before the model has read it. A call
+        // the model makes for the first person must not go out with the second person's access: it is refused as before.
+        direct.responsibleUserId === (session.responsibleUserId ?? null)) {
+      const identityContextId = session.identityContextId ?? null;
+      if (identityContextId !== direct.identityContextId) {
+        const [current] = await resolveRunCandidates(session, target, [direct.catalogEntryId], "discovery", signal, verified);
+        if (!current || current.connectionId !== direct.connectionId || current.name !== direct.name)
+          throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
+        if (operationDigest(current) !== direct.digest)
+          throw new ToolGatewayHttpError(409, "Action changed. Search again before calling it.", "tool_definition_changed");
+        Object.assign(direct, { identityContextId, ref: runToolReference(codec, current) });
+      }
+      ref = direct.ref;
+    }
+    const reference = readRunToolReference(codec, ref);
     if (!reference) throw new ToolGatewayHttpError(400, "Search again for this action", "run_tool_reference_invalid");
     const [tool] = await resolveRunCandidates(session, target, [reference.catalogEntryId], call ? "invocation" : "discovery", signal, verified);
     if (!tool) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
@@ -14160,7 +14186,14 @@ export function createToolGatewayService(
       const codec = referenceCodec(session);
       return tools.map(tool => {
         const { versionHash: _version, schemaHash: _schema, operationDescription: _description, requiredInstructions: _guidance, ...descriptor } = tool;
-        return { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool) };
+        const action = { ...descriptor, ref: runToolReference(codec, tool), operationDigest: operationDigest(tool) };
+        if (tool.catalogEntryId && tool.connectionId) directBindings.set(action, {
+          companyId: input.companyId, agentId: input.agentId, issueId: input.issueId, runId: input.runId, projectId: session.projectId,
+          originalRef: action.ref, ref: action.ref, catalogEntryId: tool.catalogEntryId, connectionId: tool.connectionId,
+          name: tool.name, digest: action.operationDigest, identityContextId: session.identityContextId ?? null,
+          responsibleUserId: session.responsibleUserId ?? null,
+        });
+        return action;
       });
     },
 

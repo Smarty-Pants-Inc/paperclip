@@ -4,7 +4,7 @@ import { parseCodexStdoutLine, buildPaperclipRunnerConfig } from "@paperclipai/a
 import { CodexLocalConfigFields } from "../codex-local/config-fields";
 import { isRunLogOnlyProviderEvent } from "@/components/transcript/run-log-only-events";
 import { createBridgeCallPairing, type BridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
-import { summarizeToolInput } from "@/components/task-chat/transcript-adapter";
+import { summarizeToolInput, summaryIsArguments, wrappedAppToolName } from "@/components/task-chat/transcript-adapter";
 
 import {
   type JsonRecord,
@@ -61,10 +61,13 @@ function pairedBridgeEntries(event: JsonRecord, item: JsonRecord, phase: "starte
   if (!executionId) return null;
   const row = state.paperclipExecutions.get(executionId);
   // The same summary the settled row shows for these arguments ("u1.txt", a search query).
-  const subject = phase === "started" ? summarizeToolInput(item.input ?? item.arguments) : undefined;
+  const input = item.input ?? item.arguments;
+  const subject = phase === "started" ? summarizeToolInput(input) : undefined;
   if (!row || !subject) return [];
   return [{ kind: "provider_activity", ts: row.ts, family: "tool_execution", eventType: row.eventType, status: "running",
-    title: "Tool execution", summary: row.summary, payload: { ...row.payload, subject } }];
+    title: "Tool execution", summary: row.summary, payload: { ...row.payload, subject,
+      ...(summaryIsArguments(input) ? { subjectIsArguments: true } : {}),
+      appToolName: wrappedAppToolName(text(row.payload.name), input) } }];
 }
 
 function number(value: unknown): number {

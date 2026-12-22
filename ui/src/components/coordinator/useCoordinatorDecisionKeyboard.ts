@@ -17,6 +17,8 @@ import { needsYouReviewTabId } from "./CoordinatorNeedsYouSidePanel";
 interface UseCoordinatorDecisionKeyboardOptions {
   sectionRef: RefObject<HTMLElement | null>;
   keyboardItems: readonly AttentionItem[];
+  /** Fork: cards on the page that take no key. A selection on one of them ends instead of moving to its neighbour. */
+  inertCardIds: ReadonlySet<string>;
   historyOpen: boolean;
   archivedView: boolean;
   closingItemId: string | null;
@@ -51,6 +53,7 @@ function hasUnconfirmedForOtherGate(cardEl: HTMLElement): boolean {
 export function useCoordinatorDecisionKeyboard({
   sectionRef,
   keyboardItems,
+  inertCardIds,
   historyOpen,
   archivedView,
   closingItemId,
@@ -119,7 +122,8 @@ export function useCoordinatorDecisionKeyboard({
       selectedIndexRef.current = idx;
       return;
     }
-    if (keyboardItems.length === 0) {
+    // Fork: also with an ended card, so that the next key never acts on a card the person did not choose.
+    if (keyboardItems.length === 0 || inertCardIds.has(selectedCardId)) {
       selectedIndexRef.current = -1;
       setSelectedCardId(null);
       return;
@@ -132,7 +136,7 @@ export function useCoordinatorDecisionKeyboard({
       focusSelectionRef.current = true;
     }
     setSelectedCardId(nextId);
-  }, [keyboardItems, selectedCardId]);
+  }, [keyboardItems, inertCardIds, selectedCardId]);
 
   useEffect(() => {
     if (!selectedCardId) return;

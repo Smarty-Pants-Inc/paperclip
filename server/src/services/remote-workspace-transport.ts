@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
@@ -22,7 +22,7 @@ import {
   sandboxSyncTimeoutMsForBytes,
   type SandboxSyncOperation,
 } from "@paperclipai/adapter-utils/sandbox-managed-runtime";
-import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH } from "./remote-workspace-archive-io.js";
+import { inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, workspaceArchiveFormat } from "./remote-workspace-archive-io.js";
 import { logger } from "../middleware/logger.js";
 
 export type RemoteWorkspaceTarget = Extract<AdapterExecutionTarget, { transport: "sandbox" }>
@@ -413,7 +413,7 @@ const readCaptureCache=async root=>{const dir=captureCacheDir(root),record=path.
   return {...value,manifestPath:manifest};};
 const writeCaptureCache=async(root,fingerprint,receipt,archive)=>{const dir=await ensureCaptureCacheDir(root),crypto=require('node:crypto');
   await fs.rm(path.join(dir,'record.json'),{force:true});const handle=await fs.open(archive,'r');let manifestBytes;
-  try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||head.subarray(0,6).toString()!=='PCWS1\n')throw Error('invalid');
+  try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||!/^PCWS[12]\n$/.test(head.subarray(0,6).toString()))throw Error('invalid');
    const size=head.readUInt32BE(6);if(size>67108864)throw Error('too_large');const body=Buffer.alloc(size);if((await handle.read(body,0,size,10)).bytesRead!==size)throw Error('truncated');
    if(crypto.createHash('sha256').update(body).digest('hex')!==receipt.manifestDigest)throw Error('invalid');
    const temp=path.join(dir,'manifest.'+crypto.randomUUID()+'.tmp');await fs.writeFile(temp,Buffer.concat([head,body]),{mode:0o600,flag:'wx'});
@@ -819,6 +819,8 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
   return treeBytes;
 }
 
+// The helper travels in the command itself, and many providers send a command as one shell string. Linux takes at
+// most 131,071 bytes there. With the built helper and this script the string has about 119,000.
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
   options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
@@ -1200,7 +1202,7 @@ async function transferCapturedManifest(target: RemoteWorkspaceTarget, operation
   const manifestPath = path.posix.join(directory, `manifest-${manifestDigest}`, "workspace.pcws");
   const extract = String.raw`const fs=require('node:fs/promises'),path=require('node:path');(async()=>{
    const [archive,file]=process.argv.slice(1),handle=await fs.open(archive,'r');let temp;
-   try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||head.subarray(0,6).toString()!=='PCWS1\n')throw Error('invalid');
+   try{const head=Buffer.alloc(10);if((await handle.read(head,0,10,0)).bytesRead!==10||!/^PCWS[12]\n$/.test(head.subarray(0,6).toString()))throw Error('invalid');
     const size=head.readUInt32BE(6);if(size>67108864)throw Error('too_large');
     await fs.mkdir(path.dirname(file),{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});
     const dir=await fs.lstat(path.dirname(file)),existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});
@@ -1229,7 +1231,7 @@ async function downloadVerifiedManifest(target: RemoteWorkspaceTarget, operation
     await transferArchive(target, "syncOut", [{ operationId, files: [{ kind: "file", sourcePath: manifestPath, targetPath: archivePath }] }],
       copied.byteSize);
     const bytes = await readFile(archivePath);
-    if (bytes.length !== copied.byteSize || bytes.subarray(0, 6).toString() !== "PCWS1\n" || bytes.readUInt32BE(6) !== bytes.length - 10
+    if (bytes.length !== copied.byteSize || !workspaceArchiveFormat(bytes) || bytes.readUInt32BE(6) !== bytes.length - 10
       || createHash("sha256").update(bytes.subarray(10)).digest("hex") !== manifestDigest) {
       throw new Error("remote_workspace_manifest_capture_invalid");
     }
@@ -1496,16 +1498,16 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   if (reclaimOutput.trim() === "already_restored") {
     return { operationId, stagingRoot: parent, cleanupPending: true };
   }
-  let archiveBytes: number | null = null;
+  let expandedBytes: number | null = null;
   const [helperResult, uploadResult] = await Promise.allSettled([
     installArchiveHelper(input.target, parent, operationId).catch((error: unknown) => {
       throw error instanceof Error && error.message === REMOTE_WORKSPACE_SANDBOX_DISK_FULL ? restoreDiskFull("archive_helper", "helper") : error;
     }),
-    measureRunPhase("workspace.snapshot.sandbox_upload", () => stat(input.archivePath).then(source => {
-      archiveBytes = source.size;
+    measureRunPhase("workspace.snapshot.sandbox_upload", () => inspectWorkspaceArchiveFile(input.archivePath).then(source => {
+      expandedBytes = source.expandedBytes;
       return transferArchive(input.target, "syncIn", [{ operationId,
         files: [{ kind: "file", sourcePath: input.archivePath, targetPath: archive }],
-      }], source.size);
+      }], source.byteSize);
     })).catch((error: unknown) => {
       if (sandboxDiskFull(error)) throw restoreDiskFull("upload", "upload");
       noteProviderRefusal("upload", error); throw error;
@@ -1514,8 +1516,8 @@ export async function restoreRemoteWorkspaceDirectory(input: {
   if (helperResult.status === "rejected") throw helperResult.reason;
   if (helperResult.value.directory !== directory) throw new Error("remote_workspace_operation_identity_invalid");
   if (uploadResult.status === "rejected") throw uploadResult.reason;
-  // Extraction writes and verifies every file of the archive: its budget follows the archive's size.
-  const extractTimeoutMs = remoteWorkspaceArchiveTimeoutMs(archiveBytes);
+  // Extraction writes and verifies every file of the archive: its budget follows the archive's expanded size.
+  const extractTimeoutMs = remoteWorkspaceArchiveTimeoutMs(expandedBytes);
   await measureRunPhase("workspace.snapshot.sandbox_extract", () => command(input.target, "restore", args("extract", extractTimeoutMs),
     undefined, extractTimeoutMs));
   // Publish the restored location before cleanup can fail, stall, or lose its

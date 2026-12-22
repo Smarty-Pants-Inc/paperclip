@@ -11,17 +11,17 @@ import { pipeline } from "node:stream/promises";
 import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
+import { companyMemberships, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
-import { REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
+import { COMPRESSED_WORKSPACE_ARCHIVE_FORMAT, inspectWorkspaceArchiveFile, REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH,
+  WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_IO_BUFFER_BYTES } from "./remote-workspace-archive-io.js";
 
 const SCHEMA = "paperclip.workspace-snapshot.v1";
 const KEY_SCHEMA = "paperclip.workspace-snapshot-key.v1";
 const MAGIC = Buffer.from("PCWSE1\n");
-const FORMAT = "paperclip.remote-workspace-archive.v1";
 const DOWNLOAD_IDLE_TIMEOUT_MS = 5 * 60_000;
 type SnapshotRow = typeof executionWorkspaceSnapshots.$inferSelect;
 export interface WorkspaceSnapshotRef {
@@ -35,6 +35,8 @@ export interface WorkspaceSnapshotRef {
   byteSize: number;
   key: StoredSecretVersionMaterial;
   manifestDigest: string;
+  /** Set only when the archive is not in the first format, whose references and upload journals stay as they were. */
+  format?: typeof COMPRESSED_WORKSPACE_ARCHIVE_FORMAT;
 }
 type UploadAttempt = Omit<WorkspaceSnapshotRef, "schema" | "companyId" | "workspaceId" | "generation" | "id">;
 function failure(reason: string): never { throw new Error(`remote_workspace_snapshot_${reason}`); }
@@ -47,7 +49,8 @@ const scope = (input: { companyId: string; workspaceId: string; snapshotId: stri
 function reference(row: SnapshotRow): WorkspaceSnapshotRef {
   if (!row.objectKey || !row.sha256 || !row.byteSize || !row.key || !row.manifestDigest) failure("not_uploaded");
   const value = { schema: SCHEMA, id: row.id, companyId: row.companyId, workspaceId: row.executionWorkspaceId,
-    generation: row.generation, objectKey: row.objectKey!, sha256: row.sha256!, byteSize: row.byteSize!, key: row.key!, manifestDigest: row.manifestDigest! } as WorkspaceSnapshotRef;
+    generation: row.generation, objectKey: row.objectKey!, sha256: row.sha256!, byteSize: row.byteSize!, key: row.key!, manifestDigest: row.manifestDigest!,
+    ...(row.format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT ? { format: row.format } : {}) } as WorkspaceSnapshotRef;
   validateReference(value);
   return value;
 }
@@ -84,7 +87,7 @@ export async function beginWorkspaceSnapshot(db: Db, input: {
     await notifyRemoteWorkspaceSnapshots(tx, `workspace:${input.workspaceId}`);
     await tx.insert(executionWorkspaceSnapshots).values({ companyId: input.companyId, executionWorkspaceId: input.workspaceId,
       sourceOperationId: input.operationId, sourceRunId: input.runId ?? null, parentSnapshotId: input.parentSnapshotId ?? null,
-      generation: input.generation, epoch: input.epoch, format: FORMAT,
+      generation: input.generation, epoch: input.epoch, format: WORKSPACE_ARCHIVE_FORMAT,
       deleteAfter: new Date(Date.now() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS) }).onConflictDoNothing();
   });
   const [row] = await db.select().from(executionWorkspaceSnapshots).where(and(
@@ -99,6 +102,53 @@ export async function beginWorkspaceSnapshot(db: Db, input: {
 export async function getWorkspaceSnapshot(db: Db, input: { companyId: string; workspaceId: string; snapshotId: string }) {
   const [row] = await db.select().from(executionWorkspaceSnapshots).where(scope(input));
   return row && ["uploaded", "committed", "superseded"].includes(row.status) ? reference(row) : null;
+}
+
+/** Only an explicit owner decision retires a published save. The automatic
+ * retiredSave operation concerns a failed capture, not the archive it names. */
+export async function retireWorkspaceSnapshot(db: Db, input: {
+  companyId: string; workspaceId: string; snapshotId: string; actorId: string;
+}) {
+  const { persistActivity, publishActivity } = await import("./activity-log.js");
+  const publication = await db.transaction(async tx => {
+    const [owner] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, input.companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, input.actorId), eq(companyMemberships.status, "active"),
+      eq(companyMemberships.membershipRole, "owner"))).for("share");
+    if (!owner || !input.actorId.trim()) failure("retirement_not_authorized");
+    const [row] = await tx.select().from(executionWorkspaceSnapshots).where(scope(input)).for("update");
+    if (!row || !["committed", "superseded"].includes(row.status)) failure("not_published");
+    const receipt = await persistActivity(tx as unknown as Db, {
+      companyId: row.companyId, actorType: "user", actorId: input.actorId,
+      action: "workspace.snapshot_retired", entityType: "execution_workspace_snapshot", entityId: row.id,
+      details: { workspaceId: row.executionWorkspaceId, snapshotId: row.id },
+    });
+    await tx.update(executionWorkspaceSnapshots).set({
+      metadata: { ...row.metadata, retirementActivityId: receipt.activity!.id },
+    }).where(scope(input));
+    await notifyRemoteWorkspaceSnapshots(tx, `workspace:${row.executionWorkspaceId}`);
+    return receipt.publication;
+  });
+  publishActivity(publication);
+}
+
+/** Never use a cached restore to prove that the replacement still exists.
+ * The normal download verifies size, ciphertext digest, authentication and
+ * the bound plaintext digest before its scratch files are discarded. */
+export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow,
+  role: "candidate" | "successor", signal?: AbortSignal) {
+  // Until cleanup can prove a compressed save restores, reject it as both candidate and successor.
+  if (row.format !== WORKSPACE_ARCHIVE_FORMAT) failure("format_invalid");
+  const ref = reference(row);
+  await verifyStoredSize(storage, ref, signal);
+  const wrapped = await snapshotKey(ref);
+  if (role === "candidate") return;
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-retention-"));
+  try {
+    await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: path.join(scratch, "archive"), signal });
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
 }
 
 export async function findUnchangedWorkspaceSnapshot(input: {
@@ -338,7 +388,10 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
     }));
     if (input.timing) input.timing.bytes = content.byteSize;
     const attempt: UploadAttempt = { objectKey: `${identity.companyId}/workspace-snapshots/${identity.workspaceId}/${identity.id}/${randomUUID()}.pcws`,
-      ...content, key: material, manifestDigest: input.manifestDigest };
+      ...content, key: material, manifestDigest: input.manifestDigest,
+      // The archive itself says its format. Publishing the attempt records it on the row.
+      ...((await inspectWorkspaceArchiveFile(input.archivePath)).format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT
+        ? { format: COMPRESSED_WORKSPACE_ARCHIVE_FORMAT } : {}) };
     // Recheck after encryption, then bind admission to the unchanged ledger.
     // Remote I/O stays outside the row lock. An older upload completing after
     // this check can still win the pending-to-uploaded publication below.
