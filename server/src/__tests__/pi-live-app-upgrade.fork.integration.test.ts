@@ -93,7 +93,7 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       return { checkpoint: rebindNativeSessionCheckpoint({ previousRun, currentExecution: next, executionTargetKind: "remote", ...authority }),
         warm: matchesRemoteWarmExecution(old, next, { ...authority, recordedPreviousToolContractFingerprint: options.tool ?? remoteV20, codeModeEnabled: false }) };
     }
-    return { compare, current, savedId, runId, sessionId };
+    return { compare, current, execution, savedId, runId, sessionId };
   }
 
   it("reads the new writer's live checkpoint without changing the original live digest", async () => {
@@ -126,6 +126,20 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     expect(result.warm).toBe(true);
     const later = { ...parts, prompt: { ...current.prompt, revision: "paperclip-execution.v10" } };
     expect(compare({ from: { ...later, aggregateDigest: canonicalNativeRuntimeContextDigest(later) } as NativeRuntimeContextSnapshot }).checkpoint).toBeNull();
+  });
+
+  it.each([["model", "high"], ["model and level", "xhigh"]] as const)(
+    "keeps that thread and its provider pack when the agent's %s changed since its last run", async (_change, level) => {
+    const { compare, current, execution, savedId, runId } = await prepare();
+    const parts = { ...prior, prompt: current.prompt };
+    const saved = { ...parts, aggregateDigest: canonicalNativeRuntimeContextDigest(parts) } as NativeRuntimeContextSnapshot;
+    // compare() also asks the pack's predecessor match, with and without the saved assignment.
+    expect(compare({ from: saved, selection: { model: "paperclip/second-model", level } }).checkpoint?.sessionId).toBe("kept");
+    const old = execution(savedId, saved, true), next = execution(runId, current, true);
+    next.provider = { kind: "pi_rpc", model: "paperclip/second-model" };
+    const pack = (digest: string) => piPackPredecessorMatches(old, next, savedId, true, undefined, false, false, { piLegacyMcpDigest: digest });
+    expect(pack(prior.mcp.digest)).toBe(true);
+    expect(pack("a".repeat(64))).toBe(false);
   });
 
   realProcessIt.each(["declarations", "level", "model", "model and level"])(

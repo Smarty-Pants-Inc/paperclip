@@ -2623,8 +2623,11 @@ export function heartbeatService(
       const selectedAdapter = claimedAdapterType(run);
       // A direct adapter never enters native selection. Reject a changed provider
       // before either path can prepare work or publish a different session.
-      if (dispatchIssueId && run.contextSnapshot?.requireSameSession === true && run.runtimeMode !== "native" &&
-        (agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc" ||
+      // Fork: even a cut with no checkpoint was authorized only for the Pi provider.
+      if (dispatchIssueId && (run.contextSnapshot?.requireSameSession === true || run.contextSnapshot?.piCutDecisionId
+        || run.contextSnapshot?.preTurnRetrySession != null) && run.runtimeMode !== "native" &&
+        (agent.adapterType !== "paperclip_runner" ||
+          ((run.contextSnapshot.requireSameSession === true || run.contextSnapshot.piCutDecisionId) && agent.adapterConfig?.provider !== "pi_rpc") ||
           (selectedAdapter && selectedAdapter !== agent.adapterType) || run.runtimeModeResolvedAt)) {
         throw new StaleExecutionContinuationError("continuation_provider_changed");
       }
@@ -3700,7 +3703,7 @@ export function heartbeatService(
           wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
           context, providerExcerpts,
           responsibleUserId,
-          previousSessionParams: preparedSession.previousSessionParams,
+          previousSessionParams: preparedSession.folderSessionParams, // Fork: a changed workspace setting chooses the folder itself.
           retryWorkspaceCandidate,
           workspaceSelection: taskWorkspaceIntentRow?.intent ?? null,
           freshWorkspace,
@@ -3936,7 +3939,8 @@ export function heartbeatService(
       const admitReplacementRunnerLaunch = async () => {
         const admission = await runDispatch.admitReplacementRunnerLaunch({
           runId: run.id, companyId: run.companyId, expectedStatus: "running",
-          enforceContinuationOwnership: automaticCrash || Boolean(saved),
+          // Fork: an owner's Send may have taken over the cut before its worker.
+          enforceContinuationOwnership: automaticCrash || Boolean(saved || context.piCutDecisionId),
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
@@ -4468,8 +4472,9 @@ export function heartbeatService(
           workspaceId: persistedExecutionWorkspace?.id ?? null,
         });
         // Routing may also replace the configured provider during preparation.
-        if (context.requireSameSession === true && (nativeRuntimeResolution.kind !== "native" ||
-            nativeRuntimeResolution.profile.backend !== "pi_rpc")) {
+        if ((context.requireSameSession === true || context.piCutDecisionId || context.preTurnRetrySession != null) && (nativeRuntimeResolution.kind !== "native" ||
+            nativeRuntimeResolution.profile.backend !== (context.requireSameSession === true || context.piCutDecisionId ? "pi_rpc"
+              : parseObject(context.preTurnRetrySession).driverKind))) {
           throw new StaleExecutionContinuationError("continuation_provider_changed");
         }
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
@@ -4497,6 +4502,8 @@ export function heartbeatService(
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,
+            settingsKept: preparedSession.settingsKept,
+            settingsNotice: preparedSession.settingsNotice,
             connectionNoticeReplayed: preparedSession.connectionNoticeReplayed,
             authorizeSavedContext: preparedSession.authorizeSavedContext,
             isFailedChatRunRetry,
@@ -4581,6 +4588,8 @@ export function heartbeatService(
             getNativeFreshSessionHandoff,
             pluginTaskDescription: runtimeSelection.pluginTaskDescription,
             toolRefreshOnResume: runtimeSelection.toolRefreshOnResume,
+            registeredTaskValues: runtimeSelection.registeredTaskValues,
+            settingsChanged: preparedSession.settingsChanged,
             ...resumeAuthorizationsFor(runtimeSelection),
             getFreshSessionHandoff,
             runOptions,

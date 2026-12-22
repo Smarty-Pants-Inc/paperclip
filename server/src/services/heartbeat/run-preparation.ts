@@ -353,12 +353,15 @@ export async function resolveExecutionRunAdapterConfig(input: {
     input.environmentEnv,
     input.managedGitHubCredentials,
   );
+  // Fork: AGENT_HOME names one agent's own directory, so a project or a routine, which many people change, can't set it.
+  const { AGENT_HOME: _projectAgentHome, ...projectValues } = parseObject(input.projectEnv);
+  const { AGENT_HOME: _routineAgentHome, ...routineValues } = parseObject(input.routineEnv);
   const projectEnv = stripForbiddenEnvBindings(
-    input.projectEnv,
+    projectValues,
     input.managedGitHubCredentials,
   );
   const routineEnv = stripForbiddenEnvBindings(
-    input.routineEnv,
+    routineValues,
     input.managedGitHubCredentials,
   );
   const agentEnv = parseObject(executionRunConfig.env);
