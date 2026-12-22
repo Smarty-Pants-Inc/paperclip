@@ -218,7 +218,7 @@ export function usePiBox() {
   const environment = nativeRestartFixture();
 
   /** One conversation in one box: born on pack A (baked into the box, or uploaded), with pack B sealed as A's successor. */
-  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean; privatePids?: boolean }) {
+  async function conversation(input: { born: "baked" | "uploaded"; provider?: string; separateController?: boolean; privatePids?: boolean; spool?: boolean }) {
     const { companyId, agentId, runtimeRoot } = environment.current;
     const first = await environment.seedRun(randomUUID());
     const { db, issueId, native, preparedProfile } = first;
@@ -226,7 +226,8 @@ export function usePiBox() {
     await mkdir(remoteCwd, { recursive: true });
     const sessionHash = hash(native.normalizedSessionId);
     const runnerState = join(remoteCwd, ".paperclip-runtime/paperclip-runner/sessions", sessionHash, "runner");
-    const transcriptPath = input.separateController ? join(runnerState, "pi-sessions", sessionHash, "session.jsonl") : join(workspace, "pi-session.jsonl");
+    const transcriptPath = input.spool ? join(workspace, ".paperclip-pi-spool", sessionHash, "session.jsonl")
+      : input.separateController ? join(runnerState, "pi-sessions", sessionHash, "session.jsonl") : join(workspace, "pi-session.jsonl");
     const packA = await sealPack(join(workspace, "packs/a"), { label: "A", models: ["example/first"], workspace, transcript: transcriptPath });
     const packB = await sealPack(join(workspace, "packs/b"), { label: "B", models: ["example/first", "example/second"], workspace, transcript: transcriptPath,
       predecessor: packA });

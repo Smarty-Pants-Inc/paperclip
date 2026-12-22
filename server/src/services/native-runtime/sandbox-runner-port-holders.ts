@@ -260,8 +260,8 @@ const reapReasonForLog = (reason: unknown) => reason === undefined || reason ===
   : typeof reason === "string" && LINEAGE_REAP_REASONS.has(reason) ? reason : "unrecognized";
 const countForRecord = (count: unknown) => Number.isSafeInteger(count) && (count as number) >= 0 ? count as number : null;
 
-async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, args: string[]): Promise<LineageReap | null> {
-  const reaped = await runner.execute({ command: "sh", args: ["-c", script, "paperclip-runner-lineage-reap", ...args],
+async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, args: string[], label = "paperclip-runner-lineage-reap"): Promise<LineageReap | null> {
+  const reaped = await runner.execute({ command: "sh", args: ["-c", script, label, ...args],
     bypassSession: true, timeoutMs: 15_000 }).catch(() => null);
   if (!reaped || reaped.timedOut) return null;
   // A refusal exits non-zero but still prints its report.
@@ -271,6 +271,33 @@ async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, 
     journals: report.journals, signalled: report.signalled,
     remaining: Array.isArray(report.remaining)
       ? report.remaining.filter((pid): pid is number => Number.isSafeInteger(pid) && (pid as number) > 0).slice(0, 32) : [] } : null;
+}
+
+// A successful reap consumes its input before the idle save can fail. As
+// for a lost reply, retain the journal and run the verifier again, never
+// infer that the box is still idle from a previous successful report.
+export async function reapIdlePredecessor(runner: CommandManagedRuntimeRunner, input: {
+  binary: string; state: string; marker: string; pid: number; runId: string; providerLeaseId: string;
+}) {
+  const { binary, state, marker, pid, runId, providerLeaseId } = input;
+  const key = createHash("sha256").update(JSON.stringify([state, providerLeaseId, runId, marker])).digest("hex");
+  const kept = posix.join(state, "process-lineage-reaped", `idle-${key}`);
+  const result = await reapLineage(runner, LINEAGE_REAP_SCRIPT, [binary, state, String(pid), kept], "paperclip-runner-predecessor-reap");
+  if (!result || result.verified || result.reason !== "journal_unavailable") return result;
+  const [nonce, , , instance, fingerprint] = marker.split("\n");
+  const read = await readRunnerStarts(runner, posix.resolve(state, "../../.."));
+  const current = read?.starts.find(start => start.holder.identityPath === posix.join(state, "runner-process.identity"));
+  const holder = current?.holder;
+  if (!holder?.idle || current?.boot !== read?.current || holder.pid !== pid || holder.runId !== runId || holder.nonce !== nonce ||
+      holder.runnerInstanceId !== instance || holder.processStartFingerprint !== fingerprint ||
+      await probeHolder(runner, holder) !== "gone") return result;
+  // A corrupt marker or a new lineage is not a consumed journal.
+  const unchanged = [
+    'dir=$4/process-lineage; test -d "$dir" && test ! -L "$dir" && test -r "$dir" && test -x "$dir" || exit 98',
+    'for entry in "$dir"/writer-*.json "$dir"/lineage-*.json; do test ! -e "$entry" && test ! -L "$entry" || exit 98; done',
+    LINEAGE_REPLAY_SCRIPT,
+  ].join("\n");
+  return await reapLineage(runner, unchanged, [binary, kept, String(pid), state]) ?? result;
 }
 
 /**
