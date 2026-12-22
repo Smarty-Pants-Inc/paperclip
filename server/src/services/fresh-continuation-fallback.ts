@@ -26,6 +26,7 @@ import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
@@ -987,10 +988,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
   let ownsBlock = false;
   if (issue.status === "blocked") {
-    ownsBlock = failureOwnsBlock(holds, issue, run);
-    if (!ownsBlock) return { kind: "person_owned", reason: "blocked_by_another_decision" };
+    // An open blocker is the task's wait, whichever run set the block: check
+    // dependency readiness before deciding whether another decision owns it.
     const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
+    ownsBlock = failureOwnsBlock(holds, issue, run);
+    // A person's dependency block releases when its blockers are all done and
+    // no person owns the unblock. A fresh re-block supersedes that block and
+    // still holds.
+    if (!ownsBlock && !await hasCurrentDependencyBlock(tx, companyId, issue.id))
+      return { kind: "person_owned", reason: "blocked_by_another_decision" };
   }
 
   // Saved user input (a message or a Retry the person pressed) continues the
