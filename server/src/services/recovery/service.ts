@@ -7141,25 +7141,33 @@ export function recoveryService(
     return result;
   }
 
-  /** Whether the dependencies of a task can still wake it. The gate counts a done dependency as open until its workspace
-   * is saved, and a cancelled one for good. So each wait after the last open dependency ends has a limit: without one,
-   * a failed save or a lost wake would leave the task silent. */
+  /** Whether every dependency of a task can still end in a wake. An open one can. A done one can while its workspace is
+   * saved, up to a limit, because the gate counts it as open until then. A cancelled one never can, so the board gets the
+   * task even when another dependency is still open. Without these ends, a failed save or a lost wake would leave the
+   * task silent. */
   async function dependencyWakeStillDue(issue: RecoveryIssue, onDeferredDeadline?: (at: number) => void) {
-    if ((await existingUnresolvedBlockerIssueIds(issue.companyId, issue.id)).length > 0) return true;
+    // Read the statuses first: a dependency that ends before the second read only makes the task wait for its next check.
+    const blockers = await db.select({ id: issues.id, status: issues.status, completedAt: issues.completedAt })
+      .from(issueRelations)
+      .innerJoin(issues, and(eq(issues.companyId, issueRelations.companyId), eq(issues.id, issueRelations.issueId)))
+      .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id),
+        eq(issueRelations.type, "blocks")));
     const readiness = (await issuesSvc.listDependencyReadiness(issue.companyId, [issue.id])).get(issue.id);
-    const saving = readiness?.pendingFinalizeBlockerIssueIds ?? [];
-    if (!readiness?.blockerIssueIds.length || readiness.unresolvedBlockerCount > saving.length) return false;
-    const done = await db.select({ id: issues.id, completedAt: issues.completedAt }).from(issues)
-      .where(and(eq(issues.companyId, issue.companyId), inArray(issues.id, readiness.blockerIssueIds)));
-    const ended = await Promise.all(done.map(async blocker => {
+    const saving = new Set(readiness?.pendingFinalizeBlockerIssueIds);
+    const open = blockers.filter(blocker => blocker.status !== "done" && blocker.status !== "cancelled");
+    if (!readiness?.blockerIssueIds.length || readiness.unresolvedBlockerCount > open.length + saving.size) return false;
+    const limits = await Promise.all(blockers.map(async blocker => {
+      if (blocker.status !== "done" || (!saving.has(blocker.id) && open.length + saving.size > 0)) return Infinity;
       const run = await getLatestIssueRun(issue.companyId, blocker.id);
       // Its live run still has to save the workspace, and wakes the waiting tasks when it ends.
-      if (run && !isTerminalIssueRun(run)) return Date.now();
-      return Math.max(blocker.completedAt?.getTime() ?? 0, run?.finishedAt?.getTime() ?? 0);
+      const ended = run && !isTerminalIssueRun(run) ? Date.now()
+        : Math.max(blocker.completedAt?.getTime() ?? 0, run?.finishedAt?.getTime() ?? 0);
+      return ended + (saving.has(blocker.id) ? SYSTEM_RECOVERY_WORKING_BOUND_MS : SETTLING_GRACE_MS);
     }));
-    const until = Math.max(...ended) + (saving.length > 0 ? SYSTEM_RECOVERY_WORKING_BOUND_MS : SETTLING_GRACE_MS);
+    // The first save to run out ends the wait. With everything saved, the last end is the one whose wake is due.
+    const until = saving.size > 0 ? Math.min(...limits) : Math.max(...limits);
     if (Date.now() >= until) return false;
-    onDeferredDeadline?.(until);
+    if (Number.isFinite(until)) onDeferredDeadline?.(until);
     return true;
   }
 

@@ -56,12 +56,12 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
     const runs = () => h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId)).orderBy(heartbeatRuns.createdAt);
 
     /** Queue a wake while the agent's only slot is taken, add the dependency, then free the slot. */
-    const cancelQueuedWake = async (wakeReason: string) => {
+    const cancelQueuedWake = async (wakeReason: string, otherBlockerIds: string[] = []) => {
       const [busy] = await h.db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
       const wake = await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: wakeReason,
         payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, wakeReason } });
       expect(wake).toMatchObject({ status: "queued" });
-      await patch(issueId, { blockedByIssueIds: [blockerId] });
+      await patch(issueId, { blockedByIssueIds: [blockerId, ...otherBlockerIds] });
       await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy!.id));
       await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
       await heartbeat.drainActiveRunExecutions();
@@ -99,6 +99,9 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
         await h.db.insert(workspaceOperations).values({ ...operation, phase: "workspace_finalize", status, startedAt: new Date() });
         await Promise.all(Array.from({ length: passes }, () =>
           heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId, source: "workspace.finalize" })));
+        // Passes at the same time can refuse each other's claim of the one queued run. The server's dispatch worker
+        // then claims it again.
+        await heartbeat.resumeQueuedRuns();
         await heartbeat.drainActiveRunExecutions();
       };
     };
@@ -123,9 +126,8 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
     }
 
     await patch(blockerId, { status: "done" });
-    // The route sends the wake after it responds. Observe its run, never repeat the edit.
-    await expect.poll(async () => (await resumes(cancelledId)).length).toBe(1);
-    await heartbeat.drainActiveRunExecutions();
+    // The route sends the wake after it responds, and its own service runs it. Observe that run, never repeat the edit.
+    await expect.poll(async () => (await resumes(cancelledId)).map(run => run.status), { timeout: 20_000 }).toEqual(["succeeded"]);
     await heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: blockerId, source: "workspace.finalize" });
     await heartbeat.drainActiveRunExecutions();
     expect(await resumes(cancelledId)).toMatchObject(oneTurn);
@@ -167,6 +169,44 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
     await endSave("succeeded");
     expect(await resumes(cancelledId)).toEqual([]);
   });
+
+  it("waits for the last of two dependencies and is then woken once", async () => {
+    const { companyId, blockerId, heartbeat, patch, resumes, cancelQueuedWake, openWorkspace, strandedPass, state } = await fixture({ status: "succeeded" });
+    const otherId = await h.insertIssue({ companyId, identifier: "DGC-3", title: "Other prerequisite", status: "todo" });
+    const endSave = await openWorkspace();
+    const cancelledId = await cancelQueuedWake("issue_status_changed", [otherId]);
+    await patch(blockerId, { status: "done" });
+    const stillWaits = async () => {
+      expect.soft(await strandedPass()).toMatchObject({ escalated: 0, skipped: 1 });
+      expect.soft(await state()).toEqual(waiting);
+      expect.soft(await resumes(cancelledId)).toEqual([]);
+    };
+    await stillWaits();
+    await endSave("succeeded");
+    await stillWaits();
+    await patch(otherId, { status: "done" });
+    await expect.poll(async () => (await resumes(cancelledId)).map(run => run.status), { timeout: 20_000 }).toEqual(["succeeded"]);
+    await heartbeat.reconcileResolvedDependencyWakes({ companyId, blockerIssueId: otherId, source: "workspace.finalize" });
+    await heartbeat.drainActiveRunExecutions();
+    expect(await resumes(cancelledId)).toMatchObject(oneTurn);
+  });
+
+  it.each(["was cancelled", "is done but its workspace save failed"])(
+    "reaches the board while another dependency is still open when one %s", async end => {
+      const { companyId, blockerId, patch, resumes, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, state } = await fixture({ status: "succeeded" });
+      const otherId = await h.insertIssue({ companyId, identifier: "DGC-3", title: "Other prerequisite", status: "todo" });
+      const endSave = await openWorkspace();
+      const cancelledId = await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, [otherId]);
+      if (end === "was cancelled") await patch(blockerId, { status: "cancelled" });
+      else {
+        await patch(blockerId, { status: "done" });
+        await endSave("failed");
+        await endedAgo(SYSTEM_RECOVERY_WORKING_BOUND_MS);
+      }
+      expect(await strandedPass()).toMatchObject({ escalated: 1 });
+      expect(await state()).toEqual(boardHold(cancelledId));
+      expect(await resumes(cancelledId)).toEqual([]);
+    });
 
   it("still reaches the board at once when the dependency is cancelled", async () => {
     const { blockerId, patch, resumes, cancelQueuedWake, strandedPass, state } = await fixture({ status: "succeeded" });
