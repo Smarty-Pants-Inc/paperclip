@@ -2370,6 +2370,8 @@ export async function finalizeNativeRun(input: {
       && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation"
         // Fork: so does a finished turn's own continuation, as after the tool-call limit.
         || (terminalState === "succeeded" && effect.kind === "schedule_retry"));
+    // The wait that replaces such a retry keeps the retry's ownership check at the commit.
+    const stoppedRetry = stoppedContinuation && proposedDecision.effects.some(effect => effect.kind === "schedule_retry");
     const stoppedStatusOverride = nativeRunTurnStopRequested(savedStop)
       && (proposedDecision.toStatus !== authoritativeIssue.status
         || ["done", "in_review"].includes(proposedDecision.statusAction));
@@ -2487,7 +2489,7 @@ export async function finalizeNativeRun(input: {
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE
-          || decision.reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE
+          || decision.reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE || stoppedRetry
           ? { agentId: run.agentId, reviewContext } : undefined,
         requireBoardResponseWaitSource:
           decision.reasonCode === "board_response_waiting" || repairBoardResponseWait

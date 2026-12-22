@@ -270,6 +270,40 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     }
   }, 120_000);
 
+  it("saves no Stop wait for a task that another run took before the commit", async () => {
+    const successor = randomUUID(), key = `stop_owner_${randomUUID().replaceAll("-", "")}`;
+    const { decision, issue, retries } = await capRun({ plainReply: true, claimPolicy: true, beforeFinalize: async (_task, runId) => {
+      await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+        || ${JSON.stringify({ personStop: { requestedAt: new Date().toISOString(), userId } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+    }, aroundFinalize: async (task, commit) => {
+      // Hold the finalizer between its reading of the task and its commit. A successor claims the task there,
+      // which does not change the task's status version.
+      await db.execute(sql.raw(`create function ${key}() returns trigger language plpgsql as $$begin
+        perform pg_advisory_xact_lock(hashtextextended('${key}', 0)); return NEW; end $$`));
+      try {
+        await db.execute(sql.raw(`create trigger ${key} after update of phase on native_run_finalizations for each row
+          when (NEW.issue_id = '${task}' and NEW.phase = 'arbitrating') execute function ${key}()`));
+        let finishing: Promise<void> | undefined;
+        await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+          finishing = commit();
+          await expect.poll(async () => (await tx.execute(sql`select pending.pid from pg_locks pending join pg_locks holder
+            using (locktype, database, classid, objid, objsubid) where holder.pid = pg_backend_pid() and holder.granted
+            and not pending.granted and pending.locktype = 'advisory'`)).length, { timeout: 10_000 }).toBe(1);
+          await tx.insert(heartbeatRuns).values({ id: successor, companyId, agentId, status: "running", contextSnapshot: { issueId: task } });
+          await tx.update(issues).set({ executionRunId: successor }).where(eq(issues.id, task));
+        });
+        await finishing;
+      } finally {
+        await db.execute(sql.raw(`drop trigger if exists ${key} on native_run_finalizations`));
+        await db.execute(sql.raw(`drop function if exists ${key}()`));
+      }
+    } });
+    expect(decision.reasonCode).toBe("completion_run_superseded");
+    expect(issue).toMatchObject({ status: "in_progress", executionRunId: successor });
+    expect(retries).toEqual([]);
+  }, 120_000);
+
   it("still binds a blocker that only a person can resolve, and lets a finished task finish", async () => {
     const person = await capRun({ blocker: personBlocker });
     expect(person.decision.reasonCode).not.toBe(CAP);

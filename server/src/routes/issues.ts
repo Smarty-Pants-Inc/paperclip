@@ -17656,12 +17656,13 @@ export function issueRoutes(
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
+      // Fork: the run that is ending reads who blocked its task (person-block.fork.ts).
+      const personBlocks = enteringBlocked && actor.actorType === "user";
       // A dependency block's issue.updated is its release authority. Make it
       // visible with the block so a later board decision can retire it.
       const persistTransitionActivityTransactionally =
         enteringReviewRequested || Boolean(reviewInteractionId) ||
-        // Fork: the run that is ending reads who blocked its task (person-block.fork.ts).
-        (enteringBlocked && actor.actorType === "user") ||
+        personBlocks ||
         (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
@@ -18689,6 +18690,17 @@ export function issueRoutes(
             ),
           },
         });
+      else if (personBlocks) {
+        // Fork: what is only known after the commit gets its own row, so the task's history keeps it.
+        const later = { ...(workspaceChange ? { workspaceChange } : {}), ...summarizeIssueReferenceActivityDetails(updateReferenceDiff && {
+          addedReferencedIssues: updateReferenceDiff.addedReferencedIssues.map(summarizeIssueRelationForActivity),
+          removedReferencedIssues: updateReferenceDiff.removedReferencedIssues.map(summarizeIssueRelationForActivity),
+          currentReferencedIssues: updateReferenceDiff.currentReferencedIssues.map(summarizeIssueRelationForActivity),
+        }) };
+        if (Object.keys(later).length > 0) await logActivity(db, { companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
+          agentApiKeyId: actor.agentApiKeyId, responsibleUserIdOverride: authenticatedActorResponsibleUserId(req),
+          action: "issue.updated", entityType: "issue", entityId: issue.id, details: { identifier: issue.identifier, ...later } });
+      }
 
       if (
         existing.status === "in_progress" &&

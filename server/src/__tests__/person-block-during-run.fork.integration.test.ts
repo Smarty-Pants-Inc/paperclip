@@ -63,6 +63,17 @@ describe("a person's block during a run stays when the run ends, on the real ser
     expect(await task.runs()).toHaveLength(2);
   }, 900_000);
 
+  realProcessIt("keeps the reference history of an edit that also blocks the task", async () => {
+    const { avery, companyId } = server!;
+    const other = await avery("create task", "POST", `/api/companies/${companyId}/issues`, { title: "Legal review", status: "backlog" });
+    const task = await avery("create task", "POST", `/api/companies/${companyId}/issues`, { title: "Report", status: "backlog" });
+    await avery("block task", "PATCH", `/api/issues/${task.id}`, { ...block, description: `Waits for ${other.identifier}.` });
+    const rows = (await avery<Array<{ action: string; details: Record<string, any> | null }>>("read activity", "GET",
+      `/api/issues/${task.id}/activity`)).filter(row => row.action === "issue.updated");
+    expect(rows.filter(row => row.details?._previous?.status).map(row => row.details!.status)).toEqual(["blocked"]);
+    expect(rows.flatMap(row => row.details?.addedReferencedIssues ?? []).map(issue => issue.id)).toEqual([other.id]);
+  }, 120_000);
+
   realProcessIt("control: a task nobody blocks, and one whose block a person takes back, still finish", async () => {
     const plain = await changeDuringRun(server!, async () => {});
     expect((await plain.settled(1)).at(-1)).toBe("completion_claim_policy_accepted>done");
