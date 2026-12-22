@@ -11,6 +11,8 @@ import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
 import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 const WORDS = "Check April too.";
+/** How long the provider's edge holds a transfer before it answers that the provider's own server cannot be reached. */
+const UNREACHABLE_MS = 19_700;
 type Task = Awaited<ReturnType<typeof refusingSandboxTask>>;
 
 describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn", () => {
@@ -31,8 +33,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     return first!;
   }
 
-  /** The conversation went on: same session, the model knew the first turn, and heard the person once. */
-  async function expectSameConversation(first: Awaited<ReturnType<typeof firstTurn>>) {
+  /** The conversation went on: same session, the model knew every turn before, and heard the person once. */
+  async function expectSameConversation(first: Awaited<ReturnType<typeof firstTurn>>, known = [0, 1]) {
     const runs = await t.runs(), last = runs.at(-1)!, [opened] = await t.opens();
     const seen = runs.map(run => `${run.status} ${run.errorCode ?? "-"} session=${run.nativeSessionId} ${run.error ?? ""}`).join("\n");
     process.stdout.write(`CONVERSATION before=${first.nativeSessionId} after=${last.nativeSessionId} heard=${await t.heard(WORDS)}`
@@ -41,7 +43,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect.soft(last.nativeSessionId, seen).toBe(first.nativeSessionId);
     expect.soft(last.contextSnapshot?.forceFreshSession, seen).not.toBe(true);
     expect.soft(await t.opens(), seen).toEqual([opened, { event: "resume", thread: opened!.thread }]);
-    expect.soft((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual([0, 1]);
+    expect.soft((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual(known);
     expect(await t.heard(WORDS)).toBe(1);
   }
 
@@ -109,5 +111,41 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass();
     expect.soft(refusals).toBeGreaterThanOrEqual(2);
     await expectSameConversation(first);
+  }, 180_000);
+
+  boxIt.each([
+    ["refused at once", 1, 0], ["refused at once", 2, 0],
+    ["held for twenty seconds and then refused", 1, UNREACHABLE_MS], ["held for twenty seconds and then refused", 2, UNREACHABLE_MS],
+  ])("keeps a newest turn that was never saved when the download that puts its session away is %s, %i time(s)", async (_how, times, heldMs) => {
+    const first = await firstTurn();
+    // The second turn is the conversation's newest, and its save is refused: only its own box holds it.
+    const isSave = ({ direction, to }: { direction: string; to: string }) => direction === "out" && to.includes("/failover-backups/");
+    let unsaved = 0;
+    t.provider.refuse = transfer => isSave(transfer) && ++unsaved > 0;
+    await t.say("Check May.");
+    const second = (await t.drain()).at(-1)!;
+    expect(second).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    await expect.poll(() => unsaved, { timeout: 15_000 }).toBeGreaterThan(0);
+    const saves = () => t.db.select({ runId: nativeHarnessBackups.runId, status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+      .where(eq(nativeHarnessBackups.issueId, t.issueId));
+    expect(await saves(), "only the first turn is saved").toEqual([{ runId: first.id, status: "current" }]);
+    const [box] = t.boxes.keys();
+
+    let refusals = 0;
+    t.provider.refuse = async transfer => {
+      if (!isSave(transfer) || ++refusals > times) return false;
+      await new Promise(resolve => setTimeout(resolve, heldMs));
+      return true;
+    };
+    await t.say(WORDS, { refreshTools: true });
+    await t.drain();
+    await expect.poll(async () => (await t.runs()).length, { timeout: 30_000 }).toBeGreaterThan(3);
+    const refused = (await t.runs())[2]!;
+    expect(refused).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
+      resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+    let last = (await t.runs()).at(-1)!;
+    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass();
+    expect(t.boxes.has(box!), "the box with the unsaved turn is still there").toBe(true);
+    await expectSameConversation(first, [0, 1, 2]);
   }, 180_000);
 });
