@@ -50,10 +50,6 @@ export function resolveCompanySkillVersionsRoot(companyId: string) {
   return path.resolve(resolvePaperclipInstanceRoot(), "skills", companyId, VERSIONS_DIR);
 }
 
-export function resolveSkillVersionSnapshotDir(companyId: string, skillId: string, versionId: string) {
-  return path.join(resolveCompanySkillVersionsRoot(companyId), skillId, versionId);
-}
-
 /**
  * Runs one materialization per version directory at a time. Concurrent callers
  * share the in-flight promise. A pending prune of the same directory finishes

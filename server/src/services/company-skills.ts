@@ -2617,18 +2617,6 @@ async function resolveRequestedSkillEntriesOrThrow(
   return { resolved: Array.from(resolved.values()), unresolved };
 }
 
-function resolveDesiredSkillKeys(
-  skills: SkillReferenceTarget[],
-  config: Record<string, unknown>,
-) {
-  const preference = readPaperclipSkillSyncPreference(config);
-  return Array.from(new Set(
-    preference.desiredSkills
-      .map((reference) => resolveSkillReference(skills, reference).skill?.key ?? normalizeSkillKey(reference))
-      .filter((value): value is string => Boolean(value)),
-  ));
-}
-
 function resolveDesiredSkillEntries(
   skills: SkillReferenceTarget[],
   config: Record<string, unknown>,

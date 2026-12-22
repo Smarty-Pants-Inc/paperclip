@@ -736,6 +736,11 @@ export function arbitrateNativeStatus(input: {
       effects: [{ kind: "release_checkout" }],
     };
   }
+  // Fork: a Plan-mode run that says it's done without a plan to review doesn't close its task. It gets the answer that a
+  // wait without a plan gets below. A reviewer's recorded approval still completes the task.
+  if (complete && input.planNotProduced === true && !input.isConversation && input.executionStageApprovedByRun !== true) {
+    return { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, ...planNotProducedDecision(input) };
+  }
   if (complete && input.executionReviewStageStarts === true) {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,

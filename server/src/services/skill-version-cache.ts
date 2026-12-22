@@ -16,7 +16,6 @@ import { beginRunPhase } from "./execution-preparation-timing.js";
 import { noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
 
-export const SKILL_VERSION_CACHE_IDLE_MS = 60 * 60 * 1000;
 export type SkillVersionCacheLockMode = "exclusive" | "shared";
 type LockFrame = { db: Db; companyId: string; mode: SkillVersionCacheLockMode; deferred: Array<() => Promise<void>> };
 const locks = new AsyncLocalStorage<LockFrame[]>();

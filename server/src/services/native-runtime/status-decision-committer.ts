@@ -2,6 +2,7 @@ import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHos
 import { redactCurrentUserText } from "../../log-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
+import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
@@ -2547,7 +2548,7 @@ export async function commitNativeStatusDecision(input: {
                 },
                 nextAction: finalizationError.nextAction,
               }
-            : null,
+            : keptWarmCloseRecord, // Fork: upstream clears it whole.
           nextAttemptAt: finalizationError ? new Date(Date.now() + 30_000) : null,
           updatedAt: new Date(),
         })
