@@ -102,6 +102,7 @@ import {
   ROUTINE_TOOL_NAMES,
 } from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
+import { planModeToolRefusal } from "./plan-mode-tools.js";
 import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -1240,6 +1241,9 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_mode_denied");
     }
+    // Fork: Plan mode writes the plan and nothing else.
+    const planRefusal = planModeToolRefusal(context.issue.workMode, call.tool, input);
+    if (planRefusal) return planRefusal;
     switch (call.tool) {
       case "submit_complaint":
       case "submit_suggestion":
@@ -3435,7 +3439,8 @@ export class PaperclipRunnerToolAuthority {
       // execute() checks the work mode before dispatch. A recovered write
       // applies later, so it checks the mode it locked; a saved receipt
       // still replays without this check because its effect already applied.
-      if (recovering && !nativeToolAllowedInMode("write_document", context.issue.workMode)) {
+      if (recovering && (!nativeToolAllowedInMode("write_document", context.issue.workMode)
+        || planModeToolRefusal(context.issue.workMode, "write_document", input))) {
         throw new Error("paperclip_runner_tool_mode_denied");
       }
       const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,
