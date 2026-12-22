@@ -825,8 +825,9 @@ handler.
 ## Native task context delivery
 
 `get_task_context` returns the active task's `visibility` (`open` or `private`) and
-`originKind`, also when the rest of the context is too large to deliver. The turn of a
-run on a private task says that the task is private.
+`originKind`, also in the short answer for an overview that is too large to deliver. A
+full view above its snapshot limit returns an error without them. The turn of a run on
+a private task says that the task is private.
 
 It includes a bounded child-task overview. Child titles and
 descriptions can be excerpts, marked by `titleTruncated` or

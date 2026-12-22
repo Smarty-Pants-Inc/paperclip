@@ -15,7 +15,7 @@ const IN_THE_CHAT = [
     + "`GET /api/agents/me/primary-agent-links` lists the links they have, often none. Look only when they ask for it.",
   `Write over an open one with \`${SEND}/{linkId}/messages\` and \`{"body": "...", "idempotencyKey": "<new for each message>"}\`. `
     + `Tell your person that you have asked, and link the task the call names as \`threadIssueId\`: the answer comes there, in a task that only the two of you read. You can read it only while you work on that task, not from here or from another one: point your person to it. ${NO_SECRETS}`,
-  "Others in the company may read what you send from here or from an open task. Something private is sent from that task: ask your person to write it there.",
+  "Others in the company may read what you send from here or from an open task. Something private is sent from the link's own task, the one named as `threadIssueId`: ask your person to write it there.",
 ].join("\n");
 
 /**
