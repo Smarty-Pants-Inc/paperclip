@@ -17,8 +17,9 @@ import { createStorageService } from "../storage/service.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
 
 // Fork: the reads that a running run asks for most hold no row lock, so a slow one can't keep the run's lease from being
-// renewed. A row lock takes a transaction number, and a read-only transaction takes none: the server's next number stands
-// still over the whole call. It moves when a statement of the call is judged unclear, as by a new word in its text.
+// renewed. A lock leaves its transaction's number on the row, also after the commit, and a read-only transaction leaves
+// none: the number on the lease's row stays the same over the whole call. It changes when a statement of the call is judged
+// unclear, as by a new word in its text. What other test files write on a shared server doesn't change it.
 describeEmbeddedPostgres("the reads of a running run through the real routes", () => {
   const fixture = nativeRestartFixture();
   beforeEach(() => { vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "test-only"); });
@@ -48,8 +49,8 @@ describeEmbeddedPostgres("the reads of a running run through the real routes", (
       await response.arrayBuffer();
       return response.status;
     };
-    const nextTransaction = async () =>
-      Number((await db.execute(sql`select pg_snapshot_xmax(pg_current_snapshot())::text as next`))[0]!.next);
+    const lastLock = async () => (await db.select({ by: sql<string>`xmax::text` }).from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runId)))[0]!.by;
     try {
       const paths = [`/issues/${issueId}`, `/issues/${issueId}/heartbeat-context`, `/issues/${issueId}/comments`,
         `/issues/${issueId}/comments?limit=50&order=desc`, `/issues/${issueId}/recent-comments`, `/issues/${issueId}/comments/${comment!.id}`,
@@ -57,15 +58,15 @@ describeEmbeddedPostgres("the reads of a running run through the real routes", (
       const found: Record<string, unknown> = {};
       for (const path of paths) {
         await read(path); // Work that only a first call does.
-        const before = await nextTransaction();
-        found[path] = { status: await read(path), transactions: await nextTransaction() - before };
+        const before = await lastLock();
+        found[path] = { status: await read(path), locked: await lastLock() !== before };
       }
-      expect(found).toEqual(Object.fromEntries(paths.map(path => [path, { status: 200, transactions: 0 }])));
+      expect(found).toEqual(Object.fromEntries(paths.map(path => [path, { status: 200, locked: false }])));
       // The same measure sees the lock of a statement that keeps it.
-      const before = await nextTransaction();
+      const before = await lastLock();
       await db.transaction(tx => tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
         .where(eq(nativeRunFinalizations.runId, runId)).for("share"));
-      expect(await nextTransaction() - before).toBe(1);
+      expect(await lastLock()).not.toBe(before);
     } finally {
       setNativeExecutionActive(runId, false, companyId);
       server.closeAllConnections();
