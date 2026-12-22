@@ -546,8 +546,8 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       }
       expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([pushed]);
       expect((await f.service.listActivity(f.endpoint.id)).filter(row => row.summary.includes("review sweep"))).toHaveLength(1);
-      // Only a head it would start costs a read of its push, once.
-      expect([...f.pushReads].sort()).toEqual([commented, pushed]);
+      // Only a head it would start costs a read of its push: the new one once, the commented one on each visit.
+      expect([...f.pushReads].sort()).toEqual([commented, commented, pushed]);
     });
 
     it("is not started again when its review's run ended with no assessment", async () => {
@@ -611,6 +611,27 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
         .where(firstOn(f));
       expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 1 });
       expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([newer]);
+    });
+
+    it("is a new one once its branch has left it and is pushed back to it between two visits", async () => {
+      const f = await sweptFixture();
+      const head = "f1".repeat(20);
+      f.pushed.set(head, ago(2 * HOUR_MS));
+      f.setOpen([pull(311, head)]);
+      const t0 = Date.now();
+      // The same service reads the old push on two visits and leaves the head alone.
+      for (const visit of [0, 1, 2]) expect(await f.sweep(t0 + visit * GRACE_MS)).toEqual({ started: 0 });
+      // Away and back a minute before the next visit: no visit sees another head. The pull request's update
+      // shows first, and GitHub's activity list has the push one visit later.
+      const again = new Date(t0 + 3 * GRACE_MS - 60_000).toISOString();
+      f.setOpen([pull(311, head, { updated_at: again })]);
+      expect(await f.sweep(t0 + 3 * GRACE_MS)).toEqual({ started: 0 });
+      f.pushed.set(head, again);
+      // Six minutes after that push its own delivery may still be on its way; 16 minutes after it, the head is started.
+      expect(await f.sweep(t0 + 3 * GRACE_MS + 5 * 60_000)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + 4 * GRACE_MS)).toEqual({ started: 1 });
+      expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([head]);
+      await expect.poll(async () => (await f.reviewsOf(311, head)).length, { timeout: 10_000 }).toBe(1);
     });
 
     it("is not told from a new one while its push cannot be read, so that visit leaves it alone", async () => {

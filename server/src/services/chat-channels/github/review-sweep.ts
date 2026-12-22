@@ -233,8 +233,6 @@ export async function claimGitHubReviewRequest(db: Db, endpoint: EndpointRow, ev
 export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; start: Start }) {
   /** When this process first saw each admitted head. After a restart a head's grace begins again. */
   const firstSeen = new Map<string, number>();
-  /** When each head this process would have started was pushed. */
-  const pushed = new Map<string, number>();
   /**
    * Each repository's pass over its open pull requests: the next page to read,
    * and the heads seen so far in this pass. A tick reads at most MAX_PAGES
@@ -259,11 +257,10 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
         pass.heads.add(`${scope}${pull.number}:${pull.head.sha.toLowerCase()}:`);
       }
       if (batch.length === 100) { pass.page++; continue; }
-      // The pass has read every page: forget heads it did not see, so the maps
-      // stay as small as the open pull requests, and start the next pass.
+      // The pass has read every page: forget heads it did not see, so the map
+      // stays as small as the open pull requests, and start the next pass.
       const seen = pass.heads;
-      for (const heads of [firstSeen, pushed])
-        for (const key of heads.keys()) if (key.startsWith(scope) && !seen.has(key)) heads.delete(key);
+      for (const key of firstSeen.keys()) if (key.startsWith(scope) && !seen.has(key)) firstSeen.delete(key);
       pass = { page: 1, heads: new Set<string>() };
       passes.set(scope, pass);
       if (start === 1) break;
@@ -292,19 +289,18 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
   }
 
   /**
-   * When the head was pushed, by GitHub's clock, read once per head from the
-   * activity of its branch, newest first. A commit's own dates do not say it:
-   * they come from the clock of whoever made the commit, whenever that was. The
-   * branch is in the repository itself: admission refuses a fork's head.
+   * When the head was last pushed, by GitHub's clock, from the activity of its
+   * branch, newest first. Read on every visit and never remembered: a branch
+   * can leave a head and be pushed back to it between two visits, and that push
+   * is a new one. A commit's own dates do not say it: they come from the clock
+   * of whoever made the commit, whenever that was. The branch is in the
+   * repository itself: admission refuses a fork's head.
    */
-  async function pushedAt(request: GitHubBotRepositoryRequest, repository: string, head: OpenPull["head"], key: string) {
-    const known = pushed.get(key);
-    if (known !== undefined) return known;
+  async function pushedAt(request: GitHubBotRepositoryRequest, repository: string, head: OpenPull["head"]) {
     const activity = await request<Array<{ after: string; timestamp: string }>>(
       `${repositoryPath(repository)}/activity?ref=${encodeURIComponent(`refs/heads/${head.ref}`)}&per_page=100`);
     const at = Date.parse(activity.find(row => row.after === head.sha)?.timestamp ?? "");
     if (!Number.isFinite(at)) throw new Error(`GitHub lists no push of ${repository}@${head.sha}`);
-    pushed.set(key, at);
     return at;
   }
 
@@ -425,7 +421,10 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       if (!decision) continue;
       try {
         // An old head is left alone, with no claim and no line, whatever the reason to start it.
-        if (await pushedAt(request, event.repository, pull.head, `${endpoint.id}:${decision.prefix}`) <= cutoff) continue;
+        const at = await pushedAt(request, event.repository, pull.head);
+        if (at <= cutoff) continue;
+        // Pushed again since this process first saw it: the grace counts from that push, whose delivery may be on its way.
+        if (decision.reason === "no_review_started" && now - at < GITHUB_REVIEW_SWEEP_GRACE_MS) continue;
       } catch (error) {
         // Its push could not be read: this visit leaves the head alone, and the next one reads it again.
         failures.push(error);
