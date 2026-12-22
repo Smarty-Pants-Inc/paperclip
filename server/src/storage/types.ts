@@ -30,6 +30,8 @@ export interface PutObjectInput {
  */
 export interface PutObjectReceipt {
   integrity: "server_verified_md5";
+  /** The object version this upload made, when the store keeps versions. */
+  versionId?: string;
 }
 
 export interface GetObjectInput {
@@ -78,6 +80,8 @@ export interface HeadObjectResult {
   lastModified?: Date;
   /** Hex SHA-256 of the whole object, checked by the store when it took the bytes. Only on request, and only when it has one. */
   sha256?: string;
+  /** The object version the answer is about, when the store reports one. */
+  versionId?: string;
 }
 
 export interface PresignObjectInput {
@@ -139,6 +143,8 @@ export interface PutFileResult {
   originalFilename: string | null;
   /** Present only when the backend verified every byte on receipt. */
   integrity?: PutObjectReceipt["integrity"];
+  /** The object version this upload made, when the store keeps versions. */
+  versionId?: string;
 }
 
 export interface StorageService {
@@ -146,7 +152,7 @@ export interface StorageService {
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
-  headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "checksum">): Promise<HeadObjectResult>;
+  headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "checksum" | "versionId">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;

@@ -18,6 +18,7 @@ import { getStorageService } from "../../storage/index.js";
 import { storageOutageWaitFor, waitOutStorageOutages } from "../../storage/storage-unavailable.js";
 import { observeStorageProgress } from "../../storage/request-stats.js";
 import { encryptFileOffThread } from "../../storage/file-crypto-pool.js";
+import { checkStoredHarnessBackup, storeCheckEnabled } from "./native-harness-backup-store-check.js";
 import { readNativeHarnessBackupStamp, verifyNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { captureNativeHarnessArchive, restoreNativeHarnessArchive, MAX_NATIVE_HARNESS_OBJECT_BYTES } from "./native-harness-backup-archive.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -63,17 +64,6 @@ export async function verifyRecoverableNativeHarnessBackup(input: {
 async function receive(storage: StorageService, ref: Reference, target?: string, signal?: AbortSignal) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
   await receiveObject(object, ref, target, signal);
-}
-/**
- * Whether the store itself holds this object under the row's SHA-256. The
- * upload's MD5 covers the scratch file as it was read for the upload; only this
- * digest ties the stored object to what the row and a restore expect.
- */
-async function storeHoldsDigest(storage: StorageService, ref: Reference, signal?: AbortSignal) {
-  const head = await storage.headObject(ref.companyId, ref.objectKey, { signal, checksum: true });
-  if (!head.exists || head.contentLength !== ref.byteSize) fail("size_mismatch");
-  if (head.sha256 && head.sha256 !== ref.sha256) fail("hash_mismatch");
-  return head.sha256 === ref.sha256;
 }
 
 export async function nativeHarnessBackupOwner(db: Db, input: { companyId: string; issueId: string; runId: string; bootId: string }) {
@@ -217,7 +207,8 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
   const source = input.inactiveSource ? await readNativeHarnessBackupSource(input.root) : undefined;
   if (source === null) fail("prestage_source_changed");
   const manifestBytes = source?.manifestBytes ?? await readFile(join(input.root, "manifest.json"));
-  const providerArtifacts = JSON.parse(manifestBytes.toString("utf8")).providerArtifacts as NativeProviderArtifactReceipt | undefined;
+  const { providerArtifacts, providerKind } = JSON.parse(manifestBytes.toString("utf8")) as {
+    providerArtifacts?: NativeProviderArtifactReceipt; providerKind?: unknown };
   const manifestSha256 = `sha256:${createHash("sha256").update(manifestBytes).digest("hex")}`;
   if ("kind" in input.owner && input.owner.kind === "settled_native_harness_backup"
     && manifestSha256 !== input.owner.manifestSha256) fail("preservation_source_changed");
@@ -249,16 +240,15 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       if (providerArtifacts) await pinNativeProviderArtifactsForBackup(tx, { companyId: input.owner.companyId,
         runId: input.owner.runId, backupId: binding.id, receipt: providerArtifacts });
     });
+    const storeCheck = !input.readBack && await storeCheckEnabled(input.db, providerKind);
     const stored = await input.storage.putFile({ companyId: ref.companyId, namespace: "native-harness-backups", objectKey: ref.objectKey,
       originalFilename: null, contentType: "application/octet-stream", body: createReadStream(encrypted),
       // The file source lets a request-rate limit (503 SlowDown) or a dropped
       // connection resend the upload; a stream body can be sent only once.
-      byteSize: ref.byteSize, sha256: ref.sha256, storeSha256: true, sourceFile: encrypted, signal: input.signal });
-    // Read the object back unless the store checked the upload and reports the
-    // row's own SHA-256 for it. A multipart upload has no such digest.
-    if (input.readBack || stored.integrity !== "server_verified_md5" || !await storeHoldsDigest(input.storage, ref, input.signal)) {
-      await receive(input.storage, ref, undefined, input.signal);
-    }
+      byteSize: ref.byteSize, sha256: ref.sha256, storeSha256: storeCheck, sourceFile: encrypted, signal: input.signal });
+    const download = () => receive(input.storage, ref, undefined, input.signal);
+    if (storeCheck) await checkStoredHarnessBackup({ db: input.db, storage: input.storage, ref, stored, signal: input.signal, download });
+    else await download();
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
@@ -376,14 +366,6 @@ async function withTransferProgressDeadline<T>(
     pipeline(object.stream, observed, { signal }).catch(() => disarm());
     return { ...object, stream: observed };
   };
-  const headObject: StorageService["headObject"] = async (companyId, objectKey, options) => {
-    const { arm, disarm } = idleTimer(NATIVE_HARNESS_DOWNLOAD_STALLED);
-    arm();
-    try {
-      return await base.headObject(companyId, objectKey, {
-        ...options, signal: options?.signal ? AbortSignal.any([options.signal, signal]) : signal });
-    } finally { disarm(); }
-  };
   const putFile: StorageService["putFile"] = async request => {
     const { arm, disarm } = idleTimer(NATIVE_HARNESS_UPLOAD_STALLED);
     const withSignal = { signal: request.signal ? AbortSignal.any([request.signal, signal]) : signal };
@@ -407,7 +389,6 @@ async function withTransferProgressDeadline<T>(
   const storage = new Proxy(base, {
     get(target, property) {
       if (property === "getObject") return getObject;
-      if (property === "headObject") return headObject;
       if (property === "putFile") return putFile;
       const value = Reflect.get(target, property, target) as unknown;
       return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;

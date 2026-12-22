@@ -140,7 +140,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
         byteSize,
         sha256: "sha256" in input ? input.sha256 : hashBuffer(input.body),
         originalFilename: input.originalFilename,
-        ...(receipt ? { integrity: receipt.integrity } : {}),
+        ...(receipt ? { integrity: receipt.integrity, ...(receipt.versionId ? { versionId: receipt.versionId } : {}) } : {}),
       };
     },
 
@@ -153,7 +153,8 @@ export function createStorageService(provider: StorageProvider): StorageService 
     async headObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
       return cancellable(options?.signal, () => provider.headObject({ objectKey, signal: options?.signal,
-        ...(options?.checksum ? { checksum: true } : {}) }));
+        ...(options?.checksum ? { checksum: true } : {}),
+        ...(options?.versionId !== undefined ? { versionId: options.versionId } : {}) }));
     },
 
     async deleteObject(companyId: string, objectKey: string, options) {

@@ -4,14 +4,15 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
-import { nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { activityLog, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createS3StorageProvider } from "../../storage/s3-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import type { StorageService } from "../../storage/types.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 
 const digestOf = (algorithm: string, bytes: Buffer) => createHash(algorithm).update(bytes).digest("base64");
@@ -20,43 +21,46 @@ const flipped = (bytes: Buffer) => { const copy = Buffer.from(bytes); copy[copy.
 /**
  * An HTTP object store with S3's documented checks: it refuses a body that its
  * Content-MD5 or x-amz-checksum-sha256 does not name, keeps the SHA-256 it
- * checked beside the object, and reports it on a HEAD that asks for it.
+ * checked beside the object version, and reports it on a HEAD that asks for it.
  */
 class ObjectStore {
   readonly objects = new Map<string, Buffer>();
+  /** Method, then what the request asked for: `sha256` on a PUT that carries one, the version on a HEAD. */
   readonly requests: string[] = [];
-  bytesOut = 0;
   /** What the network does to an upload before the store checks it. */
   damage: ((body: Buffer) => Buffer) | null = null;
   /** What a faulty store does to the bytes after it checked them. */
   damageStored: ((body: Buffer) => Buffer) | null = null;
-  /** False for a store that takes the SHA-256 header but neither checks nor keeps it. */
-  keepsSha256 = true;
-  reportedSize: ((size: number) => number) | null = null;
-  silentHead = false;
+  /** What the store answers to a HEAD, when it is not the truth. */
+  head: ((headers: Record<string, string | number>) => Record<string, string | number> | null) | null = null;
+  versioned = true;
   private readonly sha256 = new Map<string, string>();
+  private readonly versions = new Map<string, string>();
   private readonly parts: Buffer[] = [];
   private readonly server: Server = createServer((request, response) => {
     const url = new URL(request.url!, "http://store"), key = decodeURIComponent(url.pathname);
     const chunks: Buffer[] = [];
     request.on("data", chunk => chunks.push(chunk));
     request.on("end", () => {
-      this.requests.push(request.method!);
-      const object = this.objects.get(key);
+      const object = this.objects.get(key), sha256 = request.headers["x-amz-checksum-sha256"] as string | undefined;
+      const asked = url.searchParams.get("versionId");
+      this.requests.push([request.method, ...(request.method === "PUT" && sha256 ? ["sha256"] : []),
+        ...(request.method === "HEAD" ? [asked === this.versions.get(key) ? "version" : "latest"] : [])].join(" "));
       if (request.method === "PUT") {
         const sent = Buffer.concat(chunks), body = this.damage ? this.damage(sent) : sent;
-        const sha256 = request.headers["x-amz-checksum-sha256"] as string | undefined;
-        if (digestOf("md5", body) !== request.headers["content-md5"] || this.keepsSha256 && sha256 && digestOf("sha256", body) !== sha256) {
+        if (digestOf("md5", body) !== request.headers["content-md5"] || sha256 && digestOf("sha256", body) !== sha256) {
           response.writeHead(400, { "Content-Type": "application/xml" })
             .end("<Error><Code>BadDigest</Code><Message>The digest you specified did not match what we received.</Message></Error>");
           return;
         }
+        const version = randomUUID();
         if (url.searchParams.has("partNumber")) this.parts[Number(url.searchParams.get("partNumber")) - 1] = body;
         else {
           this.objects.set(key, this.damageStored ? this.damageStored(body) : body);
-          if (this.keepsSha256 && sha256) this.sha256.set(key, sha256);
+          if (sha256) this.sha256.set(key, sha256);
+          this.versions.set(key, version);
         }
-        response.writeHead(200, { ETag: '"stored"' }).end();
+        response.writeHead(200, { ETag: '"stored"', ...(this.versioned ? { "x-amz-version-id": version } : {}) }).end();
       } else if (request.method === "POST") {
         const starting = url.searchParams.has("uploads"), result = starting ? "InitiateMultipartUploadResult" : "CompleteMultipartUploadResult";
         if (!starting) this.objects.set(key, Buffer.concat(this.parts.splice(0)));
@@ -65,14 +69,14 @@ class ObjectStore {
         this.objects.delete(key);
         response.writeHead(204).end();
       } else if (request.method === "HEAD") {
-        if (this.silentHead) return;
         if (!object) { response.writeHead(404).end(); return; }
-        const sha256 = request.headers["x-amz-checksum-mode"] === "ENABLED" ? this.sha256.get(key) : undefined;
-        response.writeHead(200, { ETag: '"stored"', "Content-Length": this.reportedSize?.(object.length) ?? object.length,
-          ...(sha256 ? { "x-amz-checksum-sha256": sha256, "x-amz-checksum-type": "FULL_OBJECT" } : {}) }).end();
+        const known = request.headers["x-amz-checksum-mode"] === "ENABLED" ? this.sha256.get(key) : undefined;
+        const truth = { ETag: '"stored"', "Content-Length": object.length, ...(this.versioned ? { "x-amz-version-id": this.versions.get(key)! } : {}),
+          ...(known ? { "x-amz-checksum-sha256": known, "x-amz-checksum-type": "FULL_OBJECT" } : {}) };
+        const answer = this.head ? this.head(truth) : truth;
+        response.writeHead(answer ? 200 : 403, answer ?? {}).end();
       } else {
         if (!object) { response.writeHead(404, { "Content-Type": "application/xml" }).end("<Error><Code>NoSuchKey</Code></Error>"); return; }
-        this.bytesOut += object.length;
         response.writeHead(200, { ETag: '"stored"', "Content-Length": object.length }).end(object);
       }
     });
@@ -88,6 +92,9 @@ class ObjectStore {
   }
 }
 
+const DOWNLOADED = ["PUT sha256", "HEAD version", "GET"], SETTLED = ["PUT sha256", "HEAD version"], OFF = ["PUT", "GET"];
+
+// The cases run in order in one server process, as saves do: the count of saves since the last full download carries over.
 describeEmbeddedPostgres("the check of an uploaded native harness backup", () => {
   const environment = nativeRestartFixture();
   const stores: ObjectStore[] = [];
@@ -96,7 +103,7 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
     vi.unstubAllEnvs();
   });
 
-  async function fixture() {
+  async function fixture(providers: string[] = []) {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
     vi.stubEnv("AWS_ACCESS_KEY_ID", "fixture"); vi.stubEnv("AWS_SECRET_ACCESS_KEY", "fixture");
     const { db, runId, issueId } = await environment.seedRun(randomUUID());
@@ -104,13 +111,18 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
     await db.update(nativeRunFinalizations).set({ controllerBootId: successor.bootId, leaseOwner: "backup-writer",
       leaseExpiresAt: new Date(Date.now() + 120_000) }).where(eq(nativeRunFinalizations.runId, runId));
     const owner = await nativeHarnessBackupOwner(db, { companyId, issueId, runId, bootId: successor.bootId });
+    const settings = instanceSettingsService(db);
+    const trust = (storeCheckedBackupProviders: string[]) => settings.updateGeneral({ storeCheckedBackupProviders });
+    const trusted = async () => (await settings.getGeneral()).storeCheckedBackupProviders ?? [];
+    await trust(providers);
     const root = join(runtimeRoot, randomUUID()), session = join("runner", "pi-sessions", "session.jsonl");
     await mkdir(join(root, "runner", "pi-sessions"), { recursive: true });
     const scopeDigest = createHash("sha256").update(randomUUID()).digest("hex");
-    const save = async (storage: StorageService, bytes: Buffer, options: { transferIdleTimeoutMs?: number; readBack?: true } = {}) => {
+    const save = async (storage: StorageService, bytes: Buffer, options: { readBack?: true; providerKind?: string } = {}) => {
+      const { providerKind = "pi_rpc", ...rest } = options;
       await writeFile(join(root, session), bytes);
-      await writeFile(join(root, "manifest.json"), JSON.stringify({ revision: randomUUID() }));
-      await persistNativeHarnessBackup({ db, owner, storage, root, scopeDigest, ...options });
+      await writeFile(join(root, "manifest.json"), JSON.stringify({ revision: randomUUID(), providerKind }));
+      await persistNativeHarnessBackup({ db, owner, storage, root, scopeDigest, ...rest });
     };
     const statuses = async () => (await db.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
       .where(eq(nativeHarnessBackups.scopeDigest, scopeDigest))).map(row => row.status).sort();
@@ -119,105 +131,122 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
       expect(await restoreDurableNativeHarnessBackup({ db, storage, companyId, scopeDigest, backupRoot })).toBe(true);
       return readFile(join(backupRoot, "current", session));
     };
-    return { save, statuses, restored, db, companyId, scopeDigest, runtimeRoot };
+    return { save, statuses, restored, trust, trusted, db, companyId, scopeDigest, runtimeRoot };
   }
   async function objectStore() {
     const store = new ObjectStore();
     stores.push(store);
-    return { store, storage: await store.start() };
+    return { store, storage: await store.start(), sent: () => store.requests.splice(0) };
   }
 
-  it("downloads nothing when the store holds the backup's own SHA-256, and the backup restores byte for byte", async () => {
-    const f = await fixture(), { store, storage } = await objectStore();
-    const first = randomBytes(300_000), second = Buffer.concat([first, randomBytes(100_000)]);
-    await f.save(storage, first);
-    await f.save(storage, second);
-    expect(store.bytesOut).toBe(0);
-    expect(store.requests).toEqual(["PUT", "HEAD", "PUT", "HEAD"]);
-    expect(await f.statuses()).toEqual(["current", "superseded"]);
-    expect((await f.restored(storage)).equals(second)).toBe(true);
+  it("downloads and compares every backup until it is switched on", async () => {
+    const f = await fixture(), { storage, sent } = await objectStore();
+    for (let i = 0; i < 2; i++) { await f.save(storage, randomBytes(1000)); expect(sent()).toEqual(OFF); }
   });
 
-  it("keeps the last backup when an upload is damaged in transit or stored short", async () => {
-    const f = await fixture(), { store, storage } = await objectStore();
+  it("downloads the first backup after a server start, and one mismatch switches every backup back", async () => {
+    const f = await fixture(["pi_rpc"]), { store, storage, sent } = await objectStore();
+    await f.trust([]);
     const kept = randomBytes(200_000);
+    await f.save(storage, kept); sent();
+    await f.trust(["pi_rpc"]);
+    // The store reports the right SHA-256 for bytes it then stored wrong. Only a download can find that.
+    store.damageStored = flipped;
+    await expect(f.save(storage, randomBytes(200_000))).rejects.toThrow("native_harness_storage_hash_mismatch");
+    expect(sent()).toEqual(DOWNLOADED);
+    store.damageStored = null;
+    expect(await f.statuses()).toEqual(["current", "pending"]);
+    expect((await f.restored(storage)).equals(kept)).toBe(true); sent();
+    expect(await f.trusted()).toEqual([]);
+    expect(await f.db.select({ actor: activityLog.actorType }).from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.action, "instance.settings.general_updated"), eq(activityLog.actorId, "native-harness-backup")))).toEqual([{ actor: "system" }]);
+    await f.save(storage, randomBytes(1000));
+    expect(sent()).toEqual(OFF);
+  });
+
+  it("then settles 99 in 100 on the store's own check of that exact version, and downloads one", async () => {
+    const f = await fixture(["pi_rpc"]), { storage, sent } = await objectStore();
+    await f.save(storage, randomBytes(1000));
+    expect(sent()).toEqual(DOWNLOADED);
+    let last = Buffer.alloc(0);
+    for (let i = 0; i < 99; i++) {
+      last = randomBytes(1000 + i);
+      await f.save(storage, last);
+      expect(sent()).toEqual(SETTLED);
+    }
+    expect((await f.restored(storage)).equals(last)).toBe(true); sent();
+    await f.save(storage, randomBytes(1000));
+    expect(sent()).toEqual(DOWNLOADED);
+    await f.save(storage, randomBytes(1000));
+    expect(sent()).toEqual(SETTLED);
+    expect((await f.statuses()).filter(status => status === "current")).toHaveLength(1);
+  });
+
+  it("downloads when the harness is not listed, the source may be removed, or the backup goes up in parts", async () => {
+    const f = await fixture(["pi_rpc"]), { storage, sent } = await objectStore();
+    await f.save(storage, randomBytes(1000), { providerKind: "codex" });
+    expect(sent()).toEqual(OFF);
+    await f.save(storage, randomBytes(1000), { readBack: true });
+    expect(sent()).toEqual(OFF);
+    const large = randomBytes(17 * 1024 * 1024);
+    await f.save(storage, large);
+    expect(sent().slice(-2)).toEqual(["POST", "GET"]);
+    expect((await f.restored(storage)).equals(large)).toBe(true);
+  });
+
+  it("downloads when the store's answer is not full proof", async () => {
+    const f = await fixture(["pi_rpc"]), { store, storage, sent } = await objectStore();
+    for (const head of [
+      () => null,
+      (truth: Record<string, string | number>) => Object.fromEntries(Object.entries(truth).filter(([name]) => !name.includes("sha256"))),
+      (truth: Record<string, string | number>) => ({ ...truth, "x-amz-checksum-sha256": digestOf("sha256", Buffer.from("other")) }),
+      (truth: Record<string, string | number>) => ({ ...truth, "x-amz-version-id": "another" }),
+      (truth: Record<string, string | number>) => ({ ...truth, "Content-Length": Number(truth["Content-Length"]) - 1 }),
+    ]) {
+      store.head = head;
+      const bytes = randomBytes(1000);
+      await f.save(storage, bytes);
+      expect(sent()).toEqual(DOWNLOADED);
+      expect((await f.restored(storage)).equals(bytes)).toBe(true); sent();
+    }
+    store.head = null; store.versioned = false;
+    await f.save(storage, randomBytes(1000));
+    expect(sent()).toEqual(["PUT sha256", "GET"]);
+    expect(await f.trusted()).toEqual(["pi_rpc"]);
+  });
+
+  it("keeps the last backup when an upload is damaged in transit, or its sealed file changes first", async () => {
+    const f = await fixture(["pi_rpc"]), { store, storage } = await objectStore(), kept = randomBytes(200_000);
     await f.save(storage, kept);
     store.damage = flipped;
     await expect(f.save(storage, randomBytes(200_000))).rejects.toMatchObject({ name: "BadDigest" });
-    expect(store.objects.size).toBe(1);
     store.damage = null;
-    store.reportedSize = size => size - 1;
-    await expect(f.save(storage, randomBytes(200_000))).rejects.toThrow("native_harness_storage_size_mismatch");
-    store.reportedSize = null;
-    expect(await f.statuses()).toEqual(["current", "pending", "pending"]);
-    expect((await f.restored(storage)).equals(kept)).toBe(true);
-  });
-
-  it("refuses an upload whose sealed file changed after it was sealed", async () => {
-    const f = await fixture(), { store, storage } = await objectStore(), kept = randomBytes(200_000);
-    await f.save(storage, kept);
     const changing: StorageService = { ...storage, async putFile(input) {
       const file = (input as { sourceFile: string }).sourceFile;
       await writeFile(file, flipped(await readFile(file)));
       return storage.putFile(input);
     } };
     await expect(f.save(changing, randomBytes(200_000))).rejects.toMatchObject({ name: "BadDigest" });
-    // A store that keeps no SHA-256 takes the changed file: its MD5 matches. The read-back refuses it.
-    store.keepsSha256 = false;
-    await expect(f.save(changing, randomBytes(200_000))).rejects.toThrow("native_harness_storage_hash_mismatch");
+    expect(store.objects.size).toBe(1);
     expect(await f.statuses()).toEqual(["current", "pending", "pending"]);
     expect((await f.restored(storage)).equals(kept)).toBe(true);
   });
 
-  it("reads the object back when the store reports no SHA-256, and refuses what it changed after its check", async () => {
-    const f = await fixture(), { store, storage } = await objectStore(), kept = randomBytes(200_000);
-    store.keepsSha256 = false;
-    await f.save(storage, kept);
-    expect(store.requests).toEqual(["PUT", "HEAD", "GET"]);
-    store.damageStored = flipped;
-    await expect(f.save(storage, randomBytes(200_000))).rejects.toThrow("native_harness_storage_hash_mismatch");
-    expect(await f.statuses()).toEqual(["current", "pending"]);
-    expect((await f.restored(storage)).equals(kept)).toBe(true);
-  });
-
-  it("reads a multipart backup back, and any backup whose source may be removed", async () => {
-    const f = await fixture(), { store, storage } = await objectStore();
-    const large = randomBytes(17 * 1024 * 1024);
-    await f.save(storage, large);
-    expect(store.requests.slice(-3)).toEqual(["POST", "HEAD", "GET"]);
-    expect((await f.restored(storage)).equals(large)).toBe(true);
-    store.requests.length = 0;
-    await f.save(storage, randomBytes(1000), { readBack: true });
-    expect(store.requests).toEqual(["PUT", "GET"]);
-    store.damageStored = flipped;
-    await expect(f.save(storage, randomBytes(1000), { readBack: true })).rejects.toThrow("native_harness_storage_hash_mismatch");
-    expect(await f.statuses()).toEqual(["current", "pending", "superseded"]);
-  });
-
-  it("names a store that never answers the size check", async () => {
-    const f = await fixture(), { store, storage } = await objectStore();
-    store.silentHead = true;
-    await expect(f.save(storage, randomBytes(1000), { transferIdleTimeoutMs: 300 })).rejects.toThrow("native_harness_storage_download_stalled");
-    expect(await f.statuses()).toEqual(["pending"]);
-  });
-
   it("refuses a stored object that was damaged later, at restore", async () => {
-    const f = await fixture(), { store, storage } = await objectStore();
+    const f = await fixture(["pi_rpc"]), { store, storage } = await objectStore();
     await f.save(storage, randomBytes(200_000));
     const [[key, object]] = [...store.objects], whole = Buffer.from(object);
-    const refused = async (bytes: Buffer, reason: string) => {
+    for (const bytes of [flipped(whole), whole.subarray(0, whole.length - 1)]) {
       store.objects.set(key, bytes);
       const backupRoot = join(f.runtimeRoot, randomUUID(), "failover-backups");
       await expect(restoreDurableNativeHarnessBackup({ db: f.db, storage, companyId: f.companyId, scopeDigest: f.scopeDigest, backupRoot }))
-        .rejects.toThrow(reason);
+        .rejects.toThrow("native_harness_storage_hash_mismatch");
       await expect(stat(join(backupRoot, "current"))).rejects.toMatchObject({ code: "ENOENT" });
-    };
-    await refused(flipped(whole), "native_harness_storage_hash_mismatch");
-    await refused(whole.subarray(0, whole.length - 1), "native_harness_storage_hash_mismatch");
+    }
   });
 
-  it("still reads the whole object back from a store that gives no receipt", async () => {
-    const f = await fixture(), disk = createLocalDiskStorageProvider(join(f.runtimeRoot, "objects"));
+  it("downloads from a store that gives no receipt, and refuses what it damaged", async () => {
+    const f = await fixture(["pi_rpc"]), disk = createLocalDiskStorageProvider(join(f.runtimeRoot, "objects"));
     let read = 0, damage = false;
     const storage = createStorageService({ ...disk,
       async putObject(input) {

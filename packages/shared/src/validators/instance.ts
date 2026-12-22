@@ -31,6 +31,9 @@ export const instanceGeneralSettingsSchema = z.object({
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
+  // Provider kinds whose session backups may rely on the store's SHA-256 check.
+  // Absent = download and compare every backup.
+  storeCheckedBackupProviders: z.array(z.string().regex(/^[a-z][a-z0-9_]{0,63}$/)).max(20).optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z

@@ -375,10 +375,10 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
         if (input.body instanceof Readable) input.body.destroy();
         await assertSourceFileSize(sourceFile, input.contentLength);
         const contentMd5 = await fileRangeMd5(sourceFile, 0, input.contentLength - 1, input.signal);
-        await sendThroughStorageOutage(() => sendFileRequestWithRetry(input.signal, async () => {
+        const output = await sendThroughStorageOutage(() => sendFileRequestWithRetry(input.signal, async () => {
           const body = createReadStream(sourceFile);
           try {
-            await withS3FailureDiagnostics("put_object", () => fileClient.send(new PutObjectCommand({
+            return await withS3FailureDiagnostics("put_object", () => fileClient.send(new PutObjectCommand({
               Bucket: bucket, Key: key, Body: body, ContentType: input.contentType,
               ContentLength: input.contentLength, ContentMD5: contentMd5,
               // S3 computes this digest itself, refuses other bytes and keeps it with the object.
@@ -386,7 +386,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             }), { abortSignal: input.signal }), input.signal);
           } finally { body.destroy(); }
         }), input.signal);
-        return { integrity: "server_verified_md5" } as const;
+        return { integrity: "server_verified_md5", ...(output.VersionId ? { versionId: output.VersionId } : {}) } as const;
       }
       if (input.contentLength > 16 * 1024 * 1024) {
         await putS3Multipart(client, bucket, key, input);
@@ -470,6 +470,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             Bucket: bucket,
             Key: key,
             ...(input.checksum ? { ChecksumMode: "ENABLED" as const } : {}),
+            ...(input.versionId !== undefined ? { VersionId: input.versionId } : {}),
           }),
           { abortSignal: input.signal },
         ), input.signal), input.signal);
@@ -483,6 +484,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
           ...(sha256 ? { sha256 } : {}),
+          ...(output.VersionId ? { versionId: output.VersionId } : {}),
         };
       } catch (err) {
         const code = (err as { name?: string }).name;

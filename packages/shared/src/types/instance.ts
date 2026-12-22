@@ -37,6 +37,14 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /**
+   * Provider kinds (for example `"pi_rpc"`) whose session backups may become
+   * current on the object store's own SHA-256 check, without a full download.
+   * List a kind only when its conversations are also kept somewhere else.
+   * Absent = every backup is downloaded and compared. The server clears the
+   * list by itself when a stored backup does not match.
+   */
+  storeCheckedBackupProviders?: string[];
 }
 
 export interface InstanceExperimentalSettings {
