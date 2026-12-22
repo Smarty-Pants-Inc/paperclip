@@ -34,6 +34,7 @@ const nonce = (prefix: "P3C1" | "P3S1", counter: number): Buffer => {
   return value;
 };
 
+interface WarmReceipt { transitionId: string; newIdentity: DurableRecoveryIdentity; connection: { connectUrl: string } }
 interface Channel { socket: WebSocket; send(value: Frame): void; sentSourceSeq: number }
 
 export class SyntheticRunnerPeer {
@@ -50,6 +51,15 @@ export class SyntheticRunnerPeer {
   restoresProvider = false;
   /** Close the socket once this source sequence has been sent. */
   cutAfterSourceSeq: number | null = null;
+  /** The last event of each run this Runner has left by a warm attachment, as acknowledged then. */
+  readonly leftRunsAt: number[] = [];
+  /** The old run's last events, which the Runner reports while it attaches the next run. */
+  onAttach: (() => SyntheticEvent[]) | null = null;
+  /** Awaited between the acknowledgement of run.attach and the sign-in for the new run. */
+  beforeRotation: (() => Promise<void>) | null = null;
+  /** A run.attach whose result waits, as runnerd's does, until every event of the run it leaves is acknowledged. */
+  #attachment: Frame | null = null;
+  #warmTransitionId: string | null = null;
   #identity: DurableRecoveryIdentity;
   #artifact = { version: "", digest: "" };
   #credential = "";
@@ -140,6 +150,25 @@ export class SyntheticRunnerPeer {
     this.#outbox = kept < 0 ? [] : this.#outbox.slice(kept);
   }
 
+  #answerAttachment(channel: Channel): void {
+    if (this.#attachment === null || this.#outbox.length > 0) return;
+    channel.send(this.#attachment);
+    this.#attachment = null;
+  }
+
+  /** The controller has the result of run.attach: leave the old run's connection and sign in for the new run. */
+  async #rotate(receipt: WarmReceipt): Promise<void> {
+    this.leftRunsAt.push(this.#acked);
+    this.disconnect();
+    await this.beforeRotation?.();
+    this.#identity = receipt.newIdentity;
+    this.#warmTransitionId = receipt.transitionId;
+    this.#acked = 0;
+    this.#nextSourceSeq = 1;
+    this.#lastControllerSeq = 0;
+    await this.connect(receipt.connection.connectUrl);
+  }
+
   #flush(): void {
     const channel = this.#channel;
     if (channel === null) return;
@@ -175,6 +204,7 @@ export class SyntheticRunnerPeer {
       socket.send(JSON.stringify({ protocol: "paperclip.runner", version, kind, payload }));
     this.resumedAt.push(this.#acked);
     plain("auth_hello", 1, {
+      ...(this.#warmTransitionId === null ? {} : { warmTransitionId: this.#warmTransitionId }),
       credentialId, clientNonce: "client-nonce-synthetic", protocolMin: 1, protocolMax: 1, warmTransitionVersion: 1, recoveryCursorVersion: 1,
       resume: { ackedSourceSeq: this.#acked, nextSourceEventSeq: this.#nextSourceSeq, lastControllerCommandSeq: this.#lastControllerSeq },
       ...this.#identity, runnerVersion: this.#artifact.version, runnerDigest: this.#artifact.digest,
@@ -218,6 +248,13 @@ export class SyntheticRunnerPeer {
     // The controller can have saved a cursor whose acknowledgement never arrived.
     if (typeof admitted.ackedSourceSeq === "number") this.#applyAck(admitted.ackedSourceSeq);
     const channel: Channel = { socket, send, sentSourceSeq: this.#acked };
+    if (this.#warmTransitionId !== null) {
+      send({ protocol: "paperclip.runner", version: 1, ...this.#identity, connectionId: welcome.connectionId, connectionLeaseId: welcome.connectionLeaseId,
+        kind: "warm_transition_activated", payload: { transitionId: this.#warmTransitionId } });
+      const confirmed = await next();
+      if (confirmed?.kind !== "warm_transition_activated_ack") return;
+      this.#warmTransitionId = null;
+    }
     this.#channel = channel;
     // runnerd answers the commands the welcome carries, then sends its whole outbox, then reads the next control frame.
     for (const command of admitted.pendingCommands ?? []) this.#execute(channel, command);
@@ -228,10 +265,12 @@ export class SyntheticRunnerPeer {
       if (frame.kind === "ack") this.#applyAck((frame.payload as Frame).ackedSourceSeq);
       else if (frame.kind === "command") this.#execute(channel, frame.payload as Frame);
       else if (frame.kind === "command_result_ack") {
-        const type = (frame.payload as Frame).commandType;
+        const { commandType: type, warmTransition } = frame.payload as Frame;
         if (type === "runner.suspend" || type === "runner.shutdown") { this.exit(); return; }
+        if (type === "run.attach") { void this.#rotate(warmTransition as WarmReceipt).catch(() => undefined); return; }
       }
       this.#flush();
+      this.#answerAttachment(channel);
     }
     if (this.#channel === channel) this.#channel = null;
   }
@@ -250,9 +289,17 @@ export class SyntheticRunnerPeer {
       result = this.#answer(type, command.payload as Frame, after);
       this.#results.set(commandId, result);
     }
-    channel.send({ protocol: "paperclip.runner", version: 1, kind: "command_result", ...this.#identity, payload: {
+    const answer: Frame = { protocol: "paperclip.runner", version: 1, kind: "command_result", ...this.#identity, payload: {
       commandId, commandType: type, controllerSeq: command.controllerSeq, status: "completed", result,
-    } });
+    } };
+    if (type === "run.attach") {
+      this.#attachment = answer;
+      this.emit(...this.onAttach?.() ?? []);
+      this.onAttach = null;
+      this.#answerAttachment(channel);
+      return;
+    }
+    channel.send(answer);
     this.emit(...after);
   }
 
@@ -269,6 +316,7 @@ export class SyntheticRunnerPeer {
         return { providerTurnId: turnId };
       }
       case "session.snapshot": return { ...session, status: this.activeTurnId ? "turn_active" : "session_open", activeProviderTurnId: this.activeTurnId,
+        warmAttachReady: this.activeTurnId === null, warmAttachBlockers: this.activeTurnId === null ? [] : ["active_turn"],
         ...(payload.includePendingRuntimeRequests ? { provider: "acpx", runtimeRequestsLive: true, runtimeRequestTurnId: this.#identity.turnId, pendingRuntimeRequests: [] } : {}) };
       case "turn.stop": case "turn.interrupt": {
         const turnId = this.activeTurnId;
@@ -276,6 +324,7 @@ export class SyntheticRunnerPeer {
         if (turnId) after.push({ eventType: "turn.interrupted", priority: 0, payload: { providerTurnId: turnId } });
         return { status: "stopped", providerTurnId: turnId, providerExitConfirmed: true };
       }
+      case "run.attach": return { status: "attached", ...session };
       case "runner.suspend": this.#lifecycle = "suspended"; return { status: "suspended" };
       case "runner.drain": return { status: "drained", retainedEventsDrained: true };
       default: return { status: "completed" };
