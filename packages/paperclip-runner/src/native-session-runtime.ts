@@ -2715,6 +2715,12 @@ export async function executeNativeSession(
 ): Promise<NativeSessionExecutionResult> {
   const input = parseNativeExecutionInput(options.input);
   const descriptor = await options.backend.descriptor();
+  // Paperclip planning remains in the envelope and tool authority. A harness that
+  // declares no native plan mode (Pi, Cursor Cloud) runs a planning turn as default.
+  const requestedCollaborationMode = "executionMode" in input &&
+    input.provider.kind !== "cursor_cloud" &&
+    descriptor.capabilities.collaborationModes?.includes("plan") !== false
+    ? input.executionMode : "default";
   const cleanupDomain: NativeSessionCleanupDomain = {
     key: JSON.stringify([
       input.binding.companyId,
@@ -3284,7 +3290,7 @@ export async function executeNativeSession(
         },
       }) },
       continuation: true as const,
-      requestedCollaborationMode: "executionMode" in input ? input.executionMode : "default" as const,
+      requestedCollaborationMode,
     });
     // A restart continuation borrows the driver's one-shot disposition
     // marker so a crash during it can adopt the accepted turn. A driver that
@@ -3306,7 +3312,7 @@ export async function executeNativeSession(
       }
       return {
         message: { role: "user" as const, text: JSON.stringify(envelope) },
-        requestedCollaborationMode: "executionMode" in input ? input.executionMode : "default" as const,
+        requestedCollaborationMode,
       };
     };
     let restartContinuationStarted = false;
@@ -3752,12 +3758,7 @@ export async function executeNativeSession(
             message: { role: "user", text: turnText },
             ...(recovered && modelEnvelope.schema === "paperclip.native-continuation.v1"
               ? { continuation: true as const } : {}),
-            requestedCollaborationMode:
-              // Paperclip planning remains in the envelope and tool authority.
-              // Cloud's qualified harness exposes only default collaboration.
-              input.provider.kind === "cursor_cloud"
-                ? "default"
-                : "executionMode" in input ? input.executionMode : "default",
+            requestedCollaborationMode,
           });
           // Only a turn carrying this run's task work can be continued after a
           // mid-run runnerd restore. A disposition-only recovery turn cannot.
