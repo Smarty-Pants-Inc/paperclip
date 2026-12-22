@@ -156,6 +156,7 @@ export type QueuedRunFacts = {
   isResolvedInteractionContinuation: boolean;
   /** Verified under the issue lock: an answer to a question no run asked, on a todo task that has never started. */
   isUnstartedTaskQuestionAnswer?: boolean;
+  liftedForAnswer?: boolean;
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
@@ -536,13 +537,14 @@ export function decideQueuedRunStaleness(
   }
 
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {
-    // A todo task that has never started has no parked execution to protect.
-    const startsUnstartedTask = facts.issueStatus === "todo" && facts.isUnstartedTaskQuestionAnswer === true;
+    // Fork: an answer can start an untouched task or take the exact todo
+    // transition its own files settlement made, never a person's later park.
+    const canStartFromTodo = facts.issueStatus === "todo" && (facts.isUnstartedTaskQuestionAnswer || facts.liftedForAnswer);
     const answersBlockedTask = facts.issueStatus === "blocked" &&
       (facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true);
     const earlyStatus = decideIssueStatus({
       status: facts.issueStatus,
-      requiresInProgress: facts.issueStatus !== "in_review" && !startsUnstartedTask && !answersBlockedTask,
+      requiresInProgress: facts.issueStatus !== "in_review" && !canStartFromTodo && !answersBlockedTask,
       terminalBypass: true,
     });
     if (earlyStatus === "not_in_progress") {

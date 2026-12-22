@@ -36,6 +36,7 @@ import {
 import { buildNativeReviewRequest } from "../native-runtime/native-review-prompt.js";
 import { projectHumanInteractionResponse, submitsNoTaskOpening, type buildExecutionContinuation } from "../execution-continuation.js";
 import { nativeSha256 } from "../native-runtime/canonical.js";
+import { checkpointEvents } from "../native-runtime/kept-restart-source.fork.js";
 import type { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { agentInstructionsService } from "../agent-instructions.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -853,6 +854,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
             }));
+      // Fork: the stock selector must independently find the pinned writer.
+      // A late turn on the failed follower cannot promote its staged copy.
+      const retry = parseObject(persistedRunnerProfile.personRetryCheckpoint);
+      if (retry.digest && previousNativeRun && (previousNativeRun.id !== retry.writerId ||
+        nativeSha256(previousNativeRun.runnerProfileJson.sessionCheckpoint) !== retry.writerDigest ||
+        nativeSha256(await checkpointEvents(db, agent.companyId, [previousNativeRun.id])) !== retry.writerEventsDigest)) {
+        return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId: null, previousNativeRun: null };
+      }
       return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun };
     };
     const executionMode =
@@ -1605,7 +1614,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             runtimeMode: "native",
             // Full renders save their bounded projection; delta renders keep
             // the full baseline of messages already held by the same session.
-            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ executionContinuation: storedContinuation })}::jsonb` } : {}),
+            ...(!lockedProfile.nativeExecutionInput ? { contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({
+              executionContinuation: storedContinuation,
+              // Fork: retire the compatibility reset only together with an
+              // actual rebound checkpoint. A lost Retry can then be retried.
+              ...(nativeResumeCheckpoint && previousNativeRun && taskResumeSessionId === persistedNativeSessionId &&
+                parseObject(lockedProfile.personRetryCheckpoint).writerId === previousNativeRun.id
+                ? { forceFreshSession: false } : {}),
+            })}::jsonb` } : {}),
             legacyProcessSettlement: null,
             controllerBootId: null,
             controllerLeaseExpiresAt: null,
