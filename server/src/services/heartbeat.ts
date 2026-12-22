@@ -5,6 +5,7 @@ import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
 import { parkConfigurationSupersession, requeueConfigurationSupersession, recoverConfigurationSupersessions } from "./heartbeat/configuration-supersession.js";
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
+import { hasRecordedUserStopRequest, recordedStopRequest } from "./acknowledged-native-stop.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -2287,6 +2288,21 @@ export function heartbeatService(
     let dispatchGateEntered = false;
     const nativeDispatchMayHaveStarted = () => nativeDispatchStarted || dispatchGateEntered || nativeOwnershipHeld
       || Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner);
+    const stillPreparing = () => !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered;
+    // A person's Stop records its request first and ends the run a moment later. When preparation fails in between,
+    // the failure is not written (yieldToRecordedUserStop) and the Stop is settled here. A failure in its place would
+    // lose the Stop, and recovery would continue the work the person stopped.
+    const settleRecordedUserStop = async () => {
+      // The plain read drops the Stop's record on SQL_ASCII and when the saved result is oversized.
+      const stopped = stillPreparing() ? await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null) : null;
+      if (stopped?.status !== "running" || !hasRecordedUserStopRequest(stopped)) return;
+      const request = recordedStopRequest(stopped);
+      await cancelRunInternal(run.id, request?.reason ?? "Cancelled by a user", { ...request,
+        nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() },
+        resultJson: { ...request?.resultJson, cancelledByActorType: "user", cancelledByUserId: stopped.resultJson?.cancelledByUserId },
+      }).catch(error => logger.warn({ err: error, runId: run.id },
+        "a Stop recorded during a failed preparation is left to its own request and recovery"));
+    };
     const preparationHandedOff = () => shutdownHandedOff() && !legacyAdapterEntered && !nativeDispatchStarted;
     const leaveToNextController = async (error: unknown) => {
       if (!preparationHandedOff()) return false;
@@ -4437,7 +4453,9 @@ export function heartbeatService(
           nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
           deferRetirementRetry: finish => { retirementRetry.finish = finish; },
+          yieldToRecordedUserStop: stillPreparing(),
         });
+        await settleRecordedUserStop();
         // The failed run's workspace could not be proven unchanged: keep it as today.
         if (failed?.preserveFailedWorkspace) await preserveNativeWorkspaceOnFailure();
       }
@@ -4529,7 +4547,9 @@ export function heartbeatService(
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
               identityRedactor, readFailureReportSecrets,
+              yieldToRecordedUserStop: stillPreparing(),
             });
+            await settleRecordedUserStop();
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
           }
         }
