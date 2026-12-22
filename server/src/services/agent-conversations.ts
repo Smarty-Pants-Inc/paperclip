@@ -1,5 +1,4 @@
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
-import { isRestoredMonitorCheck } from "./issue-monitors.js";
 import { unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { ownCardTakingUpSql, ownPendingCardHolds } from "./steered-wake-release.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
@@ -29,6 +28,8 @@ import {
   issueTreeHolds,
   issueThreadInteractions,
   issues,
+  statusDecisions,
+  workAssessments,
   type Db,
 } from "@paperclipai/db";
 
@@ -40,6 +41,7 @@ import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ensureChatCardWaitNotice } from "./chat-card-wait-notice.js";
+import { isDueCheckWake } from "../modules/run-dispatch/index.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
 
@@ -193,6 +195,9 @@ export async function prepareConversationTurn(
         (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id))) {
       throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
     }
+    // Fork: activating the chat for its due check would lift a block set since the check was queued.
+    if (issue.status === "blocked" && isDueCheckWake(context))
+      throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
     let generation = issue.conversationSessionGeneration;
     if (
       typeof context.conversationSessionGeneration === "number" &&
@@ -495,10 +500,16 @@ export async function settleConversationTurn(
     // next turn. Keep only this run's applied restoration and exact schedule.
     if (!pending && response && run.status === "succeeded" && issue.lastStatusDecisionId && issue.monitorNextCheckAt &&
         issue.assigneeAgentId === issue.conversationAgentId && !issue.assigneeUserId && issue.conversationState === "active") {
-      if (await isRestoredMonitorCheck(tx, {
-        companyId: issue.companyId, issueId, decisionId: issue.lastStatusDecisionId, agentId: issue.conversationAgentId!,
-        nextCheckAt: issue.monitorNextCheckAt.toISOString(), settlement: { runId: run.id, status: issue.status },
-      })) return true;
+      const [restored] = await tx.select({ id: statusDecisions.id }).from(statusDecisions)
+        .innerJoin(workAssessments, eq(workAssessments.id, statusDecisions.assessmentId))
+        .where(and(
+          eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.companyId, issue.companyId),
+          eq(statusDecisions.issueId, issue.id), eq(statusDecisions.runId, run.id),
+          eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.reasonCode, "scheduled_monitor_preserved"),
+          eq(statusDecisions.fromStatus, "blocked"), eq(statusDecisions.toStatus, issue.status),
+          sql`${workAssessments.assessmentJson} #>> '{preservedMonitorWait,nextCheckAt}' = ${issue.monitorNextCheckAt.toISOString()}`,
+        ));
+      if (restored) return true;
     }
     const status = pending ? "in_progress" : "in_review";
     const conversationState = pending ? "active" : "waiting";

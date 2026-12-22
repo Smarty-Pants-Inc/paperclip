@@ -173,6 +173,8 @@ export type QueuedRunFacts = {
 
   resumeIntent: boolean;
   wakeCommentIdPresent: boolean;
+  /** Fork: see isDueCheckWake in wake-context.ts. */
+  isDueCheckWake?: boolean;
   /** Verified from current company-scoped parent/child state immediately before dispatch. */
   isCompletedOnboardingHandoffWake?: boolean;
 
@@ -675,6 +677,13 @@ export function decideQueuedRunStaleness(
     return { stale: true, errorCode: "issue_execution_lock_changed",
       reason: "Cancelled because another run owns task execution or checkout before replacement dispatch",
       details: { issueId: facts.issueId, currentExecutionRunId: facts.issueExecutionRunId, currentCheckoutRunId: facts.issueCheckoutRunId ?? null } };
+  }
+
+  // Fork: the scheduler starts a check only on an open task, so this block is newer.
+  if (facts.isDueCheckWake && facts.issueStatus === "blocked") {
+    return { stale: true, errorCode: "issue_blocked",
+      reason: "Cancelled because the task was blocked before its scheduled check could start",
+      details: { issueId: facts.issueId } };
   }
 
   const requiresInProgress = facts.retryReasonKind === "max_turn_continuation";

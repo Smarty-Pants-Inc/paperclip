@@ -153,6 +153,14 @@ export function deriveCommentId(
   );
 }
 
+/** Fork: a due check that the scheduler started and no message has joined. The scheduler starts one only on an
+ * open task, so a block on its task is newer: the check neither lifts it nor starts over it. A person can also
+ * ask for one check of a blocked task ("on_demand"). That check goes on. */
+export function isDueCheckWake(contextSnapshot: Record<string, unknown> | null | undefined): boolean {
+  return contextSnapshot?.wakeReason === "issue_monitor_due" && contextSnapshot.wakeSource === "automation" &&
+    deriveCommentId(contextSnapshot) === null;
+}
+
 /** True when both wakes answer a chat conversation and they are different ones. */
 export function wakeChatConversationsConflict(existing: unknown, incoming: unknown): boolean {
   const existingId = readWakeChatConversationId(existing);

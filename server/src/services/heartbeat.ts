@@ -381,7 +381,6 @@ import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
 import { automaticCrashResume } from "./native-runtime/native-terminal-hold.js";
-import { restoredMonitorGuard } from "./issue-monitors.js";
 import { handOffChangedCrashProvider } from "./native-interruption-continuation.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -593,6 +592,7 @@ import {
   isNonAssigneeWorkspaceBusyRetry,
   extractWakeCommentIds,
   deriveCommentId,
+  isDueCheckWake,
   isResolvedInteractionContinuationWakeContext,
 } from "../modules/run-dispatch/index.js";
 import {
@@ -2818,17 +2818,6 @@ export function heartbeatService(
         && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
           issueId, agentId: agent.id, context });
       const automaticCrash = automaticCrashResume(context);
-      const restoredCheck = restoredMonitorGuard(context);
-      // Fork: review checks have no checkout. Revalidate here without moving
-      // review to in-progress; the dispatch gate checks again before launch.
-      if (restoredCheck?.status === "in_review") {
-        const current = await runDispatch.cancelStaleQueuedRun({ runId: run.id, companyId: run.companyId, expectedStatus: "running" });
-        if (current.outcome === "cancelled") {
-          applyRunDispatchPostCommitEffects(current.postCommitEffects);
-          return;
-        }
-        if (current.outcome !== "not_stale") return;
-      }
       const saved = savedDecision(run);
       const dependency = saved?.kind === "dependency" ? saved : null;
       const savedCheckout = saved && (dependency || (!dependencyResponse && saved.kind === "answer") ||
@@ -2840,8 +2829,7 @@ export function heartbeatService(
       if (
         issueId &&
         issueContext &&
-        (savedCheckout || removal || restoredCheck?.status === "in_progress" ||
-          (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
+        (savedCheckout || removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
       ) {
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
         try {
@@ -2852,9 +2840,6 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
-            // Fork: never adopt a newer block with the ordinary harness checkout.
-            if (restoredCheck) return issuesSvc.checkout(issueId, agent.id, [restoredCheck.status], run.id,
-              { companyId: agent.companyId, continuationState: restoredCheck });
             if (saved && savedCheckout) return issuesSvc.checkout(issueId, agent.id, [saved.status], run.id,
               { companyId: agent.companyId, continuationState: saved, savedRun: run });
             if (automaticCrash) {
@@ -2903,7 +2888,7 @@ export function heartbeatService(
       if (
         issueId &&
         issueContext &&
-        !saved && !automaticCrash && !restoredCheck && !removal && !isResolvedInteractionContinuationWakeContext(context) &&
+        !saved && !automaticCrash && !removal && !isResolvedInteractionContinuationWakeContext(context) &&
         shouldAutoCheckoutIssueForWake({
           contextSnapshot: context,
           issueStatus: issueContext.status,
@@ -2976,7 +2961,8 @@ export function heartbeatService(
             checkedOutIssue = await timePreparation("issue_checkout", () => issuesSvc.checkout(
               issueId,
               agent.id,
-              harnessCheckoutStatuses(context),
+              // Fork: like a tool-call-cap continuation, a due check never takes over a blocked task.
+              isDueCheckWake(context) ? ["todo", "backlog"] : harnessCheckoutStatuses(context),
               run.id,
               { companyId: agent.companyId },
             ));
@@ -3912,7 +3898,7 @@ export function heartbeatService(
           }
           return { dispatched: false };
         }
-        const enforceContinuationOwnership = Boolean(issueId && (saved || automaticCrash || removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
+        const enforceContinuationOwnership = Boolean(issueId && (saved || automaticCrash || removal || isDueCheckWake(context) || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
             "native_resume_refused_continuation", "pi_tool_call_limit_reached"].includes(run.scheduledRetryReason ?? "")

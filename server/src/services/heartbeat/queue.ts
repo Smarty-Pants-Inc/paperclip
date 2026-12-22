@@ -11,7 +11,7 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
-import { isRestoredMonitorCheck, restoredMonitorChanged, verifyIssueMonitorWake } from "../issue-monitors.js";
+import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
@@ -1722,24 +1722,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
   }
 
-  // Fork: restoration was conditional on readiness. Keep that condition until
-  // the check starts, without changing ordinary monitors' blocker exemption.
-  async function restoredCheckBlocked(tx: Db, issue: Pick<typeof issues.$inferSelect, "companyId" | "id" | "lastStatusDecisionId" | "status" | "statusVersion">,
-    agentId: string, context: Record<string, unknown>, admitting = false) {
-    if (context.source !== "issue.monitor" || typeof context.nextCheckAt !== "string" ||
-        !await isRestoredMonitorCheck(tx, { companyId: issue.companyId, issueId: issue.id,
-          decisionId: issue.lastStatusDecisionId, agentId, nextCheckAt: context.nextCheckAt })) return false;
-    if (admitting) context.restoredMonitorGuard = { status: issue.status, statusVersion: issue.statusVersion,
-      lastStatusDecisionId: issue.lastStatusDecisionId };
-    try {
-      const readiness = await tx.transaction(inner => issuesSvc.getDependencyReadiness(issue.id, inner, { lockSources: true }));
-      return !readiness.isDependencyReady;
-    } catch (error) {
-      if (isExternalChatWaitAuthorizationContention(error)) return true;
-      throw error;
-    }
-  }
-
   async function claimQueuedRun(
     run: typeof heartbeatRuns.$inferSelect,
     companyAgents?: AgentOrgRow[],
@@ -2306,7 +2288,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // lock. A batch may claim several runs before executeRun tracks any owner.
     async function lockIssueExecutionClaim(tx: Db) {
       const [owner] = issueId ? await tx.select({
-        id: issues.id, companyId: issues.companyId, lastStatusDecisionId: issues.lastStatusDecisionId, status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         statusVersion: issues.statusVersion,
         executionRunId: issues.executionRunId,
@@ -2321,14 +2302,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
         return { ownsIssue, blocked: true };
       };
-      // Fork: a later decision cancels this check, including a block that
-      // committed between the staleness read and this locked claim.
-      if (owner && restoredMonitorChanged(owner, context)) {
-        savedClaimRefused = true;
-        return declined("monitor_task_changed");
-      }
-      // The scheduler has consumed the timer. Keep this exact run queued.
-      if (owner && await restoredCheckBlocked(tx, owner, run.agentId, context)) return declined("monitor_dependency_open");
       if (issueId && savedDecision(run) && !await savedRunCurrent(tx, run, "claim")) {
         savedClaimRefused = true;
         return declined("saved_request_changed");
@@ -5754,7 +5727,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           delete enrichedContextSnapshot.savedPersonDecision;
           delete enrichedContextSnapshot.crashStatusVersion;
           delete enrichedContextSnapshot.crashStatusDecisionId;
-          delete enrichedContextSnapshot.restoredMonitorGuard;
           let reconciledRecoveryActionId: string | null = null;
           let reconciledRestoreRetryCount: number | null = null;
           if (executionReconciliationWake) {
@@ -6430,10 +6402,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (pending) throw new ContextCompactionError("already_pending", "The agent is already compacting its context.");
           }
 
-          // Fork: defer before writing any receipt. The scheduler keeps the
-          // original time and idempotency key available for the next attempt.
-          if (await restoredCheckBlocked(tx as unknown as Db, issue, agentId, enrichedContextSnapshot,
-            issueStateGuard?.monitorNextCheckAt !== undefined)) return { kind: "skipped" as const };
           const dependencyReadiness = await issuesSvc
             .listDependencyReadiness(issue.companyId, [issue.id], tx)
             .then((rows) => rows.get(issue.id) ?? null);
