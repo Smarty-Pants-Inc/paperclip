@@ -1,12 +1,14 @@
 // Fork: run a real Runner against Pi's cancelled terminal frame; no controller requested a Stop.
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
-import { agentTaskSessions, agentWakeupRequests, agents, heartbeatRuns, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRuns, issueComments, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
+import { issueApprovalService } from "../issue-approvals.js";
 import { wakeWaitersOfStalledIssues } from "../recovery/blocker-stall-wakeups.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
@@ -151,6 +153,34 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     await pass(t);
     expect((await t.runs())[2]?.status).toBe("queued");
     await exact(t);
+  }, 120_000);
+
+  realProcessIt("a message before automatic delivery takes one turn on the same thread", async () => {
+    const t = await task("cut");
+    await t.settle();
+    t.edits.holdClaim = true;
+    const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId,
+      authorType: "user", authorUserId: t.owner, body: "Also check April." }).returning();
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { source: "issue.comment", issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id } });
+    await pass(t);
+    expect((await t.runs())[2]?.contextSnapshot?.wakeCommentId).toBe(comment!.id);
+    await exact(t);
+  }, 120_000);
+
+  realProcessIt.each(["delivery", "afterResume"] as const)("a pending approval prevents a new provider turn at %s", async phase => {
+    const t = await task("cut");
+    await t.settle();
+    const link = async () => {
+      const [approval] = await t.db.insert(approvals).values({ companyId: t.companyId, type: "request_board_approval",
+        status: "pending", requestedByAgentId: t.agentId, payload: { title: "Proceed?" } }).returning();
+      await issueApprovalService(t.db).link(t.issueId, approval!.id, { userId: t.owner });
+    };
+    if (phase === "delivery") await link();
+    else t.edits.afterResume = link;
+    await t.recover("ok");
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
   }, 120_000);
 
   realProcessIt.each(["blocked", "backlog", "reset"] as const)("a later %s wins before delivery", async change => {
