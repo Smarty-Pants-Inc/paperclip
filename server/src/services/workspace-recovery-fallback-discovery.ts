@@ -147,6 +147,18 @@ export function capturePolicyRearmDueCondition(now: number) {
   return sql`(${capturePolicyRearmPendingCondition()} and ${capturePolicyRearmDueAt()} <= ${now}::bigint)`;
 }
 
+// Fork: use the same live owner at deferral and discovery. Its end makes
+// the files due again without a timer or an unrelated lease write.
+export const RETIRED_ATTACH_DEFERRED = "interruption_owns_retired_attach";
+export function interruptionOwnsRetiredAttach() {
+  return sql`exists (select 1 from issue_recovery_actions sibling
+    join heartbeat_runs source on source.id = ${sourceRunId} and source.company_id = sibling.company_id
+    where sibling.company_id = ${issueRecoveryActions.companyId} and sibling.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and sibling.id <> ${issueRecoveryActions.id} and sibling.evidence->>'runId' = source.id::text
+      and sibling.kind = 'active_run_watchdog' and sibling.status in ('active', 'escalated')
+      and sibling.cause = source.error_code)`;
+}
+
 const check = sql`${issueRecoveryActions.evidence}->${RETAINED_SOURCE_FALLBACK_CHECK_KEY}`;
 // New stop evidence (any change to an allocation of the source run, such as a
 // late provider stop receipt) after the last deferred check reconsiders the
@@ -193,6 +205,7 @@ export function retainedSourceFallbackPendingCondition() {
     and (${check} is null
       or ${check}->>'generationId' is distinct from ${issueRecoveryActions.evidence}#>>'{systemRecovery,generationId}'
       or ${leaseChangedSinceCheck}
+      or (${check}->>'reason' = ${RETIRED_ATTACH_DEFERRED} and not ${interruptionOwnsRetiredAttach()})
       or jsonb_typeof(${check}->'nextCheckAt') = 'number'))`;
 }
 

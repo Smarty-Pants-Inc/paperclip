@@ -65,6 +65,7 @@ import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 
 export { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority, type RemoteWorkspaceSource } from "@paperclipai/shared";
 export { remoteWorkspaceRepositoryPath } from "./remote-workspace-transport.js";
+import { folderHoldsAbandonedFiles } from "./kept-workspace-folder.fork.js";
 export { clearRemoteWorkspaceLocationForReleasedLease } from "./remote-workspace-snapshot-retention.js";
 export { releaseUnchangedRemoteWorkspaceWriter, releaseUnchangedRemoteWorkspaceWriterById } from "./remote-workspace-unchanged-release.js";
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "id" | "companyId" | "metadata" | "sourceIssueId" | "projectId" | "projectWorkspaceId">;
@@ -646,8 +647,14 @@ export async function prepareRemoteWorkspace(input: {
   const migration = input.workspace.metadata?.nativeWorkspaceMigration
     ? await readNativeWorkspaceMigration(input.db, input.workspace) : null;
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
+  // Fork: a given-up folder keeps its name for the next sandbox only. In the sandbox that holds its unverified files the
+  // name is never used again: this restore could replace that folder (`isRetiredOwnAllocation`).
+  const publishedName = sameAllocation || migration ? null : publishedWorkspaceDirectory(input.workspace, initial);
+  const nameRefused = publishedName !== null && folderHoldsAbandonedFiles(input.workspace.metadata, input.lease.providerLeaseId, publishedName);
   const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
-    publishedWorkspaceDirectory(input.workspace, initial) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
+    (nameRefused ? null : publishedName) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
+  if (nameRefused) logger.warn({ runId: input.runId, workspaceId: input.workspace.id, epoch: initial.epoch },
+    "Remote workspace gets a new folder: its sandbox still holds unverified files under the old name");
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
@@ -870,7 +877,12 @@ export async function prepareRemoteWorkspace(input: {
     // Files published here equal the saved version only when this preparation
     // started from a clean saved version and added nothing to it. Later writes
     // (provisioning, runner commands, saves) leave their own durable records.
-    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null
+    // Fork: preparing the same writer again on the exact locked allocation
+    // must not erase its original baseline. Never infer one from dirty files.
+    const original = readUnchangedBaseline(workspace.metadata);
+    const samePreparation = initial.dirty && current.dirty && current.location && original && !original.releasedAt
+      && original.epoch === authority.epoch && original.runId === input.runId && original.snapshotId === initial.snapshotId;
+    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && (!initial.dirty || samePreparation) && migration === null
       && current.snapshotId === initial.snapshotId && recoveredFiles.length === 0
       && ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository))
       ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: authority.epoch, runId: input.runId, snapshotId: initial.snapshotId } : undefined;
