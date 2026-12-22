@@ -294,13 +294,16 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
    * can leave a head and be pushed back to it between two visits, and that push
    * is a new one. A commit's own dates do not say it: they come from the clock
    * of whoever made the commit, whenever that was. The branch is in the
-   * repository itself: admission refuses a fork's head.
+   * repository itself: admission refuses a fork's head. Null when the branch's
+   * newest 100 lines do not name the head: its push lies further back.
    */
   async function pushedAt(request: GitHubBotRepositoryRequest, repository: string, head: OpenPull["head"]) {
     const activity = await request<Array<{ after: string; timestamp: string }>>(
       `${repositoryPath(repository)}/activity?ref=${encodeURIComponent(`refs/heads/${head.ref}`)}&per_page=100`);
-    const at = Date.parse(activity.find(row => row.after === head.sha)?.timestamp ?? "");
-    if (!Number.isFinite(at)) throw new Error(`GitHub lists no push of ${repository}@${head.sha}`);
+    const push = activity.find(row => row.after === head.sha);
+    if (!push) return null;
+    const at = Date.parse(push.timestamp);
+    if (!Number.isFinite(at)) throw new Error(`GitHub gives no time for the push of ${repository}@${head.sha}`);
     return at;
   }
 
@@ -422,7 +425,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       try {
         // An old head is left alone, with no claim and no line, whatever the reason to start it.
         const at = await pushedAt(request, event.repository, pull.head);
-        if (at <= cutoff) continue;
+        if (at === null || at <= cutoff) continue;
         // Pushed again since this process first saw it: the grace counts from that push, whose delivery may be on its way.
         if (decision.reason === "no_review_started" && now - at < GITHUB_REVIEW_SWEEP_GRACE_MS) continue;
       } catch (error) {

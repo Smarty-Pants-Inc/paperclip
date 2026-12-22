@@ -69,7 +69,8 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
         const timestamp = pushed.get(found.head.sha) ?? found.updated_at;
         if (timestamp === "unreadable") return Response.json({ message: "Not Found" }, { status: 404 });
         // Newest first: the push of the head, then the one that made the branch.
-        return Response.json([{ activity_type: "push", ref, before: "b".repeat(40), after: found.head.sha, timestamp },
+        // An "unlisted" head's push lies behind the lines GitHub returns.
+        return Response.json([...(timestamp === "unlisted" ? [] : [{ activity_type: "push", ref, before: "b".repeat(40), after: found.head.sha, timestamp }]),
           { activity_type: "branch_creation", ref, before: "0".repeat(40), after: "b".repeat(40), timestamp: "2020-01-01T00:00:00Z" }]);
       }
       // A commit's own date, from a committer whose clock runs an hour ahead: a sweep that goes by it takes old heads.
@@ -632,6 +633,18 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       expect(await f.sweep(t0 + 4 * GRACE_MS)).toEqual({ started: 1 });
       expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([head]);
       await expect.poll(async () => (await f.reviewsOf(311, head)).length, { timeout: 10_000 }).toBe(1);
+    });
+
+    it("is one whose push GitHub's newest lines for the branch do not name, with no failure", async () => {
+      const f = await sweptFixture();
+      const unlisted = "d1".repeat(20), listed = "d2".repeat(20);
+      f.pushed.set(unlisted, "unlisted");
+      f.setOpen([pull(312, unlisted), pull(313, listed)]);
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+      expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 0 });
+      expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([listed]);
     });
 
     it("is not told from a new one while its push cannot be read, so that visit leaves it alone", async () => {
