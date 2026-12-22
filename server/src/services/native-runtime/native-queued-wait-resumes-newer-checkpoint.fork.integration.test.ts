@@ -2,7 +2,8 @@
 // wrote an accepted checkpoint resumes that newest checkpoint. The creation
 // cutoff still refuses unaccepted or incompatible newer progress.
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { captureClientQueries } from "../../__tests__/helpers/query-plan.js";
 import { beforeEach, expect, it } from "vitest";
 import {
   agentTaskSessions,
@@ -425,7 +426,7 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
   }, 120_000);
 
   it.each(["normal", "32 unused bootstraps", "already started", "later claim", "later claim outside window",
-    "overlap", "overlap incompatible", "overlap pointer incompatible"])("selects by publication on the third turn: %s", async order => {
+    "overlap", "overlap tied finishes", "overlap retained claim", "overlap incompatible", "overlap pointer incompatible"])("selects by publication on the third turn: %s", async order => {
     const f = await seed();
     const { companyId, issueId } = f, waiting = randomUUID(), earlier = randomUUID(), next = randomUUID();
     const task = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
@@ -433,8 +434,18 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
     const overlap = order.startsWith("overlap");
     await insertRun(f, { id: waiting, createdAt: at(overlap ? -11 : -48), status: "queued", context });
     await insertRun(f, { id: earlier, createdAt: at(-12), status: "running", context });
+    const retained = order === "overlap retained claim";
+    const writer = (id: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id));
+    if (retained) {
+      // A configuration change requeued the second writer without clearing its first claim.
+      await ctx.db.update(heartbeatRuns).set({ status: "running", startedAt: at(-10) }).where(writer(waiting));
+      await ctx.db.update(heartbeatRuns).set({ status: "queued" }).where(writer(waiting));
+      await ctx.db.update(heartbeatRuns).set({ startedAt: at(-9) }).where(writer(earlier));
+    }
     await ctx.db.update(issues).set({ executionRunId: earlier }).where(task);
     const sessionId = await publish(f, earlier, await select(f, earlier, { taskResumeSessionId: null }), "earlier");
+    const firstFinish = at(-8);
+    if (overlap) await ctx.db.update(heartbeatRuns).set({ finishedAt: firstFinish }).where(writer(earlier));
     // The current run's pre-launch proof cannot come from another company.
     const other = await seed(), foreign = randomUUID();
     await insertRun(other, { id: foreign, createdAt: at(-48), status: "queued", context: { issueId: other.issueId } });
@@ -450,7 +461,8 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
       await ctx.db.update(issues).set({ status: "in_progress", executionRunId: id }).where(task);
       // Overlap: the second claim came before the first writer finished. Let
       // the actual publisher refuse that pointer update rather than pre-seeding it.
-      await ctx.db.update(heartbeatRuns).set({ status: "running", startedAt: overlap && id === waiting ? at(-10) : new Date(), contextSnapshot: {
+      const claim = retained ? undefined : new Date(firstFinish.getTime() - 40);
+      await ctx.db.update(heartbeatRuns).set({ status: "running", startedAt: overlap && id === waiting ? claim : new Date(), contextSnapshot: {
         ...context, wakeReason: "issue_commented", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id], source: "issue.comment",
       } }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)));
       const selected = await select(f, id, { taskResumeSessionId: session });
@@ -463,12 +475,14 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
       }
       expect.soft(selected.nativeExecution.session.normalizedSessionId).toBe(session);
       expect.soft(row!.runnerProfileJson?.sessionCheckpoint).toMatchObject({ identity: { runId: id },
-        lineage: [{ nickname: id === waiting || overlap ? "earlier" : "waiting" }] });
+        lineage: [{ nickname: id === waiting || order === "overlap tied finishes" ? "earlier" : "waiting" }] });
       expect.soft(Object.keys(row!.runnerProfileJson?.nativeDeliveredContinuationMessages ?? {})).toContain(comment!.id);
       return selected;
     }
     const resumed = await follow(waiting, sessionId, "Check the waiting entry.");
     const published = await publish(f, waiting, resumed, "waiting", overlap ? earlier : waiting);
+    if (overlap) await ctx.db.update(heartbeatRuns).set({ finishedAt: order === "overlap tied finishes" ? firstFinish : at(-7) })
+      .where(writer(waiting));
     if (order === "already started" || order.startsWith("later claim")) {
       // In the second ordering BOTH writers were created before the consumer,
       // but the waiting writer still started after it. Never import that progress.
@@ -498,6 +512,58 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
       eventType: "turn.started", seq: 1, payload: {} });
     expect(await findNativeSessionResumeRun(ctx.db, { ...scope, normalizedSessionId: published,
       currentRunId: next, beforeCreatedAt: new Date() })).toBeNull();
+  }, 120_000);
+
+  it("bounds profile reads for selection and an inherited wake in a 300-turn conversation", async () => {
+    const f = await seed(), { companyId, agentId, issueId } = f, { db } = ctx;
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: f.userId,
+      body: "Check the ledger.", createdAt: at(-500), updatedAt: at(-500) }).returning();
+    const wake = { issueId, taskId: issueId, wakeReason: "issue_commented", wakeCommentId: message!.id, wakeCommentIds: [message!.id] };
+    const first = randomUUID(), current = randomUUID();
+    await insertRun(f, { id: first, createdAt: at(-490), status: "running", context: wake });
+    await db.update(issues).set({ executionRunId: first }).where(eq(issues.id, issueId));
+    const session = await publish(f, first, await select(f, first, { taskResumeSessionId: null }), "first", first, "failed");
+    // A failed opening and 300 committed turns without the owed revision. Give
+    // each its own ~1 MB TOASTed profile so reading the whole history costs real pages.
+    await db.execute(sql`with pad as materialized (select string_agg(md5(g::text), '') body from generate_series(1, 32000) g),
+      runs as (insert into heartbeat_runs (company_id, agent_id, issue_id, native_issue_id, native_session_id, runtime_mode,
+          status, created_at, started_at, finished_at, runner_profile_json, context_snapshot)
+        select ${companyId}, ${agentId}, ${issueId}, ${issueId}, ${session}, 'native', 'succeeded', t, t, t + interval '10 seconds',
+          jsonb_build_object('sessionCheckpoint', jsonb_build_object('providerSessionId', ${`provider-${session}`}::text),
+            'nativeDeliveredContinuationMessages', '{}'::jsonb, 'padding', pad.body), '{}'::jsonb
+        from pad, generate_series(${at(-400).toISOString()}::timestamptz, ${at(-101).toISOString()}::timestamptz, interval '1 minute') t
+        returning id, company_id, issue_id, agent_id),
+      commits as (insert into native_run_finalizations (run_id, company_id, issue_id, phase)
+        select id, company_id, issue_id, 'committed' from runs)
+      insert into heartbeat_run_events (company_id, agent_id, run_id, seq, event_type, payload)
+        select company_id, agent_id, id, 1, 'session.resumed', jsonb_build_object('prpEvent', jsonb_build_object('payload',
+          jsonb_build_object('providerSessionId', ${`provider-${session}`}::text))) from runs
+        union all select company_id, agent_id, id, 2, 'turn.accepted', '{}'::jsonb from runs`);
+    await insertRun(f, { id: current, createdAt: new Date(), status: "running", context: wake });
+    const retry = () => buildExecutionContinuation({ db, companyId, agentId, issueId, runId: current,
+      context: wake, previousContextRunId: first, nativeSessionId: session, nativeProviderSessionId: `provider-${session}`,
+      summary: null, exposeLowTrustRaw: false });
+    const { queries, result } = await captureClientQueries(db, async () => {
+      const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId: session,
+        currentRunId: current, beforeCreatedAt: new Date() });
+      return { selected, envelope: await retry() };
+    });
+    expect(result.selected).not.toBeNull();
+    expect(result.envelope.resumeDelta?.messages.map(m => m.id)).toContain(message!.id);
+    for (const label of ["native_resume_barrier", "wanted.id"]) {
+      const stmt = queries.find(q => q.query.includes(label))!;
+      const [row] = await db.$client.unsafe(`explain (analyze, buffers, format json) ${stmt.query}`, stmt.params as never[]);
+      const plan = row!["QUERY PLAN"][0].Plan;
+      const pages = plan["Shared Hit Blocks"] + plan["Shared Read Blocks"];
+      expect.soft(pages, label).toBeLessThan(24_000);
+    }
+    // A recent-only window would lose sight of the actual receipt among
+    // the first successes and submit an already answered message again.
+    await db.execute(sql`update heartbeat_runs set runner_profile_json = jsonb_set(runner_profile_json,
+      '{nativeDeliveredContinuationMessages}', ${JSON.stringify({ [message!.id]: message!.updatedAt.toISOString() })}::jsonb)
+      where company_id = ${companyId} and native_issue_id = ${issueId} and native_session_id = ${session}
+        and started_at = ${at(-400).toISOString()}::timestamptz`);
+    expect((await retry()).resumeDelta?.messages.map(m => m.id)).toEqual([]);
   }, 120_000);
 
   it.each(["published", "before bootstrap"])("a first claim after the writer: %s", async stage => {

@@ -748,6 +748,12 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId));
   const hasCheckpoint = sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`;
+  // Fork: bound the key sort BEFORE looking inside any TOASTed profile. The
+  // LIMIT belongs to this inner query, not to the has_checkpoint projection.
+  const keys = db.$with("native_resume_keys").as(db.select({ id: heartbeatRuns.id })
+    .from(heartbeatRuns).where(scope)
+    .orderBy(desc(executionOrder), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .limit(NATIVE_RESUME_CANDIDATE_WINDOW));
   const candidates = db.$with("native_resume_candidates").as(db
     .select({
       id: heartbeatRuns.id,
@@ -757,6 +763,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       sessionIdAfter: heartbeatRuns.sessionIdAfter,
       createdAt: heartbeatRuns.createdAt,
       startedAt: heartbeatRuns.startedAt,
+      finishedAt: heartbeatRuns.finishedAt,
       executionOrder: executionOrder.as("execution_order"),
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
@@ -764,9 +771,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       hasCheckpoint: hasCheckpoint.as("has_checkpoint"),
     })
     .from(heartbeatRuns)
-    .where(scope)
-    .orderBy(desc(executionOrder), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
-    .limit(NATIVE_RESUME_CANDIDATE_WINDOW));
+    .innerJoin(keys, and(eq(heartbeatRuns.id, keys.id), eq(heartbeatRuns.companyId, input.companyId))));
   const terminalStatuses = [...LEGACY_RETRY_SOURCE_TERMINAL_STATUSES];
   const barrier = db.$with("native_resume_barrier").as(db
     .select()
@@ -790,19 +795,24 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
     )))
     .orderBy(desc(candidates.executionOrder), desc(candidates.createdAt), desc(candidates.id))
     .limit(1));
-  // When claims overlap the later starter cannot replace the published
-  // pointer (taskSessionLinkReplaceable). Read both in this same snapshot.
-  // The outer query is scoped by indexed keys even for the two-row tie.
+  // Fork: the claim may predate a lock wait or survive a requeue. Only a
+  // successful barrier permits comparison with another successful writer.
+  // Read the last finish and the pointer in this snapshot; a stale pointer
+  // must not beat a later save, nor hide an incompatible checkpoint.
+  const published = inArray(heartbeatRuns.id, db.select({ id: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+    eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId),
+    eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, input.issueId),
+    sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${input.normalizedSessionId}`)));
+  const lastFinish = db.select({ id: candidates.id }).from(candidates)
+    .where(and(eq(candidates.status, "succeeded"), eq(candidates.runtimeMode, "native"), isNotNull(candidates.finishedAt)))
+    .orderBy(desc(candidates.finishedAt), desc(candidates.executionOrder), desc(candidates.id)).limit(1);
   const overlap = allowNewerOwnCheckpoint ? and(
     eq(barrier.status, "succeeded"), eq(heartbeatRuns.status, "succeeded"), eq(heartbeatRuns.runtimeMode, "native"),
     sql`${heartbeatRuns.startedAt} <= ${barrier.startedAt} and ${heartbeatRuns.finishedAt} > ${barrier.startedAt}`,
     inArray(heartbeatRuns.id, db.select({ id: candidates.id }).from(candidates)),
-    inArray(heartbeatRuns.id, db.select({ id: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
-      eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId),
-      eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, input.issueId),
-      sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${input.normalizedSessionId}`))),
+    or(published, inArray(heartbeatRuns.id, lastFinish)),
   ) : undefined;
-  const [first, pointed] = await db.with(candidates, barrier)
+  const writers = await db.with(keys, candidates, barrier)
     .select({
       primary: sql<boolean>`${heartbeatRuns.id} = ${barrier.id}`,
       id: heartbeatRuns.id,
@@ -870,6 +880,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         inArray(barrier.status, terminalStatuses),
         eq(barrier.hasCheckpoint, true),
         or(
+          // Retain both sides of an overlap for the full identity check below.
+          ne(heartbeatRuns.id, barrier.id),
           sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
           allowNewerOwnCheckpoint
             ? sql`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->'identity'->>'runId' = ${heartbeatRuns.id}::text
@@ -881,15 +893,17 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       sql`${heartbeatRuns.agentId}::text = ${input.agentId}`,
       sql`${heartbeatRuns.nativeIssueId}::text = ${input.issueId}`,
       sql`${heartbeatRuns.nativeSessionId}::text = ${input.normalizedSessionId}`,
-    )).orderBy(desc(sql`${heartbeatRuns.id} = ${barrier.id}`));
-  // Never substitute the pointer when the barrier failed admission, or
-  // select the other writer around an incompatible published checkpoint.
-  if (!first?.primary || (pointed && !overlappingWritersMatch(first, pointed))) {
+    )).orderBy(...(allowNewerOwnCheckpoint ? [
+      desc(sql`case when ${barrier.finishedAt} is not null then ${heartbeatRuns.finishedAt} end`),
+      desc(sql`coalesce(${published}, false)`),
+    ] : []), desc(sql`${heartbeatRuns.id} = ${barrier.id}`));
+  const anchor = writers.find(row => row.primary);
+  if (!anchor || writers.some(row => !row.primary && !overlappingWritersMatch(anchor, row))) {
     try { warnNativeCheckpointNotAccepted("barrier_or_empty_search", input.currentRunId, input.normalizedSessionId, "present", "unknown"); }
     catch { /* measuring only */ }
     return null;
   }
-  const { primary: _primary, ...run } = pointed ?? first;
+  const { primary: _primary, ...run } = writers[0]!;
   return run;
 }
 

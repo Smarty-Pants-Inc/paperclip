@@ -728,14 +728,26 @@ export async function buildExecutionContinuation(input: {
   if (candidates.length && input.nativeSessionId && input.nativeProviderSessionId) {
     // No prompt or message bodies cross this boundary. The same generation
     // and submitted-form rules as wholeDelivery apply, with no inherited delta.
+    // Fork: look for the first successful delivery after each revision. Bound
+    // the keys before reading profiles. Without proof the message remains owed.
     const carriers = await db.execute<{ id: string }>(sql`
-      select distinct wanted.id from jsonb_to_recordset(${JSON.stringify(candidates.map(({ id, updatedAt }) =>
-        ({ id, revision: updatedAt })))}::jsonb) wanted(id text, revision text)
-      join ${heartbeatRuns} r on r.company_id = ${companyId} and r.agent_id = ${input.agentId}
-        and r.native_issue_id = ${issueId} and r.native_session_id = ${input.nativeSessionId}
-        and r.status = 'succeeded' and r.id is distinct from ${input.runId ?? null}::uuid
-      join ${nativeRunFinalizations} f on f.company_id = r.company_id and f.issue_id = r.native_issue_id
-        and f.run_id = r.id and f.phase = 'committed'
+      with plausible as materialized (
+        select wanted.id, wanted.revision, candidate.run_id
+        from jsonb_to_recordset(${JSON.stringify(candidates.map(({ id, updatedAt }) =>
+          ({ id, revision: updatedAt })))}::jsonb) wanted(id text, revision text)
+        cross join lateral (
+          select h.id run_id from ${heartbeatRuns} h
+          join ${nativeRunFinalizations} f on f.company_id = h.company_id and f.issue_id = h.native_issue_id
+            and f.run_id = h.id and f.phase = 'committed'
+          where h.company_id = ${companyId} and h.agent_id = ${input.agentId}
+            and h.native_issue_id = ${issueId} and h.native_session_id = ${input.nativeSessionId}
+            and h.status = 'succeeded' and h.id is distinct from ${input.runId ?? null}::uuid
+            and (h.finished_at >= wanted.revision::timestamptz or h.finished_at is null)
+          order by coalesce(h.finished_at, h.started_at, h.created_at), h.id limit 32
+        ) candidate
+      )
+      select distinct wanted.id from plausible wanted
+      join ${heartbeatRuns} r on r.id = wanted.run_id and r.company_id = ${companyId}
       join lateral (select seq from ${heartbeatRunEvents} accepted where accepted.company_id = r.company_id
         and accepted.run_id = r.id and accepted.event_type = 'turn.accepted' order by seq limit 1) a on true
       left join lateral (select event_type, payload#>>'{prpEvent,payload,providerSessionId}' provider
