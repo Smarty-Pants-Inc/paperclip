@@ -26,7 +26,7 @@ export async function writeLoopbackSandboxPlugin(directory: string, boxes: strin
       supportsReusableLeases: true, sandboxCapabilities: { runnerWebSocketIngress: true }, configSchema: { type: "object", properties: {} } }] })};\n`);
   await writeFile(join(directory, "worker.js"), `
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname } from "node:path";
 import { createServer } from "node:tls";
@@ -75,6 +75,22 @@ const sync = async ({ operations, lease }) => ({ operations: operations.map(({ o
   for (const { command, cwd } of postUploadCommands ?? []) execFileSync("sh", ["-c", command], { cwd: cwd ?? lease.metadata.remoteCwd });
   return { operationId, filesTransferred: files.length, bytesTransferred };
 }) });
+const report = (id, step) => appendFileSync(${JSON.stringify(join(boxes, "operations"))}, JSON.stringify({ id, step }) + "\\n");
+// The only persistent processes in a box are the Runner and the provider. Their
+// launcher recorded both PIDs. Never certify a stop while either is alive.
+function stopped(id, step, destroy = false) {
+  report(id, step);
+  if (!there(id)) throw new Error("No matching lease");
+  const receipt = ${JSON.stringify(join(boxes, "owned-"))} + id.split(".")[1];
+  if (!existsSync(receipt)) throw new Error("Unknown process ownership");
+  for (const pid of JSON.parse(readFileSync(receipt, "utf8"))) {
+    try { process.kill(pid, 0); throw new Error("Process still live"); }
+    catch (error) { if (error.code !== "ESRCH") throw error; }
+  }
+  if (destroy) remove(id);
+  report(id, destroy ? "destroyed" : "stopped");
+  return { providerLeaseId: id, state: destroy ? "destroyed" : "stopped" };
+}
 const plugin = definePlugin({
   onEnvironmentSyncIn: sync,
   onEnvironmentSyncOut: sync,
@@ -84,6 +100,8 @@ const plugin = definePlugin({
   async onEnvironmentProbe() { return { ok: true, summary: "Ready" }; },
   async onEnvironmentAcquireLease({ environmentId, runId }) {
     const id = environmentId + "." + runId;
+    const acquisition = ${JSON.stringify(join(boxes, "../acquire"))};
+    if (existsSync(acquisition)) await import("node:fs/promises").then(fs => fs.readFile(acquisition));
     remove(id);
     for (const part of ["work", "home"]) mkdirSync(box(id) + "/" + part, { recursive: true });
     writeFileSync(box(id) + "/lease", id);
@@ -91,11 +109,16 @@ const plugin = definePlugin({
   },
   async onEnvironmentResumeLease({ providerLeaseId }) {
     if (!there(providerLeaseId)) throw new Error("The sandbox is gone");
-    return lease(providerLeaseId);
+    const resumed = lease(providerLeaseId);
+    // The test can power-cycle the sandbox processes while retaining its files.
+    const reboot = box(providerLeaseId) + "/rebooted";
+    if (existsSync(reboot)) resumed.metadata.rebootedAt = readFileSync(reboot, "utf8");
+    return resumed;
   },
   async onEnvironmentInspectLease({ providerLeaseId }) { return { providerLeaseId, state: there(providerLeaseId) ? "active" : "destroyed" }; },
-  async onEnvironmentReleaseLease({ providerLeaseId }) { if (there(providerLeaseId)) remove(providerLeaseId); },
-  async onEnvironmentDestroyLease({ providerLeaseId }) { if (there(providerLeaseId)) remove(providerLeaseId); },
+  async onEnvironmentReleaseLease({ providerLeaseId }) { return stopped(providerLeaseId, "release", true); },
+  async onEnvironmentDestroyLease({ providerLeaseId }) { return stopped(providerLeaseId, "destroy", true); },
+  async onEnvironmentStopLease({ providerLeaseId }) { return stopped(providerLeaseId, "stop"); },
   async onEnvironmentRealizeWorkspace({ lease }) { return { cwd: lease.metadata.remoteCwd, metadata: { remoteCwd: lease.metadata.remoteCwd } }; },
   async onEnvironmentRunnerIngressEndpoint({ lease, path }) {
     return { kind: "authenticated_websocket", websocketUrl: "wss://127.0.0.1:" + await endpoint() + path,

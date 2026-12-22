@@ -5,6 +5,7 @@ import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_pr
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { mkdir, mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -17,7 +18,7 @@ import { defaultCapabilityRunnerdBinary, PROVIDER_PACK_COMPATIBILITY } from "../
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { waitForCondition } from "./helpers/native-restart.js";
 import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
-import { writeLoopbackSandboxPlugin } from "./helpers/loopback-sandbox-plugin.js";
+import { writeLoopbackSandboxPlugin } from "./helpers/stop-loopback-sandbox-plugin.js";
 
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const tool = "read_previous_session";
@@ -40,6 +41,7 @@ const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
 const gate = name => existsSync(root + '/' + name) ? readFile(root + '/' + name) : undefined;
 if (process.argv[2] === '--version') { console.log('codex-cli 0.999.0'); process.exit(0); }
 record({ kind: 'process', pid: process.pid, runner: process.ppid });
+writeFileSync(root + "/boxes/owned-" + run, JSON.stringify([process.ppid, process.pid]));
 const runtime = process.env.PAPERCLIP_PI_RUNTIME_DIR;
 const sessionDir = runtime && runtime + '/pi-sessions/' + createHash('sha256').update(process.env.PAPERCLIP_NORMALIZED_SESSION_ID).digest('hex');
 if (sessionDir) mkdirSync(sessionDir, { recursive: true });
@@ -107,6 +109,7 @@ async function turn(input) {
     said('assistant', second);
     replies.push('Span inspected.');
   } else if (offered || existsSync(saved('asked')) && !existsSync(saved('next'))) await readPages();
+  if (raw.includes('TRY-SELECT') && offered) await read({ runId: randomUUID() });
   if (!replies.length) replies.push('Read done.');
   record({ kind: 'finish', result: await call('paperclip_finish', { schema: 'paperclip.run_result.v1',
     reportedWorkDisposition: 'done', summary: replies.join(' '), evidence: [], verification: [], artifacts: [], attentionRequests: [],
@@ -218,6 +221,33 @@ describe("previous session on a fresh native turn", () => {
   let db: ReturnType<typeof createDb>;
   let root = "", origin = "", env: NodeJS.ProcessEnv;
   const storage = createMaintenanceS3Boundary();
+  // Faults at the object store boundary only. Damage bytes in transit, never the sealed object.
+  let fault: "refuse" | "away" | "damage" | undefined, faultCount = 0;
+  let targetObject: string | undefined;
+  const endpoint = createServer((req, res) => {
+    const backup = req.url?.includes("/native-harness-backups/");
+    const action = backup && targetObject && req.url?.includes(targetObject) && req.method === "GET" ? fault : undefined;
+    if (backup && ((fault === "refuse" && req.method === "PUT") || action === "away")) {
+      faultCount++;
+      req.resume();
+      res.writeHead(403).end();
+      return;
+    }
+    const upstream = request({ host: "127.0.0.1", port: (storage.server.address() as AddressInfo).port,
+      path: req.url, method: req.method, headers: req.headers }, reply => {
+      res.writeHead(reply.statusCode!, reply.headers);
+      if (action !== "damage") return void reply.pipe(res);
+      faultCount++;
+      let changed = false;
+      reply.on("data", (bytes: Buffer) => {
+        if (!changed && bytes.length) { bytes[0] = bytes[0]! ^ 1; changed = true; }
+        res.write(bytes);
+      });
+      reply.on("end", () => res.end());
+    });
+    upstream.on("error", () => res.destroy());
+    req.pipe(upstream);
+  });
   type Server = { child: ChildProcess; exited: Promise<void>; output: string[]; ready: boolean };
   let server: Server | undefined;
 
@@ -281,6 +311,7 @@ describe("previous session on a fresh native turn", () => {
     await writeFile(join(root, "master.key"), randomBytes(32).toString("base64"), { mode: 0o600 });
     // A sandbox's task directory is saved to object storage.
     await new Promise<void>(resolve => storage.server.listen(0, "127.0.0.1", resolve));
+    await new Promise<void>(resolve => endpoint.listen(0, "127.0.0.1", resolve));
     origin = `http://127.0.0.1:${port}`;
     await writeFile(join(root, "config.json"), JSON.stringify({
       $meta: { version: 1, updatedAt: new Date().toISOString(), source: "onboard" },
@@ -300,7 +331,7 @@ describe("previous session on a fresh native turn", () => {
       PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: join(root, "runnerd"), PAPERCLIP_RUNNER_REMOTE_CODEX_PATH: join(root, "provider"),
       PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH: await sealPiPack(join(root, "pack"), join(root, "provider")),
       PAPERCLIP_STORAGE_PROVIDER: "s3", PAPERCLIP_STORAGE_S3_BUCKET: "maintenance-test", PAPERCLIP_STORAGE_S3_REGION: "us-east-1",
-      PAPERCLIP_STORAGE_S3_ENDPOINT: `http://127.0.0.1:${(storage.server.address() as AddressInfo).port}`, PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true",
+      PAPERCLIP_STORAGE_S3_ENDPOINT: `http://127.0.0.1:${(endpoint.address() as AddressInfo).port}`, PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true",
       AWS_EC2_METADATA_DISABLED: "true", AWS_ACCESS_KEY_ID: "fixture", AWS_SECRET_ACCESS_KEY: "fixture",
       DATABASE_URL: database.connectionString, PAPERCLIP_PUBLIC_URL: origin,
       PAPERCLIP_AGENT_JWT_SECRET: randomUUID(), PAPERCLIP_DECISION_SIGNING_SECRET: `${randomUUID()}${randomUUID()}`,
@@ -323,8 +354,11 @@ describe("previous session on a fresh native turn", () => {
   beforeEach(async () => { if (!server?.ready) { await kill(); await start(); } }, 240_000);
 
   afterEach(async () => {
-    // A case that stopped half way must not leave a gate or a failing Runner to the next one.
-    for (const name of ["open", "ask-0", "got-0", "ask-2"]) {
+    fault = undefined;
+    faultCount = 0;
+    targetObject = undefined;
+    // A case that stopped half way must not leave a gate to the next one.
+    for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire"]) {
       const path = join(root, name);
       if (!existsSync(path)) continue;
       const waiting = await open(path, constants.O_RDWR | constants.O_NONBLOCK);
@@ -338,6 +372,8 @@ describe("previous session on a fresh native turn", () => {
     for (const child of running) await kill(child);
     // A Runner outlives its server. Every one that is left has a sandbox of this file in its command.
     if (root) spawnSync("pkill", ["-KILL", "-f", root]);
+    endpoint.closeAllConnections();
+    endpoint.close();
     storage.server.closeAllConnections();
     storage.server.close();
     await db?.$client.end();
@@ -380,7 +416,11 @@ describe("previous session on a fresh native turn", () => {
     const path = join(root, name);
     execFileSync("mkfifo", [path]);
     // The write end opens when the provider waits there.
-    const reached = open(path, "w");
+    const writer = open(path, "w");
+    let timer: NodeJS.Timeout | undefined;
+    const reached = Promise.race([writer, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Provider did not reach " + name)), STEP_MS);
+    })]).finally(() => clearTimeout(timer));
     reached.catch(() => undefined);
     return { reached, async remove() { await rm(path); await (await reached).close(); } };
   }
@@ -430,7 +470,11 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
         const { id, status } = row.run;
         if (status === "succeeded" && row.holder === id) return false;
         return (await events(id, "lifecycle")).some(event => event.message === "task.run.measured" && event.payload?.outcome === status);
-      }, STEP_MS);
+      }, STEP_MS).catch(error => {
+        console.info("state at deadline", { count, status: row?.run.status, phase: row?.run.nativePhase, code: row?.run.errorCode,
+          next: !!row?.next, held: !!row?.holder, fault, faultCount });
+        throw error;
+      });
       if (row!.run.status !== "succeeded") console.info("ended", { status: row!.run.status, phase: row!.run.nativePhase, code: row!.run.errorCode,
         disposition: await disposition(row!.run.id), reason: (row!.run.resultJson?.remoteRunnerRecovery as { reason?: string } | undefined)?.reason });
       expect(row!.run.status, row!.run.error ?? "run").toBe("succeeded");
@@ -459,7 +503,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       if (provider !== "pi_rpc") await db.update(agents).set(native("pi_rpc")).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
       return first;
     }
-    return { companyId, agentId, issueId, agent, native, audits, backups, firstTurn, runs, events, disposition, comment, reset, ended };
+    return { companyId, agentId, issueId, agent, native, environment, audits, backups, firstTurn, runs, events, disposition, comment, reset, ended };
   }
 
   it.each(["pi_rpc", "legacy"] as const)("another person's first input after %s", async provider => {
@@ -470,12 +514,20 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     expect(after.inputs).toHaveLength(1);
     expect(after.opens.map(open => open.method)).toEqual(["thread/start"]);
     const input = after.inputs[0]!.raw!;
-    const ids = [first.id, first.nativeSessionId, first.sessionIdAfter, before.opens[0]?.threadId, before.markers?.first, before.markers?.second];
+    const ids = [first.id, first.nativeSessionId, first.sessionIdAfter, first.runnerInstanceId, before.opens[0]?.threadId,
+      first.startedAt?.toISOString(), before.markers?.first, before.markers?.second];
+    // The existing task continuation summary dates the previous public status.
+    // It may occur both as a document and in the wake. No new timestamp in the pointer.
+    const finished = first.finishedAt!.toISOString();
+    const remaining = input.replaceAll(" at " + finished, "");
+    console.info("previous finish in task summary", { count: input.split(finished).length - 1, elsewhere: remaining.includes(finished) });
     const observed = { previousRun: input.includes(first.id), otherValues: ids.slice(1).filter(v => v && input.includes(v)).length,
       reader: after.opens[0]!.tools!.includes(tool), instruction: input.includes(tool), offer: !!next.runnerProfileJson?.previousSessionRead,
       audits: (await c.audits(next.id)).length };
     console.info("fresh input", { provider, first: first.id, next: next.id, ...observed });
     expect(input.includes("No previous session is available to this run. Continue from the task's current state.")).toBe(true);
+    expect(remaining.includes(finished)).toBe(false);
+    expect(/Previous runs:|history belongs to a different person|there is no native session record/.test(input)).toBe(false);
     expect(observed).toEqual({ previousRun: false, otherValues: 0, reader: false, instruction: false, offer: false, audits: 0 });
   }, CASE_MS);
 
@@ -534,16 +586,22 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     .where(and(eq(nativeRunFinalizations.companyId, c.companyId), eq(nativeRunFinalizations.issueId, c.issueId)))
     .orderBy(asc(nativeRunFinalizations.createdAt))).at(-1)!;
 
-  async function takeover(c: Company, stop: "pending" | "received" | "between") {
+  async function takeover(c: Company, stop: "pending" | "received" | "between", loss: "alive" | "gone" | "restart" = "alive", change = false) {
     const first = await c.firstTurn(), a = server!;
     const ask = await gate("ask-0"), later = stop === "pending" ? undefined : await gate(stop === "received" ? "got-0" : "ask-2");
+    const acquire = change ? await gate("acquire") : null;
     await c.comment("Check the second span.");
+    if (acquire) {
+      await acquire.reached;
+      await api("PATCH", "/agents/" + c.agentId, { adapterConfig: { ...c.native("pi_rpc").adapterConfig, env: { BRIDGE_SPAN: "second" } } });
+      await acquire.remove();
+    }
     await ask.reached;
     const run = (await c.runs(c.issueId)).at(-1)!;
     const before = await owner(c);
+    if (change) expect(run.resultJson?.configurationSupersession).toMatchObject({ attempt: 1 });
     expect(before.runId).toBe(run.id);
     expect(before.controllerPid).toBe(a.child.pid);
-    expect(run.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: run.id });
     await start();
     const b = server!;
     const lock = later ? undefined : await holdBackups();
@@ -565,9 +623,62 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       process.kill(runner, 0);
       process.kill(prior.processes[0]!.pid!, 0);
       console.info("at cut", { stop, run: run.id, a: a.child.pid, b: b.child.pid, runner, parent: prior.processes[0]!.runner, generation: before.controllerGeneration });
+      if (loss !== "alive") {
+        process.kill(runner, "SIGKILL");
+        await waitForCondition("Runner and provider exit", () => [runner, prior.processes[0]!.pid!].every(pid => {
+          try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+        }), STEP_MS);
+        if (loss === "restart") await writeFile(join(root, "boxes", c.environment.id, "rebooted"), new Date().toISOString());
+      }
     } finally {
       await lock?.release();
       await later?.remove();
+    }
+    if (loss !== "alive") {
+      // A remote Runner is not a local checkpoint. Its loss terminates this run.
+      // Inspect what the peer really does rather than restarting the lost turn.
+      await waitForCondition("failed run and recovery decision", async () => {
+        const runs = await c.runs(c.issueId);
+        if (runs[1]?.status !== "failed") return false;
+        if (loss === "restart") return (await api<{status:string}>("GET", "/issues/" + c.issueId)).status === "blocked";
+        return runs.length > 2;
+      }, STEP_MS);
+      const failed = (await c.runs(c.issueId))[1]!;
+      expect(run.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: run.id });
+      expect(failed.id).toBe(run.id);
+      expect(failed.error).toBe(loss === "restart" ? "runner_state_identity_mismatch: authority_indeterminate" : "runner_remote_process_identity_unavailable");
+      expect((await records(run.id)).inputs).toHaveLength(1);
+      expect(await c.audits(run.id)).toHaveLength(later ? 1 : 0);
+      const markers = (await records(first.id)).markers!;
+      const kept = await conversation((await records(run.id)).opens[0]!.threadId!);
+      expect(kept.split(markers.first!).length - 1).toBe(stop === "between" ? 1 : 0);
+      expect(kept.includes(markers.second!)).toBe(false);
+      if (loss === "restart") {
+        expect(await c.events(run.id, "native.interrupted_turn_outcome_unknown")).toHaveLength(0);
+        return;
+      }
+      expect(await c.events(run.id, "native.interrupted_turn_outcome_unknown")).toHaveLength(1);
+      const retry = await c.ended(c.issueId, 3), follow = await records(retry.id);
+      expect((await c.runs(c.issueId)).map(item => item.id)).toEqual([first.id, run.id, retry.id]);
+      expect(retry.nativeSessionId).not.toBe(run.nativeSessionId);
+      expect(follow.opens.map(entry => entry.method)).toEqual(["thread/start"]);
+      expect(follow.opens[0]!.threadId).not.toBe((await records(run.id)).opens[0]!.threadId);
+      expect(follow.inputs).toHaveLength(1);
+      const input = follow.inputs[0]!.raw!;
+      console.info("retry", { stop, failed: run.id, retry: retry.id, reader: follow.opens[0]!.offered, namesFirst: input.includes(first.id),
+        namesLost: input.includes(run.id), results: follow.reads.map(entry => entry.result.code), audits: (await c.audits(retry.id)).length });
+      expect(follow.opens[0]!.offered).toBe(true);
+      // Selection policy: the interrupted conversation wins, not the older sealed one.
+      expect(input.includes("there is no sealed backup. Previous runs: " + run.id), "names the interrupted conversation").toBe(true);
+      expect(input.includes(first.id)).toBe(false);
+      expect(follow.reads.map(entry => entry.result)).toEqual([{ outcome: "failed", code: "no_backup",
+        message: "Your previous session exists but cannot be opened because there is no sealed backup." }]);
+      expect(await c.audits(retry.id)).toHaveLength(0);
+      for (const marker of [markers.first!, markers.second!]) {
+        expect(input.includes(marker)).toBe(false);
+        expect(JSON.stringify(follow.reads).includes(marker)).toBe(false);
+      }
+      return;
     }
     const finished = await c.ended(c.issueId, 2);
     const after = await records(run.id), now = await owner(c);
@@ -575,6 +686,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       opens: after.opens.map(entry => entry.method), results: after.reads.map(entry => entry.result.nextOffset ?? entry.result.code ?? "end"),
       audits: (await c.audits(run.id)).length });
     expect(b.child.exitCode).toBeNull();
+    expect(run.runnerProfileJson?.previousSessionRead).toMatchObject({ runId: run.id });
     expect(finished.id).toBe(run.id);
     expect(now.controllerGeneration).toBeGreaterThan(before.controllerGeneration);
     expect(now.controllerPid).toBe(b.child.pid);
@@ -594,6 +706,10 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
   }
   it.each(["pending", "received", "between"] as const)(
     "a running peer takes over: %s", async stop => { await takeover(await company(), stop); }, CASE_MS);
+
+  it.each(["pending", "received", "between"] as const)(
+    "remote Runner lost: %s", async stop => { await takeover(await company(), stop, "gone"); }, CASE_MS);
+  it("sandbox restarted during a pending read", async () => { await takeover(await company(), "pending", "restart"); }, CASE_MS);
 
   it("checks the whole conversation after a second person joined it", async () => {
     const c = await company();
@@ -684,14 +800,39 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     await api("PATCH", "/agents/" + c.agentId, { adapterConfig: { ...c.native("pi_rpc").adapterConfig, env: {
       BRIDGE_MARKER: { type: "secret_ref", secretId: secret.id, version: "latest" },
     } } });
-    await c.comment("Check the second span.");
+    await c.comment("Check the second span. TRY-SELECT");
     const next = await c.ended(c.issueId, 2), { reads } = await records(next.id);
     expect(JSON.stringify(reads).includes(markers.first!)).toBe(false);
     expect(JSON.stringify(reads).includes(markers.second!)).toBe(true);
-    expect(await c.audits(next.id)).toHaveLength(reads.length);
+    expect(reads.at(-1)!.result).toMatchObject({ error: { code: "invalid_tool_call", retryable: false } });
+    expect(await c.audits(next.id)).toHaveLength(reads.length - 1);
     const events = await api("GET", "/heartbeat-runs/" + next.id + "/events?limit=500");
     expect(JSON.stringify(events).includes(markers.first!)).toBe(false);
     expect(JSON.stringify(events).includes(markers.second!)).toBe(true);
+  }, CASE_MS);
+
+  it.each([
+    ["damage", "verify_failed", "the backup failed verification"],
+    ["away", "storage_unavailable", "storage is unavailable or the read timed out"],
+    ["refuse", "no_backup", "there is no sealed backup"],
+  ] as const)("a store fault returns only the fixed refusal: %s", async (mode, code, why) => {
+    const c = await company();
+    if (mode === "refuse") fault = mode;
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    const sealed = (await c.backups(first.id)).filter(row => row.status === "current");
+    expect(sealed).toHaveLength(mode === "refuse" ? 0 : 1);
+    await c.reset();
+    targetObject = sealed[0]?.id;
+    fault = mode === "refuse" ? undefined : mode;
+    await c.comment("Check the second span.");
+    const current = await c.ended(c.issueId, 2), after = await records(current.id);
+    expect(faultCount).toBeGreaterThan(0);
+    expect(after.opens.map(row => row.offered)).toEqual([true]);
+    const message = "Your previous session exists but cannot be opened because " + why + ".";
+    expect(after.inputs[0]!.raw!.includes(mode === "refuse" ? message + " Previous runs: " + first.id : "Read your previous session (runs: " + first.id + ")")).toBe(true);
+    expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code, message }]);
+    expect(await c.audits(current.id)).toHaveLength(0);
   }, CASE_MS);
 
   it("reports the unsupported format of a sealed Codex turn", async () => {
@@ -703,6 +844,68 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "unsupported_format",
       message: "Your previous session exists but cannot be opened because its saved format is not supported." }]);
     expect(await c.audits(next.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  it("a provider stopped before it opened is not a previous conversation", async () => {
+    const c = await company(), opening = await gate("open");
+    await c.comment("Inspect the first span.");
+    await opening.reached;
+    const pending = (await c.runs(c.issueId))[0]!;
+    await api("POST", "/heartbeat-runs/" + pending.id + "/cancel", { cancellationRequestId: randomUUID() });
+    await opening.remove();
+    await waitForCondition("the stop to settle", async () => (await c.runs(c.issueId))[0]?.status === "cancelled", STEP_MS);
+    expect(await c.events(pending.id, "session.started")).toHaveLength(0);
+    await c.comment("Inspect the next span.");
+    const next = await c.ended(c.issueId, 2), after = await records(next.id);
+    expect(after.opens.map(row => row.offered)).toEqual([false]);
+    expect(after.inputs).toHaveLength(1);
+    expect(after.inputs[0]!.raw!.includes(pending.id)).toBe(false);
+    expect(after.inputs[0]!.raw!.includes("previous session")).toBe(false);
+  }, CASE_MS);
+
+  it("a configuration change before launch keeps the offer on takeover", async () => {
+    await takeover(await company(), "pending", "alive", true);
+  }, CASE_MS);
+
+  it("a controller frozen before the offer cannot open after losing its claim", async () => {
+    const c = await company(), first = await c.firstTurn(), a = server!;
+    // Nothing at the provider can pause the server between its claim and the offer:
+    // block the metadata lookup, then stop the owner before returning that lookup.
+    const lock = await holdBackups();
+    let frozen = false;
+    try {
+      await c.comment("Inspect the second span.");
+      await lock.waiting();
+      const run = (await c.runs(c.issueId)).at(-1)!;
+      expect(run.id).not.toBe(first.id);
+      expect(run.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+      const claimed = await owner(c);
+      expect(claimed.runId).toBe(run.id);
+      expect(claimed.controllerPid).toBe(a.child.pid);
+      expect((await records(run.id)).opens).toHaveLength(0);
+      a.child.kill("SIGSTOP");
+      frozen = true;
+      await lock.release();
+      await start();
+      const peer = server!;
+      await waitForCondition("the running peer to claim the frozen owner's run", async () => {
+        const active = await owner(c);
+        return active.runId === run.id && active.controllerPid === peer.child.pid
+          && active.controllerGeneration > claimed.controllerGeneration;
+      }, STEP_MS);
+      a.child.kill("SIGCONT");
+      frozen = false;
+      const finished = await c.ended(c.issueId, 2);
+      expect(finished.id).toBe(run.id);
+      const seen = await records(run.id);
+      expect(seen.opens).toHaveLength(1);
+      expect((await owner(c)).controllerPid).toBe(peer.child.pid);
+      console.info("claim lost", { run: run.id, original: a.child.pid, peer: peer.child.pid, opens: seen.opens.length, offer: seen.opens[0]!.offered });
+    } finally {
+      await lock.release();
+      if (frozen) a.child.kill("SIGCONT");
+      if (server !== a) await kill(a);
+    }
   }, CASE_MS);
 
   it("reads two pages of its own sealed session", async () => {
