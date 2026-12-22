@@ -1,13 +1,13 @@
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { inspectStagedRunAttachmentHeader, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
-import { agentTaskSessions, chatConversations, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations,
+import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
-import { failedAtRunnerStageUpload } from "./kept-restart-source.fork.js";
+import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
@@ -19,7 +19,7 @@ type Source = { companyId: string; runId: string; issueId?: string; agentId?: st
 
 /** A failure of this run, not just its last attempt. Missing usage/acceptance is not a proof:
  * require a before-turn receipt or a controller that never acquired this run's authority. */
-export async function preTurnFailure(db: Reader, input: Source, legacy = false) {
+export async function preTurnFailure(db: Reader, input: Source & { personRetry?: boolean }, legacy = false) {
   const [row] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: boundRunIssueIdSql(), sessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId,
@@ -27,6 +27,7 @@ export async function preTurnFailure(db: Reader, input: Source, legacy = false) 
     adapter: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{adapterDispatch,adapterType}'`,
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
     contextSnapshot: heartbeatRuns.contextSnapshot, person: heartbeatRuns.responsibleUserId,
+    remote: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'remoteWorkspace' is not null`,
     adopted: sql<boolean>`${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery' is not null`,
     resultJson: heartbeatRuns.resultJson, sessionIdAfter: heartbeatRuns.sessionIdAfter,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
@@ -81,7 +82,15 @@ export async function preTurnFailure(db: Reader, input: Source, legacy = false) 
   // This module is also loaded from the queue's startup graph.
   const { SESSION_CANNOT_CONTINUE_CODES } = await import("./retry-keeps-session.js");
   if (SESSION_CANNOT_CONTINUE_CODES.has(row.errorCode ?? "") || row.errorCode === "native_provider_process_crashed"
-    || row.errorCode === "native_provider_model_rejected" || row.errorCode === "native_checkpoint_resume_refused") return null;
+    || row.errorCode === "native_provider_model_rejected") return null;
+  if (row.errorCode === "native_checkpoint_resume_refused") {
+    // A second press, never the refused receiver itself, can select the
+    // later committed writer of that same conversation. No provider refusal.
+    const pin = record(row.contextSnapshot?.preTurnRetrySession);
+    if (!input.personRetry || pin.receivingRunId !== row.id || !pin.failedStartId || pin.sessionId !== row.sessionId || row.journal
+      || row.detail?.beforeFirstTurn !== true || row.detail.providerEventsExist !== false
+      || row.detail.originalFailureCode !== row.errorCode || !await laterPublication(db, { ...row, issueId: row.issueId }, pin)) return null;
+  }
   if (readFailedBeforeProviderTurnRecord({ failedBeforeProviderTurn: row.proof })) return row;
   if (!row.journal) return row.detail?.beforeFirstTurn === true && row.detail.providerEventsExist === false ? row : null;
   const binding = { companyId: row.companyId, issueId: row.issueId, runId: row.id };
@@ -137,10 +146,34 @@ async function savedTaskSession(db: Reader, input: Task, lockForDispatch = false
   return pointer.nativeSessionId === pointer.sessionId && pointer.threadId && pointer.providerSessionId && pointer.driverKind ? pointer : null;
 }
 
+async function laterPublication(db: Reader, task: Task, pin: Record<string, unknown>) {
+  const saved = await savedTaskSession(db, task, true);
+  if (!saved?.lastRunId || saved.id !== pin.id || saved.nativeSessionId !== pin.sessionId || saved.lastRunId === pin.lastRunId ||
+      typeof pin.lastRunId !== "string" || !isUuidLike(pin.lastRunId)) return false;
+  const [next] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
+    eq(nativeRunFinalizations.companyId, task.companyId), eq(nativeRunFinalizations.issueId, task.issueId),
+    eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.phase, "committed")))
+    .where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.id, saved.lastRunId),
+      sql`exists (select 1 from heartbeat_runs prior where prior.company_id = ${task.companyId}
+        and prior.agent_id = ${task.agentId} and prior.native_issue_id = ${task.issueId} and prior.id = ${pin.lastRunId}
+        and prior.native_session_id = ${saved.sessionId} and prior.finished_at <= ${heartbeatRuns.startedAt}
+        and prior.runner_profile_json#>>'{sessionCheckpoint,sessionId}' = ${saved.threadId}
+        and prior.runner_profile_json#>>'{sessionCheckpoint,providerSessionId}' = ${saved.providerSessionId})`));
+  return !!next;
+}
+
 /** Narrow the next run, never authorize it. Pin the writer, not provider identifiers in wake context. */
-export async function preTurnRetrySession(db: Reader, input: Required<Source>, lockWriter = false, fromScheduler = false) {
-  const source = await preTurnFailure(db, input);
+export async function preTurnRetrySession(db: Reader, input: Required<Source> & { retry?: "task" | "detail" }, lockWriter = false, fromScheduler = false) {
+  const source = await preTurnFailure(db, { ...input, personRetry: !!input.retry });
   if (!source) return null;
+  // A remote lease with no corresponding remote workspace cannot promise
+  // a local directory to task Retry. Leave its isolation decision intact.
+  if (input.retry === "task" && source.error === "runner_remote_process_identity_unavailable" && !source.remote) {
+    const [remote] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, source.id),
+      ne(environmentLeases.provider, "local"))).limit(1);
+    if (remote) return null;
+  }
   // Fork: the restart lane checks the effective person at preparation. A
   // pre-selection process loss has no checkpoint of its own to pin over it.
   if (fromScheduler && source.mode === "legacy" && source.errorCode === "process_lost") return null;
@@ -158,6 +191,7 @@ export async function preTurnRetrySession(db: Reader, input: Required<Source>, l
   }
   const saved = await savedTaskSession(db, input, lockWriter);
   if (!saved || saved.createdAt > source.createdAt || (source.sessionId && source.sessionId !== saved.sessionId)) return null;
+  if (input.retry && !await firstFailedStart(db, input, { lastRunId: saved.lastRunId, sessionId: saved.sessionId, failedStartId: source.id })) return null;
   return { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind };
 }
 
@@ -182,13 +216,52 @@ export function samePreTurnWriter(expected: unknown, current: Awaited<ReturnType
     && pin.sessionId === current.sessionId && pin.driverKind === current.driverKind;
 }
 
+// Fork: a person's Retry or a recorded recovery can skip several failed
+// starts. Check the whole interval, not just the failure nearest the press.
+async function firstFailedStart(db: Reader, binding: Task, pin: Record<string, unknown>, receiverId?: string) {
+  const attempts = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+    eq(boundRunIssueIdSql(), binding.issueId), receiverId ? ne(heartbeatRuns.id, receiverId) : undefined))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  // At the press, stop scanning failed starts at the last success. Its
+  // publication can still be in flight. On the worker it MUST be the pin.
+  const end = attempts.findIndex(row => row.id === pin.lastRunId || row.status === "succeeded");
+  if (receiverId && attempts[end]?.id !== pin.lastRunId) return null;
+  if (end < 1 || attempts[0]?.id !== pin.failedStartId) return null;
+  for (const { id } of attempts.slice(receiverId ? 0 : 1, end)) {
+    const failed = await preTurnFailure(db, { ...binding, runId: id, personRetry: pin.personRetry === true && id === pin.failedStartId });
+    if (!failed || (failed.sessionId && failed.sessionId !== pin.sessionId)) return null;
+  }
+  return attempts[end - 1]!.id;
+}
+
+// Recheck under the claim lock and again when the opening is prepared.
+// Losing proof of no work must take the exact-resume refusal path. A new
+// author instead requires a new conversation for this same input.
+export async function checkPreTurnOpening(db: Db, binding: Required<Source>, responsibleUserId: string | null,
+  context: Record<string, unknown>) {
+  const pin = record(context.preTurnRetrySession);
+  if (!pin.failedStartId || pin.receivingRunId !== binding.runId || pin.refused) return false;
+  const verifiedRetrySourceId = await firstFailedStart(db, binding, pin, binding.runId);
+  if (!verifiedRetrySourceId) {
+    context.preTurnRetrySession = { ...pin, refused: true };
+    return true;
+  }
+  const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
+  if (!await restartInputChangesPerson(db, { ...binding, responsibleUserId, context, verifiedRetrySourceId })) return false;
+  delete context.preTurnRetrySession;
+  context.forceFreshSession = true;
+  return true;
+}
+
 /** This restriction never supplies a session. Selection must already have rebound the same saved
  * thread, and Reset Sessions or a newer writer can still withdraw it before Runner admission. */
 export async function assertPreTurnRetrySession(db: Reader, binding: Required<Source>,
   saved: unknown, checkpoint: PersistedNativeSession | null | undefined, stage?: "dispatch") {
   const pin = record(saved);
   const pointer = await savedTaskSession(db, binding, stage === "dispatch");
-  if (!pointer || !pointer.nativeSessionId || !pointer.threadId || !pointer.providerSessionId || pin.receivingRunId !== binding.runId
+  const lostProof = stage === "dispatch" && pin.failedStartId && !await firstFailedStart(db, binding, pin, binding.runId);
+  if (pin.refused || lostProof || !pointer || !pointer.nativeSessionId || !pointer.threadId || !pointer.providerSessionId || pin.receivingRunId !== binding.runId
     || pointer.id !== pin.id || pointer.lastRunId !== pin.lastRunId || pointer.sessionId !== pin.sessionId
     || !checkpoint || checkpoint.identity.sessionId !== pin.sessionId || checkpoint.sessionId !== pointer.threadId
     || checkpoint.providerSessionId !== pointer.providerSessionId || checkpoint.providerRecoveryPolicy !== "same_session_only") {
