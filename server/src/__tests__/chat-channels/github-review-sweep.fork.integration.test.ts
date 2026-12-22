@@ -29,13 +29,15 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   const reviews = createGitHubReviewHarness(h, gh);
 
   type Pull = { number: number; title: string; body: string; draft: boolean; base: { sha: string; ref: string };
-    head: { sha: string; repo: { full_name: string } }; user: { id: number; login: string; type: string };
-    labels: Array<{ name: string }> };
+    head: { sha: string; ref: string; repo: { full_name: string } }; user: { id: number; login: string; type: string };
+    labels: Array<{ name: string }>; updated_at: string };
   const pull = (number: number, head: string, overrides: Partial<Pull> = {}): Pull => ({
     number, title: `Change ${number}`, body: "", draft: false, base: { sha: "a".repeat(40), ref: "master" },
-    head: { sha: head, repo: { full_name: REPOSITORY.full_name } }, user: { id: 42, login: "octocat", type: "User" },
-    labels: [], ...overrides,
+    head: { sha: head, ref: `change/${number}`, repo: { full_name: REPOSITORY.full_name } }, user: { id: 42, login: "octocat", type: "User" },
+    labels: [], updated_at: new Date().toISOString(), ...overrides,
   });
+  const HOUR_MS = 60 * 60_000;
+  const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 
   /** GitHub's side of the sweep and of the review check: open pull requests, one pull, check runs. */
   function fakeGitHub(f: { setSupplementalProviderFetch(value: (input: string | URL | Request, init?: RequestInit) =>
@@ -43,6 +45,9 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     let open: Pull[] = [];
     const checkWrites: Array<Record<string, unknown>> = [];
     const listReads: string[] = [];
+    // A head was pushed when its pull request was last updated, unless a case says otherwise.
+    const pushed = new Map<string, string>();
+    const pushReads: string[] = [];
     f.setSupplementalProviderFetch(async (input, init) => {
       const url = new URL(String(input));
       const method = init?.method ?? "GET";
@@ -56,6 +61,21 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
         const found = open.find(row => row.number === Number(one[1]));
         if (found) return Response.json({ ...found, state: "open" });
       }
+      if (url.pathname === "/repos/paperclipai/paperclip/activity" && method === "GET") {
+        const ref = url.searchParams.get("ref");
+        const found = open.find(row => `refs/heads/${row.head.ref}` === ref);
+        if (!found) return Response.json([]);
+        pushReads.push(found.head.sha);
+        const timestamp = pushed.get(found.head.sha) ?? found.updated_at;
+        if (timestamp === "unreadable") return Response.json({ message: "Not Found" }, { status: 404 });
+        // Newest first: the push of the head, then the one that made the branch.
+        // An "unlisted" head's push lies behind the lines GitHub returns.
+        return Response.json([...(timestamp === "unlisted" ? [] : [{ activity_type: "push", ref, before: "b".repeat(40), after: found.head.sha, timestamp }]),
+          { activity_type: "branch_creation", ref, before: "0".repeat(40), after: "b".repeat(40), timestamp: "2020-01-01T00:00:00Z" }]);
+      }
+      // A commit's own date, from a committer whose clock runs an hour ahead: a sweep that goes by it takes old heads.
+      const commit = /^\/repos\/paperclipai\/paperclip\/git\/commits\/([0-9a-f]{40})$/.exec(url.pathname)?.[1];
+      if (commit && method === "GET") return Response.json({ sha: commit, committer: { date: new Date(Date.now() + HOUR_MS).toISOString() } });
       if (/^\/repos\/paperclipai\/paperclip\/commits\/[0-9a-f]{40}\/check-runs$/.test(url.pathname) && method === "GET")
         return Response.json({ check_runs: [] });
       if (url.pathname === "/repos/paperclipai/paperclip/check-runs" && method === "POST") {
@@ -64,7 +84,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       }
       return fallback?.(input, init);
     });
-    return { checkWrites, listReads, setOpen: (value: Pull[]) => { open = value; } };
+    return { checkWrites, listReads, pushed, pushReads, setOpen: (value: Pull[]) => { open = value; } };
   }
 
   async function fixture(defaults: Record<string, unknown> = {}) {
@@ -76,6 +96,14 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     }
     const github = fakeGitHub(f);
     return { ...f, ...github, ...helpers(f) };
+  }
+
+  /** A connection whose sweep was first switched on before the case's pull requests were pushed. */
+  async function sweptFixture(defaults: Record<string, unknown> = {}) {
+    const f = await fixture(defaults);
+    expect(await f.sweep(Date.now())).toEqual({ started: 0 });
+    f.listReads.length = 0;
+    return f;
   }
 
   function helpers(f: { companyId: string; endpoint: { id: string; publicId: string }; webhookSecret: string;
@@ -121,7 +149,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   }
 
   it("starts one review for an eligible head that no delivery reached, with its check queued, and none on the next tick", async () => {
-    const f = await fixture();
+    const f = await sweptFixture();
     const head = "c".repeat(40);
     f.setOpen([pull(81, head)]);
     const t0 = Date.now();
@@ -157,7 +185,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   });
 
   it("starts a pull request refused for its base once its base changes with no event", async () => {
-    const f = await fixture({ targetBranches: ["main"] });
+    const f = await sweptFixture({ targetBranches: ["main"] });
     const head = "d".repeat(40);
     const opened = pull(82, head, { base: { sha: "a".repeat(40), ref: "feature" } });
     f.setOpen([opened]);
@@ -177,7 +205,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   });
 
   it("starts an admitted review again once its run ended with no assessment, at most three times, 15 minutes of database time apart", async () => {
-    const f = await fixture();
+    const f = await sweptFixture();
     const head = "e".repeat(40);
     const value = pull(83, head);
     f.setOpen([value]);
@@ -216,7 +244,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     sql`${chatDeliveries.normalizedEvent}->'filtering'->>'reason' = 'review_in_progress'`));
 
   it("asks for no second review when a delivery for the head comes after the sweep started one", async () => {
-    const f = await fixture();
+    const f = await sweptFixture();
     const head = "1".repeat(40);
     const value = pull(85, head);
     f.setOpen([value]);
@@ -233,7 +261,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   });
 
   it("asks for one review when a delivery and the sweep reach the same head at once", async () => {
-    const f = await fixture();
+    const f = await sweptFixture();
     const head = "2".repeat(40);
     const value = pull(86, head);
     f.setOpen([value]);
@@ -252,7 +280,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   });
 
   it("binds the check of a review started again to the new run, and ends it with that review's assessment", async () => {
-    const f = await fixture();
+    const f = await sweptFixture();
     const head = "3".repeat(40);
     const value = pull(87, head);
     f.setOpen([value]);
@@ -326,7 +354,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   }
 
   it("lets the server go idle once a request and an attempt settle, holds it while a start may run, and frees a stopped server's attempt", async () => {
-    const f = await fixture();
+    const f = await sweptFixture();
     const delivered = "4".repeat(40), swept = "5".repeat(40), stopped = "6".repeat(40), running = "7".repeat(40);
     const pulls = [pull(88, delivered), pull(89, swept), pull(90, stopped)];
     f.setOpen(pulls);
@@ -366,7 +394,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       ["its task was cancelled before any run", "task_closed"],
       ["its wake ran out of retries", "retry_exhausted"],
     ])("lets a reopened delivery start a new review once %s", async (_name, ending) => {
-      const f = await fixture();
+      const f = await sweptFixture();
       const head = ending === "task_closed" ? "8".repeat(40) : "9a".repeat(20);
       const number = ending === "task_closed" ? 93 : 94;
       const value = pull(number, head);
@@ -421,7 +449,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     }
 
     it("sweeps past a linked retry row and starts the head's review again once both runs ended", async () => {
-      const f = await fixture();
+      const f = await sweptFixture();
       const head = "ab".repeat(20);
       const value = pull(95, head);
       f.setOpen([value]);
@@ -438,7 +466,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     });
 
     it("accepts a reopened delivery when the sweep's review has a linked retry row and both runs ended", async () => {
-      const f = await fixture();
+      const f = await sweptFixture();
       const head = "cd".repeat(20);
       const value = pull(96, head);
       f.setOpen([value]);
@@ -457,7 +485,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     });
 
     it("lets a reopened delivery start a new review once the sweep's wake failed before it had a receipt", async () => {
-      const f = await fixture();
+      const f = await sweptFixture();
       const head = "ef".repeat(20);
       const value = pull(97, head);
       f.setOpen([value]);
@@ -493,6 +521,148 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     });
   });
 
+  describe("an old head", () => {
+    /** The endpoint's row that keeps when a sweep first passed over it. */
+    const firstOn = (f: { companyId: string; endpoint: { id: string } }) => and(eq(chatActions.companyId, f.companyId),
+      eq(chatActions.endpointId, f.endpoint.id), sql`${chatActions.payload}->>'deliveryId' = 'review-sweep-first-on'`);
+    const firstOnRows = (f: Parameters<typeof firstOn>[0]) => db.select().from(chatActions).where(firstOn(f));
+
+    it("is left alone with no trace when it was pushed before the first switch-on, and a later one is started", async () => {
+      const f = await fixture();
+      const untouched = "a1".repeat(20), commented = "a2".repeat(20), pushed = "a3".repeat(20);
+      // Both were pushed two hours before the sweep was first switched on; someone then comments on the second, which
+      // moves its pull request's last update.
+      f.setOpen([pull(301, untouched, { updated_at: ago(2 * HOUR_MS) }), pull(302, commented, { updated_at: ago(2 * HOUR_MS) })]);
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      f.pushed.set(commented, ago(2 * HOUR_MS));
+      f.setOpen([pull(301, untouched, { updated_at: ago(2 * HOUR_MS) }), pull(302, commented), pull(303, pushed)]);
+      expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 1 });
+      expect(await f.sweep(t0 + 3 * GRACE_MS)).toEqual({ started: 0 });
+      await expect.poll(async () => (await f.reviewsOf(303, pushed)).length, { timeout: 10_000 }).toBe(1);
+      for (const [number, head] of [[301, untouched], [302, commented]] as const) {
+        expect(await f.reviewsOf(number, head)).toHaveLength(0);
+        expect(await f.checkActionsOf(head)).toHaveLength(0);
+      }
+      expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([pushed]);
+      expect((await f.service.listActivity(f.endpoint.id)).filter(row => row.summary.includes("review sweep"))).toHaveLength(1);
+      // Only a head it would start costs a read of its push: the new one once, the commented one on each visit.
+      expect([...f.pushReads].sort()).toEqual([commented, commented, pushed]);
+    });
+
+    it("is not started again when its review's run ended with no assessment", async () => {
+      const f = await sweptFixture();
+      const head = "b1".repeat(20);
+      const value = pull(304, head);
+      f.pushed.set(head, ago(2 * HOUR_MS));
+      f.setOpen([value]);
+      // Its own delivery still starts its review: only the sweep looks at its age.
+      await f.deliver("reopened", value);
+      await expect.poll(async () => (await f.reviewsOf(304, head)).length, { timeout: 10_000 }).toBe(1);
+      await f.endRunsOf((await f.reviewsOf(304, head))[0]!.issueId);
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + 4 * GRACE_MS)).toEqual({ started: 0 });
+      expect(await f.reviewsOf(304, head)).toHaveLength(1);
+      expect(await f.sweepLines()).toHaveLength(0);
+    });
+
+    it("is judged by the first switch-on ever, over a second server and over off and on again", async () => {
+      const f = await fixture();
+      const other = h.createService(new FakeChatSdkRuntime(), f.providerFetch).service;
+      const before = "c1".repeat(20), after = "c2".repeat(20);
+      f.pushed.set(before, ago(1_000));
+      const off = async (run: () => Promise<unknown>) => {
+        process.env.PAPERCLIP_GITHUB_REVIEW_SWEEP_DISABLED = "true";
+        try { return await run(); } finally { delete process.env.PAPERCLIP_GITHUB_REVIEW_SWEEP_DISABLED; }
+      };
+      // A server with the sweep switched off reads nothing and keeps no date.
+      expect(await off(() => f.sweep(Date.now()))).toEqual({ started: 0 });
+      expect(f.listReads).toHaveLength(0);
+      expect(await firstOnRows(f)).toHaveLength(0);
+
+      // Two servers pass over it for the first time at once: one date is kept.
+      expect(await Promise.all([f.sweep(Date.now()), other.processGitHubReviewSweep(Date.now())])).toEqual([{ started: 0 }, { started: 0 }]);
+      const kept = await firstOnRows(f);
+      expect(kept).toHaveLength(1);
+      // It is a date, not work: it never keeps a server awake.
+      expect(await idleHolds(f.endpoint.id)).toEqual([]);
+      // Pushed after the first switch-on and before every later one.
+      f.setOpen([pull(305, before), pull(306, after)]);
+      const t0 = Date.now();
+      await off(() => f.sweep(t0));
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      expect(await other.processGitHubReviewSweep(t0)).toEqual({ started: 0 });
+      expect(await firstOnRows(f)).toEqual(kept);
+      expect(await other.processGitHubReviewSweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+      expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([after]);
+    });
+
+    it("is one pushed more than 48 hours ago once the first switch-on is further back", async () => {
+      const f = await sweptFixture();
+      const older = "d1".repeat(20), newer = "d2".repeat(20);
+      f.pushed.set(older, ago(49 * HOUR_MS)).set(newer, ago(47 * HOUR_MS));
+      f.setOpen([pull(307, older), pull(308, newer)]);
+      const t0 = Date.now();
+      // Both were pushed before a sweep that was first switched on just now.
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 0 });
+      await db.update(chatActions).set({ createdAt: sql`${chatActions.createdAt} - interval '72 hours'` })
+        .where(firstOn(f));
+      expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 1 });
+      expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([newer]);
+    });
+
+    it("is a new one once its branch has left it and is pushed back to it between two visits", async () => {
+      const f = await sweptFixture();
+      const head = "f1".repeat(20);
+      f.pushed.set(head, ago(2 * HOUR_MS));
+      f.setOpen([pull(311, head)]);
+      const t0 = Date.now();
+      // The same service reads the old push on two visits and leaves the head alone.
+      for (const visit of [0, 1, 2]) expect(await f.sweep(t0 + visit * GRACE_MS)).toEqual({ started: 0 });
+      // Away and back a minute before the next visit: no visit sees another head. The pull request's update
+      // shows first, and GitHub's activity list has the push one visit later.
+      const again = new Date(t0 + 3 * GRACE_MS - 60_000).toISOString();
+      f.setOpen([pull(311, head, { updated_at: again })]);
+      expect(await f.sweep(t0 + 3 * GRACE_MS)).toEqual({ started: 0 });
+      f.pushed.set(head, again);
+      // Six minutes after that push its own delivery may still be on its way; 16 minutes after it, the head is started.
+      expect(await f.sweep(t0 + 3 * GRACE_MS + 5 * 60_000)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + 4 * GRACE_MS)).toEqual({ started: 1 });
+      expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([head]);
+      await expect.poll(async () => (await f.reviewsOf(311, head)).length, { timeout: 10_000 }).toBe(1);
+    });
+
+    it("is one whose push GitHub's newest lines for the branch do not name, with no failure", async () => {
+      const f = await sweptFixture();
+      const unlisted = "d1".repeat(20), listed = "d2".repeat(20);
+      f.pushed.set(unlisted, "unlisted");
+      f.setOpen([pull(312, unlisted), pull(313, listed)]);
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+      expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 0 });
+      expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([listed]);
+    });
+
+    it("is not told from a new one while its push cannot be read, so that visit leaves it alone", async () => {
+      const f = await sweptFixture();
+      const unread = "e1".repeat(20), readable = "e2".repeat(20);
+      f.pushed.set(unread, "unreadable");
+      f.setOpen([pull(309, unread), pull(310, readable)]);
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      // The visit reports the failed read, and still starts the repository's other head.
+      await expect(f.sweep(t0 + GRACE_MS)).rejects.toThrow("GitHub review sweep had 1 failures");
+      expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([readable]);
+      f.pushed.delete(unread);
+      expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 1 });
+      expect((await f.sweepLines()).map(row => row.payload.headSha).sort()).toEqual([unread, readable]);
+    });
+  });
+
   it("does nothing for a head that is already assessed", async () => {
     // A review of PR 418 assessed through the reviewer's own tools.
     const f = await reviews.toolReplyFixture("github:paperclipai/paperclip:418", true);
@@ -503,6 +673,9 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       if (url.includes("/pulls/418/comments?")) return Response.json([]);
       return undefined;
     });
+    const { reviewsOf, checkActionsOf, sweepLines, sweep } = helpers(f);
+    expect(await sweep(Date.now())).toEqual({ started: 0 });
+    github.listReads.length = 0;
     github.setOpen([pull(418, head)]);
     const reviewer = githubChatReviewService(db, f.providerFetch);
     await reviewer.execute(f.session, "begin_review", { reviewedCommit: head });
@@ -514,7 +687,6 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.run.id));
     await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() })
       .where(eq(agentWakeupRequests.companyId, f.companyId));
-    const { reviewsOf, checkActionsOf, sweepLines, sweep } = helpers(f);
     const before = { reviews: (await reviewsOf(418, head)).length, checks: (await checkActionsOf(head)).length };
     expect(before.reviews).toBe(1);
     const t0 = Date.now();
@@ -526,7 +698,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   });
 
   it("starts at most ten reviews per endpoint in any five minutes of database time, over two servers sharing the database", async () => {
-    const f = await fixture();
+    const f = await sweptFixture();
     // A second server: its own chat service on the same database.
     const other = h.createService(new FakeChatSdkRuntime(), f.providerFetch).service;
     const heads = Array.from({ length: 12 }, (_, i) => (i + 10).toString(16).repeat(40).slice(0, 40));
@@ -556,7 +728,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   }, 120_000);
 
   it("reaches an eligible pull request behind a thousand refused ones, over bounded ticks", async () => {
-    const f = await fixture();
+    const f = await sweptFixture();
     const head = "9".repeat(40);
     const drafts = Array.from({ length: 1000 }, (_, i) => pull(2000 + i, (i + 1).toString(16).padStart(40, "a"), { draft: true }));
     // GitHub lists the newest first: the eligible pull request is at position 1,001, on page 11.
@@ -579,7 +751,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       ["a draft, with draft reviews off", {}, { draft: true }],
       ["an excluded label", { excludedLabels: ["wip"] }, { labels: [{ name: "wip" }] }],
     ])("does nothing for %s", async (_name, defaults, overrides) => {
-      const f = await fixture(defaults);
+      const f = await sweptFixture(defaults);
       const head = "f".repeat(40);
       f.setOpen([pull(84, head, overrides)]);
       const deliveries = await f.deliveries();
