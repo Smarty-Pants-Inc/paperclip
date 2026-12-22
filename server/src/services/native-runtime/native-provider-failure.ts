@@ -1,4 +1,5 @@
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { deriveCommentId } from "../../modules/run-dispatch/domain/wake-context.js";
 import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure } from "@paperclipai/shared";
 
 /** The runner driver's provider code for a model Google refused for the connection. */
@@ -10,6 +11,30 @@ export const PROVIDER_POLICY_REFUSAL = "provider_policy_refusal";
 export function isPiPolicyRefusal(failure: ProviderFailure | null | undefined): boolean {
   return failure?.provider === "pi_rpc" && failure.phase === "turn" && failure.providerCode === PROVIDER_POLICY_REFUSAL &&
     failure.category === "invalid_request" && failure.retryability === "requires_action";
+}
+
+/** OpenAI's own sentence for a request it stopped. The Pi driver types a refusal by the same words. */
+const OPENAI_FLAG = /^\s*(?:Error: )?(?:cyber_policy: )?This content was flagged for possible cybersecurity risk\./;
+
+/** OpenAI's flag is often a false alarm that the same model passes on the next try; other refusals repeat. */
+export function isOpenAiFlagRefusal(failure: ProviderFailure | null | undefined): boolean {
+  return isPiPolicyRefusal(failure) && OPENAI_FLAG.test(failure?.message ?? "");
+}
+
+/** A refused turn neither changes a task in one of these states nor starts work on it. */
+export function refusalKeepsStatus(status: string): boolean {
+  return status === "blocked" || status === "backlog" || status === "in_review";
+}
+
+/** The retry of a first flag is the server's own, until a message joins it: then it is that person's or agent's request. */
+export function isOwnFlagRetry(context: Record<string, unknown>): boolean {
+  const retry = context.nativeStatusRetry;
+  return !!retry && typeof retry === "object" && "unlessHeld" in retry && retry.unlessHeld === true && !deriveCommentId(context);
+}
+
+/** A hold can land after the retry was saved, even between claim, checkout and dispatch. */
+export function flagRetryHeld(context: Record<string, unknown>, status: string): boolean {
+  return isOwnFlagRetry(context) && refusalKeepsStatus(status);
 }
 
 // Shared by every provider whose selected model is rejected, so it names no specific connection.

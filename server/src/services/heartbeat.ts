@@ -1,6 +1,7 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
+import { isOwnFlagRetry, refusalKeepsStatus } from "./native-runtime/native-provider-failure.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
@@ -2817,6 +2818,7 @@ export function heartbeatService(
         && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
           issueId, agentId: agent.id, context });
       const automaticCrash = automaticCrashResume(context);
+      const unstartedFlagRetry = run.resultJson?.firstTurnDispatchCommitted !== true && isOwnFlagRetry(context);
       const saved = savedDecision(run);
       const dependency = saved?.kind === "dependency" ? saved : null;
       const savedCheckout = saved && (dependency || (!dependencyResponse && saved.kind === "answer") ||
@@ -2960,7 +2962,8 @@ export function heartbeatService(
             checkedOutIssue = await timePreparation("issue_checkout", () => issuesSvc.checkout(
               issueId,
               agent.id,
-              harnessCheckoutStatuses(context),
+              unstartedFlagRetry ? harnessCheckoutStatuses(context).filter(status => !refusalKeepsStatus(status))
+                : harnessCheckoutStatuses(context),
               run.id,
               { companyId: agent.companyId },
             ));
@@ -2972,6 +2975,14 @@ export function heartbeatService(
           issueContext = checkedOutIssue
             ? mergeCheckedOutIssueIntoExecutionContext(issueContext, checkedOutIssue)
             : await timePreparation("issue_context", () => getIssueExecutionContext(agent.companyId, issueId));
+        }
+      }
+      if (issueId && unstartedFlagRetry && context[PAPERCLIP_HARNESS_CHECKOUT_KEY] !== true) {
+        // The task was put on hold between the claim and the checkout: end the retry before it starts work.
+        const staleness = await runDispatch.cancelStaleQueuedRun({ runId: run.id, companyId: run.companyId, expectedStatus: "running" });
+        if (staleness.outcome === "cancelled") {
+          applyRunDispatchPostCommitEffects(staleness.postCommitEffects);
+          return;
         }
       }
       if (
@@ -3896,7 +3907,8 @@ export function heartbeatService(
           }
           return { dispatched: false };
         }
-        const enforceContinuationOwnership = Boolean(issueId && (saved || automaticCrash || removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
+        const enforceContinuationOwnership = Boolean(issueId && (saved || automaticCrash || removal || unstartedFlagRetry ||
+          isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
             "native_resume_refused_continuation", "pi_tool_call_limit_reached"].includes(run.scheduledRetryReason ?? "")
