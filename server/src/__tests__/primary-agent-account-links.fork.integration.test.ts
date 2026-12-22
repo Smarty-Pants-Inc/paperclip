@@ -994,6 +994,26 @@ type Answer = { status: number; body: any };
     expect(await states(p)).toEqual([["open"], ["open"]]);
   }, 120_000);
 
+  it("a half that was confirmed once stays when its answer is lost and an admin re-issues it in that moment", async () => {
+    const p = await pair("Reissued meanwhile");
+    const admin = `made-up-admin-${randomUUID()}`;
+    await person(one.db, admin);
+    await one.db.insert(instanceUserRoles).values({ userId: admin, role: "instance_admin" });
+    const token = await claimFor(p);
+    let seen: string | undefined;
+    // Server two has answered the claim with its hello; before its answer is cut off, an admin re-issues the half here.
+    const made = await cutOff(two, "answers", () => linkWithClaim(one, p.one.userId, ids.acorn, bodyFor(p, token)), async () => {
+      if (seen) return;
+      seen = (await storedHalf(one, p.one.userId))?.id;
+      expect((await call(one, "POST", `/api/companies/${ids.acorn}/primary-agent-links/${seen}/reissue`, asSession(admin), {})).status).toBe(200);
+    });
+    expect({ status: made.status, id: made.body?.link?.id }).toEqual({ status: 201, id: seen });
+    expect((await storedHalf(one, p.one.userId)).id).toBe(seen);
+    const again = await linkWithClaim(one, p.one.userId, ids.acorn, bodyFor(p, await claimFor(p)));
+    expect({ status: again.status, created: again.body?.created, id: again.body?.link?.id }).toEqual({ status: 200, created: false, id: seen });
+    expect(await states(p)).toEqual([["open"], ["open"]]);
+  }, 120_000);
+
   it("a Stop pressed while the answer is lost stays, and holds when they link again", async () => {
     const p = await pair("Stopped meanwhile");
     const token = await claimFor(p);

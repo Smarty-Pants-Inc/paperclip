@@ -1307,8 +1307,8 @@ export function primaryAgentLinkService(db: Db) {
           const tx = rawTx as unknown as Db;
           const [half] = await tx.select().from(primaryAgentLinks).where(halfIn(companyId, near.id)).for("update");
           // Its verified hello is as good as the answer that didn't arrive: both sides are open and may have exchanged
-          // messages. That half is never taken away again.
-          if (!half || half.peerGeneration !== null) return Boolean(half);
+          // messages. That half is never taken away again, also not when a re-issue has cleared its generations since.
+          if (!half || half.peerGeneration !== null || half.confirmCount > 0) return Boolean(half);
           // Without an answer the other half may exist: a stop set meanwhile stays, so that it holds when they link again.
           if (refused || (!half.personStoppedAt && !half.adminStoppedAt)) await tx.delete(primaryAgentLinks).where(halfIn(companyId, near.id));
           return false;
