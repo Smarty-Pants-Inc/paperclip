@@ -16,7 +16,8 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "statusVersion" | "lastStatusDecisionId" |
   "assigneeAgentId" | "executionRunId" | "checkoutRunId">;
 export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusDecisionId"> & {
-  wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
+  wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency" | "continuation";
+  recoveryActionId?: string | null;
   wait?: Record<string, unknown>;
   originalReason?: string | null;
   explicitRetryRunId?: string;
@@ -28,7 +29,16 @@ export function savedDecision(run: Pick<Run, "contextSnapshot" | "wakeupRequestI
   const person = run.contextSnapshot?.savedPersonDecision as SavedDecision | undefined;
   if (person && run.wakeupRequestId && person.wakeId === run.wakeupRequestId) return person;
   const dependency = settledDependencyDecision(run);
-  return dependency ? { ...dependency, kind: "dependency" } : null;
+  if (dependency) return { ...dependency, kind: "dependency" };
+  const continuation = run.contextSnapshot?.freshContinuationDecision as Partial<SavedDecision> | undefined;
+  if (continuation && continuation.kind === "continuation" && run.wakeupRequestId
+      && (continuation.wakeId == null || continuation.wakeId === run.wakeupRequestId)
+      && typeof continuation.sourceRunId === "string"
+      && typeof continuation.status === "string"
+      && typeof continuation.statusVersion === "number") {
+    return { ...continuation, kind: "continuation", wakeId: run.wakeupRequestId } as SavedDecision;
+  }
+  return null;
 }
 
 export async function heldPersonDecision(tx: Db, task: Task, wake: Wake): Promise<SavedDecision | null> {
@@ -78,6 +88,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
   runId?: string, requireExecution = false): Promise<boolean> {
   if (task.assigneeAgentId !== agentId || ["done", "cancelled", "backlog"].includes(task.status) ||
       task.lastStatusDecisionId !== decision.lastStatusDecisionId) return false;
+  if (decision.kind === "continuation" && (task.status === "blocked" || !["todo", "in_progress"].includes(decision.status))) return false;
   const checkedOut = runId && task.checkoutRunId === runId && task.status === "in_progress";
   if (task.status !== (checkedOut ? "in_progress" : decision.status) ||
       task.statusVersion !== (checkedOut ? dependencyCheckoutVersion(decision) : decision.statusVersion) ||
@@ -114,6 +125,20 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     if (!personStopOutcome(run.resultJson)) continue;
     const pressed = parseObject(run.resultJson.personStop).requestedAt;
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
+  }
+  if (decision.kind === "continuation") {
+    if (task.status === "blocked") return false;
+    if (decision.recoveryActionId) {
+      // A board-owned (provider-switch or other) hold on the action that released
+      // this continuation supersedes its status-decision stamp. The stamp alone
+      // must not let the run continue past a hold that now owns the task.
+      const [hold] = await tx.select({ status: issueRecoveryActions.status, ownerType: issueRecoveryActions.ownerType,
+        delivery: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationDelivery'` })
+        .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, task.companyId),
+          sql`${issueRecoveryActions.id}::text = ${decision.recoveryActionId}`)).limit(1);
+      if (hold && (hold.ownerType === "board" || ["active", "escalated"].includes(hold.status) || hold.delivery === "invalidated")) return false;
+    }
+    return true;
   }
   if (decision.kind === "dependency") {
     const { listIssueDependencyReadinessMap } = await import("./issues.js");
@@ -159,7 +184,7 @@ export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checko
  * input from a previous provider attempt on a re-dispatched run. */
 export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
   const decision = savedDecision(run);
-  if (!decision || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
+  if (!decision || decision.kind === "continuation" || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
   // Retain only this run's own checkout transition. A later board edit must
   // not become a fresh grant just because we are returning the wake.
   const [owned] = decision.kind === "dependency" ? await tx.select({ version: issues.statusVersion }).from(issues).where(and(

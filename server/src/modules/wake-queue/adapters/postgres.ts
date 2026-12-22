@@ -878,6 +878,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         companyId: input.deferredAgent.companyId,
         agentId: input.deferredAgent.id,
       });
+      // Bind the promoted run's continuation stamp to this exact wake request.
+      const releaseDecision = parseObject(input.contextSnapshot.freshContinuationDecision);
+      if (releaseDecision.kind === "continuation") {
+        input.contextSnapshot.freshContinuationDecision = { ...releaseDecision, wakeId: input.wakeId };
+      }
       // The promoted question is a new turn, not another retry. Keep the
       // author boundary from its saved quota receipt without inheriting the
       // holder's retry chain or trusting a flag in the incoming context.
