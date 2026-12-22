@@ -4898,6 +4898,9 @@ export function heartbeatService(
           readFailureReportSecrets,
           runId, err, identityRedactor, requiredWorkspaceRestoreEvidence, legacyAdapterEntered, configFreshnessResultMetadata,
           nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
+          nativeRestartRecovery: runOptions.nativeRestartRecovery,
+          nativeLeaseOwner: runOptions.nativeLeaseOwner,
+          nativeResumeClaim: runOptions.nativeResumeClaim,
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
           deferRetirementRetry: finish => { retirementRetry.finish = finish; },
         });
@@ -4995,8 +4998,12 @@ export function heartbeatService(
           suppressImmediateRecovery: true,
         });
       } else if (outerErr instanceof ChatCompletionSupersededError && !nativeDispatchMayHaveStarted()) {
+        // Only the turn's preparation raises this (prepareChatCompletionTurn), before any adapter or provider work.
+        // Without the bootstrap receipt, legacy terminalization would record an unknown outcome and raise a board
+        // recovery hold for a turn the product itself replaced.
         await cancelRunInternal(run.id, outerErr.code, {
           errorCode: outerErr.code,
+          ...(!legacyAdapterEntered ? { resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } } : {}),
           eventMessage: "superseded chat completion turn cancelled before dispatch",
           suppressImmediateRecovery: true,
         });
@@ -5554,6 +5561,13 @@ export function heartbeatService(
   };
   const dispatchAllowed = (canRun: () => boolean) => () => canRun() && readTaskDrain(new Date()) === null;
 
+  // `stateOnly` reads a few small columns, for a caller that only checks whose run it is and its state.
+  function getRunForCaller(runId: string, opts: { stateOnly: true }): ReturnType<typeof getRunCleanupState>;
+  function getRunForCaller(...args: Parameters<typeof getRun>): ReturnType<typeof getRun>;
+  function getRunForCaller(runId: string, opts?: { stateOnly: true } | Parameters<typeof getRun>[1]) {
+    return opts && "stateOnly" in opts ? getRunCleanupState(runId) : getRun(runId, opts);
+  }
+
   return {
     recoverLegacyAccountingReceipt,
     stopInvocationsForAgents,
@@ -5577,7 +5591,7 @@ export function heartbeatService(
     },
     list: listRuns,
 
-    getRun,
+    getRun: getRunForCaller,
 
     decorateActiveRunStatus: decorateHeartbeatRunRuntimeStatus,
     recordRuntimeProgress: recordCurrentHeartbeatRunRuntimeProgress,

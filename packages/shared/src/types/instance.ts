@@ -189,6 +189,12 @@ export interface InstanceExperimentalSettings {
    */
   enableWorktreeRunExecution: boolean;
   /**
+   * Not a flag. The ids of the principals' agents, set by the instance operator
+   * (no product UI). When set, the sidebar lists another person's main agent
+   * only if it is listed; unset (absent or null) keeps every member's main agent.
+   */
+  principalAgentIds?: string[] | null;
+  /**
    * Allow agents to attach sandboxed interactive HTML/JS review and decision
    * surfaces (`request_decision_view`) to task decisions. Agents only receive
    * the decision view tool when enabled.
@@ -247,4 +253,14 @@ export interface InstanceSettings {
   experimental: InstanceExperimentalSettingsWithManaged;
   createdAt: Date;
   updatedAt: Date;
+}
+
+/** Fork: a saved model name that the operator's gateway answers with another model. Display only. */
+export interface ModelAnswerName {
+  /** The saved name without its provider prefix. */
+  saved: string;
+  savedLabel: string;
+  shown: string;
+  /** ISO time from which the other model answers. Runs before it keep their own name. */
+  since: string;
 }

@@ -2,7 +2,7 @@ import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
-import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE } from "./native-provider-failure.js";
+import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
@@ -305,6 +305,7 @@ export function arbitrateNativeStatus(input: {
   executionReviewStageStarts?: boolean;
   /** Re-derived from the committed runner terminal and pinned execution identity. */
   providerModelRejected?: boolean;
+  providerPolicyRefused?: boolean;
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
   toolReceiptLimitStopped?: boolean;
@@ -398,6 +399,20 @@ export function arbitrateNativeStatus(input: {
     reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
     effects: [{ kind: "release_checkout" }],
   };
+  if (input.providerPolicyRefused && input.terminalState === "failed") {
+    // Never repeat the refused prompt, replace an existing block, or take a task out of review.
+    const action = "The provider refused the task's text. Change the text or the model, then start a fresh session.";
+    const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
+      || input.priorIssueStatus === "in_review";
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: preserve ? "preserve" : "blocked",
+      toStatus: preserve ? input.priorIssueStatus : "blocked",
+      reasonCode: PROVIDER_POLICY_REFUSAL,
+      unblockDescriptor: preserve ? null : { owner: "board", action },
+      effects: preserve ? [{ kind: "release_checkout" }] : [{ kind: "bind_blocker", owner: "board", action }],
+    };
+  }
   if (input.providerModelRejected && input.terminalState === "failed" &&
       input.nativeReviewOutcome !== "stale" && input.nativeReviewOutcome !== "resolved") {
     if (input.nativeReviewOutcome === "pending") {

@@ -1,5 +1,6 @@
-import { usesLiveApps } from "../native-runtime/app-tool-contract.js";
-import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
+import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
+import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -244,6 +245,7 @@ export interface HeartbeatRuntimeSelectionInput {
     /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
     authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<{
       connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
+      connectionAvailability?: ConnectionAvailability;
       skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
     }>;
     isFailedChatRunRetry: boolean;
@@ -297,8 +299,9 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   nativeRunnerInstanceId: string | null;
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
-  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
-  allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+  piLegacyMcpDigest?: string;
+  /** The checkpoint selection's verified change in available connections or notice composition. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
@@ -573,7 +576,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
-  let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
+  let piLegacyMcpDigest: string | undefined;
+  let allowPiConnectionNotice: ReadonlyArray<ConnectionReplay> | undefined;
   let allowPiInstructionRecovery: boolean | undefined;
   let allowPiSkillRecovery: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
@@ -1335,7 +1339,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // native context's digest differs from this run's, the authorizations it needs are read for the source this run selected.
       const authorized = await authorizationsForSelectedSource(input.session, previousNativeRun, nativeRuntimeContext.aggregateDigest);
       const replayed = authorized.skillVersionsReplayed;
-      const noticeReplayed = authorized.connectionNoticeReplayed;
+      const noticeReplayed = authorized.connectionAvailability
+        ? [{ availability: authorized.connectionAvailability }] : authorized.connectionNoticeReplayed;
       const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
       // The same authority for an instructions edit. The saved conversation holds the
@@ -1361,8 +1366,17 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // A legacy retry can still name the prior session after preparation reset it.
       // That id cannot authorize a combined prompt refresh, whatever caused the reset.
       const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;
+      // Fork: bind the comparison to the selected checkpoint, not today's grants.
+      // Pi refreshes declarations on resume; the gateway checks access on each call.
+      const savedExecution = parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput) as unknown as NativeExecutionInput;
+      if (toolRefreshOnResume && !vetoPiPromptComposition && taskResumeSessionId && taskResumeSessionId === requestedNativeSessionId &&
+          nativeRuntimeResolution.profile.backend === "pi_rpc" && liveAppContext(nativeRuntimeContext) &&
+          "runtimeContext" in savedExecution && ASSIGNED_TOOL_PROMPT_REVISIONS.has(savedExecution.runtimeContext?.prompt?.revision) &&
+          savedExecution.runtimeContext.mcp?.assignmentSetId?.startsWith("sha256:")) {
+        piLegacyMcpDigest = savedExecution.runtimeContext.mcp.digest;
+      }
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
-        vetoPiPromptComposition,
+        piLegacyMcpDigest, vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiConnectionNotice,
@@ -1394,7 +1408,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
-          vetoPiPromptComposition,
+          piLegacyMcpDigest, vetoPiPromptComposition,
           allowPiSkillVersionChange,
           allowPiInstructionChange,
           allowPiConnectionNotice,
@@ -1412,9 +1426,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       }
       // Fork (pi_rpc): a kept session that takes a changed runtime prompt from this launch (a release) is recorded on the run, once its
       // checkpoint was selected: the run it came from and the two prompt revisions, never the text.
-      const savedExecution = parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput) as unknown as NativeExecutionInput;
+      if (!nativeResumeCheckpoint) piLegacyMcpDigest = undefined;
       if (nativeResumeCheckpoint && previousNativeRun && "runtimeContext" in savedExecution && "runtimeContext" in nativeExecution
-        && piRuntimePromptRefreshMatches(savedExecution, nativeExecution, { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange })) {
+        && piRuntimePromptRefreshMatches(piLiveAppComparison(savedExecution, nativeExecution, { toolRefreshOnResume, piLegacyMcpDigest }),
+          nativeExecution, { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange })) {
         await onAdapterEvent({ eventType: "native.runtime_context_refreshed", stream: "system", level: "info",
           message: "The kept session takes this release's runtime prompt.",
           payload: { priorRunId: previousNativeRun.id, normalizedSessionId: selectedNativeExecution.normalizedSessionId, parts: ["prompt"],
@@ -1769,7 +1784,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, allowPiConnectionNotice,
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, piLegacyMcpDigest, allowPiConnectionNotice,
     allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
 
@@ -1778,11 +1793,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
  * by one function: the heartbeat hands it over whole, so no authorization is dropped by a hand-written copy.
  */
 export function resumeAuthorizationsFor(selection: {
-  allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+  piLegacyMcpDigest?: string;
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
 }) {
   return {
+    piLegacyMcpDigest: selection.piLegacyMcpDigest,
     allowPiConnectionNotice: selection.allowPiConnectionNotice,
     allowPiInstructionChange: selection.allowPiInstructionChange,
     allowPiSkillVersionChange: selection.allowPiSkillVersionChange,
