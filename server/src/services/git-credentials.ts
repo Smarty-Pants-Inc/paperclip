@@ -394,6 +394,18 @@ export function createGitRemoteAuthProvider(
   };
 }
 
+/** A person's own grant serves only while that person is an active member who does more than view. */
+async function grantOwnerMayUseGitHub(db: Db, companyId: string, grant: { kind: string; subjectUserId: string | null }) {
+  if (grant.kind !== "user" || !grant.subjectUserId) return true;
+  const [membership] = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships).where(and(
+    eq(companyMemberships.companyId, companyId),
+    eq(companyMemberships.principalType, "user"),
+    eq(companyMemberships.principalId, grant.subjectUserId),
+    eq(companyMemberships.status, "active"),
+  )).limit(1);
+  return membership !== undefined && membership.role !== "viewer";
+}
+
 export async function resolveManagedGitHubIdentitySelection(
   db: Db,
   companyId: string,
@@ -537,8 +549,15 @@ export async function resolveManagedGitHubIdentitySelection(
   // An App grant holds its private key, not an OAuth token.
   if (context.anyLive) {
     const selectable = dedicated.length > 0 ? [...dedicated, ...shared] : candidates;
-    const grant = selectable.find(grant => grant.status === "active" && grant.credentialSecretRefs.some(ref => ref.configPath
-      === (isGitHubAppConnection(connectionsById.get(grant.connectionId)!) ? "credentials.privateKey" : "oauth.access_token")));
+    let grant: (typeof selectable)[number] | undefined;
+    for (const candidate of selectable) {
+      if (candidate.status !== "active" || !candidate.credentialSecretRefs.some(ref => ref.configPath
+        === (isGitHubAppConnection(connectionsById.get(candidate.connectionId)!) ? "credentials.privateKey" : "oauth.access_token"))) continue;
+      // An operation refuses the grant of a person who has left the company or only views it.
+      if (!await grantOwnerMayUseGitHub(db, companyId, candidate)) continue;
+      grant = candidate;
+      break;
+    }
     return grant
       ? { configured: true, identitySource, grant, connection: connectionsById.get(grant.connectionId)! }
       : { configured: true, identitySource, error: "No managed GitHub identity is available for this run" };
@@ -701,14 +720,8 @@ export async function resolveManagedGitHubCredential(
   if (!selection.grant) return { configured: true, identitySource: selection.identitySource, error: selection.error };
   const acquire = async (selection: Awaited<ReturnType<typeof resolveManagedGitHubIdentitySelection>>) => {
     let grant = selection.grant!;
-    if (grant.kind === "user" && grant.subjectUserId) {
-      const [membership] = await db.select({ id: companyMemberships.id, role: companyMemberships.membershipRole }).from(companyMemberships).where(and(
-        eq(companyMemberships.companyId, companyId),
-        eq(companyMemberships.principalType, "user"),
-        eq(companyMemberships.principalId, grant.subjectUserId),
-        eq(companyMemberships.status, "active"),
-      )).limit(1);
-      if (!membership || membership.role === "viewer") return { configured: true, identitySource: selection.identitySource, error: "The managed GitHub identity owner is not an authorized company member" };
+    if (!await grantOwnerMayUseGitHub(db, companyId, grant)) {
+      return { configured: true, identitySource: selection.identitySource, error: "The managed GitHub identity owner is not an authorized company member" };
     }
     if (selection.connection && isGitHubAppConnection(selection.connection)) {
       const app = await resolveGitHubAppCredential(db, selection.connection, grant);

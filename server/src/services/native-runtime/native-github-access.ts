@@ -253,7 +253,6 @@ export async function createNativeGitHubAccess(input: {
     // Fork: a successor session can take the launchers over; from then on this session stages nothing behind its run.
     const owned = () => launcherOwners.get(launcherDirectory) === launcherOwner;
     const presence = input.target?.kind === "remote" ? input.hasLiveGitHubGrant : undefined;
-    let presenceReadFor: string | undefined;
     // Undefined when there is no answer: nothing starts or ends on a failed read, and it is repeated.
     const readPresence = (binding: Binding) => presence!(binding).catch(() => undefined);
     const currentBroker = () => ({
@@ -271,11 +270,11 @@ export async function createNativeGitHubAccess(input: {
         const owner = { ...binding };
         active = owner;
         if (!presence) return () => { if (active === owner) active = null; };
-        // Fork: subscribe before the read, so no change falls between them. A bridge that this run's own start
-        // just found a grant for needs no second read.
+        // Fork: subscribe, then read. The start's own read came before the subscription, so a change could have
+        // fallen between them unseen, and an idle bridge gets no refused request to find it by.
         unsubscribeAccessChange?.();
         const unsubscribe = unsubscribeAccessChange = input.onGitHubAccessChange?.(owner, () => recheckPresence?.());
-        if (!bridge || presenceReadFor !== binding.runId) recheckPresence?.();
+        recheckPresence?.();
         return () => {
           unsubscribe?.();
           if (active !== owner) return;
@@ -305,12 +304,14 @@ export async function createNativeGitHubAccess(input: {
       idleStaging = stageLaunchers({ url: "", token: "" });
       idleStaging.catch(() => undefined);
       const waited = new AbortController();
+      // Only a clear "no grant" keeps the bridge from starting. Without an answer in time it starts as it always did,
+      // or the run's first command would go without GitHub; the read behind activation withdraws it if there is none.
+      // A steered identity that is not accepted yet (409) is clear: no operation gets a grant until it is.
       grantLive = await Promise.race([
-        readPresence({ ...input.scope, runId: input.scope.runId ?? "" }),
+        presence({ ...input.scope, runId: input.scope.runId ?? "" }).catch((error: { status?: number }) => error?.status === 409 ? false : undefined),
         delay(PRESENCE_START_WAIT_MS, undefined, { signal: waited.signal }).catch(() => undefined),
-      ]) === true;
+      ]) !== false;
       waited.abort();
-      if (grantLive) presenceReadFor = input.scope.runId;
       let wanted = false;
       let running = false;
       const settlePresence = async () => {

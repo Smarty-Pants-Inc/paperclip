@@ -6,7 +6,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { CommandManagedDuplexChannel } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { startAdapterExecutionTargetPaperclipBridge } from "@paperclipai/adapter-utils/execution-target";
 import { beforeAll, afterAll, expect, vi } from "vitest";
@@ -42,11 +42,13 @@ import { githubCredentialsFixture } from "./helpers/github-credentials-fixture.j
 import { createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { accessService } from "../services/access.js";
 import { createNativeGitHubAccess } from "../services/native-runtime/native-github-access.js";
 import { initializeRunIdentity, reconcileSteeredIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
 
+// The one seam: the Runner starts a stand-in for the Codex program, for which the product has no setting. Everything
+// asserted comes from that program's own process, from the launchers or from the sandbox.
 const runnerHooks = vi.hoisted(() => ({
-  execute: null as null | ((input: any, callActual: (input: any) => Promise<any>) => Promise<any>),
   transport: null as null | ((options: any, actual: typeof createRunnerdCodexTransport) => any),
 }));
 vi.mock("../vendor/paperclip-runner/index.js", async (original) => {
@@ -55,14 +57,6 @@ vi.mock("../vendor/paperclip-runner/index.js", async (original) => {
     ...actual,
     createRunnerdCodexTransport: (options: Parameters<typeof actual.createRunnerdCodexTransport>[0]) =>
       runnerHooks.transport ? runnerHooks.transport(options, actual.createRunnerdCodexTransport) : actual.createRunnerdCodexTransport(options),
-  };
-});
-vi.mock("../services/native-runtime/native-session-executor.js", async (original) => {
-  const actual = await original<typeof import("../services/native-runtime/native-session-executor.js")>();
-  return {
-    ...actual,
-    executePaperclipNativeSession: (input: Parameters<typeof actual.executePaperclipNativeSession>[0]) =>
-      runnerHooks.execute ? runnerHooks.execute(input, actual.executePaperclipNativeSession) : actual.executePaperclipNativeSession(input),
   };
 });
 /** GitHub itself, on a local port: it knows installations and mints a token that names the installation asked for.
@@ -229,7 +223,10 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
   type DuplexFixture = { fallbackUnavailable?: boolean };
   /** The run's GitHub access in a sandbox, wired as the executor wires it: the grant is read, never supplied. */
   async function openAccess(db: ReturnType<typeof createDb>, binding: Awaited<ReturnType<typeof seedRun>>,
-    options: { root?: string; launcherKey?: string; duplex?: DuplexFixture } = {}) {
+    options: { root?: string; launcherKey?: string; duplex?: DuplexFixture; beforeActivation?: () => Promise<unknown>;
+      /** Stands before the read of the grant, as a slow or failing database does. */
+      firstRead?: () => Promise<unknown> } = {}) {
+    let reads = 0;
     const root = options.root ?? await mkdtemp(join(tmpdir(), "github-grant-access-"));
     const commands: string[] = [];
     const channels: CommandManagedDuplexChannel[] = [];
@@ -245,7 +242,10 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
     const access = await createNativeGitHubAccess({
       scope: binding, target: target as never, cwd: root, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
       resolveCredentials: request => resolveGitHubOperationCredentials(db, request),
-      hasLiveGitHubGrant: request => runHasLiveGitHubGrant(db, request),
+      hasLiveGitHubGrant: async request => {
+        if (reads++ === 0) await options.firstRead?.();
+        return runHasLiveGitHubGrant(db, request);
+      },
       onGitHubAccessChange: (request, listener) => subscribeGitHubAccessChange(db, request, listener),
       launcherKey: options.launcherKey ?? randomUUID(), onLog: async () => undefined, deferTransportCheck: true,
     }, async input => {
@@ -262,6 +262,7 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
       }
       return bridge;
     });
+    await options.beforeActivation?.();
     const release = access.activate(binding);
     const broker = () => {
       try { return JSON.parse(readFileSync(join(access.env.PAPERCLIP_GITHUB_LAUNCHER_DIR!, "broker.json"), "utf8")) as { url: string; token: string }; }
@@ -274,6 +275,18 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
         command.includes("paperclip-bridge/queue/requests") && command.includes('basename "$file"')).length,
       bridgeStarted: () => commands.some(command => command.includes("paperclip-bridge") && command.includes("ready.json")),
       published: () => waitForCondition("the GitHub broker to be published", () => Boolean(broker().url && broker().token), 20_000),
+      /** The host asks the sandbox for no more requests. */
+      async quiet() {
+        const count = () => commands.filter(command => command.includes("paperclip-bridge/queue/requests")).length;
+        let seen = -1;
+        await waitForCondition("the host to stop polling", async () => {
+          const before = seen;
+          seen = count();
+          if (before === seen) return true;
+          await new Promise(resolve => setTimeout(resolve, 1_500));
+          return false;
+        }, 20_000);
+      },
       withdrawn: () => waitForCondition("the GitHub broker to be withdrawn", () => !broker().url && !broker().token, 20_000),
       async close(closeOptions: { keepRoot?: boolean } = {}) {
         release();
@@ -336,6 +349,8 @@ function probe(outFile) {
     GH_CONFIG_DIR: process.env.GH_CONFIG_DIR ?? null,
     HOME: process.env.HOME ?? null,
     PATH: process.env.PATH ?? '',
+    environment: Object.fromEntries(['OTEL_EXPORTER_OTLP_LOGS_TIMEOUT', 'OTEL_EXPORTER_OTLP_TRACES_TIMEOUT', 'PAPERCLIP_GITHUB_LAUNCHER_DIR']
+      .map(name => [name, process.env[name] ?? null])),
   }));
 }
 function launch() {
@@ -375,9 +390,6 @@ if (config.mode === 'steer') {
     scenario: Scenario;
     root: string;
     transports: ReturnType<typeof createRunnerdCodexTransport>[];
-    observedEnvironment?: Record<string, string>;
-    callerEnvironmentReference?: Record<string, string>;
-    callerEnvironmentSnapshot?: Record<string, string>;
   };
   let activeHarness: RunHarness | undefined;
 
@@ -398,12 +410,7 @@ if (config.mode === 'steer') {
       const [run] = await db.select().from(heartbeatRuns)
         .where(eq(heartbeatRuns.issueId, issueId))
         .limit(1);
-      return {
-        run, root, transports, heartbeat,
-        observedEnvironment: harness.observedEnvironment,
-        callerEnvironmentReference: harness.callerEnvironmentReference,
-        callerEnvironmentSnapshot: harness.callerEnvironmentSnapshot,
-      };
+      return { run };
     } finally {
       for (const bundle of transports.splice(0)) await bundle.transport.close().catch(() => undefined);
       if (activeHarness === harness) activeHarness = undefined;
@@ -411,19 +418,10 @@ if (config.mode === 'steer') {
     }
   }
 
-  runnerHooks.execute = (input, callActual) => {
-    const harness = activeHarness;
-    if (harness && input?.runnerEnvironment && !harness.callerEnvironmentSnapshot) {
-      harness.callerEnvironmentReference = input.runnerEnvironment;
-      harness.callerEnvironmentSnapshot = { ...input.runnerEnvironment };
-    }
-    return callActual(input);
-  };
   runnerHooks.transport = (options, actual) => {
     const harness = activeHarness;
     const runId = options?.prpIdentity?.runId;
     if (!harness || !runId) return actual(options);
-    if (!harness.observedEnvironment) harness.observedEnvironment = { ...(options.environment ?? {}) };
     const runRoot = join(fixture.current.runtimeRoot, `github-grant-${runId}`);
     mkdirSync(runRoot, { recursive: true });
     const report = join(runRoot, "report.json");
@@ -652,7 +650,7 @@ if (config.mode === 'steer') {
     } finally { await db.$client.end({ timeout: 1 }); }
   }, 120_000);
 
-  realProcessIt("setup keeps the caller runnerEnvironment unchanged and the Runner request carries observability and GitHub keys", async () => {
+  realProcessIt("the provider's process gets the GitHub launchers beside the company's observability settings", async () => {
     const db = createDb(fixture.current.temporary.connectionString);
     try {
       const { companyId } = fixture.current;
@@ -673,19 +671,11 @@ if (config.mode === 'steer') {
       const root = await mkdtemp(join(tmpdir(), "github-grant-env-"));
       const outFile = join(root, "probe.json");
       const result = await runHeartbeat(db, issueId, { mode: "probe", outFile, ghArgs: ["api", "repos/example-org/app"] });
-      const caller = result.callerEnvironmentReference!;
-      const snapshot = result.callerEnvironmentSnapshot!;
-      const observed = result.observedEnvironment!;
+      const probe = readProbe(outFile);
       expect(result.run, JSON.stringify(result.run)).toBeTruthy();
-      expect(caller).toBeTruthy();
-      expect(Object.keys(caller).sort()).toEqual(Object.keys(snapshot).sort());
-      expect({ ...caller }).toEqual(snapshot);
-      expect(snapshot.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT).toBeUndefined();
-      expect(snapshot.PAPERCLIP_GITHUB_LAUNCHER_DIR).toBeUndefined();
-      expect(observed.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT).toBe("3000");
-      expect(observed.OTEL_EXPORTER_OTLP_TRACES_TIMEOUT).toBe("3000");
-      expect(observed.PAPERCLIP_GITHUB_LAUNCHER_DIR).toBeTruthy();
-      expect(observed.GH_CONFIG_DIR).toBeTruthy();
+      expect(probe.environment).toEqual({ OTEL_EXPORTER_OTLP_LOGS_TIMEOUT: "3000", OTEL_EXPORTER_OTLP_TRACES_TIMEOUT: "3000",
+        PAPERCLIP_GITHUB_LAUNCHER_DIR: expect.stringMatching(/\S/) });
+      expect(probe.GH_CONFIG_DIR).toBeTruthy();
       await rm(root, { recursive: true, force: true });
     } finally { await db.$client.end({ timeout: 1 }); }
   }, 150_000);
@@ -740,6 +730,73 @@ if (config.mode === 'steer') {
         expect((await run.gh()).stdout).toContain("token=[renewed-token]");
       } finally { await run.close(); }
     } finally { await elsewhere.$client.end({ timeout: 1 }); await db.$client.end({ timeout: 1 }); }
+  }, 150_000);
+
+  for (const [what, firstRead] of [
+    ["takes longer than the start waits for it", () => new Promise(resolve => setTimeout(resolve, 3_000))],
+    ["fails once", async () => { throw new Error("fixture database unavailable"); }],
+  ] as const) {
+    realProcessIt(`the first command of a granted run has GitHub when the first read of the grant ${what}`, async () => {
+      const db = createDb(fixture.current.temporary.connectionString);
+      try {
+        const binding = await seedRun(db);
+        const { connectionId } = await configuredConnection(db);
+        await dedicatedGrant(db, connectionId, "first-command-token");
+        const run = await openAccess(db, binding, { firstRead });
+        try { expect((await run.gh()).stdout).toContain("token=[first-command-token]"); } finally { await run.close(); }
+      } finally { await db.$client.end({ timeout: 1 }); }
+    }, 150_000);
+
+    realProcessIt(`an ungranted run ends its bridge again when the first read of the grant ${what}`, async () => {
+      const db = createDb(fixture.current.temporary.connectionString);
+      try {
+        const run = await openAccess(db, await seedRun(db), { firstRead });
+        try {
+          await run.withdrawn();
+          await run.quiet();
+          expect((await run.gh()).stdout).toContain("token=[]");
+        } finally { await run.close(); }
+      } finally { await db.$client.end({ timeout: 1 }); }
+    }, 150_000);
+  }
+
+  realProcessIt("a grant revoked between the session's start and its run ends the bridge without a request", async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    const elsewhere = createDb(fixture.current.temporary.connectionString);
+    try {
+      const binding = await seedRun(db);
+      const { connectionId } = await configuredConnection(db);
+      const grant = await dedicatedGrant(db, connectionId, "early-token");
+      const run = await openAccess(db, binding, { beforeActivation: () => connections(elsewhere).revokeConnectionGrant(connectionId, grant.id) });
+      try {
+        await run.withdrawn();
+        await run.quiet();
+      } finally { await run.close(); }
+    } finally { await elsewhere.$client.end({ timeout: 1 }); await db.$client.end({ timeout: 1 }); }
+  }, 150_000);
+
+  realProcessIt("a personal grant whose owner becomes a viewer is refused at the next operation and ends the bridge", async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    try {
+      const binding = await seedRun(db, USER_B);
+      const personal = await credentials.grant(binding as never, USER_B);
+      await secretService(db).rotate(personal.secretId, { value: "member-token" });
+      const run = await openAccess(db, binding);
+      const members = and(eq(companyMemberships.companyId, binding.companyId), eq(companyMemberships.principalId, USER_B));
+      try {
+        await run.published();
+        expect((await run.gh()).stdout).toContain("token=[member-token]");
+        const [member] = await db.select().from(companyMemberships).where(members);
+        await accessService(db).updateMember(binding.companyId, member!.id, { membershipRole: "viewer" });
+        expect((await run.gh()).stdout).toContain("token=[]");
+        await run.withdrawn();
+        await run.quiet();
+        expect(await db.select({ status: connectionGrants.status }).from(connectionGrants).where(eq(connectionGrants.id, personal.id))).toEqual([{ status: "active" }]);
+      } finally {
+        await run.close();
+        await db.update(companyMemberships).set({ membershipRole: "member" }).where(members);
+      }
+    } finally { await db.$client.end({ timeout: 1 }); }
   }, 150_000);
 
   realProcessIt("a run whose only grant is a shared GitHub App gets the App's token", async () => {
@@ -821,13 +878,15 @@ if (config.mode === 'steer') {
       try {
         expect((await run.gh()).stdout).toContain("token=[]");
         expect(run.bridgeStarted()).toBe(false);
-        const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+        // The database address may hold a login: it goes through a pipe, and a failure is reported without the child's words.
+        const child = promisify(execFile)(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+          import { text } from "node:stream/consumers";
           import { createDb, toolConnections } from "@paperclipai/db";
           import { eq } from "drizzle-orm";
           const { createDeliveryWorkCoordinator } = await import("./src/services/delivery-work-coordinator.ts");
           const { startCrossProcessWork } = await import("./src/services/cross-process-work.ts");
           const { createAgentGrantStore } = await import("./src/services/tool-access/connections/agent-grant.ts");
-          const { url, companyId, agentId, connectionId, credentialSecretRefs } = JSON.parse(process.argv[1]);
+          const { url, companyId, agentId, connectionId, credentialSecretRefs } = JSON.parse(await text(process.stdin));
           const db = createDb(url);
           const coordinator = createDeliveryWorkCoordinator({ owner: db, crossProcessQueues: true, canRun: () => true, onError: error => { throw error; } });
           const stop = await startCrossProcessWork(db, url);
@@ -835,8 +894,10 @@ if (config.mode === 'steer') {
           const { current } = await createAgentGrantStore(db).upsertConnectAgentGrant({ companyId, connection, subjectAgentId: agentId, credentialSecretRefs });
           console.log("ACTIVATED " + current.id + " by " + process.pid);
           await stop(); await coordinator.stop(); await db.$client.end({ timeout: 1 });
-        `, JSON.stringify({ url, companyId: binding.companyId, agentId: binding.agentId, connectionId, credentialSecretRefs: grant.credentialSecretRefs })],
-        { cwd: resolve(import.meta.dirname, "../.."), env: process.env, timeout: 90_000 });
+        `], { cwd: resolve(import.meta.dirname, "../.."), env: process.env, timeout: 90_000 });
+        child.child.stdin?.on("error", () => undefined);
+        child.child.stdin?.end(JSON.stringify({ url, companyId: binding.companyId, agentId: binding.agentId, connectionId, credentialSecretRefs: grant.credentialSecretRefs }));
+        const { stdout } = await child.catch(() => { throw new Error("The second server process did not activate the grant"); });
         expect(stdout).toContain(`ACTIVATED ${grant.id} by `);
         expect(stdout).not.toContain(`by ${process.pid}`);
         await run.published();
