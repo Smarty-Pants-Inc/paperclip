@@ -125,6 +125,7 @@ import {
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial } from "../lib/agent-permissions.js";
+import { runWithImportRenameAuthority } from "../lib/request-attribution.js";
 import { remoteAgentProfileService } from "./remote-agent-profiles.js";
 
 const EXPORT_READ_CONCURRENCY = 8;
@@ -5631,12 +5632,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         renames.push({ id: current.id, data: { name: entry.plannedName } });
       }
       if (renames.length > 0) {
-        if (options?.interactionTransaction) {
-          // The whole import already is one transaction of the caller: a refusal rolls all of it back.
-          for (const rename of renames) await updateImportedAgent(rename.id, rename.data);
-        } else {
-          await agentsLifecycle().updateConfigurations(renames);
-        }
+        await runWithImportRenameAuthority(async () => {
+          if (options?.interactionTransaction) {
+            // The whole import already is one transaction of the caller: a refusal rolls all of it back.
+            for (const rename of renames) await updateImportedAgent(rename.id, rename.data);
+          } else {
+            await agentsLifecycle().updateConfigurations(renames);
+          }
+        });
       }
       if (include.company && sourceManifest.company && mode === "board_full") {
         const updated = await companies.update(targetCompany.id, {

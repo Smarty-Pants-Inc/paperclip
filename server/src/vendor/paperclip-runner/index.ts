@@ -87,6 +87,8 @@ export type {
 } from "@paperclipai/paperclip-runner";
 export type DurablePrpControlPlane =
   import("@paperclipai/paperclip-runner").DurablePrpControlPlane;
+export type PrpAuthStage = import("@paperclipai/paperclip-runner").PrpAuthStage;
+export type PrpAuthProgress = import("@paperclipai/paperclip-runner").PrpAuthProgress;
 export type PaperclipSemanticDispatcher =
   import("@paperclipai/paperclip-runner").PaperclipSemanticDispatcher;
 
@@ -242,6 +244,7 @@ export const validatePrpStructuredRunResult =
 
 export const NativeFinalizationMissingError = runner.NativeFinalizationMissingError;
 export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailure;
+export const NATIVE_ADOPTED_RUNNER_EXITED_CODE = runner.NATIVE_ADOPTED_RUNNER_EXITED_CODE;
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
 export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
 export const NativeProviderStateIncompatibleError = runner.NativeProviderStateIncompatibleError;
