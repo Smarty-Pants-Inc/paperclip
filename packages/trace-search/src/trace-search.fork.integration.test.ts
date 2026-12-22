@@ -457,8 +457,9 @@ describe("the ingest command, read back from the store", () => {
       }
 
       // The control: the same passages are stored when other values are registered, so it was the values that stopped them.
+      stored.clear();
       expect((await ingest([...clean, ...refused], ["another-made-up-value-entirely"])).code).toBe(0);
-      expect(stored.size).toBe(clean.length + refused.length);
+      expect([...stored.keys()].sort()).toEqual([...clean, ...refused].map(p => p.id).sort());
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
