@@ -327,6 +327,8 @@ function remoteWorkspaceTreeSizeLimit() {
  * clean index entries), because a change in the same clock tick could leave the times unchanged. A later
  * save whose fingerprint matches returns that receipt without reading the files; the server then accepts it
  * only if it names the committed parent snapshot exactly. Any other case runs the full capture.
+ * Older captures left out the log of the Git stashes. A folder that has one gets another fingerprint than it had then,
+ * so a record from such a capture does not match, and every other folder keeps its record.
  */
 const CAPTURE_FINGERPRINT_BOUND_MS = 60_000;
 const CAPTURE_FINGERPRINT = String.raw`const captureCacheDir=root=>path.join(root,'.paperclip-runtime','workspace-capture-cache');
@@ -346,6 +348,7 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     if(Date.now()>until)return false;if(!rel&&name==='.paperclip-runtime')continue;const r=rel?rel+'/'+name:name,abs=path.join(root,r);
     const s=await fs.lstat(abs,{bigint:true});entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
     hash.update([r,s.mode,s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink,s.isSymbolicLink()?await fs.readlink(abs):''].join('\0')+'\n');
+    if(r.endsWith('/logs/refs/stash'))hash.update('stash log saved\n');
     if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
   if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');await fs.writeFile(mark,'');

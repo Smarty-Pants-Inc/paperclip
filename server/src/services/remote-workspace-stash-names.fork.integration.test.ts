@@ -43,13 +43,17 @@ describe("a restored workspace has every Git stash by name", () => {
     const names = (await git(repo, "stash", "list")).split("\n").filter(Boolean);
     return Promise.all(names.map(async name => `${name} = ${await git(repo, "show", `${name.slice(0, name.indexOf(":"))}:notes.txt`)}`));
   };
-  /** Save the workspace, delete it, and restore the save into a new folder. */
-  const saveAndRestore = async () => {
+  const save = async (PATH = process.env.PATH) => {
     const helper = path.join(base, "archive.cjs"), archive = path.join(base, "workspace.pcws");
     await fs.writeFile(helper, remoteWorkspaceArchiveScript());
-    const saved = JSON.parse((await run(process.execPath, [helper, "capture", workspace, archive])).stdout) as { manifestDigest: string };
+    const saved = await run(process.execPath, [helper, "capture", workspace, archive], { env: { ...process.env, PATH } });
+    return { helper, archive, manifestDigest: (JSON.parse(saved.stdout) as { manifestDigest: string }).manifestDigest };
+  };
+  /** Save the workspace, delete it, and restore the save into a new folder. */
+  const saveAndRestore = async () => {
+    const saved = await save();
     await fs.rm(workspace, { recursive: true });
-    await run(process.execPath, [helper, "restore", archive, restored, saved.manifestDigest]);
+    await run(process.execPath, [saved.helper, "restore", saved.archive, restored, saved.manifestDigest]);
   };
 
   it("in the workspace's repository, a nested repository and a linked worktree", async () => {
@@ -96,5 +100,35 @@ describe("a restored workspace has every Git stash by name", () => {
 
     expect(await stashes(restored)).toEqual(["stash@{0}: On main: newest = newest", "stash@{1}: On main: oldest = oldest"]);
     expect(await git(restored, "fsck", "--connectivity-only", "--no-dangling")).toBe("");
+  }, 120_000);
+
+  it("and a repository without a stash keeps a ref below refs/stash", async () => {
+    await repository(workspace);
+    await git(workspace, "update-ref", "--create-reflog", "refs/stash/archive", "HEAD");
+    const head = await git(workspace, "rev-parse", "HEAD");
+
+    await saveAndRestore();
+
+    expect({ stashes: await stashes(restored), archive: await git(restored, "rev-parse", "refs/stash/archive") }).toEqual({ stashes: [], archive: head });
+  }, 120_000);
+
+  it("and a stash that is dropped during the save stops it, so that two worktrees never get different lists", async () => {
+    const outside = path.join(base, "outside");
+    await repository(outside);
+    await stash(outside, "oldest", "dropped", "newest");
+    for (const name of ["one", "two"]) await git(outside, "worktree", "add", "-q", path.join(workspace, name));
+    // The real Git. When the save starts to copy the second worktree, another process has just dropped a stash.
+    const bin = path.join(base, "bin"), real = (await run("sh", ["-c", "command -v git"])).stdout.trim();
+    await fs.mkdir(bin);
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+case " $* " in *" clone "*" ${path.join(workspace, "two")} "*) "${real}" -C "${outside}" stash drop -q "stash@{1}" ;; esac
+exec "${real}" "$@"
+`, { mode: 0o755 });
+
+    await expect(save(`${bin}:${process.env.PATH}`)).rejects.toMatchObject({ stderr: expect.stringMatching(/^remote_workspace_archive_changed: check=git_\w+ key=signature$/) });
+
+    await saveAndRestore();
+    const kept = ["stash@{0}: On main: newest = newest", "stash@{1}: On main: oldest = oldest"];
+    expect({ one: await stashes(path.join(restored, "one")), two: await stashes(path.join(restored, "two")) }).toEqual({ one: kept, two: kept });
   }, 120_000);
 });
