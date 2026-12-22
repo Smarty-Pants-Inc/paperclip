@@ -1218,6 +1218,8 @@ export function headlessChannelsSchemasRoutes(
         }
         if (typeof b.title === "string" && b.title.trim()) {
           updates.title = b.title.trim();
+          // Fork: named by its caller, as in the issue PATCH; its next change is then a replaced title, not a provisional one.
+          updates.titleNeedsGeneration = false;
         }
         if (b.description !== undefined) {
           updates.description =

@@ -457,6 +457,7 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
   // made from the description, which stays: naming the task takes nothing back.
   it.each([
     ["headless PATCH renames it", false], ["board PATCH renames it", false], ["the title tool renames it", false],
+    ["board PATCH renames it (first named through the headless PATCH)", false],
     ["a secret in it is registered and removed", false], ["board PATCH changes the description", false], ["headless PATCH sends the same title", true],
     ["board PATCH sends the same title", true], ["the title tool names a provisional task", true],
     ["board PATCH names a provisional task", true],
@@ -474,13 +475,16 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
         const uid = req.header("x-test-user-id");
         return uid ? { session: { id: `sess-${uid}`, userId: uid }, user: { id: uid, name: uid, email: `${uid}@example.test` } } : null;
       } }));
-    app.use("/api", change.startsWith("headless") ? headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }) : issueRoutes(db, {} as never));
+    const headlessFirst = change.includes("first named");
+    if (headlessFirst || change.startsWith("headless")) app.use("/api", headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }));
+    if (!change.startsWith("headless")) app.use("/api", issueRoutes(db, {} as never));
     app.use(errorHandler);
     const [channel] = await db.insert(channels).values({ companyId, path: "title-room", visibility: "open",
       createdByUserId: alice, createdByAgentId: agentId }).returning();
     await db.update(issues).set({ channelId: channel!.id, scope: "channel", responsibleUserId: alice, title: oldTitle,
-      titleNeedsGeneration: provisional, description: provisional ? `${oldTitle}, and more` : "First text" })
+      titleNeedsGeneration: provisional || headlessFirst, description: provisional ? `${oldTitle}, and more` : "First text" })
       .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (headlessFirst) await request(app).patch(`/api/issues/${issueId}`).set("x-test-user-id", admin).send({ title: oldTitle, labels: {} }).expect(200);
     // Writing the fixture's description counts as a change; the run below is stamped a minute earlier.
     await db.delete(taskContentWithdrawals).where(eq(taskContentWithdrawals.companyId, companyId));
 
