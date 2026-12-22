@@ -171,8 +171,14 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   async function occupySlot() {
     const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
     const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } }).returning();
-    return async () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
-      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, busy!.id)));
+    return async () => {
+      // The HTTP app dispatches even a coalesced wake after its receipt commits.
+      // Keep the slot occupied until that dispatch has finished: only the
+      // fixture heartbeat below has the local provider for the queued turn.
+      await heartbeat.drainActiveRunExecutions();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, busy!.id)));
+    };
   }
 
   async function taskDirectory(issueId: string) {
