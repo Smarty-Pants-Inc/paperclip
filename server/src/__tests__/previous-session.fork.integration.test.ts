@@ -452,11 +452,17 @@ describe("previous session on a fresh native turn", () => {
     const environment = await api("POST", "/companies/" + companyId + "/environments", { name: "Inspection " + companyId, driver: "sandbox", config: { provider: "loopback" } });
     const native = (provider: Provider) => ({ adapterType: "paperclip_runner", defaultEnvironmentId: environment.id,
       adapterConfig: { provider, lifecycleMode: "per_turn", ...(provider === "codex" ? { model: "test-model" } : { model: "example/model", piRpcThinkingLevel: "low" }) } });
-    // There is no live account to enroll. The direct command emits the CLI's session receipt, not a native record.
+    // There is no live account to enroll. The direct command emits the CLI's session receipt, not a native record. Like a
+    // real agent it says that the task is done, with its own key.
     const command = join(root, "legacy");
     await writeFile(command, `#!${process.execPath}
+const { PAPERCLIP_API_URL: url, PAPERCLIP_API_KEY: key, PAPERCLIP_TASK_ID: task, PAPERCLIP_RUN_ID: run } = process.env;
 console.log(JSON.stringify({ role: "meta", type: "session.resume_hint", session_id: require("node:crypto").randomUUID() }));
-console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." }));\n`, { mode: 0o755 });
+fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", body: JSON.stringify({ status: "done" }),
+  headers: { authorization: "Bearer " + key, "content-type": "application/json", "x-paperclip-run-id": run } }).then(response => {
+  if (!response.ok) throw new Error("The task was not updated: " + response.status);
+  console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." }));
+});\n`, { mode: 0o755 });
     const agent = async (name: string) => {
       const id = randomUUID();
       await db.insert(agents).values({ id, companyId, name, role: "engineer", status: "active",
@@ -484,7 +490,6 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       await waitForCondition(`run ${count} ends`, async () => {
         row = await read();
         if (row && ["failed", "cancelled", "timed_out"].includes(row.run.status)) return true;
-        if (row?.run.runtimeMode === "legacy" && row.run.status === "succeeded") return true;
         if (!row || row.next || ["queued", "running", "scheduled_retry"].includes(row.run.status)) return false;
         const { id, status } = row.run;
         if (status === "succeeded" && row.holder === id) return false;
@@ -514,6 +519,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       const first = await ended(issueId, 1);
       expect(first.responsibleUserId).toBe(firstUser.id);
       if (provider === "legacy") {
+        expect((await api<{ status: string }>("GET", "/issues/" + issueId)).status).toBe("done");
         expect(first.nativeSessionId).toBeNull();
         expect(first.sessionIdAfter).toBeTruthy();
       } else {
