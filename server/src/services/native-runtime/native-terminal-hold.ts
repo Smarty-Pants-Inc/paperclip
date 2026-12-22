@@ -170,6 +170,12 @@ export function systemHeldNativeTerminalHoldCondition() {
   )!;
 }
 
+/** Fork: evidence key of a superseded review's hold. Only the proof that its Runner ended clears it, so no timer hands it on. */
+export const AWAITS_REVIEW_STOP_KEY = "awaitsReviewStop";
+export function timedNativeTerminalHoldCondition() {
+  return and(systemHeldNativeTerminalHoldCondition(), sql`not (${issueRecoveryActions.evidence} ? ${sql.raw(`'${AWAITS_REVIEW_STOP_KEY}'`)})`)!;
+}
+
 /** A committed cancellation can just release run resources. It gives the task no new direction. */
 export function runOnlyCancellationCondition(db: Db) {
   return exists(db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
@@ -190,6 +196,6 @@ export function runOnlyCancellationCondition(db: Db) {
 /** When the oldest system-held native terminal hold is due for its board handoff (epoch ms), if any. */
 export async function nextNativeTerminalHoldHandOffAt(db: Db): Promise<number | null> {
   const [row] = await db.select({ at: sql<string | null>`min(${issueRecoveryActions.createdAt})` })
-    .from(issueRecoveryActions).where(systemHeldNativeTerminalHoldCondition());
+    .from(issueRecoveryActions).where(timedNativeTerminalHoldCondition()); // Fork: a superseded review's hold has no timer.
   return row?.at ? new Date(row.at).getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS : null;
 }

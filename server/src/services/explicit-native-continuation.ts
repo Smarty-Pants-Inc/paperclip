@@ -644,6 +644,10 @@ export async function admitExplicitNativeContinuation(input: {
       && canActorRetryConversation(task, actorId)
       && (taskRetry?.sourceRunId === run.id
         || !queuedInterrupt && Boolean(comment && comment.authorUserId === actorId && authorizedAt > stoppedAt));
+    // Fork: the system stopped this review for the newer version that this saved request asks for. Its committed
+    // cancellation is history too; no later step would ever change it, so waiting for one would park the request for good.
+    const supersededReviewTurn = committedCancelledNativeRun
+      && await isSavedGitHubReviewReplacement(db, run, issueId, commentId, savedGitHubConversationId);
     const boundAcceptedInteractionId = readBoundAcceptedInteractionId(run.contextSnapshot);
     const cancelledAcceptedConfirmationRetry = Boolean(
       committedCancelledNativeRun
@@ -672,7 +676,8 @@ export async function admitExplicitNativeContinuation(input: {
     // Only a new user turn may pass this gate; the process/lease stop proofs
     // below remain mandatory and no previous action is automatically replayed.
     const [committedTerminal] = coordinator?.phase === "committed" && coordinator.resultId
-      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry || unrequestedCancelledTurn)
+      && (run.status === "failed" || cancelledConversationTurn || cancelledAcceptedConfirmationRetry || unrequestedCancelledTurn
+        || supersededReviewTurn)
       ? await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
           eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
           eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId),
