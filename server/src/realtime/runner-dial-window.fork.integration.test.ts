@@ -91,7 +91,11 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
       } };
   }
 
-  async function start(edge: Edge, shutOutMs: number) {
+  function alive(pid: number): boolean {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  }
+
+  async function start(edge: Edge, shutOutMs: number, stopAfterMs?: number) {
     const stateDirectory = await mkdtemp(join(scratch, "runner-"));
     const runnerPort = await freePort();
     const address = await sandboxAddress(edge, runnerPort, shutOutMs);
@@ -121,16 +125,28 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
       },
     });
     const startedAt = Date.now();
+    let stopMs: number | null = null, dialsAtStop = 0;
+    const stopped = stopAfterMs === undefined ? Promise.resolve() : (async () => {
+      while (address.dials.length === 0 || Date.now() - address.dials[0]!.at < stopAfterMs) await new Promise(done => setTimeout(done, 25));
+      const from = Date.now();
+      // A Runner that never signed in has no suspend receipt, so its close reports that; the stop still has to end.
+      await transport.close().catch(() => undefined);
+      stopMs = Date.now() - from; dialsAtStop = address.dials.length;
+    })();
     const outcome = await transport.request("thread/start", { cwd: tmpdir() }).then(
       value => ({ thread: (value.thread as { id?: string }).id ?? null, error: null as string | null }),
       (error: unknown) => ({ thread: null, error: String((error as Error).message).split("\n")[0]! }));
     const elapsedMs = Date.now() - startedAt;
+    await stopped;
     const runnerPid = evidence().runnerPid;
+    // After a stop, one whole longest redial step must pass without another dial.
+    if (stopAfterMs !== undefined) await new Promise(done => setTimeout(done, 10_500));
+    const dialsAfterStop = address.dials.length - dialsAtStop, runnerAlive = runnerPid !== null && alive(runnerPid);
     await transport.close().catch(() => undefined);
     await address.close();
     if (runnerPid) try { process.kill(runnerPid, "SIGKILL"); } catch { /* It already exited. */ }
     const first = address.dials[0]?.at ?? startedAt;
-    return { ...outcome, elapsedMs, launches, refusals, dials: address.dials.map(dial => ({ ...dial, at: dial.at - first })) };
+    return { ...outcome, elapsedMs, stopMs, dialsAfterStop, runnerAlive, launches, refusals, dials: address.dials.map(dial => ({ ...dial, at: dial.at - first })) };
   }
 
   it("reaches the same Runner on the first attempt after a 65 s shut-out answered 429, with few dials", async () => {
@@ -160,6 +176,16 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     const waits = o.dials.slice(1).flatMap((dial, index) => o.dials[index]!.outcome === "refused" ? [dial.at - o.dials[index]!.at] : []);
     expect(waits.length).toBeGreaterThanOrEqual(2);
     expect(Math.min(...waits)).toBeGreaterThanOrEqual(7_000);
+  }, 60_000);
+
+  it.each(["rate_limited", "held"] as const)("ends the start when it is stopped inside a shut-out, with no dial and no Runner left (%s)", async edge => {
+    // 9 s in, the loop is inside a long redial step, or inside a dial that the edge holds.
+    const o = await start(edge, SHUT_OUT_MS, 9_000);
+    expect(o.thread).toBeNull();
+    expect(o.error).not.toBeNull();
+    // The transport waits up to 10 s for a suspend receipt, as before; the shut-out must not add to that.
+    expect(o.stopMs!).toBeLessThan(13_000);
+    expect(o).toMatchObject({ launches: 1, dialsAfterStop: 0, runnerAlive: false });
   }, 60_000);
 
   it("still redials fast while the Runner behind an open edge is only starting", async () => {
