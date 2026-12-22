@@ -15,9 +15,16 @@ import { createApp } from "../app.js";
 import { errorHandler } from "../middleware/index.js";
 import { primaryAgentLinkRoutes } from "../routes/primary-agent.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { guardedRemoteHttpFetch } from "../services/remote-http-fetch.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+// The real call out, counted: every statement and every key set this server asks another one for goes through it.
+vi.mock("../services/remote-http-fetch.js", async (original) => {
+  const real = await original<typeof import("../services/remote-http-fetch.js")>();
+  return { ...real, guardedRemoteHttpFetch: vi.fn(real.guardedRemoteHttpFetch) };
+});
 
 const SESSION_HEADER = "x-test-session-user";
 const EXCHANGE = "/api/primary-agent-link-exchange";
@@ -399,10 +406,11 @@ type Answer = { status: number; body: any };
         headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": statement }, body });
       return [res.status, (await res.json() as { code?: string }).code];
     };
+    const callsOut = () => vi.mocked(guardedRemoteHttpFetch).mock.calls.filter(([url]) => String(url).startsWith(`${birch}/`)).length;
     for (const list of [undefined, "", "https://birch.example", "http://birch.example.invalid", "https://birch.example.invalid.evil.example"]) {
       if (list !== undefined) vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", list);
       expect((await tries()).map((res) => [res.status, res.body?.code]), String(list)).toEqual(Array(3).fill([422, "peer_server_not_approved"]));
-      expect(await half()).toBeUndefined();
+      expect([await half(), await calledByBirch(), callsOut()], String(list)).toEqual([undefined, [404, "no_link"], 0]);
     }
     vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "https://cedar.example.invalid, https://BIRCH.example.invalid/");
     try {
@@ -410,10 +418,14 @@ type Answer = { status: number; body: any };
       const made = await half();
       expect(made?.peerCompanyId).toBe(birchCompany);
       expect((await calledByBirch())[1]).not.toBe("no_link");
-      // Taken off the list: not answered, not called, and the half can still be stopped.
+      const mine = async (act: "stop" | "restart") => (await call("POST", `${links(ids.acorn)}/me/${made!.id}/${act}`, asSession(ids.lena), {})).status;
+      const listed = callsOut();
+      expect([listed > 0, await mine("stop"), await mine("restart"), callsOut() > listed]).toEqual([true, 200, 200, true]);
+      // Taken off the list: not answered and not called, neither for its keys nor with a stop or a hello. The half can still be stopped.
       vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "https://cedar.example.invalid");
-      expect(await calledByBirch()).toEqual([404, "no_link"]);
-      expect((await call("POST", `${links(ids.acorn)}/me/${made!.id}/stop`, asSession(ids.lena), {})).status).toBe(200);
+      const before = callsOut();
+      expect([await calledByBirch(), await mine("stop"), await mine("restart"), await mine("stop")]).toEqual([[404, "no_link"], 200, 200, 200]);
+      expect(callsOut() - before).toBe(0);
     } finally {
       await one.db.delete(primaryAgentLinks).where(eq(primaryAgentLinks.peerServer, birch));
       await one.db.delete(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.peerServer, birch));
