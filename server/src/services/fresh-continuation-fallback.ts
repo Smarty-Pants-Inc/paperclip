@@ -308,10 +308,10 @@ export async function restartInputChangesPerson(db: Db, input: {
   const authors = await db.select({ type: issueComments.authorType, agent: issueComments.authorAgentId, person: issueComments.authorUserId })
     .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
       inArray(issueComments.id, comments), isNull(issueComments.deletedAt)));
-  // A peer or system note does not change the person. A missing or deleted
-  // message, or a person we cannot identify, cannot authorize a resume.
+  // Only peers are neutral. A system comment may carry an outside sender's
+  // words; a missing, deleted or unattributed message cannot authorize a resume.
   return authors.length !== comments.length || authors.some(({ type, agent, person }) => {
-    if (type === "agent" || type === "system" || (type === null && agent)) return false;
+    if (type === "agent" || (type === null && agent)) return false;
     return !person || person !== decision.person;
   });
 }

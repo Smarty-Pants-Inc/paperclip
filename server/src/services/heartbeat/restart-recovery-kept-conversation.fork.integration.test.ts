@@ -551,6 +551,48 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     return sent.body.id as string;
   }
 
+  realProcessIt.each(["delivers", "joins queued", "email"])(
+    "an outside message without a linked person starts fresh: %s", async order => {
+    const f = await interrupted({ actor: owner, writer: owner, hold: true });
+    const release = await occupySlot();
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    if (order === "joins queued") await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const before = await runs(f.issueId);
+    expect(before).toHaveLength(order === "joins queued" ? 3 : 2);
+    // Start at the inbound comment write. No external mailbox or sender credentials.
+    const text = "Check the incoming letter once.";
+    const note = await issueService(db).addComment(f.issueId, text, {}, { authorType: "system" });
+    expect(note).toMatchObject({ authorType: "system", authorUserId: null });
+    const email = order === "email";
+    await heartbeat.wakeup(agentId, {
+      source: "automation", triggerDetail: "callback", reason: email ? "email_received" : "issue_commented",
+      requestedByActorType: "system", requestedByActorId: email ? "agentmail" : "external",
+      payload: { issueId: f.issueId, commentId: note.id },
+      contextSnapshot: { issueId: f.issueId, wakeCommentId: note.id, ...(email ? { emailEndpointId: randomUUID() } : {}) },
+      ...(email ? { idempotencyKey: `email:${randomUUID()}`, allowRunCoalescing: false,
+        issueStateGuard: { statuses: ["todo", "in_progress", "blocked", "in_review"], assigneeAgentId: agentId } } : {}),
+    });
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier).toMatchObject({ status: "queued", retryOfRunId: f.runId });
+    if (order === "joins queued") expect(carrier.id).toBe(before.at(-1)!.id);
+    expect(carrier.contextSnapshot?.wakeCommentId).toBe(note.id);
+    await release();
+    await drain();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drain();
+    const delivered = await db.select({ id: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+      sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`));
+    expect(delivered).toEqual([{ id: carrier.id }]);
+    const all = await runs(f.issueId);
+    expect(all).toHaveLength(3);
+    const next = all.at(-1)!;
+    expect(next.status).toBe("succeeded");
+    expect(next.nativeSessionId).not.toBe(f.prior.nativeSessionId);
+    expect((await opens()).slice(1)).toEqual([`thread/start:thread-${next.nativeSessionId}`]);
+  }, 60_000);
+
   realProcessIt("an agent comment joining a recorded restart does not change its person", async () => {
     const f = await interrupted({ actor: owner, writer: owner, hold: true });
     const release = await occupySlot();
