@@ -9,6 +9,7 @@ import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { piCutDecisionPending } from "./native-runtime/native-terminal-hold.js";
 
 type Wake = typeof agentWakeupRequests.$inferSelect;
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId">;
@@ -142,6 +143,9 @@ export async function explicitRetryAt(tx: Db, run: Omit<Run, "wakeupRequestId">,
 }
 
 export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checkout" | "dispatch") {
+  // Fork: an automatic Pi follow-up may have been queued before a person was
+  // asked. This is also called under the lock at launch and first-turn reservation.
+  if (run.contextSnapshot?.piCutDecisionId && await piCutDecisionPending(tx, run.companyId, String(run.contextSnapshot.issueId))) return false;
   const decision = savedDecision(run);
   if (!decision) return true;
   const [task] = await tx.select({ id: issues.id, companyId: issues.companyId, status: issues.status, statusVersion: issues.statusVersion,

@@ -59,7 +59,7 @@ import {
   recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds,
 } from "./fresh-continuation-fallback.js";
-import { continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
+import { blockForProviderCrash, continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
 import { agentRecoveryQueueIsFull } from "./recovery-queue-admission.js";
@@ -80,7 +80,7 @@ export {
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import {
   NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
-  runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition,
+  crashDecisionCurrent, piCutWatchdog, runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition,
 } from "./native-runtime/native-terminal-hold.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
@@ -945,11 +945,11 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
           "cancelled",
         ]),
         isNull(nativeRunFinalizations.leaseOwner),
-        isNull(nativeRunFinalizations.resultId),
-        or(
-          isNull(nativeRunFinalizations.runId),
-          eq(nativeRunFinalizations.phase, "terminal_failure"),
-        ),
+        // Fork: the Pi watchdog owns one new turn, never finalization of the accepted result.
+        or(and(isNull(nativeRunFinalizations.resultId), or(isNull(nativeRunFinalizations.runId),
+          eq(nativeRunFinalizations.phase, "terminal_failure"))),
+          and(piCutWatchdog(), eq(issueRecoveryActions.ownerType, "system"), eq(nativeRunFinalizations.phase, "committed"),
+            sql`${nativeRunFinalizations.decisionId}::text = ${issueRecoveryActions.evidence}->>'piCutDecisionId'`)),
         sql`coalesce(${nativeRunFinalizations.failureDetail}->>'successorRunId', '') = ''`,
         sql`(${heartbeatRuns.runtimeMode} <> 'native' or coalesce(${nativeRunFinalizations.failureCode}, '') <> 'native_provider_terminal_failed'
         or coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> '')`,
@@ -1251,6 +1251,22 @@ export async function settleUnrecoverableExecutions(
         // as a user repair merely because old return-owner metadata is absent.
         const save = readSystemRecovery(action.evidence);
         if (save && (save.state !== "complete" || action.evidence.freshContinuation)) return;
+        // Fork: only the release writer recorded a cut decision. The ordinary fallback
+        // still checks the run, approvals, writer, saved input and shared attempt cap.
+        if (action.evidence.piCutDecisionId && action.cause === NATIVE_TERMINAL_HOLD_CAUSE && action.ownerType === "system" &&
+            coordinator?.phase === "committed" && coordinator.decisionId === action.evidence.piCutDecisionId && !coordinator.leaseOwner) {
+          const current = recoveryStillCurrent(task, run, action) && crashDecisionCurrent(task, action.evidence);
+          const result = current ? await continueFreshInTransaction(tx as unknown as Db, {
+            companyId: task.companyId, runId: run.id, trigger: "recovery_refused", now,
+          }) : null;
+          if (result?.kind === "person_owned" && result.reason === "session_changed") {
+            await blockForProviderCrash(tx as unknown as Db, task, action, run.id, "session_changed", now);
+          } else if (!result || result.kind === "successor_exists" || result.kind === "not_applicable") {
+            await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId: task.companyId, sourceIssueId: task.id,
+              actionId: action.id, status: "cancelled", outcome: "cancelled", resolutionNote: "A newer decision owns the task." });
+          } else await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, result, now);
+          return;
+        }
         // Give durable native recovery its chance; never preempt a resume,
         // replacement, result finalizer, or still-owned execution.
         if (

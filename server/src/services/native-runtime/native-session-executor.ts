@@ -18028,8 +18028,13 @@ async function executePaperclipNativeSessionAttempt(
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
+                // Fork: the cancellation decision preserves the status at *finalization*.
+                // Keep the status version this first turn actually started under, too.
+                const dispatch = { firstTurnDispatchCommitted: true,
+                  ...(task && input.execution.provider.kind === "pi_rpc" && process.env.PAPERCLIP_PI_CUT_CONTINUATION === "on" &&
+                    !run?.resultJson?.firstTurnDispatchCommitted && { piDispatchStatusVersion: task.statusVersion }) };
                 const [reserved] = await tx.update(heartbeatRuns).set({
-                  resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
+                  resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(dispatch)}::jsonb`,
                 }).where(and(
                   eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
                   eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),

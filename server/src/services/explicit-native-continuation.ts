@@ -129,7 +129,8 @@ const isMarked = (value: unknown) => value != null && value !== false;
 /** Whether anyone asked this run to stop: a person's or an agent's cancellation, the operator interrupt, a recorded
  * person's Stop request, an acknowledged native Stop, a person's or a Pause's turn stop, or any mark a requested stop
  * leaves. It uses only helpers that every release branch has, so its code is the same on each. */
-function hasRequestedStopMark(run: Run): boolean {
+// Fork: automatic cut recovery must exclude the same stop marks as explicit continuation.
+export function hasRequestedStopMark(run: Pick<Run, "id" | "companyId" | "nativeIssueId" | "status" | "resultJson" | "contextSnapshot">): boolean {
   const result = run.resultJson, context = run.contextSnapshot;
   const cancellation = readRunCancellation(result);
   return Boolean(cancellation && ["user", "agent"].includes(cancellation.initiator.type))

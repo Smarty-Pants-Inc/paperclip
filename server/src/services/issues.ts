@@ -5962,7 +5962,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.fileHold)) &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && (row.fileHold || row.systemHeld))) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -6144,7 +6144,8 @@ async function readIssueBlockerAttentionBatch(
       for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
     }
     for (const row of recoveryActionRows) {
-      if (row.status === "resolved") continue;
+      // Fork: resolved file holds count only above. A pending Pi cut still owes its turn.
+      if (row.status === "resolved" && !row.systemHeld) continue;
       const coverage = blockerHoldCoverage(row, holdRuns);
       if (coverage === "resumed") continue;
       if (coverage === "covered") coveredByHoldIssueIds.add(row.sourceIssueId);
