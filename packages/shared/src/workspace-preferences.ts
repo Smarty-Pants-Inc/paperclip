@@ -1,11 +1,16 @@
 import { z } from "zod";
 
+export type ReasoningDisplay = "inline" | "folded";
+
 /** Instance-personal presentation preference. Never changes company capabilities. */
 export interface WorkspacePreference {
   userId: string;
   coordinatorWorkspaceEnabled: boolean;
   /** IANA time zone reported by the person's browser, or null when unknown. */
   timeZone: string | null;
+  /** Show reasoning in each agent's chat, by agent id. An agent left out shows it Inline.
+   * Optional: a read saved by an earlier build has none. */
+  reasoningDisplay?: Record<string, ReasoningDisplay>;
   updatedAt: string | null;
 }
 
@@ -27,9 +32,13 @@ export const updateWorkspacePreferenceSchema = z.object({
   timeZone: z.string().trim().min(1).max(WORKSPACE_PREFERENCE_TIME_ZONE_MAX_LENGTH)
     .refine(isValidIanaTimeZone, { message: "Use an IANA time zone such as America/Chicago" })
     .optional(),
+  /** Sets one agent's entry; the other agents' entries stay as saved. With onlyIfUnset, an entry already saved wins. */
+  reasoningDisplay: z.object({
+    agentId: z.string().uuid(), display: z.enum(["inline", "folded"]), onlyIfUnset: z.literal(true).optional(),
+  }).strict().optional(),
 }).strict().refine(
-  value => value.coordinatorWorkspaceEnabled !== undefined || value.timeZone !== undefined,
-  { message: "Provide coordinatorWorkspaceEnabled or timeZone" },
+  value => value.coordinatorWorkspaceEnabled !== undefined || value.timeZone !== undefined || value.reasoningDisplay !== undefined,
+  { message: "Provide coordinatorWorkspaceEnabled, timeZone or reasoningDisplay" },
 );
 
 export type UpdateWorkspacePreference = z.infer<typeof updateWorkspacePreferenceSchema>;
