@@ -54,7 +54,9 @@ import { replacedConversationIn, sessionReplacedConversation } from "./session-r
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
-  nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+  keepTurnEndNativeHarnessBackup, nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup,
+  readTurnEndNativeHarnessBackup, type StoredNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { noteNativeHarnessBackupChange } from "../native-harness-backup-expiration-notifications.js";
 import { restoreNativeProviderArtifacts, retainNativeProviderArtifacts, retainExistingNativeProviderArtifacts,
   retainReadyNativeProviderArtifacts, NativeProviderArtifactTransferTimeoutError, nativeProviderArtifactTransferBounds,
   type NativeProviderArtifactReceipt } from "./native-provider-artifacts.js";
@@ -277,7 +279,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { cp, lstat, readFile, readdir, readlink, stat, symlink } from "node:fs/promises";
+import { cp, lstat, readFile, readdir, readlink, rm, stat, symlink } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -511,7 +513,9 @@ import { createNativeHarnessBackupStamp, readNativeHarnessBackupStamp, verifyNat
 import { readNativeRunWakeRequestedAtMs } from "./native-run-wake-anchor.js";
 import { noteNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
-import { applyWarmSnapshotMode, tryWarmHandoverCapture } from "./warm-handover-capture.js";
+import { applyWarmSnapshotMode, localTreeChecksum, sandboxTreeChecksum, tryWarmHandoverCapture } from "./warm-handover-capture.js";
+import { compareCloseJournal, compareSampledClose, isLineageRecord, keepTurnEndBackupSince, RUNNER_JOURNAL_EXCLUDE,
+  countKeptClose, sampleIsDue, storeStillHolds, TURN_END_ONLY, type TurnEndBackup } from "./native-turn-end-backup.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
@@ -1434,6 +1438,8 @@ type WarmNativeSession = {
   preparationClose?: WarmPreparationClose;
   /** Only the hand-over close waiting for this transfer may consume its unpublished directory. */
   handoverCapture?: { runId: string; ownerToken: symbol; epoch: SessionAuthorityEpoch; staging?: { root: string; publishMode?: number } };
+  /** What this owner's last turn stored, for its close to keep (native-turn-end-backup.ts). Set only while that is switched on. */
+  turnEndBackup?: TurnEndBackup;
   warmAttachState?: WarmAttachReusableState;
   pluginTaskId?: string;
   /** The sandbox that holds this owner's Runner, when it runs in one. */
@@ -8488,8 +8494,10 @@ export async function verifyRecoverableWarmNativeCheckpoint(input: {
  */
 export async function stageWarmCustodyBackup(input: NativeHarnessBackupManifestInput & {
   captureRoot: string; providerArtifacts?: NativeHarnessBackupManifest["providerArtifacts"];
+  /** Leave out the lineage records of the live Runner's children. The Runner drops them when it closes. */
+  asClosed?: boolean;
 }): Promise<NativeHarnessBackupManifest> {
-  const { captureRoot, providerArtifacts, ...manifestInput } = input;
+  const { captureRoot, providerArtifacts, asClosed, ...manifestInput } = input;
   const runner = record(JSON.parse(readBoundedNativeFile(resolve(captureRoot, "runner", "runner-state.json"),
     NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
   const provider = record(JSON.parse(readBoundedNativeFile(resolve(captureRoot, "runner", runnerProviderStateFilename(input.execution)),
@@ -8498,6 +8506,8 @@ export async function stageWarmCustodyBackup(input: NativeHarnessBackupManifestI
   rmSync(input.backupRoot, { recursive: true, force: true });
   await cp(captureRoot, input.backupRoot, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
   rmSync(resolve(input.backupRoot, "manifest.json"), { force: true });
+  const lineage = resolve(input.backupRoot, "runner", "process-lineage");
+  if (asClosed && existsSync(lineage)) for (const name of (await readdir(lineage)).filter(isLineageRecord)) await rm(resolve(lineage, name));
   writeFileSync(resolve(input.backupRoot, "runner", "runner-state.json"), JSON.stringify({ ...runner, lifecycle: "suspended" }), { mode: 0o600 });
   const manifest = await buildNativeHarnessBackupManifestStreamed(manifestInput);
   if (providerArtifacts) manifest.providerArtifacts = providerArtifacts;
@@ -26148,7 +26158,7 @@ async function createRunnerdBackendWithinSessionClaim(
       providerSessionIdentity,
       incompleteReason: null,
       ...(accept !== "suspended" ? { runnerBytes, providerBytes }
-        : currentHandoverCapture(sessionScopeId)?.staging ? { runnerBytes } : {}),
+        : currentHandoverCapture(sessionScopeId)?.staging || warmNativeSessions.get(sessionScopeId)?.turnEndBackup ? { runnerBytes } : {}),
     };
   };
 
@@ -26688,7 +26698,18 @@ async function createRunnerdBackendWithinSessionClaim(
         + 'test "$(ls -A -- "$2" | wc -l)" -eq 1 || exit 3; d=${3%/*}; '
         + '{ test -d "$d" && test ! -L "$d" && test -f "$3" && test ! -L "$3"; } || exit 3; sha256sum -- "$3"', "paperclip-runner-rotation-archive-read",
         posix.join(remoteStateDirectory, "runner-state.json"), epochs, archive], bypassSession: true, timeoutMs: 10_000 });
-      if (located.exitCode !== 0 || located.timedOut || located.stdout.trim().split(/\s+/)[0] !== cut.archive) return null;
+      if (located.exitCode !== 0 || located.timedOut) return null;
+      const archived = located.stdout.trim().split(/\s+/)[0]!;
+      if (archived !== cut.archive) {
+        // A close that kept the turn's backup is in the box's journal only. Accept exactly that difference.
+        const read = await remoteCommandRunner.execute({ command: "sh", args: ["-c", 'base64 < "$1"', "paperclip-runner-rotation-archive-journal", archive],
+          bypassSession: true, timeoutMs: 10_000 });
+        const journal = Buffer.from(read.stdout.replace(/\s+/g, ""), "base64");
+        if (read.exitCode !== 0 || read.timedOut || createHash("sha256").update(journal).digest("hex") !== archived
+          || typeof compareCloseJournal(readBoundedNativeFile(resolve(receipt.backupRoot, "runner", "runner-state.json"),
+            NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8"), journal.toString("utf8")) === "string") return null;
+        cut.archive = archived;
+      }
       // Every other saved file, byte for byte, and nothing else: provider state, Pi history and Runner files.
       for (const directory of persistenceProfile.directories) {
         const remoteDirectory = remotePersistencePath(directory);
@@ -27272,6 +27293,56 @@ async function createRunnerdBackendWithinSessionClaim(
       if (incompleteFailure) throw incompleteFailure;
       return false;
     }
+    const keepSince = keepTurnEndBackupSince();
+    if (warm?.custody) delete warmNativeSessions.get(sessionScopeId)?.turnEndBackup;
+    // Fork: nothing changed since the turn's backup: keep it, and store no second one.
+    let sampled: TurnEndBackup | undefined;
+    if (!warm && keepSince && backupOwner && durableStorage) {
+      const backup = warmNativeSessions.get(sessionScopeId)?.turnEndBackup;
+      const leaseId = runCtx.remoteLeaseId ?? remoteTarget?.leaseId;
+      const difference = await measureNativeRunnerSpan(runCtx.trace, "harness_state.backup.keep", async () => {
+        if (settlement !== "settled") return "not_settled";
+        // The turn's proof names the authority that is closing. A relaunched predecessor saves another run's turn.
+        if (!backup || !leaseId || backup.owner !== backupOwner || input.retainedPiTurn || exitedIdlePredecessor) return "no_turn_end_backup";
+        const current = resolve(harnessBackupRoot(root), "current");
+        const manifestBytes = await readFile(resolve(current, "manifest.json"));
+        if (nativeHarnessBackupManifestSha256(manifestBytes) !== backup.stored.manifestSha256) return "local_copy_changed";
+        const journal = compareCloseJournal(await readFile(resolve(current, "runner", "runner-state.json"), "utf8"), checkpointable.runnerBytes ?? "");
+        if (typeof journal === "string") return `journal_${journal}`;
+        const [directory] = persistenceProfile.directories, comparedAt = new Date();
+        const folder = await sandboxTreeChecksum(activeRemoteRunner, remotePersistencePath(directory!)!,
+          [...archiveExcludeArgs(directory!.excludeEntries), RUNNER_JOURNAL_EXCLUDE]);
+        if (folder !== backup.folderSha256) return folder ? "folder_changed" : "folder_unread";
+        const { normalizedSessionId, runnerInstanceId, completedAt } = JSON.parse(manifestBytes.toString("utf8")) as NativeHarnessBackupManifest;
+        const keep = { db: input.db, backup, leaseId, since: keepSince, currentRunId: input.execution.binding.runId,
+          stampFor: (authorizedProviderLeaseId: string) => {
+            if ((sandboxLeaseAcquisition?.providerLeaseId ?? authorizedProviderLeaseId) !== authorizedProviderLeaseId) throw new Error("runner_harness_backup_lease_mismatch");
+            return createNativeHarnessBackupStamp({ manifestPath: resolve(current, "manifest.json"), sessionScopeId, authorizedProviderLeaseId,
+              normalizedSessionId, runnerInstanceId, completedAt });
+          } };
+        const stamp = await readTurnEndNativeHarnessBackup(keep);
+        if (typeof stamp === "string") return stamp;
+        // A later restore on this server uses its own copy as it is. A full save replaces one that is not whole.
+        if (!await verifyNativeHarnessBackupStampAsync(stamp, stamp.authorizedProviderLeaseId, new AbortController().signal, current)) return "local_copy_changed";
+        // A sample stores and reads back a backup of its own. The store is asked only when nothing else stands in the way.
+        if (sampleIsDue(backup.stored.companyId)) { sampled = backup; return "sampled"; }
+        if (!await storeStillHolds(durableStorage, backup.stored)) return "object_unconfirmed";
+        const refused = await keepTurnEndNativeHarnessBackup({ ...keep, journal, comparedAt });
+        if (refused === null) countKeptClose(backup.stored.companyId);
+        return refused;
+      }).catch(error => {
+        logger.warn({ ...boundedErrorFields(error), runId: runCtx.execution.binding.runId }, "could not keep the turn's backup at the close; saving in full");
+        return "error";
+      });
+      logger.info({ companyId: runCtx.execution.binding.companyId, runId: backup?.runId ?? runCtx.execution.binding.runId,
+        backupId: backup?.stored.id ?? null, kept: difference === null, reason: difference }, "Session backup at the close");
+      if (difference === null) {
+        onBackupStored();
+        noteNativeHarnessBackupChange(input.db, { companyId: backup!.stored.companyId, scopeDigest: backup!.stored.scopeDigest });
+        await removeNativeHarnessBackup(resolve(harnessBackupRoot(root), "warm"));
+        return true;
+      }
+    }
     const backupSpanAttributes = {
       provider: runCtx.execution.provider.kind,
       harness: runCtx.execution.session.driverKind,
@@ -27304,6 +27375,8 @@ async function createRunnerdBackendWithinSessionClaim(
               let handedOver = false;
               let lostDownload: Error | undefined;
               let livePrefix: SavedPiTurn["prefix"] | undefined;
+              // The runner folder as it left the sandbox, before Boat's modes are applied to the copy.
+              let folderSha256: string | null = null;
               const captureSettledState = async (attempt = 1) => {
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
@@ -27439,8 +27512,11 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (handover) {
                     handover.staging = { root: pendingRoot, publishMode };
                     handedOver = true;
-                  } else if (publishMode !== undefined) {
-                    await applyWarmSnapshotMode(resolve(pendingRoot, "runner"), publishMode);
+                  } else {
+                    if (warm?.custody && keepSince && persistenceProfile.directories.every(directory => directory.location === "runner")) {
+                      folderSha256 = await localTreeChecksum(resolve(pendingRoot, "runner"), TURN_END_ONLY).catch(() => null);
+                    }
+                    if (publishMode !== undefined) await applyWarmSnapshotMode(resolve(pendingRoot, "runner"), publishMode);
                   }
                 }
                 return verified.providerSessionIdentity;
@@ -27518,7 +27594,8 @@ async function createRunnerdBackendWithinSessionClaim(
                   custodyRoot = resolve(harnessBackupRoot(root), `.pending-custody-${randomUUID()}`);
                   custodyManifest = await stageWarmCustodyBackup({ captureRoot: pendingRoot, backupRoot: custodyRoot,
                     execution: input.execution, runnerInstanceId: input.runnerInstanceId, providerSessionIdentity,
-                    sourceProviderLeaseId: manifest.sourceProviderLeaseId, completedAt: manifest.completedAt, providerArtifacts });
+                    sourceProviderLeaseId: manifest.sourceProviderLeaseId, completedAt: manifest.completedAt, providerArtifacts,
+                    asClosed: folderSha256 !== null });
                 }
                 // A failed recopy never licenses retiring the last complete conversation. Check the
                 // follow-up's history before either durable or local publication can rotate the save.
@@ -27529,6 +27606,13 @@ async function createRunnerdBackendWithinSessionClaim(
                     throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
                   }
                   await savedPiHistory({ ...saved, root: custodyRoot ?? pendingRoot, signal: new AbortController().signal });
+                }
+                if (sampled) {
+                  const { runId, stored } = sampled;
+                  await compareSampledClose({ db: input.db, companyId: stored.companyId, runId, kept: stored,
+                    keptRoot: resolve(harnessBackupRoot(root), "current"), closedRoot: pendingRoot }).catch(error => {
+                    logger.warn({ ...boundedErrorFields(error), runId }, "could not compare a sampled close with its turn's backup");
+                  });
                 }
                 if (durableStorage && backupOwner) {
                   await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
@@ -27557,8 +27641,9 @@ async function createRunnerdBackendWithinSessionClaim(
                     : null;
                   if (custodyStorage && !custodyOwner) throw new Error("native_harness_storage_owner_missing");
                   if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
+                  let stored: StoredNativeHarnessBackup | undefined;
                   if (custodyStorage && custodyOwner) {
-                    await persistNativeHarnessBackup({ db: input.db, storage: custodyStorage, owner: custodyOwner,
+                    stored = await persistNativeHarnessBackup({ db: input.db, storage: custodyStorage, owner: custodyOwner,
                       scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: savedRoot,
                       transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
                   }
@@ -27572,6 +27657,10 @@ async function createRunnerdBackendWithinSessionClaim(
                         bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true);
                     } : undefined,
                   });
+                  const ended = warmNativeSessions.get(sessionScopeId);
+                  if (stored && custodyOwner && folderSha256 && ended?.ownerToken === captureToken && ended?.runId === warm.runId) {
+                    ended.turnEndBackup = { runId: warm.runId, owner: custodyOwner, stored, folderSha256 };
+                  }
                 }
               } finally {
                 if (!handedOver) await removeNativeHarnessBackup(pendingRoot);
