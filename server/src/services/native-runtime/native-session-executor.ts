@@ -742,6 +742,21 @@ function assertNoStopBeforeProviderSession(runId: string) {
   }
 }
 
+/** Fork: a follow-up that lost its claim while it was still taking over an earlier run's warm session has no session of its own
+ * to detach. Nobody else ends that start: the Runner answers its new controller, so this one goes on calling it for the whole
+ * reconnect grace. The scope is reserved for this run, so the warm session in it is its alone. Leave it as at a restart: the
+ * Runner stays, and the start fails here at once. */
+async function leaveWarmSessionOfLostStart(runId: string): Promise<boolean> {
+  const scope = [...executingRunnerdSessionScopes].find(([, owner]) => owner === runId)?.[0];
+  const entry = scope === undefined ? undefined : warmNativeSessions.get(scope);
+  if (scope === undefined || !entry?.session.detachControllerForRestart) return false;
+  if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+  try { await detachReleasedWarmNativeSession(entry); }
+  catch (error) { logger.warn({ ...boundedErrorFields(error), runId, ownerRunId: entry.runId }, "could not leave the warm session of a start that lost its run"); }
+  finally { forgetWarmNativeSession(scope, entry); }
+  return true;
+}
+
 export async function detachNativeSessionsForRestart(
   runIds: readonly string[],
   leaseOwner?: string,
@@ -791,6 +806,11 @@ export async function detachNativeSessionsForRestart(
       }
       if (startup) startup.restartAdmissionPending = true;
       try {
+        // Fork: and does not wait for that start: the start waits for this loss to be settled before it ends.
+        if (startup && options.ownerLost && await leaveWarmSessionOfLostStart(runId)) {
+          inactiveRunIds.push(runId);
+          continue;
+        }
         active = await waitForNativeSessionStartup(runId, undefined, Math.max(0, restartDeadline - Date.now())) ?? undefined;
       } catch (error) {
         if (!(error instanceof Error) || error.message !== "native_restart_startup_not_ready") throw error;

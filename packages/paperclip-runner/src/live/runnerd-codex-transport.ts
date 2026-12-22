@@ -5560,6 +5560,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           quiesceForWarmAttach: true,
         },
         deadline,
+        // Fork: nothing of this attachment has been sent yet. A detached controller gets no answer any more.
+        "detach",
       ),
       onBlocked: (blockers) => this.#diagnostic(`warm attachment awaiting quiescence: ${JSON.stringify(blockers)}`),
     });
@@ -5573,6 +5575,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const exitProbe = { nextAdoptedProbeAt: Date.now() + 250 };
     while (Date.now() < deadline) {
       this.#throwIfFailed();
+      // Fork: the Runner belongs to the next controller; it does not come back to this one.
+      if (this.#controllerDetachedForRestart) throw new Error("runnerd transport closed while waiting for the warm Runner");
       const connectionCount = core.activeRunnerConnectionCount();
       if (connectionCount === 1) {
         if (reportedReconnectWait) {
@@ -9488,7 +9492,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     type: string,
     payload: Record<string, unknown>,
     deadline?: number,
-    abortOnClose = false,
+    abortOnClose: boolean | "detach" = false,
   ): Promise<Record<string, unknown>> {
     this.#freshRecoveryThreadRead = null;
     this.#freshRunAttachSnapshot = null;
