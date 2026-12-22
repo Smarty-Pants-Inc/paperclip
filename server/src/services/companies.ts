@@ -40,6 +40,7 @@ import {
 import { environmentService } from "./environments.js";
 import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { builtInAgentService } from "./built-in-agents.js";
+import { linkCutoffActorId } from "./primary-agent-link-storage.js";
 import { announcePrimaryAgentLinksAfterSwitch, onPrimaryAgentLinkSwitchChanged } from "./primary-agent-links.js";
 import type { Company } from "@paperclipai/shared";
 
@@ -349,12 +350,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .update(companies)
           .set({ primaryAgentsCrossCompanyEnabled: enabled, updatedAt: new Date() })
           .where(eq(companies.id, id));
-        // Links between a person's primary agents change with the setting, in this transaction: their stop
-        // history advances, their waiting work stops, and the change is in their audit.
-        await onPrimaryAgentLinkSwitchChanged(tx as unknown as Db, id, {
-          kind: "company_setting", on: enabled, actor: { actorType: "user", actorId: actorUserId },
-        });
-        const { publication } = await persistActivity(tx as unknown as Db, {
+        const { activity, publication } = await persistActivity(tx as unknown as Db, {
           companyId: id,
           actorType: "user",
           actorId: actorUserId,
@@ -362,6 +358,11 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           entityType: "company",
           entityId: id,
           details: { from: locked.enabled, to: enabled },
+        });
+        // Keep the full actor on the activity. A long id must not roll back Off or its link audit.
+        await onPrimaryAgentLinkSwitchChanged(tx as unknown as Db, id, {
+          kind: "company_setting", on: enabled,
+          actor: { actorType: "user", actorId: enabled ? actorUserId : linkCutoffActorId(actorUserId, activity.id) },
         });
         return { publication };
       });

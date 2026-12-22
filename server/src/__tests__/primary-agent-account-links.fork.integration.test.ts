@@ -1059,6 +1059,53 @@ type Answer = { status: number; body: any };
     }
   }, 120_000);
 
+  /** Takes slots of a company with stopped halves, as of a company that moved its server. */
+  const fill = (server: Started, companyId: string, n: number) => server.db.$client.unsafe(`
+    insert into primary_agent_links
+      (company_id, user_id, peer_server, peer_company_id, peer_user_id, checked_at, local_issuer, person_stopped_at)
+    select $1, gen_random_uuid()::text, 'https://old.example.test', gen_random_uuid(), gen_random_uuid()::text, now(), $2, now()
+    from generate_series(1, $3::int)`, [companyId, server.base, n]);
+  const emptyAgain = (server: Started, companyId: string) =>
+    server.db.$client.unsafe("delete from primary_agent_links where company_id = $1 and peer_server = 'https://old.example.test'", [companyId]);
+  const halvesIn = async (server: Started, companyId: string) =>
+    (await server.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.companyId, companyId))).length;
+
+  it("storage: a company at its limit takes no link that a person makes, here or over there, and nothing is left behind", async () => {
+    const p = await pair("Late");
+    for (const [full, companyId] of [[one, ids.acorn], [two, ids.bluebird]] as const) {
+      const claim = await claimFor(p);
+      const other = [await halvesIn(one, ids.acorn), await halvesIn(two, ids.bluebird)];
+      await fill(full, companyId, 1024 - await halvesIn(full, companyId));
+      try {
+        const made = await linkWithClaim(one, p.one.userId, ids.acorn, bodyFor(p, claim));
+        expect([made.status, made.body?.code], full.name).toEqual([409, "link_limit"]);
+      } finally {
+        await emptyAgain(full, companyId);
+      }
+      expect([await halvesIn(one, ids.acorn), await halvesIn(two, ids.bluebird)], full.name).toEqual(other);
+    }
+    expect((await linkWithClaim(one, p.one.userId, ids.acorn, bodyFor(p, await claimFor(p)))).status).toBe(201);
+    expect(await states(p)).toEqual([["open"], ["open"]]);
+  }, 120_000);
+
+  it("storage: a person keeps at most 64 claims in a company, and unused ones go a day after they expire", async () => {
+    const local = await localAccount(two, ids.bluebird, "Collector");
+    const mint = (companyId: string) => makeClaim(two, local.userId, ids.bluebird, { peer: { server: one.base, companyId, userId: "someone" } });
+    const first = randomUUID();
+    const answers = [(await mint(first)).status];
+    for (let n = 2; n <= 64; n += 1) answers.push((await mint(randomUUID())).status);
+    expect(new Set(answers)).toEqual(new Set([201]));
+    const over = await mint(randomUUID());
+    expect([over.status, over.body?.code]).toEqual([409, "link_limit"]);
+    expect((await mint(first)).status, "a new code for the same pair takes no slot").toBe(201);
+    const mine = eq(primaryAgentAccountLinks.userId, local.userId);
+    await two.db.update(primaryAgentAccountLinks).set({ claimExpiresAt: new Date(Date.now() - 23 * 60 * 60 * 1000) }).where(mine);
+    expect((await mint(randomUUID())).status).toBe(409);
+    await two.db.update(primaryAgentAccountLinks).set({ claimExpiresAt: new Date(Date.now() - 25 * 60 * 60 * 1000) }).where(mine);
+    expect((await mint(randomUUID())).status).toBe(201);
+    expect(await two.db.select().from(primaryAgentAccountLinks).where(mine)).toHaveLength(1);
+  }, 120_000);
+
   it("a key set past its five minutes is not trusted while it cannot be read, and the sender is told to try again", async () => {
     const peer = await fakePeer();
     const local = await localAccount(two, ids.bluebird, "Keys");

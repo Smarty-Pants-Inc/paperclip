@@ -1147,4 +1147,210 @@ type Answer = { status: number; body: any };
       await peer.close();
     }
   }, 120_000);
+
+  async function storageCompany() {
+    await setGuard(one, ids.admin1, true);
+    await setGuard(two, ids.admin2, true);
+    const id = randomUUID();
+    await one.db.insert(companies).values({ id, name: "Birch", issuePrefix: `BR${id.slice(0, 6).toUpperCase()}` });
+    return id;
+  }
+
+  it("storage: counts stopped halves across addresses and companies, without blocking reads of an existing half", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Member", company, "Birch");
+    const half = await halfOf(one, ids.admin1, company, user.one);
+    const request = { userId: user.one, peer: { server: two.base, companyId: ids.bluebird, userId: user.two }, checkedAt: checked };
+    // Fill the remaining slots with stopped halves, as of a company that moved its server.
+    const fill = (n: number, peer: string | null) => one.db.$client.unsafe(`
+      insert into primary_agent_links
+        (company_id, user_id, peer_server, peer_company_id, peer_user_id, checked_at, local_issuer, person_stopped_at)
+      select $1, gen_random_uuid()::text, 'https://old.example.test', coalesce($2::uuid, gen_random_uuid()),
+        gen_random_uuid()::text, now(), $3, now() from generate_series(1, $4::int)`, [company, peer, one.base, n]);
+    await fill(255, ids.bluebird);
+    const other = randomUUID();
+    await person(one.db, other);
+    await member(one.db, company, other);
+    await primary(one.db, company, other, half.primaryAgentId);
+    const next = { ...request, userId: other, peer: { ...request.peer, userId: randomUUID() } };
+    const peerFull = await make(one, ids.admin1, company, next);
+    await fill(768, null);
+    const full = await make(one, ids.admin1, company, { ...next, peer: { ...next.peer, companyId: randomUUID() } });
+    const again = await make(one, ids.admin1, company, request);
+    const [rows] = await one.db.$client.unsafe("select count(*)::int as n from primary_agent_links where company_id = $1", [company]);
+    expect.soft([peerFull.body.code, full.body.code]).toEqual(["link_limit", "link_limit"]);
+    expect([peerFull.status, full.status, again.status, again.body.link.id, rows?.n]).toEqual([409, 409, 200, half.id, 1024]);
+  }, 120_000);
+
+  async function longAdmin(bytes: number) {
+    const id = randomUUID().padEnd(bytes, "x");
+    await person(one.db, id);
+    await one.db.insert(instanceUserRoles).values({ userId: id, role: "instance_admin" });
+    return id;
+  }
+
+  it("storage: refuses an oversized maker or audit entry without changing a half or leaving a partial audit", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Member", company, "Birch");
+    const half = await halfOf(one, ids.admin1, company, user.one);
+    const admin = async (bytes: number) => asSession(await longAdmin(bytes));
+    const made = await call(one, "POST", links(company), await admin(1025), {
+      userId: user.one, peer: { server: two.base, companyId: randomUUID(), userId: user.two }, checkedAt: checked,
+    });
+    const changed = await call(one, "POST", `${links(company)}/${half.id}/reissue`, await admin(8500), {});
+    const events = (await call(one, "GET", `${links(company)}/audit`, asSession(ids.admin1))).body.events;
+    const rows = (await call(one, "GET", links(company), asSession(ids.admin1))).body.links;
+    expect.soft([made.body.code, changed.body.code]).toEqual(["link_field_too_long", "link_audit_too_large"]);
+    expect([made.status, changed.status, rows.length, rows[0].stopGeneration, events.length])
+      .toEqual([422, 422, 1, half.stopGeneration, 1]);
+  }, 120_000);
+
+  it("storage: two writers contend for the last audit slot, then a person can still stop", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Member", company, "Birch");
+    const half = await halfOf(one, ids.admin1, company, user.one);
+    await one.db.$client.unsafe(`
+      insert into primary_agent_link_audit_events (company_id, link_id, event, actor_type, actor_id)
+      select $1, $2, 'link_reissued', 'user', $3 from generate_series(1, 58)`, [company, half.id, ids.admin1]);
+    const reissue = () => call(one, "POST", `${links(company)}/${half.id}/reissue`, asSession(ids.admin1), {});
+    const results = await Promise.all([reissue(), reissue()]);
+    const stop = await call(one, "POST", `${links(company)}/me/${half.id}/stop`, asSession(user.one), {});
+    const audit = await call(one, "GET", `${links(company)}/audit`, asSession(ids.admin1));
+    expect.soft(results.find((r) => r.status === 429)?.body.code).toBe("link_change_limit");
+    expect([results.map((r) => r.status).sort(), stop.status, stop.body.links[0].state, audit.body.events.length])
+      .toEqual([[200, 429], 200, "stopped", 61]);
+    const restart = await call(one, "POST", `${links(company)}/me/${half.id}/restart`, asSession(user.one), {});
+    expect([restart.status, (await halfOf(one, ids.admin1, company, user.one)).stops.person]).toEqual([200, null]);
+  }, 120_000);
+
+  it("storage: admin and personal changes cannot use up each other's restart allowance", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Member", company, "Birch");
+    const half = await halfOf(one, ids.admin1, company, user.one);
+    const admin = (action: string) => call(one, "POST", `${links(company)}/${half.id}/${action}`, asSession(ids.admin1), {});
+    const self = (action: string) => call(one, "POST", `${links(company)}/me/${half.id}/${action}`, asSession(user.one), {});
+    for (let i = 0; i < 30; i++) {
+      expect((await self("stop")).status).toBe(200);
+      expect.soft((await self("restart")).status).toBe(200);
+    }
+    expect.soft((await admin("reissue")).status).toBe(200);
+    expect((await admin("admin-stop")).status).toBe(200);
+    expect.soft((await admin("admin-restart")).status).toBe(200);
+    expect((await self("stop")).status).toBe(200);
+    const limited = await self("restart");
+    expect([limited.status, limited.body.code]).toEqual([429, "link_change_limit"]);
+    const stopped = await halfOf(one, ids.admin1, company, user.one);
+    expect([stopped.stops.admin, !!stopped.stops.person]).toEqual([null, true]);
+  }, 120_000);
+
+  it("storage: long ids cannot prevent an admin stop or company Off, and both keep full attribution", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Member", company, "Birch");
+    const half = await halfOf(one, ids.admin1, company, user.one);
+    const admin = await longAdmin(1025);
+    const owner = await longAdmin(8500);
+    const stopped = await call(one, "POST", `${links(company)}/${half.id}/admin-stop`, asSession(admin), {});
+    const off = await call(one, "PUT", `/api/companies/${company}/primary-agents-cross-company`, asSession(owner), { enabled: false });
+    expect.soft([stopped.status, stopped.body.code, off.status, off.body.code]).toEqual([200, undefined, 200, undefined]);
+    const saved = await halfOf(one, ids.admin1, company, user.one);
+    expect.soft(saved.stops.admin?.byUserId === admin).toBe(true);
+    expect.soft(saved.blocks).toContain("company_setting_off");
+    const events = (await call(one, "GET", `${links(company)}/audit`, asSession(ids.admin1))).body.events;
+    expect.soft(events.find((e: any) => e.event === "link_stopped")?.actorId === admin).toBe(true);
+    expect.soft(events.find((e: any) => e.event === "company_setting_changed")?.actorId === owner).toBe(true);
+    const [sizes] = await one.db.$client.unsafe(`
+      select octet_length(l.admin_stopped_by_user_id) as admin, max(octet_length(a.actor_id)) as actor
+      from primary_agent_links l join primary_agent_link_audit_events a on a.company_id = l.company_id
+      where l.id = $1 group by l.id`, [half.id]);
+    expect(sizes?.admin).toBeLessThanOrEqual(1024);
+    expect(sizes?.actor).toBeLessThanOrEqual(1024);
+  }, 120_000);
+
+  it("storage: first signing respects a full ring and reclaims only old retired keys", async () => {
+    const rings = [];
+    for (const expired of [0, 1]) {
+      const company = await storageCompany();
+      // Only retired rows: first use must acquire a slot to publish an active key.
+      await one.db.$client.unsafe(`
+        insert into primary_agent_link_signing_keys
+          (company_id, key_id, algorithm, public_jwk, private_key_material, status, status_changed_at)
+        select $1, gen_random_uuid()::text, 'ES256', '{}', '{}', 'retired',
+          now() - case when n <= $2::int then interval '25 hours' else interval '1 hour' end
+        from generate_series(1, 32) as n`, [company, expired]);
+      const userId = randomUUID(), agentId = randomUUID();
+      await person(one.db, userId);
+      await member(one.db, company, userId);
+      await agent(one.db, company, agentId, "Primary");
+      await primary(one.db, company, userId, agentId);
+      const made = await make(one, ids.admin1, company, {
+        userId, peer: { server: two.base, companyId: ids.bluebird, userId: randomUUID() }, checkedAt: checked,
+      });
+      // Sending is best effort after commit: even a full ring must not undo the make.
+      expect(made.status).toBe(201);
+      const [row] = await one.db.$client.unsafe(`
+        select count(*)::int as n, count(*) filter (where status = 'active')::int as active,
+          max(pg_column_size(k)) as bytes from primary_agent_link_signing_keys k where company_id = $1`, [company]);
+      expect(row?.bytes).toBeLessThanOrEqual(4096);
+      rings.push([row?.n, row?.active]);
+    }
+    expect(rings).toEqual([[32, 0], [32, 1]]);
+  }, 120_000);
+
+  it("served OpenAPI lists link limits on the operations that return them", async () => {
+    const spec = await call(one, "GET", "/api/openapi.json", asSession(ids.admin1));
+    expect(spec.status).toBe(200);
+    const company = "/api/companies/{companyId}";
+    const halves = links("{companyId}");
+    const paths = spec.body.paths;
+    const makeHalf = paths[halves].post;
+    const adminRestart = paths[`${halves}/{linkId}/admin-restart`].post;
+    const reissue = paths[`${halves}/{linkId}/reissue`].post;
+    const companySwitch = paths[`${company}/primary-agents-cross-company`].put;
+    const changes = [
+      makeHalf, adminRestart, reissue, companySwitch,
+      paths[`${halves}/me/{linkId}/restart`].post,
+      paths["/api/instance/settings/general"].patch,
+      paths["/api/instance/settings/experimental"].patch,
+    ];
+    const exchange = paths["/api/primary-agent-link-exchange"].post;
+    expect.soft(exchange.responses[429]?.description).toContain("statement_limit");
+    for (const op of changes) {
+      const description = op.responses[429]?.description;
+      expect.soft(description, op.summary).toContain("link_change_limit");
+      expect.soft(description, op.summary).toContain("60");
+      expect.soft(description, op.summary).toContain("each switch");
+    }
+    expect.soft(makeHalf.responses[409]?.description).toContain("link_limit");
+    const adminStop = paths[`${halves}/{linkId}/admin-stop`].post;
+    expect(adminStop.responses[422]).toBeUndefined();
+    for (const op of [makeHalf, reissue]) {
+      expect.soft(op.responses[422]?.description, op.summary).toContain("link_field_too_long");
+    }
+    for (const op of [adminRestart, reissue, companySwitch]) {
+      expect.soft(op.responses[422]?.description, op.summary).toContain("link_audit_too_large");
+    }
+    expect(adminStop.responses[429]).toBeUndefined();
+    expect(paths[`${halves}/me/{linkId}/stop`].post.responses[429]).toBeUndefined();
+    expect(paths[`${company}/workload-identity/rotation`].post.responses[429]).toBeUndefined();
+  });
+
+  it("storage: a company that uses up its own switch's changes does not hold back the server's kill switch or guard", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Sage", company, "Birch");
+    await halfOf(one, ids.admin1, company, user.one);
+    const owner = randomUUID();
+    await person(one.db, owner);
+    await member(one.db, company, owner, "owner");
+    const own = (on: boolean) => call(one, "PUT", `/api/companies/${company}/primary-agents-cross-company`, asSession(owner), { enabled: on });
+    // The owner uses up the company's own switch: 60 changes, the last one back on.
+    const used = new Set<number>();
+    for (let change = 1; change <= 60; change += 1) used.add((await own(change % 2 === 0)).status);
+    // The instance admin cuts contact for the whole server and allows it again, with the kill switch and with the guard.
+    const admin = [await setGeneral(one, ids.admin1, { primaryAgentLinksStopped: true }), await setGeneral(one, ids.admin1, { primaryAgentLinksStopped: false }),
+      await setGuard(one, ids.admin1, false), await setGuard(one, ids.admin1, true)].map((res) => res.status);
+    const off = await own(false);
+    const on = await own(true);
+    expect({ used, admin, off: off.status, on: [on.status, on.body.code] })
+      .toEqual({ used: new Set([200]), admin: [200, 200, 200, 200], off: 200, on: [429, "link_change_limit"] });
+  }, 120_000);
 });

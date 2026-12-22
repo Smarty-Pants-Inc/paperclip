@@ -103,6 +103,7 @@ export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   claimInvalid: "claim_invalid",
   claimExpired: "claim_expired",
   claimReplayed: "claim_replayed",
+  linkLimit: "link_limit",
   stopped: "stopped",
   paused: "paused",
   messageIdConflict: "message_id_conflict",

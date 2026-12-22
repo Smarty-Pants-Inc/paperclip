@@ -76,7 +76,7 @@ passes only public facts: an address, a company id and a user id.
 | `sub` | `primary-agent-link-user:{sender's user id}` |
 | `aud` | `{receiver origin}/api/primary-agent-link-exchange`, exactly |
 | `to_company`, `to_user` | the receiving company and person, which must match the receiver's half |
-| `kind` | `hello`, `stop` or `message`, equal to the body's `kind` |
+| `kind` | `hello` or `stop`, equal to the body's `kind` |
 | `body_sha256` | SHA-256 of the exact request body |
 | `iat`, `nbf`, `exp`, `jti` | `nbf` = `iat`, `exp` at most `iat` + 60 s, a fresh `jti` on every attempt |
 
@@ -88,12 +88,16 @@ normally last about 91 seconds. A switch turned on again during a pass can send
 another `hello` at the same generation. An extra `hello` at capacity gets
 `429 statement_limit`.
 
-A new stop advances the generation. It replaces older keys and any hello at its
+A new stop advances the generation. It covers older keys and any hello at its
 own generation **before** the limit is applied, in the same transaction as the
-stop. The stop key lasts at least until all replaced keys would have expired.
+stop. The stop key lasts at least until all covered keys would have expired.
+At capacity only a covered slot can be reused, without shortening its expiry.
+The receiver tries to remove expired slots at startup. It also removes them
+on the half's next verified statement, only after the last second of allowed
+clock skew.
 Even after re-issue the receiver refuses earlier generations and a hello at the
-stopped generation while that key is live. A repeated id still held gets
-`409 statement_replayed`; superseded statements get `409 stale_generation`.
+stopped generation while that key is live. A repeated id not covered by a stop
+gets `409 statement_replayed`; covered statements get `409 stale_generation`.
 Repeated stops with fresh ids at one unchanged generation still have the limit.
 Restart advances again, so its hello can confirm the link.
 
@@ -215,6 +219,39 @@ sender's key set cannot be read: a set older than five minutes is not trusted un
 it is read again. The sender tries again later, and nothing is marked for re-issue. No company name is ever sent. The person's label for the
 other company comes only from the admin's make call.
 
+## Storage limits
+
+- A company keeps up to 1,024 halves, at most 256 with any one other company
+  across all addresses. A stop or end keeps its slot and history. At capacity,
+  a new half gets `409 link_limit`; an existing one can still be read or remade.
+  A person's own link takes a slot in each company; when the other server's company
+  is full, nothing is left on either. Normalized server origins and the local maker
+  id each have a 1,024-byte limit (`422 link_field_too_long`).
+- A person keeps at most 64 claims in a company (`409 link_limit`). An unused claim
+  goes a day after it expires.
+- All of a company's links share up to 32 signing keys. The last slot is
+  unavailable to a planned rotation. Before adding a key, the server removes
+  only keys retired for more than 24 hours, never an active, next or retiring
+  key. With no slot, key creation fails (`link_key_limit`). A notice that
+  cannot be signed does not roll back the local change. There is no link-key
+  rotation endpoint here; the workload identity route uses a separate key set.
+- Apply the control limit independently to the person's stops and restarts
+  and to admin changes (make, remake, re-issue, stop and restart) plus
+  recorded ends, not once per actor id.
+- The last hour's 60 control changes on a half, and 60 changes of each switch
+  (the company's own, the kill switch and the guard) in a company, count
+  separately. At any of these limits, changes that restore contact or
+  re-issue a link wait (`429 link_change_limit`). Stops, recorded ends and
+  switches cutting contact still work and count. Since clearing a cutoff
+  needs an admitted change, at most one extra personal stop, admin stop and
+  end per half and one extra cutoff per switch can follow: at most 123 rows
+  per half plus 183 per company per hour. What messages record is not counted here.
+- Audit inserts are limited to 8 KiB of UTF-8 (`422 link_audit_too_large`).
+  For an admin stop or company Off, a user id over 1,024 bytes or shaped
+  like an activity reference is stored by reference to the same transaction's
+  company activity. The admin view and audit show the full id. No audit
+  history is truncated or aged out.
+
 ## Logs and audit
 
 The exchange, the admin routes and the person's routes are private in HTTP logs.
@@ -226,11 +263,11 @@ settlement per link and direction. Link activity is the person's own: it is
 hidden from company feeds, and the company event bus carries only an
 invalidation.
 
-The audit holds acts by people and admins on a half (made, remade, stopped,
+The audit holds changes by people and admins on a half (made, remade, stopped,
 restarted, re-issued), the recorded ends, and switch changes. A switch change is
-one company-level row (no half named) for each real change, an owner's or an
-admin's act, never one row per link. A recorded end (`membership_ended`,
-`primary_agent_replaced`) is written when this server first notices it, which can
+one company-level row (no half named) for each real change, never one row
+per link. A recorded end (`membership_ended`, `primary_agent_replaced`) is
+written when this server first notices it, which can
 be during an incoming `hello` or a switch pass: one `link_stopped` audit row and
 one activity row per newly recorded end, never per repeat.
 
@@ -246,5 +283,5 @@ its own, and switch cycles add only the company-level row for each real change. 
 and a refusal with the same reason and generations as the last one change nothing
 on the half and write no audit row. A repeated refusal at a new local generation
 updates its time, generation and count. A late refusal from a previous local
-generation cannot replace newer state. Every write to a half, its audit and its
-replay keys also matches its company.
+generation cannot replace newer state. Writes for a half match its company.
+The best-effort startup sweep removes expired replay slots across all companies by expiry alone.

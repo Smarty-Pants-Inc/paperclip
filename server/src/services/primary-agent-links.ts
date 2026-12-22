@@ -31,6 +31,7 @@ import { conflict, forbidden, HttpError, notFound, unprocessable } from "../erro
 import { logger } from "../middleware/logger.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { admitLinkAudit, boundedLinkField, linkCutoffActorId, linkCutoffActors, requireClaimSlot, requireLinkSlot } from "./primary-agent-link-storage.js";
 import { setPrimaryAgentLinkSettingsAfterCommitHook, setPrimaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 import {
   PrimaryAgentLinkTrustError,
@@ -107,7 +108,10 @@ export type PrimaryAgentLinkAuditInput = {
  * database, so a delivered message never gains a second outcome.
  */
 export async function recordPrimaryAgentLinkAudit(tx: Db, row: PrimaryAgentLinkAuditInput) {
+  await admitLinkAudit(tx, row);
   await tx.insert(primaryAgentLinkAuditEvents).values({
+    // The transaction may have waited for the half. Count from the write, not the transaction start.
+    createdAt: sql`clock_timestamp()`,
     companyId: row.companyId,
     linkId: row.linkId,
     event: row.event,
@@ -336,8 +340,10 @@ function stoppedByOf(link: PrimaryAgentLinkRow, blocks: PrimaryAgentLinkBlock[])
 
 const iso = (value: Date | null | undefined) => value ? value.toISOString() : null;
 
-function adminView(evaluation: PrimaryAgentLinkEvaluation): PrimaryAgentLink {
+async function adminView(db: Db, evaluation: PrimaryAgentLinkEvaluation): Promise<PrimaryAgentLink> {
   const { link, blocks } = evaluation;
+  const admin = link.adminStoppedByUserId;
+  const byUserId = admin ? (await linkCutoffActors(db, link.companyId, [admin]))(admin, link.id) : admin;
   const stoppedBy = stoppedByOf(link, blocks);
   return {
     id: link.id,
@@ -350,7 +356,7 @@ function adminView(evaluation: PrimaryAgentLinkEvaluation): PrimaryAgentLink {
     blocks,
     stops: {
       person: link.personStoppedAt ? { at: link.personStoppedAt.toISOString() } : null,
-      admin: link.adminStoppedAt ? { at: link.adminStoppedAt.toISOString(), byUserId: link.adminStoppedByUserId } : null,
+      admin: link.adminStoppedAt ? { at: link.adminStoppedAt.toISOString(), byUserId } : null,
       ended: link.endedReason && link.endedAt ? { reason: link.endedReason, at: link.endedAt.toISOString() } : null,
     },
     stoppedBy: stoppedBy?.kind ?? null,
@@ -430,11 +436,10 @@ function auditView(row: typeof primaryAgentLinkAuditEvents.$inferSelect): Primar
 
 async function linkActivity(tx: Db, link: PrimaryAgentLinkRow, actor: PrimaryAgentLinkActor, action: string, details?: Record<string, unknown>) {
   // The entity is the half; the activity names nothing about the other company. Company feeds hide it.
-  const { publication } = await persistActivity(tx, {
+  return persistActivity(tx, {
     companyId: link.companyId, actorType: actor.actorType, actorId: actor.actorId, action,
     entityType: "primary_agent_link", entityId: link.id, details: details ?? null,
   });
-  return publication;
 }
 
 function publishAll(publications: Array<ActivityPublication | null | undefined>) {
@@ -824,14 +829,17 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, envelope }) =
       return { answer: { status: 409, json: { error: "This claim token has expired.", code: CODES.claimExpired } } };
     }
     const settings = await readLinkSettings(tx);
-    let primaryAgentId: string;
-    try {
-      primaryAgentId = await assertBindable(tx, current.companyId, current.userId, settings);
-    } catch (error) {
+    const refused = (error: unknown) => {
       if (!(error instanceof HttpError)) throw error;
       const details = error.details && typeof error.details === "object" && !Array.isArray(error.details)
         ? error.details as Record<string, unknown> : {};
       return { answer: { status: error.status, json: { error: error.message, ...details } } };
+    };
+    let primaryAgentId: string;
+    try {
+      primaryAgentId = await assertBindable(tx, current.companyId, current.userId, settings);
+    } catch (error) {
+      return refused(error);
     }
     const [existing] = await tx.select().from(primaryAgentLinks).where(and(
       eq(primaryAgentLinks.companyId, current.companyId),
@@ -878,6 +886,11 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, envelope }) =
     if (!own) {
       return { answer: { status: 422, json: { error: "This server has no public address links may use.", code: CODES.noPublicOrigin } } };
     }
+    try {
+      await requireLinkSlot(tx, current.companyId, current.peerCompanyId);
+    } catch (error) {
+      return refused(error);
+    }
     const [created] = await tx.insert(primaryAgentLinks).values({
       companyId: current.companyId, userId: current.userId, primaryAgentId,
       peerServer: current.peerServer, peerCompanyId: current.peerCompanyId, peerUserId: current.peerUserId,
@@ -889,7 +902,7 @@ registerPrimaryAgentAccountLinkExchangeHandler(async ({ db, claim, envelope }) =
       companyId: current.companyId, linkId: created!.id, event: "link_made", userId: current.userId,
       primaryAgentId, localGeneration: created!.stopGeneration, ...actor,
     });
-    const publication = await linkActivity(tx, created!, actor, "primary_agent_link.made");
+    const { publication } = await linkActivity(tx, created!, actor, "primary_agent_link.made");
     return { created: created!, publication, answer: answerFor(created!, []) };
   });
   if ("created" in outcome && outcome.created) {
@@ -910,6 +923,7 @@ function accountLinkRefusal(answer: PrimaryAgentLinkExchangeAnswer) {
     [CODES.claimInvalid]: "The other server does not know this code. Make a new one there.",
     [CODES.claimExpired]: "This code has expired. Make a new one on the other server.",
     [CODES.claimReplayed]: "This code was already used. Make a new one on the other server.",
+    [CODES.linkLimit]: "The other company has reached its link limit.",
   };
   return new HttpError(answer.status >= 400 && answer.status < 500 ? answer.status : 502, text[code] ?? "The other server refused the account link.", { code });
 }
@@ -928,14 +942,14 @@ async function remakePersonHalf(
     companyId: row.companyId, linkId: row.id, event: "link_remade", userId: row.userId, primaryAgentId: input.primaryAgentId,
     reason: row.endedReason, localGeneration: half!.stopGeneration, ...input.actor,
   });
-  return { half: half!, publication: await linkActivity(tx, half!, input.actor, "primary_agent_link.remade") };
+  return { half: half!, publication: (await linkActivity(tx, half!, input.actor, "primary_agent_link.remade")).publication };
 }
 
 /** Links of a person's primary agents across companies: make, read, stop, restart and re-issue a half. */
 export function primaryAgentLinkService(db: Db) {
   async function view(companyId: string, linkId: string): Promise<PrimaryAgentLink | null> {
     const evaluation = await evaluatePrimaryAgentLink(db, companyId, linkId, { record: false });
-    return evaluation ? adminView(evaluation) : null;
+    return evaluation ? adminView(db, evaluation) : null;
   }
 
   async function lockedHalf(tx: Db, companyId: string, linkId: string, personUserId?: string) {
@@ -955,13 +969,13 @@ export function primaryAgentLinkService(db: Db) {
     if (!peerServer) {
       throw unprocessable("The other server must be an https origin on a public name.", { code: CODES.invalidPeerServer });
     }
-    return peerServer;
+    return boundedLinkField(peerServer);
   }
 
   function ownOriginOrRefuse() {
     const own = primaryAgentLinkOwnOrigin(db);
     if (!own) throw unprocessable("This server has no public address links may use.", { code: CODES.noPublicOrigin });
-    return own;
+    return boundedLinkField(own);
   }
 
   function parseCheckedAt(value: string) {
@@ -979,6 +993,7 @@ export function primaryAgentLinkService(db: Db) {
      * origin. Only its SHA-256 hash and a short expiry are stored; the raw token is returned once.
      */
     async createAccountLinkClaim(companyId: string, actorUserId: string, input: CreateAccountLinkClaim) {
+      boundedLinkField(actorUserId);
       const [company] = await db.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId));
       if (!company) throw notFound("Company not found");
       const peerServer = parsePeerServer(input.peer.server);
@@ -1018,6 +1033,7 @@ export function primaryAgentLinkService(db: Db) {
           }).where(eq(primaryAgentAccountLinks.id, existing.id)).returning();
           return { row: updated! } as const;
         }
+        await requireClaimSlot(tx, companyId, actorUserId, now);
         const [created] = await tx.insert(primaryAgentAccountLinks).values({
           companyId, userId: actorUserId, peerServer, peerCompanyId, peerUserId: input.peer.userId,
           claimTokenHash: tokenHash, claimExpiresAt: expiresAt, createdAt: now, updatedAt: now,
@@ -1042,6 +1058,7 @@ export function primaryAgentLinkService(db: Db) {
      * a hello the person asks the peer for a new claim and links again; the same way opens a half that ended (a replaced primary agent, a membership that came back).
      */
     async linkOwnAccount(companyId: string, actorUserId: string, input: MakeOwnAccountLink): Promise<MakeOwnAccountLinkResult & { link?: PrimaryAgentLink }> {
+      boundedLinkField(actorUserId);
       const own = ownOriginOrRefuse();
       const peerServer = input.peer.server === undefined ? own : parsePeerServer(input.peer.server);
       if (peerServer === own) {
@@ -1080,7 +1097,7 @@ export function primaryAgentLinkService(db: Db) {
           const peerExisting = existing.find((row) => row.companyId === peerCompanyId) ?? null;
           for (const row of [localExisting, peerExisting]) {
             if (row && row.peerUserId !== actorUserId) {
-              throw new PrimaryAgentLinkConflict(adminView(await evaluateRow(tx, row, { record: false, settings })));
+              throw new PrimaryAgentLinkConflict(await adminView(tx, await evaluateRow(tx, row, { record: false, settings })));
             }
           }
           const localEval = localExisting ? await evaluateRow(tx, localExisting, { record: true, settings }) : null;
@@ -1120,6 +1137,7 @@ export function primaryAgentLinkService(db: Db) {
           }): Promise<Half> => {
             const { sideCompanyId, peerSideCompanyId, peerLabel, issuer, primaryAgentId, existing: row, needsWrite } = inputHalf;
             if (!row) {
+              await requireLinkSlot(tx, sideCompanyId, peerSideCompanyId);
               const [inserted] = await tx.insert(primaryAgentLinks).values({
                 companyId: sideCompanyId, userId: actorUserId, primaryAgentId, peerServer,
                 peerCompanyId: peerSideCompanyId, peerUserId: actorUserId, peerCompanyLabel: peerLabel,
@@ -1130,7 +1148,7 @@ export function primaryAgentLinkService(db: Db) {
                 companyId: sideCompanyId, linkId: inserted!.id, event: "link_made", userId: actorUserId,
                 primaryAgentId, localGeneration: inserted!.stopGeneration, ...asUser,
               });
-              publications.push(await linkActivity(tx, inserted!, asUser, "primary_agent_link.made"));
+              publications.push((await linkActivity(tx, inserted!, asUser, "primary_agent_link.made")).publication);
               created = true;
               return { companyId: sideCompanyId, linkId: inserted!.id };
             }
@@ -1152,7 +1170,7 @@ export function primaryAgentLinkService(db: Db) {
               companyId: sideCompanyId, linkId: row.id, event: "link_remade", userId: actorUserId,
               primaryAgentId, reason: previousEndedReason, localGeneration: row.stopGeneration + 1, ...asUser,
             });
-            publications.push(await linkActivity(tx, updated ?? row, asUser, "primary_agent_link.remade"));
+            publications.push((await linkActivity(tx, updated ?? row, asUser, "primary_agent_link.remade")).publication);
             remade = true;
             return { companyId: sideCompanyId, linkId: row.id };
           };
@@ -1203,7 +1221,7 @@ export function primaryAgentLinkService(db: Db) {
         )).for("update");
         if (existing) {
           if (existing.peerUserId !== input.peer.userId) {
-            return { conflict: adminView(await evaluateRow(tx, existing, { record: false, settings })) } as const;
+            return { conflict: await adminView(tx, await evaluateRow(tx, existing, { record: false, settings })) } as const;
           }
           // An ended half stays ended until the other server has accepted the claim: a refusal changes nothing here.
           const evaluation = await evaluateRow(tx, existing, { record: true, settings });
@@ -1218,9 +1236,10 @@ export function primaryAgentLinkService(db: Db) {
           ),
         )).limit(1);
         if (taken) {
-          return { taken: taken.userId === actorUserId ? adminView(await evaluateRow(tx, taken, { record: false, settings })) : null } as const;
+          return { taken: taken.userId === actorUserId ? await adminView(tx, await evaluateRow(tx, taken, { record: false, settings })) : null } as const;
         }
         const currentAgent = await currentPrimaryAgentId(tx, companyId, actorUserId);
+        await requireLinkSlot(tx, companyId, peerCompanyId);
         const [created] = await tx.insert(primaryAgentLinks).values({
           companyId, userId: actorUserId, primaryAgentId: currentAgent, peerServer, peerCompanyId,
           peerUserId: input.peer.userId, peerCompanyLabel: input.peer.companyName?.trim() || null,
@@ -1290,7 +1309,7 @@ export function primaryAgentLinkService(db: Db) {
           companyId, linkId: near.id, event: "link_made", userId: actorUserId, primaryAgentId: locked.primaryAgentId,
           localGeneration: locked.stopGeneration, ...asUser,
         });
-        const publication = await linkActivity(tx, updated ?? locked, asUser, "primary_agent_link.made");
+        const { publication } = await linkActivity(tx, updated ?? locked, asUser, "primary_agent_link.made");
         return { publication, remade: false };
       });
       publishAll([finalize.publication]);
@@ -1334,7 +1353,7 @@ export function primaryAgentLinkService(db: Db) {
         )).for("update");
         if (existing) {
           if (existing.peerUserId !== input.peer.userId) {
-            return { conflict: adminView(await evaluateRow(tx, existing, { record: false, settings })) };
+            return { conflict: await adminView(tx, await evaluateRow(tx, existing, { record: false, settings })) };
           }
           const evaluation = await evaluateRow(tx, existing, { record: true, settings });
           const row = evaluation.link;
@@ -1345,7 +1364,7 @@ export function primaryAgentLinkService(db: Db) {
           const now = new Date();
           const [remade] = await tx.update(primaryAgentLinks).set({
             endedAt: null, endedReason: null, primaryAgentId: current, checkedAt, localIssuer: issuer,
-            peerCompanyLabel: label ?? row.peerCompanyLabel, madeByUserId: madeBy, madeAt: now, peerRefusal: null, peerRefusalAt: null,
+            peerCompanyLabel: label ?? row.peerCompanyLabel, madeByUserId: boundedLinkField(madeBy), madeAt: now, peerRefusal: null, peerRefusalAt: null,
             updatedAt: now,
           }).where(halfIn(row.companyId, row.id)).returning();
           await advanceGenerations(tx, row.companyId, [row.id], "link_remade", { clearConfirmation: true });
@@ -1353,7 +1372,7 @@ export function primaryAgentLinkService(db: Db) {
             companyId, linkId: row.id, event: "link_remade", userId: input.userId, primaryAgentId: current,
             reason: row.endedReason, localGeneration: row.stopGeneration + 1, ...asUser,
           });
-          const publication = await linkActivity(tx, remade!, asUser, "primary_agent_link.remade");
+          const { publication } = await linkActivity(tx, remade!, asUser, "primary_agent_link.remade");
           return { linkId: row.id, created: false, remade: true, publications: [publication] };
         }
         const [taken] = await tx.select().from(primaryAgentLinks).where(and(
@@ -1363,17 +1382,18 @@ export function primaryAgentLinkService(db: Db) {
             and(eq(primaryAgentLinks.peerServer, peerServer), eq(primaryAgentLinks.peerUserId, input.peer.userId)),
           ),
         )).limit(1);
-        if (taken) return { conflict: adminView(await evaluateRow(tx, taken, { record: false, settings })) };
+        if (taken) return { conflict: await adminView(tx, await evaluateRow(tx, taken, { record: false, settings })) };
         const current = await assertBindable(tx, companyId, input.userId, settings);
+        await requireLinkSlot(tx, companyId, peerCompanyId);
         const [created] = await tx.insert(primaryAgentLinks).values({
           companyId, userId: input.userId, primaryAgentId: current, peerServer, peerCompanyId,
-          peerUserId: input.peer.userId, peerCompanyLabel: label, checkedAt, localIssuer: issuer, madeByUserId: madeBy,
+          peerUserId: input.peer.userId, peerCompanyLabel: label, checkedAt, localIssuer: issuer, madeByUserId: boundedLinkField(madeBy),
         }).returning();
         await recordPrimaryAgentLinkAudit(tx, {
           companyId, linkId: created!.id, event: "link_made", userId: input.userId, primaryAgentId: current,
           localGeneration: created!.stopGeneration, ...asUser,
         });
-        const publication = await linkActivity(tx, created!, asUser, "primary_agent_link.made");
+        const { publication } = await linkActivity(tx, created!, asUser, "primary_agent_link.made");
         return { linkId: created!.id, created: true, remade: false, publications: [publication] };
       });
       if ("conflict" in outcome && outcome.conflict) throw new PrimaryAgentLinkConflict(outcome.conflict);
@@ -1394,7 +1414,7 @@ export function primaryAgentLinkService(db: Db) {
       )).orderBy(primaryAgentLinks.madeAt, primaryAgentLinks.id);
       const settings = await readLinkSettings(db);
       const links: PrimaryAgentLink[] = [];
-      for (const row of rows) links.push(adminView(await evaluateRow(db, row, { record: false, settings })));
+      for (const row of rows) links.push(await adminView(db, await evaluateRow(db, row, { record: false, settings })));
       return links;
     },
 
@@ -1428,16 +1448,17 @@ export function primaryAgentLinkService(db: Db) {
         const already = input.kind === "person" ? row.personStoppedAt : row.adminStoppedAt;
         if (already) return { row, publication: null, changed: false };
         const now = new Date();
+        const { activity, publication } = await linkActivity(tx, row, asUser, "primary_agent_link.stopped", { stopKind: input.kind });
+        const actorId = input.kind === "admin" ? linkCutoffActorId(input.actorUserId, activity.id) : input.actorUserId;
         const [updated] = await tx.update(primaryAgentLinks).set(input.kind === "person"
           ? { personStoppedAt: now, updatedAt: now }
-          : { adminStoppedAt: now, adminStoppedByUserId: input.actorUserId, updatedAt: now })
+          : { adminStoppedAt: now, adminStoppedByUserId: actorId, updatedAt: now })
           .where(halfIn(row.companyId, row.id)).returning();
         await advanceGenerations(tx, row.companyId, [row.id], input.kind === "person" ? "person_stopped" : "admin_stopped");
         await recordPrimaryAgentLinkAudit(tx, {
           companyId, linkId: row.id, event: "link_stopped", stopKind: input.kind, userId: row.userId,
-          primaryAgentId: row.primaryAgentId, localGeneration: row.stopGeneration + 1, ...asUser,
+          primaryAgentId: row.primaryAgentId, localGeneration: row.stopGeneration + 1, actorType: "user", actorId,
         });
-        const publication = await linkActivity(tx, updated!, asUser, "primary_agent_link.stopped", { stopKind: input.kind });
         return { row: updated!, publication, changed: true };
       });
       publishAll([result.publication]);
@@ -1469,7 +1490,7 @@ export function primaryAgentLinkService(db: Db) {
           companyId, linkId: row.id, event: "link_restarted", stopKind: input.kind, userId: row.userId,
           primaryAgentId: row.primaryAgentId, localGeneration: row.stopGeneration + 1, ...asUser,
         });
-        const publication = await linkActivity(tx, updated!, asUser, "primary_agent_link.restarted", { stopKind: input.kind });
+        const { publication } = await linkActivity(tx, updated!, asUser, "primary_agent_link.restarted", { stopKind: input.kind });
         return { publication, changed: true };
       });
       publishAll([result.publication]);
@@ -1508,7 +1529,7 @@ export function primaryAgentLinkService(db: Db) {
             eq(primaryAgentLinks.peerServer, peerServer), ne(primaryAgentLinks.id, row.id),
             or(eq(primaryAgentLinks.userId, row.userId), eq(primaryAgentLinks.peerUserId, row.peerUserId)),
           )).limit(1);
-          if (taken) return { conflict: adminView(await evaluateRow(tx, taken, { record: false, settings })) };
+          if (taken) return { conflict: await adminView(tx, await evaluateRow(tx, taken, { record: false, settings })) };
           current = await assertBindable(tx, companyId, row.userId, settings);
           if (current !== row.primaryAgentId && !row.endedReason) {
             throw unprocessable("This person's primary agent changed: the link ended and must be remade.", { code: CODES.noPrimaryAgent });
@@ -1525,7 +1546,7 @@ export function primaryAgentLinkService(db: Db) {
           companyId, linkId: row.id, event: "link_reissued", userId: row.userId, primaryAgentId: row.primaryAgentId,
           reason: moving ? "peer_server_changed" : null, localGeneration: row.stopGeneration + 1, ...asUser,
         });
-        const publication = await linkActivity(tx, updated!, asUser, "primary_agent_link.reissued", { moved: moving });
+        const { publication } = await linkActivity(tx, updated!, asUser, "primary_agent_link.reissued", { moved: moving });
         return { publication, previousPeerServer: row.peerServer, peerCompanyId: row.peerCompanyId };
       });
       if ("conflict" in outcome && outcome.conflict) throw new PrimaryAgentLinkConflict(outcome.conflict);
@@ -1542,7 +1563,13 @@ export function primaryAgentLinkService(db: Db) {
         eq(primaryAgentLinkAuditEvents.companyId, companyId),
         filter.linkId ? eq(primaryAgentLinkAuditEvents.linkId, filter.linkId) : undefined,
       )).orderBy(desc(primaryAgentLinkAuditEvents.createdAt), desc(primaryAgentLinkAuditEvents.id)).limit(filter.limit);
-      return rows.map(auditView);
+      const events = rows.map(auditView);
+      const cutoffs = events.filter((event) =>
+        (event.event === "link_stopped" && event.stopKind === "admin") ||
+        (event.event === "company_setting_changed" && event.reason === "off"));
+      const resolve = await linkCutoffActors(db, companyId, cutoffs.map((event) => event.actorId));
+      for (const event of cutoffs) event.actorId = resolve(event.actorId, event.linkId);
+      return events;
     },
   };
 }
