@@ -30,6 +30,7 @@ import {
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
+import { readProviderAttemptOutcome } from "../native-runtime/provider-attempt-outcome.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
@@ -2359,19 +2360,33 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // run's own wake asked for a fresh session.
           // A refused crash resume never opened a turn. Re-publishing the pointer
           // from preparation would undo a concurrent Reset Sessions or a new writer.
+          const conversationUnusable = SESSION_CANNOT_CONTINUE_CODES.has(livenessRun.errorCode ?? failureErrorCode)
+            || [livenessRun.errorCode, failureErrorCode, nativeTerminalFailureCode].includes(NATIVE_CHECKPOINT_RESUME_REFUSED)
+            || parseObject(livenessRun.resultJson).nativeExactResumeRefusal !== undefined;
+          // A native restore failure before any provider turn ran nothing in the task's conversation. Keeping the saved
+          // pointer across it is safe only when the run's fresh-session request came from the system recovery marker:
+          // any person's new conversation, Reset Sessions, account change or fresh assignment must still start fresh on
+          // the retry, as it did before. For those, fall through to the base failure save below (which empties the
+          // pointer when no fresh request applies). A conversation that cannot be resumed is still emptied below.
+          const context = livenessRun.contextSnapshot;
+          const systemRecoveryFreshRequest = context?.forceFreshSession === true
+            && readNonEmptyString(context?.wakeReason) === "issue_recovery_action_restored";
+          const restoreFailedBeforeProviderTurn = taskKey && livenessRun.runtimeMode === "native" && !conversationUnusable
+            && systemRecoveryFreshRequest
+            && [livenessRun.errorCode, failureErrorCode, nativeTerminalFailureCode].includes(REMOTE_WORKSPACE_RESTORE_FAILED_CODE)
+            && await readProviderAttemptOutcome(db, { runId: livenessRun.id, sinceSeq: 0 })
+              .then(outcome => outcome === "provider_not_started").catch(() => false);
           const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
-            && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
-            && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
+            && ((!shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
+              && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false))
+              || restoreFailedBeforeProviderTurn));
           // A native run that opened a session keeps that session for the task even when it fails, as completeRun
           // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
           // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was
           // refused) saves no pointer: the next run must not try it again.
           // A refused checkpoint resume is one of them whatever the wake asked for.
-          const nativeOpened = (SESSION_CANNOT_CONTINUE_CODES.has(livenessRun.errorCode ?? failureErrorCode)
-            || [livenessRun.errorCode, failureErrorCode, nativeTerminalFailureCode].includes(NATIVE_CHECKPOINT_RESUME_REFUSED)
-            || parseObject(livenessRun.resultJson).nativeExactResumeRefusal !== undefined)
-            ? null : openedNativeSession(livenessRun, agent);
+          const nativeOpened = conversationUnusable ? null : openedNativeSession(livenessRun, agent);
           // That session is this run's own: it is saved only over the stub this run's turns created. The native
           // executor may have released the task already, so a Reset Sessions or a newer run's row is not replaced.
           const nativeSessionOnly = nativeOpened !== null && !goalCheckpointSession.current && !previousSessionParams;
