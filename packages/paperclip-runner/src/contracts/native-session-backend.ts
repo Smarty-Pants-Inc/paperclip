@@ -418,6 +418,19 @@ export class NativeProviderSideEffectPendingError extends Error {
   }
 }
 
+/**
+ * Fork: the turn's start asked this session for something it can never do, so
+ * nothing was sent to the provider. The same start meets the same refusal:
+ * the run ends here, and only a change by a person makes another start useful.
+ */
+export class NativeTurnStartRefusedError extends Error {
+  readonly code = "native_turn_start_refused";
+  constructor(message: string, readonly refusal: { kind: "collaboration_mode"; requested: "default" | "plan" } | { kind: "turn_reasoning" }) {
+    super(message);
+    this.name = "NativeTurnStartRefusedError";
+  }
+}
+
 /** The provider failed to start while resuming the saved session: killed by a
  * signal, no answer inside the startup bound, or ended before it answered
  * (providerCrash.kind). The saved session is intact and is not replaced: the

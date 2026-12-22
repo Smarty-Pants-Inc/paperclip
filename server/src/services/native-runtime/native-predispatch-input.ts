@@ -4,6 +4,7 @@ import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueCo
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../issue-queued-comment-queue.js";
+import { piModelRefusedBeforeTurn } from "./failed-before-provider-turn.js";
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
@@ -324,7 +325,8 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
       if (!owner) return;
       if (owner.finishedAt && (["succeeded", "interrupted", "timed_out"].includes(owner.status) ||
-          owner.status === "failed" && !mayHaveFailedBeforeDispatch(owner))) {
+          // Fork: a refused model is judged on the whole row below, by the Runner's own journal.
+          owner.status === "failed" && owner.errorCode !== "native_provider_model_rejected" && !mayHaveFailedBeforeDispatch(owner))) {
         const [pending] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
           .where(pendingParkedInputCondition(issue, { companyId: scope.companyId, agentId: owner.agentId })).limit(1);
         if (!pending) return;
@@ -359,7 +361,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // event ID. Its person input was never sent, so it is parked like a failed start's. Without this, a newer
     // message's run became the task's new execution path, the failed run's hold resolved as restored, and the failed
     // message was never answered or offered Retry.
-    const preDispatch = pauseStopped || mayHaveFailedBeforeDispatch(row.run) &&
+    // Fork: the Runner started but its own journal proves the model was
+    // rejected before the person's input was sent. Use the same one-shot receipt.
+    const preDispatch = pauseStopped || piModelRefusedBeforeTurn(row.run) || mayHaveFailedBeforeDispatch(row.run) &&
       !row.run.sessionIdAfter && (inheritedProcess || !row.run.processPid && !row.run.processGroupId && !row.run.processStartedAt) &&
       !(await hasNativeExecutionStartEvidence(tx, row.run)) &&
       !(await tx.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(

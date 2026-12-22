@@ -248,6 +248,7 @@ describeEmbeddedPostgres("a running run's own call and the row of its lease", ()
     expect(await run.count("own_call_notes")).toBe(0);
   });
 
+  // Two takeovers, each a process of its own, after a lease of five seconds: 23 s on a busy test machine.
   it("makes a takeover wait for the commit of a statement that writes, also past the end of the lease", async () => {
     const run = await liveRun();
     await renewNativeSessionExecutionLease({ ...run, leaseTtlMs: 5_000 });
@@ -260,5 +261,5 @@ describeEmbeddedPostgres("a running run's own call and the row of its lease", ()
     expect(answer).toBe("done");
     expect(await run.count("own_call_notes")).toBe(1);
     expect(await run.takeOver()).toMatchObject({ controllerGeneration: 2 });
-  });
+  }, 90_000);
 });
