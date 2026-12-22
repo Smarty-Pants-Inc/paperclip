@@ -6,7 +6,7 @@ import https from "node:https";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -29,6 +29,7 @@ import { buildNativeHarnessBackupManifestStreamed, closeWarmNativeSessionsForEnv
 import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "./off-loop-file-work.js";
+import { predecessorWarmOwner } from "./native-restart-recovery.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
@@ -78,6 +79,13 @@ async function ingress(root: string, port: number) {
     https.globalAgent.destroy(); https.globalAgent = agent; setDefaultCACertificates(previous);
     await tunnel.close();
   } };
+}
+
+/** The Runner seals its runtime-context directories. Boat maps every mode to 0700, and the fixture cleanup needs it too. */
+async function unseal(root: string) {
+  for (const item of await readdir(root, { recursive: true, withFileTypes: true })) {
+    if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
+  }
 }
 
 async function treeBytes(root: string) {
@@ -139,11 +147,11 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["overlap", "changed journal", "changed history", "changed mode", "changed link", "new empty directory",
     "checksum unavailable", "new owner", "after", "mapped overlap", "mapped changed mode", "mapped after",
-    "one transfer capacity", "slow cleanup", "turn failed", "agent files unsaved", "Runner lost at the turn's end"])(
+    "one transfer capacity", "slow cleanup", "turn failed", "agent files unsaved", "opened again", "Runner lost at the turn's end"])(
     "hands over the exact suspended tree: %s", async variant => {
     const mapped = variant.startsWith("mapped "), scenario = variant.replace(/^mapped /, "");
     // These sessions close at the end of their own turn, before the run is settled, and are never idle.
-    const closesWithTurn = ["turn failed", "agent files unsaved", "Runner lost at the turn's end"].includes(scenario);
+    const closesWithTurn = ["turn failed", "agent files unsaved", "opened again", "Runner lost at the turn's end"].includes(scenario);
     const providerKey = mapped ? "boat" : "test-container";
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
@@ -213,8 +221,9 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         runnerIngressAuthorized: true, runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: pack,
         runnerEnvironment: { PATH: process.env.PATH! }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
         instructionWorkingCopy: closesWithTurn && scenario !== "turn failed" ? {
-          hasChanges: async () => true, collectStopped: async () => {},
+          hasChanges: async () => turn === execution, collectStopped: async () => {},
           checkpointWarm: async () => {
+            if (turn !== execution) return true;
             if (scenario === "Runner lost at the turn's end") {
               const [, runnerPid] = (await readFile(join(remoteState, "runner-process.identity"), "utf8")).split("\n");
               process.kill(Number(runnerPid), "SIGKILL");
@@ -243,6 +252,22 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       const requestHandover = (ownerRunId: string) => db.transaction(tx => notifyDeliveryWork(tx,
         DELIVERY_QUEUES.nativeWarmOwnerHandover,
         warmOwnerHandoverHint({ companyId, runId: ownerRunId, controllerBootId: currentControllerBootId() })));
+      // The session's next run, in this same process.
+      const continueSession = async () => {
+        const nextId = randomUUID();
+        const [next] = await db.insert(heartbeatRuns).values({ id: nextId, companyId, agentId, status: "running", runtimeMode: "native",
+          nativeIssueId: issueId, invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId },
+          nativeSessionId: native.normalizedSessionId }).returning();
+        await db.update(issues).set({ executionRunId: nextId }).where(eq(issues.id, issueId));
+        const prepared = await prepareNativeHeartbeatRun({ db, run: next!, issue: { id: issueId, title: issue!.title,
+          description: null, reviewPolicy: null }, environmentLeaseId: native.environmentLeaseId });
+        await db.insert(nativeRunFinalizations).values({ runId: nextId, companyId, issueId, phase: "observed" });
+        const followUp = { ...execution, binding: { ...execution.binding, runId: nextId, executionWorkspaceId: nextId } };
+        await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", runnerProfileJson: { ...preparedProfile, nativeExecutionInput: followUp,
+          nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution.provider.kind) } }).where(eq(heartbeatRuns.id, nextId));
+        expect(await run(followUp, prepared.runnerInstanceId)).toMatchObject({ exitCode: 0, timedOut: false });
+        return nextId;
+      };
       if (closesWithTurn) {
         const lost = scenario === "Runner lost at the turn's end";
         await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
@@ -254,13 +279,55 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
           expect(readNativeSessionIdleWork()).toBe("none");
         }
-        const recorded = async () => (await db.select().from(nativeRunFinalizations)
-          .where(eq(nativeRunFinalizations.runId, runId)))[0]!.failureDetail?.warmSessionClosed != null;
-        expect(await recorded()).toBe(false);
-        await requestHandover(runId);
-        const answer = waitForCondition("a recorded close", recorded, lost ? 2_000 : 5_000);
-        if (lost) return void await expect(answer).rejects.toThrow("Timed out waiting for a recorded close");
-        await answer;
+        // The next message's run waits on another server, which picks the owner with the product's own query: the session's
+        // last run that succeeded. After a failed turn or a lost Runner that is an earlier one.
+        const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const [settled] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+        const askedId = lost || scenario === "turn failed" ? randomUUID() : runId;
+        const row = { ...ended!, wakeupRequestId: null, errorCode: null, error: null };
+        const thread = (ended!.runnerProfileJson as { sessionCheckpoint?: { providerSessionId?: string } }).sessionCheckpoint?.providerSessionId;
+        if (askedId !== runId) {
+          const earlier = new Date(Date.now() - 60_000);
+          await db.insert(heartbeatRuns).values({ ...row, id: askedId, status: "succeeded", createdAt: earlier, startedAt: earlier, finishedAt: new Date() });
+          await db.insert(nativeRunFinalizations).values({ runId: askedId, companyId, issueId, phase: "committed", controllerBootId: settled!.controllerBootId,
+            controllerPid: settled!.controllerPid, controllerHostHash: settled!.controllerHostHash, controllerProcessStartedAt: settled!.controllerProcessStartedAt });
+        }
+        // This process stands for both servers, so the owner's row carries another boot while the waiting run reads it.
+        const waitsOn = async () => {
+          const otherBoot = randomUUID(), undo = new Error("read only");
+          let owner: string | null = null;
+          await db.transaction(async tx => {
+            await tx.update(nativeRunFinalizations).set({ controllerBootId: otherBoot,
+              failureDetail: sql`replace(${nativeRunFinalizations.failureDetail}::text, ${currentControllerBootId()}, ${otherBoot})::jsonb` })
+              .where(eq(nativeRunFinalizations.runId, askedId));
+            const [waiting] = await tx.insert(heartbeatRuns).values({ ...row, id: randomUUID(), status: "queued", createdAt: new Date(Date.now() + 1_000),
+              startedAt: null, finishedAt: null }).returning();
+            owner = (await predecessorWarmOwner(tx, waiting!, thread, new Date()))?.runId ?? null;
+            throw undo;
+          }).catch(error => { if (error !== undo) throw error; });
+          return owner;
+        };
+        const waitEnds = (ms: number) => waitForCondition("the end of the wait", async () => await waitsOn() === null, ms);
+        expect(await waitsOn()).toBe(askedId);
+        await requestHandover(askedId);
+        // A lost Runner saved nothing, so nobody may take the session for closed.
+        if (lost) return void await expect(waitEnds(2_000)).rejects.toThrow("Timed out waiting for the end of the wait");
+        await waitEnds(5_000);
+        if (scenario === "opened again") {
+          // The session's next run opens it in this process again. Its Runner lives, so the earlier close ends no wait any
+          // more, asked for or not, until this session is closed as well.
+          await unseal(remoteCwd);
+          const holder = await continueSession();
+          expect(readNativeSessionIdleWork()).toBe("present");
+          expect(await waitsOn()).toBe(askedId);
+          await requestHandover(askedId);
+          await expect(waitEnds(2_000)).rejects.toThrow("Timed out waiting for the end of the wait");
+          release();
+          await requestHandover(holder);
+          await waitForCondition("the second close", () => readNativeSessionIdleWork() === "none", 20_000);
+          await requestHandover(askedId);
+          await waitEnds(5_000);
+        }
         const saved = await verifyNativeHarnessBackupStreamed({ db, root, execution, runnerInstanceId: native.runnerInstanceId });
         for (const file of ["runner-state.json", history]) {
           expect(await readFile(join(saved!.root, "runner", file), "utf8")).toBe(await readFile(join(remoteState, file), "utf8"));
@@ -283,18 +350,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       if (scenario === "new owner") {
         // A local continuation can take the owner token before the timer fires. The old
         // capture must refuse even if a hand-over is then requested for the new turn.
-        const nextId = randomUUID();
-        const [next] = await db.insert(heartbeatRuns).values({ id: nextId, companyId, agentId, status: "running", runtimeMode: "native",
-          nativeIssueId: issueId, invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId },
-          nativeSessionId: native.normalizedSessionId }).returning();
-        await db.update(issues).set({ executionRunId: nextId }).where(eq(issues.id, issueId));
-        const prepared = await prepareNativeHeartbeatRun({ db, run: next!, issue: { id: issueId, title: issue!.title,
-          description: null, reviewPolicy: null }, environmentLeaseId: native.environmentLeaseId });
-        await db.insert(nativeRunFinalizations).values({ runId: nextId, companyId, issueId, phase: "observed" });
-        const followUp = { ...execution, binding: { ...execution.binding, runId: nextId, executionWorkspaceId: nextId } };
-        await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", runnerProfileJson: { ...preparedProfile, nativeExecutionInput: followUp,
-          nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", execution.provider.kind) } }).where(eq(heartbeatRuns.id, nextId));
-        expect(await run(followUp, prepared.runnerInstanceId)).toMatchObject({ exitCode: 0, timedOut: false });
+        const nextId = await continueSession();
         const armed = vi.spyOn(logger, "info");
         try {
           const handoverArmed = () => armed.mock.calls.some(([fields]) =>
@@ -409,10 +465,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
       await tunnel.close();
       vi.unstubAllEnvs();
-      // Unseal the fixture's own runtime-context directories for the fixture cleanup.
-      for (const item of await readdir(workspace, { recursive: true, withFileTypes: true })) {
-        if (item.isDirectory()) await chmod(join(item.parentPath, item.name), 0o700);
-      }
+      await unseal(workspace);
     }
   }, 90_000);
 });

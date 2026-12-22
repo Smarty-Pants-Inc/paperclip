@@ -538,6 +538,7 @@ import {
   type NativeRestartRecoveryClaim,
   carriesSettledPredecessorSession,
   recordWarmSessionOwnerClosed,
+  withdrawWarmSessionOwnerClosed,
 } from "./native-restart-recovery.js";
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
@@ -1724,15 +1725,19 @@ async function recordClosedWarmOwnersAsked(db: Db, owners: readonly { companyId:
   const scope = databaseWorkScopeKey(db), closes = provenWarmOwnerCloses.get(scope);
   if (!closes?.size) return;
   for (const { companyId, runId } of owners) {
-    const [run] = await db.select({ normalizedSessionId: heartbeatRuns.nativeSessionId, startedAt: heartbeatRuns.startedAt }).from(heartbeatRuns)
+    const [run] = await db.select({ normalizedSessionId: heartbeatRuns.nativeSessionId, startedAt: heartbeatRuns.startedAt,
+      agentId: heartbeatRuns.agentId, issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
-    if (!run?.normalizedSessionId || !run.startedAt) continue;
+    if (!run?.normalizedSessionId || !run.startedAt || !run.issueId) continue;
     const key = warmConversationKey({ companyId, normalizedSessionId: run.normalizedSessionId }), closedAt = closes.get(key);
     // A close from before the named run started is an earlier session's.
     if (!closedAt || closedAt < run.startedAt) continue;
     if ([...warmNativeSessions.values()].some(held => warmConversationKey(held) === key
       && (!held.sandboxLeaseDb || databaseWorkScopeKey(held.sandboxLeaseDb) === scope))) continue;
     await recordWarmSessionOwnerClosed(db, { companyId, runId, controllerBootId: currentControllerBootId(), at: closedAt });
+    // The session opened again while the record was written: it says nothing about the new one.
+    if (closes.get(key) !== closedAt) await withdrawWarmSessionOwnerClosed(db, { companyId, agentId: run.agentId, issueId: run.issueId,
+      normalizedSessionId: run.normalizedSessionId, controllerBootId: currentControllerBootId() });
   }
 }
 
@@ -18252,8 +18257,10 @@ async function executePaperclipNativeSessionAttempt(
                   throw new Error("native_session_supervisor_busy");
                 }
                 // Fork: this conversation holds a session again, which can also leave without a warm close (onSession(null)).
-                forgetProvenWarmOwnerClose(input.db, { companyId: input.execution.binding.companyId,
-                  normalizedSessionId: nativeSessionKey(input.execution) });
+                const { companyId, agentId, issueId } = input.execution.binding;
+                const reopened = { companyId, agentId, issueId, normalizedSessionId: nativeSessionKey(input.execution) };
+                forgetProvenWarmOwnerClose(input.db, reopened);
+                if (!existing) await withdrawWarmSessionOwnerClosed(input.db, { ...reopened, controllerBootId: currentControllerBootId() });
                 const nextWarmAttachState = runnerdBackend?.warmAttachState;
                 if (nextWarmAttachState) {
                   nextWarmAttachState.claim();
