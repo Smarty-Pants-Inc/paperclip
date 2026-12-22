@@ -270,6 +270,44 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
     expect((await s.cards()).map(card => card.subject.id)).toEqual([id]);
   }, 60_000);
 
+  it("shows the stuck task's own card when a person got the review as ordinary work, with no card for it", async () => {
+    const s = await setup();
+    const id = await stuckTask(s.companyId, s.workerId);
+    await s.pass(0);
+    await s.pass(11);
+    const [row] = await h.db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, id));
+    await issueService(h.db).update(row!.watchdogIssueId!, { status: "todo", assigneeAgentId: null, assigneeUserId: person });
+    await s.pass(29);
+    expect(await s.cards()).toEqual([]);
+    await s.pass(31);
+    expect((await s.cards()).map(card => card.subject.id)).toEqual([id]);
+    expect((await s.steps(id)).map(step => step.agentId)).toEqual([null, s.workerId, null]);
+    const [review] = await h.db.select({ status: issues.status, user: issues.assigneeUserId }).from(issues).where(eq(issues.id, row!.watchdogIssueId!));
+    expect(review).toEqual({ status: "todo", user: person });
+  }, 60_000);
+
+  it("switches off company by company, and leaves a watchdog alone that a person saved with the same text", async () => {
+    const s = await setup();
+    const taken = await stuckTask(s.companyId, s.workerId);
+    const ours = await stuckTask(s.companyId, s.workerId, { identifier: "OWN-2" });
+    await s.pass(0);
+    await s.pass(11);
+    await taskWatchdogService(h.db).upsertForIssue(s.companyId, taken, { agentId: s.managerId, instructions: STUCK_TASK_INSTRUCTIONS, actor: { userId: person } });
+    const other = await h.seedCompany("OTH");
+    const foreign = await h.insertIssue({ companyId: other.companyId, identifier: "OTH-2", title: "Theirs", status: "blocked", assigneeAgentId: other.workerId });
+    await h.db.insert(issueWatchdogs).values({ companyId: other.companyId, issueId: foreign, watchdogAgentId: other.workerId,
+      instructions: STUCK_TASK_INSTRUCTIONS, createdByUserId: "their-user", updatedByUserId: "their-user" });
+    const theirs = async () => (await h.db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, foreign)))[0];
+    const before = await theirs();
+    await s.pass(12);
+    await instanceSettingsService(h.db).updateExperimental({ enableStuckTaskQuietPeriod: false });
+    await s.pass(13);
+    const watch = async (issueId: string) => (await h.db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, issueId)))[0];
+    expect(await watch(taken)).toMatchObject({ status: "active", watchdogAgentId: s.managerId, updatedByUserId: person });
+    expect(await watch(ours)).toMatchObject({ status: "disabled", updatedByUserId: null });
+    expect(await theirs()).toEqual(before);
+  }, 60_000);
+
   it("never touches a watchdog that someone switched off, its own included, and shows today's card there", async () => {
     const s = await setup();
     const theirs = await stuckTask(s.companyId, s.workerId);

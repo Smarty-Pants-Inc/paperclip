@@ -1,3 +1,4 @@
+import type { ReasoningDisplay } from "../workspace-preferences.js"; // Fork: for reasoningDisplayDefault.
 import type { FeedbackDataSharingPreference } from "./feedback.js";
 
 export const DAILY_RETENTION_PRESETS = [3, 7, 14] as const;
@@ -37,6 +38,8 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
+  reasoningDisplayDefault?: ReasoningDisplay;
 }
 
 export interface InstanceExperimentalSettings {

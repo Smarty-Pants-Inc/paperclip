@@ -47,7 +47,7 @@ import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { hasLivePathForIssue } from "../task-watchdogs.js";
 import { isProspectiveBlockedTransition } from "../routable-blocked.js";
 import { TASK_WATCHDOG_ORIGIN_KIND } from "../task-watchdog-scope.js";
-import { STUCK_TASK_INSTRUCTIONS } from "./stuck-task-instructions.js";
+import { STUCK_TASK_INSTRUCTIONS, isStuckTaskWatchdog } from "./stuck-task-instructions.js";
 
 /** Most stuck tasks clear by themselves in this time; no agent is asked before. */
 export const STUCK_TASK_FIRST_ASK_MS = 10 * 60_000;
@@ -88,11 +88,9 @@ const namesAPerson = (row: Pick<BlockedRow, "unblockDescriptor"> | undefined) =>
   row?.unblockDescriptor?.owner === "board" || Boolean(row?.unblockDescriptor && typeof row.unblockDescriptor.owner === "object"
     && "userId" in row.unblockDescriptor.owner);
 
-type OwnedBy = Pick<Watchdog, "status" | "instructions" | "updatedByUserId" | "updatedByAgentId">;
-/** This rule's own row. One with other instructions, and one that a person or an agent switched off, is theirs: the
- * rule never touches it, and its task's card shows as before. */
-const isOurs = (row: OwnedBy) => row.instructions === STUCK_TASK_INSTRUCTIONS
-  && !(row.status === "disabled" && (row.updatedByUserId || row.updatedByAgentId));
+/** This rule's own rows, in SQL. The rule never touches another one, and that task's card shows as before. */
+const ownRow = and(eq(issueWatchdogs.instructions, STUCK_TASK_INSTRUCTIONS), isNull(issueWatchdogs.updatedByUserId),
+  isNull(issueWatchdogs.updatedByAgentId))!;
 
 /** Which of these tasks are blocked by Paperclip's own hand-over to the board. */
 export async function platformBlockedIssueIds(db: Db, companyId: string, rows: readonly BlockedRow[]): Promise<Set<string>> {
@@ -104,7 +102,7 @@ export async function platformBlockedIssueIds(db: Db, companyId: string, rows: r
   return new Set(found.map(row => row.id));
 }
 
-type StuckTaskRecords = Array<OwnedBy & Pick<Watchdog, "issueId" | "createdAt">>;
+type StuckTaskRecords = Array<Pick<Watchdog, "issueId" | "status" | "instructions" | "createdAt" | "updatedByUserId" | "updatedByAgentId">>;
 
 /** The watchdogs of a company that matter to its feed, this rule's open ones and everyone else's, or null when the feed must show every card as before: no
  * pass has run for STUCK_TASK_PASS_DEAD_MS. A pass leaves its mark only while the quiet period is on, so the feed needs
@@ -113,9 +111,7 @@ export async function readStuckTaskRecords(db: Db, companyId: string): Promise<S
   const [records, [alive]] = await Promise.all([
     db.select({ issueId: issueWatchdogs.issueId, status: issueWatchdogs.status, instructions: issueWatchdogs.instructions,
       createdAt: issueWatchdogs.createdAt, updatedByUserId: issueWatchdogs.updatedByUserId, updatedByAgentId: issueWatchdogs.updatedByAgentId })
-      .from(issueWatchdogs).where(and(eq(issueWatchdogs.companyId, companyId), sql`(${issueWatchdogs.status} <> 'disabled'
-        or ${issueWatchdogs.instructions} is distinct from ${STUCK_TASK_INSTRUCTIONS}
-        or ${issueWatchdogs.updatedByUserId} is not null or ${issueWatchdogs.updatedByAgentId} is not null)`)),
+      .from(issueWatchdogs).where(and(eq(issueWatchdogs.companyId, companyId), sql`(${issueWatchdogs.status} <> 'disabled' or (${ownRow}) is not true)`)),
     db.select({ startedAt: issueRecoveryFullPasses.startedAt }).from(issueRecoveryFullPasses).where(and(
       eq(issueRecoveryFullPasses.companyId, companyId), eq(issueRecoveryFullPasses.queue, DELIVERY_QUEUES.stuckTasks),
       gte(issueRecoveryFullPasses.startedAt, new Date(Date.now() - STUCK_TASK_PASS_DEAD_MS)))),
@@ -162,8 +158,8 @@ async function stuckTaskFacts(db: Db, companyId: string, handed: ReadonlyMap<str
 /** The feed's side of the rule. With the quiet period off every card shows as before. */
 export async function loadStuckTaskGate(db: Db, companyId: string, records: StuckTaskRecords | null, blocked: readonly BlockedRow[],
   reviews: ReadonlyArray<Pick<BlockedRow, "id" | "assigneeAgentId" | "updatedAt">>, now = Date.now()) {
-  const handed = new Map(records?.filter(row => row.status === "person" && isOurs(row)).map(row => [row.issueId, row.createdAt]));
-  const watchedByOthers = new Set(records?.filter(row => !isOurs(row)).map(row => row.issueId));
+  const handed = new Map(records?.filter(row => row.status === "person" && isStuckTaskWatchdog(row)).map(row => [row.issueId, row.createdAt]));
+  const watchedByOthers = new Set(records?.filter(row => !isStuckTaskWatchdog(row)).map(row => row.issueId));
   const taskOf = new Map<string, Pick<BlockedRow, "id" | "assigneeAgentId" | "updatedAt" | "unblockDescriptor">>(
     [...blocked, ...reviews].map(row => [row.id, row]));
   const platform = records ? await platformBlockedIssueIds(db, companyId, blocked) : new Set<string>();
@@ -302,26 +298,33 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
     return at - askedAt >= STUCK_TASK_AGENT_MS;
   }
 
-  /** The asked agent handed its review to a person, or asked one. That person has the matter in hand. */
-  async function reviewIsWithPerson(tx: Db, row: Watchdog) {
-    if (!row.watchdogIssueId) return false;
+  /** Whether the asked agent's review is with a person now: "card" when that person sees a card for it already,
+   * "no_card" when nothing in the Inbox shows it, such as a review task assigned to the person as ordinary work. */
+  async function reviewWithPerson(tx: Db, row: Watchdog): Promise<"card" | "no_card" | null> {
+    if (!row.watchdogIssueId) return null;
     const [review] = await tx.select({ id: issues.id, status: issues.status, assigneeAgentId: issues.assigneeAgentId, updatedAt: issues.updatedAt,
-      assigneeUserId: issues.assigneeUserId, executionState: issues.executionState,
-      unblockDescriptor: issues.unblockDescriptor, blockedTransitionAt: issues.blockedTransitionAt }).from(issues)
+      assigneeUserId: issues.assigneeUserId, executionState: issues.executionState, unblockDescriptor: issues.unblockDescriptor,
+      blockedTransitionAt: issues.blockedTransitionAt }).from(issues)
       .where(and(eq(issues.companyId, row.companyId), eq(issues.id, row.watchdogIssueId)));
-    if (!review || ["done", "cancelled"].includes(review.status)) return false;
-    if (review.assigneeUserId || parseIssueExecutionState(review.executionState)?.status === "pending") return true;
-    if (review.status === "blocked" && namesAPerson(review) && !(await platformBlockedIssueIds(tx, row.companyId, [review])).has(review.id)) return true;
-    return (await personMoves(row.companyId, [review.id], tx)).has(review.id);
+    if (!review || ["done", "cancelled"].includes(review.status)) return null;
+    if ((await personMoves(row.companyId, [review.id], tx)).has(review.id)) return "card";
+    const state = parseIssueExecutionState(review.executionState);
+    const participant = state?.status === "pending" ? state.currentParticipant : null;
+    if (review.status === "in_review" && (review.assigneeUserId || participant?.type === "user")) return "card";
+    if (review.status === "blocked" && namesAPerson(review) && isProspectiveBlockedTransition(review)
+      && !(await platformBlockedIssueIds(tx, row.companyId, [review])).has(review.id)) return "card";
+    return review.assigneeUserId ? "no_card" : null;
   }
 
   /** The review is with a person, or it has a run, a wake or a check of its own. Then it is neither passed over nor closed. */
   async function reviewIsHeld(tx: Db, row: Watchdog) {
     if (!row.watchdogIssueId) return false;
-    if (await reviewIsWithPerson(tx, row)) return true;
-    const [review] = await tx.select({ status: issues.status, monitorNextCheckAt: issues.monitorNextCheckAt }).from(issues)
+    if (await reviewWithPerson(tx, row)) return true;
+    const [review] = await tx.select({ status: issues.status, monitorNextCheckAt: issues.monitorNextCheckAt,
+      executionState: issues.executionState }).from(issues)
       .where(and(eq(issues.companyId, row.companyId), eq(issues.id, row.watchdogIssueId)));
     if (!review || ["done", "cancelled"].includes(review.status)) return false;
+    if (parseIssueExecutionState(review.executionState)?.status === "pending") return true;
     if (review.status !== "blocked" && review.monitorNextCheckAt && review.monitorNextCheckAt.getTime() > now().getTime()) return true;
     return hasLivePathForIssue(tx, row.companyId, row.watchdogIssueId);
   }
@@ -329,7 +332,7 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
   /** End this rule's watch on a task. The condition leaves a row alone that someone took over in this moment. */
   async function retire(tx: Db, row: Watchdog, at: Date) {
     await tx.update(issueWatchdogs).set({ status: "disabled", updatedByAgentId: null, updatedByUserId: null, updatedByRunId: null, updatedAt: at })
-      .where(and(eq(issueWatchdogs.id, row.id), eq(issueWatchdogs.instructions, STUCK_TASK_INSTRUCTIONS), ne(issueWatchdogs.status, "disabled")));
+      .where(and(eq(issueWatchdogs.companyId, row.companyId), eq(issueWatchdogs.id, row.id), ownRow, ne(issueWatchdogs.status, "disabled")));
   }
 
   /** One locked step for one task. Two servers never take the same step twice. */
@@ -338,7 +341,7 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
       const tx = transaction as unknown as Db;
       await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`stuck-task:${issueId}`}))`);
       const [row] = await tx.select().from(issueWatchdogs).where(and(eq(issueWatchdogs.companyId, companyId), eq(issueWatchdogs.issueId, issueId))).for("update");
-      if (row && !isOurs(row)) return;
+      if (row && !isStuckTaskWatchdog(row)) return;
       const open = row && row.status !== "disabled";
       const at = now();
       const record = async (action: string, details: Record<string, unknown>, agentId: string | null = null) => {
@@ -380,7 +383,7 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
           updatedByAgentId: null, updatedByUserId: null, updatedByRunId: null, createdAt: at, updatedAt: at };
         const [taken] = await tx.insert(issueWatchdogs).values({ companyId, issueId, ...fresh })
           .onConflictDoUpdate({ target: [issueWatchdogs.companyId, issueWatchdogs.issueId], set: fresh, setWhere: and(
-            eq(issueWatchdogs.status, "disabled"), eq(issueWatchdogs.instructions, STUCK_TASK_INSTRUCTIONS)) })
+            eq(issueWatchdogs.status, "disabled"), ownRow) })
           .returning({ id: issueWatchdogs.id });
         // Someone set a watchdog of their own in this moment. It is theirs.
         if (!taken) return;
@@ -391,18 +394,20 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
         .where(stuckRows(companyId, issueId, [STUCK_TASK_STARTED, STUCK_TASK_MOVING, STUCK_TASK_AGAIN]))
         .orderBy(desc(activityLog.createdAt)).limit(1);
       if (last?.action === STUCK_TASK_MOVING) await record(STUCK_TASK_AGAIN, { state });
-      // No second card, and no other agent, while a person has the review of this task in hand.
-      if (row.status === "person" || row.status === "active" && await reviewIsWithPerson(tx, row)) return;
+      if (row.status === "person") return;
+      // While a person has the review in hand no other agent is asked, and one card is enough.
+      const withPerson = row.status === "active" ? await reviewWithPerson(tx, row) : null;
+      if (withPerson === "card") return;
       const since = (await startedAt(tx, companyId, issueId) ?? row.createdAt).getTime();
       const age = at.getTime() - since;
       if (age < STUCK_TASK_FIRST_ASK_MS) return;
       const asked = await tx.select({ agentId: activityLog.agentId, createdAt: activityLog.createdAt }).from(activityLog)
         .where(and(stuckRows(companyId, issueId, [STUCK_TASK_AGENT_ASKED]), gte(activityLog.createdAt, new Date(since)))).orderBy(desc(activityLog.createdAt));
       if (age < STUCK_TASK_LIMIT_MS) {
-        if (row.status === "active" && asked[0] && !await agentIsThrough(tx, row, asked[0].createdAt.getTime(), at.getTime())) {
+        if (withPerson === null && row.status === "active" && asked[0] && !await agentIsThrough(tx, row, asked[0].createdAt.getTime(), at.getTime())) {
           return;
         }
-        const next = askAgents ? chain.find(id => !asked.some(entry => entry.agentId === id)) : undefined;
+        const next = askAgents && withPerson === null ? chain.find(id => !asked.some(entry => entry.agentId === id)) : undefined;
         if (next) {
           await closeReview(tx, row);
           await notifyIssueRecovery(tx, { companyId, issueId });
@@ -416,7 +421,7 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
         if (age < STUCK_TASK_PERSON_MS) return;
       }
       await tx.update(issueWatchdogs).set({ status: "person", updatedAt: at }).where(eq(issueWatchdogs.id, row.id));
-      await record(STUCK_TASK_PERSON_ASKED, { reason: age >= STUCK_TASK_LIMIT_MS ? "time_limit" : asked.length ? "agents_could_not_move_it"
+      await record(STUCK_TASK_PERSON_ASKED, { reason: withPerson ? "review_with_person" : age >= STUCK_TASK_LIMIT_MS ? "time_limit" : asked.length ? "agents_could_not_move_it"
         : askAgents ? "no_agent" : "agents_not_asked",
         agentsAsked: asked.length, stuckMs: age });
     });
@@ -468,7 +473,7 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
     const { enabled, askAgents } = await deps.settings();
     if (!enabled) return standDown();
     const watched = (await db.select().from(issueWatchdogs).where(and(eq(issueWatchdogs.companyId, companyId),
-      inArray(issueWatchdogs.status, ["waiting", "active", "person"])))).filter(isOurs);
+      inArray(issueWatchdogs.status, ["waiting", "active", "person"])))).filter(isStuckTaskWatchdog);
     const stuck = await readStuck(companyId);
     const publications: ActivityPublication[] = [];
     for (const issueId of new Set([...stuck.keys(), ...watched.map(row => row.issueId)])) {
@@ -488,10 +493,16 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
 
   /** Switched off: the feed goes back to every card, and the watchdogs this rule set stop asking. */
   async function standDown() {
-    await db.delete(issueRecoveryFullPasses).where(inArray(issueRecoveryFullPasses.queue, [DELIVERY_QUEUES.stuckTasks, PASS_CLAIM]));
-    const ours = await db.select().from(issueWatchdogs).where(and(eq(issueWatchdogs.instructions, STUCK_TASK_INSTRUCTIONS),
-      ne(issueWatchdogs.status, "disabled")));
-    for (const row of ours) await retire(db, row, now());
+    const queues = [DELIVERY_QUEUES.stuckTasks, PASS_CLAIM];
+    const [marked, watching] = await Promise.all([
+      db.selectDistinct({ companyId: issueRecoveryFullPasses.companyId }).from(issueRecoveryFullPasses).where(inArray(issueRecoveryFullPasses.queue, queues)),
+      db.selectDistinct({ companyId: issueWatchdogs.companyId }).from(issueWatchdogs).where(and(ownRow, ne(issueWatchdogs.status, "disabled"))),
+    ]);
+    for (const companyId of new Set([...marked, ...watching].map(row => row.companyId))) {
+      await db.delete(issueRecoveryFullPasses).where(and(eq(issueRecoveryFullPasses.companyId, companyId), inArray(issueRecoveryFullPasses.queue, queues)));
+      const ours = await db.select().from(issueWatchdogs).where(and(eq(issueWatchdogs.companyId, companyId), ownRow, ne(issueWatchdogs.status, "disabled")));
+      for (const row of ours) await retire(db, row, now());
+    }
   }
 
   /** One pass over every active company, by one server at a time. Returns when the next is due, or null while the
@@ -504,7 +515,8 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
         if (await mark(id, PASS_CLAIM, PASS_INTERVAL_MS * 0.75)) await reconcile({ companyId: id });
       } catch (err) {
         // No finished pass is recorded, so after STUCK_TASK_PASS_DEAD_MS this company's feed shows every card again.
-        logger.warn({ err, companyId: id }, "stuck-task pass failed; the next one retries");
+        // A database error carries its query's values, so only its kind is logged.
+        logger.warn({ companyId: id, errorName: err instanceof Error ? err.name : typeof err }, "stuck-task pass failed; the next one retries");
       }
     }
     return Date.now() + PASS_INTERVAL_MS;

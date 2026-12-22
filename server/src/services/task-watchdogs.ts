@@ -28,7 +28,7 @@ import { evaluateAgentInvokabilityFromDb } from "./agent-invokability.js";
 import { issueService } from "./issues.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { TASK_WATCHDOG_ORIGIN_KIND } from "./task-watchdog-scope.js";
-import { STUCK_TASK_INSTRUCTIONS } from "./recovery/stuck-task-instructions.js";
+import { isStuckTaskWatchdog } from "./recovery/stuck-task-instructions.js";
 
 const TASK_WATCHDOG_STOP_FINGERPRINT_PREFIX = "task_watchdog_stop:";
 const TASK_WATCHDOG_SUBTREE_MAX_DEPTH = 100;
@@ -636,7 +636,7 @@ function reviewedFingerprintForWatchdogIssue(issue: Pick<IssueRow, "originFinger
 
 function taskWatchdogWakeIdempotencyKey(watchdog: IssueWatchdogRow, stopFingerprint: string) {
   // Agents first asks one agent after another about the same unchanged stop.
-  const asked = watchdog.instructions === STUCK_TASK_INSTRUCTIONS ? `:${watchdog.triggerCount}` : "";
+  const asked = isStuckTaskWatchdog(watchdog) ? `:${watchdog.triggerCount}` : "";
   return `task_watchdog:${watchdog.id}:${stopFingerprint}${asked}`;
 }
 
@@ -1427,7 +1427,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           billingCode: input.sourceIssue.billingCode,
           originFingerprint: input.classification.stopFingerprint,
           // An older review may still use the stuck task's own workspace, which may be what holds it.
-          ...(input.watchdog.instructions === STUCK_TASK_INSTRUCTIONS && fallback.executionWorkspaceId
+          ...(isStuckTaskWatchdog(input.watchdog) && fallback.executionWorkspaceId
             && fallback.executionWorkspaceId === input.sourceIssue.executionWorkspaceId ? { executionWorkspaceId: null } : {}),
         }) ?? fallback
         : fallback;
@@ -1488,7 +1488,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
         originFingerprint: input.classification.stopFingerprint,
         billingCode: input.sourceIssue.billingCode,
         // A stuck task's own workspace may be what holds it. Its review must start without it.
-        ...(input.watchdog.instructions === STUCK_TASK_INSTRUCTIONS ? { skipExecutionWorkspaceInheritance: true }
+        ...(isStuckTaskWatchdog(input.watchdog) ? { skipExecutionWorkspaceInheritance: true }
           : { inheritExecutionWorkspaceFromIssueId: input.sourceIssue.id }),
       })
       .catch(async (error: unknown) => {
@@ -1531,7 +1531,7 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
       return { state: "skipped" as const, reason: "watched_issue_not_applicable" };
     }
     // Agents first asks only while the task is stuck. A restart in between is not a new stop to review.
-    if (watchdog.instructions === STUCK_TASK_INSTRUCTIONS && sourceIssue.status === "in_progress") {
+    if (isStuckTaskWatchdog(watchdog) && sourceIssue.status === "in_progress") {
       return { state: "skipped" as const, reason: "stuck_task_is_moving" };
     }
 

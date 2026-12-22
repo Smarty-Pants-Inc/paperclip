@@ -237,6 +237,8 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      // Fork: absent => Inline; only carry through an explicit default.
+      ...(parsed.data.reasoningDisplayDefault ? { reasoningDisplayDefault: parsed.data.reasoningDisplayDefault } : {}),
     };
   }
   return {
@@ -716,7 +718,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
         if (currentView.enableMuse !== nextView.enableMuse || currentView.enableNativeRunner !== nextView.enableNativeRunner) await notifyMuseContactVerification(tx);
         if (patch.enableExternalObjects !== undefined) await notifyExternalObjectRefresh(tx);
-        if (patch.enableStuckTaskQuietPeriod !== undefined) await notifyDeliveryWork(tx, DELIVERY_QUEUES.stuckTasks);
+        if (patch.enableStuckTaskQuietPeriod !== undefined || patch.enableWorktreeRunExecution !== undefined) await notifyDeliveryWork(tx, DELIVERY_QUEUES.stuckTasks);
         if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
         if (patch.enableWorktreeRunExecution !== undefined) {
           await notifyRunDispatch(tx);

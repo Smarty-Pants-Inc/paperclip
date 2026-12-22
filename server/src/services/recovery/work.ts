@@ -571,7 +571,8 @@ export function registerIssueRecoveryWork(
     matches: () => true,
     load: async () => [{ id: DELIVERY_QUEUES.stuckTasks, companyId: "", dueAt: Date.now() }],
     check: async entry => {
-      const next = await owner.schedulingSuppressed() ? Date.now() + 60_000 : await owner.stuckTasks!();
+      // No clock while scheduling is suppressed. The setting that lifts it wakes this queue.
+      const next = await owner.schedulingSuppressed() ? null : await owner.stuckTasks!();
       return next === null ? null : { ...entry, dueAt: next };
     },
   }, canRun) : null;

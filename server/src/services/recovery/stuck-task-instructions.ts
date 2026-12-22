@@ -10,3 +10,9 @@ export const STUCK_TASK_INSTRUCTIONS = [
   "If only a person can act, block the task and name that person and the exact step. If you cannot move it, finish this review and say why: the next agent up the reporting chain is asked. Do not ask a person to press Retry.",
   "If you cannot move it, end your last comment on this review with one line that starts with \"Needs:\" and says in one plain sentence what a person must do or decide. If no agent can move it, that sentence is what the person reads.",
 ].join("\n");
+
+/** A watchdog that the stuck-task rule set and nobody changed since. Everyone else's edit makes it theirs, also one that
+ * keeps this text: a switch-off, another agent, or the same settings saved again. */
+export function isStuckTaskWatchdog(row: { instructions: string | null; updatedByUserId: string | null; updatedByAgentId: string | null }) {
+  return row.instructions === STUCK_TASK_INSTRUCTIONS && !row.updatedByUserId && !row.updatedByAgentId;
+}
