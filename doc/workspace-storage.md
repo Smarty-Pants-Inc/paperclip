@@ -531,7 +531,10 @@ The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
 Unreferenced superseded versions receive a seven-day grace. Before cleanup a
 published save needs a readable committed descendant in the same workspace
-or an explicit owner retirement receipt. Deleting a workspace, losing its
+or an explicit owner retirement receipt. A compressed descendant is readable
+only when its list and every file in it pass the checks of a restore; cleanup
+opens them all, and writes nothing. In the first format cleanup checks the
+stored object, not each file. Deleting a workspace, losing its
 pointer or retiring an unfinished upload is not such a receipt. Unproven
 legacy cleanup claims return to committed without a deadline. Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences

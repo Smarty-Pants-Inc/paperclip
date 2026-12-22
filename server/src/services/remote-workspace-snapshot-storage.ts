@@ -134,7 +134,8 @@ export async function retireWorkspaceSnapshot(db: Db, input: {
 
 /** Never use a cached restore to prove that the replacement still exists.
  * The normal download verifies size, ciphertext digest, authentication and
- * the bound plaintext digest before its scratch files are discarded. */
+ * the bound plaintext digest before its scratch files are discarded. Those
+ * prove the object, not its files: a compressed one is also opened whole. */
 export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow,
   role: "candidate" | "successor", signal?: AbortSignal) {
   if (![WORKSPACE_ARCHIVE_FORMAT, COMPRESSED_WORKSPACE_ARCHIVE_FORMAT].includes(row.format)) failure("format_invalid");
@@ -144,7 +145,11 @@ export async function verifyRetentionSnapshot(storage: StorageService, row: Snap
   if (role === "candidate") return;
   const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-retention-"));
   try {
-    await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: path.join(scratch, "archive"), signal });
+    const archivePath = path.join(scratch, "archive");
+    await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: archivePath, signal });
+    if (row.format !== COMPRESSED_WORKSPACE_ARCHIVE_FORMAT) return;
+    const { checkWorkspaceArchiveFile } = await import("./saved-workspace-archive.js");
+    await checkWorkspaceArchiveFile(archivePath, ref.manifestDigest, signal);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
