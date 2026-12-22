@@ -175,18 +175,19 @@ const DUTY = new RegExp([
 ].join("|"), "iu");
 // A question, a condition, or where the file has to be.
 const MAY_ASK = new RegExp([DUTY.source,
-  "^\\W*(?:is|are|was|were|has|have|had|can|could|did|does|do)\\b|\\b(?:if|once|until|unless|before|(?<!-)only|as soon as|without)\\b",
+  "^\\W*(?:is|are|was|were|has|have|had|can|could|did|does|do)\\b|\\b(?:if|once|until|unless|before|(?<!-)only|as soon as|without|for (?:upload|delivery|sending|\\w+ to))\\b",
   "\\b(?:here|attached|uploaded|on (?:this|the) (?:task|issue)|(?:an?|one|separate) (?:[\\w-]+ ){0,2}(?:file|attachment|download))\\b",
 ].join("|"), "iu");
-const REFERS_TO_FILE = new RegExp(`${NAMES_OUTPUT.source}|\\b(?:files?|attachments?|downloads?|it|them)\\b|^\\W*(?:this|that|these|those|they)\\b`
-  + "|\\b(?:this|that|these|those|both|ones?|some|all(?: \\w+)?)(?=\\s*(?:$|[.,;:)!]|(?:to|on|into|as|for|and|up|back|again)\\b))", "iu");
+const REFERS_TO_FILE = new RegExp(`${NAMES_OUTPUT.source}|\\b(?:files?|attachments?|downloads?|copies|archives?|zips?|it|them)\\b|^\\W*(?:this|that|these|those|they)\\b`
+  + "|\\b(?:this|that|these|those|both|ones?|some|all(?: \\w+)?)(?=\\s*(?:$|[.,;:)!]|(?:to|on|into|as|for|and|up|back|again|\\w+ed)\\b))", "iu");
 // An order by its shape ("repair the files", "sort it out"; not "writes it" or "compiled the files") or by a common verb ("upload results").
-const ORDER = new RegExp("^\\W*(?:@[\\w-]+\\s+)?(?:(?:please|also|next|first|finally|kindly)\\s+)?(?:"
+const BEFORE_VERB = "^\\W*(?:\\d+[.)]\\s*)?(?:@[\\w-]+\\s+)?(?:(?:please|also|then|now|next|first|finally|kindly|just|and|\\w+ly)\\s+){0,4}(?:re-)?";
+const ORDER = new RegExp(`${BEFORE_VERB}(?:`
   + "(?:get|put|add|drop|include|copy|leave|upload|share|submit|register|hand|post|e-?mail|mail|place|store|keep|move|zip|compress|archive|package|bundle|collect|convert|turn|merge|bring|fetch|download|show|link|finish|reply|respond|report|send|give|return|provide|publish|attach"
   + "|create|make|write|save|export|generate|produce|prepare|build|fix|repair|correct|restore|redo|update|replace|translate|rename)(?![-\\w])"
   + "|(?!(?:the|that|which|what|how|why|because|when|while|if|unless|until|before|whether|ran|read|in|on|at|of|for|from|with|after|once|by|as|per|since|during|than|is|are|was|were|has|had|can|not|both|all|\\w+ed|\\w*[^s\\W]s)\\b)[a-z]+\\s+"
   + "(?:(?:over|back|up|in|out|off|down|with)\\s+)?(?:me|us|him|her|it|them|this|that(?!\\s+(?:the|an?|no|every|its|their)\\b)|these|those|the|an?|my|your|our|its|their|all|both|every(?:thing)?|each|any|one|two)\\b)", "iu");
-const STARTS_LIKE_ORDER = /^\W*(?!(?:the|an?|its|their|no|not|nothing|nobody|every|each|all|both|he|she|it|they|there|once|in|on|at|of|for|from|with|into|by|after|since|during)\b)[a-z]+(?![-\w])/iu;
+const STARTS_LIKE_ORDER = /^\W*(?!(?:the|an?|its|their|no|not|nothing|nobody|every|each|all|both|he|she|it|they|there|once|until|when|while|because|in|on|at|of|for|from|with|into|by|after|since|during)\b)[a-z]+(?![-\w])/iu;
 const PARTS = /[,;:()|→]|[-=]>|\s[-–—]\s|\b(?:and|but|or|so|to)\b/iu;
 // "The write cap", "75 related files", "in the usual files": a piece of a longer report.
 const PIECE_OF_REPORT = /^\W*(?:the|an?|its|their|no|not|every|each|\d\S*|in|on|at|of|for|from|with|into|by|read|files?|attachments?|downloads?|th(?:is|at|ese|ose)\s+\w+|\w+[^e\W]ed)\b/iu;
@@ -195,9 +196,53 @@ const mainClause = (text: string) => text.replace(/(?<=[\w)"'`*”’])\s+(?:tha
 const reports = (text: string) => REPORTS.test(mainClause(text));
 const partAsks = (part: string) => ORDER.test(part) || (REFERS_TO_FILE.test(part) && !reports(part) && !PIECE_OF_REPORT.test(part));
 
-const NAMES_FILE = new RegExp(`${NAMES_OUTPUT.source}|\\b(?:files?|attachments?|downloads?|them)\\b`, "iu");
-/** "Fix both files.": an order that names the file, anywhere in the text. */
-const ordersFile = (text: string, names = NAMES_FILE) => mainClause(text).split(PARTS).some(part => ORDER.test(part) && names.test(part));
+const NAMES_FILE = new RegExp(`${NAMES_OUTPUT.source}|\\b(?:files?|attachments?|downloads?|them|copies|archives?|zips?|deliverables?)\\b`, "iu");
+const HANDS_OVER = /\b(?:re-?)?(?:upload|send|share|submit|attach|deliver|publish|e-?mail|hand|forward|transfer|ship|circulate?|distribute?|dispatch)(?:s|ed|d|ted|ting|ing)?\b/iu;
+const STARTS_WITH_GIVING = new RegExp(`${BEFORE_VERB}(?:put|add|drop|include|copy|leave|register|post|mail|place|store|move|zip|pack|package|bundle|bring|give|return|provide|push|pass|release|insert|append|enclose|present|supply|back[- ]?up|check[- ]?in|load|import|deposit)(?![-\\w])`, "iu");
+const STARTS_WITH_MAKING = new RegExp(`${BEFORE_VERB}(?:get|collect|compress|archive|convert|turn|merge|join|combine|split|sign|encrypt|print|scan|fetch|download|create|make|write|save|export|generate|produce|prepare|fix|repair|correct|restore|redo|recreate|rebuild|rework|resize|translate|rename)(?![-\\w])`, "iu");
+const STARTS_LIKE_REPORT = /^\W*(?:the|an?|its|their|no|nothing|nobody|every|each|all|both|it|they|this|that|these|those|there|he|she|\d\S*|in|on|at|after|since|during|files?|attachments?|downloads?)\b/iu;
+const POINTS_AT_FILE = /\b(?:the (?:two|parts|pieces|results?|outputs?|package|bundle)|both|everything)(?=\s*(?:$|[.,;:)!]|(?:to|on|into|as|for|and|up|back|again)\b))/iu;
+// In another paragraph an order can be about the file whatever its verb: "Finalize the report.", "Install on the server." Only a verb that
+// looks, answers or waits is about something else ("Check the size.", "Say yes or no."), and a heading with a number ("Round 2") is no order.
+const LOOKS_OR_ANSWERS = /^\W*(?:(?:please|also|then|next|first|finally|kindly|just|never|\w+ly)\s+)*(?:check|say|tell|reply|answer|report|approve|refuse|decide|confirm|explain|compare|measure|start|stop|find|run|call|wait|test|review|read|note|see|look|ask|choose|do|be|repeat|remember|think|describe|judge|rate|try|(?:you|we|i)\s+(?:\w+\s+)?(?:nothing|no|not|only)|thanks?|hi|hello|yes|ok|exactly|(?:any|every|some)thing|one|two|three)(?![-\w])|^\W*(?:[\w-]+\s+)?\S+ v?\d+\W*$|^\W*\w+ly\W*$/iu;
+const NO_VERB = /^\W*(?:\d+\W+)?(?:the|an?|its|their|no|not|nothing|nobody|every|each|all|both|he|she|it|they|this|that|these|those|there|once|until|when|while|if|because|in|on|at|of|for|from|with|without|into|by|after|before|since|during|as|than|\w+(?<!\b(?:emb|sh|shr|fe|se|spe|ne|proce))ed)\b/iu;
+const mayOrder = (part: string) => /^\W*(?:\d+\W+)?[a-z]+(?:-[a-z]+)*(?![-\w])/iu.test(part) && !NO_VERB.test(part) && !LOOKS_OR_ANSWERS.test(part) && !reports(part);
+/** The parts of a line that may be an order. A line that holds a data object, such as `Settings {"retries": 2}`, is data. */
+const orderParts = (text: string) => /\{[^{}]*:[^{}]*\}/u.test(text) ? [] : mainClause(text).split(PARTS);
+const FENCE = /^\s*(`{3,}|~{3,})\s*(\S?)/u;
+/** The paragraph of every sentence, and the paragraphs that hold a line that starts like an order, outside code blocks and tables. */
+function paragraphsWithOrders(sentences: string[]) {
+  const orders = new Set<number>();
+  let paragraph = 0;
+  let fenced = false;
+  const paragraphs = sentences.map(text => {
+    if (!text.trim()) paragraph += 1;
+    if (FENCE.test(text)) fenced = !fenced;
+    else if (!fenced && !/^\s*\|/u.test(text) && !/^\W*(?:then\s+)?(?:replace|update)\b/iu.test(text) && orderParts(text).slice(0, 1).some(mayOrder)) orders.add(paragraph);
+    return paragraph;
+  });
+  return { paragraphs, orders };
+}
+const EMPHASIS = /(?<!`)`(?!`)|\*+|(?<![\p{L}\p{N}])_+|_+(?![\p{L}\p{N}])/gu;
+const plainlyReports = (text: string) => STARTS_LIKE_REPORT.test(text) && reports(text) && !MAY_ASK.test(text)
+  && !text.split(PARTS).some(partAsks);
+/** Whether a line anywhere else in the text may ask for the file: it names a file or an output, or speaks of making or handing
+ * over something, and does not plainly report. "Upload:", "- results.pdf" and "Securely upload both files." all do.
+ */
+const mayAskElsewhere = (text: string) => (NAMES_FILE.test(text) || HANDS_OVER.test(text) || STARTS_WITH_MAKING.test(text)
+  || text.split(PARTS).some(part => STARTS_WITH_GIVING.test(part))) && !plainlyReports(text);
+/** The same for every sentence. In a fenced block of code or data only a clear order counts: "Upload: results.pdf". */
+function mayAskBySentence(sentences: string[]): boolean[] {
+  let fence: string | undefined;
+  return sentences.map(text => {
+    const [, mark, info] = FENCE.exec(text) ?? [];
+    if (mark && (!fence || (mark.startsWith(fence) && !info))) {
+      fence = fence ? undefined : mark;
+      return false;
+    }
+    return fence ? mainClause(text).split(PARTS).some(part => ORDER.test(part) && (NAMES_FILE.test(part) || HANDS_OVER.test(part))) : mayAskElsewhere(text);
+  });
+}
 
 /** Whether the sentence, or another one in the text, may ask for the file. An unclear one near it does. */
 function mayAskForFile(sentences: string[], index: number): boolean {
@@ -217,19 +262,23 @@ function mayAskForFile(sentences: string[], index: number): boolean {
     for (; found.length < 5 && sentences[at]?.trim(); at += step) found.push(sentences[at]!);
     return found;
   };
-  const wanted = (text: string) => /\b(?:please|wants?|wanted|needs?|needed|(?:task|job|goal|aim)(?: is\b|:))/iu.test(text);
+  const wanted = (text: string) => /\b(?:please|wants?|wanted|needs?|needed|(?:task|job|goal|aim)(?: is|(?=:))|your (?:job|task|part|turn))\b/iu.test(text);
   const wants = (text: string) => wanted(text) || (REFERS_TO_FILE.test(text) && (!reports(text) || MAY_ASK.test(text)));
   // An order that comes first can be about something else: "Say that the check is done." After the report every order counts,
   // and so does a sentence that may be one: "Sort by month."
   return near(-1).some(text => wants(text) || mainClause(text).split(PARTS).some(part => REFERS_TO_FILE.test(part) && partAsks(part)))
     || near(1).some(text => wants(text) || DUTY.test(text) || text.split(PARTS).some(partAsks) || (STARTS_LIKE_ORDER.test(text) && !reports(text)))
-    // In another paragraph only what speaks of the file counts: "Fix that.", "Please look at it.", "Anna needs the files."
-    || [...near(-1, true), ...near(1, true)].some(text => ordersFile(text, REFERS_TO_FILE) || (REFERS_TO_FILE.test(text) && wanted(text)) || (NAMES_FILE.test(text) && MAY_ASK.test(text)));
+    || [near(-1, true), near(1, true)].some(texts => texts.slice(0, texts.findIndex(text => FENCE.test(text)) >>> 0).some(text => orderParts(text).some(mayOrder)))
+    || [...near(-1, true), ...near(1, true)].some(text => /\b(?:due|belongs?|wait(?:s|ing)|expect(?:s|ed)|wants?|wanted|needs?|needed|yours|promised|owed)\b/iu.test(text))
+    // In the next paragraph "it" or "that" can be the file: "Fix that.", "Please look at it."
+    || [...near(-1, true), ...near(1, true)].some(text => mainClause(text).split(PARTS).some(part => ORDER.test(part) && (REFERS_TO_FILE.test(part) || POINTS_AT_FILE.test(part)))
+      || (REFERS_TO_FILE.test(text) && ((STARTS_LIKE_ORDER.test(text) && !reports(text)) || wanted(text) || /\b(?:must|should|(?:has|have) to|(?:can|could|would) (?:you|someone|somebody)|look at)\b/iu.test(text))));
 }
 
 /** In "the write cap and the files" or "a later build stage can replace that file" the verb is part of a
  * noun. Such a verb is skipped only when its noun phrase ends before the file is named, only a report
- * comes before it, and nothing in the paragraph may ask for the file. Every other sentence keeps counting. "Export" always counts: as a noun it is an output itself.
+ * comes before it, and nothing else in the text may ask for the file. Every other sentence keeps counting.
+ * "Export" always counts: as a noun it is an output itself.
  */
 function verbOnlyNamesThing(verb: string, before: string, after: string, file: RegExp, sentence: string): boolean {
   if (/^export$/iu.test(verb) || !ENDS_NOUN_PHRASE.test(after.slice(0, Math.max(0, after.search(file))))) return false;
@@ -245,12 +294,18 @@ function verbOnlyNamesThing(verb: string, before: string, after: string, file: R
 function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
   const sentences = objective.replaceAll("\\_", "_").split(/(?:[.!?](?:\s|$)|\n)/iu);
   let precedingFileOutput = false;
-  let fileOrdered: boolean | undefined;
+  const plain = sentences.map(text => text.replace(EMPHASIS, " "));
+  let elsewhere: boolean[] | undefined;
+  let found: ReturnType<typeof paragraphsWithOrders> | undefined;
+  const orderedElsewhere = (index: number) => {
+    found ??= paragraphsWithOrders(plain);
+    return found.orders.size > (found.orders.has(found.paragraphs[index]!) ? 1 : 0);
+  };
   return sentences.some((sentence, index) => {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
     const negationPattern = /\b(?:do not|don['’]t|never|no need to)\b/iu;
     let asks: boolean | undefined;
-    const mayAsk = () => asks ??= mayAskForFile(sentences, index) || (fileOrdered ??= sentences.some(text => ordersFile(text)));
+    const mayAsk = () => asks ??= mayAskForFile(plain, index) || orderedElsewhere(index) || (elsewhere ??= mayAskBySentence(plain)).some((may, at) => may && at !== index);
     const outputsForClause = (clause: string, prohibitionOpen: boolean) => {
       const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)]
         .filter(verb => mayAsk() || !verbOnlyNamesThing(verb[0], clause.slice(0, verb.index), clause.slice(verb.index + verb[0].length), file, sentence));

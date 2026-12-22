@@ -41,6 +41,9 @@ describeEmbeddedPostgres("a done report with no file", () => {
     "The branch was reviewed. The write cap and the agent files passed 20 of 20. The logs are clean.",
     "The write cap and the agent files passed 20 of 20.\n\nThe files are unchanged.",
     "The write cap and the agent files passed 20 of 20.\n\nYou are the reviewer. Reply with yes or no.",
+    "The write cap and the agent files passed 20 of 20.\n\nRun the script below.\n\n```js\nread(\"rev.json\");\n```",
+    "The write cap and the agent files passed 20 of 20.\n\nCheck the size. Say yes or no.",
+    "The write cap and the agent files passed 20 of 20.\n\nSettings {\"retries\": 2}",
   ])("closes a task that asks for none: %s", async description => {
     expect(await finish(description)).toEqual({ status: "done", refusal: false });
   });
@@ -103,6 +106,30 @@ describeEmbeddedPostgres("a done report with no file", () => {
     "The build passed and the files are ready.\n\nSend them to Anna.",
     "Fix both files.\n\nThe build is broken in two files.",
     "The build is broken in two files -> fix them.",
+    // In another paragraph a line that names a file, or speaks of handing over, asks unless it plainly reports.
+    "The build is split into two files.\n\nUpload results.pdf and results.csv.",
+    "The build is split into two files.\n\nUpload: results.pdf and results.csv.",
+    "The build is split into two files.\n\nUpload:\n- results.pdf\n- results.csv",
+    "The build is split into two files.\n\nUpload (both files).",
+    "The build is split into two files.\n\nUpload to the shared folder.",
+    "The build is split into two files.\n\nSecurely upload both files.",
+    "The build is split into two files.\n\nRe-upload both files.",
+    "The build is split into two files.\n\nBackground: none.\n\nSigned copies by Friday.",
+    "The build is split into two files.\n\n```\nUpload: results.pdf\n```",
+    "Upload:\n- results.pdf\n\nThe build is split into two files.",
+    // There an order counts whatever its verb is, with or without marks around it.
+    "The build is split into two files.\n\n__Upload both files__",
+    "The build is split into two files.\n\n_Upload both files_",
+    "The build is split into two files.\n\n- _Securely upload both files_",
+    "The build is split into two files.\n\nPass the results to Anna.",
+    "The build is split into two files.\n\nPush to the portal.",
+    "The build is split into two files.\n\nCombine the parts.",
+    "The build is split into two files.\n\nStep 2: encrypt the parts.",
+    "The build is split into two files.\n\nPassword-protect both.",
+    "The build is split into two files.\n\nEnsure both reach the client.",
+    "The build is split into two files.\n\nFinalize the report.",
+    "The build is split into two files.\n\nA copy is due on Friday.",
+    "The build is split into two files.\n\nThe limit is 10 MB.\n\nInstall on the server.",
   ])("keeps a task that asks for one open: %s", async description => {
     expect(await finish(description)).toEqual({ status: "in_progress", refusal: true });
   });
