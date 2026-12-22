@@ -13,6 +13,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { fastResponseService, enqueueFastResponse, fastResponseSourceCurrent, fastResponseTurnQueued } from "./fast-responses.js";
 import { fastResponseRequests } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
+import { isOperatorRefusal } from "./new-private-root.js";
 import { createHash, randomUUID } from "node:crypto";
 import WebSocket from "ws";
 import { and, asc, eq, getTableColumns, inArray, isNull, ne, sql } from "drizzle-orm";
@@ -2230,13 +2231,15 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
     delivery: typeof chatDeliveries.$inferSelect,
     error: unknown,
   ) {
+    // The operator's refusal does not pass by waiting: a default project that is closed takes no new task.
+    const refused = isOperatorRefusal(error);
     await db
       .update(chatDeliveries)
       .set({
-        state: "retry",
+        state: refused ? "failed" : "retry",
         attempts: delivery.attempts + 1,
         redactedError: diagnostic(error),
-        nextAttemptAt: new Date(
+        nextAttemptAt: refused ? null : new Date(
           Date.now() +
             Math.min(300_000, 1000 * 2 ** Math.min(delivery.attempts, 8)),
         ),
