@@ -390,6 +390,8 @@ import {
 } from "./run-identity.js";
 import {
   authorizeFailedChatRunRetryWake,
+  inboundChatSendersMayStart,
+  isReviewedChatRun,
 } from "./durable-chat-wakeup.js";
 import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 import {
@@ -419,7 +421,6 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  CHAT_PROVIDERS,
   ISSUE_BLOCKER_STALLED_WAKE_REASON,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
   isEnvironmentDriverSupportedForAdapter,
@@ -2976,12 +2977,7 @@ export function heartbeatService(
       }
       if (
         issueId &&
-        ((issueContext?.status === "in_review" &&
-          CHAT_PROVIDERS.some(
-            (provider) =>
-              context.source === `chat:${provider}` ||
-              context.source === `chat:${provider}:recovery`,
-          )) ||
+        (isReviewedChatRun(issueContext?.status, context.source) ||
           (context.source === "issue.interaction.respond" &&
             context.externalChatContinuation === true &&
             context.interactionKind === "ask_user_questions" &&
@@ -3003,6 +2999,10 @@ export function heartbeatService(
           },
         });
         if (!attested) throw new ReviewedChatBindingDeniedError(denialReason);
+        // The claim leaves a reviewed run's senders to this setup, so the claim's own sender rule applies here.
+        if (isReviewedChatRun(issueContext?.status, context.source) && !(await inboundChatSendersMayStart(db, {
+          companyId: agent.companyId, issueId, commentIds: extractWakeCommentIds(context),
+        }))) throw new ReviewedChatBindingDeniedError("principal_denied");
         context[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY] = true;
       }
       const wakeCommentId = deriveCommentId(context, null);

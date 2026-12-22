@@ -1,6 +1,7 @@
 import { slackDeliveryMeetsMentionRequirement } from "./chat-channels/slack/wake-authority.js";
 import { createHash } from "node:crypto";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, issues, type Db } from "@paperclipai/db";
+import { CHAT_PROVIDERS } from "@paperclipai/shared";
 import { and, desc, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-authorization-error.js";
@@ -78,6 +79,40 @@ export async function authorizeCommittedChatResponse(
   const authority = committedChatResponseAuthorities.get(db);
   if (!authority) throw new CommittedChatResponseAuthorizationError();
   await authority(tx, input);
+}
+
+type InboundChatSenderAuthority = (tx: Db, input: { companyId: string; issueId: string; commentId: string }) => Promise<boolean>;
+
+const inboundChatSenderAuthorities = new WeakMap<Db, InboundChatSenderAuthority>();
+
+/** The live chat service answers whether the sender of an inbound chat message may still start work. */
+export function registerInboundChatSenderAuthority(db: Db, authority: InboundChatSenderAuthority): () => void {
+  inboundChatSenderAuthorities.set(db, authority);
+  return () => {
+    if (inboundChatSenderAuthorities.get(db) === authority) inboundChatSenderAuthorities.delete(db);
+  };
+}
+
+export function inboundChatSenderAuthority(db: Db): InboundChatSenderAuthority | undefined {
+  return inboundChatSenderAuthorities.get(db);
+}
+
+/** The same question for every message of one run, in a transaction of its own because the answer waits for row locks. */
+export async function inboundChatSendersMayStart(db: Db, input: { companyId: string; issueId: string; commentIds: string[] }): Promise<boolean> {
+  const authority = inboundChatSenderAuthority(db);
+  if (!authority) return true;
+  return db.transaction(async (tx) => {
+    for (const commentId of input.commentIds) {
+      if (!(await authority(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, commentId }))) return false;
+    }
+    return true;
+  });
+}
+
+/** A chat run on a task in review is not checked out; its setup asks the chat about every sender instead. */
+export function isReviewedChatRun(issueStatus: string | null | undefined, source: unknown): boolean {
+  return issueStatus === "in_review" &&
+    CHAT_PROVIDERS.some((provider) => source === `chat:${provider}` || source === `chat:${provider}:recovery`);
 }
 
 export interface FailedChatRunRetryAuthorizationInput {
