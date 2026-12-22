@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { cp, mkdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, readdir, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { cpSync, existsSync } from "node:fs";
 import express from "express";
 import request from "supertest";
+import { createMaintenanceS3Boundary } from "../helpers/maintenance/s3-boundary.js";
 import { agentRoutes } from "../../routes/agents.js";
 import { errorHandler } from "../../middleware/index.js";
 import { createIsolatedTestHome } from "../helpers/isolated-test-home.js";
@@ -29,25 +30,39 @@ import { createGitHubHarness } from "./github-harness.js";
 import { createRetryFixtures } from "./retry-fixtures.js";
 import { boardActor, describeEmbeddedPostgres, makeMessage } from "./providers.js";
 
-const endpoint = process.env.PAPERCLIP_TEST_S3_ENDPOINT;
-async function useStore() {
-  if (!endpoint || new URL(endpoint).hostname !== "127.0.0.1") throw new Error("Use an isolated loopback S3 endpoint");
-  const bucket = `retry-${randomUUID()}`;
-  const client = new S3Client({ endpoint, region: "us-east-1", forcePathStyle: true });
-  try {
-    await client.send(new CreateBucketCommand({ Bucket: bucket }));
-    await client.send(new PutBucketVersioningCommand({ Bucket: bucket, VersioningConfiguration: { Status: "Enabled" } }));
-  } finally { client.destroy(); }
+// An isolated loopback S3 when one is supplied. Otherwise the repository's own S3 boundary: the native
+// CI lane supplies no endpoint, and these cases must run there.
+const supplied = process.env.PAPERCLIP_TEST_S3_ENDPOINT;
+let endpoint = supplied ?? "", bucket = "maintenance-test", loopback: ReturnType<typeof createMaintenanceS3Boundary>["server"] | undefined;
+async function openStore() {
+  if (supplied) {
+    if (new URL(supplied).hostname !== "127.0.0.1") throw new Error("Use an isolated loopback S3 endpoint");
+    bucket = `retry-${randomUUID()}`;
+    const client = new S3Client({ endpoint, region: "us-east-1", forcePathStyle: true });
+    try {
+      await client.send(new CreateBucketCommand({ Bucket: bucket }));
+      await client.send(new PutBucketVersioningCommand({ Bucket: bucket, VersioningConfiguration: { Status: "Enabled" } }));
+    } finally { client.destroy(); }
+    return;
+  }
+  loopback = createMaintenanceS3Boundary().server;
+  await new Promise<void>(resolve => loopback!.listen(0, "127.0.0.1", resolve));
+  endpoint = `http://127.0.0.1:${(loopback.address() as { port: number }).port}`;
+}
+/** Each call is an empty store: its own prefix in the suite's bucket. */
+function useStore() {
+  const prefix = `store-${randomUUID()}`;
+  if (!supplied) for (const name of ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]) vi.stubEnv(name, "owned-fixture");
   vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
   vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
   vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", bucket);
   vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
   vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
-  vi.stubEnv("PAPERCLIP_STORAGE_S3_PREFIX", "");
-  return bucket;
+  vi.stubEnv("PAPERCLIP_STORAGE_S3_PREFIX", prefix);
+  return prefix;
 }
 
-(endpoint ? describeEmbeddedPostgres : describe.skip)("restored external chat history at provider dispatch", () => {
+describeEmbeddedPostgres("restored external chat history at provider dispatch", () => {
   const h = createChatChannelHarness();
   const rf = createRetryFixtures(h, createGitHubHarness(h));
   const server = createServer();
@@ -55,6 +70,7 @@ async function useStore() {
   let isolated: ReturnType<typeof createIsolatedTestHome>;
   let root: string;
   beforeAll(async () => {
+    await openStore();
     registerLocalRuntimeApiServer(server);
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     setupRunnerPrpWebSocketServer(server);
@@ -68,6 +84,8 @@ async function useStore() {
     runnerPrpWebSocketInternals.resetForTests();
     server.closeAllConnections();
     await new Promise<void>(resolve => server.close(() => resolve()));
+    loopback?.closeAllConnections();
+    await new Promise<void>(resolve => loopback ? loopback.close(() => resolve()) : resolve());
   });
 
   async function failedRequest(options: { unbound?: boolean; refuseResume?: boolean; resetDuringOpen?: boolean } = {}) {
@@ -76,7 +94,7 @@ async function useStore() {
     root = isolated.home;
     vi.stubEnv("PAPERCLIP_HOME", root);
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
-    await useStore();
+    useStore();
     const fixture = await h.seedCompany();
     const { companyId, assignedAgentId: agentId } = fixture;
     const cwd = join(root, "task");
@@ -239,7 +257,23 @@ async function useStore() {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
       return run;
     };
-    return { db, companyId, issueId, agentId, runId, prior, checkpoint, normalizedSessionId, pointer, firstTurn, heartbeat,
+    /** The saved history of each copy kept in this session's quarantine. */
+    const quarantined = async () => {
+      const kept = join(scope, "failover-backups/quarantine");
+      return Promise.all((await readdir(kept).catch(() => [])).map(name =>
+        readFile(join(kept, name, "codex-home/sessions/provider.json.turns"), "utf8").catch(() => name)));
+    };
+    /** At the pin's commit: after the first authorization, before the download. */
+    const afterPin = async (statement: string, run: () => Promise<void>) => {
+      await db.execute(sql.raw(`create function change_after_pin() returns trigger language plpgsql as $$ begin ${statement} return new; end $$`));
+      await db.execute(sql`create trigger change_on_pin after update of payload on chat_actions for each row
+        when (new.kind = 'failed_run_retry' and new.payload->'restore' is not null and old.payload->'restore' is null) execute function change_after_pin()`);
+      try { await run(); } finally {
+        await db.execute(sql`drop trigger change_on_pin on chat_actions`);
+        await db.execute(sql`drop function change_after_pin()`);
+      }
+    };
+    return { quarantined, afterPin, db, companyId, issueId, agentId, runId, prior, checkpoint, normalizedSessionId, pointer, firstTurn, heartbeat,
       calls, history: () => readFile(join(home, "sessions/provider.json.turns"), "utf8"), row, current, scope, requestRetry, queue, dispatch, service: f.service };
   }
 
@@ -270,13 +304,13 @@ async function useStore() {
 
   realProcessIt.each(["missing", "corrupt"])("a %s store object leaves a bounded, retriable refusal", async fault => {
     const { row, current, queue } = await failedRequest();
-    // A new private bucket presents a missing or damaged object at the
-    // same key, leaving the original version intact.
-    const bucket = await useStore();
+    // An empty store presents a missing or damaged object at the same key,
+    // leaving the original intact.
+    const prefix = useStore();
     if (fault === "corrupt") {
       const client = new S3Client({ endpoint, region: "us-east-1", forcePathStyle: true });
       try {
-        await client.send(new PutObjectCommand({ Bucket: bucket, Key: String(row.reference.objectKey), Body: "bad object" }));
+        await client.send(new PutObjectCommand({ Bucket: bucket, Key: `${prefix}/${String(row.reference.objectKey)}`, Body: "bad object" }));
       } finally { client.destroy(); }
     }
     const { result, action } = await queue();
@@ -333,7 +367,7 @@ async function useStore() {
   }, 90_000);
 
   realProcessIt.each(["pending", "stale run", "stale pointer", "stale cursor", "unreadable slots", "symlink parent"])("does not publish over uncertain history: %s", async fault => {
-    const { db, row, prior, pointer, current, scope, queue } = await failedRequest();
+    const { db, row, prior, pointer, current, scope, queue, quarantined, firstTurn } = await failedRequest();
     if (fault === "stale pointer") await db.update(agentTaskSessions).set({ lastRunId: prior.id }).where(eq(agentTaskSessions.id, pointer.id));
     const backups = join(scope, "failover-backups");
     if (fault === "pending") await db.insert(nativeHarnessBackups).values({ ...row, status: "pending", id: randomUUID() });
@@ -358,7 +392,95 @@ async function useStore() {
     if (fault === "unreadable slots") {
       for (const file of originals) expect.soft(await readFile(file, "utf8").catch(() => null)).toBe(file.slice(0, -8));
     } else expect(existsSync(current)).toBe(false);
+    // Only the cursor is checked after the store copy was unpacked. That copy stays readable.
+    expect.soft(await quarantined()).toEqual(fault === "stale cursor" ? [firstTurn] : []);
   }, 90_000);
+
+  realProcessIt("a refusal after the unpack keeps the real candidate once, for the cursor and for authorization", async () => {
+    const { db, scope, current, queue, quarantined, firstTurn, afterPin, agentId } = await failedRequest();
+    const path = join(scope, "control-plane/control-plane-state.json");
+    const control = await readFile(path, "utf8");
+    await writeFile(path, JSON.stringify({ ...JSON.parse(control), ackedSourceSeq: 8 }));
+    const first = await queue();
+    for (let attempt = 1; attempt < 4; attempt++) {
+      expect(first.result.runId).toBeNull();
+      expect.soft(await quarantined()).toEqual([firstTurn]);
+      await db.update(chatActions).set({ status: "issued", updatedAt: new Date(0), result: { attemptCount: attempt } }).where(eq(chatActions.id, first.action.id));
+      await queue(first.action.id);
+    }
+    expect(existsSync(current)).toBe(false);
+    // The same bytes, now refused because the person lost the authority between the two checks.
+    await writeFile(path, control);
+    await db.update(chatActions).set({ status: "issued", updatedAt: new Date(0), result: { attemptCount: 0 },
+      payload: sql`${chatActions.payload} - 'restore'` }).where(eq(chatActions.id, first.action.id));
+    await afterPin(`update chat_endpoints set status = 'revoked' where assigned_agent_id = '${agentId}';`, async () => {
+      const { result, action } = await queue(first.action.id);
+      expect(result.runId).toBeNull();
+      expect(action.result?.code).toBe("failed_chat_retry_not_authorized");
+    });
+    expect(existsSync(current)).toBe(false);
+    expect.soft(await quarantined()).toEqual([firstTurn]);
+    expect.soft((await readdir(scope)).filter(name => name.startsWith("."))).toEqual([]);
+    expect.soft(await readdir(join(scope, "failover-backups"))).toEqual(["quarantine"]);
+  }, 90_000);
+
+  realProcessIt.each(["abandoned", "ended writer", "running writer", "recent"])("an earlier upload that never finished: %s", async kind => {
+    const { db, row, prior, queue, current, companyId } = await failedRequest();
+    const id = randomUUID();
+    const { material: _material, ...reference } = row.reference;
+    // A writer that failed says so on its row; one that was killed cannot.
+    const evidence = { ...reference, ...(kind === "ended writer" ? { writerEndedAt: new Date().toISOString() } : {}) };
+    await db.insert(nativeHarnessBackups).values({ ...row, id, runId: prior.id, status: "pending", reference: evidence,
+      createdAt: ["recent", "ended writer"].includes(kind) ? new Date() : new Date(Date.now() - 2 * 60 * 60_000) });
+    if (kind === "running writer") await db.update(nativeRunFinalizations).set({ leaseOwner: "writer", leaseExpiresAt: new Date(Date.now() + 60_000) })
+      .where(eq(nativeRunFinalizations.runId, prior.id));
+    const { result, action } = await queue();
+    const [upload] = await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, id));
+    expect(await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.companyId, companyId))).toHaveLength(2);
+    expect(upload!.reference).toEqual(evidence);
+    if (["abandoned", "ended writer"].includes(kind)) {
+      expect.soft(upload!.status).toBe("abandoned");
+      expect.soft(result.runId, JSON.stringify(action.result)).toBeTruthy();
+      expect.soft(existsSync(current)).toBe(true);
+    } else {
+      expect(upload!.status).toBe("pending");
+      expect(result.runId).toBeNull();
+      expect(action.result).toMatchObject({ code: "failed_chat_retry_backup_unavailable", retryable: true });
+    }
+  }, 90_000);
+
+  realProcessIt("a direct Retry whose saved session was repaired can be authorized again after its checks ran out", async () => {
+    const { db, service, companyId, agentId, issueId, runId, row, queue, dispatch, history, firstTurn } = await failedRequest();
+    const authorize = (initiatedByUserId = "owner-user") => db.transaction(tx => service.prepareFailedChatRunRetry(tx,
+      { companyId, issueId, agentId, failedRunId: runId, initiatedByUserId }));
+    const { actionId } = await authorize();
+    const store = process.env.PAPERCLIP_STORAGE_S3_PREFIX!;
+    useStore(); // An empty store: every check refuses.
+    for (let attempt = 0; attempt < 9; attempt++) {
+      await db.update(chatActions).set({ status: "issued", updatedAt: new Date(0), result: { attemptCount: attempt } }).where(eq(chatActions.id, actionId));
+      expect((await queue(actionId)).result.runId).toBeNull();
+    }
+    const read = async () => (await db.select().from(chatActions).where(eq(chatActions.id, actionId)))[0]!;
+    expect(await read()).toMatchObject({ status: "failed", result: { code: "failed_chat_retry_backup_unavailable", retryable: false } });
+    // Still damaged in a way that is known before the transfer: refused, and the ended action is unchanged.
+    await db.update(nativeHarnessBackups).set({ status: "superseded" }).where(eq(nativeHarnessBackups.id, row.id));
+    const ended = await read();
+    await expect.soft(authorize()).rejects.toMatchObject({ status: 409 });
+    expect(await read()).toEqual(ended);
+    // Repaired: the store answers again, and the same bytes are the current save under a new row.
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_PREFIX", store);
+    await db.update(nativeHarnessBackups).set({ status: "current" }).where(eq(nativeHarnessBackups.id, row.id));
+    expect(await authorize()).toMatchObject({ actionId });
+    const { result, action } = await queue(actionId);
+    expect.soft(action.result).toMatchObject({ code: "failed_chat_retry_durable", attemptCount: 1 });
+    expect(result.runId, JSON.stringify(action.result)).toBeTruthy();
+    // Admitted: one more authorization returns the same Retry and starts nothing else.
+    expect(await authorize()).toMatchObject({ actionId });
+    expect((await queue(actionId)).result.runId).toBe(result.runId);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, actionId))).toHaveLength(1);
+    expect((await dispatch(result.runId!)).status).toBe("succeeded");
+    expect(await history()).toBe(`${firstTurn}provider-turn-2\n`);
+  }, 120_000);
 
   realProcessIt("a publication becoming pending after the pin still prevents the rename", async () => {
     const { db, row, current, queue } = await failedRequest();

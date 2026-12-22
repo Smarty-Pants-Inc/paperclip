@@ -1,8 +1,8 @@
 import fs from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, readdir, rename, stat, symlink, readlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, stat, symlink, readlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { activityLog, agentTaskSessions, environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults,
   nativeProviderArtifacts, nativeProviderArtifactReferences, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
@@ -1095,63 +1095,5 @@ describeEmbeddedPostgres("durable native provider backups", () => {
     expect(await verifyDurableNativeHarnessBackup(f)).toBe(true);
     expect((await retention.tickCheckpoints()).expired).toBe(1);
     expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.id, before.id))).toHaveLength(0);
-  });
-  it("keeps a local slot with un-stored turns and the live session directory untouched across restore and refusal", async () => {
-    const f = await fixture();
-    await persistNativeHarnessBackup(f);
-    const backupRoot = join(f.home, "failover-backups");
-    // New local turns that never reached the durable store.
-    const localTurn = join(f.root, "codex", "sessions", "local-turn.json");
-    await chmod(join(f.root, "codex", "sessions"), 0o700);
-    await writeFile(localTurn, JSON.stringify({ turn: "not-yet-in-store" }), { mode: 0o600 });
-    const localManifest = JSON.stringify({ schema: "paperclip.native-harness-backup.v1", revision: "local-newer" });
-    await writeFile(join(f.root, "manifest.json"), localManifest, { mode: 0o600 });
-    // The live session directory, outside failover-backups.
-    const liveDir = join(f.home, "runner");
-    await mkdir(liveDir, { recursive: true, mode: 0o700 });
-    const liveFile = join(liveDir, "live-state.json");
-    await writeFile(liveFile, JSON.stringify({ live: true }), { mode: 0o600 });
-    const liveBefore = await readFile(liveFile);
-    const findQuarantined = async (name: string, content: string) => {
-      const found: string[] = [];
-      const visit = async (root: string) => {
-        for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
-          const path = join(root, entry.name);
-          if (entry.isDirectory()) await visit(path);
-          else if (entry.name === name && await readFile(path, "utf8").catch(() => "") === content) found.push(path);
-        }
-      };
-      await visit(join(backupRoot, "quarantine"));
-      return found;
-    };
-
-    // Refusal after the store copy was downloaded and unpacked: the unpacked
-    // copy must be quarantined, while the local slot and live directory survive.
-    const [stored] = await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest));
-    const fakeDigest = `sha256:${"f".repeat(64)}`;
-    await f.db.update(nativeHarnessBackups).set({
-      manifestSha256: fakeDigest,
-      reference: sql`jsonb_set(${nativeHarnessBackups.reference}, '{manifestSha256}', to_jsonb(${fakeDigest}::text))`,
-    }).where(eq(nativeHarnessBackups.id, stored.id));
-    await expect(restoreDurableNativeHarnessBackup({ ...f, backupRoot, replaceLocal: true })).rejects.toThrow("manifest_mismatch");
-    expect(await readFile(localTurn, "utf8")).toBe(JSON.stringify({ turn: "not-yet-in-store" }));
-    expect(await readFile(join(f.root, "manifest.json"), "utf8")).toBe(localManifest);
-    expect(await readFile(liveFile)).toEqual(liveBefore);
-    expect(await findQuarantined("manifest.json", localManifest)).toHaveLength(0);
-    expect((await findQuarantined("local-turn.json", JSON.stringify({ turn: "not-yet-in-store" }))).length).toBe(0);
-    expect(await findQuarantined("history.json", JSON.stringify(f.identity))).toHaveLength(1);
-
-    // A later successful restore may install the verified store copy, but it
-    // must not delete the displaced local slot holding un-stored turns.
-    await f.db.update(nativeHarnessBackups).set({
-      manifestSha256: stored.manifestSha256, reference: stored.reference,
-    }).where(eq(nativeHarnessBackups.id, stored.id));
-    expect(await restoreDurableNativeHarnessBackup({ ...f, backupRoot, replaceLocal: true })).toBe(true);
-    expect(JSON.parse(await readFile(join(backupRoot, "current", "manifest.json"), "utf8"))).toMatchObject({
-      schema: "paperclip.native-harness-backup.v1", ...f.identity,
-    });
-    expect(await findQuarantined("local-turn.json", JSON.stringify({ turn: "not-yet-in-store" }))).toHaveLength(1);
-    expect(await findQuarantined("manifest.json", localManifest)).toHaveLength(1);
-    expect(await readFile(liveFile)).toEqual(liveBefore);
   });
 });
