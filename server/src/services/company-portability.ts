@@ -83,8 +83,6 @@ import { findServerAdapter } from "../adapters/index.js";
 import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { INBOX_READ_DROPPED_WARNING, INBOX_READ_PERMISSION } from "./inbox-read-grant-scope.js";
-import { APPROVALS_DECIDE_DROPPED_WARNING, APPROVALS_DECIDE_PERMISSION } from "./approvals-decide-grant.js";
-// Fork: company packages never export or import the personal approvals:decide grant.
 import { ghFetch, gitHubApiBase, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
 import { accessService } from "./access.js";
@@ -3991,8 +3989,6 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const permissionGrantsByAgentId = new Map<string, PortableAgentPermissionGrant[]>();
     for (const row of agentPermissionGrantRows) {
       if (!VALID_PERMISSION_KEYS.has(row.permissionKey as PermissionKey)) continue;
-      // Fork: approvals:decide is a person's own delegation to their current main agent, never a package grant.
-      if (row.permissionKey === APPROVALS_DECIDE_PERMISSION) continue;
       const grants = permissionGrantsByAgentId.get(row.principalId) ?? [];
       grants.push({
         permissionKey: row.permissionKey as PermissionKey,
@@ -5359,21 +5355,6 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             entityType: "agent",
             entityId: agent.id,
             details: { reason: "packages_never_carry_inbox_read", slug: manifestAgent.slug ?? null },
-          });
-          continue;
-        }
-        // Fork: a package never carries approvals:decide; it is personal and granted only on its own route.
-        if (grant.permissionKey === APPROVALS_DECIDE_PERMISSION) {
-          warnings.push(`Dropped the approvals:decide grant for agent ${manifestAgent.slug ?? "(unnamed)"}: ${APPROVALS_DECIDE_DROPPED_WARNING}`);
-          await logActivity(db, {
-            companyId,
-            actorType: actorAgentId ? "agent" : "user",
-            actorId: actorAgentId ?? actorUserId ?? "system",
-            agentId: actorAgentId ?? null,
-            action: "company.import_approvals_decide_dropped",
-            entityType: "agent",
-            entityId: agent.id,
-            details: { reason: "packages_never_carry_approvals_decide", slug: manifestAgent.slug ?? null },
           });
           continue;
         }
