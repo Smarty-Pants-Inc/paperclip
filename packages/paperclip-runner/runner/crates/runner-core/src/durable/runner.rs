@@ -628,6 +628,11 @@ fn run_durable_runner_session<E: CommandExecutor>(
             executor.defer_parked_acpx_restore()?;
         }
     }
+    // Bind listener mode or resolve dial mode before processing commands. Dial
+    // reconnects retain the same validated addresses so DNS cannot redirect a
+    // retry after the trust decision.
+    // Fork: moved up, before the event below: a start that finds its port taken must leave no event that nobody receives.
+    let mut endpoint = RunnerTransportEndpoint::new(&config.connect_url, &config.run_id)?;
     if recovered && state.warm_transition.is_none() {
         state.reconnect_count = state.reconnect_count.saturating_add(1);
         state.record_diagnostic("runner restored its durable identity after process recovery");
@@ -643,10 +648,6 @@ fn run_durable_runner_session<E: CommandExecutor>(
     let mut notifications =
         crate::runtime_notifications::RuntimeNotifications::bind(&config.state_dir).ok();
     let mut task_memory = crate::task_memory::TaskMemoryMonitor::new();
-    // Bind listener mode or resolve dial mode before processing commands. Dial
-    // reconnects retain the same validated addresses so DNS cannot redirect a
-    // retry after the trust decision.
-    let mut endpoint = RunnerTransportEndpoint::new(&config.connect_url, &config.run_id)?;
     let mut bootstrap_ticket = Some(bootstrap_ticket);
     let mut lease: Option<LeaseCredential> = None;
     let mut authenticated_once = false;
