@@ -35,7 +35,7 @@ describeEmbeddedPostgres("a Plan-mode task on a native Pi agent", () => {
     /** Whose the review card is by the time the report reads it. */
     cardOf?: "another company" | "another task";
     /** A report the agent makes first, once its plan is saved. */
-    first?: (result: PrpStructuredRunResult) => Partial<PrpStructuredRunResult>;
+    first?: (result: PrpStructuredRunResult, agentId: string) => Partial<PrpStructuredRunResult>;
     /** The task is in its approval stage, and this agent is the one who decides it, when it makes that first report. */
     approver?: boolean;
     /** The database refuses the review card, with this text in its error. */
@@ -124,7 +124,7 @@ child.on('exit', code => process.exit(code ?? 0));
             if (input.approver) await db.update(issues).set({ executionState: { status: "pending", currentStageType: "approval",
               currentParticipant: { type: "agent", agentId } } }).where(eq(issues.id, issueId));
             const said = result as unknown as PrpStructuredRunResult;
-            const answer = await nativeCompletionFeedback(db, runId, { ...said, ...input.first(said) }).catch((error: Error) => `Refused: ${error.message}`);
+            const answer = await nativeCompletionFeedback(db, runId, { ...said, ...input.first(said, agentId) }).catch((error: Error) => `Refused: ${error.message}`);
             first = { answer, cards: (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId))).length };
             if (input.approver) await db.update(issues).set({ executionState: null }).where(eq(issues.id, issueId));
           }
@@ -227,6 +227,10 @@ child.on('exit', code => process.exit(code ?? 0));
       remainingWork: [{ description: "The second step is not planned yet", blocksCompletion: true }] } })],
     ["a wait for a monitor", "Refused: A task in Plan mode can't wait for a monitor", () => ({ reportedWorkDisposition: "yielded",
       continuation: { kind: "monitor", summary: "Look again tomorrow", idempotencyKey: "tomorrow" } })],
+    ["a review by itself", "Refused: Name a different agent to review this task.", (_result, agentId) => ({ reportedWorkDisposition: "needs_review",
+      attentionRequests: [{ kind: "review", summary: "Review the plan", ownerClass: "agent", targetAgentId: agentId }] })],
+    ["a review by an agent that isn't there", "Refused: The named reviewer is not available in this company.", () => ({ reportedWorkDisposition: "needs_review",
+      attentionRequests: [{ kind: "review", summary: "Review the plan", ownerClass: "agent", targetAgentId: randomUUID() }] })],
   ] as [string, string, NonNullable<Task["first"]>][]) {
     realProcessIt(`refuses ${what}, also with the plan saved, and asks for no review by it; the corrected report is accepted`, async () => {
       const task = await planRun({ title: "Create the file welcome.txt with one friendly line", savedInTurn: 1, first, report: DONE });

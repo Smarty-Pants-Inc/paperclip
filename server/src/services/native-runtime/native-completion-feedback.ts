@@ -86,6 +86,26 @@ async function savedDocumentLinks(db: Db, run: typeof heartbeatRuns.$inferSelect
   return saved.map(document => `[Saved document](${document.href})`);
 }
 
+/** Fork: a reviewer that a report names is another agent who can be asked. A saved plan's report is held to it, too. */
+async function assertNamedReviewers(db: Db, run: typeof heartbeatRuns.$inferSelect,
+  requests: ReturnType<typeof normalizePrpResultSignals>["actionableAttentionRequests"]) {
+  for (const request of requests) {
+    if (request.ownerClass !== "agent") continue;
+    if (request.targetAgentId === run.agentId) {
+      throw new Error("Name a different agent to review this task. A worker cannot review its own completion.");
+    }
+    if (!request.targetAgentId || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(request.targetAgentId)) {
+      throw new Error("Name the reviewer's exact agent ID in targetAgentId.");
+    }
+    const reviewer = await db.select().from(agents).where(and(
+      eq(agents.id, request.targetAgentId), eq(agents.companyId, run.companyId),
+    )).limit(1).then((rows) => rows[0]);
+    if (!reviewer || !(await evaluateAgentInvokabilityFromDb(db, reviewer)).invokable) {
+      throw new Error("The named reviewer is not available in this company. Choose an available reviewer or report the concrete blocker.");
+    }
+  }
+}
+
 /** Read current constraints before accepting the report, not a premature status commit. */
 /**
  * Fork: a harness without a plan of its own (Pi) saves its plan with a document tool and then has to end the turn with a
@@ -100,6 +120,7 @@ async function planReviewFeedback(db: Db, input: { run: typeof heartbeatRuns.$in
   const { run, issue, result } = input;
   if (issue.workMode !== "planning" || isConversation(issue) || issue.executionRunId !== run.id
     || result.reportedWorkDisposition === "blocked") return null;
+  await assertNamedReviewers(db, run, normalizePrpResultSignals(result).actionableAttentionRequests);
   const card = await ensureNativePlanReviewCard(db, { companyId: run.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId });
   if (card.kind !== "created" && card.kind !== "pending") return null;
   const [review] = await db.select({ title: issueThreadInteractions.title }).from(issueThreadInteractions).where(and(
@@ -487,21 +508,7 @@ export async function nativeCompletionFeedback(
       "needs_review requires a concrete decision and a named reviewer in attentionRequests. Continue unfinished work or checks; report done when complete. Paperclip will not create an automatic completion approval.",
     );
   }
-  for (const request of signals.actionableAttentionRequests) {
-    if (request.ownerClass !== "agent") continue;
-    if (request.targetAgentId === run.agentId) {
-      throw new Error("Name a different agent to review this task. A worker cannot review its own completion.");
-    }
-    if (!request.targetAgentId || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(request.targetAgentId)) {
-      throw new Error("Name the reviewer's exact agent ID in targetAgentId.");
-    }
-    const reviewer = await db.select().from(agents).where(and(
-      eq(agents.id, request.targetAgentId), eq(agents.companyId, run.companyId),
-    )).limit(1).then((rows) => rows[0]);
-    if (!reviewer || !(await evaluateAgentInvokabilityFromDb(db, reviewer)).invokable) {
-      throw new Error("The named reviewer is not available in this company. Choose an available reviewer or report the concrete blocker.");
-    }
-  }
+  await assertNamedReviewers(db, run, signals.actionableAttentionRequests);
   if (result.reportedWorkDisposition === "blocked") {
     return "Blocker report accepted. Explain why work cannot continue, name the blocker owner and give the unblock action in your final response; do not describe the task as completed.";
   }
