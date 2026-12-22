@@ -26,12 +26,21 @@ export function idleTurnCheck(cut: IdleTurnCut, suspendedPrefixBytes?: number): 
 }
 
 // A tie cannot prove that work preceded the save. Check the source too if a run lost its binding.
-export async function hasWorkSinceIdleSave(db: Pick<Db, "select">, companyId: string, stamp: NativeHarnessBackupStamp) {
-  const [work] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
-    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, heartbeatRunEvents.runId)).where(and(
-      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRuns.companyId, companyId),
-      or(eq(heartbeatRuns.nativeSessionId, stamp.normalizedSessionId), eq(heartbeatRunEvents.sourceInstanceId, stamp.runnerInstanceId)),
-      inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES), gte(heartbeatRunEvents.createdAt, new Date(stamp.completedAt)))).limit(1);
+// Fork: asks the conversation's own runs, not every event of the company since the save. One caller holds the run's ownership row
+// meanwhile. A Runner serves one session of one task, so a run that lost its binding is found by the task. Every event moves its
+// run's updated_at on (run-activity-clock.ts), so a run last touched before the save holds none after it; an hour is left for
+// clocks that differ. OFFSET 0 keeps the planner from turning the check of each run into a read of all events.
+const CLOCK_DIFFERENCE_MS = 60 * 60_000;
+export async function hasWorkSinceIdleSave(db: Pick<Db, "select">, owner: { companyId: string; issueId: string }, stamp: NativeHarnessBackupStamp) {
+  const savedAt = new Date(stamp.completedAt), ownSession = eq(heartbeatRuns.nativeSessionId, stamp.normalizedSessionId);
+  const [work] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, owner.companyId),
+    or(ownSession, eq(heartbeatRuns.nativeIssueId, owner.issueId), eq(heartbeatRuns.issueId, owner.issueId)),
+    gte(heartbeatRuns.updatedAt, new Date(savedAt.getTime() - CLOCK_DIFFERENCE_MS)),
+    sql`exists (select 1 from ${heartbeatRunEvents} where ${and(
+      eq(heartbeatRunEvents.runId, heartbeatRuns.id), eq(heartbeatRunEvents.companyId, owner.companyId),
+      or(ownSession, eq(heartbeatRunEvents.sourceInstanceId, stamp.runnerInstanceId)),
+      inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES), gte(heartbeatRunEvents.createdAt, savedAt))} offset 0)`)).limit(1);
   return !!work;
 }
 
@@ -68,7 +77,7 @@ export async function dispatchVerifiedIdleTurn<T>(input: {
         prior.cleanupStatus !== "success" || prior.metadata?.pendingCleanupInFlight === true || prior.metadata?.remoteCwd !== input.remoteCwd ||
         canonicalNativeJson(prior.metadata.nativeHarnessBackup) !== canonicalNativeJson(stamp) || !current || current.status !== "active" ||
         current.heartbeatRunId !== owner.runId || current.metadata?.remoteCwd !== input.remoteCwd) throw changed();
-    if (!await input.recheck() || await hasWorkSinceIdleSave(tx, owner.companyId, stamp)) throw changed();
+    if (!await input.recheck() || await hasWorkSinceIdleSave(tx, owner, stamp)) throw changed();
     await checkOwner();
     input.signal.throwIfAborted();
     return dispatch();
