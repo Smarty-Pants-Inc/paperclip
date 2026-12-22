@@ -273,8 +273,13 @@ export function deferredChatWakeDeclineForError(error: unknown): DeferredChatWak
 
 export async function recordDeferredChatWakeDecline(db: Db,
   scope: { companyId: string; issueId: string; requestId: string }, decline: DeferredChatWakeDecline) {
+  const taskClosed = "settle" in decline && decline.settle === "task_closed";
   const recorded = await db.transaction(async tx => {
-    const [receipt] = await tx.select({ payload: agentWakeupRequests.payload, createdAt: agentWakeupRequests.createdAt })
+    // Fork: the task first, as everybody who adds a comment to this receipt does.
+    if (taskClosed) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId),
+      eq(issues.id, scope.issueId))).for("update");
+    const [receipt] = await tx.select({ payload: agentWakeupRequests.payload, createdAt: agentWakeupRequests.createdAt,
+      agentId: agentWakeupRequests.agentId })
       .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId))).for("update");
@@ -295,6 +300,10 @@ export async function recordDeferredChatWakeDecline(db: Db,
       return { outcome: "retry" as const, reason: decline.retry, attempts, nextAttemptAt };
     }
     const reason = "settle" in decline ? decline.settle : `retry_exhausted:${decline.retry}`;
+    if (taskClosed) { // Fork: a person's comment that joined a newer review's request is not closed with it.
+      const { keepReviewCommentsOnClose } = await import("./superseded-review-stop.js");
+      await keepReviewCommentsOnClose(tx as unknown as Db, { ...scope, agentId: receipt.agentId });
+    }
     const silent = receipt.createdAt.getTime() < now.getTime() - SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS;
     await tx.update(agentWakeupRequests).set({ status: "skipped", error: reason, finishedAt: now, updatedAt: now,
       payload: silent

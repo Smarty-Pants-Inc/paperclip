@@ -82,6 +82,14 @@ export async function settleSupersededReviewHold(db: Db, scope: { companyId: str
   });
 }
 
+async function latestRunIsSupersededReview(db: Db, scope: { companyId: string; issueId: string }): Promise<boolean> {
+  const [latest] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId), or(eq(heartbeatRuns.nativeIssueId, scope.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${scope.issueId}`)))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return Boolean(latest && isSupersededReviewStop(latest));
+}
+
 /** The system's Stop lets the saved requests go on by themselves. Whoever blocks or closes the task after the last of them
  * was saved decides against that: they wait while that status stands. A newer request, or another status, lets them go. */
 export async function laterStatusHoldsReviewRequests(db: Db, scope: { companyId: string; issueId: string }): Promise<boolean> {
@@ -89,11 +97,7 @@ export async function laterStatusHoldsReviewRequests(db: Db, scope: { companyId:
     cancelled: issues.cancelledAt }).from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
   const decidedAt = task && (task.status === "blocked" || task.status === "done" || task.status === "cancelled") ? task[task.status] : null;
   if (!decidedAt) return false;
-  const [latest] = await db.select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId), or(eq(heartbeatRuns.nativeIssueId, scope.issueId),
-      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${scope.issueId}`)))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (!latest || !isSupersededReviewStop(latest)) return false;
+  if (!await latestRunIsSupersededReview(db, scope)) return false;
   const [newer] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, scope.companyId), or(eq(agentWakeupRequests.status, "deferred_issue_execution"), laterRetryClick()),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`, gt(agentWakeupRequests.requestedAt, decidedAt))).limit(1);
@@ -108,6 +112,12 @@ function laterRetryClick() {
     sql`exists (select 1 from agent_wakeup_requests waiting where waiting.company_id = ${agentWakeupRequests.companyId}
       and waiting.id::text = ${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}'
       and waiting.status = 'deferred_issue_execution' and waiting.run_id is null)`);
+}
+
+/** The saved request of a newer review is closed with its task. A person's comment that joined it is not: it gets its own
+ * saved request back and waits, as a comment that never joined one does. The caller holds the task's lock. */
+export async function keepReviewCommentsOnClose(tx: Db, scope: { companyId: string; issueId: string; agentId: string }): Promise<void> {
+  if (await latestRunIsSupersededReview(tx, scope)) await separateSavedComments(tx, scope);
 }
 
 /** A person's comment can have joined a newer review's saved request. That review starts with its own message only, so

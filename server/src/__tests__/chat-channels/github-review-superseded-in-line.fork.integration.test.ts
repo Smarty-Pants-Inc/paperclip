@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { activityLog, agents, agentWakeupRequests, companies, completionContracts, environmentLeases, environments, executionWorkspaces,
+import { activityLog, agents, agentWakeupRequests, companies, companyMemberships, completionContracts, environmentLeases, environments, executionWorkspaces,
   executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
   workspaceOperations } from "@paperclipai/db";
 import { errorHandler } from "../../middleware/error-handler.js";
@@ -35,7 +35,8 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
 
   type Form = "the hold stays active" | "the hold is closed at once";
 
-  async function supersededInLine(options: { form: Form; pushes: number; files: boolean; comment?: boolean }) {
+  async function supersededInLine(options: { form: Form; pushes: number; files: boolean; comment?: boolean; people?: number;
+    closed?: "done" | "cancelled" }) {
     const db = h.db;
     resetBacklogContinuationPacingForTests(db);
     const f = await reviews.reviewBotFixture();
@@ -98,19 +99,25 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     await db.update(issues).set({ executionWorkspaceId: workspaceId, status: "in_progress", executionRunId: runId, checkoutRunId: runId,
       executionAgentNameKey: "maya", executionLockedAt: new Date() }).where(eq(issues.id, issueId));
     // A person writes on the task while the older review runs, so before its stop.
-    let commentId: string | null = null;
-    const board = express();
-    board.use(express.json());
-    board.use((req, _res, next) => { req.actor = boardActor(companyId); next(); });
-    board.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: f.service }));
-    board.use(errorHandler);
+    const commentIds: string[] = [];
+    const boardOf = (userId?: string) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = boardActor(companyId, userId); next(); });
+      app.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: f.service }));
+      app.use(errorHandler);
+      return app;
+    };
+    const board = boardOf();
+    if (options.people) await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "second-user", status: "active", membershipRole: "operator" });
     const retry = (idempotencyKey: string = randomUUID()) =>
       request(board).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey, observedRunId: runId });
-    if (options.comment) {
-      const posted = await request(board).post(`/api/issues/${issueId}/comments`).send({ body: "Please also check the migration." });
+    for (const app of [board, boardOf("second-user")].slice(0, options.people ?? (options.comment ? 1 : 0))) {
+      const posted = await request(app).post(`/api/issues/${issueId}/comments`).send({ body: "Please also check the migration." });
       expect(posted.status).toBe(201);
-      commentId = posted.body.id as string;
-      const carries = (wake: typeof agentWakeupRequests.$inferSelect) => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId!);
+      const commentId = posted.body.id as string;
+      commentIds.push(commentId);
+      const carries = (wake: typeof agentWakeupRequests.$inferSelect) => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId);
       await expect.poll(async () => (await wakes()).filter(wake => wake.status === "deferred_issue_execution" && carries(wake)),
         { timeout: 10_000 }).toHaveLength(1);
     }
@@ -131,11 +138,13 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     const [stopped] = await h.readHeartbeatRunsById(runId);
     expect(stopped).toMatchObject({ status: "cancelled", errorCode: "github_review_superseded" });
     if (options.files) await recordRequiredWorkspaceRestoreFailure(db, stopped!, { workspaceRestoreFailure: "restore_failed" }, leased!);
+    // Somebody closes the task at once, before any recovery pass.
+    if (options.closed) expect((await request(board).patch(`/api/issues/${issueId}`).send({ status: options.closed })).status).toBe(200);
     const holds = () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     const continuation = async () => (await holds()).find(row => row.fingerprint === `native-continuation:${runId}`);
     // The recovery pass runs within seconds, before or after the finalizer commits.
     await settleUnrecoverableExecutions(db);
-    expect((await continuation())?.status).toBe(accepted ? "active" : "resolved");
+    if (!options.closed) expect((await continuation())?.status).toBe(accepted ? "active" : "resolved");
     await db.update(nativeRunFinalizations).set({ phase: "committed", resultId: accepted ?? await cancellationResult(), leaseOwner: null })
       .where(eq(nativeRunFinalizations.runId, runId));
     const pass = async (now = new Date()) => {
@@ -179,7 +188,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
         attemptLimit: 6, retryable: true, requestIds: [] } } }).where(eq(issueRecoveryActions.id, files.id));
       await resume();
     };
-    return { companyId, agentId, runId, busyRunId: busy!.id, db, heartbeat, board, retry, commentId, issueId, newestId, pushes, started, wakes, holds, pass, environmentStops, filesSaved,
+    return { companyId, agentId, runId, busyRunId: busy!.id, db, heartbeat, board, retry, commentId: commentIds[0] ?? null, commentIds, issueId, newestId, pushes, started, wakes, holds, pass, environmentStops, filesSaved,
       task: async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!,
       blockedChanges: async () => (await db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
         eq(activityLog.action, "issue.updated")))).filter(row => row.details?.status === "blocked") };
@@ -519,5 +528,35 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     const runs = await f.started();
     expect(runs).toHaveLength(1);
     expect((runs[0]!.contextSnapshot?.wakeCommentIds as string[]).toSorted()).toEqual([f.commentId!, posted.body.id].toSorted());
+  }, 60_000);
+
+  // The comments ride with the newer review's saved request. A closed task closes that request, but not what a person wrote.
+  it.each([...FORMS.flatMap(form => [1, 2].map(people => ({ form, people, closed: "cancelled" as const }))),
+    { form: FORMS[1], people: 2, closed: "done" as const }])(
+    "keeps the comments of $people people when the task is $closed before any recovery pass, and delivers each once after Todo ($form)", async ({ form, people, closed }) => {
+    const f = await supersededInLine({ form, pushes: 1, files: false, people, closed });
+    if (closed === "done") {
+      // On a done task a saved review request is closed after an hour.
+      await f.db.update(agentWakeupRequests).set({ createdAt: new Date(Date.now() - 61 * 60_000) }).where(eq(agentWakeupRequests.id, f.newestId!));
+      await f.pass();
+    }
+    const asSet = await statusOf(f);
+    const review = async () => (await f.wakes()).find(wake => wake.id === f.newestId)!;
+    expect(await review()).toMatchObject({ status: "skipped", error: "task_closed" });
+    expect((await saved(f)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).toSorted()).toEqual(f.commentIds.toSorted());
+    await stopIsProven(f);
+    expect(await statusOf(f)).toEqual({ ...asSet, status: closed });
+    expect(await startedIds(f)).toEqual([]);
+    await setStatus(f, "todo");
+    for (let turn = 0; turn < 4; turn += 1) {
+      await f.pass();
+      const live = (await f.started()).filter(run => run.status === "queued");
+      if (!live.length) break;
+      expect(live).toHaveLength(1);
+      await f.heartbeat.cancelRun(live[0]!.id);
+    }
+    expect((await f.started()).flatMap(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).toSorted()).toEqual(f.commentIds.toSorted());
+    expect(await review()).toMatchObject({ status: "skipped", runId: null });
+    expect(await saved(f)).toEqual([]);
   }, 60_000);
 });
