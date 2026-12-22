@@ -12,9 +12,9 @@
     }
   ],
   "coverage": {
-    "measured": 2347,
+    "measured": 2351,
     "withSetup": 2317,
-    "inventory": 2447
+    "inventory": 2451
   },
   "durations": {
     "server/scripts/build-config.test.mjs": 13793,
@@ -2439,6 +2439,10 @@
     "server/src/storage/s3-credential-refresh.test.ts": 1433,
     "server/src/storage/s3-presign.test.ts": 921,
     "server/src/storage/storage-unavailable.test.ts": 1097,
-    "server/src/url-utils.test.ts": 845
+    "server/src/url-utils.test.ts": 845,
+    "server/src/__tests__/chat-channels/failed-retry-backup-exhausted.integration.test.ts": 5689,
+    "server/src/__tests__/chat-channels/native-retry-production-restore.fork.integration.test.ts": 40115,
+    "server/src/__tests__/chat-channels/native-retry-restored-thread.fork.integration.test.ts": 310880,
+    "server/src/services/native-runtime/native-harness-backup-displaced-save.fork.integration.test.ts": 7371
   }
 }

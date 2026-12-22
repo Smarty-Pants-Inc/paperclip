@@ -22,7 +22,7 @@ export type NativeHarnessObjectReference = NativeHarnessObjectBinding & {
 /** The unwrapped per-object key record. `key` is secret: never log, return or retain it. */
 export type NativeHarnessObjectKeyRecord = {
   schema?: unknown; id?: unknown; companyId?: unknown; scopeDigest?: unknown;
-  key: string; iv: string; tag: string; plaintext?: { sha256?: unknown; byteSize?: unknown };
+  key: string; iv: string; tag: string; plaintext?: { sha256?: unknown; byteSize?: unknown; contentSha256?: unknown };
 };
 type Row = typeof nativeHarnessBackups.$inferSelect;
 type Binding = NativeHarnessObjectBinding;
