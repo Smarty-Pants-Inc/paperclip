@@ -151,3 +151,65 @@ test("a task page restored in an outage stays mounted, and another saved task wa
     await request.patch(`/api/companies/${data.company.id}`, { data: { status: "archived" } });
   }
 });
+
+// A task held behind the identity check is marked read only once the person can see it. A tab in the
+// background paints no frame, so the check stands in for one by withholding animation frames.
+test("a held saved task is marked read only after it is painted in front", async ({ page, request }) => {
+  const data = await fixture(request);
+  const heading = page.getByTestId("issue-detail-header").getByRole("heading", { name: data.issue.title, exact: true });
+  const content = page.getByTestId("task-chat-history-content");
+  let releaseSession!: () => void;
+  const sessionGate = new Promise<void>(resolve => { releaseSession = resolve; });
+  try {
+    await page.goto(data.route);
+    await expect(content).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]')).toBeVisible({ timeout: 30_000 });
+
+    const reads: string[] = [];
+    page.on("request", sent => {
+      if (sent.method() === "POST" && new URL(sent.url()).pathname === `/api/issues/${data.issue.id}/read`) reads.push(sent.url());
+    });
+    await page.addInitScript(() => {
+      const frame = window.requestAnimationFrame.bind(window);
+      const waiting: FrameRequestCallback[] = [];
+      let background = false;
+      window.requestAnimationFrame = callback => frame(time => { if (background) waiting.push(callback); else callback(time); });
+      Object.assign(window, { setBackgroundTab: (value: boolean) => {
+        background = value;
+        if (!value) for (const callback of waiting.splice(0)) frame(callback);
+      } });
+    });
+    const setBackground = (value: boolean) => page.evaluate(next =>
+      (window as unknown as { setBackgroundTab: (value: boolean) => void }).setBackgroundTab(next), value);
+    let sessionHeld = false;
+    await page.route("**/api/auth/get-session", async route => {
+      sessionHeld = true;
+      await sessionGate;
+      await route.continue();
+    });
+    await page.reload();
+    await expect.poll(() => sessionHeld).toBe(true);
+    await expect(page.getByRole("status", { name: "Loading conversation" }).first()).toBeVisible();
+    // Stay held for longer than the page's own 1.5 s read fallback.
+    const heldAt = Date.now();
+    await expect.poll(() => Date.now() - heldAt, { timeout: 10_000 }).toBeGreaterThan(3_000);
+    await expect(heading).toHaveCount(0);
+    expect(reads, "read receipts while the task is held").toEqual([]);
+
+    await setBackground(true);
+    releaseSession();
+    await expect(content).toBeAttached({ timeout: 20_000 });
+    await expect(heading).toBeAttached();
+    const releasedAt = Date.now();
+    await expect.poll(() => Date.now() - releasedAt, { timeout: 10_000 }).toBeGreaterThan(3_000);
+    expect(reads, "read receipts before the released task is painted").toEqual([]);
+
+    await setBackground(false);
+    await expect(content).toBeVisible();
+    await expect.poll(() => reads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+  } finally {
+    releaseSession();
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await request.patch(`/api/companies/${data.company.id}`, { data: { status: "archived" } });
+  }
+});
