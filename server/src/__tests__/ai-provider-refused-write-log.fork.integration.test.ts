@@ -67,8 +67,13 @@ describe("a refused write of an AI provider's connection (fork)", () => {
       }
     } finally {
       try { await server?.stop(); } finally {
-        await db.$client.end();
-        await rm(plugin, { recursive: true, force: true });
+        try {
+          // A shared test database keeps its functions and triggers from one run to the next.
+          await db.$client.unsafe("drop trigger if exists refuse_write on tool_connections; drop function if exists refuse_write();");
+        } finally {
+          await db.$client.end();
+          await rm(plugin, { recursive: true, force: true });
+        }
       }
     }
   }, 180_000);
