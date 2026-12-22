@@ -90,8 +90,9 @@ describeAttentionEmbeddedPostgres("the hold of a run that never reached its comp
         remoteCwd: "/work", snapshotId } } : {}) } }).where(eq(heartbeatRuns.id, runId));
 
     // The controller's own checkpoint of a Runner that never connected: both start commands are still waiting.
-    const control = new DurablePrpControlPlane({ stateDirectory: resolve(root, runId), identity: { runnerInstanceId: native.runnerInstanceId,
-      environmentLeaseId: workspaceId, runId, normalizedSessionId: native.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
+    const identity = { runnerInstanceId: native.runnerInstanceId, environmentLeaseId: workspaceId, runId,
+      normalizedSessionId: native.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` };
+    const control = new DurablePrpControlPlane({ stateDirectory: resolve(root, runId), identity,
       expectedRunnerVersion: "0.3.0", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
     let captured!: Parameters<Parameters<typeof control.setCheckpointPersistence>[0]>[0];
     control.setCheckpointPersistence(async checkpoint => { captured = checkpoint; });
@@ -114,7 +115,7 @@ describeAttentionEmbeddedPostgres("the hold of a run that never reached its comp
       } } as unknown as AdapterExecutionTarget;
     const driver = createNativeRunnerExecutionDriver({ target, binding: { companyId, issueId, agentId, runId }, runnerIngressAuthorized: true,
       prepareRemote: async () => {} });
-    const connect = async () => { await driver.controlPlaneRegistration!(control as never, control.store.identity as never); throw new Error("unreachable"); };
+    const connect = async () => { await driver.controlPlaneRegistration!(control as never, identity as never); throw new Error("unreachable"); };
     const coordinator = async () => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
     let leaseOwner: string | undefined;
     const before = requests;
