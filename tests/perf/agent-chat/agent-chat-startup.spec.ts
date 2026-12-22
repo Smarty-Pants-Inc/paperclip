@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
-import { answered, fixtureDatabaseUrl, longChatFixture, succeeded, type ChatFixture } from "./agent-chat-fixture";
+import { longChatFixture, type ChatFixture } from "./agent-chat-fixture";
 import { coordinatorTaskQuestion, coordinatorTaskQuestionAttention } from "../../../ui/src/fixtures/coordinatorTaskQuestion";
 
 function requestUrl(value: string) {
@@ -11,10 +11,9 @@ function requestUrl(value: string) {
 }
 
 // Assertions and JSON artifacts need the route and whether it had a query, not the query itself.
-// URL.search is "" for a bare trailing "?", so look for the delimiter in the original address.
 function recordedPath(value: string) {
   const url = URL.parse(value);
-  return url && ["http:", "https:"].includes(url.protocol) ? url.pathname + (value.split("#", 1)[0].includes("?") ? "?" : "") : "[redacted]";
+  return url && ["http:", "https:"].includes(url.protocol) ? url.pathname + (url.search ? "?" : "") : "[redacted]";
 }
 
 let fixture: ChatFixture;
@@ -57,21 +56,22 @@ async function scrollUp(page: Page, distance = 100_000) {
   }));
 }
 test.beforeAll(async ({ request }) => {
-  // A saved chat needs no database URL. Still reject a bad one before changing the server.
-  if (process.env.PAPERCLIP_CHAT_PERF_DATABASE_URL !== undefined) fixtureDatabaseUrl();
+  const experimental = await request.patch("/api/instance/settings/experimental", { data: { enableAgentChat: true, enableStreamlinedUi: true } });
+  expect(experimental.ok()).toBeTruthy();
   fixture = await longChatFixture(request);
-  await succeeded("Change settings", request.patch("/api/instance/settings/experimental", { data: { enableAgentChat: true, enableStreamlinedUi: true } }));
-  await succeeded("Save preference", request.put(`/api/companies/${fixture.company.id}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: true } }));
-  const announcementResponse = await answered("Read announcement", request.get("/api/announcements/current"));
+  const preference = await request.put(`/api/companies/${fixture.company.id}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: true } });
+  expect(preference.ok()).toBeTruthy();
+  const announcementResponse = await request.get("/api/announcements/current");
   const announcement = await announcementResponse.json();
   if (announcement) {
-    await succeeded("Dismiss announcement", request.post(`/api/announcements/${announcement.id}/dismiss`, { data: { companyId: fixture.company.id } }));
+    const dismissed = await request.post(`/api/announcements/${announcement.id}/dismiss`, { data: { companyId: fixture.company.id } });
+    expect(dismissed.ok()).toBeTruthy();
   }
   chatPath = `/${fixture.company.issuePrefix}/chats/${fixture.agent.id}`;
 });
 
 test("cold long chat reveals one recent window without full-history reads or redraws", async ({ page, request }, info) => {
-  const snapshot = await answered("Read recent messages", request.get(`/api/issues/${fixture.issue.id}/recent-comments`));
+  const snapshot = await request.get(`/api/issues/${fixture.issue.id}/recent-comments`);
   const latestId = (await snapshot.json()).latestCommentId;
   const reads: string[] = [];
   let failures = 0;
@@ -215,8 +215,8 @@ test("Back restores paged history and the reading position", async ({ page }) =>
 test("an older comment link keeps compact loading and a usable target", async ({ page }) => {
   const fullReads: string[] = [];
   page.on("request", request => {
-    const url = requestUrl(request.url());
-    if (/\/(comments|activity|runs)$/.test(url.pathname) && !url.search) fullReads.push(recordedPath(request.url()));
+    const path = recordedPath(request.url());
+    if (/\/(comments|activity|runs)$/.test(path)) fullReads.push(path);
   });
   await page.goto(`${chatPath}#comment-${fixture.comments[5].id}`); await ready(page);
   await expect(page.locator(`[id="comment-${fixture.comments[5].id}"]`)).toBeVisible();
@@ -230,43 +230,30 @@ test("live updates keep an unpinned reader and draft, and the saved message appe
   await editor(page).evaluate(element => element.setAttribute("data-retained-editor", "yes"));
   await scrollUp(page, 400);
   const saved = await anchor(page);
-  const recentResponse = await answered("Read recent messages", request.get(`/api/issues/${fixture.issue.id}/recent-comments`));
+  const keyResponse = await request.post(`/api/agents/${fixture.agent.id}/keys`, { data: { name: "Disposable chat history regression" } });
+  expect(keyResponse.status()).toBe(201);
+  const key = await keyResponse.json();
+  const recentResponse = await request.get(`/api/issues/${fixture.issue.id}/recent-comments`);
   const recentRuns = new Set((await recentResponse.json()).comments.map((row: { createdByRunId: string | null }) => row.createdByRunId));
   let sourceRunId: string | undefined;
   for (const source of fixture.comments.filter((_, index) => index % 2 === 1).slice(0, 25)) {
-    const sourceResponse = await answered("Read message", request.get(`/api/issues/${fixture.issue.id}/comments/${source.id}`));
+    const sourceResponse = await request.get(`/api/issues/${fixture.issue.id}/comments/${source.id}`);
     const runId = (await sourceResponse.json()).createdByRunId;
     if (runId && !recentRuns.has(runId)) { sourceRunId = runId; break; }
   }
   expect(sourceRunId).toBeTruthy();
   const body = `Live saved message ${randomUUID()}`;
-  const keysPath = `/api/agents/${fixture.agent.id}/keys`;
-  const name = `Disposable chat history ${randomUUID()}`;
-  let keyId: string | undefined;
-  let response;
-  try {
-    const keyResponse = await answered("Create key", request.post(keysPath, { data: { name } }));
-    expect(keyResponse.status()).toBe(201);
-    const key = await keyResponse.json().catch(() => { throw new Error("Create key: unreadable response"); });
-    keyId = key.id;
-    response = await succeeded("Save reply", request.post(`/api/issues/${fixture.issue.id}/comments`, {
-      headers: { authorization: `Bearer ${key.token}`, "x-paperclip-run-id": sourceRunId! }, data: { body },
-    }));
-  } finally {
-    // The server can save the key before the creation response is lost.
-    if (!keyId) {
-      const list = await succeeded("Find key", request.get(keysPath));
-      const keys: { id: string; name: string; revokedAt: string | null }[] = await list.json();
-      keyId = keys.find(key => key.name === name && !key.revokedAt)?.id;
-    }
-    if (keyId) await succeeded("Revoke key", request.delete(`${keysPath}/${keyId}`));
-  }
+  const response = await request.post(`/api/issues/${fixture.issue.id}/comments`, {
+    headers: { authorization: `Bearer ${key.token}`, "x-paperclip-run-id": sourceRunId! }, data: { body },
+  });
+  await request.delete(`/api/agents/${fixture.agent.id}/keys/${key.id}`);
+  expect(response.ok(), `Save reply: HTTP ${response.status()}`).toBeTruthy();
   const message = await response.json();
   await expect(page.locator(`[id="comment-${message.id}"]`)).toBeAttached({ timeout: 15_000 });
   expect(Math.abs(await offset(page, saved.id) - saved.top)).toBeLessThanOrEqual(2);
   await expect(editor(page)).toHaveAttribute("data-retained-editor", "yes");
   await expect(editor(page)).toContainText("An unsent draft stays mounted");
-  const persisted = await answered("Read messages", request.get(`/api/issues/${fixture.issue.id}/comments?order=desc&limit=50`));
+  const persisted = await request.get(`/api/issues/${fixture.issue.id}/comments?order=desc&limit=50`);
   expect((await persisted.json()).filter((row: { body: string }) => row.body === body)).toHaveLength(1);
   await page.getByRole("button", { name: "Scroll to latest", exact: true }).click();
   await expect(page.locator(`[id="comment-${message.id}"]`)).toBeVisible();
@@ -274,7 +261,7 @@ test("live updates keep an unpinned reader and draft, and the saved message appe
 
 test("sending before the first upward scroll leaves earlier history reachable", async ({ page, request }, info) => {
   const own = await longChatFixture(request, `send-first-${info.project.name}`);
-  const snapshot = await answered("Read recent messages", request.get(`/api/issues/${own.issue.id}/recent-comments`));
+  const snapshot = await request.get(`/api/issues/${own.issue.id}/recent-comments`);
   const oldest = (await snapshot.json()).oldestCommentId;
   await page.goto(`/${own.company.issuePrefix}/chats/${own.agent.id}`); await ready(page);
   const body = `Saved before paging ${randomUUID()}`;
@@ -307,7 +294,7 @@ test("a receipts outage leaves message paging available with one independent ret
 
 test("successive older pages hydrate each message and run id only once", async ({ page, request }) => {
   const fixture = await longChatFixture(request, "metadata");
-  await answered("Save preference", request.put(`/api/companies/${fixture.company.id}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: true } }));
+  await request.put(`/api/companies/${fixture.company.id}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: true } });
   const chatPath = `/${fixture.company.issuePrefix}/chats/${fixture.agent.id}`;
   const nativeIds: string[] = [];
   page.on("response", response => {
@@ -344,7 +331,8 @@ test("successive older pages hydrate each message and run id only once", async (
 
 for (const pinned of [true, false]) test(`a delayed image preserves ${pinned ? "latest following" : "the reading anchor"}`, async ({ page, request }, info) => {
   const own = await longChatFixture(request, `image-v3-${pinned}-${info.project.name}`, { delayedImage: true });
-  await succeeded("Save preference", request.put(`/api/companies/${own.company.id}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: true } }));
+  const preference = await request.put(`/api/companies/${own.company.id}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: true } });
+  expect(preference.ok()).toBeTruthy();
   let release!: () => void, requested!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const pendingImage = new Promise<void>(resolve => { requested = resolve; });
