@@ -422,6 +422,7 @@ import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
 import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "./native-turn-start-refusal.js";
+import { piPlanEnvironment } from "./pi-plan-environment.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
@@ -26823,6 +26824,9 @@ async function createRunnerdBackendWithinSessionClaim(
       agySignIn: input.agySignIn,
     }) : null;
     if (antigravityCredential) effectiveRunnerEnvironmentBase = antigravityCredential.environment;
+    // Fork: Pi has no plan mode of its own; start it without the tools that can change something.
+    if (input.execution.provider.kind === "pi_rpc" && "executionMode" in input.execution && input.execution.executionMode === "plan")
+      effectiveRunnerEnvironmentBase = piPlanEnvironment(effectiveRunnerEnvironmentBase);
     // The server-held tool authority owns this credential. Do not deliver a
     // duplicate HTTP MCP server or its bearer token to the provider.
     delete effectiveRunnerEnvironmentBase.PAPERCLIP_NATIVE_MCP_NAME;

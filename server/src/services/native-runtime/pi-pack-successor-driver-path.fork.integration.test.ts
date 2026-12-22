@@ -83,6 +83,8 @@ const label = ${JSON.stringify(input.label)}, models = ${JSON.stringify(input.mo
 const transcript = workspace + "/pi-session.jsonl";
 const log = entry => appendFileSync(workspace + "/driver.jsonl", JSON.stringify({ label, pid: process.pid, ...entry }) + "\\n");
 log({ event: "start", command: process.argv[2] });
+if (process.env.PAPERCLIP_PI_READ_ONLY) log({ event: "read only", readOnly: process.env.PAPERCLIP_PI_READ_ONLY,
+  disabled: JSON.parse(process.env.PAPERCLIP_PI_DISABLED_TOOLS), subagents: process.env.PAPERCLIP_PI_SUBAGENTS });
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", workspace + "/provider.json",
   "--terminal-result-file", workspace + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 const threads = new Map();
@@ -255,7 +257,7 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
     let turns = 0;
 
     /** The person's next message: one run of the conversation on the pack the environment maps now. */
-    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean }) => {
+    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean }) => {
       let runId = first.runId, runnerInstanceId = native.runnerInstanceId;
       if (turns++ > 0) {
         runId = randomUUID();
@@ -272,7 +274,9 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       const contracts = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
       const contract = contracts.find(row => row.id === bound?.id) ?? contracts[0]!;
       const request = buildNativeExecutionInput({ companyId, agentId, runId, provider: "pi_rpc", model: message.model ?? "example/first",
-        issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: null, workMode: "standard" },
+        issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: null, workMode: message.planning ? "planning" : "standard" },
+        ...(message.planning ? { executionMode: "plan" as const, planningContext: { documentId: null, baseRevisionId: null, baseRevisionNumber: 0,
+          markdown: "", sha256: hash(""), reviewContext: {} } } : {}),
         taskPrompt: "Answer the person.", workspace: { id: runId, cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
         normalizedSessionId: native.normalizedSessionId, runtimeContext, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
         completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
@@ -309,7 +313,8 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: message.pack.root }));
       const outcome = await executePaperclipNativeSession({ db, execution, useRunnerd: true, runnerInstanceId, runnerIngressAuthorized: true,
         runnerRemoteBinaryPath: message.runnerd ?? defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: message.pack.root,
-        runnerEnvironment: { PATH: process.env.PATH! }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
+        runnerEnvironment: { PATH: process.env.PATH!, ...(message.planning ? { PAPERCLIP_PI_DISABLED_TOOLS: '["web_search"]', PAPERCLIP_PI_SUBAGENTS: "on",
+          PAPERCLIP_CONFIGURED_ENV_KEYS: '["PAPERCLIP_PI_DISABLED_TOOLS","PAPERCLIP_PI_SUBAGENTS"]' } : {}) }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
         onLog: async (stream, line) => { logs.push(`${stream}: ${line.trim().slice(0, 400)}`); },
       }).then(result => ({ result, error: null }), (error: unknown) => ({ result: null, error }));
       if (!message.expectFailure) expect(outcome.result, `${String(outcome.error)}\n${logs.slice(-15).join("\n")}`).toMatchObject({ exitCode: 0, timedOut: false });
@@ -424,6 +429,22 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       const opened = log.find(entry => entry.event === "thread/start")!;
       expect(log.filter(entry => entry.event === "thread/resume")).toEqual([expect.objectContaining({ label: "B", thread: opened.thread,
         session: opened.thread, replies: ["First answer."] })]);
+    } finally { await chat.close(); }
+  }, 180_000);
+
+  realProcessIt("a Plan-mode run starts Pi without the tools that change something, and the next Plan run continues that conversation", async () => {
+    const chat = await conversation({ born: "baked" });
+    try {
+      const first = await chat.send({ reply: "First plan.", pack: chat.packA, planning: true });
+      await chat.park();
+      const second = await chat.send({ reply: "Second plan.", pack: chat.packA, planning: true });
+      const log = await chat.driverLog();
+      // The driver's own read-only start, and for a driver from before that setting the list it knows, with the agent's own entries.
+      const readOnly = { event: "read only", readOnly: "on", disabled: ["web_search", "bash", "powershell", "edit", "write"], subagents: "off" };
+      expect(log.filter(entry => entry.event === "read only")).toEqual([expect.objectContaining(readOnly), expect.objectContaining(readOnly)]);
+      const opened = log.find(entry => entry.event === "thread/start")!;
+      expect(log.filter(entry => entry.event === "thread/resume")).toEqual([expect.objectContaining({ thread: opened.thread, replies: ["First plan."] })]);
+      expect([first, second].map(run => run.result?.summary)).toEqual(["First plan.", "Second plan."]);
     } finally { await chat.close(); }
   }, 180_000);
 
