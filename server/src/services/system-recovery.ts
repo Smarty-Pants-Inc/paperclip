@@ -72,6 +72,12 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
     ...(handoff ? { message: handoff } : {}),
   };
   return writeExecutionControl(db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
+    // An exhausted save also decides its sibling hold below. Lock the task, then the run, before any hold: the
+    // order of every pass that decides a task. The save's own row first would deadlock with them.
+    const [task] = exhausted ? await tx.select().from(issues).where(and(
+      eq(issues.companyId, source.companyId), eq(issues.id, source.issueId))).for("update") : [];
+    const [run] = task ? await tx.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.id, next.sourceRunId))).for("update") : [];
     const [updated] = await tx.update(issueRecoveryActions).set({
       ownerType: exhausted ? "board" : "system", ownerAgentId: null, ownerUserId: null,
       ...(handoff ? { nextAction: handoff } : {}),
@@ -92,11 +98,8 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
       // The save just handed back to the board. Its same-run continuation hold
       // (or restart hold) was only covered while the save could still act; hand
       // the newest one to the board once, with the assignment activity a person
-      // is told by. The task is locked first, as the disposition pass does, so a
-      // task that moved on is not handed a stale hold. The CAS on owner_type
-      // keeps a replay from telling twice.
-      const [task] = await tx.select().from(issues).where(and(
-        eq(issues.companyId, source.companyId), eq(issues.id, source.issueId))).for("update");
+      // is told by. A task that moved on is not handed a stale hold. The CAS on
+      // owner_type keeps a replay from telling twice.
       if (task) {
         const [sibling] = await tx.select().from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, source.companyId),
@@ -109,8 +112,6 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
           ne(issueRecoveryActions.id, source.actionId),
           sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
         )).orderBy(desc(issueRecoveryActions.createdAt), desc(issueRecoveryActions.id)).limit(1).for("update");
-        const [run] = sibling ? await tx.select().from(heartbeatRuns).where(and(
-          eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.id, next.sourceRunId))).for("update") : [];
         if (sibling && run && holdStillCurrent(task, run, sibling)) {
           const now = new Date();
           if (sibling.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
