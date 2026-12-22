@@ -11,6 +11,7 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
+import { executionReviewRepairKey } from "../recovery/review-path-recovery.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { pendingHeldReview } from "../held-github-review.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
@@ -863,6 +864,17 @@ export class ChatControlRecoveryUnresolvedError extends Error {
       "Run admission could not acquire its database locks after bounded retries. No provider work started. Review database contention and send a fresh request; this attempt will not automatically retry.",
     );
   }
+}
+
+function requestedReviewStage(payload: Record<string, unknown> | null, agentId: string) {
+  const stage = parseObject(payload?.executionStage);
+  const participant = parseObject(stage.currentParticipant);
+  return payload?.mutation === "update" && stage.stageType === "review" && stage.wakeRole === "reviewer"
+    && participant.type === "agent" && participant.agentId === agentId ? readNonEmptyString(stage.stageId) : null;
+}
+
+function requestedReviewAttempt(payload: Record<string, unknown> | null) {
+  return readNonEmptyString(parseObject(payload?.executionStage).stageAttemptId);
 }
 
 const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
@@ -4363,7 +4375,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
+    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void;
+      retryReviewStage?: boolean; removal?: typeof agentWakeupRequests.$inferSelect }) {
     const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -4439,6 +4452,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let issueId =
       readNonEmptyString(enrichedContextSnapshot.issueId) ?? issueIdFromPayload;
     if (executionReconciliationWake && !issueId) return null;
+    const reviewStageId = reason === "execution_review_requested" ? requestedReviewStage(payload, agentId) : null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
     let taskRetryKeepsSession = false;
@@ -5104,7 +5118,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (invokability.reason === "paused" && admission?.onAgentPaused) { admission.onAgentPaused(); return null; }
       // Only a pause defers through the release drain (wake-queue policy); a
       // pending approval still fails a promoted wake, so it is not saved here.
-      if (invokability.reason === "paused" && (await canSaveDeferredMessage()))
+      // The board has already started this stage. Save its first wake even if
+      // the task has no earlier run or comment. A second pause keeps that row.
+      const boardReview = reviewStageId && !executionWaitRequestId && !receiptRequest && issueId && isUuidLike(issueId)
+        && opts.requestedByActorType === "user" && source === "assignment" && triggerDetail === "system";
+      if (invokability.reason === "paused" && (boardReview || await canSaveDeferredMessage()))
         throw await saveDeferredMessage("agent.not_invokable", invokability.message,
           { status: agent.status, reason: invokability.reason });
       let waitSaved = false;
@@ -5252,6 +5270,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let modelCorrection: PiChatModelRetrySelection | undefined;
           let restartCommentIds: string[] = [];
           let savedPerson: SavedDecision | null = null;
+          let savedReviewId: string | undefined;
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -5293,7 +5312,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 savedPerson?.kind !== "answer" || answer?.source.interactionKind !== "ask_user_questions" ||
                 answer.comment.authorUserId !== pending.requestedByActorId) return { kind: "deferred" as const };
             } else if (savedPerson?.kind === "answer") return { kind: "deferred" as const };
-            if (!pending || ((savedPerson?.kind !== "answer") && !opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
+            if (reviewStageId && pending && !pending.runId && pending.reason === reason && pending.source === "assignment"
+              && pending.requestedByActorType === "user" && pending.requestedByActorId === opts.requestedByActorId
+              && wait.reason === "agent.not_invokable" && requestedReviewStage(pending.payload, agentId) === reviewStageId) {
+              savedReviewId = pending.id;
+            }
+            if (!pending || (!savedReviewId && (savedPerson?.kind !== "answer") && !opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
                 !(opts.queuedCommentInterruptId && await readQueuedInteractionResponse(tx as unknown as Db,
                   agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
@@ -5632,7 +5656,89 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { replace: true, publications: issueActivityPublications });
             return { kind: "deferred" as const };
           }
+          // Resume authorizes only the review that waited. Recheck under the
+          // issue lock: the board can withdraw or replace it during the pause.
+          const requestedAttempt = reviewStageId ? requestedReviewAttempt(payload) : null;
+          const [lockedReview] = reviewStageId ? await tx.select({
+            status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+            executionState: issues.executionState,
+          }).from(issues).where(and(eq(issues.companyId, agent.companyId), eq(issues.id, issue.id))).limit(1) : [];
+          const lockedState = reviewStageId ? parseObject(lockedReview?.executionState) : null;
+          const currentAttempt = readNonEmptyString(lockedState?.currentStageAttemptId);
+          const liveReview = Boolean(reviewStageId && lockedReview?.status === "in_review" && lockedReview.assigneeAgentId === agentId
+            && !lockedReview.assigneeUserId && lockedState?.status === "pending"
+            && lockedState.currentStageId === reviewStageId && lockedState.currentStageType === "review");
+          const staleAttempt = Boolean(requestedAttempt && liveReview && requestedAttempt !== currentAttempt);
+          if (requestedAttempt && liveReview && !staleAttempt) {
+            // Keep only requests for the live attempt eligible. Old intents
+            // for a replaced attempt must not start on the new instructions.
+            await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(),
+              updatedAt: new Date(), error: "The review stage attempt was replaced before admission." }).where(and(
+              eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+              sql`${agentWakeupRequests.payload}#>>'{executionStage,stageId}' = ${reviewStageId}`,
+              sql`${agentWakeupRequests.payload}#>>'{executionStage,stageAttemptId}' is not null`,
+              sql`${agentWakeupRequests.payload}#>>'{executionStage,stageAttemptId}' <> ${currentAttempt}`,
+              inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+              isNull(agentWakeupRequests.runId)));
+          }
+          if (requestedAttempt && staleAttempt) {
+            await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(),
+              updatedAt: new Date(), error: "The review stage attempt was replaced before admission." }).where(and(
+              eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+              sql`${agentWakeupRequests.payload}#>>'{executionStage,stageId}' = ${reviewStageId}`,
+              sql`${agentWakeupRequests.payload}#>>'{executionStage,stageAttemptId}' = ${requestedAttempt}`,
+              inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+              isNull(agentWakeupRequests.runId)));
+            return { kind: "skipped" as const };
+          }
+          if (savedReviewId || admission?.retryReviewStage) {
+            const [current] = issue.status === "in_review" && issue.assigneeAgentId === agentId && !issue.assigneeUserId && reviewStageId
+              ? await tx.select({ id: issues.id }).from(issues).where(and(
+                eq(issues.companyId, agent.companyId), eq(issues.id, issue.id),
+                sql`${issues.executionState}->>'status' = 'pending' and ${issues.executionState}->>'currentStageId' = ${reviewStageId}
+                  and ${issues.executionState}->>'currentStageType' = 'review'
+                  and ${issues.executionState}#>>'{currentParticipant,type}' = 'agent'
+                  and ${issues.executionState}#>>'{currentParticipant,agentId}' = ${agentId}`,
+              )) : [];
+            if (!current) {
+              if (savedReviewId) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date(),
+                updatedAt: new Date(), error: "The review stage is no longer pending for this agent." }).where(and(
+                eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.id, savedReviewId),
+                eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+              return { kind: "skipped" as const };
+            }
+          }
+          if (reviewStageId && requestedAttempt && (!liveReview || staleAttempt)) return { kind: "skipped" as const };
           const issueStateGuard = opts.issueStateGuard;
+          if (issueStateGuard?.reviewStillMissing && !await issueStateGuard.reviewStillMissing(tx as unknown as Db)) {
+            return { kind: "skipped" as const };
+          }
+          // A board update sends its original request after commit. Recovery
+          // may already have delivered it, even if that run has since ended.
+          // A saved board request must honour that same stage-attempt repair
+          // key on Resume, whichever of the repair and the late request came first.
+          if (reviewStageId && source === "assignment") {
+            const attempt = readNonEmptyString(parseObject(payload?.executionStage).stageAttemptId);
+            const priorRepair = attempt ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+              eq(agentWakeupRequests.idempotencyKey, executionReviewRepairKey(issue.id, reviewStageId, attempt)),
+              ne(agentWakeupRequests.status, "skipped"),
+              savedReviewId ? ne(agentWakeupRequests.id, savedReviewId) : undefined,
+            )).limit(1).then(rows => rows[0] ?? null) : null;
+            if (priorRepair) {
+              if (savedReviewId) {
+                const now = new Date();
+                await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now,
+                  updatedAt: now, error: "The pending review already has a start for this stage attempt." }).where(and(
+                  eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.id, savedReviewId),
+                  eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+              }
+              return { kind: "skipped" as const };
+            }
+          }
           const workspaceWait = issueStateGuard?.workspaceWait;
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { kind: "skipped" as const };
@@ -7362,6 +7468,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,
+            savedReviewId,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
@@ -7879,7 +7986,54 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         continue;
       }
 
-      if (existingDispatch && throttledUntil === null) {
+      // Retire a review intent from an attempt the task has replaced. Compare
+      // it with the locked live attempt before admission can start it on the
+      // replacement's instructions.
+      if (candidate.reason === "execution_review_requested" && issueId) {
+        const requestedStage = requestedReviewStage(payload, candidate.agentId);
+        const requestedAttempt = requestedReviewAttempt(payload);
+        if (requestedStage && requestedAttempt) {
+          const stale = await db.transaction(async tx => {
+            const [locked] = await tx.select({ status: issues.status, executionState: issues.executionState }).from(issues)
+              .where(and(eq(issues.companyId, candidate.companyId), eq(issues.id, issueId))).for("update");
+            if (!locked) return true;
+            const state = parseObject(locked.executionState);
+            const currentAttempt = readNonEmptyString(state.currentStageAttemptId);
+            if (locked.status === "in_review" && state.status === "pending" && state.currentStageId === requestedStage
+              && state.currentStageType === "review" && currentAttempt === requestedAttempt) return false;
+            const now = new Date();
+            await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now, updatedAt: now,
+              error: "The review stage attempt was replaced before admission." }).where(and(
+              eq(agentWakeupRequests.companyId, candidate.companyId), eq(agentWakeupRequests.agentId, candidate.agentId),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+              sql`${agentWakeupRequests.payload}#>>'{executionStage,stageId}' = ${requestedStage}`,
+              sql`${agentWakeupRequests.payload}#>>'{executionStage,stageAttemptId}' = ${requestedAttempt}`,
+              inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+              isNull(agentWakeupRequests.runId)));
+            return true;
+          });
+          if (stale) {
+            recovered += 1;
+            continue;
+          }
+        }
+      }
+
+      // A skipped attempt is not delivery of the pending review. Leave the
+      // committer's intent with its current owner until normal admission can
+      // claim it again. Permanent refusals still recover the skip below.
+      let retryReviewStage = false;
+      if (candidate.reason === "execution_review_requested" && existingDispatch?.status === "skipped"
+        && !existingDispatch.runId && existingDispatch.reason === "agent.not_invokable") {
+        const reviewer = await getAgentInvokability(await getAgent(candidate.agentId));
+        if (!reviewer.invokable && (reviewer.reason === "paused" || reviewer.reason === "pending_approval")) {
+          input.onDeferredDeadline?.(now.getTime() + 30_000);
+          deferred += 1;
+          continue;
+        }
+        retryReviewStage = reviewer.invokable;
+      }
+      if (existingDispatch && throttledUntil === null && !retryReviewStage) {
         const recoveredStatus = existingDispatch.runId
           ? "coalesced"
           : existingDispatch.status === "deferred_issue_execution"
@@ -8097,7 +8251,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           },
         }, undefined, candidate.payload?.interactionOrigin, nativeReviewRepair
           ? { onCompanyPaused: () => { heldForCompanyPause = true; }, onAgentPaused: () => { heldForCompanyPause = true; } }
-          : removal ? { removal: candidate } : undefined);
+          : removal ? { removal: candidate } : retryReviewStage ? { retryReviewStage } : undefined);
 
         if (heldForCompanyPause) {
           await db.transaction(async tx => {

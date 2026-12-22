@@ -51,6 +51,12 @@ export function buildIssueReviewPathLostIdempotencyKey(input: {
   return `${ISSUE_REVIEW_PATH_LOST_WAKE_REASON}:${input.issueId}:${fingerprint}`;
 }
 
+// A missing stage request is one lost review path. Keep the normal reviewer
+// instructions and use only the review-path receipt's atomic uniqueness.
+export function executionReviewRepairKey(issueId: string, stageId: string, attempt: string) {
+  return buildIssueReviewPathLostIdempotencyKey({ issueId, consumedPathRef: `execution-stage:${stageId}:${attempt}` });
+}
+
 export function isReviewPathRecoveryIdempotencyConflict(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {

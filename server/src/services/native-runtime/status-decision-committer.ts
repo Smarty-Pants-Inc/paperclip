@@ -2814,7 +2814,8 @@ export async function commitNativeStatusDecision(input: {
         const state = reviewStage.state;
         const reason = state.currentStageType === "approval" ? "execution_approval_requested" : "execution_review_requested";
         const executionStage = { wakeRole: state.currentStageType === "approval" ? "approver" : "reviewer",
-          stageId: state.currentStageId, stageType: state.currentStageType, currentParticipant: participant,
+          stageId: state.currentStageId, stageAttemptId: state.currentStageAttemptId ?? null,
+          stageType: state.currentStageType, currentParticipant: participant,
           returnAssignee: state.returnAssignee, reviewRequest: state.reviewRequest ?? null,
           lastDecisionOutcome: state.lastDecisionOutcome, allowedActions: ["approve", "request_changes"] };
         await enqueueWake({ tx: tx as unknown as Db, companyId: input.companyId, issueId: input.issueId,

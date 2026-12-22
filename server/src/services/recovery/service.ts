@@ -52,7 +52,7 @@ import { listExternalReviewWaits } from "../native-runtime/external-review-wait.
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { pendingExternalConversationSettlement, settleSlackConversation } from "../slack-conversation-lifecycle.js";
 import { externalConversationStateSql } from "../slack-conversation-state.js";
-import { isIssueReviewPathRecoveryRun } from "./review-path-recovery.js";
+import { executionReviewRepairKey, isIssueReviewPathRecoveryRun, isReviewPathRecoveryIdempotencyConflict } from "./review-path-recovery.js";
 import { escalateExhaustedIssueReviewPathRecovery } from "./review-path-recovery-escalation.js";
 import { executionRetryAccounting, INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
 import { automaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
@@ -89,6 +89,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  ne,
   not,
   notExists,
   notInArray,
@@ -125,6 +126,7 @@ import {
   issueAttachments,
   issueComments,
   issueApprovals,
+  issueExecutionDecisions,
   issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
@@ -306,6 +308,8 @@ const latestIssueRunStatement = preparedStatement((db: Db) =>
 // need the same retry, runtime and finish evidence to select and verify the wait.
 const latestIssueRunForAgentColumns = {
   id: heartbeatRuns.id,
+  reviewStageId: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}#>>'{executionStage,stageId}', ${heartbeatRuns.contextSnapshot}->>'currentStageId')`,
+  reviewAttemptId: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}#>>'{executionStage,stageAttemptId}', ${heartbeatRuns.contextSnapshot}#>>'{executionStage,currentStageAttemptId}')`,
   agentId: heartbeatRuns.agentId,
   status: heartbeatRuns.status,
   error: heartbeatRuns.error,
@@ -570,6 +574,7 @@ type RecoveryWakeupOptions = {
     assigneeAgentId: string | null;
     withoutSuccessorOfRunId?: string;
     workspaceWait?: StrandedWorkspaceRetry;
+    reviewStillMissing?: (tx: Db) => Promise<boolean>;
   };
   allowRunCoalescing?: boolean;
 };
@@ -611,6 +616,8 @@ type LatestIssueRun =
     > & {
       resultJson?: unknown;
       rowVersion?: string;
+      reviewStageId?: string | null;
+      reviewAttemptId?: string | null;
       finishedAt?: Date | null;
       retryOfRunId?: string | null;
       scheduledRetryReason?: string | null;
@@ -5443,6 +5450,104 @@ export function recoveryService(
     return { latest: run, holder: null, workspaceWait, stopped: false, owed: original.owed };
   }
 
+  // Older wakes have no attempt id. The decision which opened this round
+  // separates those runs from a previous round with the same reviewer.
+  async function reviewAttemptState(
+    reader: Db, issue: RecoveryIssue, state: NonNullable<ReturnType<typeof parseIssueExecutionState>>, run: LatestIssueRun,
+  ) {
+    if (!state.currentStageId) return "unverified";
+    const [decision] = await reader.select({ id: issueExecutionDecisions.id, at: issueExecutionDecisions.createdAt })
+      .from(issueExecutionDecisions).where(and(
+        eq(issueExecutionDecisions.companyId, issue.companyId), eq(issueExecutionDecisions.issueId, issue.id),
+        or(eq(issueExecutionDecisions.stageId, state.currentStageId),
+          state.lastDecisionId ? eq(issueExecutionDecisions.id, state.lastDecisionId) : undefined),
+      )).orderBy(desc(issueExecutionDecisions.createdAt), desc(issueExecutionDecisions.id)).limit(1);
+    if ((decision?.id ?? null) !== state.lastDecisionId) {
+      // An old writer reopened this review without seeding lastDecisionId.
+      // Recover that boundary only from durable evidence that the current
+      // attempt started after the old decision. A decision made after the
+      // attempt began still vetoes recovery.
+      if (state.lastDecisionId !== null || !decision || !state.currentStageAttemptId) return "unverified";
+      const reviewerId = issue.assigneeAgentId ?? run?.agentId ?? null;
+      if (!reviewerId) return "unverified";
+      const attempt = state.currentStageAttemptId;
+      const [wake] = await reader.select({ at: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, reviewerId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+        sql`coalesce(${agentWakeupRequests.payload}#>>'{executionStage,stageId}', ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,executionStage,stageId}') = ${state.currentStageId}`,
+        sql`coalesce(${agentWakeupRequests.payload}#>>'{executionStage,stageAttemptId}', ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,executionStage,stageAttemptId}', '') in ('', ${attempt})`,
+      )).orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)).limit(1);
+      const [attemptRun] = await reader.select({ at: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, reviewerId),
+        or(eq(heartbeatRuns.issueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+        sql`coalesce(${heartbeatRuns.contextSnapshot}#>>'{executionStage,stageId}', ${heartbeatRuns.contextSnapshot}->>'currentStageId') = ${state.currentStageId}`,
+        sql`coalesce(${heartbeatRuns.contextSnapshot}#>>'{executionStage,stageAttemptId}', ${heartbeatRuns.contextSnapshot}#>>'{executionStage,currentStageAttemptId}', '') in ('', ${attempt})`,
+      )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      const startedAt = [wake?.at, attemptRun?.at].filter((at): at is Date => at instanceof Date)
+        .reduce<Date | null>((latest, at) => !latest || at > latest ? at : latest, null);
+      if (!startedAt || decision.at >= startedAt) return "unverified";
+    }
+    if (!run || (run.reviewStageId && run.reviewStageId !== state.currentStageId)) return "missing";
+    if (run.reviewAttemptId) return run.reviewAttemptId === state.currentStageAttemptId ? "started" : "missing";
+    return decision && run.createdAt < decision.at ? "missing" : "started";
+  }
+
+  async function repairMissingReview(
+    issue: RecoveryIssue, agentId: string, state: NonNullable<ReturnType<typeof parseIssueExecutionState>>, run: LatestIssueRun,
+  ) {
+    if (issue.assigneeAgentId !== agentId || !state.currentStageId || state.currentStageType !== "review") return false;
+    const [reviewer] = await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents)
+      .where(and(eq(agents.companyId, issue.companyId), eq(agents.id, agentId)));
+    if (!reviewer || !isHeartbeatWakeOnDemandEnabled(reviewer)) return false;
+    const stageId = state.currentStageId;
+    const executionStage = {
+      wakeRole: "reviewer", stageId, stageAttemptId: state.currentStageAttemptId ?? null,
+      stageType: state.currentStageType, currentParticipant: state.currentParticipant,
+      returnAssignee: state.returnAssignee, reviewRequest: state.reviewRequest ?? null,
+      lastDecisionOutcome: state.lastDecisionOutcome, allowedActions: ["approve", "request_changes"],
+    };
+    const idempotencyKey = executionReviewRepairKey(issue.id, stageId, state.currentStageAttemptId ?? state.lastDecisionId ?? "initial");
+    const reviewStillMissing = async (tx: Db) => {
+      const [current] = await tx.select(recoveryIssueFields).from(issues).where(and(
+        eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+      if (!current || !sameStrandedIssue(current, issue)) return false;
+      const pending = parseIssueExecutionState(current.executionState);
+      if (pending?.currentStageAttemptId !== state.currentStageAttemptId || pending?.lastDecisionId !== state.lastDecisionId ||
+        pending?.currentStageType !== "review" || current.monitorNextCheckAt) return false;
+      const [wake] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+        or(inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+          and(eq(agentWakeupRequests.idempotencyKey, idempotencyKey), ne(agentWakeupRequests.status, "skipped"))),
+      )).limit(1);
+      if (wake) return false;
+      // An original request can have started and finished since the sweep read
+      // the task. Let the next pass classify that run instead of replacing it.
+      const [latest] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, agentId),
+        or(eq(heartbeatRuns.issueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+      )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      if (latest?.id !== run?.id || await reviewAttemptState(tx, current, pending, run) !== "missing") return false;
+      return !await hasPendingLinkedApproval(tx, issue.companyId, issue.id) &&
+        !await hasPendingWakeInteraction(tx, issue.companyId, issue.id) &&
+        (await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id, tx))?.ownerType !== "board" &&
+        !await isAutomaticRecoverySuppressedByPauseHold(tx, issue.companyId, issue.id);
+    };
+    try {
+      const reason = "execution_review_requested";
+      return Boolean(await deps.enqueueWakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason, idempotencyKey,
+        issueStateGuard: { statuses: ["in_review"], assigneeAgentId: agentId, reviewStillMissing },
+        requestedByActorType: "system", requestedByActorId: null,
+        payload: { issueId: issue.id, mutation: "update", executionStage },
+        contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: reason, source: "issue.execution_stage", executionStage },
+      }));
+    } catch (error) {
+      if (!isReviewPathRecoveryIdempotencyConflict(error)) throw error;
+      return false;
+    }
+  }
+
   async function reconcileStrandedAssignedIssues(opts?: {
     companyId?: string;
     issueId?: string;
@@ -6305,6 +6410,19 @@ export function recoveryService(
           continue;
         }
         const participantLatestRun = participantLatestRunForRecovery;
+        if (agentInvokable && pendingExecutionState.currentStageType === "review" && pendingExecutionState.currentStageId &&
+            (!participantLatestRun || isTerminalIssueRun(participantLatestRun)) && !workspaceWait) {
+          const attempt = await reviewAttemptState(db, issue, pendingExecutionState, participantLatestRun);
+          if (attempt !== "started") {
+            if (attempt === "missing" && await repairMissingReview(issue, participantAgentId, pendingExecutionState, participantLatestRun)) {
+              result.reviewParticipantRequeued += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              result.skipped += 1;
+            }
+            continue;
+          }
+        }
 
         if (
           !participantLatestRun ||

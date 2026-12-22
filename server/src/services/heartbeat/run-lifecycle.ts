@@ -1499,12 +1499,19 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     }
 
     const current = await db
-      .select({ run: heartbeatRuns, resultHash: runResultHashSql })
+      .select({ run: heartbeatRuns, resultHash: runResultHashSql, rowVersion: sql<string>`${heartbeatRuns}.xmin::text` })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
     const rowFenceAttempts = options?.rowFenceAttempts ?? 0;
-    if (rowFence && current && fromStatuses.includes(current.run.status) && current.resultHash !== previous?.resultHash) {
+    // A queued run can be claimed between the pre-write read and the write. Its
+    // status and startedAt change then, while its result JSON may not. The
+    // cancelled transition's never-started condition no longer holds, so retry
+    // against the run's current state instead of returning it uncancelled.
+    const rowChanged = Boolean(previous && current && (
+      current.resultHash !== previous.resultHash || current.rowVersion !== previous.rowVersion
+    ));
+    if (rowFence && current && fromStatuses.includes(current.run.status) && rowChanged) {
       if (rowFenceAttempts >= 3) {
         logger.warn({ runId, status, attempts: rowFenceAttempts + 1 }, "run status write kept losing to concurrent result writes");
         throw Object.assign(new Error("run status write kept losing to concurrent result writes"), { code: "40001" });

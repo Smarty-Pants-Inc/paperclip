@@ -190,6 +190,7 @@ import {
   issueRelations,
   issueComments,
   issueDocuments,
+  issueExecutionDecisions,
   issueQuestionResponseDeliveries,
   issueWorkProducts,
   issueReadStates,
@@ -14028,6 +14029,19 @@ export function issueService(db: Db) {
             expectedStageAttemptId: expectedExecutionStageAttemptId,
             actor: { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
           });
+        }
+        // Reopening clears the workflow state but not the decisions. Under
+        // the task lock, mark where this attempt starts for both the route
+        // and native completion. Never copy the prior verdict into this round.
+        const stage = patch.executionState && parseIssueExecutionState(patch.executionState);
+        if (stage?.status === "pending" && stage.currentStageType === "review" && stage.currentStageId &&
+            stage.currentStageAttemptId && !stage.lastDecisionId &&
+            stage.currentStageAttemptId !== receiptExisting.executionState?.currentStageAttemptId) {
+          const [prior] = await tx.select({ id: issueExecutionDecisions.id }).from(issueExecutionDecisions).where(and(
+            eq(issueExecutionDecisions.companyId, receiptExisting.companyId), eq(issueExecutionDecisions.issueId, id),
+            eq(issueExecutionDecisions.stageId, stage.currentStageId),
+          )).orderBy(desc(issueExecutionDecisions.createdAt), desc(issueExecutionDecisions.id)).limit(1);
+          if (prior) patch.executionState = { ...patch.executionState, lastDecisionId: prior.id };
         }
         if (changesPrivacy) {
           // Privacy inherited through task ancestry can authorize saved notices

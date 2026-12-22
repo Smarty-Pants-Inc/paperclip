@@ -848,6 +848,8 @@ export interface WakeupOptions {
     /** Skip when a wake or run that continues this run already exists. */
     withoutSuccessorOfRunId?: string;
     workspaceWait?: StrandedWorkspaceRetry;
+    /** Recheck the observed pending attempt under the task lock before replacing a lost request. */
+    reviewStillMissing?: (tx: Db) => Promise<boolean>;
     /** Internal diagnostic only; the callback cannot grant admission. */
     onExecutionDeferred?: (blockerCause: string, recoveryActionId?: string | null) => void;
   };
