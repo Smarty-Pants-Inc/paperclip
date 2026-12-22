@@ -93,6 +93,7 @@ import {
   type RunLivenessState,
 } from "@paperclipai/shared";
 import {
+  afterTransactionCommit,
   agents,
   agentRuntimeState,
   agentWakeupRequests,
@@ -1154,7 +1155,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   }
 
   async function writeRunStatus<T>(status: string, previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null,
-    write: (tx: Db) => Promise<T>) {
+    write: (tx: Db, issueId: string | null) => Promise<T>) {
     const companyId = previous?.companyId;
     // Register on the outer transaction before the terminal write. An unknown
     // commit cannot strand newly-actionable accounting after the live event.
@@ -1183,7 +1184,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       if (previous?.status === "running" && isHeartbeatRunTerminalStatus(status))
         await wakeWorkspaceBusyWaitersInTx(tx, { companyId: previous.companyId, runId: previous.id,
           contextSnapshot: parseObject(previous.contextSnapshot), scheduledRetryReason: previous.scheduledRetryReason, now: new Date() });
-      return write(tx);
+      return write(tx, runIssueId);
     });
   }
 
@@ -1302,6 +1303,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
        */
       onlyWhileNativeLeaseLapsed?: true;
       rowFenceAttempts?: number;
+      cancelQueuedWake?: { finishedAt: Date; error: string };
     },
   ) {
     const inputPatch = patch;
@@ -1392,9 +1394,25 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       };
     }
     const legacyTerminalization = previousStatus?.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status);
-    const rowFence = previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
-      ? sql`${runResultHashSql} = ${previous.resultHash}` : undefined;
-    const write = () => writeRunStatus(status, previousStatus, async writer => {
+    // Pause rescue must see both cancellations together. A live Stop must survive a failed wake
+    // write, and Retry Now takes the run before its wake, so never include a scheduled retry.
+    const queuedWake = unstartedWaitingCancel && previousStatus.status === "queued" &&
+      previousStatus.wakeupRequestId && options?.cancelQueuedWake
+      ? { id: previousStatus.wakeupRequestId, patch: options.cancelQueuedWake } : null;
+    // A claim can change status and startedAt without changing the result. Recheck the whole
+    // version for this path so a lost race cannot roll a live Stop back with the wake.
+    const rowFence = previous && queuedWake ? sql`${heartbeatRuns}.xmin::text = ${previous.rowVersion}`
+      : previous && (status === "cancelled" || status === "interrupted") && patch?.resultJson !== undefined
+        ? sql`${runResultHashSql} = ${previous.resultHash}` : undefined;
+    const write = () => writeRunStatus(status, previousStatus, async (writer, issueId) => {
+      if (queuedWake && previousStatus) {
+        // Match queued claim and routed Stop: task, wake, then run (inside terminalizeLegacyExecution).
+        await writer.execute(sql`select set_config('lock_timeout', '1000', true)`);
+        if (issueId) await writer.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.companyId, previousStatus.companyId), eq(issues.id, issueId))).for("no key update");
+        await writer.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+          .where(and(eq(agentWakeupRequests.companyId, previousStatus.companyId), eq(agentWakeupRequests.id, queuedWake.id))).for("update");
+      }
       if (options?.setupFailure && previousStatus?.runtimeMode === "native" && previousStatus.nativeIssueId) {
         await writer.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
           .where(and(eq(nativeRunFinalizations.runId, runId),
@@ -1407,7 +1425,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             eq(nativeRunFinalizations.companyId, previousStatus.companyId)))
           .for("update");
       }
-      return previousStatus && legacyTerminalization
+      const row = await (previousStatus && legacyTerminalization
         ? terminalizeLegacyExecution({
             db: writer,
             run: previousStatus,
@@ -1469,7 +1487,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             .catch((error: unknown) => {
               if (cancellationCondition) rethrowNativeCancellationLockConflict(error);
               throw error;
-            });
+            }));
+      if (row && queuedWake) await setWakeupStatus(queuedWake.id, "cancelled", queuedWake.patch, writer);
+      return row;
     });
     // Legacy terminalization takes the task row under a short lock_timeout so
     // it never queues behind a slow task writer. Losing that race rolls back
@@ -1495,16 +1515,17 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         committed.attemptId === expected.attemptId && committed.offset === expected.offset && committed.sha256 === expected.sha256
         ? { ...updated, stderrExcerpt } : updated;
       emitTerminalAgentTaskRun(telemetryRun, previousStatus?.status ?? null, failureReport);
-      return { run: updated, updated: true as const };
+      return { run: updated, updated: true as const, wakeCancelled: !!queuedWake };
     }
 
     const current = await db
-      .select({ run: heartbeatRuns, resultHash: runResultHashSql })
+      .select({ run: heartbeatRuns, rowVersion: sql<string>`${heartbeatRuns}.xmin::text`, resultHash: runResultHashSql })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
       .then((rows) => rows[0] ?? null);
     const rowFenceAttempts = options?.rowFenceAttempts ?? 0;
-    if (rowFence && current && fromStatuses.includes(current.run.status) && current.resultHash !== previous?.resultHash) {
+    if (rowFence && current && fromStatuses.includes(current.run.status) &&
+        (queuedWake ? current.rowVersion !== previous?.rowVersion : current.resultHash !== previous?.resultHash)) {
       if (rowFenceAttempts >= 3) {
         logger.warn({ runId, status, attempts: rowFenceAttempts + 1 }, "run status write kept losing to concurrent result writes");
         throw Object.assign(new Error("run status write kept losing to concurrent result writes"), { code: "40001" });
@@ -1706,10 +1727,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     wakeupRequestId: string | null | undefined,
     status: string,
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
+    executor: Db = db,
   ) {
     if (!wakeupRequestId) return;
-    let settledReviewRun: typeof heartbeatRuns.$inferSelect | null = null;
-    await db.transaction(async tx => {
+    await executor.transaction(async tx => {
       const [current] = await tx.select({
         companyId: agentWakeupRequests.companyId,
         agentId: agentWakeupRequests.agentId,
@@ -1742,18 +1763,14 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           .where(and(eq(heartbeatRuns.companyId, current.companyId), eq(heartbeatRuns.id, runId)))
           .limit(1);
         if (run && ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) {
-          settledReviewRun = run;
+          afterTransactionCommit(() => publishLiveEvent({
+            companyId: run.companyId,
+            type: "heartbeat.run.status",
+            payload: buildHeartbeatRunStatusLiveEventPayload(run),
+          }));
         }
       }
     });
-    if (settledReviewRun) {
-      const run = settledReviewRun as typeof heartbeatRuns.$inferSelect;
-      publishLiveEvent({
-        companyId: run.companyId,
-        type: "heartbeat.run.status",
-        payload: buildHeartbeatRunStatusLiveEventPayload(run),
-      });
-    }
   }
 
   async function addContinuationExhaustedCommentOnce(input: {

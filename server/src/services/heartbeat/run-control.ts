@@ -2368,7 +2368,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 // received this Stop. Answer as Stop on a finished run does.
                 if (error instanceof Error && error.message === "native_cancellation_run_settled") {
                   const settled = await getRun(run.id);
-                  if (settled && isHeartbeatRunTerminalStatus(settled.status)) return { run: settled, updated: false };
+                  if (settled && isHeartbeatRunTerminalStatus(settled.status)) return { run: settled, updated: false as const };
                 }
                 throw error;
               }
@@ -2429,7 +2429,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               // The owned adapter already finalized this run and its lifecycle.
               // Do not replay the process cancellation side effects below.
               await acknowledgeBudgetCancellation(stopped);
-              return { run: stopped, updated: false };
+              return { run: stopped, updated: false as const };
             }
           }
 
@@ -2501,6 +2501,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 sql`not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${run.id} and ${nativeRunFinalizations.resultId} is not null)`)
                 : undefined,
               run.runtimeMode === "native" ? sql`coalesce(${heartbeatRuns.resultJson}->'nativeStartupCleanup'->>'state', '') <> 'pending'` : undefined),
+            { cancelQueuedWake: { finishedAt, error: reason } },
           );
         } catch (error) {
           if (processCancellationSettlement) {
@@ -2546,10 +2547,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // apart takes it through onSettlementError.
       if (cancellation.updated && cancelled) await (async () => {
         if (readNativeStartupCleanup(cancelled)) await settleStartupCleanup(cancelled);
-        await setWakeupStatus(run.wakeupRequestId, "cancelled", {
-          finishedAt: cancelled.finishedAt ?? new Date(),
-          error: reason,
-        });
+        // The worker may already have saved the wake since the run's commit.
+        if (!cancellation.wakeCancelled) {
+          await setWakeupStatus(run.wakeupRequestId, "cancelled", {
+            finishedAt: cancelled.finishedAt ?? new Date(),
+            error: reason,
+          });
+        }
         await appendRunEvent(cancelled, {
           eventType: "lifecycle",
           stream: "system",

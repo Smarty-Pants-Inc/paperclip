@@ -17,7 +17,7 @@ import { heartbeatService } from "../heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { agentRoutes } from "../../routes/agents.js";
-import { configureAgentLifecycle } from "../agent-lifecycle.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../agent-lifecycle.js";
 import { createLifecycleDriver } from "../agent-lifecycle-driver.js";
 import { createPluginWorkerManager } from "../plugin-worker-manager.js";
 import { spawn } from "node:child_process";
@@ -814,10 +814,17 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   // The person answers the card that waited. The answer's wake waits for its own new run (queued, never started), or is saved behind a later run of
   // the chat that is live. The person then pauses the agent through its route, and resumes it. A person's message waiting at a pause is kept for the
   // resume; so must the answer be.
-  it.each([["its own new run", false], ["a later live run", true]] as const)("an answer waiting for %s survives a pause and a resume, carrying the opening", async (_shape, later) => {
+  it.each([
+    ["its own new run (route first)", "route"],
+    ["its own new run (worker first)", "worker"],
+    ["a later live run", "later"],
+  ] as const)("an answer waiting for %s survives a pause and a resume, carrying the opening", async (_shape, order) => {
+    const later = order === "later";
+    const routeFirst = order === "route";
     const heartbeat = heartbeatService(db);
     const manager = createPluginWorkerManager();
-    const worker = configureAgentLifecycle(db, createLifecycleDriver(db, manager));
+    let workerEnabled = !routeFirst;
+    const worker = configureAgentLifecycle(db, createLifecycleDriver(db, manager), () => workerEnabled);
     /** The agent's Pause or Resume through its route, as the person presses it, and the lifecycle worker's pass. */
     const command = async (settled: { agentId: string; companyId: string; userId: string }, action: "pause" | "resume") => {
       const app = express();
@@ -828,7 +835,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       app.use("/api", agentRoutes(db), errorHandler);
       const response = await request(app).post(`/api/agents/${settled.agentId}/${action}`).send({});
       expect(response.status).toBe(200);
-      await worker.process(settled.agentId);
+      if (action === "resume" || later) await worker.process(settled.agentId);
     };
     const answerWake = async (chat: Chat & { cardId: string | null }) => (await db.select().from(agentWakeupRequests)
       .where(and(chatWakes(chat), eq(agentWakeupRequests.idempotencyKey, `question-response:${chat.cardId}`))))[0];
@@ -837,6 +844,7 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
       await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
       await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
+      if (routeFirst) await db.update(agents).set({ adapterConfig: { provider: "pi_rpc" } }).where(chatAgent(settled));
       // A later live run of the chat holds the chat's execution.
       const [owner] = later ? await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId,
         runtimeMode: "native", status: "running", startedAt: new Date(), responsibleUserId: settled.userId,
@@ -858,9 +866,45 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       expect(waiting?.status).toBe(owner ? "deferred_issue_execution" : "queued");
       expect(Boolean(waiting?.runId)).toBe(!owner);
       // The live run finishes; before its end is released, the person pauses the agent.
-      if (owner) await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(chatRuns(settled), eq(heartbeatRuns.id, owner.id)));
-      await command(settled, "pause");
-      if (owner) await wakeQueue(settled.userId).releaseIssueExecution({ companyId: settled.companyId, runId: owner.id, now: new Date(), suppressImmediateRecovery: true } as never);
+      if (owner) {
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(chatRuns(settled), eq(heartbeatRuns.id, owner.id)));
+        await command(settled, "pause");
+        await wakeQueue(settled.userId).releaseIssueExecution({ companyId: settled.companyId, runId: owner.id, now: new Date(), suppressImmediateRecovery: true } as never);
+      } else {
+        // Stop at the wake write. On a split commit the other stop can finish here and miss the
+        // answer; on an atomic commit it must wait for the first stop's row locks.
+        const tag = randomUUID().replaceAll("-", "");
+        const key = Number.parseInt(tag.slice(0, 7), 16);
+        const stoppedRun = async () => (await db.select().from(heartbeatRuns)
+          .where(and(chatRuns(settled), eq(heartbeatRuns.id, waiting!.runId!))))[0];
+        await db.execute(sql.raw(`create function hold_${tag}() returns trigger language plpgsql set lock_timeout = '30s' as $$
+          begin perform pg_advisory_xact_lock(${key}); return new; end $$;
+          create trigger hold_${tag} before update on agent_wakeup_requests for each row
+          when (new.id = '${waiting!.id}' and new.status = 'cancelled') execute function hold_${tag}()`));
+        try {
+          const stops = await db.$client.begin(async holder => {
+            await holder`select pg_advisory_xact_lock(${key})`;
+            // For worker first, split the route at its two service calls so the worker gets a head start.
+            if (!routeFirst) await createAgentLifecycle(db).pauseAgent(settled.agentId);
+            const first = routeFirst ? command(settled, "pause") : worker.process(settled.agentId);
+            const atWake = sql`select pid from pg_locks where locktype = 'advisory' and objid = ${key} and not granted`;
+            await expect.poll(async () => (await db.execute(atWake)).length, { timeout: 15_000 }).toBe(1);
+            expect.soft((await stoppedRun())?.status).toBe("queued");
+            workerEnabled = true;
+            let finished = false;
+            const second = (routeFirst ? worker.process(settled.agentId) : heartbeat.cancelActiveForAgent(settled.agentId))
+              .finally(() => { finished = true; });
+            await expect.poll(async () => finished || (await db.execute(sql`select 1 from pg_locks
+              where not granted and (${atWake}) = any(pg_blocking_pids(pid))`)).length > 0, { timeout: 15_000 }).toBe(true);
+            return { first, second };
+          });
+          await Promise.all([stops.first, stops.second]);
+        } finally {
+          await db.execute(sql.raw(`drop trigger hold_${tag} on agent_wakeup_requests; drop function hold_${tag}()`));
+        }
+        expect(await stoppedRun()).toMatchObject({ status: "cancelled", startedAt: null,
+          error: routeFirst ? "Cancelled due to agent pause" : "Agent lifecycle stop requested" });
+      }
       // Resume through the route and the lifecycle worker, then the worker's passes.
       await command(settled, "resume");
       for (let pass = 0; pass < 2; pass += 1) {
@@ -877,6 +921,19 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       const context = (runs[0]?.contextSnapshot ?? ((wake!.payload ?? {}) as Record<string, unknown>)._paperclipWakeContext) as Record<string, unknown>;
       expect(context.interactionId).toBe(settled.cardId);
       expect(context.carriedQuestionCommentIds).toEqual([settled.openingId]);
+      if (!owner) {
+        expect(runs).toHaveLength(1);
+        expect(wake?.runId).toBe(runs[0]!.id);
+        await command(settled, "resume");
+        await questionResponseDeliveryService(db, { heartbeat }).deliver(settled.cardId!);
+        await heartbeat.resumeDeferredExecutionReceipts({ companyId: settled.companyId });
+        const remaining = (await db.select().from(heartbeatRuns).where(chatRuns(settled)))
+          .filter(row => ["queued", "running"].includes(row.status));
+        expect(remaining).toMatchObject([{ id: runs[0]!.id, contextSnapshot: {
+          interactionId: settled.cardId, carriedQuestionCommentIds: [settled.openingId],
+        } }]);
+        expect((await answerWake(settled))?.runId).toBe(runs[0]!.id);
+      }
     } finally {
       resetProcessRunAdmissionForTests();
       await worker.stop();
