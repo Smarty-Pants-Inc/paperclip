@@ -2677,14 +2677,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
       const afterStop = queuedMessageQueue?.afterStopCommentIds?.has(comment.id);
       if (!afterStop && runId && finishedUnknownRunIds.has(runId)) continue;
-      // A run that took this message as its prompt has it once that run shows it took it: its read of the opening
-      // input, agent work it drew, or a saved answer. The read can come much later (a provider can publish it only
-      // once its history is saved), and the run-history row that names the consumer can lag or name an earlier
-      // attempt that never started (a retry then takes the message). So every run whose own snapshot names the
-      // message is judged on its evidence. No link, or no evidence, no release.
-      // (openingInputsByRun already holds the message for the run IssueDetail names as its consumer.)
-      const heardOpening = !comment.steeredIntoRunId && runs.some(candidate =>
-        openingInputsByRun.get(candidate.id)?.questionIds.has(comment.id) && runTookOpening(candidate.id));
+      // A run whose prompt names this message has it once it shows it took it (runTookOpening; a read can come much
+      // later). The consumer row can lag or name a retried attempt that never started, so judge every naming run
+      // but the one the message was steered into: a later run can open with it. No evidence, no release.
+      const heardOpening = runs.some(candidate => candidate.id !== comment.steeredIntoRunId &&
+        (openingInputsByRun.get(candidate.id)?.questionIds.has(comment.id) || linkedRunMetaById.get(candidate.id)?.wakeCommentIds?.includes(comment.id)) &&
+        runTookOpening(candidate.id));
       if (heardOpening) continue;
       const run = runId ? runsById.get(runId) : undefined;
       const midRun = run && !openingInputsByRun.get(run.id)?.questionIds.has(comment.id) &&
@@ -2698,7 +2696,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return pinned;
   }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds,
-    rawTranscriptByRun, nativeTranscriptByRun, replyCommentsByRun]);
+    rawTranscriptByRun, nativeTranscriptByRun, replyCommentsByRun, linkedRunMetaById]);
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId: builtSteeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringOpeningSlotByCommentId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
