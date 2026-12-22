@@ -17,6 +17,7 @@ import { issueService } from "../issues.js";
 import { deliverConversationComments } from "../agent-conversations.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { issueApprovalService } from "../issue-approvals.js";
+import { approvalService } from "../approvals.js";
 import { prepareIssueMonitorUpdate } from "../issue-monitors.js";
 import { wakeWaitersOfStalledIssues } from "../recovery/blocker-stall-wakeups.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
@@ -102,12 +103,64 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     expect.soft(queued).toMatchObject([{ contextSnapshot: { source: "issue.comment", wakeCommentId: note.id, requireSameSession: true } }]);
     expect.soft(queued[0]?.contextSnapshot?.forceFreshSession).not.toBe(true);
     await exact(t);
+    const reply = (await t.runs())[2]!;
+    expect(t.checkpoint.providerSessionId).toBeTruthy();
+    for (const run of [t.crashed, reply]) expect(run.runnerProfileJson?.sessionCheckpoint).toMatchObject({
+      sessionId: t.checkpoint.sessionId, providerSessionId: t.checkpoint.providerSessionId,
+    });
+    expect(await t.db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, t.companyId),
+      eq(issueComments.issueId, t.issueId), eq(issueComments.authorAgentId, t.agentId), eq(issueComments.createdByRunId, reply.id)))).toHaveLength(1);
     expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\nedit\n");
     expect((await conversationOwedInputs(t.db, t.companyId, [t.issueId])).has(t.issueId)).toBe(false);
     expect(await readResult()).toEqual(original);
     const { freshContinuationSupersededAt, ...rest } = await readRun();
     expect(freshContinuationSupersededAt).toEqual(expect.any(String));
     expect(rest).toEqual(prior);
+  }, 120_000);
+
+  realProcessIt.each(["unlinked", "writer changed", "rejected"] as const)("a second chat message waits for an approval: %s", async outcome => {
+    const t = await task("cut", "chat", undefined, "in_review");
+    t.edits.holdClaim = true;
+    const [approval] = await t.db.insert(approvals).values({ companyId: t.companyId, type: "request_board_approval",
+      status: "pending", requestedByAgentId: t.agentId, payload: { title: "Proceed?" } }).returning();
+    const links = issueApprovalService(t.db);
+    await links.link(t.issueId, approval!.id, { userId: t.owner });
+    await issueService(t.db).addComment(t.issueId, "Check the green ledger.", { userId: t.owner },
+      { authorType: "user", clientRequestId: randomUUID() });
+    await deliverConversationComments(t.db, { companyId: t.companyId, id: t.issueId, conversationAgentId: t.agentId }, t.heartbeat.wakeup);
+    expect(await t.runs()).toHaveLength(2);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(await t.db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, t.companyId), eq(agentWakeupRequests.agentId, t.agentId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution")))).toHaveLength(1);
+    if (outcome === "writer changed") {
+      // A different successful writer, even of this same provider thread, wins over the saved request.
+      await t.db.update(agentTaskSessions).set({ lastRunId: t.first.id }).where(and(eq(agentTaskSessions.companyId, t.companyId),
+        eq(agentTaskSessions.agentId, t.agentId), eq(agentTaskSessions.taskKey, t.issueId), eq(agentTaskSessions.lastRunId, t.crashed.id)));
+    }
+    if (outcome === "rejected") expect((await approvalService(t.db).reject(approval!.id, t.owner)).applied).toBe(true);
+    else await links.unlink(t.issueId, approval!.id);
+    await pass(t);
+    const resume = () => t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+    await Promise.all([resume(), resume()]);
+    if (outcome !== "unlinked") {
+      await pass(t);
+      expect(await t.drain()).toHaveLength(2);
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      if (outcome === "writer changed") expect(await t.holds()).toMatchObject([
+        { ownerType: "board", status: "active", evidence: { continuationInvalidatedReason: "session_changed" } },
+      ]);
+      return;
+    }
+    const queued = (await t.runs()).filter(r => r.status === "queued");
+    expect.soft(queued).toMatchObject([{ retryOfRunId: t.crashed.id, contextSnapshot: { requireSameSession: true } }]);
+    expect.soft(await t.holds()).toMatchObject([{ evidence: { continuationDelivery: "delivered", continuationRunId: queued[0]?.id } }]);
+    await exact(t);
+    const reply = (await t.runs())[2]!;
+    expect(reply.runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerSessionId: t.checkpoint.providerSessionId });
+    expect(await t.db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.companyId, t.companyId),
+      eq(issueComments.issueId, t.issueId), eq(issueComments.authorAgentId, t.agentId), eq(issueComments.createdByRunId, reply.id)))).toHaveLength(1);
+    expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\nedit\n");
   }, 120_000);
 
   realProcessIt("a changed message is still owed on the retained chat", async () => {
