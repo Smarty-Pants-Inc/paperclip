@@ -19,6 +19,9 @@ export type { ApiDispatch } from "./contracts.js";
 import { McpApiError, McpCapabilityError, type ApiDispatch, type Capability, company, task, requestId, boundedLimit, object, pick, rows, taskFields, commentFields, documentFields, pathId, stable } from "./contracts.js";
 import { fileTransferCapabilities, type PublicMcpTransfers } from "./file-transfers.js";
 import { expandedMcpCapabilities } from "./expanded-capabilities.js";
+// Fork: the operator operations, and the instance switch that offers them.
+import { operatorMcpCapabilities } from "./operator-capabilities.fork.js";
+import { isOperatorManagedInstance } from "../instance-settings.js";
 
 /** Internal HTTP dispatch reuses domain authorization, validation, audit and scheduling.
  * Neither an arbitrary path nor an actor is accepted from the MCP client.
@@ -190,10 +193,13 @@ export const publicMcpCapabilities: Capability[] = [
   ...expandedMcpCapabilities, ...fileTransferCapabilities,
 ];
 
+// Fork: upstream's search, with the catalogue as an argument so the executor can include the operator operations.
+const searchOperations = (catalogue: Capability[], a: Record<string, unknown>): Record<string, unknown> => ({ operations: catalogue.filter(c => !["paperclip_search_api", "paperclip_call_api"].includes(c.name) && String(a.query).toLowerCase().split(/\s+/).every(word => (c.name + " " + c.description).toLowerCase().includes(word))).slice(0, 40).map(c => ({ operationId: c.name, description: c.description, scope: c.configure ? "paperclip:configure" : c.write ? "paperclip:write" : "paperclip:read", inputSchema: z.toJSONSchema(c.schema) })) });
+
 publicMcpCapabilities.push({
   name: "paperclip_search_api", description: "Search the allowed Paperclip work and configuration API operations and their exact argument schemas. These are the same authorized operations as the named tools; other REST endpoints are not callable.",
   schema: z.object({ ...company, query: z.string().max(200).default("") }).strict(),
-  run: async (_p, a) => ({ operations: publicMcpCapabilities.filter(c => !["paperclip_search_api", "paperclip_call_api"].includes(c.name) && String(a.query).toLowerCase().split(/\s+/).every(word => (c.name + " " + c.description).toLowerCase().includes(word))).slice(0, 40).map(c => ({ operationId: c.name, description: c.description, scope: c.configure ? "paperclip:configure" : c.write ? "paperclip:write" : "paperclip:read", inputSchema: z.toJSONSchema(c.schema) })) }),
+  run: async (_p, a) => searchOperations(publicMcpCapabilities, a),
 }, {
   name: "paperclip_call_api", write: true, destructive: true, description: "Call an operation returned by paperclip_search_api using its exact arguments, including companyId and requestId for writes. Same permissions, company checks and retry identity as the named tool. No arbitrary URLs, headers or additional REST operations.",
   schema: z.object({ ...company, operationId: z.string().min(1).max(100), arguments: z.record(z.string(), z.unknown()) }).strict(),
@@ -201,7 +207,9 @@ publicMcpCapabilities.push({
 });
 
 export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiDispatch, transfers?: PublicMcpTransfers) {
-  return async (accessToken: string, name: string, input: unknown) => {
+  // Fork: the operator operations exist only while the instance is operator-managed, read at every use.
+  const operatorCapabilities = async () => await isOperatorManagedInstance(db) ? operatorMcpCapabilities : [];
+  const execute = async (accessToken: string, name: string, input: unknown) => {
     // Recheck membership, pause/archive state, expiry and revocation at invocation.
     const principal = await oauth.authenticate(accessToken);
     if (name === "paperclip_call_api") {
@@ -211,11 +219,14 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
       if (["paperclip_call_api", "paperclip_search_api"].includes(name)) throw new McpCapabilityError("Choose a discovered operation.");
       input = envelope.arguments;
     }
-    const capability = publicMcpCapabilities.find((c) => c.name === name);
+    // Fork: also an operator operation, when the instance offers them.
+    const capability = publicMcpCapabilities.find((c) => c.name === name) ?? (await operatorCapabilities()).find((c) => c.name === name);
     if (!capability) throw new McpCapabilityError("Unknown Paperclip operation.");
     const args = capability.schema.parse(input);
     if (args.companyId !== undefined && args.companyId !== principal.grant.companyId) throw new McpCapabilityError("Company does not match the authorized connection.");
     if (!principal.grant.scopes.includes("paperclip:read")) throw new McpCapabilityError("Read permission is required.");
+    // Fork: the search covers the operator operations too, when the instance offers them.
+    if (name === "paperclip_search_api") return searchOperations([...publicMcpCapabilities, ...await operatorCapabilities()], args);
     if (!capability.write && !capability.configure) return capability.run(principal, args, api, oauth.config.origin, transfers);
     const scope = capability.configure ? "paperclip:configure" : "paperclip:write";
     if (!principal.grant.scopes.includes(scope) || principal.actor.memberships?.[0]?.membershipRole === "viewer") throw new McpCapabilityError(`${scope} permission is required. Reconnect and approve this permission.`);
@@ -226,6 +237,9 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
     const [receipt] = await db.insert(mcpMutationReceipts).values({ ...key, companyId: principal.grant.companyId, argumentsHash }).onConflictDoNothing().returning();
     if (!receipt) {
       const [existing] = await db.select().from(mcpMutationReceipts).where(and(eq(mcpMutationReceipts.companyId, principal.grant.companyId), eq(mcpMutationReceipts.userId, principal.grant.userId), eq(mcpMutationReceipts.operation, name), eq(mcpMutationReceipts.requestId, key.requestId)));
+      // Fork: an operator operation's receipt answers only the connection that made it. Another connection of the same person
+      // gets no result and does not run the operation again. Upstream's operations keep their replay after a reconnect.
+      if (existing && existing.grantId !== principal.grant.id && operatorMcpCapabilities.includes(capability)) throw new McpCapabilityError("requestId was already used by another connection.");
       if (!existing || existing.argumentsHash !== argumentsHash) throw new McpCapabilityError("requestId was already used with different arguments.");
       if (existing.status === "completed" && existing.result) return existing.result;
       return { outcome: "unknown", requestId: key.requestId, message: "This action is in progress or its outcome is unknown. Inspect tasks/comments in Paperclip before taking another action. Do not retry with a new requestId." };
@@ -234,7 +248,8 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
       await logActivity(db, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
         action: "mcp.tool_called", entityType: "mcp_connection", entityId: principal.grant.id, details: { clientId: principal.grant.clientId, operation: name, requestId: key.requestId } });
       const result = await capability.run(principal, args, api, oauth.config.origin, transfers);
-      await db.update(mcpMutationReceipts).set({ status: "completed", result }).where(eq(mcpMutationReceipts.id, receipt.id));
+      // Fork: a one-time value is returned here once and never stored (Capability.receipt).
+      await db.update(mcpMutationReceipts).set({ status: "completed", result: capability.receipt?.(result) ?? result }).where(eq(mcpMutationReceipts.id, receipt.id));
       return result;
     } catch (error) {
       if (error instanceof McpApiError && error.status < 500) {
@@ -246,4 +261,6 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
       return { outcome: "unknown", requestId: key.requestId, message: "Paperclip did not confirm this action. Inspect the task and comments before another action; do not retry with a new requestId." };
     }
   };
+  // Fork: tools/list (routes/public-mcp.ts) offers exactly what this executor would run.
+  return Object.assign(execute, { operatorCapabilities });
 }
