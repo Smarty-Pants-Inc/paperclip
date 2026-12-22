@@ -1130,6 +1130,7 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
               result.queuedSteeringReservations = reservations;
             }
             const providerAck = await storedSteeringAcknowledgement(tx, { companyId, runId: targetRunId, messageId: commentId }, turnId);
+            combinedOpeningId ??= (await steeredOpeningInstruction(tx, { companyId, runId: targetRunId, messageId: commentId }))?.combinedOpeningId; // a replayed receipt brings none
             if (identity) await acceptSteeredIdentity(tx, identity);
 
             const now = new Date();
