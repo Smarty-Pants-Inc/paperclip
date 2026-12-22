@@ -76,7 +76,9 @@ export function registerGitHubReviewCheckWork(
     if (!Number.isFinite(dueAt)) throw new Error("GitHub review check has an invalid retry deadline");
     if (action.status === "received" && readState) {
       const current = await githubReviewCheckState(db, action);
-      if (current.disposition !== "publish" || current.state !== action.result?.state) dueAt = 0;
+      // Fork: even an already-queued check must enter the short recovery schedule.
+      if (current.disposition !== "publish" || current.state !== action.result?.state ||
+          (current.retryDecisionPending && !action.result?.retryDecisionPending)) dueAt = 0;
     }
     if (row.leaseExpiresAt) dueAt = Math.max(dueAt, Date.parse(row.leaseExpiresAt));
     return { id: action.id, companyId: action.companyId, endpointId: action.endpointId,
