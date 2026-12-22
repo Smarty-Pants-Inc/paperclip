@@ -688,18 +688,21 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
       root: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,workingDirectory}'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
         eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, writer.lastRunId)));
-    if (prior?.folder && prior.folder !== writer.lastRunId && lease.executionWorkspaceId && prior.folder !== lease.executionWorkspaceId) return "moved";
-    if (prior?.root?.startsWith("/") && assignedRoot?.startsWith("/") && prior.root !== assignedRoot) return "moved";
-    if (!retired || source.person !== run.responsibleUserId || retired[0]!.providerLeaseId === lease.providerLeaseId) return false;
-    const [saved] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, previous),
-      sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' = 'saved'
-        and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}' = ${retired[0]!.id}`));
-    if (!saved) return false;
+    const moved = Boolean(prior?.folder && prior.folder !== writer.lastRunId && lease.executionWorkspaceId && prior.folder !== lease.executionWorkspaceId)
+      || Boolean(prior?.root?.startsWith("/") && assignedRoot?.startsWith("/") && prior.root !== assignedRoot);
+    if (!moved) {
+      if (!retired || source.person !== run.responsibleUserId || retired[0]!.providerLeaseId === lease.providerLeaseId) return false;
+      const [saved] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, previous),
+        sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' = 'saved'
+          and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}' = ${retired[0]!.id}`));
+      if (!saved) return false;
+    }
+    // Without the writer's own copy its last turn is lost. The new conversation has to say so, moved or not.
     const [copy] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
       eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId),
       eq(nativeHarnessBackups.runId, source.inherited ?? writer.lastRunId), eq(nativeHarnessBackups.status, "current")));
-    return !copy && "missing";
+    return copy ? moved && "moved" : "missing";
   });
 }
 

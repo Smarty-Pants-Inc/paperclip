@@ -3,11 +3,11 @@
 // executor and Runner; the provider is a stand-in at its plug-in's RPC edge.
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentTaskSessions, authUsers, companyMemberships, environmentLeases, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { agentTaskSessions, authUsers, companyMemberships, environmentLeases, heartbeatRuns, issueComments, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -22,6 +22,7 @@ import { retiredOpeningReset } from "../fresh-workspace-continuation.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
+import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 import { preTurnRetrySession } from "./pre-turn-session.js";
 
@@ -89,6 +90,13 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     return t.runs();
   }
 
+  /** What the person reads above the new conversation. */
+  async function newSessionNotes(run: Run) {
+    return (await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
+      and ${issueComments.metadata}->>'sourceRunId' = ${run.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`)).map(note => note.body);
+  }
+  const LOST = expect.stringContaining("Your last turn couldn't be saved");
+
   /** One press of the board's Retry button, and the run it starts. */
   async function press(userId: string) {
     const failed = (await t.runs()).at(-1)!;
@@ -122,6 +130,8 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(runs.at(-1)?.status, runs.at(-1)?.error ?? "answer").toBe("succeeded");
     expect(runs.filter(run => run.status === "failed")).toHaveLength(1);
     expect(await t.heard(WORDS)).toBe(1);
+    // Every turn was saved: only the folder stayed behind.
+    if (how === "one press") expect(await newSessionNotes(answered)).toEqual([NATIVE_FRESH_SESSION_MARKER]);
     if (how === "a press beside a message") expect(await t.heard(MORE)).toBe(1);
     else expect(await t.answerCount()).toBe(2);
   }, 120_000);
@@ -159,8 +169,16 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     const other = { ...lease, executionWorkspaceId: randomUUID() };
     const reset = (box: typeof lease | (Omit<typeof lease, "executionWorkspaceId"> & { executionWorkspaceId: null }), cwd: string | null = root,
       held: Record<string, unknown> = pin) => retiredOpeningReset(t.db, run, box, held, failed.id, cwd);
-    expect(await reset(other), "another folder").toBe("moved");
-    expect(await reset(lease, "/box/elsewhere"), "another root").toBe("moved");
+    expect(await reset(other), "another folder").toBe("missing");
+    expect(await reset(lease, "/box/elsewhere"), "another root").toBe("missing");
+    // The second turn has no copy of its own, so its loss is told. With a copy only the folder moved.
+    const copies = eq(nativeHarnessBackups.issueId, t.issueId);
+    const [copy] = await t.db.select().from(nativeHarnessBackups).where(and(copies, eq(nativeHarnessBackups.status, "current")));
+    expect(copy!.runId).toBe(first.id);
+    await t.db.update(nativeHarnessBackups).set({ runId: pin.lastRunId! }).where(eq(nativeHarnessBackups.id, copy!.id));
+    expect(await reset(other), "another folder, the last turn saved").toBe("moved");
+    expect(await reset(lease), "the same folder, the last turn saved").toBe(false);
+    await t.db.update(nativeHarnessBackups).set({ runId: first.id }).where(eq(nativeHarnessBackups.id, copy!.id));
     expect(await reset(lease), "the same folder in a new box").toBe(false);
     expect(await reset({ ...lease, executionWorkspaceId: null }, null), "an unknown folder").toBe(false);
     expect(await reset(other, root, { ...pin, lastRunId: randomUUID() }), "a changed writer").toBe(false);
@@ -179,7 +197,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     const [old] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, failed.id));
     // No Runner ever ran in that box, so it may be the same one again: only its folder counts.
     const same = { ...other, providerLeaseId: old!.providerLeaseId! };
-    expect(await reset(same), "another folder in the same box").toBe("moved");
+    expect(await reset(same), "another folder in the same box").toBe("missing");
     expect(await reset({ ...same, executionWorkspaceId: lease.executionWorkspaceId }), "the same folder in the same box").toBe(false);
     const row = (values: Partial<typeof environmentLeases.$inferInsert>, id = old!.id) =>
       t.db.update(environmentLeases).set(values).where(eq(environmentLeases.id, id));
@@ -200,7 +218,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
       runnerInstanceId: first.runnerInstanceId, errorCode: "native_session_interrupted" }).where(eq(heartbeatRuns.id, id));
     await t.db.insert(nativeRunFinalizations).values({ companyId: t.companyId, runId: id, issueId: t.issueId, phase: "terminal_failure",
       failureDetail: { beforeFirstTurn: true, providerEventsExist: false } } as typeof nativeRunFinalizations.$inferInsert);
-    expect(await reset(other), "another failure, another box").toBe("moved");
+    expect(await reset(other), "another failure, another box").toBe("missing");
     expect(await reset(same), "another failure, the same box").toBe(false);
     await t.db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
     await t.db.update(heartbeatRuns).set({ runtimeMode: failed.runtimeMode, nativeSessionId: null, nativeIssueId: failed.nativeIssueId,
@@ -236,6 +254,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(next?.contextSnapshot?.previousRunId).not.toBe(failed!.id);
     expect(next?.status, next?.error ?? "the server's own next run").toBe("succeeded");
     expect(next!.nativeSessionId).not.toBe(first!.nativeSessionId);
+    expect(await newSessionNotes(next!)).toEqual([LOST]);
     expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
     expect(await t.heard(WORDS)).toBe(1);
   }, 240_000);
@@ -260,6 +279,7 @@ describeEmbeddedPostgres("the next run after setup failed", () => {
     expect(answered.status, answered.error ?? "first press").toBe("succeeded");
     expect(answered.nativeSessionId).not.toBe(first!.nativeSessionId);
     expect(answered.contextSnapshot?.forceFreshSession).toBe(true);
+    if (who === "the person") expect(await newSessionNotes(answered)).toEqual([LOST]);
     expect((await t.opens()).map(open => open.event)).toEqual(["start", "start"]);
     expect(await t.heard(WORDS)).toBe(1);
   }, 240_000);
