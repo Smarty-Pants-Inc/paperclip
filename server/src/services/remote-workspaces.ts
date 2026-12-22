@@ -1146,6 +1146,7 @@ async function publishRecipeRestorePoint(input: {
   if (!fresh || !recipe?.sealedAt || !recipe.admittedAt || recipe.publication || recipe.runId !== input.runId
     || !recipe.operationId || !current || current.epoch !== expected.epoch || current.writerRunId !== input.runId
     || current.snapshotId !== null || !recipeOwnsSource(recipe, current)) return null;
+  const operationId = recipe.operationId;
   const [pending] = await input.db.select({ snapshot: executionWorkspaceSnapshots, operation: workspaceOperations })
     .from(executionWorkspaceSnapshots)
     .innerJoin(workspaceOperations, and(
@@ -1155,7 +1156,7 @@ async function publishRecipeRestorePoint(input: {
     .where(and(
       eq(executionWorkspaceSnapshots.companyId, input.workspace.companyId),
       eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspace.id),
-      eq(executionWorkspaceSnapshots.sourceOperationId, recipe.operationId),
+      eq(executionWorkspaceSnapshots.sourceOperationId, operationId),
       eq(executionWorkspaceSnapshots.status, "pending"),
       eq(workspaceOperations.heartbeatRunId, input.runId),
       eq(workspaceOperations.phase, INITIAL_RESERVATION),
@@ -1179,10 +1180,10 @@ async function publishRecipeRestorePoint(input: {
     if (issueId !== recipe.issueId || !latestAuthority || latestAuthority.epoch !== expected.epoch
       || latestAuthority.writerRunId !== input.runId || latestAuthority.snapshotId !== null
       || !latestRecipe?.sealedAt || latestRecipe.publication || !recipeOwnsSource(latestRecipe, latestAuthority)
-      || latestRecipe.operationId !== recipe.operationId) throw new Error("remote_workspace_publication_fenced");
+      || latestRecipe.operationId !== operationId) throw new Error("remote_workspace_publication_fenced");
     const [operation] = await tx.select().from(workspaceOperations).where(and(
       eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
-      eq(workspaceOperations.id, recipe.operationId))).for("update");
+      eq(workspaceOperations.id, operationId))).for("update");
     const [snapshot] = await tx.select().from(executionWorkspaceSnapshots).where(and(
       eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
       eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
@@ -1729,7 +1730,7 @@ async function recipeGitHubToken(db: Db, recipe: InitialRecipe, repoUrl: string,
   const repository = gitHubRepositoryHint(repoUrl);
   const [run] = await db.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, recipe.companyId), eq(heartbeatRuns.id, recipe.runId))).limit(1);
-  let agentId = run?.agentId ?? null;
+  let agentId: string | null = run?.agentId ?? null;
   let responsibleUserId = run?.responsibleUserId === "local-board" ? null : run?.responsibleUserId ?? null;
   if (!run) {
     const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId, responsibleUserId: issues.responsibleUserId })
