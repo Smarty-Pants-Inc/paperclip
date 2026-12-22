@@ -22,7 +22,7 @@ import { models } from "@paperclipai/adapter-codex-local";
 export function piCrashFixture(externalRunner?: (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>) {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" | "policy" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat") {
+  async function task(firstFault: "exit" | "timeout" | "policy" | "ingress" | "missing" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat") {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -99,8 +99,10 @@ child.on('exit', code => process.exit(code ?? 0));
       ...(duringCrash === "chat" ? { conversationAgentId: agentId, conversationUserId: owner, conversationState: "active" } : {}) });
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
+    let originalRunId: string | undefined;
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
+      originalRunId ??= runId;
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const contract = execution.completionContract.contract;
       const environmentLeaseId = execution.binding.executionWorkspaceId!;
@@ -114,7 +116,10 @@ child.on('exit', code => process.exit(code ?? 0));
       const external = await externalRunner?.({ execution, db, root });
       return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
         const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: model,
-          runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [], stateDirectory: join(root, execution.session.normalizedSessionId!),
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [],
+          // Fork: a replacement starts in an empty directory. Never let it resume from the original by accident.
+          stateDirectory: join(root, runId !== originalRunId && (firstFault === "ingress" || firstFault === "missing") &&
+            (!recovery?.persistedSession || firstFault === "missing") ? `empty-${runId}-${transports.length}` : execution.session.normalizedSessionId!),
           lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
           providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
           prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId, runId,
@@ -215,7 +220,7 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(crashed).toMatchObject({ status: "failed", resultJson: { finalizationReasonCode: "provider_policy_refusal",
         providerFailure: { providerCode: "provider_policy_refusal" } } });
       await writeFile(mode, "ok");
-    } else {
+    } else if (firstFault !== "ingress" && firstFault !== "missing") {
       expect(crashed?.errorCode, crashed?.error ?? "resume").toBe("native_provider_process_crashed");
       expect(crashed!.error).toContain("run.attach");
       expect(crashed!.error).toContain("thread/resume");

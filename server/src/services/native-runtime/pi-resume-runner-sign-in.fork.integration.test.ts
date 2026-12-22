@@ -1,0 +1,114 @@
+// Fork: a retained Pi conversation is not a failed provider just because a new Runner never signed in.
+import { readFile } from "node:fs/promises";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { WebSocketServer } from "ws";
+import { eq } from "drizzle-orm";
+import { agentTaskSessions, heartbeatRunEvents, nativeRunFinalizations, issues } from "@paperclipai/db";
+import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
+import { heartbeatService } from "../heartbeat.js";
+import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
+import { expect } from "vitest";
+import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
+import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+
+describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
+  let starts = 0, failures = 0, stop = false;
+  let stopped: Promise<unknown> | undefined;
+  const failedLaunches: Array<{ connections: number; commands: string[] }> = [];
+  const task = piCrashFixture(async ({ execution, db }) => {
+    const { companyId, runId } = execution.binding;
+    return { controlPlaneRegistration: async authority => {
+      if (++starts === 1 || starts > failures + 1) return registerRunnerPrpAuthority({ companyId, runId, authority });
+      // A real Runner listens on one port. The advertised endpoint accepts
+      // the WebSocket elsewhere but never sends a PRP greeting.
+      const port = createServer().listen(0, "127.0.0.1");
+      await once(port, "listening");
+      const address = port.address();
+      if (!address || typeof address === "string") throw new Error("missing port");
+      await new Promise<void>(resolve => port.close(() => resolve()));
+      const stalled = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+      await once(stalled, "listening");
+      const bound = stalled.address();
+      if (!bound || typeof bound === "string") throw new Error("missing endpoint");
+      if (stop) stalled.once("connection", () => {
+        stopped = (async () => {
+          const [task] = await db.select().from(issues).where(eq(issues.id, execution.binding.issueId));
+          await heartbeatService(db).cancelRun(runId, "Stopped", {
+            resultJson: { cancelledByActorType: "user", cancelledByUserId: task!.responsibleUserId },
+          });
+        })();
+      });
+      let outbound: ReturnType<typeof connectRunnerPrpIngress>;
+      return {
+        connection: { mode: "listen", listenAddress: "127.0.0.1", listenPort: address.port, listenPath: `/api/runner/v1/connect/${runId}` },
+        activate() {
+          const endpoint: RunnerIngressEndpoint = { kind: "ssh_loopback_websocket", websocketUrl: `ws://127.0.0.1:${bound.port}/`,
+            secretHeaders: [], generation: "local", close: async () => {}, refresh: async () => endpoint };
+          outbound = connectRunnerPrpIngress({ authority, endpoint, startupDeadlineMs: stop ? 5_000 : 400 });
+        },
+        ready: () => outbound.ready,
+        get failure() { return outbound?.failure; },
+        startupFailureCode: "runner_ingress_unavailable",
+        release: async () => {
+          await outbound?.close();
+          const { connectionCount, commands } = authority.store.state;
+          failedLaunches.push({ connections: connectionCount, commands: commands.map(c => `${c.type}:${c.status}`) });
+          for (const socket of stalled.clients) socket.terminate();
+          await new Promise<void>(resolve => stalled.close(() => resolve()));
+        },
+      };
+    } };
+  });
+  realProcessIt.each(["one failure", "two failures", "person stops"])("the original session survives: %s", async fault => {
+    starts = 0;
+    failedLaunches.length = 0;
+    failures = fault === "two failures" ? 2 : 1;
+    stop = fault === "person stops";
+    stopped = undefined;
+    const t = await task("ingress");
+    await stopped;
+    const [f] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, t.crashed.id));
+    const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, t.crashed.id));
+    const calls = (await readFile(t.calls, "utf8")).trim().split("\n");
+    expect.soft(failedLaunches).toEqual(Array(failures).fill({ connections: 0, commands: ["run.attach:pending"] }));
+    expect.soft(events.some(e => e.eventType === "session.started")).toBe(false);
+    expect.soft(events.some(e => e.payload?.span === "provider.session.continuity_break")).toBe(false);
+    if (stop || failures === 2) {
+      expect.soft(calls).toEqual(["thread/start:-"]);
+      if (stop) {
+        expect(stopped).toBeDefined();
+        expect(t.crashed.status).toBe("cancelled");
+        expect(starts).toBe(2);
+        return;
+      }
+      const claims = await claimNativeSessionResumptions({ db: t.db, runnerInstanceId: "next-controller", runIds: [t.crashed.id],
+        now: new Date((f!.nextAttemptAt ?? new Date()).getTime() + 1), deferIneligible: false });
+      expect.soft(claims).toHaveLength(0);
+      expect.soft(f).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+      expect.soft(await t.holds()).toMatchObject([{ status: "active", ownerType: "board" }]);
+      expect(await t.status()).toBe("blocked");
+      const [pointer] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, t.agentId));
+      expect(pointer?.sessionParamsJson?.sessionId).toBe(t.first.nativeSessionId);
+      expect(starts).toBe(3);
+      return;
+    }
+    expect(calls).toEqual(["thread/start:-", t.resume]);
+    expect(t.crashed.status).toBe("succeeded");
+    expect(t.crashed.runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerSessionId: t.checkpoint.providerSessionId });
+    expect(events.some(e => e.eventType === "session.resumed")).toBe(true);
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
+  }, 90_000);
+
+  realProcessIt("missing provider state still takes the ordinary replacement path", async () => {
+    starts = failures = 0;
+    stop = false;
+    const t = await task("missing");
+    expect(t.crashed.status).toBe("succeeded");
+    expect(await readFile(t.calls, "utf8")).toBe("thread/start:-\nthread/start:-\n");
+    const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, t.crashed.id));
+    expect(events.some(e => e.payload?.span === "provider.session.continuity_break")).toBe(true);
+  }, 90_000);
+});
