@@ -408,12 +408,17 @@ maps at least one company, and the refused list is present and parses. An absent
 list: the provider then reports not ready and serves nothing. A board user
 cannot change the mapping; adding a company is an edit and a restart.
 
-**The token stays with the server.** At startup, before the server starts any
-process, it moves the token out of its own environment into memory and deletes
-`PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN` from the environment. So no process the
-server starts (a workspace's provision command or runtime service, an agent's
-command, a chat session, a remote command) inherits it; only the provider's
-worker is handed it. Changing the token is an edit and a restart.
+**The token stays with the server.** While the server is still loading, and before
+any of its modules starts a process, it moves the token out of its own
+environment into memory and deletes `PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN` from
+the environment. A token set in the server's `.env` file is moved the moment that
+file is loaded; one in the environment wins over it. So no process the server
+starts (the version and platform checks at startup, a workspace's provision
+command or runtime service, an agent's command, a chat session, a remote command)
+inherits it; only the provider's worker is handed it. The maintenance programs
+(`agent-files`, `ephemeral-migration`, `native-harness-prestage` and
+`online-workspace-migration`) do the same. Changing the token is an edit and a
+restart.
 
 **What is enforced, before any call to 1Password:**
 
@@ -440,14 +445,17 @@ worker is handed it. Changing the token is an edit and a restart.
 
 **Linking.** A link is verified with one read of the item: the ids found must
 equal the ids asked for, an archived item is `not_found`, and an item tagged
-both `service/paperclip` and `use/service` is refused. The stored reference is
+both `service/paperclip` and `use/service` is refused. A blank field, one that is
+empty or holds only whitespace, is refused too. The stored reference is
 built from the ids verification returned. The import preview does not read
 items; an import's commit verifies each row.
 
 **Resolution** uses one `secrets.resolveAll` call. The value is used only if
 the returned vault is the company's mapped vault and the returned item is the
 stored item. A provider vault that is turned off, missing or another company's
-answers `provider_unavailable`. Failures map to fixed codes, which are also
+answers `provider_unavailable`. A field that has become blank since it was linked
+answers `invalid_request`, so a run never gets an empty value that counts as
+success. Failures map to fixed codes, which are also
 written to the access records: `not_found`, `invalid_request`, `throttled`, `access_denied` and
 `provider_unavailable`. All of them fail closed, and no text from 1Password is
 shown. A prepared setup that holds a 1Password value is never kept for warm

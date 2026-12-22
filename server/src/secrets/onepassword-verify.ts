@@ -15,8 +15,9 @@ type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
  *
  * Every verification rule applies: the vault is the one the server maps the company to, the provider vault is
  * `ready`, refused item ids are refused before the read and again on the ids returned, the returned ids must equal
- * the ids asked for, and an archived item is `not_found`. A failure throws an `HttpError` whose `details.code` is a
- * fixed safe code: `not_found`, `invalid_request`, `throttled`, `access_denied` or `provider_unavailable`.
+ * the ids asked for, an archived item is `not_found`, and a blank field is `invalid_request`. A failure throws an
+ * `HttpError` whose `details.code` is a fixed safe code: `not_found`, `invalid_request`, `throttled`, `access_denied`
+ * or `provider_unavailable`.
  *
  * The database is passed in because verification reads the secret's and the provider vault's rows; inside the
  * secret service, `secretService(db).verifyPointerField(input)` is the same call.

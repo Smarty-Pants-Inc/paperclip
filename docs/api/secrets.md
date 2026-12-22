@@ -367,7 +367,8 @@ For 1Password, a candidate's `externalRef` is a reference made of ids, and its
 `name` and `key` are built from those ids; the item's title is returned as
 `remoteName` for the board only. The preview reads no item. Each committed row
 is verified with one read and linked once per field: a field already linked is
-reported as skipped with an `exact_reference` conflict. Selected `name` and
+reported as skipped with an `exact_reference` conflict, and a blank field is
+refused. Selected `name` and
 `key` values are ignored for 1Password.
 
 ### Preview Remote Import Candidates

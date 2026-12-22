@@ -35,6 +35,7 @@ export const ONEPASSWORD_REFUSALS = {
   vaultNotReady: "A 1Password secret needs this company's 1Password provider vault, in the ready state.",
   notMapped: "This company is not mapped to that 1Password vault on this server.",
   refusedItem: "This 1Password item is never served.",
+  blankField: "This 1Password field is blank. Give it a value in 1Password first.",
   pinnedVersion: "1Password secrets use only the latest value; a pinned version is refused.",
   invalidReference: "Use a reference made of ids: op://<vaultId>/<itemId>/<fieldId>, or op://<vaultId>/<itemId>/<sectionId>/<fieldId> for a field in a section.",
   companyScopeOnly: "1Password secrets are company secrets only.",
@@ -119,8 +120,8 @@ export function prepareOnePasswordPointerVersion(ids: OnePasswordFieldIds): Prep
 
 /**
  * Verification (`provider_verify`, one read). The ids found must equal the ids asked for; an archived item is
- * `not_found`; the item that came back is checked against the refused list again. Returns the facts about the
- * field, its SHA-256 among them. The value never leaves the worker.
+ * `not_found`; the item that came back is checked against the refused list again; a blank field is refused. Returns
+ * the facts about the field, its SHA-256 among them. The value never leaves the worker.
  */
 export async function verifyOnePasswordField(input: {
   companyId: string;
@@ -143,6 +144,7 @@ export async function verifyOnePasswordField(input: {
   }
   if (!sameOnePasswordField(result, input.ids)) throw refusal("not_found", operation, "The 1Password field found does not match the ids asked for.");
   if (result.archived) throw onePasswordProviderError("not_found", operation);
+  if (result.blank) throw refusal("invalid_request", operation, ONEPASSWORD_REFUSALS.blankField);
   return result;
 }
 
@@ -153,7 +155,8 @@ export type OnePasswordResolution =
 /**
  * Resolution (`provider_resolve`) of one or more stored references of one company, in one `secrets.resolveAll`.
  * For each, the returned vault must be the company's mapped vault and the returned item the stored reference's item,
- * and the item must not be refused; only then is the value returned.
+ * and the item must not be refused; only then is the value returned. A field that has become blank since it was linked
+ * fails too, so a run never gets an empty value that counts as success.
  */
 export async function resolveOnePasswordReferences(input: {
   companyId: string;
@@ -188,6 +191,9 @@ export async function resolveOnePasswordReferences(input: {
     }
     if (isRefusedOnePasswordItem(settings!, result.itemId)) {
       return { reference: entry.reference, ok: false, error: refusal("access_denied", operation, ONEPASSWORD_REFUSALS.refusedItem) };
+    }
+    if (result.value.trim() === "") {
+      return { reference: entry.reference, ok: false, error: refusal("invalid_request", operation, ONEPASSWORD_REFUSALS.blankField) };
     }
     return { reference: entry.reference, ok: true, value: result.value };
   });

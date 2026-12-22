@@ -9,14 +9,15 @@
  *   pnpm --filter @paperclipai/server exec vitest run src/__tests__/onepassword-secrets-provider.live.integration.test.ts
  *
  * The token needs Read Items and Write Items on that vault. The test makes its own synthetic items (titles start with
- * `paperclip-provider-live-`) with the 1Password SDK, links and reads them only through the server's routes, and
- * archives every item it made at the end. It touches no other item. It prints nothing but safe codes it has checked,
+ * `paperclip-provider-live-`) with the 1Password SDK, blanks fields of one of them, links and reads them only through
+ * the server's routes, and archives every item it made at the end. It touches no other item. It prints nothing but safe codes it has checked,
  * never a value, the token or any text from 1Password.
  *
  * What it settles: linking by ids, with one verifying read; a field in a section; an agent's read through its binding,
  * with its access record; three cold reads in a row; a 61,440-byte field; a reference made of ids resolving by id when
- * another field's label equals that id; an archived item; a refused item; listing for import; per-vault health; and a
- * failure of the whole call (a token 1Password refuses) as a safe code that never shows the token.
+ * another field's label equals that id; an archived item; a refused item; listing for import; per-vault health; a
+ * blank field, at linking and when a linked field becomes blank; and a failure of the whole call (a token 1Password
+ * refuses) as a safe code that never shows the token.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -25,18 +26,23 @@ import {
 } from "@1password/sdk";
 import { companyMemberships, principalPermissionGrants } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
-const live = process.env.PAPERCLIP_ONEPASSWORD_LIVE === "1";
 const TOKEN_ENV = "PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN";
+// Read before the imports above run: the server's modules move the token out of the environment while they load.
+const environmentToken = vi.hoisted(() => process.env.PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN);
+
+const live = process.env.PAPERCLIP_ONEPASSWORD_LIVE === "1";
 const VAULTS_ENV = "PAPERCLIP_SECRETS_ONEPASSWORD_ALLOWED_VAULTS";
 const DENIED_ENV = "PAPERCLIP_SECRETS_ONEPASSWORD_DENIED_ITEMS";
 const SAVED_ENV = [
   "PAPERCLIP_AGENT_JWT_SECRET", "PAPERCLIP_SECRETS_MASTER_KEY_FILE", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", TOKEN_ENV, VAULTS_ENV, DENIED_ENV,
 ] as const;
 const LARGE_FIELD_BYTES = 61_440;
+// How a blank field is refused: as blank, or as not found when 1Password leaves an empty field out of the item.
+const BLANK_CODES = ["invalid_request", "not_found"];
 const SAFE_CODES = ["not_found", "invalid_request", "throttled", "access_denied", "provider_unavailable"];
 
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
@@ -66,7 +72,7 @@ function codeOf(reply: Reply): string {
 }
 
 describe.skipIf(!live)("onepassword secrets provider LIVE, through the real routes", () => {
-  const token = process.env[TOKEN_ENV]?.trim() ?? "";
+  const token = environmentToken?.trim() ?? "";
   const vaultId = process.env.PAPERCLIP_ONEPASSWORD_LIVE_VAULT_ID?.trim().toLowerCase() ?? "";
   const runTag = `paperclip-provider-live-${randomBytes(4).toString("hex")}`;
   const saved = new Map<string, string | undefined>();
@@ -285,6 +291,47 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
     expect(health.status).toBe(200);
     expect(health.body).toMatchObject({ status: "ready", details: { onePassword: { vaultMapped: true, vaultVisible: true, tokenPresent: true } } });
     expect(JSON.stringify(health.body).includes(token), "the health reply holds the token").toBe(false);
+  }, 180_000);
+
+  it("a blank field does not link, and a linked field that becomes blank fails the read", async () => {
+    // The listed item's password links and reads while it has a value.
+    const linked = await link(reference(ids.login, "password"));
+    expect(linked.status, codeOf(linked)).toBe(201);
+    expect((await bindToAgent([linked.body.id])).status).toBe(200);
+    const before = await read(linked.body.key);
+    expect(before.status, codeOf(before)).toBe(200);
+    expect(sha256(before.body.value)).toBe(sha256(values.login));
+
+    // Then, in 1Password, the password is emptied, and the item gets an empty field and one that holds only spaces.
+    await sdkStep("blank fields of the listed item", async () => {
+      const item = await client.items.get(vaultId, ids.login);
+      await client.items.put({
+        ...item,
+        sections: [...item.sections, { id: "blanksection", title: "Blank section" }],
+        fields: [
+          ...item.fields.map((field) => (field.id === "password" ? { ...field, value: "" } : field)),
+          { id: "empty", title: "empty", value: "", sectionId: "blanksection", fieldType: ItemFieldType.Concealed },
+          { id: "spaces", title: "spaces", value: "   ", sectionId: "blanksection", fieldType: ItemFieldType.Concealed },
+        ],
+      });
+    });
+    const empty = await link(reference(ids.login, "empty", "blanksection"));
+    const spaces = await link(reference(ids.login, "spaces", "blanksection"));
+    const emptied = await read(linked.body.key);
+    for (const reply of [empty, spaces, emptied]) {
+      expect(reply.status, codeOf(reply)).toBeGreaterThanOrEqual(400);
+      expect(BLANK_CODES).toContain(reply.body?.details?.code);
+    }
+    // Every code is one of the fixed safe codes by now.
+    console.info(`[live] blank field codes: empty ${empty.body.details.code}, spaces ${spaces.body.details.code}, emptied ${emptied.body.details.code}`);
+    const listed = await board("GET", `/companies/${companyId}/secrets`);
+    const refs = (listed.body as Array<{ externalRef: string | null }>).map((secret) => secret.externalRef);
+    expect(refs).not.toContain(reference(ids.login, "empty", "blanksection"));
+    expect(refs).not.toContain(reference(ids.login, "spaces", "blanksection"));
+    // The failed read is recorded as a failure, not as a success with an empty value.
+    const events = await board("GET", `/secrets/${linked.body.id}/access-events`);
+    const outcomes = (events.body as Array<{ outcome: string; errorCode: string | null }>).map((event) => event.outcome).sort();
+    expect(outcomes).toEqual(["failure", "success"]);
   }, 180_000);
 
   it("a failure of the whole call is a safe code in the reply and the access record, and never shows the token", async () => {

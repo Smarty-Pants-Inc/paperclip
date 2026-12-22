@@ -6,21 +6,30 @@
  * only what this test checks (a few named variables, whether the token's setting is present, and whether any value
  * equals the marker, compared by SHA-256), never their environment. So only the server's startup can have moved the
  * token. Then, through the real routes, the server still holds the token: the provider is ready, and a vault health
- * check hands the marker to the provider's worker, whose SDK refuses it. Nothing is replaced.
+ * check hands the marker to the provider's worker, whose SDK refuses it.
+ *
+ * Some modules start a process while the server is still being imported (`getconf`, and `git describe` in a checkout),
+ * before `startServer` runs. So the server finds this test's own `getconf` and `git` first in its PATH: each notes
+ * whether it got the token, then runs the real command. The server runs twice, with the token in its environment and in
+ * its `.env` file. Then the server and each maintenance program are loaded the same way from the runtime bundle, made
+ * by the image's own bundler: it orders modules differently than the source does. Nothing in the server is replaced.
  */
-import { fork, type ChildProcess } from "node:child_process";
+import { execFileSync, fork, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { companies, createDb, executionWorkspaces, projects } from "@paperclipai/db";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 // Not a 1Password token: a marker no account accepts, so finding it anywhere is the leak itself.
-const MARKER = `harmless-marker-not-a-1password-token-${randomBytes(8).toString("hex")}`;
+const MARKER_PREFIX = "harmless-marker-not-a-1password-token-";
+const MARKER = `${MARKER_PREFIX}${randomBytes(8).toString("hex")}`;
+const TOKEN_ENV = "PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN";
+const TSX_LOADER = fileURLToPath(new URL("../../node_modules/tsx/dist/loader.mjs", import.meta.url));
 const VAULT = "v".repeat(26);
 const REFUSED_ITEM = "r".repeat(26);
 const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
@@ -44,11 +53,40 @@ async function filesUnder(directory: string): Promise<string[]> {
   return entries.filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name));
 }
 
-describe("the 1Password provider's token and the processes the server starts", () => {
+/**
+ * A directory with a `getconf` and a `git` that note, one line per call, whether they got the token's setting or the
+ * marker under any name, and then run the real command.
+ */
+async function watchedCommands(directory: string): Promise<{ path: string; calls: () => Promise<string[]> }> {
+  await mkdir(directory, { recursive: true });
+  const log = path.join(directory, "calls.txt");
+  await writeFile(log, "");
+  for (const command of ["getconf", "git"]) {
+    const real = execFileSync("sh", ["-c", `command -v ${command}`], { encoding: "utf8" }).trim();
+    await writeFile(path.join(directory, command), [
+      "#!/bin/sh",
+      `setting=\${${TOKEN_ENV}+token-setting}`,
+      `marker=$(env | grep -q ${MARKER_PREFIX} && echo marker)`,
+      `echo "${command} $1 \${setting:-clean}\${marker:+ $marker}" >> '${log}'`,
+      `exec '${real}' "$@"`,
+      "",
+    ].join("\n"), { mode: 0o755 });
+  }
+  return {
+    path: `${directory}${path.delimiter}${process.env.PATH ?? ""}`,
+    calls: async () => (await readFile(log, "utf8")).split("\n").filter(Boolean),
+  };
+}
+
+describe.each([
+  { source: "its environment", inFile: false },
+  { source: "its .env file", inFile: true },
+])("the 1Password provider's token, from $source, and the processes the server starts", ({ inFile }) => {
   let database: { connectionString: string; cleanup: () => Promise<void> };
   let home: string;
   let workspace: string;
   let child: ChildProcess;
+  let watched: Awaited<ReturnType<typeof watchedCommands>>;
   let output = "";
   let apiUrl: string;
   const companyId = randomUUID();
@@ -125,11 +163,16 @@ describe("the 1Password provider's token and the processes the server starts", (
       telemetry: { enabled: false }, updates: { checkEnabled: false },
     }), { mode: 0o600 });
 
+    // The server reads the `.env` beside its config file. The setting it was started with wins over the file's, so a
+    // blank one there must not take the token away.
+    await writeFile(path.join(home, ".env"), `${TOKEN_ENV}=${inFile ? MARKER : ""}\n`, { mode: 0o600 });
+    watched = await watchedCommands(path.join(home, "bin"));
+
     child = fork(fileURLToPath(new URL("./helpers/real-entry-server-child.ts", import.meta.url)), [], {
       cwd: REPO_ROOT,
-      execArgv: ["--import", fileURLToPath(new URL("../../node_modules/tsx/dist/loader.mjs", import.meta.url))],
+      execArgv: ["--import", TSX_LOADER],
       env: {
-        PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, NODE_ENV: "production",
+        PATH: watched.path, TMPDIR: process.env.TMPDIR, NODE_ENV: "production",
         PAPERCLIP_HOME: home, PAPERCLIP_CONFIG: configPath, PAPERCLIP_INSTANCE_ID: "onepassword-token-test",
         PAPERCLIP_RUNNER_STATE_DIR: path.join(home, "durable-sessions"), CODEX_HOME: path.join(home, "codex"),
         DATABASE_URL: database.connectionString,
@@ -139,7 +182,7 @@ describe("the 1Password provider's token and the processes the server starts", (
         PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_MANAGED_RUNTIME_HTTPS: "off",
         PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_MIGRATION_AUTO_APPLY: "true",
         // The provider's three settings, as an operator sets them in the server's environment.
-        PAPERCLIP_SECRETS_ONEPASSWORD_TOKEN: MARKER,
+        ...(inFile ? {} : { [TOKEN_ENV]: MARKER }),
         PAPERCLIP_SECRETS_ONEPASSWORD_ALLOWED_VAULTS: `${companyId}:${VAULT}`,
         PAPERCLIP_SECRETS_ONEPASSWORD_DENIED_ITEMS: REFUSED_ITEM,
       },
@@ -173,7 +216,14 @@ describe("the 1Password provider's token and the processes the server starts", (
   }, 120_000);
 
   it("is held by the server alone: no child process or log receives it, and the provider still uses it", async () => {
-    // First, before any route reads the provider's settings: a board member starts the workspace's runtime services.
+    // While the server was imported and started, it ran `getconf` (on Linux) and `git describe` (in a checkout), and
+    // neither got the token.
+    const calls = await watched.calls();
+    if (process.platform === "linux") expect(calls).toContain("getconf GNU_LIBC_VERSION clean");
+    expect(calls).toContain("git describe clean");
+    expect(calls.filter((call) => !call.endsWith(" clean"))).toEqual([]);
+
+    // Before any route reads the provider's settings: a board member starts the workspace's runtime services.
     // The provision command runs first, then the service.
     const started = await api("POST", `/execution-workspaces/${executionWorkspaceId}/runtime-services/start`, {});
     expect(started.status, JSON.stringify(started.body)).toBe(200);
@@ -219,11 +269,64 @@ describe("the 1Password provider's token and the processes the server starts", (
     });
     expect(JSON.stringify(vaultHealth.body)).not.toContain(MARKER);
 
-    // No log the server wrote holds it: its output, and every file under its home (its log files among them).
+    // No process it started since then got it either.
+    expect((await watched.calls()).filter((call) => !call.endsWith(" clean"))).toEqual([]);
+
+    // No log the server wrote holds it: its output, and every file under its home (its log files among them). Only the
+    // operator's own `.env` file does.
     expect(output).not.toContain(MARKER);
     for (const file of await filesUnder(home)) {
+      if (file === path.join(home, ".env")) continue;
       const text = await readFile(file).then((buffer) => buffer.toString("latin1"), () => "");
       expect(text.includes(MARKER), file).toBe(false);
     }
   }, 240_000);
+});
+
+describe("the 1Password provider's token and the server's runtime bundle", () => {
+  let home: string;
+  let bundle: string;
+
+  beforeAll(async () => {
+    home = await mkdtemp(path.join(tmpdir(), "paperclip-onepassword-bundle-"));
+    // Inside the server's package, so that the bundle finds the packages it leaves outside itself.
+    const cache = fileURLToPath(new URL("../../node_modules/.cache/", import.meta.url));
+    await mkdir(cache, { recursive: true });
+    bundle = await mkdtemp(path.join(cache, "onepassword-token-bundle-"));
+    const { bundleRuntime } = await import(new URL("../../scripts/bundle-runtime.mjs", import.meta.url).href);
+    const source = (file: string) => fileURLToPath(new URL(`../${file}`, import.meta.url));
+    await bundleRuntime({
+      entry: source("index.ts"), outdir: bundle, maintenanceEntry: source("maintenance/agent-files.ts"),
+      ephemeralMigrationEntry: source("maintenance/ephemeral-migration.ts"),
+      nativeHarnessPrestageEntry: source("maintenance/native-harness-prestage.ts"),
+      onlineWorkspaceMigrationEntry: source("maintenance/online-workspace-migration.ts"),
+    });
+  }, 180_000);
+
+  afterAll(async () => {
+    for (const directory of [home, bundle]) if (directory) await rm(directory, { recursive: true, force: true });
+  });
+
+  it.each(["server", "agent-files", "ephemeral-migration", "native-harness-prestage", "online-workspace-migration"])(
+    "%s starts no process with it while it loads", async (entry) => {
+      const watched = await watchedCommands(path.join(home, entry));
+      // Loading `server` starts no server. Without its own settings, each maintenance program stops once it has loaded:
+      // it touches no database and no storage.
+      const result = spawnSync(process.execPath, [
+        "--import", TSX_LOADER, "--input-type=module", "-e",
+        `await import(${JSON.stringify(pathToFileURL(path.join(bundle, `${entry}.mjs`)).href)}).catch(() => {}); process.exit(0);`,
+      ], {
+        cwd: REPO_ROOT, encoding: "utf8", timeout: 120_000,
+        env: {
+          PATH: watched.path, TMPDIR: process.env.TMPDIR, NODE_ENV: "production", PAPERCLIP_HOME: home,
+          PAPERCLIP_DISABLE_CWD_ENV_FILE: "true", [TOKEN_ENV]: MARKER,
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const calls = await watched.calls();
+      if (process.platform === "linux") expect(calls, result.stderr).toContain("getconf GNU_LIBC_VERSION clean");
+      expect(calls, result.stderr).toContain("git describe clean");
+      expect(calls.filter((call) => !call.endsWith(" clean"))).toEqual([]);
+      expect(`${result.stdout}${result.stderr}`).not.toContain(MARKER);
+    }, 150_000);
 });

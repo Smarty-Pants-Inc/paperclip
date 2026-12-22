@@ -11,6 +11,7 @@ import { config as loadDotenv } from "dotenv";
 import { resolvePaperclipEnvPath } from "./paths.js";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles } from "./worktree-config.js";
 import { shouldLoadWorkingDirectoryEnv } from "./env-file-policy.js";
+import { takeOnePasswordProviderTokenFromEnvFile } from "./secrets/onepassword-token.js";
 import { applyEmptyWorktreeSigningSecrets } from "./dev-runner-worktree.js";
 import {
   AUTH_BASE_URL_MODES,
@@ -38,6 +39,7 @@ if (!isCloudManagedInstance()) {
   const PAPERCLIP_ENV_FILE_PATH = resolvePaperclipEnvPath();
   if (existsSync(PAPERCLIP_ENV_FILE_PATH)) {
     loadDotenv({ path: PAPERCLIP_ENV_FILE_PATH, override: false, quiet: true });
+    takeOnePasswordProviderTokenFromEnvFile();
   }
 
   const CWD_ENV_PATH = resolve(process.cwd(), ".env");
@@ -50,6 +52,7 @@ if (!isCloudManagedInstance()) {
     isPaperclipEnvFile: isSameFile,
   })) {
     loadDotenv({ path: CWD_ENV_PATH, override: false, quiet: true });
+    takeOnePasswordProviderTokenFromEnvFile();
   }
 
   if (basename(dirname(PAPERCLIP_ENV_FILE_PATH)) === ".paperclip") {

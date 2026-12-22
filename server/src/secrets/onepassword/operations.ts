@@ -58,6 +58,8 @@ export interface OnePasswordVerifyResult {
   sectionId: string | null;
   fieldId: string;
   fieldType: string;
+  /** The value is empty or only whitespace. The server never links or serves such a field. */
+  blank: boolean;
   /** The value's length in UTF-8 bytes. */
   byteLength: number;
   /** SHA-256 (hex) of the value's UTF-8 bytes, the same digest a local version stores as `value_sha256`. */
@@ -152,6 +154,7 @@ async function verify(client: OnePasswordSdkClient, input: Extract<OnePasswordOp
     sectionId: sectionOf(field),
     fieldId: field.id,
     fieldType: String(field.fieldType ?? "Unsupported"),
+    blank: value.trim() === "",
     byteLength: bytes.byteLength,
     sha256: createHash("sha256").update(bytes).digest("hex"),
     archived: state === "archived",
