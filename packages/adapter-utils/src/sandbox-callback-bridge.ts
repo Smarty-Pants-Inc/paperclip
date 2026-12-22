@@ -32,8 +32,23 @@ const DEFAULT_BRIDGE_POLL_INTERVAL_MS = 100;
 // for its whole timeout.
 const EXPECTED_REQUEST_SHORT_POLL_MAX_MS = 3_000;
 const DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS = 30_000;
+// Fork: a poll brings request files up to this size along, at most this many, and the worker uses them only while the
+// poll is fresh, and only for a request that changes nothing. The gateway deletes the file of a caller that gave up or was
+// told to try again, and another worker may have taken it: a request that writes is read again right before it is sent.
+const BRIDGE_LISTED_REQUEST_MAX_BYTES = 16 * 1024;
+const BRIDGE_LISTED_REQUEST_MAX_COUNT = 8;
+const BRIDGE_LISTED_REQUEST_FRESH_MS = 1_000;
 const MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_BRIDGE_STOP_TIMEOUT_MS = 2_000;
+/** Fork: a request that may be sent from a copy although its caller is gone by now. Anything unreadable is not. */
+function requestChangesNothing(text: string): boolean {
+  try {
+    const method: unknown = JSON.parse(text)?.method;
+    return typeof method === "string" && /^(?:GET|HEAD)$/i.test(method.trim());
+  } catch {
+    return false;
+  }
+}
 const DEFAULT_BRIDGE_MAX_QUEUE_DEPTH = 64;
 // A `BridgeBodyReservation` owner (`http2-bridge-server.ts`) now bounds the
 // process-wide total of live request and response body bytes at
@@ -331,6 +346,11 @@ export interface SandboxCallbackBridgeQueueClient {
   // external implementation stays compatible without a change.
   makeDirs?(remotePaths: string[]): Promise<void>;
   listJsonFiles(remotePath: string): Promise<string[]>;
+  /**
+   * Fork: `listJsonFiles` that brings the text of small files along, so a request costs no command of its own for its
+   * size and none for its text. A file without `text` is read as before. Optional: without it the worker reads each file.
+   */
+  listJsonFilesWithText?(remotePath: string): Promise<Array<{ name: string; text?: string }>>;
   fileSize?(remotePath: string): Promise<number>;
   readTextFile(remotePath: string, maxBytes?: number): Promise<string>;
   writeTextFile(remotePath: string, body: string): Promise<void>;
@@ -339,8 +359,10 @@ export interface SandboxCallbackBridgeQueueClient {
     body: string,
     options?: {
       requestPath?: string | null;
+      /** Fork: also remove `requestPath` once a response is there, in the same command. */
+      removeRequest?: boolean;
     },
-  ): Promise<{ wrote: boolean }>;
+  ): Promise<{ wrote: boolean; requestRemoved?: boolean }>;
   rename(fromPath: string, toPath: string): Promise<void>;
   remove(remotePath: string): Promise<void>;
 }
@@ -731,6 +753,38 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
         .filter((line) => line.length > 0)
         .sort((left, right) => left.localeCompare(right));
     },
+    // Fork: one command for the names and the small files' text. A text line starts with a tab and follows its name.
+    listJsonFilesWithText: async (remotePath) => {
+      const result = await runShell(input.runner, input.remoteCwd, [
+        "set +x", // A box whose shell traces its commands would print the requests on stderr.
+        `if [ -d ${shellQuote(remotePath)} ]; then`,
+        "  taken=0",
+        `  for file in ${shellQuote(remotePath)}/*.json; do`,
+        `    [ -f "$file" ] || continue`,
+        "    basename \"$file\"",
+        `    [ "$taken" -lt ${BRIDGE_LISTED_REQUEST_MAX_COUNT} ] || continue`,
+        "    size=$(wc -c < \"$file\" 2>/dev/null) || continue",
+        `    [ "$((size))" -le ${BRIDGE_LISTED_REQUEST_MAX_BYTES} ] || continue`,
+        "    taken=$((taken + 1))",
+        "    printf '\\t%s %s\\n' \"$((size))\" \"$(base64 < \"$file\" 2>/dev/null | tr -d '\\n')\"",
+        "  done",
+        "fi",
+      ].join("\n"), timeoutMs, shellCommand);
+      // The output holds requests, and an error's text reaches the run's trace and log: a failure is told without it.
+      requireSuccessfulResult(`list ${remotePath}`, { ...result, stdout: "" });
+      const files: Array<{ name: string; text?: string }> = [];
+      for (const line of result.stdout.split(/\r?\n/)) {
+        const listed = /^\t(\d+) ([A-Za-z0-9+/=]*)$/.exec(line);
+        if (listed && files.length > 0) {
+          const bytes = Buffer.from(listed[2]!, "base64");
+          // A file that went away or changed meanwhile has another length: read it as before.
+          if (bytes.length > 0 && bytes.length === Number(listed[1])) files.at(-1)!.text = bytes.toString("utf8");
+        } else if (line.trim()) {
+          files.push({ name: line.trim() });
+        }
+      }
+      return files.sort((left, right) => left.name.localeCompare(right.name));
+    },
     fileSize: async (remotePath) => {
       const result = await runChecked(`size ${remotePath}`, `wc -c < ${shellQuote(remotePath)}`);
       return Number(result.stdout.trim());
@@ -802,22 +856,31 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
           `temp_path=${shellQuote(tempPath)}`,
           `lock_dir=${shellQuote(lockDir)}`,
           `request_path=${shellQuote(requestPath)}`,
+          // Fork: with `removeRequest` the response and the removal are one command. The request goes only after a
+          // response is there, and a failed removal is told, not hidden.
+          "reply() {",
+          `  if [ ${options.removeRequest && requestPath ? 1 : 0} -eq 1 ] && rm -rf "$request_path" 2>/dev/null && [ ! -e "$request_path" ]; then`,
+          "    printf '{\"wrote\":%s,\"requestRemoved\":true}\\n' \"$1\"",
+          "  else",
+          "    printf '{\"wrote\":%s}\\n' \"$1\"",
+          "  fi",
+          "}",
           "mkdir -p \"$response_dir\"",
           ...buildRemotePidLockAcquireScript("\"$lock_dir\"", "Timed out acquiring sandbox callback bridge response lock."),
           ...buildRemotePidLockCleanupScript("\"$lock_dir\"", [
             "rm -f \"$temp_path\"",
           ]),
           "if [ -n \"$request_path\" ] && [ ! -f \"$request_path\" ]; then",
-          "  printf '{\"wrote\":false}\\n'",
+          "  reply false",
           "  exit 0",
           "fi",
           "if [ -f \"$response_path\" ]; then",
-          "  printf '{\"wrote\":false}\\n'",
+          "  reply false",
           "  exit 0",
           "fi",
           "cat > \"$temp_path\"",
           "mv \"$temp_path\" \"$response_path\"",
-          "printf '{\"wrote\":true}\\n'",
+          "reply true",
         ].join("\n"),
         timeoutMs,
         shellCommand,
@@ -825,9 +888,8 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
       );
       requireSuccessfulResult(`write bridge response ${responsePath}`, result);
       try {
-        return {
-          wrote: JSON.parse(result.stdout.trim())?.wrote === true,
-        };
+        const reply = JSON.parse(result.stdout.trim());
+        return { wrote: reply?.wrote === true, ...(reply?.requestRemoved === true ? { requestRemoved: true } : {}) }; // Fork
       } catch (error) {
         throw new Error(
           `Sandbox callback bridge response write wrote invalid result JSON: ${error instanceof Error ? error.message : String(error)}`,
@@ -852,15 +914,15 @@ async function writeBridgeResponse(
   responsePath: string,
   response: SandboxCallbackBridgeResponse,
   options: { requireRequestPath?: boolean } = {},
-) {
+): Promise<{ requestRemoved?: boolean }> { // Fork: says whether the same command removed the request.
   const body = `${JSON.stringify(response)}\n`;
   if (client.writeResponseFile) {
-    await client.writeResponseFile(responsePath, body, options.requireRequestPath === false ? {} : { requestPath });
-    return;
+    return await client.writeResponseFile(responsePath, body, options.requireRequestPath === false ? {} : { requestPath, removeRequest: true });
   }
   const tempPath = `${responsePath}.tmp`;
   await client.writeTextFile(tempPath, body);
   await client.rename(tempPath, responsePath);
+  return {};
 }
 
 export async function startSandboxCallbackBridgeWorker(input: {
@@ -1035,7 +1097,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
   };
   const inFlightRequestGuards = new Map<string, RequestFinalizeGuard>();
 
-  const processRequestFile = async (fileName: string) => {
+  // Fork: `listed` is the request's text as the poll brought it, with the time that poll began.
+  const processRequestFile = async (fileName: string, listed?: { text: string; at: number }) => {
     // Skip a request that already has an active attempt. The guard map holds only
     // in-flight attempts; the attempt's finally removes its guard when it ends. A
     // file that still has a guard is in flight, or it waits for its aborted-handler
@@ -1095,12 +1158,12 @@ export async function startSandboxCallbackBridgeWorker(input: {
       let lastWriteError = "Sandbox callback bridge could not write the handler response.";
       for (let attempt = 1; attempt <= MAX_BACKSTOP_WRITE_ATTEMPTS; attempt += 1) {
         try {
-          await withTimeout(
+          const written = await withTimeout(
             writeBridgeResponse(input.client, requestPath, responsePath, response),
             iterationTimeoutMs,
             `Sandbox callback bridge write response for ${response.id}`,
           );
-          await input.client.remove(requestPath).catch(() => undefined);
+          if (!written?.requestRemoved) await input.client.remove(requestPath).catch(() => undefined); // Fork: often done already.
           return;
         } catch (error) {
           lastWriteError = error instanceof Error ? error.message : String(error);
@@ -1126,7 +1189,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // Bound the read and its encoded/parsed copies before allocating. Built-in
       // clients stat first so a high configured file limit does not reserve that
       // whole limit for a tiny request. Older clients use the conservative cap.
-      const envelopeBytes = input.client.fileSize
+      const listedText = listed && Date.now() - listed.at <= BRIDGE_LISTED_REQUEST_FRESH_MS ? listed.text : undefined; // Fork
+      const envelopeBytes = listedText !== undefined ? Buffer.byteLength(listedText) : input.client.fileSize // Fork
         ? await input.client.fileSize(requestPath).catch(() => maxEnvelopeBytes)
         : maxEnvelopeBytes;
       if (envelopeBytes > maxEnvelopeBytes) {
@@ -1149,7 +1213,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
       }
       let raw: string;
       try {
-        raw = await input.client.readTextFile(requestPath, readLimit);
+        // Fork: a request that writes is read again, so one whose file is gone by now is not sent.
+        raw = listedText !== undefined && requestChangesNothing(listedText) ? listedText : await input.client.readTextFile(requestPath, readLimit);
       } catch (error) {
         // The gateway deletes a request file when its caller stops waiting
         // (client-side timeout cleanup). A read that fails because the file is
@@ -1600,12 +1665,17 @@ export async function startSandboxCallbackBridgeWorker(input: {
       let idleWaitMs = pollIntervalMs;
       while (true) {
         let fileNames: string[];
+        const listedText = new Map<string, string>(); // Fork: small requests' text, from the same poll.
+        const polledAt = Date.now();
         try {
-          fileNames = await withTimeout(
-            input.client.listJsonFiles(directories.requestsDir),
+          const listed = await withTimeout(
+            input.client.listJsonFilesWithText?.(directories.requestsDir)
+              ?? input.client.listJsonFiles(directories.requestsDir).then(names => names.map((name): { name: string; text?: string } => ({ name }))),
             iterationTimeoutMs,
             "Sandbox callback bridge list requests",
           );
+          fileNames = listed.map(({ name }) => name);
+          for (const { name, text } of listed) if (text !== undefined) listedText.set(name, text);
           consecutivePollFailures = 0;
         } catch (error) {
           if (stopping) {
@@ -1657,6 +1727,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
         }
         for (const fileName of actionableFileNames) {
           if (stopping && Date.now() >= stopDeadline) break;
+          const text = listedText.get(fileName);
+          const listedRequest = text === undefined ? undefined : { text, at: polledAt }; // Fork
           inFlight += 1;
           try {
             // A request is run-time work, not startup work. Wrap it in a
@@ -1671,10 +1743,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
             await withTimeout(
               input.runtimeSpan
                 ? input.runtimeSpan(CALLBACK_BRIDGE_RELAY_REQUEST_SPAN, () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, listedRequest),
                   )
                 : runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, listedRequest),
                   ),
               iterationTimeoutMs,
               `Sandbox callback bridge process request ${fileName}`,
