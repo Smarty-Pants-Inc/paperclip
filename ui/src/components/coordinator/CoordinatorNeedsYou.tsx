@@ -52,6 +52,7 @@ import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 import { CoordinatorReviewPanel, needsYouArtifact, needsYouArtifactLabel, needsYouMentionedArtifact, type NeedsYouArtifact } from "./CoordinatorReviewPanel";
 import { BlockedTaskCardBody, RecoveryCardBody, ReviewTaskCardBody } from "./NeedsYouCardBodies";
 import { NEEDS_YOU_SECTIONS, NeedsYouAnchor, NeedsYouPanelRow, isPlainPrimaryClick, needsYouSection, type NeedsYouSection } from "./NeedsYouCardKit";
+import { useEndedProblems } from "./useEndedProblems";
 import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskLink, NeedsYouTypeLabel, needsYouTaskRef } from "./NeedsYouCardParts";
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -270,11 +271,19 @@ export function CoordinatorNeedsYou() {
   const directory = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId));
   const userLabelMap = useMemo(() => buildCompanyUserLabelMap(directory.data?.users), [directory.data?.users]);
   const userProfileMap = useMemo(() => buildCompanyUserProfileMap(directory.data?.users), [directory.data?.users]);
+  // One card for each obligation (PAP-749 Rule 11): evidence folds into its
+  // lead before the page hides, splits or groups anything.
+  const obligations = useMemo(() => foldAttentionObligations(feed.data?.items ?? []), [feed.data]);
+  // Fork: a problem that ends by itself while the page is open keeps its card, greyed (useEndedProblems.ts).
+  const completeRead = useMemo(() => feed.data && !feed.isPlaceholderData && !feed.data.nextCursor && !archivedView && !waitingOpen
+    ? { folded: obligations, items: feed.data.items } : null, [feed.data, feed.isPlaceholderData, archivedView, waitingOpen, obligations]);
+  const { ended: endedProblems, markHandled } = useEndedProblems(viewScopeKey, completeRead);
   // A closed card leaves the list optimistically; if the server rejects it,
   // it rolls back into view. In the Archived view a new snooze time keeps the
   // card (it only changes group), and a restored card leaves it immediately;
   // elsewhere an Undo brings the card straight back even before refetch.
   const hideCard = useCallback((item: AttentionItem, closed = false, pending = false) => {
+    markHandled(item, true);
     const key = `${item.sourceKind}:${item.subject.id}`;
     setSavedIds(current => new Map(current).set(key, { version: feed.dataUpdatedAt, fingerprint: item.changeFingerprint, closed, pending }));
     setRestoredItems(current => {
@@ -283,7 +292,7 @@ export function CoordinatorNeedsYou() {
       next.delete(key);
       return next;
     });
-  }, [feed.dataUpdatedAt]);
+  }, [feed.dataUpdatedAt, markHandled]);
   const settleHiddenCard = useCallback((item: AttentionItem, closed = false) => {
     const key = `${item.sourceKind}:${item.subject.id}`;
     setSavedIds(current => {
@@ -292,8 +301,9 @@ export function CoordinatorNeedsYou() {
     });
   }, [feed.dataUpdatedAt]);
   const showCard = useCallback((item: AttentionItem) => {
+    markHandled(item, false);
     setSavedIds(current => { const next = new Map(current); next.delete(`${item.sourceKind}:${item.subject.id}`); return next; });
-  }, []);
+  }, [markHandled]);
   const onCardCloseStart = useCallback((item: AttentionItem, mode: AttentionCloseMode) => {
     const key = `${item.sourceKind}:${item.subject.id}`;
     closeOriginGenRef.current.set(key, viewScopeGenRef.current);
@@ -415,9 +425,6 @@ export function CoordinatorNeedsYou() {
   const groupBy = toolbar.groupBy;
   const recentItems = useMemo(() => recentDecisionReceipts(recent.data?.items ?? [], now), [recent.data, now]);
   const settlingIds = useMemo(() => new Set(settling.map(item => `${item.sourceKind}:${item.subject.id}`)), [settling]);
-  // One card for each obligation (PAP-749 Rule 11): evidence folds into its
-  // lead before the page hides, splits or groups anything.
-  const obligations = useMemo(() => foldAttentionObligations(feed.data?.items ?? []), [feed.data]);
   const pendingItems = useMemo(() => {
     const receipts = new Set(recentItems.map((item) => item.id));
     const items = new Map(obligations.cards.map((item) => [`${item.sourceKind}:${item.subject.id}`, item]));
@@ -426,13 +433,14 @@ export function CoordinatorNeedsYou() {
         if (!items.has(key)) items.set(key, entry.item);
       }
     }
+    for (const [key, { item }] of endedProblems) if (!items.has(key)) items.set(key, item);
     for (const item of settling) if (!items.has(`${item.sourceKind}:${item.subject.id}`)) items.set(`${item.sourceKind}:${item.subject.id}`, item);
     return [...items].filter(([key, item]) => {
       const hidden = savedIds.get(key);
       const locallyHidden = hidden && (hidden.pending || (hidden.closed ? hidden.fingerprint === item.changeFingerprint : hidden.version === feed.dataUpdatedAt));
       return settlingIds.has(key) || (!receipts.has(key) && !locallyHidden);
     }).map(([, item]) => item);
-  }, [obligations, archivedView, restoredItems, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
+  }, [obligations, archivedView, restoredItems, endedProblems, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
   const filtered = useMemo(() => pendingItems.filter((item) => {
     if (forUserId && coordinatorAudienceKey(item) !== `user:${forUserId}`) return false;
     return inboxCardMatchesFilters(obligations, item, { query, agentId: agentFilter, agentName: agentMap.get(agentFilter)?.name, projectId: projectFilter });
@@ -461,8 +469,8 @@ export function CoordinatorNeedsYou() {
     const list = groups.flatMap(([, items]) => items);
     if (staleOpen) list.push(...staleItems);
     if (snoozedOpen) list.push(...snoozedItems);
-    return list.filter((item) => !settlingIds.has(`${item.sourceKind}:${item.subject.id}`));
-  }, [groups, staleOpen, staleItems, snoozedOpen, snoozedItems, settlingIds]);
+    return list.filter((item) => !settlingIds.has(`${item.sourceKind}:${item.subject.id}`) && !endedProblems.has(`${item.sourceKind}:${item.subject.id}`));
+  }, [groups, staleOpen, staleItems, snoozedOpen, snoozedItems, settlingIds, endedProblems]);
   const archiveCard = useCallback((entry: AttentionItem) => {
     closeActions.close({ item: entry, mode: "archive" });
   }, [closeActions.close]);
@@ -710,10 +718,11 @@ export function CoordinatorNeedsYou() {
       showReview(item, mentioned);
     };
     const title = coordinatorCardTitle(item);
-    const detail = coordinatorCardDetail(item, attentionDetailLine(item));
+    const ended = !receipt && endedProblems.has(id);
+    const detail = ended ? "No longer stuck. Nothing for you to do." : coordinatorCardDetail(item, attentionDetailLine(item));
     // The ask, with one plain line under it (UI1).
-    const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)}><h2>{title}</h2>{detail && !sameText(detail, title) ? <p className="text-sm text-muted-foreground">{detail}</p> : null}</div>;
-    const footerContext = <AttentionObligationEvidence item={item} evidence={attentionObligationEvidence(obligations, item)} />;
+    const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)}><h2>{title}</h2>{detail && !sameText(detail, title) ? <p role={ended ? "status" : undefined} className="text-sm text-muted-foreground">{detail}</p> : null}</div>;
+    const footerContext = <AttentionObligationEvidence item={item} evidence={ended ? endedProblems.get(id)!.evidence : attentionObligationEvidence(obligations, item)} />;
     const type = attentionCardType(item);
     const requestContext = (
       <div key="requester" className="flex min-w-0 items-center gap-2">
@@ -752,7 +761,10 @@ export function CoordinatorNeedsYou() {
       onClickCapture={openMentionedDocument}
       onMouseDownCapture={() => setSelectedCardId(item.id)}
       tabIndex={-1}
-      className={cn("coordinator-decision-card space-y-3 focus:outline-none", receipt && "hidden")}
+      // Its actions keep their room, so the cards below do not move, but there is nothing left to press.
+      className={cn("coordinator-decision-card space-y-3 focus:outline-none", receipt && "hidden",
+        ended && "opacity-60 [&_button]:invisible [&_[data-slot=button]]:invisible [&_[data-needs-you-panel]]:invisible [&_[data-attention-obligation]]:invisible")}
+      data-attention-ended={ended || undefined}
       data-attention-card={receipt ? undefined : item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
       data-keyboard-selected={!receipt && selectedCardId === item.id ? "true" : undefined}>
       <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")}>
@@ -809,7 +821,7 @@ export function CoordinatorNeedsYou() {
     <InboxRunHistory companyId={selectedCompanyId} userId={userId} />
   </section>;
   const counts = { decisions: 0, problems: 0, updates: 0 };
-  for (const item of currentItems) counts[needsYouSection(item)]++;
+  for (const item of currentItems) if (!endedProblems.has(`${item.sourceKind}:${item.subject.id}`)) counts[needsYouSection(item)]++;
   const summarySections = (Object.keys(counts) as NeedsYouSection[]).filter(section => counts[section] > 0);
 
   const sectionHeading = (section: NeedsYouSection) => <h2 className="text-base font-medium" data-needs-you-section={section}>

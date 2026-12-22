@@ -1,0 +1,59 @@
+import { expect, test } from "@playwright/test";
+import { json } from "./agent-chat.shared";
+
+// A problem that solves itself while the person looks at their Inbox keeps its card, greyed, until they leave the page. It
+// used to vanish under their eyes. A card they close themselves leaves at once, as before.
+test("a problem that ends by itself keeps its place in the open Inbox, greyed, until the page is left", async ({ page, request }, info) => {
+  const company = await json(await request.post("/api/companies", { data: { name: "Ended problems" } }));
+  const preferences = await json(await request.get("/api/workspace-preferences/me"));
+  await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: { ...preferences, coordinatorWorkspaceEnabled: true } }));
+  const titles = ["Send the offer", "Book the room", "Order the cake"];
+  const tasks: { id: string }[] = [];
+  for (const title of titles) {
+    const task = await json(await request.post(`/api/companies/${company.id}/issues`, { data: { title, status: "todo" } }));
+    await json(await request.patch(`/api/issues/${task.id}`, { data: { status: "blocked", unblockDescriptor: { owner: "board", action: "Choose who does it." } } }));
+    tasks.push(task);
+  }
+  await page.goto(`/${company.issuePrefix}/decisions`);
+  const card = (title: string) => page.locator("[data-attention-card]").filter({ hasText: title });
+  for (const title of titles) await expect(card(title)).toBeVisible({ timeout: 30_000 });
+  await expect(page.locator("[data-needs-you-summary]")).toHaveText("3 problems");
+  // The newest card stands first, so the first task's card is the last one.
+  const below = await card(titles[0]!).boundingBox();
+
+  // Watch every frame: the card must never be missing in between.
+  await page.evaluate(title => {
+    (window as any).__missing = 0;
+    const look = () => {
+      if (![...document.querySelectorAll("[data-attention-card]")].some(node => node.textContent?.includes(title))) (window as any).__missing += 1;
+      requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+  }, titles[1]!);
+  await json(await request.patch(`/api/issues/${tasks[1]!.id}`, { data: { status: "todo" } }));
+  const ended = card(titles[1]!);
+  await expect(ended).toContainText("No longer stuck. Nothing for you to do.", { timeout: 30_000 });
+  await expect(ended).toHaveAttribute("data-attention-ended", "true");
+  await expect(ended.getByRole("button")).toHaveCount(0);
+  await expect(page.locator("[data-needs-you-summary]")).toHaveText("2 problems");
+  expect(Math.abs((await card(titles[0]!).boundingBox())!.y - below!.y)).toBeLessThanOrEqual(1);
+  await page.screenshot({ path: info.outputPath("ended.png"), fullPage: true });
+
+  // Stuck again: the live card is back in its place, once.
+  await json(await request.patch(`/api/issues/${tasks[1]!.id}`, { data: { status: "blocked", unblockDescriptor: { owner: "board", action: "Choose who does it." } } }));
+  await expect(card(titles[1]!)).toHaveCount(1);
+  await expect(card(titles[1]!)).not.toHaveAttribute("data-attention-ended", "true", { timeout: 30_000 });
+  await json(await request.patch(`/api/issues/${tasks[1]!.id}`, { data: { status: "todo" } }));
+  await expect(card(titles[1]!)).toHaveAttribute("data-attention-ended", "true", { timeout: 30_000 });
+  expect(await page.evaluate(() => (window as any).__missing)).toBe(0);
+
+  // A card the person closes leaves at once.
+  await card(titles[2]!).getByRole("button", { name: /close|dismiss|more|actions/i }).first().click();
+  await page.getByRole("menuitem", { name: /archive/i }).first().click();
+  await expect(card(titles[2]!)).toHaveCount(0, { timeout: 15_000 });
+
+  // Leaving the page clears it.
+  await page.reload();
+  await expect(card(titles[0]!)).toBeVisible({ timeout: 30_000 });
+  await expect(card(titles[1]!)).toHaveCount(0);
+});
