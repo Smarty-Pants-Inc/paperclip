@@ -411,6 +411,7 @@ import {
   exists,
   inArray,
   isNull,
+  ne,
   notExists,
   notInArray,
   or,
@@ -426,7 +427,9 @@ import {
 import {
   agents,
   agentWakeupRequests,
+  budgetPolicies,
   budgetReservations,
+  budgetRunAttempts,
   chatActions,
   heartbeatRuns,
   environmentLeases,
@@ -963,8 +966,8 @@ export function resolveHeartbeatSchedulingSuppression(
 
 /**
  * What a preparation puts in a run's context from its task's project: the workspace, environment, secrets, skills,
- * services and guidance. A run that was never prepared holds these only as copies from the run before it, and its own
- * preparation makes them again. The trust policy is not here: a stored one may be tightened, never erased.
+ * services, guidance and rendered task text. A run that was never prepared holds these only as copies from the run
+ * before it, and its own preparation makes them again.
  */
 const PROJECT_PREPARED_CONTEXT_PATHS = [
   ["projectWorkspaceId"], ["executionWorkspaceId"], ["paperclipWorkspace"], ["paperclipWorkspaces"], ["priorWorkspace"],
@@ -974,14 +977,21 @@ const PROJECT_PREPARED_CONTEXT_PATHS = [
   ["skillVersions"], ["skillSelectionSnapshot"], ["shadowedSkills"],
   ["connectionInstructions"], ["paperclipWake", "connectionInstructions"],
   ["paperclipWake", "connectorSkillInstructions"], ["paperclipWake", "mcpAppContext"],
+  ["paperclipTaskMarkdown"], ["paperclipTaskMarkdownCompact"], ["paperclipTaskMarkdownAssignment"],
+  ["paperclipTaskMarkdownAssignmentCompact"], ["paperclipTaskBriefSha256"], ["paperclipTurnContext"],
 ];
+/** A session that a person chose to resume, with its directory. The run after that one goes on with the task's session. */
+const RESUMED_SESSION_CONTEXT_PATHS = [["resumeFromRunId"], ["resumeSessionDisplayId"], ["resumeSessionParams"]];
+/** Limits a run must keep: its trust policy, and the workspaces that a run before it refused. They can name the old project. */
+const KEPT_LIMIT_CONTEXT_KEYS = sql`array['executionPolicy', 'workspaceValidationRecovery', 'retryWorkspaceRefusal']`;
 
 /**
  * A run queued before its task moved still names the old project, and its setup is refused. When its first
  * preparation starts, give it the project its task is in, as a run woken after the move has.
  *
  * One statement decides and writes. It matches only the start that claimed the run and still holds its lease, on a
- * run that was never prepared, handed off or stopped and that holds no budget. Any other start is left as it is.
+ * run that was never prepared, handed off or stopped, that holds no budget and no limit it must keep, and that every
+ * attempted-run cap of the project has counted. Any other start is left as it is.
  */
 async function takeTaskProjectBeforeFirstPreparation(db: Db, input: {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "startedAt" | "contextSnapshot">;
@@ -991,7 +1001,8 @@ async function takeTaskProjectBeforeFirstPreparation(db: Db, input: {
 }): Promise<boolean> {
   const { run, context, issueId, projectId } = input;
   if (readNonEmptyString(context.projectId) === projectId || !run.startedAt) return false;
-  const droppedPaths = [["projectId"], ...PROJECT_PREPARED_CONTEXT_PATHS];
+  const droppedPaths = [["projectId"], ...PROJECT_PREPARED_CONTEXT_PATHS, ...(context.retryOfRunId ? RESUMED_SESSION_CONTEXT_PATHS : [])];
+  const attempts = and(eq(budgetRunAttempts.companyId, run.companyId), eq(budgetRunAttempts.heartbeatRunId, run.id));
   const noStop = (key: string) =>
     sql`coalesce(${heartbeatRuns.resultJson} -> ${key}::text, '{}'::jsonb) in ('{}'::jsonb, 'null'::jsonb)`;
   const [written] = await db.update(heartbeatRuns).set({
@@ -1014,6 +1025,17 @@ async function takeTaskProjectBeforeFirstPreparation(db: Db, input: {
     sql`${heartbeatRuns.resultJson} -> 'configurationSupersession' is null`,
     notExists(db.select({ id: budgetReservations.id }).from(budgetReservations)
       .where(and(eq(budgetReservations.companyId, run.companyId), eq(budgetReservations.runId, run.id)))),
+    sql`not (coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) ?| ${KEPT_LIMIT_CONTEXT_KEYS})`,
+    // The claim counted the run's attempt under its stored project. It must not be on another project's cap, nor
+    // missing from this project's.
+    notExists(db.select({ id: budgetRunAttempts.id }).from(budgetRunAttempts)
+      .where(and(attempts, sql`${budgetRunAttempts.projectId} is distinct from ${projectId}::uuid`))),
+    projectId ? or(
+      notExists(db.select({ id: budgetPolicies.id }).from(budgetPolicies).where(and(eq(budgetPolicies.companyId, run.companyId),
+        eq(budgetPolicies.scopeType, "project"), eq(budgetPolicies.scopeId, projectId), eq(budgetPolicies.isActive, true),
+        eq(budgetPolicies.metric, "attempted_runs"), sql`${budgetPolicies.amount} > 0`))),
+      exists(db.select({ id: budgetRunAttempts.id }).from(budgetRunAttempts).where(and(attempts, ne(budgetRunAttempts.outcome, "blocked")))),
+    ) : undefined,
     // Never handed off. A retry copies the first-turn receipt of the run before it, which names that run.
     sql`${heartbeatRuns.runnerProfileJson} -> 'nativeExecutionInput' is null`,
     sql`${heartbeatRuns.resultJson} -> 'firstTurnDispatchCommitted' is null`,
