@@ -9,7 +9,7 @@
 // Only the provider is missing: the runner starts each command on this machine.
 import { execFile, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -63,15 +63,19 @@ async function until(done: () => boolean, limitMs: number) {
   return done();
 }
 
-type QueuePoll = { waits: boolean; at: number; endedAt: number | null; child: ChildProcess };
+type QueuePoll = { waits: boolean; limitMs: number; at: number; endedAt: number | null; child: ChildProcess };
 
 /** Starts the whole file bridge, with an idle maximum of 200 ms unless `env` says otherwise. */
 async function startBridge(options: {
   env?: Record<string, string | undefined>;
   timeoutSec?: number;
   delayGatewayMs?: number;
-  /** Replaces the reply of one waiting listing, which has already started. */
-  onWait?: (poll: QueuePoll, reply: Promise<RunProcessResult>, gatewayRuns: boolean) => Promise<RunProcessResult>;
+  /** How long the API takes to answer. */
+  apiMs?: number;
+  /** Once true, the box is stopped: it takes no new command. */
+  boxGone?: () => boolean;
+  /** Replaces the reply of one listing, waiting or plain, which has already started. */
+  onPoll?: (poll: QueuePoll, reply: Promise<RunProcessResult>, gatewayRuns: boolean) => Promise<RunProcessResult>;
 } = {}) {
   const env = { PAPERCLIP_SANDBOX_BRIDGE_POLL_INTERVAL_MS: undefined, PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS: "200",
     PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS: undefined, ...options.env };
@@ -83,8 +87,10 @@ async function startBridge(options: {
   const api = createServer((request, response) => {
     arrivals.push(performance.now());
     request.resume();
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end("{\"ok\":true}");
+    setTimeout(() => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end("{\"ok\":true}");
+    }, options.apiMs ?? 0);
   });
   await new Promise<void>((resolve) => api.listen(0, "127.0.0.1", resolve));
   cleanups.push(async () => { api.closeAllConnections(); await new Promise((resolve) => api.close(resolve)); });
@@ -106,13 +112,14 @@ async function startBridge(options: {
     target: { kind: "remote", transport: "sandbox", remoteCwd: root, timeoutMs: 30_000, streamRunLogs: false,
       runner: { execute: async (input) => {
         const script = input.args?.at(-1) ?? "";
+        if (options.boxGone?.()) throw new Error("sandbox is not running");
         if (script.includes("nohup") && options.delayGatewayMs) await sleep(options.delayGatewayMs);
         const { child, done } = run(input.command, input.args ?? [], input);
         if (!script.includes("basename")) return await done;
-        const poll: QueuePoll = { waits: script.includes("sleep 0.2"), at: performance.now(), endedAt: null, child };
+        const poll: QueuePoll = { waits: script.includes("sleep 0.2"), limitMs: input.timeoutMs!, at: performance.now(), endedAt: null, child };
         polls.push(poll);
         try {
-          return await (poll.waits && options.onWait ? options.onWait(poll, done, existsSync(pidFile)) : done);
+          return await (options.onPoll ? options.onPoll(poll, done, existsSync(pidFile)) : done);
         } finally {
           poll.endedAt = performance.now();
         }
@@ -135,7 +142,7 @@ async function startBridge(options: {
   const openWaits = () => polls.filter((poll) => poll.waits && poll.endedAt === null);
   /** A wait that has been open long enough to be more than a listing on its way. */
   const waiting = (openMs = 400) => openWaits().some((poll) => performance.now() - poll.at > openMs);
-  return { bridge, polls, failures, stop, request, openWaits, waiting };
+  return { bridge, pidFile, polls, failures, stop, request, openWaits, waiting };
 }
 
 describe("idle file bridge: the listing waits in the sandbox", () => {
@@ -178,7 +185,7 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
   it.each([
     ["with a wait open", 0],
     ["when the listing began before the gateway was ready", 1_500],
-  ])("leaves no wait open after a stop %s", async (_name, delayGatewayMs) => {
+  ])("ends a wait soon after a stop %s", async (_name, delayGatewayMs) => {
     const { polls, stop, openWaits, waiting } = await startBridge({ delayGatewayMs });
     expect(polls.some((poll) => poll.waits) || await until(() => polls.some((poll) => poll.waits), 5_000)).toBe(true);
     if (delayGatewayMs === 0) expect(await until(waiting, 5_000)).toBe(true);
@@ -192,6 +199,38 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
     expect(polls).toHaveLength(count);
   }, 20_000);
 
+  it("takes a box that is gone as a normal end of a wait", async () => {
+    // A provider does not tell an open command that its box was stopped: the
+    // command comes back at its own time limit, here long after the bridge's stop.
+    let gone = false;
+    let lost: QueuePoll | null = null;
+    const { pidFile, polls, failures, stop, waiting } = await startBridge({
+      env: { PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS: "2000" }, boxGone: () => gone,
+      onPoll: async (poll, reply, gatewayRuns) => {
+        if (!poll.waits || !gatewayRuns || lost !== null) return await reply;
+        lost = poll;
+        await sleep(poll.limitMs);
+        return { ...await reply, exitCode: null, timedOut: true, stdout: "" };
+      },
+    });
+    expect(await until(waiting, 5_000)).toBe(true);
+    gone = true;
+    const wait = lost!;
+    wait.child.kill("SIGKILL");
+    process.kill(Number(await readFile(pidFile, "utf8")), "SIGKILL");
+    const stopAt = performance.now();
+    await stop();
+    expect(performance.now() - stopAt).toBeLessThan(2_000);
+    expect(wait.endedAt).toBeNull();
+    const count = polls.length;
+    // The hold and 10 s: no longer than the worker itself would wait for it.
+    expect(await until(() => wait.endedAt !== null, 14_000)).toBe(true);
+    expect(wait.endedAt! - wait.at).toBeLessThan(12_500);
+    await sleep(200);
+    expect(polls).toHaveLength(count);
+    expect(failures).toEqual([]);
+  }, 30_000);
+
   it("opens no second wait beside one that never returns", async () => {
     let release!: () => void;
     const released = new Promise<void>((resolve) => { release = resolve; });
@@ -199,8 +238,8 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
     const { polls, failures, request, openWaits } = await startBridge({
       // The hold and the command limit both end inside this case.
       env: { PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS: "1000" }, timeoutSec: 10,
-      onWait: async (poll, reply, gatewayRuns) => {
-        if (hung === null && gatewayRuns) { hung = poll; await released; }
+      onPoll: async (poll, reply, gatewayRuns) => {
+        if (poll.waits && hung === null && gatewayRuns) { hung = poll; await released; }
         return await reply;
       },
     });
@@ -222,8 +261,8 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
   it("counts a killed wait as one transient failure and goes on with a listing", async () => {
     let killed: QueuePoll | null = null;
     const { polls, failures, request, waiting } = await startBridge({
-      onWait: async (poll, reply, gatewayRuns) => {
-        if (killed === null && gatewayRuns) { killed = poll; await sleep(300); poll.child.kill("SIGKILL"); }
+      onPoll: async (poll, reply, gatewayRuns) => {
+        if (poll.waits && killed === null && gatewayRuns) { killed = poll; await sleep(300); poll.child.kill("SIGKILL"); }
         return await reply;
       },
     });
@@ -234,6 +273,50 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]).toContain("transient poll failure 1; retrying");
   }, 20_000);
+
+  it("leaves the step after a long wait its whole time", async () => {
+    // Every step is slow but inside its own limit: 18 s for a wait, 10 s for a
+    // listing or a request. Together they pass the 20 s of the watchdog and the
+    // 4 s between its looks. The three bridges run side by side.
+    const waitMs = 17_000;
+    const stepMs = 8_500;
+    const longWait = async (options: { apiMs?: number; listingMs?: number }) => {
+      let long: QueuePoll | null = null;
+      let slowed = false;
+      const started = await startBridge({ apiMs: options.apiMs, onPoll: async (poll, reply, gatewayRuns) => {
+        if (long === null && poll.waits && gatewayRuns) {
+          long = poll;
+          await sleep(waitMs);
+        } else if (long !== null && long.endedAt === null && !slowed && options.listingMs) {
+          slowed = true;
+          await sleep(options.listingMs);
+        }
+        return await reply;
+      } });
+      expect(await until(() => long !== null, 5_000)).toBe(true);
+      return started;
+    };
+    const expectedLate = async ({ bridge, request }: Awaited<ReturnType<typeof startBridge>>) => {
+      await sleep(waitMs - 1_000);
+      const answer = request();
+      await sleep(300);
+      const answered = bridge.expectRequest!();
+      await answer;
+      answered();
+    };
+    const [slowRequest, slowRequestAfterWake, slowListingAfterWake] = [
+      await longWait({ apiMs: stepMs }),
+      await longWait({ apiMs: stepMs }),
+      await longWait({ listingMs: stepMs }),
+    ];
+    const outcomes = await Promise.allSettled([
+      slowRequest.request(),
+      expectedLate(slowRequestAfterWake),
+      expectedLate(slowListingAfterWake),
+    ]);
+    expect(outcomes.map((outcome) => outcome.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+    expect([slowRequest, slowRequestAfterWake, slowListingAfterWake].map((each) => each.failures)).toEqual([[], [], []]);
+  }, 60_000);
 
   it("gives an expected request its answer in under a second while a wait is open", async () => {
     const { bridge, request, waiting } = await startBridge();

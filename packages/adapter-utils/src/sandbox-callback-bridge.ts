@@ -745,8 +745,8 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
     // Fork: the waiting listing (see the interface).
     waitForJsonFiles: async (remotePath, holdMs) => {
       // Wait only while the gateway runs: its start writes this file and its stop
-      // removes it. So no wait is open after an orderly stop, whenever the wait
-      // began; a provider can hold the box's release for an open command.
+      // removes it. After that, a wait ends at its next look, whenever it began. So
+      // an orderly stop holds the box's release for a moment, not for the hold.
       const { pidFile } = sandboxCallbackBridgeDirectories(path.posix.dirname(remotePath));
       const script = [
         "looks=0",
@@ -762,13 +762,15 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
         ...listJsonFilesScript(remotePath),
       ].join("\n");
       // Not `runShell`: its host-side limit gives up on a command that is still
-      // open, and the worker must not open another one beside it.
+      // open, and the worker must not open another one beside it. When its box is
+      // stopped, a command can stay open until its own time limit, so that limit
+      // is no longer than the worker waits: the hold and one poll timeout.
       const result = await input.runner.execute({
         command: shellCommand,
         args: shellCommandArgs(script),
         cwd: input.remoteCwd,
         env: { [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE },
-        timeoutMs: Math.min(timeoutMs + holdMs, MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS),
+        timeoutMs: holdMs + Math.min(timeoutMs, DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS),
         bypassSession: true,
       });
       requireSuccessfulResult(`wait for ${remotePath}`, result);
@@ -1688,7 +1690,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
             // it never counts the idle sleep on top of a healthy wait.
             lastSuccessfulIterationAt = pollStartedAt;
             const names = await waitInSandbox();
-            if (names === null) continue;
+            if (names === null) {
+              // Woken early. Give the plain listing the time it has after an idle
+              // sleep, whatever the wait took. Not a full restart: the wait has not
+              // shown that the sandbox still answers.
+              lastSuccessfulIterationAt = Math.max(pollStartedAt, Date.now() - idleMaxMs);
+              continue;
+            }
             fileNames = names;
           } else {
             fileNames = await withTimeout(
@@ -1698,6 +1706,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
             );
           }
           consecutivePollFailures = 0;
+          // Fork: a good listing restarts the watchdog's clock, so the time a wait
+          // took never comes off the request it returned, nor off one that a plain
+          // listing finds after `expectRequest()` ended the wait.
+          lastSuccessfulIterationAt = Date.now();
         } catch (error) {
           if (stopping) {
             break;
