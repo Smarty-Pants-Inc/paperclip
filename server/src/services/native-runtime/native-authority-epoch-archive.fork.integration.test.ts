@@ -6,7 +6,8 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { link, mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "vitest";
-import { agents, companies, heartbeatRunEvents } from "@paperclipai/db";
+import { agents, companies, heartbeatRunEvents, nativeRunnerCheckpoints } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
@@ -15,7 +16,7 @@ import { inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { archiveRemoteRunnerAuthorityState, REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT } from "./native-session-executor.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
-import { registerNativeRunnerCheckpoint, loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { encryptNativeRunnerCheckpointParts, registerNativeRunnerCheckpoint, loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 const digest = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
@@ -105,7 +106,7 @@ describeEmbeddedPostgres("Pi authority rotation with a retained Runner", () => {
 
   realProcessIt.each(["timeout", "second loss", "linked before interruption", "lost move reply", "foreign destination",
     "foreign live", "wrong lease", "accepted turn", "lost pointer", "same run mismatch",
-    "replaced during verification", "other company accepted"] as const)(
+    "replaced during verification", "other company accepted", "fourth pending drain"] as const)(
     "rotates from the last published authority only for the proven failed start: %s", async fault => {
     rotations.length = 0;
     afterMove = undefined;
@@ -133,6 +134,24 @@ describeEmbeddedPostgres("Pi authority rotation with a retained Runner", () => {
     expect(identity?.runId).toBe(b.id);
     const bEpoch = epoch(box, digest(JSON.stringify(identity)).slice(0, 24));
     expect(await restoreNativeRunnerCheckpoint(t.db, { ...binding, runId: a.id }, controller, a.nativeSessionId!)).toBeTruthy();
+    if (fault === "fourth pending drain") {
+      // B's controller recorded another drain, but the suspended Runner never received it.
+      const drain = { ...JSON.parse(journal!.records.get("command:2")!), controllerSeq: 4,
+        commandId: "pending-drain", status: "pending", result: null };
+      const cursor = { ...JSON.parse(journal!.records.get("cursor")!), commandCount: 4 };
+      const parts = await encryptNativeRunnerCheckpointParts(binding, new Map([
+        ["command:4", JSON.stringify(drain)], ["cursor", JSON.stringify(cursor)],
+      ]));
+      await t.db.transaction(async tx => {
+        await tx.insert(nativeRunnerCheckpoints).values(parts.find(p => p.part === "command:4")!);
+        await tx.update(nativeRunnerCheckpoints).set({ material: parts.find(p => p.part === "cursor")!.material })
+          .where(and(eq(nativeRunnerCheckpoints.companyId, binding.companyId), eq(nativeRunnerCheckpoints.issueId, binding.issueId),
+            eq(nativeRunnerCheckpoints.runId, binding.runId), eq(nativeRunnerCheckpoints.part, "cursor")));
+      });
+      const saved = await loadNativeRunnerCheckpoint(t.db, binding);
+      expect(JSON.parse(saved!.records.get("command:4")!)).toMatchObject({ type: "runner.drain", status: "pending" });
+      expect(saved!.workCommandIds).toEqual(journal!.workCommandIds);
+    }
     if (fault === "linked before interruption" || fault === "foreign destination") {
       await mkdir(bEpoch, { mode: 0o700 });
       if (fault === "linked before interruption") await link(livePath, state(bEpoch));
@@ -177,7 +196,7 @@ describeEmbeddedPostgres("Pi authority rotation with a retained Runner", () => {
       return;
     }
     if (fault === "foreign destination" || fault === "foreign live" || fault === "wrong lease" || fault === "accepted turn" ||
-        fault === "same run mismatch" || fault === "replaced during verification") {
+        fault === "same run mismatch" || fault === "replaced during verification" || fault === "fourth pending drain") {
       if (replaceDuringVerification) {
         expect(existsSync(livePath + ".incoming")).toBe(false);
         expect(digest(readFileSync(livePath))).toBe(digest(incoming));
