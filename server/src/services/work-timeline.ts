@@ -11,6 +11,7 @@ import {
   issues,
   issueThreadInteractions,
 } from "@paperclipai/db";
+import { isCanonicalUuid } from "../database-id-filter.js";
 import { executionIssueCondition } from "./issue-visibility.js";
 import {
   activeTimelineUser,
@@ -345,7 +346,7 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
         ? db
           .select({ id: agents.id, name: agents.name, icon: agents.icon, appearance: agents.appearance })
           .from(agents)
-          .where(and(eq(agents.companyId, companyId), inArray(agents.id, maybeUuidList(agentIds))))
+          .where(and(eq(agents.companyId, companyId), inArray(agents.id, maybeUuidList(agentIds).filter(isCanonicalUuid)))) // Fork: as for tasks
         : [],
       userIds.length > 0
         ? db
@@ -385,7 +386,8 @@ export function workTimelineService(db: Db, options?: { maxSourceRows?: number }
       const runCandidateIds = overlappingRuns.truncated
         ? await loadDistinctRunCandidateIssueIds(db, input.companyId, from, to, maxSourceRows)
         : extractRunCandidateIssueIds(overlappingRuns.rows, maxSourceRows);
-      candidateIssueIds = maybeUuidList([...nonRunIds, ...runCandidateIds]);
+      // Fork: an activity row keeps the id its caller used, which can be a task's number; one such id fails the read of all.
+      candidateIssueIds = maybeUuidList([...nonRunIds, ...runCandidateIds]).filter(isCanonicalUuid);
     }
 
     const loadedIssues = await loadIssues(input, candidateIssueIds);
