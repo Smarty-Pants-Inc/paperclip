@@ -41,10 +41,10 @@ export interface EffectiveRunConfigFingerprintInput {
   secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
   // Fork: EL-76 (a rotated or added env secret keeps a kept Pi conversation). Off by default, so the primary fingerprint
   // is byte-identical to upstream's for the same inputs; only the second, saved-beside fingerprint sets it.
-  // Fork: EL-76: the second, Pi-only value keeps each secret binding's identity and drops only its version.
+  // Fork: EL-76: the second, Pi-only value keeps each secret binding's identity and drops only its resolved version.
   /** Also produce the secret-version-independent value. */
   secretIndependent?: boolean;
-  /** When set, only these saved binding identities contribute to the secret-independent fingerprint (new bindings stay ignored). */
+  /** The saved binding identities. When set, a secret-backed environment key that none of them names is an addition and is left out; every other binding counts. */
   secretIndependentAllowedBindings?: readonly string[];
 }
 
@@ -115,10 +115,12 @@ type SecretBindingTarget = {
   targetType?: string;
   targetId?: string;
   configPath?: string;
+  fingerprint?: string;
 };
 
 type NormalizedSecretVersionMetadata = EffectiveRunConfigSecretVersionMetadata & {
   binding?: SecretBindingTarget;
+  versionSelector?: number | string;
 };
 
 type SecretManifestIndex = {
@@ -174,8 +176,13 @@ function normalizeSecretManifestEntry(
     const targetType = readString(rawBinding.targetType); if (targetType !== null) binding.targetType = targetType;
     const targetId = readString(rawBinding.targetId); if (targetId !== null) binding.targetId = targetId;
     const configPath = readString(rawBinding.configPath); if (configPath !== null) binding.configPath = configPath;
+    // Fork: EL-76: the semantic binding fingerprint is part of the identity, so any edit of the binding itself counts.
+    const fingerprint = readString(rawBinding.fingerprint); if (fingerprint !== null) binding.fingerprint = fingerprint;
     if (Object.keys(binding).length > 0) normalized.binding = binding;
   }
+  // Fork: EL-76: "latest" and an explicit pin are different bindings, even of one secret.
+  const versionSelector = dispatchRevision ? readVersion(dispatchRevision.versionSelector) : null;
+  if (versionSelector !== null) normalized.versionSelector = versionSelector;
   return normalized;
 }
 
@@ -210,17 +217,19 @@ function canonicalSecretMetadata(
 }
 
 // Fork: EL-76: the second (Pi-only) fingerprint keeps each secret binding's
-// identity and drops only its version, so a rotation or a new binding keeps the
-// conversation while a removed or rebound binding still resets it.
+// identity and drops only its resolved version, so a rotation under "latest" or a new
+// environment key keeps the conversation while a removed, rebound or repinned binding
+// still resets it. An entry that does not say how its version was selected keeps the version.
 function canonicalSecretIdentityMetadata(
   metadata: NormalizedSecretVersionMetadata,
-  envKey: string | null,
 ): EffectiveRunConfigCanonicalValue {
+  if (metadata.versionSelector === undefined) return canonicalSecretMetadata(metadata);
   return omitNullish({
     type: "secret_ref",
     configPath: metadata.configPath || undefined,
-    envKey: envKey ?? metadata.envKey ?? undefined,
+    envKey: metadata.envKey ?? undefined,
     secretId: metadata.secretId,
+    versionSelector: metadata.versionSelector,
     binding: metadata.binding ? omitNullish({ ...metadata.binding }) : undefined,
     provider: metadata.provider ?? undefined,
     outcome: metadata.outcome ?? undefined,
@@ -241,6 +250,75 @@ function canonicalSecretRefIdentity(
 
 function secretIdentityToken(identity: EffectiveRunConfigCanonicalValue) {
   return `sha256:${createHash("sha256").update(stableStringify(identity)).digest("hex")}`;
+}
+
+// Fork: EL-76: one identity for each manifest entry. The two maps of SecretManifestIndex hold one entry per key, so a key
+// that the agent and its project both bind would lose one of them.
+type ScopedSecretIdentity = { envKey: string | null; token: string };
+
+type SecondFingerprintContext = {
+  identities: readonly ScopedSecretIdentity[];
+  /** Environment keys that no saved identity names in any scope; empty unless a saved session's identities are replayed. */
+  addedEnvironmentKeys: ReadonlySet<string>;
+};
+
+function scopedSecretIdentities(
+  manifest: readonly EffectiveRunConfigSecretManifestEntry[] | undefined,
+): ScopedSecretIdentity[] {
+  return (manifest ?? []).flatMap((entry) => {
+    const metadata = normalizeSecretManifestEntry(entry);
+    if (!metadata) return [];
+    const envKey = metadata.envKey ?? (metadata.configPath.startsWith("env.") ? metadata.configPath.slice("env.".length) : null);
+    return [{ envKey, token: secretIdentityToken(canonicalSecretIdentityMetadata(metadata)) }];
+  });
+}
+
+function createSecondFingerprintContext(input: {
+  secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
+  secretIndependentAllowedBindings?: readonly string[];
+}): SecondFingerprintContext {
+  const identities = scopedSecretIdentities(input.secretManifest);
+  if (!input.secretIndependentAllowedBindings) return { identities, addedEnvironmentKeys: new Set() };
+  const saved = new Set(input.secretIndependentAllowedBindings);
+  const savedKeys = new Set(identities.filter(({ token }) => saved.has(token)).map(({ envKey }) => envKey));
+  return { identities, addedEnvironmentKeys: new Set(identities.flatMap(({ envKey }) =>
+    envKey !== null && !savedKeys.has(envKey) ? [envKey] : [])) };
+}
+
+function sortedIdentityTokens(identities: readonly ScopedSecretIdentity[]): string[] {
+  return [...new Set(identities.map(({ token }) => token))].sort();
+}
+
+// Fork: EL-76: the records of a session that become the Runner's process environment. The first is merged and resolved: it
+// holds secret values, which are never hashed. The others hold each scope's own configuration.
+const RESOLVED_ENVIRONMENT_PATH = "adapterConfig.env";
+const RUNNER_ENVIRONMENT_PATHS = [
+  RESOLVED_ENVIRONMENT_PATH,
+  "issueOverrides.adapterConfig.env",
+  "envBindings.environment.env",
+  "envBindings.project.env",
+  "envBindings.routine.env",
+];
+
+// Fork: EL-76: a new Runner reads its environment at its start, so a key added there keeps the saved conversation. Only that
+// is left out: a key some scope already bound, and a secret reference anywhere else, always count.
+function canonicalizeSecondEnvBinding(
+  key: string,
+  rawBinding: unknown,
+  path: string,
+  second: SecondFingerprintContext,
+): EffectiveRunConfigCanonicalValue | typeof OMIT {
+  const identities = path === RESOLVED_ENVIRONMENT_PATH
+    ? sortedIdentityTokens(second.identities.filter(({ envKey }) => envKey === key)) : [];
+  const reference = isSecretRefBinding(rawBinding) || (isPlainObject(rawBinding) && rawBinding.type === "user_secret_ref");
+  if ((identities.length > 0 || reference) && second.addedEnvironmentKeys.has(key) && RUNNER_ENVIRONMENT_PATHS.includes(path)) return OMIT;
+  if (identities.length > 0) return { type: "secret_env", identities };
+  if (isSecretRefBinding(rawBinding)) return canonicalSecretRefIdentity(rawBinding, `${path}.${key}`);
+  return omitNullish({
+    type: "plain_env",
+    present: rawBinding !== undefined && rawBinding !== null,
+    valueHash: hashPlainEnvValue(rawBinding),
+  });
 }
 
 function isSecretRefBinding(value: unknown): value is Record<string, unknown> {
@@ -339,29 +417,19 @@ function canonicalizeEnvRecord(
   const canonicalEnv: Record<string, EffectiveRunConfigCanonicalValue> = {};
   for (const key of Object.keys(envValue).sort()) {
     if (GENERATED_RUNTIME_ENVIRONMENT_KEYS.has(key)) continue;
-    const rawBinding = envValue[key];
+    // Fork: EL-76: the second fingerprint reads each scope's own binding; the primary one below is unchanged.
+    if (context.second) {
+      const binding = canonicalizeSecondEnvBinding(key, envValue[key], context.path.join("."), context.second);
+      if (binding !== OMIT) canonicalEnv[key] = binding;
+      continue;
+    }
     const manifestEntry = context.secrets.byConfigPath.get(`env.${key}`) ?? context.secrets.byEnvKey.get(key);
     if (manifestEntry) {
-      if (context.secretIndependent) {
-        const identity = canonicalSecretIdentityMetadata(manifestEntry, key);
-        const token = secretIdentityToken(identity);
-        context.secretIdentityTokens?.add(token);
-        if (context.secretIdentityAllowed && !context.secretIdentityAllowed.has(token)) continue;
-        canonicalEnv[key] = identity;
-        continue;
-      }
       canonicalEnv[key] = canonicalSecretMetadata(manifestEntry);
       continue;
     }
+    const rawBinding = envValue[key];
     if (isSecretRefBinding(rawBinding)) {
-      if (context.secretIndependent) {
-        const identity = canonicalSecretRefIdentity(rawBinding, `env.${key}`);
-        const token = secretIdentityToken(identity);
-        context.secretIdentityTokens?.add(token);
-        if (context.secretIdentityAllowed && !context.secretIdentityAllowed.has(token)) continue;
-        canonicalEnv[key] = identity;
-        continue;
-      }
       canonicalEnv[key] = canonicalSecretRefBinding(rawBinding, `env.${key}`);
       continue;
     }
@@ -378,9 +446,8 @@ type CanonicalizeContext = {
   category: EffectiveRunConfigFingerprintCategory;
   path: string[];
   secrets: SecretManifestIndex;
-  secretIndependent?: boolean;
-  secretIdentityAllowed?: ReadonlySet<string>;
-  secretIdentityTokens?: Set<string>;
+  // Fork: EL-76: present only while the second (Pi-only) fingerprint is computed.
+  second?: SecondFingerprintContext;
 };
 
 function canonicalizeValue(
@@ -396,30 +463,27 @@ function canonicalizeValue(
     });
   }
   if (isSecretRefBinding(value)) {
-    if (context.secretIndependent) {
-      const configPath = context.path.join(".");
-      const manifestEntry = context.secrets.byConfigPath.get(configPath);
-      const identity = manifestEntry
-        ? canonicalSecretIdentityMetadata(manifestEntry, null)
-        : canonicalSecretRefIdentity(value, configPath);
-      const token = secretIdentityToken(identity);
-      context.secretIdentityTokens?.add(token);
-      if (context.secretIdentityAllowed && !context.secretIdentityAllowed.has(token)) return OMIT;
-      return identity;
-    }
+    // Fork: EL-76: a reference outside the environment, such as an API-only access grant, is never left out as an addition.
+    if (context.second) return canonicalSecretRefIdentity(value, context.path.join("."));
     return canonicalSecretRefBinding(value, context.path.join("."));
   }
   if (isPlainObject(value)) {
     const canonicalObject: Record<string, EffectiveRunConfigCanonicalValue> = {};
     for (const key of Object.keys(value).sort()) {
-      if (context.secretIndependent && key === "secrets" && context.path.length === 0) continue;
+      // Fork: EL-76: this category holds resolved versions; the second fingerprint compares the set of scoped identities instead.
+      if (context.second && key === "secrets" && context.path.length === 0) {
+        const { identities, addedEnvironmentKeys } = context.second;
+        canonicalObject[key] = sortedIdentityTokens(identities.filter(({ envKey }) => envKey === null || !addedEnvironmentKeys.has(envKey)));
+        continue;
+      }
       if (key === "env") {
         const env = canonicalizeEnvRecord(value[key], { ...context, path: [...context.path, key] });
         if (env !== OMIT) canonicalObject[key] = env;
         continue;
       }
       if (shouldOmitObjectKey(context.category, key)) continue;
-      if (SENSITIVE_CONFIG_KEY_RE.test(key)) {
+      // Fork: EL-76: a reference holds no secret, so the second fingerprint compares it even under a sensitive name (access.REPORTING_TOKEN).
+      if (SENSITIVE_CONFIG_KEY_RE.test(key) && !(context.second && isSecretRefBinding(value[key]))) {
         canonicalObject[key] = REDACTED_VALUE;
         continue;
       }
@@ -451,26 +515,17 @@ export function canonicalizeEffectiveRunConfigCategory(input: {
     category: input.category,
     path: [],
     secrets: buildSecretManifestIndex(input.secretManifest),
-    secretIndependent: input.secretIndependent,
-    secretIdentityAllowed: input.secretIndependentAllowedBindings
-      ? new Set(input.secretIndependentAllowedBindings) : undefined,
+    // Fork: EL-76: only the second fingerprint sets this.
+    second: input.secretIndependent ? createSecondFingerprintContext(input) : undefined,
   });
   return canonical === OMIT ? {} : canonical;
 }
 
-export function collectSecretBindingIdentityTokens(input: {
-  session?: unknown;
-  secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
-}): string[] {
-  const tokens = new Set<string>();
-  canonicalizeValue(input.session ?? {}, {
-    category: "session",
-    path: [],
-    secrets: buildSecretManifestIndex(input.secretManifest),
-    secretIndependent: true,
-    secretIdentityTokens: tokens,
-  });
-  return [...tokens].sort();
+// Fork: EL-76: the identities a session saves beside its second fingerprint, every scope's included.
+export function collectSecretBindingIdentityTokens(
+  secretManifest: readonly EffectiveRunConfigSecretManifestEntry[] | undefined,
+): string[] {
+  return sortedIdentityTokens(scopedSecretIdentities(secretManifest));
 }
 
 function createCategoryFingerprint(input: {

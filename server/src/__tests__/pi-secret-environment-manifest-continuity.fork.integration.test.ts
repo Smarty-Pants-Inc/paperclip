@@ -248,6 +248,17 @@ describePostgres("a saved session and changes to a secret-bound environment mani
     expect.soft(removed.session.taskResumeSessionId, `reset=${removed.session.resetTaskSession}; reason=${removed.session.sessionResetReason}`).toBeNull();
   }, 90_000);
 
+  it("a Pi session keeps its saved thread when one secret of a key two scopes bind rotates under latest", async () => {
+    const f = await seed("pi");
+    await bindProjectKey(f);
+    await unchangedBaseline(f);
+    await secretService(db).rotate(f.secretId, { value: randomUUID(), preserveAiSessionEpoch: true });
+    const rotated = await prepareRun(f);
+    report("pi-overlap-rotate", rotated);
+    expect.soft(rotated.session.resetTaskSession, `reset=${rotated.session.resetTaskSession}; reason=${rotated.session.sessionResetReason}`).toBe(false);
+    expect.soft(rotated.session.taskResumeSessionId, `reset=${rotated.session.resetTaskSession}; reason=${rotated.session.sessionResetReason}`).toBe(f.sessionId);
+  }, 90_000);
+
   it("a Pi session resets when a binding moves from latest to an EARLIER explicit version", async () => {
     const f = await seed("pi");
     await secretService(db).rotate(f.secretId, { value: randomUUID(), preserveAiSessionEpoch: true });

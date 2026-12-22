@@ -3105,7 +3105,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   });
   const secretIndependentBindingTokens =
     input.adapterType === "paperclip_runner" && effectiveAdapterConfig.provider === "pi_rpc"
-      ? collectSecretBindingIdentityTokens({ session: categoryValues, secretManifest })
+      ? collectSecretBindingIdentityTokens(secretManifest) // Fork: EL-76: every scope's identity, not one per environment key.
       : undefined;
   const secretIndependentFingerprint =
     secretIndependentBindingTokens
