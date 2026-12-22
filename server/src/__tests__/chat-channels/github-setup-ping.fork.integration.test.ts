@@ -1,0 +1,173 @@
+import { createHmac, generateKeyPairSync, randomInt, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { setInterval } from "node:timers/promises";
+import { chatEndpoints } from "@paperclipai/db";
+import { eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { expect, it, onTestFinished } from "vitest";
+import { chatWebhookBodyParser } from "../../middleware/chat-webhook-body.js";
+import { chatWebhookRoutes } from "../../routes/chat-channels.js";
+import { chatChannelService } from "../../services/chat-channels.js";
+import { heartbeatService } from "../../services/heartbeat.js";
+import { createChatChannelHarness } from "./harness.js";
+import { boardActor, describeEmbeddedPostgres, routesApp } from "./providers.js";
+
+type Scenario = "late ping" | "failed list" | "refused redelivery";
+
+describeEmbeddedPostgres("GitHub App setup ping", () => {
+  const h = createChatChannelHarness();
+
+  async function register(scenario: Scenario) {
+    const { companyId, assignedAgentId } = await h.seedCompany();
+    const id = randomInt(1, 1_000_000_000);
+    const owner = { id: 123, login: "example", type: "User" };
+    const app = {
+      id, owner, slug: `review-${id}`, name: "Review",
+      permissions: { issues: "write", metadata: "read", pull_requests: "write" },
+      events: ["issue_comment", "pull_request_review_comment"],
+    };
+    const secret = randomUUID();
+    const guid = randomUUID();
+    const delivery = {
+      id: 42, guid, event: "ping", action: null, installation_id: null, repository_id: null,
+      delivered_at: new Date().toISOString(), duration: 0.1, redelivery: false,
+      status: "Invalid HTTP Response: 401", status_code: 401,
+    };
+    const calls: string[] = [];
+    const attempts: number[] = [];
+    let installed = false;
+    let listedAt = 0;
+    let accepted = false;
+    const github = createServer((req, res) => {
+      const call = `${req.method} ${req.url}`;
+      calls.push(call);
+      function reply(status: number, body: unknown) {
+        res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+      }
+      switch (call) {
+        case "POST /app-manifests/registration/conversions":
+          return reply(201, {
+            ...app, webhook_secret: secret, client_id: randomUUID(), client_secret: randomUUID(),
+            pem: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs1", format: "pem" }),
+          });
+        case "GET /app":
+          return reply(200, app);
+        case "GET /app/installations?per_page=100":
+          return reply(200, installed ? [{ id: 7, account: owner, permissions: app.permissions, suspended_at: null }] : []);
+        case "POST /app/installations/7/access_tokens":
+          return reply(201, { token: randomUUID() });
+        case "GET /installation/repositories?per_page=100&page=1":
+          return reply(200, { repositories: [{ id: 17, owner, full_name: "example/project" }] });
+        case "GET /app/hook/deliveries?per_page=100":
+          if (!listedAt) {
+            listedAt = Date.now();
+            if (scenario === "failed list") return reply(503, {});
+          }
+          return reply(200, scenario === "late ping" && Date.now() - listedAt < 3_000 ? [] : [delivery]);
+        case "POST /app/hook/deliveries/42/attempts":
+          attempts.push(Date.now());
+          if (scenario === "refused redelivery" && attempts.length === 1) return reply(422, {});
+          accepted = true;
+          return reply(202, {});
+        default:
+          return reply(404, {});
+      }
+    });
+    github.listen(0, "127.0.0.1");
+    await once(github, "listening");
+    onTestFinished(() => github[Symbol.asyncDispose]());
+    const address = github.address();
+    if (!address || typeof address === "string") throw new Error("No provider port");
+    const { port } = address;
+    function openTab() {
+      const service = chatChannelService(h.db, {
+        heartbeat: heartbeatService(h.db),
+        publicBaseUrl: "https://paperclip.example",
+        fetch: (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          if (url.origin !== "https://api.github.com") throw new Error("Unexpected provider");
+          return fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, init);
+        },
+      });
+      h.fixtureServices.add(service);
+      return { service, api: request(routesApp(h.db, companyId, service)) };
+    }
+    const { service, api } = openTab();
+    const endpoint = await service.create(companyId, { provider: "github", assignedAgentId }, "owner-user");
+    const path = `/api/chat-endpoints/${endpoint.id}`;
+    const { body: { registration } } = await api.post(`${path}/github/registration`)
+      .send({ name: "Review", ownerType: "personal" }).expect(200);
+    const state = new URL(registration.registrationUrl).searchParams.get("state")!;
+    const webhook = new URL(registration.manifest.hook_attributes.url).pathname;
+    const ingress = express().use("/api/chat-webhooks", chatWebhookBodyParser).use(chatWebhookRoutes(service));
+    const payload = JSON.stringify({ zen: "Keep it logically awesome." });
+    function ping(signed: boolean) {
+      const post = request(ingress).post(webhook).type("json").set("x-github-event", "ping").set("x-github-delivery", guid);
+      if (signed) post.set("x-hub-signature-256", "sha256=" + createHmac("sha256", secret).update(payload).digest("hex"));
+      return post.send(payload);
+    }
+    await ping(true).expect(401);
+    const redirect = await service.githubWizard.directCallback(state, "registration", boardActor(companyId));
+    expect(redirect).toContain(`/apps/${app.slug}/installations/new`);
+    expect(listedAt).toBeGreaterThan(0);
+    expect(accepted).toBe(false);
+    installed = true;
+    await ping(false).expect(401);
+    const advance = (tab = api, status = 200) => tab.post(`${path}/github/setup`).expect(status);
+    const read = async () => (await api.get(path).expect(200)).body.setup.webhookVerifiedAt;
+    expect(await read()).toBeFalsy();
+    return { endpoint, calls, attempts, ping, read, advance, openTab, accepted: () => accepted };
+  }
+
+  it.each(["late ping", "failed list", "refused redelivery"] as const)(
+    "verifies only the signed replay after a %s, even with two tabs",
+    async (scenario) => {
+      const flow = await register(scenario);
+      const second = flow.openTab();
+      // Let the first tab import repositories before racing independent wizard instances.
+      expect((await flow.advance()).body.state).toBe("verify");
+      let polls = 0;
+      for await (const _ of setInterval(5_000)) {
+        const tabs = await Promise.all([flow.advance(), flow.advance(second.api)]);
+        for (const tab of tabs) expect(tab.body.state).toBe("verify");
+        if (flow.accepted() || ++polls === 4) break;
+      }
+      expect(await flow.read()).toBeFalsy(); // A 202 is not proof of delivery.
+      if (flow.accepted()) await flow.ping(true).expect(200);
+      expect(await flow.read()).toEqual(expect.any(String));
+      expect(flow.attempts).toHaveLength(scenario === "refused redelivery" ? 2 : 1);
+      if (flow.attempts.length === 2) expect(flow.attempts[1]! - flow.attempts[0]!).toBeGreaterThanOrEqual(9_500);
+    },
+    60_000,
+  );
+
+  it("does not contact GitHub for Cloud, active, paused, archived or verified setups", async () => {
+    const flow = await register("late ping");
+    expect((await flow.advance()).body.state).toBe("verify");
+    const { id } = flow.endpoint;
+    const [saved] = await h.readChatEndpointsById(id);
+    const setup = saved.setup;
+    const update = (status: typeof saved.status, cloud = false) =>
+      h.db.update(chatEndpoints).set({
+        status,
+        setup: cloud ? { ...setup, github: { ...setup.github!, cloudRegistrationId: randomUUID() } } : setup,
+      }).where(eq(chatEndpoints.id, id));
+    flow.calls.length = 0;
+    await update("verifying", true);
+    expect((await flow.advance()).body.state).toBe("verify");
+    await update("active");
+    await flow.advance();
+    await update("paused");
+    expect((await flow.advance()).body.state).toBe("recovery");
+    await update("archived");
+    await flow.advance(undefined, 404);
+    await update("verifying");
+    await flow.ping(true).expect(200);
+    await h.db.update(chatEndpoints).set({ setup: sql`jsonb_set(${chatEndpoints.setup}, '{step}', '"test"')` })
+      .where(eq(chatEndpoints.id, id));
+    expect((await flow.advance()).body.state).toBe("identity");
+    expect(flow.calls).toEqual([]);
+  });
+});
