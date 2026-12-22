@@ -85,6 +85,7 @@ import { isSecretProviderClientError } from "../../secrets/types.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
+import { recordedUserStopRequestSql } from "../acknowledged-native-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
@@ -98,7 +99,7 @@ import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execut
 import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, not, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -243,6 +244,8 @@ export interface FailHeartbeatRunInput extends RunCompletionInput {
   predecessorRetirementFallback?: PredecessorRetirementFallback | null;
   /** Settle the possible native Retry renewal after this executor's lease cleanup. */
   deferRetirementRetry?: (finish: (cleanupSettled: boolean) => Promise<void>) => void;
+  /** The run was still preparing: a person's Stop recorded on it decides its end, so no failure is written over it. */
+  yieldToRecordedUserStop?: boolean;
 }
 
 export interface FailHeartbeatRunSetupInput {
@@ -258,6 +261,8 @@ export interface FailHeartbeatRunSetupInput {
   readFailureReportSecrets: () => string[];
   /** Fail only while no controller holds an unexpired native claim: a run another controller took over is left to it. */
   onlyWhileNativeLeaseLapsed?: true;
+  /** See FailHeartbeatRunInput.yieldToRecordedUserStop. */
+  yieldToRecordedUserStop?: boolean;
 }
 
 /**
@@ -2150,9 +2155,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       secretValues: readFailureReportSecrets(),
       ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}),
     };
-    const failedRunWriteOptions = writeCondition || deferFailedStatusBroadcast
+    // Checked in the write itself: a Stop records its request before it ends the run, and may do so at any moment.
+    const stopCondition = input.yieldToRecordedUserStop && failureOutcome === "failed" ? not(recordedUserStopRequestSql()) : undefined;
+    const failedRunWriteCondition = and(writeCondition, stopCondition);
+    const failedRunWriteOptions = failedRunWriteCondition || deferFailedStatusBroadcast
       ? {
-          ...(writeCondition ? { writeCondition } : {}),
+          ...(failedRunWriteCondition ? { writeCondition: failedRunWriteCondition } : {}),
           ...(deferFailedStatusBroadcast ? { deferLiveStatusBroadcast: true as const } : {}),
         }
       : undefined;
@@ -2782,6 +2790,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
     }, { setupFailure: true, deferLiveStatusBroadcast: true,
+      ...(input.yieldToRecordedUserStop ? { writeCondition: not(recordedUserStopRequestSql()) } : {}),
       ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }).catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;

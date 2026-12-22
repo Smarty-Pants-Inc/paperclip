@@ -9,6 +9,7 @@ import { CONFIGURATION_SUPERSEDED_EVENT, parkConfigurationSupersession, requeueC
 import { settlePreDispatchStopRecovery } from "./heartbeat/pre-dispatch-stop-settlement.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { isGovernancePauseStop } from "./governance-pause-stop.js";
+import { hasRecordedUserStopRequest } from "./acknowledged-native-stop.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
@@ -2527,6 +2528,19 @@ export function heartbeatService(
       }
       return !nativeOwnershipHeld;
     };
+    const stillPreparing = () => !legacyAdapterEntered && !nativeDispatchStarted && !dispatchGateEntered;
+    // A person's Stop records its request first and ends the run a moment later. When preparation fails in between,
+    // the failure is not written (yieldToRecordedUserStop) and the Stop is settled here. A failure in its place would
+    // lose the Stop, and recovery would continue the work the person stopped.
+    const settleRecordedUserStop = async () => {
+      const stopped = stillPreparing() ? await getRun(run.id).catch(() => null) : null;
+      if (stopped?.status !== "running" || !hasRecordedUserStopRequest(stopped)) return;
+      await cancelRunInternal(run.id, "Cancelled by a user", {
+        nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() },
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: stopped.resultJson?.cancelledByUserId },
+      }).catch(error => logger.warn({ err: error, runId: run.id },
+        "a Stop recorded during a failed preparation is left to its own request and recovery"));
+    };
     let resumeHandedBack = false, awaitingPredecessorRetirement = false;
     const handBackFailedResumeClaim = async (failureError: unknown, claim: { leaseOwner: string; attempt: number }) => {
       const failure = describeReattachPreparationFailure(failureError,
@@ -5007,7 +5021,9 @@ export function heartbeatService(
           nativeResumeClaim: runOptions.nativeResumeClaim,
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
           deferRetirementRetry: finish => { retirementRetry.finish = finish; },
+          yieldToRecordedUserStop: stillPreparing(),
         });
+        await settleRecordedUserStop();
         // The failed run's workspace could not be proven unchanged: keep it as today.
         if (failed?.preserveFailedWorkspace) await preserveNativeWorkspaceOnFailure();
       }
@@ -5149,7 +5165,9 @@ export function heartbeatService(
               providerDispatchStarted: legacyAdapterEntered || nativeDispatchStarted,
               nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
               identityRedactor, readFailureReportSecrets,
+              yieldToRecordedUserStop: stillPreparing(),
             });
+            await settleRecordedUserStop();
             legacyPreparationFailedBeforeDispatch = !legacyAdapterEntered && !nativeDispatchStarted;
           } else {
             logger.warn({ runId: run.id, err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr),
