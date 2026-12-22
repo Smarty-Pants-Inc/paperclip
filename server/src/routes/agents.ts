@@ -179,7 +179,7 @@ import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
-import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, isProfileLockedBoardKey } from "./authz.js";
+import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -7144,7 +7144,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   });
 
   function assertBoardKeyCanManageAgentKeys(req: Request) {
-    if (isProfileLockedBoardKey(req) || (req.actor.source === "board_key" && req.actor.keyScopes)) {
+    if (req.actor.source === "board_key" && (req.actor.keyLockedProfile || req.actor.keyScopes)) {
       throw forbidden("Scoped or profile-locked board API keys cannot manage agent API keys", {
         code: "scope_denied",
       });
