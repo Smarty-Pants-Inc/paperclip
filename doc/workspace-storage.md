@@ -525,11 +525,23 @@ A compressed file that fails these checks gives
 `remote_workspace_archive_file_size_exceeded` or
 `remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
 archive of an unknown format is `remote_workspace_archive_invalid_header`. The
-limits of Files and the time budget of a restore count the expanded size. On the
-server's own disk, restore checks free space once before expanding a compressed
-archive. If the listed file sizes would leave less than 256 MiB free, it refuses
-the restore (`remote_workspace_archive_no_room_to_expand`). It does not reserve
-space: other writers, directories and block rounding can use that margin.
+limits of Files and the time budget of a restore count the expanded size.
+
+Two limits bound what a compressed archive can put on the server's disk:
+
+- **At the upload.** The server stores no compressed archive whose expanded
+  size, the size the same save has in the first format, is above 32 GiB. It
+  refuses the save before anything is encrypted or sent
+  (`remote_workspace_snapshot_expanded_too_large`), and the workspace's last save
+  stays. The upload reads the total that the archive records; a restore checks
+  that total against the list. The first format has no such limit.
+- **At a restore.** On the server's own disk, restore checks free space once
+  before expanding a compressed archive. If the listed file sizes would leave
+  less than 5% of the disk's whole size free, or less than 256 MiB if that is
+  more, it refuses the restore (`remote_workspace_archive_no_room_to_expand`).
+  So a disk with less than that free restores no compressed save. It does not
+  reserve space: other writers, directories and block rounding can use that
+  margin. A restore in a sandbox does not check.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.

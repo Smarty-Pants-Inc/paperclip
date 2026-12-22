@@ -958,11 +958,11 @@ export async function workspaceArchive(input: {
     if (!Number.isSafeInteger(bodySize) || !Number.isSafeInteger(archiveSize) || (await archive.stat()).size !== archiveSize) fail("size_mismatch");
     const parent = await fs.realpath(path.dirname(input.targetDir!));
     const existing = await fs.lstat(input.targetDir!).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
-    // A compressed archive can hold far more than its own size. On the server's disk (a consuming restore runs
-    // in the sandbox, on the workspace's own) it must leave this much room, or nothing is written.
+    // A compressed archive can hold far more than its own size. On the server's disk (a consuming restore runs in
+    // the sandbox) it must leave 5% of the disk free, 256 MiB at least, or nothing is written.
     if (compressed && input.consumeArchive !== true) {
       const disk = await fs.statfs(parent);
-      if (bodySize > disk.bavail * disk.bsize - 256 * 1024 * 1024) fail("no_room_to_expand");
+      if (bodySize > disk.bavail * disk.bsize - Math.max(2 ** 28, disk.blocks * disk.bsize / 20)) fail("no_room_to_expand");
     }
     if (existing && (!existing.isDirectory() || existing.isSymbolicLink() || (await fs.readdir(input.targetDir!)).length)) fail("target_not_empty");
     check();
