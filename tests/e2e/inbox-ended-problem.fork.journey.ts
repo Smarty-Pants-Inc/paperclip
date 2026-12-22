@@ -31,6 +31,10 @@ for (const width of [1280, 393]) test(`a problem that ends by itself keeps its p
     };
     requestAnimationFrame(look);
   }, titles[1]!);
+  // The person has just clicked it when it ends. No key may act on another card after that.
+  await card(titles[1]!).locator("h2").click({ position: { x: 2, y: 2 } });
+  const selected = page.locator('[data-keyboard-selected="true"]');
+  await expect(selected).toHaveCount(1);
   await json(await request.patch(`/api/issues/${tasks[1]!.id}`, { data: { status: "todo" } }));
   const ended = card(titles[1]!);
   await expect(ended).toContainText("No longer stuck. Nothing for you to do.", { timeout: 30_000 });
@@ -42,6 +46,18 @@ for (const width of [1280, 393]) test(`a problem that ends by itself keeps its p
   await expect(page.locator("[data-needs-you-summary]")).toHaveText("2 problems");
   expect(Math.abs((await card(titles[0]!).boundingBox())!.y - below!.y)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: info.outputPath("ended.png"), fullPage: true });
+
+  // "y" archives the selected card. A card that ended while selected, or is clicked after that, hands the key to no other.
+  const archives: string[] = [];
+  page.on("request", sent => { if (sent.method() !== "GET" && /attention/.test(sent.url())) archives.push(`${sent.method()} ${new URL(sent.url()).pathname}`); });
+  await expect(selected).toHaveCount(0);
+  await page.keyboard.press("y");
+  await ended.locator("h2").click({ position: { x: 2, y: 2 } });
+  await expect(selected).toHaveCount(0);
+  await page.keyboard.press("y");
+  await page.waitForTimeout(1_000);
+  expect(archives, "what the key archived").toEqual([]);
+  for (const title of [titles[0]!, titles[2]!]) await expect(card(title)).toBeVisible();
 
   // Stuck again: the live card is back in its place, once.
   await json(await request.patch(`/api/issues/${tasks[1]!.id}`, { data: { status: "blocked", unblockDescriptor: { owner: "board", action: "Choose who does it." } } }));
@@ -69,7 +85,24 @@ for (const width of [1280, 393]) test(`a problem that ends by itself keeps its p
   await page.getByRole("menuitem", { name: /archive/i }).first().click();
   await expect(card(titles[2]!)).toHaveCount(0, { timeout: 15_000 });
 
-  // Leaving the page clears it.
+  // The same task stuck anew is another problem: its card is back, and it says so when that one ends too.
+  await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "todo" } }));
+  await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "blocked", unblockDescriptor: { owner: "board", action: "Choose the baker." } } }));
+  await expect(card(titles[2]!)).toHaveCount(1, { timeout: 45_000 });
+  await expect(card(titles[2]!)).not.toHaveAttribute("data-attention-ended", "true");
+  await json(await request.patch(`/api/issues/${tasks[2]!.id}`, { data: { status: "todo" } }));
+  await expect(card(titles[2]!)).toHaveAttribute("data-attention-ended", "true", { timeout: 45_000 });
+
+  // Another view and back: what had ended is gone.
+  const views = page.getByRole("navigation", { name: "Inbox views" }).getByRole("link");
+  await views.filter({ hasText: "Waiting" }).click();
+  await expect(card(titles[1]!)).toHaveCount(0);
+  await views.first().click();
+  await expect(page.locator("[data-inbox-folders]")).toBeVisible();
+  await page.waitForTimeout(2_000);
+  await expect(page.locator("[data-attention-card]")).toHaveCount(0);
+
+  // Leaving the page clears it as well.
   await page.reload();
   await expect(page.getByRole("button", { name: "View" })).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText("Loading decisions…")).toHaveCount(0, { timeout: 30_000 });

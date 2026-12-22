@@ -473,6 +473,8 @@ export function CoordinatorNeedsYou() {
     if (snoozedOpen) list.push(...snoozedItems);
     return list.filter((item) => !settlingIds.has(`${item.sourceKind}:${item.subject.id}`) && !endedProblems.has(`${item.sourceKind}:${item.subject.id}`));
   }, [groups, staleOpen, staleItems, snoozedOpen, snoozedItems, settlingIds, endedProblems]);
+  // Fork: an ended card takes no key, and the selection it had does not go on to the next card.
+  const endedCardIds = useMemo(() => new Set([...endedProblems.values()].map(({ item }) => item.id)), [endedProblems]);
   const archiveCard = useCallback((entry: AttentionItem) => {
     closeActions.close({ item: entry, mode: "archive" });
   }, [closeActions.close]);
@@ -622,6 +624,7 @@ export function CoordinatorNeedsYou() {
   } = useCoordinatorDecisionKeyboard({
     sectionRef,
     keyboardItems,
+    inertCardIds: endedCardIds,
     historyOpen,
     archivedView,
     closingItemId: closeActions.closingItemId,
@@ -765,7 +768,7 @@ export function CoordinatorNeedsYou() {
       hidden={Boolean(receipt)}
       aria-hidden={receipt ? true : undefined}
       onClickCapture={openMentionedDocument}
-      onMouseDownCapture={() => setSelectedCardId(item.id)}
+      onMouseDownCapture={() => setSelectedCardId(endedProblems.has(id) ? null : item.id)}
       tabIndex={-1}
       // Only what is still true stays in sight: the ask, struck off by its line. The rest keeps its room, out of reach.
       className={cn("coordinator-decision-card space-y-3 focus:outline-none", receipt && "hidden",
