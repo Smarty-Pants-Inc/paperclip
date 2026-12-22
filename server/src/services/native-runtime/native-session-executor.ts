@@ -1788,6 +1788,14 @@ async function retireWarmPredecessorSteps(
   const since = Date.now();
   let saveRepeats = 0;
   let lastRejection: unknown;
+  // The person reads what the turn waits for: as soon as a save has to be repeated, or once a first one takes long.
+  let said: Promise<void> | undefined;
+  const sayWaiting = () => said ??= sayPredecessorSave(waiting, "saving_last_turn");
+  const slow = setTimeout(() => void sayWaiting(), warmRetirementSaveWait.sayAfterMs);
+  const sayEnded = async (state: "restored" | "save_not_finished") => {
+    clearTimeout(slow);
+    if (said) { await said; await sayPredecessorSave(waiting, state); }
+  };
   for (;;) {
     try {
       const closing = closeWarmNativeSession(entry, reason, "predecessor_retirement", closeArg);
@@ -1796,13 +1804,14 @@ async function retireWarmPredecessorSteps(
       if (await stoppedBefore(closing, bound && stop ? AbortSignal.any([bound, stop]) : bound ?? stop)) {
         finishRetirementInBackground(entry, closing);
         if (stop?.aborted) {
+          clearTimeout(slow);
           await endPredecessorWait(entry, waiting, "stopped");
           throw new PredecessorWaitStoppedError(stop.reason);
         }
         throw lastRejection;
       }
       await recordProvenWarmOwnerClose(entry);
-      if (saveRepeats > 0) await sayPredecessorSave(waiting, "restored");
+      await sayEnded("restored");
       return "retired";
     } catch (error) {
       if (error instanceof PredecessorWaitStoppedError) throw error.reason;
@@ -1814,6 +1823,7 @@ async function retireWarmPredecessorSteps(
         await entry.instructionWorkingCopy?.retirementFailed?.().catch(receiptError => {
           logger.warn({ err: receiptError, runId: entry.runId }, "could not keep the predecessor's agent files for later collection");
         });
+        await sayEnded("save_not_finished");
         await endPredecessorWait(entry, waiting, "not_closed");
         throw new NativePredecessorRetirementDirectoryBusyError(entry.runId, error);
       }
@@ -1829,15 +1839,17 @@ async function retireWarmPredecessorSteps(
         saveRepeats++;
         logger.warn({ ...boundedErrorFields(error), runId: entry.runId, providerLeaseId: entry.providerLeaseId ?? null, repeat: saveRepeats, waitMs: owed.waitMs },
           "the previous turn's conversation is not saved yet; repeating the save before the next turn starts");
-        if (saveRepeats === 1) await sayPredecessorSave(waiting, "saving_last_turn");
+        await sayWaiting();
         if (await stoppedBefore(new Promise<void>(resolve => setTimeout(resolve, owed.waitMs)), stop)) {
           // The conversation stays: its owner is kept, and saves it as after a failed idle close, without this run.
           keepSavingWithoutRun(entry);
+          clearTimeout(slow);
           await endPredecessorWait(entry, waiting, "stopped");
           throw stop!.reason;
         }
         continue;
       }
+      await sayEnded("save_not_finished");
       entry.retirementUnproven = true;
       if (otherSandboxTarget && isDifferentSandboxTarget(entry, otherSandboxTarget)) {
         logger.warn(
@@ -1846,7 +1858,6 @@ async function retireWarmPredecessorSteps(
         );
         return "forgotten";
       }
-      if (saveRepeats > 0) await sayPredecessorSave(waiting, "save_not_finished");
       await endPredecessorWait(entry, waiting, providerStateSaveMayPassLater(rejection) ? "not_saved" : "not_closed");
       throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId ?? null, error);
     }
@@ -1856,7 +1867,7 @@ async function retireWarmPredecessorSteps(
 type RunWaitingForSave = { db?: Db; companyId: string; agentId: string; runId: string; /** The conversation it waits for is not its own. */ quiet?: boolean };
 
 const PREDECESSOR_SAVE_STATES = {
-  saving_last_turn: "Saving the last turn of this conversation did not get through yet. This turn starts once it is saved.",
+  saving_last_turn: "The last turn of this conversation is not saved yet. This turn starts once it is.",
   restored: "The last turn of this conversation is saved.",
   save_not_finished: "The last turn of this conversation could not be saved in time.",
 } as const;
@@ -1930,7 +1941,9 @@ export const warmRetirementDirectoryWait = { timeoutMs: 300_000, pollMs: 1_000 }
 
 /** Fork: how long a start waits for the save of its predecessor: three repeats, or what the refusal itself asks for, and never
  * more than 90 seconds in all, the attempts included. A longer wait belongs between two runs, not inside a start. */
-export const warmRetirementSaveWait = { delaysMs: [5_000, 15_000, 30_000] as readonly number[], askedLimitMs: 30_000, limitMs: 90_000 };
+export const warmRetirementSaveWait = { delaysMs: [5_000, 15_000, 30_000] as readonly number[], askedLimitMs: 30_000, limitMs: 90_000,
+  /** The status line comes this soon, whether a save failed or only takes long. */
+  sayAfterMs: 5_000 };
 
 /**
  * Fork: the one place that says the predecessor's save is still owed, and how long to wait before it is repeated, instead of

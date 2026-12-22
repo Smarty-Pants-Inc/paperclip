@@ -1408,7 +1408,6 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         allowPiInstructionChange,
         allowPiSettingsChange,
         allowPiConnectionNotice,
-        previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
         assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
@@ -1418,7 +1417,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         codeModeEnabled: input.config.codeModeEnabled === true,
         buildExecution,
       };
-      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint(checkpointSelection);
+      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+        ...checkpointSelection,
+        previousRun: previousNativeRun,
+      });
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
@@ -1440,7 +1442,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           ...(instructionsUpdateNotice ? { agentInstructionsUpdate: instructionsUpdateNotice } : {}) };
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
-        selectedNativeExecution = buildNativeExecutionWithCheckpoint(checkpointSelection);
+        selectedNativeExecution = buildNativeExecutionWithCheckpoint({
+          ...checkpointSelection,
+          previousRun: previousNativeRun,
+        });
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
       }
