@@ -73,9 +73,12 @@ const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n")
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", home + "/provider.json",
   "--terminal-result-file", shared + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The stand-in server knows one name for its conversation. The model's own name is in the transcript.
-let thread = lines()[0]?.id;
+let thread = lines()[0]?.id, endless = false, turn;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
+  if (frame.method === "turn/started") turn = frame.params.turn.id;
+  // An endless turn has begun, and never says that it ended.
+  if (endless && frame.method && frame.method !== "turn/started") return;
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
   if (frame.method === "turn/completed") {
     write({ type: "message", message: { role: "assistant", content: "Checked." } });
@@ -103,9 +106,16 @@ createInterface({ input: process.stdin }).on("line", line => {
       return;
     }
   }
+  if (method === "turn/interrupt" && endless && existsSync(shared + "/answers-stop")) {
+    endless = false;
+    process.stdout.write(JSON.stringify({ id, result: {} }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/completed", params: { threadId: thread, turn: { id: turn, status: "interrupted", items: [], error: null } } }) + "\\n");
+    return;
+  }
   if (method === "turn/start") {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
+    endless = existsSync(shared + "/endless");
     log({ event: "turn", thread, text, before });
     if (existsSync(shared + "/write-month")) {
       renameSync(shared + "/write-month", shared + "/month-written");
@@ -483,6 +493,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
     },
     writeMonthOnNextTurn: () => writeFile(join(shared, "write-month"), ""),
+    /** While on, a turn begins and then goes on without an end. */
+    endlessTurns: (on: boolean) => on ? writeFile(join(shared, "endless"), "") : rm(join(shared, "endless"), { force: true }),
+    /** An endless turn then ends when it is told to stop. Otherwise it does not answer that either. */
+    answersStop: () => writeFile(join(shared, "answers-stop"), ""),
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
