@@ -24,6 +24,7 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { boundRunIssueId } from "../run-task-binding.js";
+import { heartbeatRunJsonKeys } from "../heartbeat/run-json-keys.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE, REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "../remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-error.js";
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
@@ -461,9 +462,39 @@ const staleLockCandidatesStatements = preparedStatements((db: Db, shape: StaleLo
     .prepare(`recovery_stale_lock_candidates_${shape.replace(":", "_")}`);
 });
 
+// What the stale-lock sweep reads of a run its tasks still name: the columns its
+// decisions read, and of the wake context only their keys. A run row is large
+// (the context and the result copy the task and its thread), and the sweep runs
+// after each change to a task that holds a lock.
+const staleLockRunColumns = {
+  id: heartbeatRuns.id,
+  companyId: heartbeatRuns.companyId,
+  agentId: heartbeatRuns.agentId,
+  status: heartbeatRuns.status,
+  runtimeMode: heartbeatRuns.runtimeMode,
+  error: heartbeatRuns.error,
+  errorCode: heartbeatRuns.errorCode,
+  nativePhase: heartbeatRuns.nativePhase,
+  nativePhaseUpdatedAt: heartbeatRuns.nativePhaseUpdatedAt,
+  controllerBootId: heartbeatRuns.controllerBootId,
+  controllerProcess: heartbeatRuns.controllerProcess,
+  processPid: heartbeatRuns.processPid,
+  processGroupId: heartbeatRuns.processGroupId,
+  processStartedAt: heartbeatRuns.processStartedAt,
+  processHostHash: heartbeatRuns.processHostHash,
+  createdAt: heartbeatRuns.createdAt,
+  startedAt: heartbeatRuns.startedAt,
+  finishedAt: heartbeatRuns.finishedAt,
+  updatedAt: heartbeatRuns.updatedAt,
+  contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, [
+    "issueId", "taskId", "resumeIntent", "goalControlRequestId", "wakeReason", "completedChildIssueId",
+    "explicitUserContinuation",
+  ]),
+};
+
 const staleLockRunsStatements = preparedStatements((db: Db, hasCompany: "0" | "1") =>
   db
-    .select()
+    .select(staleLockRunColumns)
     .from(heartbeatRuns)
     .where(
       and(
@@ -555,6 +586,8 @@ export const STRANDED_RECENT_PROGRESS_EXEMPTION_MS = Math.max(
   60_000,
   Number(process.env.STRANDED_RECENT_PROGRESS_EXEMPTION_MS) || 30 * 60 * 1000,
 );
+
+type StaleLockRun = Awaited<ReturnType<ReturnType<typeof staleLockRunsStatements>["execute"]>>[number];
 
 type RecoveryWakeupOptions = {
   source?: "timer" | "assignment" | "on_demand" | "automation";
@@ -1371,7 +1404,7 @@ export function recoveryService(
       workspaceWait?: StrandedWorkspaceRetry,
     ) => Promise<typeof heartbeatRuns.$inferSelect | null>;
     /** Settle retained explicit retry claims through the queue-first release policy. */
-    settleExplicitContinuationRetry?: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
+    settleExplicitContinuationRetry?: (run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">) => Promise<void>;
     /**
      * Whether a failed or interrupted run has consumed every bounded
      * transient retry, so `scheduleRecoveryRetry` can no longer produce a
@@ -7501,7 +7534,7 @@ export function recoveryService(
   //   child. A native run keeps this backstop's interrupted outcome; native
   //   recovery owns its retries.
   async function terminalizeOrphanedRunningRun(
-    run: typeof heartbeatRuns.$inferSelect,
+    run: StaleLockRun,
     options?: {
       // The terminal run status implied by a referencing issue. The caller
       // passes it when it already knows the issue that holds the run in a lock
@@ -7547,7 +7580,8 @@ export function recoveryService(
     // when an active issue still references the run. The run is live for that
     // active issue, so a terminal issue named in the context snapshot must not
     // terminalize it.
-    const runContext = parseObject(run.contextSnapshot);
+    // Typed by the keys the sweep selects, so reading any other key does not compile.
+    const runContext: NonNullable<StaleLockRun["contextSnapshot"]> = run.contextSnapshot ?? {};
     const isTerminalSessionGoalControl =
       runContext.resumeIntent === true &&
       readNonEmptyString(runContext.goalControlRequestId) !== null;
@@ -7858,7 +7892,7 @@ export function recoveryService(
                 ...(opts?.companyId ? { companyId: opts.companyId } : {}),
               })
             : await db
-                .select()
+                .select(staleLockRunColumns)
                 .from(heartbeatRuns)
                 .where(and(inArray(heartbeatRuns.id, referencedRunIds),
                   opts?.companyId ? eq(heartbeatRuns.companyId, opts.companyId) : undefined)))
