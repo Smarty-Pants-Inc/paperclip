@@ -67,7 +67,7 @@ export function hindsightPagesBox(program: string) {
       if (!existsSync(join(folder, "current"))) selected = null;
     } finally { rmSync(root, { recursive: true, force: true }); }
   };
-  const silence: { of: "none" | "publisher" | "folder"; answers?: number; looks?: number; held?: Promise<void> } = { of: "none" };
+  const silence: { of: "none" | "publisher" | "folder"; answers?: number; looks?: number; held?: Promise<void>; says?: string } = { of: "none" };
   const runner: PagesGuestRunner = {
     async execute(input) {
       commands.push(input);
@@ -75,6 +75,7 @@ export function hindsightPagesBox(program: string) {
       const at = (input.args ?? []).indexOf(program), pages = at < 0 && input.args.some(arg => arg.includes(HINDSIGHT_PAGES_BASE));
       const silent = silence.of !== "none" && (at >= 0 ? !silence.answers || silence.answers-- <= 0
         : pages && silence.of === "folder" && (silence.looks === undefined || silence.looks-- > 0));
+      if (silent && at >= 0 && silence.says) return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: silence.says }), stderr: "", timedOut: false };
       if (silent && !silence.held) throw new Error(`no answer to ${SILENT_DETAIL}`);
       if (silent) await silence.held;
       if (pages) shell(input.command, input.args);
@@ -88,7 +89,7 @@ export function hindsightPagesBox(program: string) {
     askedAt,
     /** What of the box answers no more: the publisher program alone, or every command about the pages folder. `answers`: so many
      * publisher commands are answered before; `looks`: so many shell commands are not, and then they are again. A silent command
-     * fails at once, or with `held` gets no reply at all until then. */
+     * fails at once, or with `held` gets no reply at all until then, or the publisher `says` something else. */
     silence,
     /** The box's disk as it is now, and a box put back to such a disk. */
     disk: () => ({ base, epoch, homeLink, selected, generations: new Map(generations) }),

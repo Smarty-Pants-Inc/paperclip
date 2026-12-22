@@ -43,10 +43,15 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
   let home: string;
-  let pageText = "", calls: string[] = [], pageHeld: Promise<void> | undefined;
+  let pageText = "", calls: string[] = [], pageHeld: Promise<void> | undefined, callRefusal: string | undefined;
   // The memory app: the two page tools, and one more tool the pages step has no business with.
   const memory = createServer(async (req, res) => {
     if (req.method !== "POST") return void res.writeHead(405).end();
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const message = JSON.parse(Buffer.concat(chunks).toString()) as { id?: unknown; method?: string };
+    if (callRefusal && message.method === "tools/call") return void res.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: callRefusal } }));
     const mcp = new McpServer({ name: "memory", version: "1" });
     const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
     mcp.registerTool("get_knowledge_base_tree", { annotations: { readOnlyHint: true } }, () => {
@@ -63,7 +68,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => void mcp.close());
     await mcp.connect(transport);
-    await transport.handleRequest(req, res);
+    await transport.handleRequest(req, res, message);
   });
   const PAGE_TOOLS = ["get_knowledge_base_tree", "get_knowledge_page"];
 
@@ -87,7 +92,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     vi.unstubAllEnvs();
     if (home) await removeNativeHarnessBackup(home); // it holds immutable instruction bundles
   });
-  beforeEach(() => { pageText = "We write short."; calls = []; pageHeld = undefined; });
+  beforeEach(() => { pageText = "We write short."; calls = []; pageHeld = undefined; callRefusal = undefined; });
   const cleanups: Array<() => unknown> = [];
   afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
@@ -169,7 +174,9 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       acquireRunLease: async input => {
         acquired += 1;
         return environmentService(db).acquireLease({ companyId, environmentId: environment.id, heartbeatRunId: input.heartbeatRunId!, issueId: issue!.id,
-          leasePolicy: "ephemeral", provider: "pages-box", providerLeaseId: place.boxId, metadata: { driver: "sandbox", remoteCwd: "/workspace", agentId } });
+          leasePolicy: "ephemeral", provider: "pages-box", providerLeaseId: place.boxId, metadata: { driver: "sandbox", remoteCwd: "/workspace", agentId,
+            // As a resume that restored the disk writes it: on the row, where it stays.
+            ...(acquisition.restoredFromSnapshotAt ? { restoredFromSnapshotAt: acquisition.restoredFromSnapshotAt, sandboxLeaseAcquisition: { outcome: "resumed", ...acquisition } } : {}) } });
       },
       releaseRunLease: async input => environmentService(db).releaseLease(input.lease.id, input.status),
       resolveCapabilities: async () => classifyEnvironmentCapabilities({}),
@@ -692,25 +699,38 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       expect(turn.heldAtStart).toEqual([]);
     });
 
-    it.each(["does not answer", "is not there"])("waits on the second start too on a new box restored from one that held pages, when the publisher %s", async how => {
+    it.each([
+      "the publisher does not answer",
+      "the publisher is not there",
+      "the agent loses the pages only in between",
+      "no record can be saved during the first",
+    ])("waits on the second start too on a new box restored from one that held pages, when %s", async how => {
       const f = await conversation();
       await f.pages.give();
       const first = await f.say();
-      await f.pages.take();
+      if (how !== "the agent loses the pages only in between") await f.pages.take();
       // Another box now, with the disk of the one before, on a server that starts a failed run again.
       deployedServer();
       Object.assign(f.acquisition, { restoredFromSnapshotAt: new Date().toISOString(), previousProviderLeaseId: f.place.boxId });
       f.place.boxId = `${f.place.boxId}-restored`;
       f.box.silence.of = "folder";
-      if (how === "is not there") {
+      if (how === "the publisher is not there") {
         const file = process.env.PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE!;
         vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE", "");
         cleanups.push(() => vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE", file));
       }
+      // For an agent that may still read these pages the first start would go ahead at the limit: it ends before that.
+      const early = how === "the agent loses the pages only in between";
+      if (early) longestWait(1);
+      const unsaved = () => db.execute(sql`alter table environment_leases drop constraint if exists fixture_reject_pages_record`);
+      if (how === "no record can be saved during the first") {
+        await db.execute(sql`alter table environment_leases add constraint fixture_reject_pages_record check (not (metadata ? 'hindsightPages')) not valid`);
+        cleanups.push(unsaved);
+      }
       const runId = await f.send();
       const row = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0]!);
       const attempt = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).then(rows => rows[0]);
-      await vi.waitFor(() => expect(looks(f.box)).toBe(3), { timeout: 15_000 });
+      await vi.waitFor(() => expect(looks(f.box)).toBe(early ? 1 : 3), { timeout: 15_000 });
       expect(f.begun()).toEqual([first.runId]);
       longestWait(1);
       await vi.waitFor(async () => expect((await attempt())?.phase).toBe("retryable_failure"), { timeout: 15_000 });
@@ -719,6 +739,8 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       longestWait(60_000);
       delete f.acquisition.restoredFromSnapshotAt;
       delete f.acquisition.previousProviderLeaseId;
+      await unsaved();
+      if (early) await f.pages.take();
       const before = looks(f.box);
       f.box.silence.looks = 2;
       await vi.waitFor(async () => {
@@ -731,6 +753,35 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       expect(f.lastTurn()!.heldAtStart).toEqual([]);
       expect(f.lastTurn()!.looksAtStart - before).toBe(3);
     }, 120_000);
+
+    it("does not wait on a restored box for pages that are the agent's own", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      await f.say();
+      Object.assign(f.acquisition, { restoredFromSnapshotAt: new Date().toISOString(), previousProviderLeaseId: f.place.boxId });
+      f.place.boxId = `${f.place.boxId}-restored`;
+      longestWait(5_000);
+      f.box.silence.of = "folder";
+      const turn = await f.say();
+      expect(f.said(turn.runId, "hindsight_pages.start_without_pages")).toMatchObject({ waited_for: "box" });
+      expect(turn.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+    });
+
+    it("does not wait any more once a wipe came after the restore", async () => {
+      const f = await conversation();
+      await f.pages.give();
+      await f.say();
+      const before = f.box.disk();
+      f.box.putBack(before);
+      f.acquisition.restoredFromSnapshotAt = new Date().toISOString(); // the provider names it on every later resume as well
+      await f.pages.take();
+      expect((await f.say()).heldAtStart).toEqual([]);
+      await f.pages.give();
+      longestWait(5_000);
+      f.box.silence.of = "folder";
+      const turn = await f.say();
+      expect(f.said(turn.runId, "hindsight_pages.start_without_pages")).toMatchObject({ waited_for: "box" });
+    });
 
     it("waits past the limit on a box that named an epoch no record has, and then fell silent", async () => {
       const other = await conversation();
@@ -768,6 +819,16 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     // The step's profile and gateway were made in the first run; they are no setting of the agent.
     expect(await gatewaysOf(f.companyId)).toHaveLength(1);
     expect(await settings()).toEqual(before);
+  });
+
+  it.each(["page tool", "publisher"])("puts no free text of a failing %s into the log or the run's events", async which => {
+    const f = await conversation();
+    await f.pages.give();
+    if (which === "page tool") callRefusal = `upstream said: ${SILENT_DETAIL}`;
+    else Object.assign(f.box.silence, { of: "publisher", says: `cannot retire: ${SILENT_DETAIL}` });
+    const turn = await f.say();
+    expect(turn.receipt).toMatchObject({ published: null, unavailable: which === "page tool" ? expect.stringMatching(/^source:[A-Za-z0-9_.-]+$/) : "retire_unverified:publisher_error" });
+    expect(await recordedOf(f)).not.toContain(SILENT_DETAIL);
   });
 
   it("ends the step's key when the step fails", async () => {
