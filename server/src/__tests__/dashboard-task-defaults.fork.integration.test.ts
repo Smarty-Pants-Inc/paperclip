@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import request from "supertest";
-import { expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { agents, authUsers, companyMemberships, issues, projects, responsibilities } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
@@ -10,8 +10,10 @@ import { responsibilityAutomationRoutes } from "../routes/responsibility-automat
 import { responsibilityBarRoutes } from "../routes/responsibility-bars.js";
 import { responsibilityDashboardRoutes } from "../routes/responsibility-dashboard.js";
 import { responsibilityStatusReportRoutes } from "../routes/responsibility-status-reports.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import {
   describeEmbeddedPostgres,
   routeApp,
@@ -98,6 +100,11 @@ async function seedDashboard(db: Db, name: string) {
 
 describeEmbeddedPostgres("dashboard-created task defaults", () => {
   const ctx = useEmbeddedPostgres("paperclip-dashboard-task-defaults-");
+
+  // The routes wake the conversation's agent in the background; that work is over before the database stops.
+  afterEach(async () => {
+    await drainHeartbeatRunsToQuiescence(ctx.db, heartbeatService(ctx.db));
+  });
 
   function ownerApp(seeded: Awaited<ReturnType<typeof seedDashboard>>) {
     return routeApp(ctx.db, seeded.actor, ...conversationRoutes);
