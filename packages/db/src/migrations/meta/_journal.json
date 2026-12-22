@@ -4150,7 +4150,14 @@
       "idx": 601,
       "version": "7",
       "when": 1797876182517,
-      "tag": "0601_company_retry_of_index",
+      "tag": "0601_invite_primary_agent",
+      "breakpoints": true
+    },
+    {
+      "idx": 602,
+      "version": "7",
+      "when": 1797876182518,
+      "tag": "0602_company_retry_of_index",
       "breakpoints": true
     }
   ]

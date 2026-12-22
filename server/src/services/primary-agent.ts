@@ -90,7 +90,7 @@ export async function clearPrimaryAgent(db: Db, companyId: string, agentId: stri
  * are left once the ownership check has passed). A person restored later has no binding, so no second owner appears. One activity
  * record per retirement names the actor and the person whose binding ended, and the new person as a detail; it carries no agent.
  */
-async function retireOtherBindings(tx: Db, companyId: string, agentId: string, newUserId: string, actorType: "user" | "system", actorId: string) {
+export async function retireOtherBindings(tx: Db, companyId: string, agentId: string, newUserId: string, actorType: "user" | "system", actorId: string) {
   const retired = await tx.update(userCompanyPreferences).set({ primaryAgentId: null, updatedAt: new Date() }).where(and(
     eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
     ne(userCompanyPreferences.userId, newUserId))).returning();

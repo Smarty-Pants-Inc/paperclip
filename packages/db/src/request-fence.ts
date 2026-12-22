@@ -16,6 +16,13 @@ function requestFence() {
 }
 type Control = () => postgres.Sql;
 
+// Fork: work that serves no single request (a shared publisher's timer, and every retry it schedules) must start outside
+// the request that happened to wake it. A timer keeps the async context it was created in, so a timer made inside a
+// fenced call would run every later flush under that call's fence, and lose them all once that call's lease is gone.
+export function outsideDatabaseRequestFence<T>(action: () => T): T {
+  return current.exit(action);
+}
+
 export function withDatabaseRequestFence<T>(fence: DatabaseRequestFence, action: () => T): T {
   return current.run(fence, action);
 }
