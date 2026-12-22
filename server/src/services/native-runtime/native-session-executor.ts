@@ -548,6 +548,10 @@ type ActiveNativeSession = {
   session: NativeSession;
   providerKind: NativeProviderKind;
   cancelRequested: boolean;
+  /** Fork: the Runner refused this session's Stop, and the Stop closed the session instead. */
+  closedAfterRefusedStop?: boolean;
+  /** Fork: adds a line to this run's own log. */
+  appendRunLog?: (line: string) => Promise<void>;
   /** The claim this session runs under; its owner writes name it across processes. */
   claim?: { leaseOwner: string; generation: number };
   /** A continuous Pi final was published, with no later provider work or steer. */
@@ -13615,6 +13619,34 @@ export async function cancelNativeSession(
   finally { nativeCancellationsInFlight.delete(runId); }
 }
 
+/**
+ * Fork: the Runner can refuse a Stop. The turn then never ends, and its
+ * execution would keep waiting for that end and renewing its ownership of a
+ * run that is already cancelled. When the execution still holds the session
+ * after the cleanup grace, close the session: that ends the execution, which
+ * saves the conversation and gives the ownership back. A turn that ended
+ * meanwhile may still be saving; its own close then joins this one.
+ */
+function closeSessionThatRefusedStop(runId: string, active: ActiveNativeSession, cleanup: Promise<void>, reason: string): void {
+  void cleanup.catch(async (error: unknown) => {
+    // Only an answered refusal. A Runner that did not answer has its own recovery.
+    if (!(error instanceof Error) || !("runnerCommandResult" in error)) return;
+    await new Promise<void>(resolve => { setTimeout(resolve, NATIVE_SESSION_CANCELLATION_CLEANUP_GRACE_MS).unref?.(); });
+    if (activeNativeSessions.get(runId) !== active) return;
+    active.closedAfterRefusedStop = true;
+    const note = async (message: string, detail: Record<string, unknown> = {}) => {
+      logger.warn({ ...detail, runId }, message);
+      await active.appendRunLog?.(`[paperclip-runner] ${message}\n`).catch(() => undefined);
+    };
+    // The close does not wait for the log.
+    const noted = note("the Runner refused the Stop; closing the session to end the run");
+    await active.session.close({ reason }).catch(async (closeError: unknown) => {
+      await noted;
+      await note("the session of a refused Stop could not be closed", boundedErrorFields(closeError));
+    });
+  }).catch(() => undefined);
+}
+
 async function performNativeCancellation(
   runId: string,
   reason: string,
@@ -13972,6 +14004,7 @@ async function performNativeCancellation(
               reason,
               signal: cancellationAbort.signal,
             }).cleanup;
+            if ((options?.scope ?? "run") !== "turn") closeSessionThatRefusedStop(runId, active, cleanup, reason); // Fork
             let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
             const settled = await Promise.race([
               cleanup.then(
@@ -16175,6 +16208,8 @@ async function executePaperclipNativeSessionAttempt(
   let sessionStartupMode: "bootstrap" | "resume" | null = null;
   let turnSubmittedAtMs: number | null = null;
   let turnStartedAtMs: number | null = null;
+  /** Fork: the session this attempt published last; a closed one has already left activeNativeSessions when its failure is judged. */
+  const published: { session: ActiveNativeSession | null } = { session: null };
   let firstAgentEventRecorded = false;
   let firstTokenRecorded = false;
   const observeDeliverableText = createNativeDeliverableTextObservation();
@@ -18301,7 +18336,8 @@ async function executePaperclipNativeSessionAttempt(
               }
               if (session) {
                 const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
-                  claim: { leaseOwner, generation: controllerGeneration } };
+                  claim: { leaseOwner, generation: controllerGeneration },
+                  appendRunLog: async line => { await input.onLog?.("stderr", line); } };
                 if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
                     input.execution.provider.conversationMode !== true) {
                   // Reattachment restores only the latest unrejected claim before publication.
@@ -18313,6 +18349,7 @@ async function executePaperclipNativeSessionAttempt(
                   active.taskClaimed = claim?.eventType === "run.result.proposed";
                 }
                 activeNativeSessions.set(input.execution.binding.runId, active);
+                published.session = active;
                 if (input.execution.provider.kind === "pi_rpc" && input.execution.provider.conversationMode === true) {
                   // Cache selector resolution per hold, but never use hint
                   // delivery as freshness authority. Each admission read also
@@ -18680,6 +18717,7 @@ async function executePaperclipNativeSessionAttempt(
       );
       const cancellationRaceError = error instanceof Error && (
         stoppedBeforeFirstTurn
+        || published.session?.closedAfterRefusedStop === true // Fork: that Stop ended this execution.
         || error instanceof NativePermissionDeclinedError
         || error instanceof NativeCancellationPendingRecoveryError
         || error instanceof NativeFinalizationMissingError
