@@ -65,10 +65,18 @@ async function until<T>(description: string, check: () => Promise<T | null | und
   }
 }
 
-/** The server's own last lines, for an answer that says no more than "Internal server error". */
-function serverLogTail(): string {
-  try { return `\nserver.log ends:\n${readFileSync(path.join(work, "server.log"), "utf8").split("\n").slice(-60).join("\n")}`; }
-  catch { return ""; }
+/** The server's own last lines, for a 500 that names no cause. It answers first and writes the error after that, so this reads
+ * until the refused request stands in the log and nothing more is being written; the polling reads are left out. */
+async function serverLogTail(): Promise<string> {
+  const read = () => { try { return readFileSync(path.join(work, "server.log"), "utf8"); } catch { return ""; } };
+  const end = Date.now() + 5_000;
+  let text = read(), before = "";
+  while (Date.now() < end && (text !== before || !/\b(?:GET|POST|PUT|PATCH|DELETE) \S+ 500\b/.test(text))) {
+    before = text;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    text = read();
+  }
+  return `\nserver.log ends:\n${text.split("\n").filter(line => !/INFO: GET \S+ (?:200|304)\s*$/.test(line)).slice(-80).join("\n")}`;
 }
 
 class Person {
@@ -84,7 +92,7 @@ class Person {
       this.cookies.set(nameValue!.slice(0, index), nameValue!.slice(index + 1));
     }
     const text = await res.text();
-    if (!res.ok) throw new Error(`${this.name} ${method} ${url} -> ${res.status} ${text.slice(0, 300)}${res.status >= 500 ? serverLogTail() : ""}`);
+    if (!res.ok) throw new Error(`${this.name} ${method} ${url} -> ${res.status} ${text.slice(0, 300)}${res.status >= 500 ? await serverLogTail() : ""}`);
     return (text ? JSON.parse(text) : null) as T;
   }
 }
