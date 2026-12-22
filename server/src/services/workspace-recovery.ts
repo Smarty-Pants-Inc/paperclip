@@ -25,6 +25,7 @@ import { logger } from "../middleware/logger.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
+import { savedCopyHoldDueSql } from "./remote-workspace-saved-copy-hold.js";
 import { confirmSandboxRecoveryRestart, hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, settleAbsentSandbox, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { requestSandboxAbsenceProof } from "./sandbox-absence-proof.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -694,7 +695,8 @@ export async function scheduleRecoveredWorkspaceCleanup(db: Db, run: typeof hear
     eq(environmentLeases.heartbeatRunId, run.id), eq(environmentLeases.providerLeaseId, ref.providerLeaseId),
     eq(environmentLeases.status, "released"), eq(environmentLeases.cleanupStatus, "success"),
     sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`,
-    sql`${environmentLeases.metadata}->>'workspaceRecoveryCleanup' is null`, reusableSandboxNotKeptAfterReplacementSql())),
+    sql`${environmentLeases.metadata}->>'workspaceRecoveryCleanup' is null`, savedCopyHoldDueSql(environmentLeases.metadata),
+    reusableSandboxNotKeptAfterReplacementSql())),
   { companyId: run.companyId, runId: run.id });
 }
 /** `dueOnly` narrows the obligations to exhausted holds whose re-arm or
@@ -712,7 +714,7 @@ export function retainedWorkspaceCandidates(db: Db, cursor?: string, unfinishedO
     and ${environmentLeases.id}::text = coalesce(${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceSync,leaseId}',
       ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}')
     and ${environmentLeases.status} = 'released' and ${environmentLeases.cleanupStatus} = 'success'
-    and ${environmentLeases.metadata}->'workspaceRecoveryCleanup' is null))`;
+    and ${environmentLeases.metadata}->'workspaceRecoveryCleanup' is null and ${savedCopyHoldDueSql(environmentLeases.metadata)}))`;
   const waitingInput = sql`exists (select 1 from ${agentWakeupRequests}
     where ${agentWakeupRequests.companyId} = ${issueRecoveryActions.companyId}
     and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.requestedByActorType} = 'user'

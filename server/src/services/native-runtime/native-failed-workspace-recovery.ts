@@ -28,6 +28,7 @@ import { pinFailedObservedWorkspace } from "./native-observed-workspace-preserva
 import { hasConfirmedSandboxStopAndRetain } from "../sandbox-stop-and-retain.js";
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspaces.js";
+import { savedCopyTransaction } from "../remote-workspace-saved-copy.js";
 import { isSupersededWorkspaceExport, markSupersededWorkspaceExportHold } from "./native-superseded-workspace-export.js";
 import { recordRefusedTurnBeforeProviderTurn } from "./refused-turn-follower.js";
 import { recordStartupRefusalBeforeProviderTurn, settleStartupRefusedNativeWorkspace } from "./startup-refusal-follower.js";
@@ -114,7 +115,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
   if (workspaceRecoveryReference(selected.runnerProfileJson)?.state !== "prepared") return;
   const issueId = selected.nativeIssueId ?? selected.issueId ?? selected.contextSnapshot?.issueId;
   if (typeof issueId !== "string") return;
-  return db.transaction(async tx => {
+  return savedCopyTransaction(db, async (tx, savedCopies) => {
     await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
     const [task] = await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.id, issueId), eq(issues.companyId, selected.companyId),
@@ -189,7 +190,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "terminal_failure"
       && run.runnerProfileJson?.nativeWorkspaceSync == null
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
-        workspaceId: currentReference.workspaceId, runId: run.id })) return;
+        workspaceId: currentReference.workspaceId, runId: run.id, savedCopies })) return;
     // A host-synced workspace whose run the provider refused before any session opened
     // is still the host's saved version: nothing ran there, so its descriptor is settled
     // with the run and nothing is held (#23884). A run that opened a session or ran a
@@ -202,7 +203,7 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!exhaustedAcceptedCopyback && !coordinator.resultId && coordinator.phase === "observed" && run.status === "cancelled"
       && run.runnerProfileJson?.nativeWorkspaceSync == null
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
-        workspaceId: currentReference.workspaceId, runId: run.id })) return;
+        workspaceId: currentReference.workspaceId, runId: run.id, savedCopies })) return;
     // The SSH driver has no retained sandbox. Its stopped writer is saved or
     // handed to the board before lease release, not marked as a failed restore here.
     if (source.provider === "ssh" && !coordinator.resultId && run.status === "cancelled"

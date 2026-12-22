@@ -6,6 +6,7 @@ import {
   issues, nativeRunFinalizations, nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { committedWorkspaceSave } from "../../__tests__/helpers/committed-workspace-save.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
@@ -45,7 +46,7 @@ const support = await getEmbeddedPostgresTestSupport();
 
   async function seed(options: { failureDetail?: Record<string, unknown>; providerTurn?: boolean } = {}) {
     const issueId = randomUUID(), runId = randomUUID(), workspaceId = randomUUID(), leaseId = randomUUID();
-    const snapshotId = randomUUID(), providerLeaseId = `sandbox-${leaseId}`;
+    const snapshotId = await committedWorkspaceSave(db, { companyId, workspaceId }), providerLeaseId = `sandbox-${leaseId}`;
     const remoteCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${leaseId}`;
     const finishedAt = new Date(Date.now() - 60_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Review PR", status: "in_progress", assigneeAgentId: agentId });

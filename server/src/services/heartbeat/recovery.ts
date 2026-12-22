@@ -42,6 +42,7 @@ import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
   hasStopOnlyCleanup,
   settleStopOnlyCleanup,
+  stopReplacesRefusedDestroy,
 } from "../sandbox-stop-and-retain.js";
 import { discoverSettledNativeRunProcesses, inspectSettledNativeRunProcess, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordNativeLocalProcessStopInTransaction, retryPendingSettledNativeRunProcesses } from "../native-local-process-stop.js";
 import { portableTaskPreparationLeaseId } from "../plugin-task-ownership.js";
@@ -2159,6 +2160,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           const receipt = await environmentRuntime.retryPendingSandboxTeardown({
             environment,
             lease,
+            operatorDiscard: Boolean(opts?.environmentRetry),
           });
           const stopOnly = hasStopOnlyCleanup(lease);
           const released = stopOnly
@@ -2169,10 +2171,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             failureReason: "pending_cleanup_retry",
             remoteExecutionTermination: remoteTerminationReceipt(lease, receipt),
           });
-          // A destroy the unsaved-session guard turned into a stop kept the sandbox and
-          // its files: count and report a removal for it only on a destroyed receipt.
-          const guardStop = stopOnly && (lease.metadata?.sandboxStopAndRetain as { warmSessionBackupOwed?: unknown } | undefined)
-            ?.warmSessionBackupOwed === true;
+          // A refused destroy that became a stop kept the sandbox and its files:
+          // count and report a removal for it only on a destroyed receipt.
+          const guardStop = stopOnly && stopReplacesRefusedDestroy(lease);
           const terminationState = (released?.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state;
           if (released && (!guardStop || terminationState === "destroyed")) {
             destroyed += 1;

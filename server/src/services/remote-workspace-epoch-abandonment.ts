@@ -5,6 +5,7 @@ import { persistActivity } from "./activity-log.js";
 import { initialRecipe, recipeOwnsSource } from "./remote-workspace-initial-recipe.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
+import { SAVED_COPY_UNAVAILABLE, type SavedCopyAnswers } from "./remote-workspace-saved-copy.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export const REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA = "paperclip.remote-workspace-abandoned-epoch.v1";
@@ -20,10 +21,14 @@ export const ABANDONED_WORKSPACE_FILES_RETENTION_MS = ABANDONED_WORKSPACE_FILES_
  * directory and never reuses or overwrites the root that holds the unverified
  * files. The caller holds the task, run and recovery locks; this locks the
  * workspace last.
+ *
+ * It refuses while the save it would leave the workspace with can't be read
+ * back (`SAVED_COPY_UNAVAILABLE`): to its callers that means "not now". Without
+ * answers (null, see `savedCopyTransaction`) it goes on: it destroys nothing.
  */
 export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, input: {
   companyId: string; workspaceId: string; runId: string; epoch: number; snapshotId: string | null;
-  location: NonNullable<RemoteWorkspaceAuthority["location"]>;
+  location: NonNullable<RemoteWorkspaceAuthority["location"]>; savedCopies: SavedCopyAnswers | null;
 }) {
   const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspaceId),
     eq(executionWorkspaces.companyId, input.companyId))).for("update");
@@ -34,6 +39,8 @@ export async function abandonUnverifiedRemoteWorkspaceEpoch(tx: Transaction, inp
     || (["environmentId", "leaseId", "providerLeaseId", "remoteCwd"] as const).some(key => location[key] !== input.location[key])) {
     throw new Error("remote_workspace_authority_changed");
   }
+  if (input.snapshotId && input.savedCopies && await input.savedCopies.state(tx, { companyId: input.companyId,
+    workspaceId: input.workspaceId, snapshotId: input.snapshotId }) !== "there") throw new Error(SAVED_COPY_UNAVAILABLE);
   const next: RemoteWorkspaceAuthority = { ...current, epoch: current.epoch + 1, writerRunId: null, dirty: false, location: null };
   const prior = Array.isArray(workspace.metadata?.remoteWorkspaceAbandonedEpochs)
     ? workspace.metadata.remoteWorkspaceAbandonedEpochs as unknown[] : [];

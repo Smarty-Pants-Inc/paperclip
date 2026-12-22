@@ -7,6 +7,7 @@ import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recov
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { abandonedWorkspaceFilesHeldOnLease } from "../remote-workspace-abandoned-files-hold.js";
 import { matchPreparedRemoteWorkspaceSource, preparedRemoteWorkspaceSource, type WorkspaceSourceLease } from "../remote-workspace-lifecycle.js";
+import { savedCopyTransaction } from "../remote-workspace-saved-copy.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 
 /** File-only recovery for setup that never reached native admission. The live
@@ -19,7 +20,7 @@ export async function preserveRemoteWorkspacePreparationFailure(db: Db, lease: W
   // This callback renews the run on the liveness connection. Finish it before
   // locking that row; the captured owner is rechecked under the lock below.
   await options.assertOwned?.();
-  return db.transaction(async tx => {
+  return savedCopyTransaction(db, async (tx, savedCopies) => {
     await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
     const [task] = await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.companyId, lease.companyId), eq(issues.id, candidate.issueId))).for("update");
@@ -48,6 +49,7 @@ export async function preserveRemoteWorkspacePreparationFailure(db: Db, lease: W
       companyId: lease.companyId,
       workspaceId: current.reference.workspaceId,
       runId: run.id,
+      savedCopies,
     })) return null;
     return await recordRequiredWorkspaceRestoreFailure(tx as unknown as Db, run,
       { workspaceRestoreFailure: "restore_failed" }, current.lease);

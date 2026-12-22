@@ -1,13 +1,14 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { type EnvironmentRetryScope, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
-import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
+import { savedWorkspaceCopy } from "./remote-workspace-saved-copy.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 
@@ -141,7 +142,7 @@ export async function reusableSandboxLeaseIsIdle(input: {
  *
  * Replacement is safe only when nothing lives solely on that sandbox:
  * - its last run has ended (released or retained, and no live run holds it);
- * - the task workspace is clean and its saved version is a committed snapshot,
+ * - the task workspace is clean and its saved version can be read back,
  *   so a new sandbox restores exactly the same files;
  * - a native runner session has a verified, lease-bound harness backup, or the
  *   provider proved it cannot start the sandbox, which is then kept, not retired.
@@ -187,13 +188,8 @@ export async function reusableSandboxReplacementPlan(input: {
   if (!authority || authority.dirty || !authority.snapshotId) return null;
   if (authority.writerRunId !== null && authority.writerRunId !== input.heartbeatRunId) return null;
   if (authority.location && authority.location.providerLeaseId !== lease.providerLeaseId) return null;
-  const [snapshot] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
-    eq(executionWorkspaceSnapshots.companyId, input.companyId),
-    eq(executionWorkspaceSnapshots.executionWorkspaceId, input.executionWorkspaceId),
-    eq(executionWorkspaceSnapshots.id, authority.snapshotId),
-    eq(executionWorkspaceSnapshots.status, "committed"),
-  ));
-  if (!snapshot) return null;
+  if (await savedWorkspaceCopy(db, { companyId: input.companyId, workspaceId: input.executionWorkspaceId,
+    snapshotId: authority.snapshotId }) !== "there") return null;
 
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
   if ((input.adapterType === "paperclip_runner" || scope?.adapterType === "paperclip_runner")

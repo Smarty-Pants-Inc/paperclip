@@ -12,6 +12,7 @@ import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasNativeWorkspaceExportResume, readNativeWorkspaceExportResume, settleNativeWorkspaceExportResume } from "./native-runtime/native-workspace-export-resume.js";
 import type { SandboxAbsenceProof } from "./sandbox-absence-proof.js";
+import { SAVED_COPY_HOLD_KEY, type SavedCopyHold } from "./remote-workspace-saved-copy-hold.js";
 
 type Lease = Pick<typeof environmentLeases.$inferSelect,
   "id" | "companyId" | "heartbeatRunId" | "provider" | "providerLeaseId" | "metadata">;
@@ -230,6 +231,43 @@ async function prepareStopAndRetain(db: Db, lease: Lease, fromStatus: string, re
   return updated ?? null;
 }
 
+/** Whether this stop stands in for a refused destroy, so its receipt removes nothing. */
+export function stopReplacesRefusedDestroy(lease: Pick<Lease, "metadata">): boolean {
+  const intent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as { warmSessionBackupOwed?: unknown; workspaceSaveUnreadable?: unknown } | undefined;
+  return intent?.warmSessionBackupOwed === true || intent?.workspaceSaveUnreadable === true;
+}
+
+/** A destroy refused because the save of a workspace on the sandbox can't be read
+ * back, or can't be checked now: stop and keep the sandbox, with the hold that says
+ * so. It always goes through the stop-only contract, so the provider confirms the
+ * stop, also of a sandbox that had stopped before and was only queued to be
+ * destroyed. The retained-orphan settlement asks for the save again and destroys
+ * the sandbox when it can be read; it lists a reusable lease, or an ephemeral one
+ * with the orphan's mark, so a lease of any other policy becomes the latter. */
+export async function prepareUnreadableSaveSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect,
+  options: { claimAttemptId?: unknown; hold: SavedCopyHold }) {
+  if (!lease.heartbeatRunId || !lease.providerLeaseId || lease.status === "expired" || readStopOnlyCleanup(lease)
+    || (lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state === "destroyed") return null;
+  const inFlight = lease.metadata?.pendingCleanupInFlight === true;
+  const claimed = lease.status === "pending_cleanup" && inFlight && typeof options.claimAttemptId === "string"
+    && lease.metadata?.pendingCleanupAttemptId === options.claimAttemptId;
+  if (!claimed && (inFlight || lease.status === "pending_cleanup")) return null;
+  const reusable = lease.leasePolicy === "reuse_by_environment";
+  const metadata = { [SAVED_COPY_HOLD_KEY]: options.hold,
+    ...(reusable ? {} : { [ORPHANED_SANDBOX_RECOVERY_KEY]: { workspaceSaveUnreadable: true,
+      runId: lease.heartbeatRunId, recoveredAt: options.hold.since } }) };
+  if (reusable && hasRemoteTerminationReceipt(lease)) {
+    const [held] = await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(metadata)}::jsonb` })
+      .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.status, lease.status),
+        sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`)).returning();
+    return held ?? null;
+  }
+  return prepareStopAndRetain(db, lease, lease.status, { workspaceSaveUnreadable: true },
+    { leasePolicy: reusable ? lease.leasePolicy : "ephemeral", metadata },
+    sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
+      AND ${heartbeatRuns.companyId} = ${environmentLeases.companyId} AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running'))`);
+}
+
 /** A destroy refused because a warm session on the sandbox has no newer backup:
  * stop and keep the sandbox instead, under the destroy's own scope condition.
  * A destroy claim the caller holds (`pending_cleanup`, its attempt id) becomes
@@ -292,9 +330,12 @@ async function recordStopOnlyReceipt(db: Db, lease: Lease, options: { attemptId:
   // receipt, and nothing claims its files were retained.
   const gone = receipt?.state === "destroyed";
   const now = new Date();
-  const removeIntent: SQL = stopped ? sql`- 'sandboxStopAndRetain'`
-    : gone ? sql`- 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt'` : sql``;
   const recordedIntent = lease.metadata?.[SANDBOX_STOP_AND_RETAIN_KEY] as Record<string, unknown> | undefined;
+  // A queued destroy that became this stop is over once the sandbox is confirmed stopped. Until then its mark carries the
+  // earlier stop receipt that a next run relies on. Left behind, it would hide the sandbox from every later check.
+  const queuedDestroy = recordedIntent?.workspaceSaveUnreadable === true ? sql`- 'workspaceRecoveryCleanup'` : sql``;
+  const removeIntent: SQL = stopped ? sql`- 'sandboxStopAndRetain' ${queuedDestroy}`
+    : gone ? sql`- 'sandboxStopAndRetain' - 'sandboxStopAndRetainReceipt'` : sql``;
   const legacyOrphan = stopped && recordedIntent?.recoveredOrphanedRunLease === true && !lease.metadata?.[ORPHANED_SANDBOX_RECOVERY_KEY]
     ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { recoveredOrphanedRunLease: true, ownerProof: recordedIntent.ownerProof ?? null,
       runId: lease.heartbeatRunId, recoveredAt: now.toISOString(), fromStopIntent: true } } : {};

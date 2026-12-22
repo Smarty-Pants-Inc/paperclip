@@ -3,6 +3,7 @@ import { executionWorkspaces, heartbeatRunEvents, heartbeatRuns, nativeRunFinali
 import { hasWorkspaceRestoreFailure, readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { OwnerProof } from "../owner-proof.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "../remote-workspace-epoch-abandonment.js";
+import { SAVED_COPY_UNAVAILABLE, savedCopyTransaction } from "../remote-workspace-saved-copy.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
@@ -36,7 +37,7 @@ export async function settlePreparationOnlyRemoteWorkspaceEpoch(db: Db, record: 
   context: { now: Date; proof: OwnerProof }): Promise<SettleOutcome> {
   if (record.owner.kind !== "run" || !record.runId || !record.companyId) return { settled: false, reason: "owner_not_provable" };
   const runId = record.runId, companyId = record.companyId;
-  return db.transaction(async (transaction): Promise<SettleOutcome> => {
+  return savedCopyTransaction(db, async (transaction, savedCopies): Promise<SettleOutcome> => {
     const tx = transaction as unknown as Db;
     const readRun = () => tx.select({ status: heartbeatRuns.status, executionStage: heartbeatRuns.executionStage,
       runtimeModeResolvedAt: heartbeatRuns.runtimeModeResolvedAt, processPid: heartbeatRuns.processPid,
@@ -83,19 +84,20 @@ export async function settlePreparationOnlyRemoteWorkspaceEpoch(db: Db, record: 
     // it. Anything unproven (no baseline from an older release, a provisioning
     // command, a runner command, a process, a kill before the restore published)
     // is abandoned exactly as before.
-    if (await releaseUnchangedRemoteWorkspaceWriterById(transaction, { companyId, workspaceId: record.recordId, runId })) {
+    if (await releaseUnchangedRemoteWorkspaceWriterById(transaction, { companyId, workspaceId: record.recordId, runId, savedCopies })) {
       return { settled: true, reason: context.proof.reason };
     }
     await notifyTerminalWorkspaceWork(tx, `workspace:${record.recordId}`);
     try {
       await abandonUnverifiedRemoteWorkspaceEpoch(transaction, {
         companyId, workspaceId: record.recordId, runId, epoch: authority.epoch, snapshotId: authority.snapshotId,
-        location: authority.location,
+        location: authority.location, savedCopies,
       });
     } catch (error) {
       if (error instanceof Error && error.message === "remote_workspace_authority_changed") {
         return { settled: false, reason: "unsaved_files_no_longer_held" };
       }
+      if (error instanceof Error && error.message === SAVED_COPY_UNAVAILABLE) return { settled: false, reason: SAVED_COPY_UNAVAILABLE };
       throw error;
     }
     return { settled: true, reason: context.proof.reason };

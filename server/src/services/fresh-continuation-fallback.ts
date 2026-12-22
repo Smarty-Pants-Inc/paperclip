@@ -570,7 +570,10 @@ async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSele
   try {
     const abandoned = await tx.transaction(savepoint => abandonUnverifiedRemoteWorkspaceEpoch(savepoint, {
       companyId: run.companyId, workspaceId: reference.workspaceId, runId: run.id, epoch: authority.epoch,
-      snapshotId: authority.snapshotId, location: authority.location! }));
+      snapshotId: authority.snapshotId, location: authority.location!,
+      // This runs inside other owners' transactions (a wake, a recovery decision), where the store can't be asked. It
+      // gives nothing up: the sandbox is held for its unsaved files, and is checked again before it is destroyed.
+      savedCopies: null }));
     return { workspaceId: reference.workspaceId, abandonedEpoch: authority.epoch, epoch: abandoned.authority.epoch,
       ...(abandoned.fromRecipe ? { fromRecipe: true } : {}),
       snapshotId: authority.snapshotId,

@@ -141,7 +141,9 @@ async function continueFromLastSaveWhenSandboxGone(db: Db, run: typeof heartbeat
     if (!authority?.location || authority.writerRunId !== run.id || authority.epoch !== reference.epoch
       || authority.snapshotId !== reference.snapshotId || authority.location.leaseId !== lease.id) return false;
     await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: run.companyId, workspaceId: reference.workspaceId,
-      runId: run.id, epoch: authority.epoch, snapshotId: authority.snapshotId, location: authority.location });
+      runId: run.id, epoch: authority.epoch, snapshotId: authority.snapshotId, location: authority.location,
+      // The provider destroyed this sandbox already, so nothing is left here to keep for the save.
+      savedCopies: null });
     await notifyQueuedRunDispatch(tx, { companyId: run.companyId });
     await logActivity(tx as unknown as Db, { companyId: run.companyId, actorType: "system", actorId: "native-workspace-recovery",
       action: SUPERSEDED_EXPORT_FILES_GONE, entityType: "issue", entityId: issueId, agentId: run.agentId, runId: run.id,

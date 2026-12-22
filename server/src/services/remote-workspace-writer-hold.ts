@@ -7,6 +7,7 @@ import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, resolveRem
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
+import { SAVED_COPY_UNAVAILABLE, type SavedCopyAnswers } from "./remote-workspace-saved-copy.js";
 import { REMOTE_WORKSPACE_PREPARATION_TIMEOUT_CODE } from "./remote-workspace-transport.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
@@ -216,6 +217,7 @@ export async function releaseSupersededRemoteWorkspaceWriter(tx: WriterHoldTx, i
   authority: RemoteWorkspaceAuthority;
   callerRunId?: string | null;
   wakeWaiters?: boolean;
+  savedCopies: SavedCopyAnswers | null;
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
@@ -290,9 +292,10 @@ export async function releaseSupersededRemoteWorkspaceWriter(tx: WriterHoldTx, i
     abandoned = await abandonUnverifiedRemoteWorkspaceEpoch(tx as Transaction, {
       companyId: workspace.companyId, workspaceId: workspace.id, runId: writer.id,
       epoch: authority.epoch, snapshotId: authority.snapshotId, location: authority.location,
+      savedCopies: input.savedCopies,
     });
   } catch (error) {
-    if (error instanceof Error && error.message === "remote_workspace_authority_changed") return null;
+    if (error instanceof Error && [SAVED_COPY_UNAVAILABLE, "remote_workspace_authority_changed"].includes(error.message)) return null;
     throw error;
   }
   if (input.wakeWaiters !== false) {

@@ -26,6 +26,7 @@ import { refuseCapRetry } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-tool-call-limit.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { UNVERIFIED_PROVIDER_FAILURE } from "./native-terminal-hold.js";
+import { savedWorkspaceCopy } from "../remote-workspace-saved-copy.js";
 import { issueService } from "../issues.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
@@ -237,7 +238,8 @@ export async function remoteWorkspaceReplacementEvidence(
   )) : [];
   const reused = operation ? null : await verifiedWorkspaceSnapshotReuse(db, {
     companyId: run.companyId, issueId, runId: run.id, reference, snapshot });
-  return { workspacePreserved: Boolean(operation || reused), providerStopped };
+  return { workspacePreserved: Boolean(operation || reused), providerStopped,
+    save: { companyId: run.companyId, workspaceId: workspace.id, snapshotId: snapshot.id } };
 }
 
 export function nativeReplacementPending() {
@@ -547,6 +549,12 @@ export async function reconcileSafeNativeReplacements(
       }
       const historyComplete = history === true;
       const remoteWorkspace = await remoteWorkspaceReplacementEvidence(db, run, coordinator.issueId, leases);
+      if (remoteWorkspace?.workspacePreserved && remoteWorkspace.save) {
+        const savedCopy = await savedWorkspaceCopy(db, remoteWorkspace.save);
+        // The next sweep asks a store that can't answer again. A denial would be final.
+        if (savedCopy === "unknown") continue;
+        if (savedCopy === "gone") remoteWorkspace.workspacePreserved = false;
+      }
       if (historicalListener && (!remoteWorkspace?.workspacePreserved || !remoteWorkspace.providerStopped || invocations.length)) continue;
       const noWorkspaceToSave = preClaim && !remoteWorkspace
         && run.runnerProfileJson?.nativeWorkspaceSync == null && nativeRunHasNoWorkspaceAccess(run);

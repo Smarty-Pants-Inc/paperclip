@@ -63,6 +63,7 @@ import {
   type ManagedPluginEnvironmentInput,
   type ManagedPluginEnvironmentReconcileAction,
 } from "./managed-plugin-environments.js";
+import { keepStopTimeSql } from "./remote-workspace-saved-copy-hold.js";
 
 /** Lease policies whose sandbox outlives its run: a reusable warm sandbox, and a
  * retain-on-failure sandbox kept stopped as a workspace-restore source. The
@@ -1816,7 +1817,9 @@ export function environmentService(db: Db) {
       const now = new Date();
       const releaseMetadata = options?.remoteExecutionTermination
         ? sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ remoteExecutionTermination: options.remoteExecutionTermination })}::jsonb`
-        : sql`${environmentLeases.metadata} - 'remoteExecutionTermination'`;
+        : status === "pending_cleanup"
+          ? sql`(${environmentLeases.metadata} - 'remoteExecutionTermination') || ${keepStopTimeSql(environmentLeases.metadata)}`
+          : sql`${environmentLeases.metadata} - 'remoteExecutionTermination'`;
       const cleanupSettled = options?.expectedPendingCleanupAttemptId && options.cleanupStatus === "success"
         && status !== "pending_cleanup";
       const row = await db.transaction(async tx => {
