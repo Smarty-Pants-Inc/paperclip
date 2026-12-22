@@ -1,0 +1,308 @@
+Commit: 9def132d9a2f7052eaedd2a0dd24f2a29e654186
+Command: node --test --test-reporter=spec tests/perf/agent-chat/open-timer.integration.test.mjs
+Tools: c9776a2a3131a9ebb2fbb5780c79ea7d41b9576e, with the final tests of 7f68b8ce58db92a3f54a1111a34f83c7d6ccbe64
+Network: a new network namespace with only the loopback interface
+Started: 2026-12-22T06:30:13Z
+Ended: 2026-12-22T06:38:27Z
+
+network interfaces: lo
+routes: 0
+TCP listeners before the run: 0
+✔ open timer rejects malformed DATABASE_URL without echoing credentials (66.276588ms)
+✔ open timer rejects non-loopback DATABASE_URL without echoing credentials (72.638253ms)
+✔ open timer rejects malformed ORIGIN without echoing credentials (103.300338ms)
+✔ open timer rejects non-loopback ORIGIN without echoing credentials (79.895822ms)
+✔ open timer refuses a database URL whose query names another database (110.039744ms)
+▶ open timer CLI
+  ✔ open timer refuses a missing database name before connecting (73.571949ms)
+  ✔ open timer refuses a name without _test before connecting (166.442406ms)
+  ▶ setting errors never forward filesystem, database or process diagnostics
+    ✔ DATABASE_URL (111.516288ms)
+    ✔ FIXTURE (79.950566ms)
+    ✔ COOKIE_JAR (94.877116ms)
+    ✔ VARIANTS (104.174534ms)
+    ✔ CHROME (467.336023ms)
+    ✔ UI_DIST_LINK (206.109784ms)
+    ✔ REQUEST_LOG (91.893964ms)
+    ✔ KINDS (112.368983ms)
+  ✔ setting errors never forward filesystem, database or process diagnostics (1278.304804ms)
+  ▶ a temporary folder failure names TMPDIR, not its path
+    ✔ work folder (133.409232ms)
+    ✔ cold profile (7848.520472ms)
+  ✔ a temporary folder failure names TMPDIR, not its path (7984.0576ms)
+  ▶ a rejected live upgrade and an inert ancestor each invalidate an open
+    ✔ rejected (4.876102ms)
+    ✔ inert (4.043527ms)
+    ✔ control (0.17031ms)
+    ✔ closed (0.056276ms)
+    ✔ pointer (0.061586ms)
+    ✔ blur (0.035908ms)
+    ✔ blocked (0.038632ms)
+    ✔ errors (0.218911ms)
+  ✔ a rejected live upgrade and an inert ancestor each invalidate an open (64304.087716ms)
+  ✔ identical JS, one preload apart: both valid and paired (29632.146953ms)
+  ✔ even pairs use the midpoint of the two middle Ready differences (50301.564343ms)
+  ✖ a socket or a field that is ready only after three seconds still gives a valid pair (28893.949075ms)
+  ✖ saved opens: Seen is the newest row the kept profile displayed before (49245.365465ms)
+  ✖ all kinds on a phone: Seen is the newest row the kept profile displayed before (105325.71843ms)
+  ✖ a new profile between two kept opens: Seen is the newest row the kept profile displayed before (59262.553716ms)
+  ▶ a run removes its own temporary folder and browsers, and nothing else
+    ✖ after a successful run (14507.804047ms)
+    ✖ after a failure during setup (568.116086ms)
+    ✖ after a failure with a browser open (10047.243018ms)
+  ✖ a run removes its own temporary folder and browsers, and nothing else (25125.671723ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=true) (13701.383597ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=false) (14167.216319ms)
+  ✔ the wrong HTML with the right entry excludes only its pair (41437.384052ms)
+  ✔ indistinguishable documents are refused before measuring (119.788602ms)
+✖ open timer CLI (493068.524467ms)
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["rejected","inert","control","closed","pointer","blur","blocked","errors"],"code":1,"summary":{"opens":8,"invalid":7,"invalidByReason":{"socket":2,"composer":4,"missingSeen":1,"failedRequest":1,"httpError":1}},"pairs":[],"opens":[{"mode":"rejected","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":190,"fresh":null,"wsOpen":null,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"inert","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":127,"fresh":154,"wsOpen":154,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":280,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":206,"fresh":206,"wsOpen":184,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"closed","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":114,"fresh":null,"wsOpen":null,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"pointer","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":71,"fresh":71,"wsOpen":53,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blur","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":160,"fresh":160,"wsOpen":134,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blocked","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":131,"fresh":131,"wsOpen":118,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"errors","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":null,"fresh":95,"wsOpen":71,"invalidReasons":["missingSeen","failedRequest","httpError"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","rich"],"code":0,"summary":{"opens":2,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[23],"medianMs":23,"faster":0,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":216,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":132,"fresh":132,"wsOpen":108,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"head","ready":239,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":152,"fresh":152,"wsOpen":128,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","font-first","control","rich"],"code":0,"summary":{"opens":4,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[228,-11],"medianMs":108.5,"faster":1,"pairs":2}],"opens":[{"mode":"control","variant":"base","ready":1208,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1159,"fresh":1159,"wsOpen":1136,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"font-first","variant":"head","ready":1436,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1380,"fresh":1380,"wsOpen":1364,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":1176,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1098,"fresh":1098,"wsOpen":1085,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"base","ready":1187,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1115,"fresh":1115,"wsOpen":1099,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["slow-socket","slow-field"],"code":1,"summary":{"opens":2,"invalid":2,"invalidByReason":{"socket":1,"composer":1}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[],"medianMs":null,"faster":0,"pairs":0}],"opens":[{"mode":"slow-socket","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":114,"fresh":null,"wsOpen":null,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"slow-field","variant":"head","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":146,"fresh":186,"wsOpen":186,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["cached","cached","cached","cached"],"code":0,"summary":{"opens":4,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"saved","readyDeltaMs":[58,-18],"medianMs":20,"faster":1,"pairs":2}],"opens":[{"mode":"cached","variant":"base","ready":1381,"artifactOk":true,"valid":true,"kind":"saved","seen":825,"fresh":1347,"wsOpen":1072,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1439,"artifactOk":true,"valid":true,"kind":"saved","seen":1368,"fresh":1368,"wsOpen":1086,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1421,"artifactOk":true,"valid":true,"kind":"saved","seen":846,"fresh":1380,"wsOpen":1087,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1439,"artifactOk":true,"valid":true,"kind":"saved","seen":1379,"fresh":1379,"wsOpen":1094,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["cached","cached","cached","cached","cached","cached","cached","control","cached","cached","control","cached"],"code":0,"summary":{"opens":12,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[20,-122],"medianMs":-51,"faster":1,"pairs":2},{"compare":"head - base","kind":"nostore","readyDeltaMs":[-67,13],"medianMs":-27,"faster":1,"pairs":2},{"compare":"head - base","kind":"saved","readyDeltaMs":[-25,7],"medianMs":-9,"faster":1,"pairs":2}],"opens":[{"mode":"cached","variant":"base","ready":1167,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1123,"fresh":1123,"wsOpen":1116,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1522,"artifactOk":true,"valid":true,"kind":"nostore","seen":1454,"fresh":1454,"wsOpen":1154,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1418,"artifactOk":true,"valid":true,"kind":"saved","seen":845,"fresh":1368,"wsOpen":1076,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1187,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1114,"fresh":1114,"wsOpen":1103,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1455,"artifactOk":true,"valid":true,"kind":"nostore","seen":1400,"fresh":1400,"wsOpen":1124,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1393,"artifactOk":true,"valid":true,"kind":"saved","seen":836,"fresh":1357,"wsOpen":1065,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1136,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1071,"fresh":1071,"wsOpen":1063,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":1282,"artifactOk":true,"valid":true,"kind":"nostore","seen":1183,"fresh":1183,"wsOpen":1163,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1424,"artifactOk":true,"valid":true,"kind":"saved","seen":853,"fresh":1367,"wsOpen":1084,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1258,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1180,"fresh":1180,"wsOpen":1137,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":1269,"artifactOk":true,"valid":true,"kind":"nostore","seen":1158,"fresh":1158,"wsOpen":1111,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1417,"artifactOk":true,"valid":true,"kind":"saved","seen":869,"fresh":1392,"wsOpen":1095,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["cached","cached","control","cached","cached","control"],"code":0,"summary":{"opens":6,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"saved","readyDeltaMs":[56],"medianMs":56,"faster":0,"pairs":1},{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[-43],"medianMs":-43,"faster":1,"pairs":1},{"compare":"head - base","kind":"nostore","readyDeltaMs":[20],"medianMs":20,"faster":0,"pairs":1}],"opens":[{"mode":"cached","variant":"base","ready":1389,"artifactOk":true,"valid":true,"kind":"saved","seen":839,"fresh":1349,"wsOpen":1080,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1172,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1131,"fresh":1131,"wsOpen":1114,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":1108,"artifactOk":true,"valid":true,"kind":"nostore","seen":1085,"fresh":1085,"wsOpen":1072,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1445,"artifactOk":true,"valid":true,"kind":"saved","seen":1394,"fresh":1394,"wsOpen":1107,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1129,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1076,"fresh":1076,"wsOpen":1064,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":1128,"artifactOk":true,"valid":true,"kind":"nostore","seen":1088,"fresh":1088,"wsOpen":1074,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"control","variant":"base","ready":149,"artifactOk":true,"valid":true,"kind":"saved","seen":80,"fresh":80,"wsOpen":50,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":90,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":70,"fresh":70,"wsOpen":56,"invalidReasons":[],"italic":true,"italicPlatform":null,"italicMissing":true}]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":156,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":98,"fresh":98,"wsOpen":77,"invalidReasons":[],"italic":false,"italicPlatform":null,"italicMissing":false}]}
+ℹ {"modes":["control","control","stale","control"],"code":1,"summary":{"opens":4,"invalid":1,"invalidByReason":{"wrongArtifact":1}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[-4],"medianMs":-4,"faster":1,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":176,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":94,"fresh":113,"wsOpen":113,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":172,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":113,"fresh":113,"wsOpen":87,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"stale","variant":"head","ready":null,"artifactOk":false,"valid":false,"kind":"afterbuild","seen":95,"fresh":103,"wsOpen":103,"invalidReasons":["wrongArtifact"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":226,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":128,"fresh":162,"wsOpen":162,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","control"],"code":1,"pairs":[],"opens":[]}
+ℹ tests 43
+ℹ suites 0
+ℹ pass 34
+ℹ fail 9
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 493729.100092
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:324:11
+✖ a socket or a field that is ready only after three seconds still gives a valid pair (28893.949075ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    [
+      {
+  +     invalidReasons: [
+  +       'socket'
+  +     ],
+  +     valid: false
+  -     invalidReasons: [],
+  -     valid: true
+      },
+      {
+  +     invalidReasons: [
+  +       'composer'
+  +     ],
+  +     valid: false
+  -     invalidReasons: [],
+  -     valid: true
+      }
+    ]
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:326:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:324:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: [ { valid: false, invalidReasons: [Array] }, { valid: false, invalidReasons: [Array] } ],
+    expected: [ { valid: true, invalidReasons: [] }, { valid: true, invalidReasons: [] } ],
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:342:13
+✖ saved opens: Seen is the newest row the kept profile displayed before (49245.365465ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      invalid: {},
+  +   seenOnlyAfterRefresh: [
+  +     'head saved 1',
+  +     'base saved 2'
+  +   ]
+  -   seenOnlyAfterRefresh: []
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:346:14)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:342:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { invalid: {}, seenOnlyAfterRefresh: [ 'head saved 1', 'base saved 2' ] },
+    expected: { invalid: {}, seenOnlyAfterRefresh: [] },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:342:13
+✖ all kinds on a phone: Seen is the newest row the kept profile displayed before (105325.71843ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      invalid: {},
+  +   seenOnlyAfterRefresh: [
+  +     'base nostore 1',
+  +     'head nostore 1'
+  +   ]
+  -   seenOnlyAfterRefresh: []
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:346:14)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:342:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { invalid: {}, seenOnlyAfterRefresh: [ 'base nostore 1', 'head nostore 1' ] },
+    expected: { invalid: {}, seenOnlyAfterRefresh: [] },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:342:13
+✖ a new profile between two kept opens: Seen is the newest row the kept profile displayed before (59262.553716ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      invalid: {},
+  +   seenOnlyAfterRefresh: [
+  +     'head saved 1'
+  +   ]
+  -   seenOnlyAfterRefresh: []
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:346:14)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:342:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { invalid: {}, seenOnlyAfterRefresh: [ 'head saved 1' ] },
+    expected: { invalid: {}, seenOnlyAfterRefresh: [] },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:367:13
+✖ after a successful run (14507.804047ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      browsers: 0,
+      code: 0,
+      folders: [
+  +     'open-timer-<random>',
+        'open-timer-other'
+      ]
+    }
+
+      at check (tests/perf/agent-chat/open-timer.integration.test.mjs:364:14)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:367:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:355:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { code: 0, folders: [ 'open-timer-<random>', 'open-timer-other' ], browsers: 0 },
+    expected: { code: 0, folders: [ 'open-timer-other' ], browsers: 0 },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:368:13
+✖ after a failure during setup (568.116086ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      browsers: 0,
+      code: 1,
+      folders: [
+  +     'open-timer-<random>',
+        'open-timer-other'
+      ]
+    }
+
+      at check (tests/perf/agent-chat/open-timer.integration.test.mjs:364:14)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:368:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:355:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { code: 1, folders: [ 'open-timer-<random>', 'open-timer-other' ], browsers: 0 },
+    expected: { code: 1, folders: [ 'open-timer-other' ], browsers: 0 },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:369:13
+✖ after a failure with a browser open (10047.243018ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   browsers: 9,
+  -   browsers: 0,
+      code: 1,
+      folders: [
+  +     'open-timer-<random>',
+        'open-timer-other'
+      ]
+    }
+
+      at check (tests/perf/agent-chat/open-timer.integration.test.mjs:364:14)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:372:13)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:369:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:355:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { code: 1, folders: [ 'open-timer-<random>', 'open-timer-other' ], browsers: 9 },
+    expected: { code: 1, folders: [ 'open-timer-other' ], browsers: 0 },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+Exit: 1

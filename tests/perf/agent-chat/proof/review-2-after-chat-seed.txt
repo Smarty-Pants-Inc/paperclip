@@ -1,0 +1,37 @@
+Commit: 7f68b8ce58db92a3f54a1111a34f83c7d6ccbe64
+Command: node --test --test-reporter=spec tests/perf/agent-chat/chat-seed.integration.test.mjs
+Network: a new network namespace with loopback and a dummy interface that leads nowhere. Without it Chrome reports that it is offline, and the app pauses its reads.
+Started: 2026-12-22T07:05:37Z
+Ended: 2026-12-22T07:07:49Z
+
+network interfaces: lo dummy0
+routes: 2
+TCP listeners before the run: 0
+▶ chat seed and browser spec
+  ✔ the browser spec refuses ?host= before any write (9513.073949ms)
+  ✔ without a saved chat the browser spec needs a database before any write (3439.502063ms)
+  ✔ a dropped seed call prints no session cookie (1602.713256ms)
+  ✔ the seed command signs in on an authenticated server and saves a chat the session can read (16325.710289ms)
+  ✔ the seed command refuses a database in the query before any write (894.531529ms)
+  ✔ the seed command refuses a host in the query before any write (1066.410206ms)
+  ✔ the seed command refuses a name that does not end in _test before any write (1197.525806ms)
+  ✔ the seed command refuses another host before any write (1204.838682ms)
+  ✔ the seed command refuses a malformed address before any write (948.108623ms)
+  ✔ the seed command refuses a server that is not on loopback (1048.988423ms)
+  ✔ the browser spec seeds without printing a database notice (16638.829175ms)
+  ✔ even with a saved chat the browser spec refuses ?host= before any write (3911.255135ms)
+  ✔ a full-history read with an empty query fails "cold long chat" (8353.482681ms)
+  ✔ a full-history read with an empty query fails "older comment link" (8111.589673ms)
+  ✔ a dropped reply prints no agent key, and the key is revoked (8243.488581ms)
+  ✔ a lost 201 response from key creation still leaves the new key revoked (9435.088178ms)
+✔ chat seed and browser spec (131825.104336ms)
+ℹ tests 17
+ℹ suites 0
+ℹ pass 17
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 132060.231048
+
+Exit: 0

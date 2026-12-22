@@ -1,0 +1,93 @@
+Commit: 7f68b8ce58db92a3f54a1111a34f83c7d6ccbe64
+Command: node --test --test-reporter=spec tests/perf/agent-chat/open-timer.integration.test.mjs
+Network: a new network namespace with only the loopback interface
+Started: 2026-12-22T06:40:24Z
+Ended: 2026-12-22T06:52:03Z
+
+network interfaces: lo
+routes: 0
+TCP listeners before the run: 0
+✔ open timer rejects malformed DATABASE_URL without echoing credentials (84.704254ms)
+✔ open timer rejects non-loopback DATABASE_URL without echoing credentials (85.528627ms)
+✔ open timer rejects malformed ORIGIN without echoing credentials (77.094027ms)
+✔ open timer rejects non-loopback ORIGIN without echoing credentials (47.31499ms)
+✔ open timer refuses a database URL whose query names another database (49.243334ms)
+▶ open timer CLI
+  ✔ open timer refuses a missing database name before connecting (168.468197ms)
+  ✔ open timer refuses a name without _test before connecting (112.12592ms)
+  ▶ setting errors never forward filesystem, database or process diagnostics
+    ✔ DATABASE_URL (81.172642ms)
+    ✔ FIXTURE (118.061232ms)
+    ✔ COOKIE_JAR (116.288702ms)
+    ✔ VARIANTS (71.784706ms)
+    ✔ CHROME (443.020701ms)
+    ✔ UI_DIST_LINK (183.832083ms)
+    ✔ REQUEST_LOG (84.079599ms)
+    ✔ KINDS (73.629712ms)
+  ✔ setting errors never forward filesystem, database or process diagnostics (1177.6247ms)
+  ▶ a temporary folder failure names TMPDIR, not its path
+    ✔ work folder (96.641612ms)
+    ✔ cold profile (7201.380571ms)
+  ✔ a temporary folder failure names TMPDIR, not its path (7301.132442ms)
+  ▶ a rejected live upgrade and an inert ancestor each invalidate an open
+    ✔ rejected (1.106776ms)
+    ✔ inert (0.14345ms)
+    ✔ control (0.076404ms)
+    ✔ closed (0.046948ms)
+    ✔ pointer (0.03704ms)
+    ✔ blur (0.044233ms)
+    ✔ blocked (0.051848ms)
+    ✔ errors (0.157076ms)
+  ✔ a rejected live upgrade and an inert ancestor each invalidate an open (174879.97747ms)
+  ✔ identical JS, one preload apart: both valid and paired (28322.85937ms)
+  ✔ even pairs use the midpoint of the two middle Ready differences (47785.2645ms)
+  ✔ a socket or a field that is ready only after three seconds still gives a valid pair (33631.000566ms)
+  ✔ saved opens: Seen is the newest row the kept profile displayed before (78360.06377ms)
+  ✔ all kinds on a phone: Seen is the newest row the kept profile displayed before (130225.862924ms)
+  ✔ a new profile between two kept opens: Seen is the newest row the kept profile displayed before (93838.532741ms)
+  ▶ a run removes its own temporary folder and browsers, and nothing else
+    ✔ after a successful run (19955.271395ms)
+    ✔ after a failure during setup (567.09773ms)
+    ✔ after a failure with a browser open (11180.614182ms)
+  ✔ a run removes its own temporary folder and browsers, and nothing else (31707.193828ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=true) (13866.643086ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=false) (14273.269715ms)
+  ✔ the wrong HTML with the right entry excludes only its pair (41728.426453ms)
+  ✔ indistinguishable documents are refused before measuring (64.321969ms)
+✔ open timer CLI (698673.984625ms)
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["rejected","inert","control","closed","pointer","blur","blocked","errors"],"code":1,"summary":{"opens":8,"invalid":7,"invalidByReason":{"socket":2,"composer":4,"missingSeen":1,"failedRequest":1,"httpError":1}},"pairs":[],"opens":[{"mode":"rejected","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":118,"fresh":null,"wsOpen":null,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"inert","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":75,"fresh":75,"wsOpen":65,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":168,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":105,"fresh":105,"wsOpen":92,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"closed","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":248,"fresh":null,"wsOpen":null,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"pointer","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":108,"fresh":108,"wsOpen":89,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blur","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":126,"fresh":126,"wsOpen":121,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blocked","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":169,"fresh":169,"wsOpen":158,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"errors","variant":"base","ready":null,"artifactOk":true,"valid":false,"kind":"afterbuild","seen":null,"fresh":127,"wsOpen":102,"invalidReasons":["missingSeen","failedRequest","httpError"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","rich"],"code":0,"summary":{"opens":2,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[4],"medianMs":4,"faster":0,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":102,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":55,"fresh":76,"wsOpen":76,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"head","ready":106,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":44,"fresh":44,"wsOpen":41,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","font-first","control","rich"],"code":0,"summary":{"opens":4,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[237,47],"medianMs":142,"faster":0,"pairs":2}],"opens":[{"mode":"control","variant":"base","ready":1181,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1119,"fresh":1119,"wsOpen":1099,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"font-first","variant":"head","ready":1418,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1364,"fresh":1364,"wsOpen":1345,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":1168,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1083,"fresh":1083,"wsOpen":1072,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"base","ready":1121,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1076,"fresh":1076,"wsOpen":1057,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["slow-socket","slow-field"],"code":0,"summary":{"opens":2,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[58],"medianMs":58,"faster":0,"pairs":1}],"opens":[{"mode":"slow-socket","variant":"base","ready":3164,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":54,"fresh":3117,"wsOpen":3117,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"slow-field","variant":"head","ready":3222,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":105,"fresh":125,"wsOpen":125,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["cached","cached","cached","cached"],"code":0,"summary":{"opens":4,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"saved","readyDeltaMs":[-1,-43],"medianMs":-22,"faster":2,"pairs":2}],"opens":[{"mode":"cached","variant":"base","ready":1412,"artifactOk":true,"valid":true,"kind":"saved","seen":852,"fresh":1376,"wsOpen":1093,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1411,"artifactOk":true,"valid":true,"kind":"saved","seen":876,"fresh":1395,"wsOpen":1119,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1377,"artifactOk":true,"valid":true,"kind":"saved","seen":811,"fresh":1339,"wsOpen":1059,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1420,"artifactOk":true,"valid":true,"kind":"saved","seen":839,"fresh":1387,"wsOpen":1091,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["cached","cached","cached","cached","cached","cached","cached","control","cached","cached","control","cached"],"code":0,"summary":{"opens":12,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[-54,-43],"medianMs":-48.5,"faster":2,"pairs":2},{"compare":"head - base","kind":"nostore","readyDeltaMs":[-57,21],"medianMs":-18,"faster":1,"pairs":2},{"compare":"head - base","kind":"saved","readyDeltaMs":[47,-27],"medianMs":10,"faster":1,"pairs":2}],"opens":[{"mode":"cached","variant":"base","ready":1202,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1152,"fresh":1152,"wsOpen":1137,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1407,"artifactOk":true,"valid":true,"kind":"nostore","seen":850,"fresh":1383,"wsOpen":1102,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1371,"artifactOk":true,"valid":true,"kind":"saved","seen":832,"fresh":1358,"wsOpen":1079,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1148,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1078,"fresh":1078,"wsOpen":1065,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1350,"artifactOk":true,"valid":true,"kind":"nostore","seen":822,"fresh":1331,"wsOpen":1060,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1418,"artifactOk":true,"valid":true,"kind":"saved","seen":845,"fresh":1378,"wsOpen":1077,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1091,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1057,"fresh":1057,"wsOpen":1051,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":1191,"artifactOk":true,"valid":true,"kind":"nostore","seen":1149,"fresh":1149,"wsOpen":1137,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1344,"artifactOk":true,"valid":true,"kind":"saved","seen":807,"fresh":1333,"wsOpen":1060,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1134,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1090,"fresh":1090,"wsOpen":1071,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":1170,"artifactOk":true,"valid":true,"kind":"nostore","seen":1107,"fresh":1107,"wsOpen":1082,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1371,"artifactOk":true,"valid":true,"kind":"saved","seen":841,"fresh":1351,"wsOpen":1070,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["cached","cached","control","cached","cached","control"],"code":0,"summary":{"opens":6,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"saved","readyDeltaMs":[-18],"medianMs":-18,"faster":1,"pairs":1},{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[10],"medianMs":10,"faster":0,"pairs":1},{"compare":"head - base","kind":"nostore","readyDeltaMs":[-47],"medianMs":-47,"faster":1,"pairs":1}],"opens":[{"mode":"cached","variant":"base","ready":1451,"artifactOk":true,"valid":true,"kind":"saved","seen":890,"fresh":1408,"wsOpen":1121,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"base","ready":1204,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1107,"fresh":1107,"wsOpen":1084,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":1173,"artifactOk":true,"valid":true,"kind":"nostore","seen":1105,"fresh":1105,"wsOpen":1098,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1433,"artifactOk":true,"valid":true,"kind":"saved","seen":880,"fresh":1415,"wsOpen":1125,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"cached","variant":"head","ready":1214,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":1127,"fresh":1127,"wsOpen":1107,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":1126,"artifactOk":true,"valid":true,"kind":"nostore","seen":1097,"fresh":1097,"wsOpen":1087,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"control","variant":"base","ready":129,"artifactOk":true,"valid":true,"kind":"saved","seen":102,"fresh":102,"wsOpen":89,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":133,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":101,"fresh":101,"wsOpen":68,"invalidReasons":[],"italic":true,"italicPlatform":null,"italicMissing":true}]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":185,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":127,"fresh":127,"wsOpen":122,"invalidReasons":[],"italic":false,"italicPlatform":null,"italicMissing":false}]}
+ℹ {"modes":["control","control","stale","control"],"code":1,"summary":{"opens":4,"invalid":1,"invalidByReason":{"wrongArtifact":1}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[-71],"medianMs":-71,"faster":1,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":209,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":165,"fresh":165,"wsOpen":152,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":138,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":65,"fresh":65,"wsOpen":58,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"stale","variant":"head","ready":null,"artifactOk":false,"valid":false,"kind":"afterbuild","seen":125,"fresh":125,"wsOpen":110,"invalidReasons":["wrongArtifact"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":179,"artifactOk":true,"valid":true,"kind":"afterbuild","seen":118,"fresh":118,"wsOpen":106,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","control"],"code":1,"pairs":[],"opens":[]}
+ℹ tests 43
+ℹ suites 0
+ℹ pass 43
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 699349.518951
+
+Exit: 0

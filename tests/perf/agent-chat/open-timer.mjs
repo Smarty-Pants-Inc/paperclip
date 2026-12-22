@@ -22,6 +22,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, symlinkSync, renameSync, unlinkSync, realpathSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -111,6 +112,16 @@ const cookies = jar.split("\n").filter(l => l.includes("\t")).map(l => {
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const runId = Date.now().toString(36);
 const work = temporaryFolder(join(tmpdir(), "open-timer-"));
+const browsers = new Set(); // Closes each Chrome that this run started and that still runs.
+// Runs when this module ends, also on an error. Report a failed cleanup without hiding that error.
+await using _cleanup = { async [Symbol.asyncDispose]() {
+  const report = text => { console.error(text); process.exitCode = 1; };
+  for (const close of browsers) await close();
+  await sql.end({ timeout: 5 }).catch(() => report("Close failed; check PAPERCLIP_OPEN_TIMER_DATABASE_URL"));
+  // Chrome's helper processes can write for a moment after it exits, so allow retries.
+  await rm(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    .catch(() => report("Cannot remove this run's temporary folder; check TMPDIR"));
+} };
 
 // The server reads index.html per request and /assets/ names are hashed, so flipping the link switches builds.
 function pointAt(dist) {
@@ -133,17 +144,21 @@ async function launch(userDir = temporaryFolder(join(work, "cold-"))) {
     chrome = cpus ? spawn("taskset", ["-c", cpus, bin, ...args], { stdio: "ignore" }) : spawn(bin, args, { stdio: "ignore" });
     await once(chrome, "spawn");
   } catch { throw new Error("Check PAPERCLIP_OPEN_TIMER_CHROME and PAPERCLIP_OPEN_TIMER_CHROME_CPUS"); }
-  let wsUrl;
+  const exited = new Promise(r => chrome.once("exit", r));
+  let wsUrl, ws;
+  const close = async () => {
+    browsers.delete(close);
+    if (ws?.readyState === WebSocket.OPEN) { await raw("Browser.close"); ws.close(); await sleep(500); }
+    chrome.kill("SIGKILL"); await exited; await sleep(300);
+  };
+  browsers.add(close);
   for (let i = 0; i < 100 && !wsUrl; i++) {
     await sleep(200);
     try { wsUrl = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl; } catch {}
   }
-  if (!wsUrl) {
-    chrome.kill();
-    throw new Error("Browser did not start; check PAPERCLIP_OPEN_TIMER_CHROME and PAPERCLIP_OPEN_TIMER_CHROME_CPUS");
-  }
+  if (!wsUrl) throw new Error("Browser did not start; check PAPERCLIP_OPEN_TIMER_CHROME and PAPERCLIP_OPEN_TIMER_CHROME_CPUS");
   // Browser-level, flat sessions: service workers are attached too, so their own fetches are seen and throttled.
-  const ws = withSetting("CHROME", () => new WebSocket(wsUrl));
+  ws = withSetting("CHROME", () => new WebSocket(wsUrl));
   await new Promise(r => ws.addEventListener("open", r, { once: true }));
   let id = 0, pageSession = null, pageReady; const pending = new Map(), listeners = new Set(), swSessions = new Set();
   const attached = new Promise(r => { pageReady = r; });
@@ -186,15 +201,15 @@ async function launch(userDir = temporaryFolder(join(work, "cold-"))) {
   await throttle(pageSession);
   for (const c of cookies) await send("Network.setCookie", { ...c, url: origin });
   const evaluate = async (expression) => (await send("Runtime.evaluate", { returnByValue: true, expression })).result?.result?.value;
-  const close = async () => { try { await raw("Browser.close"); } catch {} ws.close(); await sleep(500); chrome.kill("SIGKILL"); await sleep(300); };
   return { send, listeners, evaluate, swSessions, page: () => pageSession, close, scriptId: null };
 }
 
-// Clocks from navigation start. Seen: the previous visit's newest row painted in view. Fresh: the row added while the
-// page was closed painted in view, and the live socket open. Ready: Fresh and an editable composer. "Painted in view"
-// excludes rows under the loading shell and rows the thread keeps hidden until its layout settles.
+// Clocks from navigation start. Seen: row A painted in view, the newest row this kept profile displayed before (a new
+// profile has none: the newest row already in the chat). Fresh: row B, added while the page was closed, painted in view,
+// and the live socket open. Ready: Fresh and an editable composer. "Painted in view" excludes rows under the loading
+// shell and rows the thread keeps hidden until its layout settles.
 const observer = (A, B) => `
-  window.__clk = { t0: 0, aVis: null, bVis: null, mounted: null, A: ${JSON.stringify(A)}, B: ${JSON.stringify(B)} };
+  window.__clk = { t0: 0, aVis: null, bVis: null, mounted: null, A: ${JSON.stringify(A ?? null)}, B: ${JSON.stringify(B)} };
   const inView = (m) => {
     if (!document.body) return false;
     const n = document.evaluate("//*[contains(text(), '" + m + "')]", document.body, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
@@ -204,7 +219,7 @@ const observer = (A, B) => `
   };
   let queued = false, notified = false;
   const check = () => { queued = false; const c = __clk, now = performance.now() - c.t0;
-    if (c.aVis == null && inView(c.A)) c.aVis = now;
+    if (c.aVis == null && c.A && inView(c.A)) c.aVis = now;
     if (c.bVis == null && inView(c.B)) c.bVis = now;
     if (c.mounted == null && document.querySelector('[data-testid="task-chat-composer-input"]')) c.mounted = now;
     if (!notified && c.bVis != null && c.mounted != null) { notified = true; window.__openTimerPaint(""); }
@@ -300,21 +315,23 @@ function nextObservation(b) {
 }
 
 async function waitDone(b, live, maxMs = 30000) {
-  let v, input, wsOpenTs;
+  let v, input, wsOpenTs, doneAt;
   const probe = async () => {
     const socket = live.open();
     input = await probeComposer(b);
     // The same socket must stay open through the edit, not through the later request observation.
     wsOpenTs = socket === live.open() ? socket : null;
+    if (input !== undefined) doneAt = Date.now();
   };
   const start = Date.now();
   while (Date.now() - start < maxMs) {
     await nextObservation(b);
-    v = await b.evaluate("window.__clk && ({...window.__clk, now: performance.now() - window.__clk.t0})");
+    v = await b.evaluate("window.__clk");
     if (v?.bVis == null || v.mounted == null) continue;
-    // Wait for focusability but send at most one test character. Prime opens don't type.
-    if (input === undefined && live?.open() != null) await probe();
-    if (v.now - Math.max(v.bVis, v.mounted, input ?? 0) > 2000) break;
+    // Wait for the socket and a focusable field until the deadline, but send at most one test character. Unmeasured visits don't type.
+    if (!live) doneAt ??= Date.now();
+    else if (input === undefined && live.open() != null) await probe();
+    if (doneAt && Date.now() - doneAt > 2000) break; // Two more seconds of requests.
   }
   // Diagnose the gates independently even when a missing row or socket prevented Ready.
   if (live && input === undefined) await probe();
@@ -342,11 +359,18 @@ async function italicCheck(b, B) {
 const samples = [];
 const profileDir = (v) => join(work, `kept-${v}`);
 let lastB = await addRow();
+const displayed = new Map(); // The newest row that each build's kept profile really had in view.
+// An unmeasured open with the kept profile, in its own browser, so that the profile has displayed the newest row.
+async function visit(v) {
+  const b = await launch(profileDir(v.name));
+  await arm(b, lastB, lastB); await b.send("Page.navigate", { url: origin + chatPath });
+  if ((await waitDone(b)).bVis != null) displayed.set(v.name, lastB);
+  await sleep(2000);
+  await b.close();
+}
 for (const v of variants) { // prime each kept profile once, so "nostore" and "saved" start from a visited page
   pointAt(v.dist); await sleep(300);
-  const b = await launch(profileDir(v.name));
-  await arm(b, lastB, lastB); await b.send("Page.navigate", { url: origin + chatPath }); await waitDone(b); await sleep(2000);
-  await b.close();
+  await visit(v);
 }
 for (let round = 1; round <= rounds; round++) {
   for (const v of variants.map((_, i) => variants[(i + round - 1) % variants.length])) { // order rotates per round
@@ -354,10 +378,17 @@ for (let round = 1; round <= rounds; round++) {
     let keep = null;
     for (const kind of kinds) {
       // afterbuild: a new profile (no cache, no storage). nostore: kept profile, site storage and worker cleared, HTTP cache kept. saved: all kept.
-      const b = kind === "afterbuild" ? await launch() : (keep ??= await launch(profileDir(v.name)));
+      // Each round visits the kept profile first, for every build, so both sides of a pair had the same preparation.
+      // Visit again if another kind added a row since: two rows back can be out of view on a phone.
+      if (kind !== "afterbuild" && (!keep || displayed.get(v.name) !== lastB)) {
+        await keep?.close();
+        await visit(v);
+        keep = await launch(profileDir(v.name));
+      }
+      const b = kind === "afterbuild" ? await launch() : keep;
       await b.send("Page.navigate", { url: "about:blank" }); await sleep(800);
       if (kind === "nostore") await b.send("Storage.clearDataForOrigin", { origin, storageTypes: "local_storage,indexeddb,cache_storage,service_workers" });
-      const A = lastB, B = await addRow();
+      const A = b === keep ? displayed.get(v.name) : lastB, B = await addRow();
       await arm(b, A, B);
       const reqs = new Map(), swReqs = new Map(), live = trackLiveSocket();
       const frameId = (await b.send("Page.getFrameTree")).result.frameTree.frame.id;
@@ -431,13 +462,13 @@ for (let round = 1; round <= rounds; round++) {
         writeFileSync(join(REQLOG, `${v.name}-${kind}-r${round}.json`), JSON.stringify(requests, null, 1));
       });
       lastB = B;
+      if (b === keep && c.bVis != null) displayed.set(v.name, B);
       if (b !== keep) await b.close();
       await sleep(1000);
     }
     if (keep) await keep.close();
   }
 }
-try { await sql.end(); } catch { throw new Error("Close failed; check PAPERCLIP_OPEN_TIMER_DATABASE_URL"); }
 
 // Paired summary against the first variant: per kind, each other variant's Ready minus the first one's, per round.
 const base = variants[0].name;

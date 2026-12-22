@@ -1,0 +1,31 @@
+Commit: 7f68b8ce58db92a3f54a1111a34f83c7d6ccbe64
+Command: node tests/perf/agent-chat/open-timer.mjs, after README steps 3 and 4, run by a local script that prints one line per open
+Settings: two rounds, all kinds, PAPERCLIP_OPEN_TIMER_PHONE=1 _CPU=4 _LATENCY_MS=90 _DOWN_BPS=1125000 _UP_BPS=187500. Build head is build base without the italic font preload. Functional check only: all processes shared the processors.
+Network: a new network namespace with loopback and a dummy interface that leads nowhere. Without it Chrome reports that it is offline, and the app pauses its reads.
+Started: 2026-12-22T07:07:49Z
+Ended: 2026-12-22T07:15:20Z
+
+network interfaces: lo dummy0
+routes: 2
+TCP listeners before the run: 0
+preload removed in head: true
+seed exit 0 true
+1 base afterbuild seen 11604 ws 8098 fresh 11604 ready 13584  true
+1 base nostore seen 10778 ws 6647 fresh 10778 ready 12362  true
+1 base saved seen 16767 ws 6408 fresh 16767 ready 19349  true
+1 head afterbuild seen 12740 ws 9602 fresh 12740 ready 14323  true
+1 head nostore seen 12291 ws 6818 fresh 12291 ready 14882  true
+1 head saved seen 19412 ws 5893 fresh 19412 ready 22173  true
+2 head afterbuild seen 13070 ws 8725 fresh 13070 ready 14977  true
+2 head nostore seen 13945 ws 8566 fresh 13945 ready 16998  true
+2 head saved seen 17270 ws 4656 fresh 17270 ready 19564  true
+2 base afterbuild seen 14589 ws 7437 fresh 14589 ready 17180  true
+2 base nostore seen 12648 ws 8420 fresh 12648 ready 14613  true
+2 base saved seen 14443 ws 5834 fresh 14443 ready 16295  true
+{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[739,-2203],"medianMs":-732,"faster":1,"pairs":2}
+{"compare":"head - base","kind":"nostore","readyDeltaMs":[2520,2385],"medianMs":2452.5,"faster":0,"pairs":2}
+{"compare":"head - base","kind":"saved","readyDeltaMs":[2824,3269],"medianMs":3046.5,"faster":0,"pairs":2}
+{"opens":12,"invalid":0,"invalidByReason":{}}
+timer exit 0 left in its TMPDIR: []
+
+Exit: 0
