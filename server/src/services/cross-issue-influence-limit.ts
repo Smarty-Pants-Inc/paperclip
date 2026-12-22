@@ -4,6 +4,7 @@ import { activityLog, agents, heartbeatRuns, issues } from "@paperclipai/db";
 import { CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT, isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { heartbeatRunJsonKeys } from "./heartbeat/run-json-keys.js";
 import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 
 /**
@@ -206,7 +207,8 @@ export async function observeCrossIssueInfluence(
         companyId: heartbeatRuns.companyId,
         agentId: heartbeatRuns.agentId,
         responsibleUserId: heartbeatRuns.responsibleUserId,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
+        // Every key readRunSourceIssueId reads.
+        contextSnapshot: heartbeatRunJsonKeys(heartbeatRuns.contextSnapshot, ["issueId", "taskId"]),
         // The run's own agent, read under the same lock: its trust sizes the cap.
         agentPermissions: sql<unknown>`(select ${agents.permissions} from ${agents} where ${agents.id} = ${heartbeatRuns.agentId} and ${agents.companyId} = ${heartbeatRuns.companyId})`.mapWith(agents.permissions),
       })

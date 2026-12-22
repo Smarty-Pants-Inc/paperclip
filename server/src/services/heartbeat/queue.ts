@@ -41,6 +41,7 @@ import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, 
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
+import { heartbeatRunJsonKeys } from "./run-json-keys.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
@@ -3028,8 +3029,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                             )
                             .for("update")
                         : Promise.resolve([]),
+                      // Only what the claim reads; the row's large columns stay in the database.
                       claimTx
-                        .select()
+                        .select({
+                          status: heartbeatRuns.status,
+                          startedAt: heartbeatRuns.startedAt,
+                          resultJson: heartbeatRunJsonKeys(heartbeatRuns.resultJson, ["configurationSupersession"]),
+                        })
                         .from(heartbeatRuns)
                         .where(
                           and(
