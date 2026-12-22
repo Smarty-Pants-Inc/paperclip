@@ -7,6 +7,8 @@ export interface PluginEnvironmentSyncErrorDiagnostic {
   exitCode?: number;
   transferStep?: EnvironmentSyncTransferStep;
   transferFailureKind?: EnvironmentSyncTransferFailureKind;
+  // Fork: how long the provider asked to wait, in milliseconds from this failure. It may only hold a retry back.
+  retryAfterMs?: number;
 }
 
 const TRANSFER_STEPS = new Set([
@@ -83,6 +85,23 @@ function integer(value: unknown, minimum: number, maximum: number): number | und
     ? value : undefined;
 }
 
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Fork: the longest wait that these fields of an error ask for, in milliseconds from now; undefined when none does.
+ * `retryAfterMs` and `retryAfterSeconds` are lengths; `unavailableUntil` and `retryAt` are ISO 8601 times or a `Date`;
+ * `retryAfterAt` is epoch milliseconds. Only fields are read, never an error's text.
+ */
+export function readAskedWaitMs(value: unknown, nowMs = Date.now()): number | undefined {
+  const time = (at: unknown) => at instanceof Date ? at.getTime() : typeof at === "string" && ISO_TIME.test(at) ? Date.parse(at) : Number.NaN;
+  const length = (of: unknown) => typeof of === "number" ? of : Number.NaN;
+  const asked = [
+    length(field(value, "retryAfterMs")), length(field(value, "retryAfterSeconds")) * 1000,
+    time(field(value, "unavailableUntil")) - nowMs, time(field(value, "retryAt")) - nowMs, length(field(value, "retryAfterAt")) - nowMs,
+  ].filter(ms => Number.isFinite(ms) && ms > 0);
+  return asked.length ? Math.min(Math.ceil(Math.max(...asked)), Number.MAX_SAFE_INTEGER) : undefined;
+}
+
 function sanitize(value: unknown): PluginEnvironmentSyncErrorDiagnostic | undefined {
   const code = field(value, "errorCode");
   const errorCode = typeof code === "string" && ERROR_CODES.has(code) ? code : "unknown";
@@ -92,9 +111,11 @@ function sanitize(value: unknown): PluginEnvironmentSyncErrorDiagnostic | undefi
   const kind = field(value, "transferFailureKind");
   const transferStep = typeof step === "string" && TRANSFER_STEPS.has(step as EnvironmentSyncTransferStep) ? step as EnvironmentSyncTransferStep : undefined;
   const transferFailureKind = typeof kind === "string" && TRANSFER_FAILURE_KINDS.has(kind as EnvironmentSyncTransferFailureKind) ? kind as EnvironmentSyncTransferFailureKind : undefined;
-  if (errorCode === "unknown" && httpStatus === undefined && exitCode === undefined && !transferStep && !transferFailureKind) return undefined;
+  const retryAfterMs = readAskedWaitMs(value); // Fork: a wait alone is evidence too.
+  if (errorCode === "unknown" && httpStatus === undefined && exitCode === undefined && !transferStep && !transferFailureKind && retryAfterMs === undefined) return undefined; // Fork
   return { errorCode, ...(httpStatus !== undefined ? { httpStatus } : {}), ...(exitCode !== undefined ? { exitCode } : {}),
     ...(transferStep ? { transferStep } : {}), ...(transferFailureKind ? { transferFailureKind } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}), // Fork
   };
 }
 
@@ -116,7 +137,24 @@ function captureDiagnostic(error: unknown): PluginEnvironmentSyncErrorDiagnostic
     diagnostic.exitCode ??= integer(field(current, "exitCode"), 1, 255) ?? integer(code, 1, 255);
     current = field(current, "cause");
   }
+  // Fork: a plug-in that names no wait sends what it always sent.
+  diagnostic.retryAfterMs = Math.max(diagnostic.retryAfterMs ?? 0, askedWaitOfChainMs(error) ?? 0) || undefined;
   return sanitize(diagnostic);
+}
+
+/** Fork: the longest wait that a thrown error or a cause of it names. */
+function askedWaitOfChainMs(error: unknown): number | undefined {
+  let longest = 0;
+  for (let current = error, depth = 0; current && typeof current === "object" && depth < 4; current = field(current, "cause"), depth++) {
+    longest = Math.max(longest, readAskedWaitMs(current) ?? 0);
+  }
+  return longest || undefined;
+}
+
+/** Fork: a failed command sends no evidence but this: how long the provider asked to wait. Without such a wait, nothing. */
+export function environmentExecuteErrorData(error: unknown): unknown {
+  const retryAfterMs = askedWaitOfChainMs(error);
+  return retryAfterMs === undefined ? undefined : { schema: "paperclip/environment-execute-error/v1", diagnostic: { retryAfterMs } };
 }
 
 export function environmentSyncErrorData(error: unknown): unknown {
