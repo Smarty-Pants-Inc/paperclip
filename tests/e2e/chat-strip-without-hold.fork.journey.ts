@@ -53,8 +53,9 @@ test("a stopped chat that nothing holds asks for a message, not for Retry, and a
   const sql = createSql();
   try {
     const run = { companyId: f.company.id, agentId: f.agent.id, issueId: chat.id };
-    await endedRun(sql, { ...run, secondsAgo: 2, status: "failed", errorCode: "adapter_failed", error: "Native session failed", started: true });
-    const named = await endedRun(sql, { ...run, secondsAgo: 1, status: "cancelled", errorCode: "issue_not_in_progress", started: false,
+    await endedRun(sql, { ...run, secondsAgo: 1, status: "failed", errorCode: "adapter_failed", error: "Native session failed", started: true });
+    // The newest run is the one the server names, also where the first reply took less than a second.
+    const named = await endedRun(sql, { ...run, secondsAgo: 0, status: "cancelled", errorCode: "issue_not_in_progress", started: false,
       error: "Cancelled because resolved-interaction continuation issue is no longer in_progress (current status: blocked) before the queued run could start" });
     await sql`update issues set status = 'blocked', updated_at = now() where id = ${chat.id}::uuid`;
 
