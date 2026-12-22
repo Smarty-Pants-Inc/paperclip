@@ -3811,7 +3811,8 @@ export function heartbeatService(
       if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
         const pin = parseObject(context.preTurnRetrySession);
         const reset = await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
-          : await retiredOpeningReset(db, run, acquired, pin, context.previousRunId,
+          // The server's own next run names its failed start in retryOfRunId; its previousRunId can be an older run.
+          : await retiredOpeningReset(db, run, acquired, pin, pin.failedStartId ?? run.retryOfRunId ?? context.previousRunId,
             preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null);
         if (reset) {
           delete context.preTurnRetrySession;

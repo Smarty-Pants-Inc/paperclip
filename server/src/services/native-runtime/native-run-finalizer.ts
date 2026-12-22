@@ -116,6 +116,7 @@ import {
   hasMaterializedNativeReviewResponse,
   restoreNativeChatReviewPresentationInTransaction,
 } from "./native-chat-review-presentation.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import {
@@ -2055,7 +2056,7 @@ export async function finalizeNativeRun(input: {
         ? ensureNativePlanReviewCard(input.db, {
             companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
           }).catch((error: unknown) => {
-            logger.warn({ runId: run.id, issueId: authoritativeIssue.id, error }, "Plan review card could not be opened at settle; recovery will retry");
+            logger.warn({ runId: run.id, issueId: authoritativeIssue.id, ...boundedErrorFields(error) }, "Plan review card could not be opened at settle; recovery will retry");
             return null;
           })
         : Promise.resolve(null),
