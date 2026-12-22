@@ -363,8 +363,8 @@ keeps one receipt per act, for seven days, with one state:
 - `outcome_unknown`: the sender got no usable answer (no answer within 15
   seconds, a server error, an answer it could not read), or the receiving
   server stopped while running it. The act may have run; it never runs again;
-- `not_executed` (sender only): the other server has no record of it, so it
-  never ran there.
+- `not_executed` (sender only): the other server has no record of it and can no
+  longer accept the attempt, so it never ran there.
 
 A repeat with the same identity runs nothing new. A settled receipt answers here.
 An unknown outcome is settled by a **status query**: the same act id with
@@ -375,10 +375,18 @@ unanswered attempt, and a repeat of the agent's call asks too. The time of the
 first query is stored with the unknown outcome, in the same write, so a server
 that starts again with the guard on resumes the queries independently of receipt
 purge. If it restarts while an unanswered send is still within the 60-second
-bound, it checks again after the bound and asks for status only. `not_found`
-makes the sender's receipt `not_executed`; a later run the person's own message
-started may then send it again with the same key. The
-receiving server lets an act stay `in_progress` for at most 60 seconds (the
+bound, it checks again after the bound and asks for status only.
+
+An attempt can arrive after a status query found nothing. So `not_found` makes
+the sender's receipt `not_executed` only when the query was signed at least 121
+seconds after the last attempt: the statement's 60 seconds, the 30-second clock
+allowance twice (the other clock may run behind) and the last whole second. Until
+then the outcome stays unknown and the queries go on. A later run the person's
+own message started may then send the act again with the same key. A miss that
+arrives after a later attempt was sent changes nothing. An attempt refused
+`statement_replayed` stays unknown as well: a copy of it was accepted there.
+
+The receiving server lets an act stay `in_progress` for at most 60 seconds (the
 15-second answer timeout plus a margin for a slow route and for clocks between
 processes). Past that, at the next repeat and when the server starts, the act
 becomes `outcome_unknown` there too and never runs again: a process stopped

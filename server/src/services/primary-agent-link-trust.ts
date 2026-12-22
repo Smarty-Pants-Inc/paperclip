@@ -737,13 +737,15 @@ export async function sendPrimaryAgentLinkEnvelope(
   db: Db,
   link: PrimaryAgentLinkRow,
   envelope: PrimaryAgentLinkExchangeEnvelope,
+  /** The time the statement is signed for, when the caller stored it: its life then counts from there. */
+  now?: Date,
 ): Promise<PrimaryAgentLinkExchangeAnswer> {
   const body = JSON.stringify(envelope);
   const rawBody = Buffer.from(body, "utf8");
   if (rawBody.byteLength > PRIMARY_AGENT_LINK_EXCHANGE_MAX_BODY_BYTES) {
     return refusal(413, "body_too_large", "The request body is too large.");
   }
-  const { assertion } = await signPrimaryAgentLinkAssertion(db, { link, kind: envelope.kind, bodySha256: sha256Hex(rawBody) });
+  const { assertion } = await signPrimaryAgentLinkAssertion(db, { link, kind: envelope.kind, bodySha256: sha256Hex(rawBody), now });
   if (link.peerServer === primaryAgentLinkOwnOrigin(db)) {
     // The same outcome, time and size rules as over HTTP: an answer later than 15 seconds is no answer (the call
     // still settles on its own), a server error is a 500, and more than 16 KiB, or anything but a JSON object, is

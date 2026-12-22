@@ -22,6 +22,8 @@ import {
   PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS,
   PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_WINDOW_MS,
   PRIMARY_AGENT_LINK_ACTS_PER_HOUR,
+  PRIMARY_AGENT_LINK_ASSERTION_LIFETIME_SECONDS,
+  PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS,
   PRIMARY_AGENT_LINK_EXCHANGE_MAX_ANSWER_BYTES,
   PRIMARY_AGENT_LINK_REFUSAL_CODES as CODES,
   PRIMARY_AGENT_LINK_STORED_BLOCKS,
@@ -87,6 +89,12 @@ import { postgresErrorCode, retryTransientLockContention } from "./transient-loc
 
 const IN_FLIGHT_STALE_MS = 5 * 60_000;
 const SEND_ATTEMPTS = 3;
+/**
+ * How long after an attempt the other server can still accept it: its statement's life, the clock allowance that server
+ * adds, the allowance again because its clock may run behind, and the last whole second. A status query signed later
+ * than this and accepted there shows that server's clock is past the attempt's end, so a miss is then final.
+ */
+const ATTEMPT_ACCEPTED_FOR_MS = (PRIMARY_AGENT_LINK_ASSERTION_LIFETIME_SECONDS + 2 * PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS + 1) * 1000;
 const SAFE_CODE = /^[A-Za-z0-9_.:-]{1,100}$/;
 /** What an inbound receipt and its audit row keep for an operation not on this server's list: never the sender's own text. */
 const UNLISTED_OPERATION = "unlisted";
@@ -505,9 +513,12 @@ function rolledBackContention(error: unknown) {
   return code === "40P01" || code === "40001";
 }
 
-/** Exchange refusals: nothing ran on the other server, and the code says why. Anything else is no usable answer. */
+/**
+ * Exchange refusals: nothing ran on the other server, and the code says why. Anything else is no usable answer.
+ * `statement_replayed` is not one: a copy of this attempt was accepted there, and may have run.
+ */
 const EXCHANGE_REFUSALS = new Set<string>([
-  CODES.noLink, CODES.stopped, CODES.paused, CODES.staleGeneration, CODES.statementReplayed, CODES.statementLimit,
+  CODES.noLink, CODES.stopped, CODES.paused, CODES.staleGeneration, CODES.statementLimit,
   CODES.bodyTooLarge, CODES.assertionInvalid, ACT_CODES.idempotencyConflict, ACT_CODES.rateLimited, ACT_CODES.actsNeedReissue,
   ACT_CODES.unavailable, ACT_CODES.auditLimit,
 ]);
@@ -542,9 +553,9 @@ function readAnswer(answer: PrimaryAgentLinkExchangeAnswer, { actId, operation }
   return { ...unknownSettlement, answerBytes: answer.status === 0 ? null : answerBytes };
 }
 
-async function exchange(db: Db, link: PrimaryAgentLinkRow, envelope: PrimaryAgentLinkExchangeEnvelope): Promise<PrimaryAgentLinkExchangeAnswer> {
+async function exchange(db: Db, link: PrimaryAgentLinkRow, envelope: PrimaryAgentLinkExchangeEnvelope, signedAt: Date): Promise<PrimaryAgentLinkExchangeAnswer> {
   try {
-    return await sendPrimaryAgentLinkEnvelope(db, link, envelope);
+    return await sendPrimaryAgentLinkEnvelope(db, link, envelope, signedAt);
   } catch (error) {
     const code = error instanceof PrimaryAgentLinkTrustError ? error.code : "server_error";
     if (!(error instanceof PrimaryAgentLinkTrustError)) {
@@ -554,14 +565,26 @@ async function exchange(db: Db, link: PrimaryAgentLinkRow, envelope: PrimaryAgen
   }
 }
 
-/** Applies one answer to the sender's receipt, under the half's lock then the receipt's, and returns the receipt. */
-async function applyAnswer(db: Db, row: ActRow, read: Settlement | { state: "in_progress" }) {
+/**
+ * Applies one answer to the sender's receipt, under the half's lock then the receipt's, and returns the receipt. `row` is
+ * the receipt as it was when the call was made, and `signedAt` the time that call was signed for.
+ */
+async function applyAnswer(db: Db, row: ActRow, answer: PrimaryAgentLinkExchangeAnswer, signedAt: Date) {
+  let read = readAnswer(answer, row);
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks)
       .where(and(eq(primaryAgentLinks.companyId, row.companyId), eq(primaryAgentLinks.id, row.linkId))).for("update");
     const [current] = await tx.select().from(primaryAgentLinkActs).where(receiptKey(row)).for("update");
     if (!current || current.state === "settled") return current ?? row;
+    // What the other server's receipt says holds for the act. A miss, a refusal or no answer is about the attempt it was
+    // asked for, and says nothing about a later one.
+    if (current.attempts !== row.attempts && (answer.status !== 200 || read.state === "not_executed")) return current;
+    // Until that attempt can no longer be accepted there, it can still arrive and run: a miss leaves the outcome unknown.
+    if (read.state === "not_executed" && current.state !== "not_executed"
+      && signedAt.getTime() - (current.lastAttemptAt ?? current.createdAt).getTime() < ATTEMPT_ACCEPTED_FOR_MS) {
+      read = unknownSettlement;
+    }
     if (read.state === "in_progress") {
       const now = new Date();
       const [kept] = await tx.update(primaryAgentLinkActs).set({ state: "outcome_unknown", nextStatusAt: statusQueryDue(current, now), updatedAt: now })
@@ -582,11 +605,12 @@ function statusEnvelope(link: PrimaryAgentLinkRow, row: ActRow): PrimaryAgentLin
 async function queryStatus(db: Db, row: ActRow): Promise<ActRow> {
   const evaluation = await db.transaction((tx) => evaluatePrimaryAgentLink(tx as unknown as Db, row.companyId, row.linkId, { record: false }));
   if (!evaluation?.usable || !evaluation.pairConfirmed) return row;
-  const answer = await exchange(db, evaluation.link, statusEnvelope(evaluation.link, row));
+  const askedAt = new Date();
+  const answer = await exchange(db, evaluation.link, statusEnvelope(evaluation.link, row), askedAt);
   const read = readAnswer(answer, row);
   // An exchange refusal of a status query says nothing about the act itself: the outcome stays unknown.
   if (read.state === "settled" && answer.status !== 200) return row;
-  const updated = await applyAnswer(db, row, read);
+  const updated = await applyAnswer(db, row, answer, askedAt);
   if (answer.status !== 0 && answer.status !== 200) await recordPrimaryAgentLinkPeerAnswer(db, evaluation.link, evaluation.link.stopGeneration, answer);
   return updated;
 }
@@ -763,8 +787,7 @@ export async function sendPrimaryAgentLinkAct(
       }
     }
     if (!evaluation.usable) throw blockedRefusal(evaluation);
-    // Only a new act needs room. One sent again updates the row it has, and the other server may have run it already:
-    // an attempt can arrive there after the status query found nothing.
+    // Only a new act needs room: one sent again updates the row it has.
     if (!prior && !await hasActAuditRoom(tx, link)) {
       throw refuse(429, ACT_CODES.auditLimit, "The lifetime act audit limit was reached.");
     }
@@ -837,11 +860,13 @@ export async function sendPrimaryAgentLinkAct(
     return { receipt: await agentReceipt(db, settled, true), created: false };
   }
 
+  // Signed for the attempt's stored time, so the attempt ends when the receipt says it does.
+  const attemptAt = row.lastAttemptAt ?? new Date();
   const answer = await exchange(db, link, {
     kind: "act", attempt: "run", generation: row.localGeneration, peerGeneration: row.peerGeneration ?? undefined,
     actId: row.actId, requestSha256: row.requestSha256, operation: row.operation, arguments: args,
-  });
-  const settled = await applyAnswer(db, row, readAnswer(answer, row));
+  }, attemptAt);
+  const settled = await applyAnswer(db, row, answer, attemptAt);
   if (answer.status !== 0 && answer.status !== 200) await recordPrimaryAgentLinkPeerAnswer(db, link, row.localGeneration, answer);
   if (settled.state === "outcome_unknown") scheduleStatusQueries(db, settled);
   return { receipt: await agentReceipt(db, settled, !created), created };

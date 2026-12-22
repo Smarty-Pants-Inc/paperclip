@@ -46,9 +46,13 @@ type TestServer = {
 /**
  * A pass-through proxy at server B's public address; `dropNextActAnswer` lets B answer one act, then cuts the reply.
  * `holdNextAct` keeps one act in transit, so A gets no answer and B sees it only when the test delivers it.
+ * `beforeNextRun` takes a step while the next run of an act is on its way to B; its `copy` delivers that run a first time.
+ * `holdNextStatusAnswer` keeps B's answer to the next status query until the returned `release` lets it go on to A.
  */
 type Proxy = { origin: string; dropNextActAnswer(): void; dropped(): number; holdNextAct(): void;
-  deliverHeldAct(): Promise<{ status: number; body: any }>; close(): Promise<void> };
+  deliverHeldAct(): Promise<{ status: number; body: any }>;
+  beforeNextRun(step: (copy: () => Promise<{ status: number; body: any }>) => Promise<unknown>): void;
+  holdNextStatusAnswer(): Promise<{ result: string; release(): void }>; close(): Promise<void> };
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("acts over a link between a person's primary agents on two servers", () => {
@@ -69,21 +73,40 @@ const support = await getEmbeddedPostgresTestSupport();
     let dropNext = false;
     let droppedCount = 0;
     let holdNext = false;
-    let held: { assertion: string; body: Buffer } | null = null;
+    type SentAct = { assertion: string; body: Buffer };
+    let held: SentAct | null = null;
+    let beforeRun: Parameters<Proxy["beforeNextRun"]>[0] | null = null;
+    let statusAnswer: ((held: { result: string; release(): void }) => void) | null = null;
+    const deliver = async (sent: SentAct) => {
+      const res = await fetch(`http://127.0.0.1:${target}${EXCHANGE}`, { method: "POST",
+        headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": sent.assertion }, body: new Uint8Array(sent.body) });
+      return { status: res.status, body: await res.json() };
+    };
     const server = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
+      req.on("end", async () => {
         const body = Buffer.concat(chunks);
         let isAct = false;
+        let isRun = false;
         if (req.url === EXCHANGE) {
-          try { isAct = JSON.parse(body.toString("utf8")).kind === "act"; } catch { isAct = false; }
+          try {
+            const envelope = JSON.parse(body.toString("utf8"));
+            isAct = envelope.kind === "act";
+            isRun = isAct && envelope.attempt === "run";
+          } catch { isAct = false; }
         }
+        const sent = { assertion: String(req.headers["paperclip-primary-agent-link-assertion"]), body };
         if (isAct && holdNext) {
           holdNext = false;
-          held = { assertion: String(req.headers["paperclip-primary-agent-link-assertion"]), body };
+          held = sent;
           res.socket?.destroy();
           return;
+        }
+        if (isRun && beforeRun) {
+          const step = beforeRun;
+          beforeRun = null;
+          await step(() => deliver(sent));
         }
         const upstream = httpRequest({ host: "127.0.0.1", port: target, method: req.method, path: req.url, headers: req.headers }, (answer) => {
           const parts: Buffer[] = [];
@@ -96,8 +119,17 @@ const support = await getEmbeddedPostgresTestSupport();
               res.socket?.destroy();
               return;
             }
-            res.writeHead(answer.statusCode ?? 502, answer.headers);
-            res.end(Buffer.concat(parts));
+            const release = () => {
+              res.writeHead(answer.statusCode ?? 502, answer.headers);
+              res.end(Buffer.concat(parts));
+            };
+            if (isAct && !isRun && statusAnswer) {
+              const held = statusAnswer;
+              statusAnswer = null;
+              held({ result: JSON.parse(Buffer.concat(parts).toString("utf8")).result, release });
+              return;
+            }
+            release();
           });
         });
         upstream.on("error", () => { res.socket?.destroy(); });
@@ -112,11 +144,9 @@ const support = await getEmbeddedPostgresTestSupport();
         dropNextActAnswer: () => { dropNext = true; },
         dropped: () => droppedCount,
         holdNextAct: () => { holdNext = true; },
-        deliverHeldAct: async () => {
-          const res = await fetch(`http://127.0.0.1:${target}${EXCHANGE}`, { method: "POST",
-            headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": held!.assertion }, body: new Uint8Array(held!.body) });
-          return { status: res.status, body: await res.json() };
-        },
+        deliverHeldAct: () => deliver(held!),
+        beforeNextRun: (step) => { beforeRun = step; },
+        holdNextStatusAnswer: () => new Promise((resolve) => { statusAnswer = resolve; }),
         close: async () => { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); },
       },
     };
@@ -1524,6 +1554,145 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(half.state).toBe("stopped");
   }, 120_000);
 
+  // ---- An attempt that is lost, late or overtaken ----
+
+  /** One more person with a link of their own, so these acts share no statement slots or hourly count with the others. */
+  async function linkedPerson(name: string) {
+    const [userA, userB] = [await person(a, name), await person(b, name)];
+    await member(a, w.oa, userA);
+    await member(b, w.ob, userB);
+    await grantConfigure(b, w.adminB, w.ob, userB, "owner");
+    const agentA = await agent(a, w.oa, `${name}'s primary agent`, userA);
+    const target = await agent(b, w.ob, `${name}'s primary agent there`, userB, true);
+    const linkA = await makeLink(a, w.adminA, w.oa, userA, { server: b.origin, companyId: w.ob, userId: userB, companyName: "Bluebird" });
+    const linkB = await makeLink(b, w.adminB, w.ob, userB, { server: a.origin, companyId: w.oa, userId: userA, companyName: "Acorn" });
+    /** A change of the model, bound to the revision it was asked at; each call sends it from the given run. */
+    const change = async (idempotencyKey: string) => {
+      const { adapterConfig, configurationRevision } = await configuration(b, w.adminB, target);
+      const model = adapterConfig.model === M2 ? M3 : M2;
+      return { model, send: (run: Run) => act(a, run, linkA, { operation: "agent.model.update", idempotencyKey,
+        arguments: { model, expectedConfigurationRevision: configurationRevision } }) };
+    };
+    return {
+      linkB, change, message: () => personMessageRun(a, w.oa, agentA, userA),
+      saved: async () => (await configuration(b, w.adminB, target)).adapterConfig.model,
+      onB: async (verb: "admin-stop" | "admin-restart") => {
+        const res = await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${linkB}/${verb}`).set(asPerson(w.adminB)).send({});
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+      },
+      /** A's receipt once A's own status query has settled it. */
+      settled: (run: Run, actId: string) => vi.waitFor(async () => {
+        const res = await request(a.origin).get(`/api/agents/me/primary-agent-links/${linkA}/acts/${actId}`).set(run.headers);
+        expect(res.body.state).not.toBe("outcome_unknown");
+        return res;
+      }, { timeout: 60_000, interval: 250 }),
+    };
+  }
+  const shapeOf = (res: { body: any }) => [res.body.state, res.body.status, res.body.refusal?.code ?? null];
+  const changesOf = async (actId: string) => (await activityOf(actId)).filter((row) => row.action === "agent.updated").length;
+  /** Moves the act's last attempt back in A's database, past the time in which B could still accept it. */
+  const age = (actId: string) => a.db.execute(sql`update primary_agent_link_acts set last_attempt_at = last_attempt_at - interval '125 seconds'
+    where act_id = ${actId} and direction = 'outbound'`);
+  /** The run and the person's message that each server's receipt and audit row name. B's rows name neither. */
+  async function originsOf(s: TestServer, actId: string) {
+    return await s.db.execute(sql`select r.source_run_id as receipt_run, e.run_id as audit_run, e.origin_comment_id as message
+      from primary_agent_link_acts r join primary_agent_link_audit_events e on e.act_id = r.act_id and e.link_id = r.link_id
+      where r.act_id = ${actId}`) as unknown as Array<Record<string, string | null>>;
+  }
+  const from = (run: Run & { commentId: string }) => [{ receipt_run: run.runId, audit_run: run.runId, message: run.commentId }];
+  const unnamed = [{ receipt_run: null, audit_run: null, message: null }];
+  const settledOnce = [[["act_sent", "settled", 200]], [["act_received", "settled", 200]]];
+
+  it("keeps an act unknown while an attempt can still arrive, settles it when it does, and sends it again only after that", async () => {
+    const noor = await linkedPerson("Noor");
+    // The first attempt is held in transit. A asks, and B has no record of it: it can still arrive, so nothing is settled.
+    const late = await noor.change("late");
+    const first = await noor.message();
+    proxy.holdNextAct();
+    const sent = await late.send(first);
+    const later = await noor.message();
+    const missed = await late.send(later);
+    // It arrives and B makes the change. Nobody sends it again; A's own next query learns of it.
+    const delivered = await proxy.deliverHeldAct();
+    const learned = await noor.settled(later, sent.body.actId);
+    expect({
+      answers: [shapeOf(sent), shapeOf(missed)], delivered: [delivered.status, delivered.body.status], learned: shapeOf(learned),
+      changes: await changesOf(sent.body.actId), saved: await noor.saved() === late.model,
+      audits: [await auditRowsOf(a, sent.body.actId), await auditRowsOf(b, sent.body.actId)],
+      // The run and message that sent the attempt that ran, not the ones that asked about it.
+      origins: [await originsOf(a, sent.body.actId), await originsOf(b, sent.body.actId)],
+    }).toEqual({
+      answers: [["outcome_unknown", null, null], ["outcome_unknown", null, null]], delivered: [200, 200], learned: ["settled", 200, null],
+      changes: 1, saved: true, audits: settledOnce, origins: [from(first), unnamed],
+    });
+
+    // An attempt that never arrives: not executed once B could no longer accept it, and then it may be sent again.
+    const lost = await noor.change("lost");
+    const one = await noor.message();
+    proxy.holdNextAct();
+    const gone = await lost.send(one);
+    const early = await lost.send(one);
+    const none = (await inboundActs(noor.linkB)).filter((row) => row.actId === gone.body.actId).length;
+    await age(gone.body.actId);
+    const over = await lost.send(one);
+    const two = await noor.message();
+    const again = await lost.send(two);
+    expect({
+      answers: [gone, early, over, again].map(shapeOf), none, changes: await changesOf(gone.body.actId), saved: await noor.saved() === lost.model,
+      audits: [await auditRowsOf(a, gone.body.actId), await auditRowsOf(b, gone.body.actId)],
+      origins: [await originsOf(a, gone.body.actId), await originsOf(b, gone.body.actId)],
+    }).toEqual({
+      answers: [["outcome_unknown", null, null], ["outcome_unknown", null, null], ["not_executed", null, null], ["settled", 200, null]],
+      none: 0, changes: 1, saved: true, audits: settledOnce, origins: [from(two), unnamed],
+    });
+
+    // One request delivered twice, the second answer returned: B took the first copy, so its refusal of the second settles nothing.
+    const twice = await noor.change("twice");
+    let copied: { body: any } | null = null;
+    proxy.beforeNextRun(async (copy) => { copied = await copy(); });
+    const replayed = await twice.send(two);
+    expect([copied!.body.status, shapeOf(replayed), shapeOf(await noor.settled(two, replayed.body.actId)), await changesOf(replayed.body.actId)])
+      .toEqual([200, ["outcome_unknown", null, null], ["settled", 200, null], 1]);
+
+    // Sent again after that, and refused: no earlier attempt is left, so the refusal is the act's outcome.
+    const refusedLater = await noor.change("refused");
+    proxy.holdNextAct();
+    const unsent = await refusedLater.send(two);
+    await age(unsent.body.actId);
+    const notRun = await refusedLater.send(two);
+    proxy.beforeNextRun(() => noor.onB("admin-stop"));
+    const refused = await refusedLater.send(two);
+    expect({ answers: [unsent, notRun, refused].map(shapeOf), changes: await changesOf(unsent.body.actId),
+      audits: [await auditRowsOf(a, unsent.body.actId), await auditRowsOf(b, unsent.body.actId)] }).toEqual({
+      answers: [["outcome_unknown", null, null], ["not_executed", null, null], ["settled", 409, "stopped"]], changes: 0,
+      audits: [[["act_sent", "refused", 409]], []] });
+  }, 240_000);
+
+  it("ignores a miss about an earlier attempt that arrives after the act was sent again", async () => {
+    const ravi = await linkedPerson("Ravi");
+    const run = await ravi.message();
+    const { send } = await ravi.change("overtaken");
+    proxy.holdNextAct();
+    const first = await send(run);
+    const { actId } = first.body;
+    await age(actId);
+    // Two queries about the first attempt: B's answer to one is held, the other allows the second attempt.
+    const held = proxy.holdNextStatusAnswer();
+    const slow = send(run).then((res) => res);
+    const miss = await held;
+    const allowed = await send(run);
+    // B runs the second attempt, and its answer is lost. Then the held miss arrives.
+    proxy.dropNextActAnswer();
+    const second = await send(run);
+    miss.release();
+    const overtaken = await slow;
+    const learned = await ravi.settled(run, actId);
+    expect({ held: miss.result, answers: [first, allowed, second].map(shapeOf), overtaken: overtaken.body.state !== "not_executed",
+      learned: shapeOf(learned), changes: await changesOf(actId), audits: [await auditRowsOf(a, actId), await auditRowsOf(b, actId)] }).toEqual({
+      held: "not_found", answers: [["outcome_unknown", null, null], ["not_executed", null, null], ["outcome_unknown", null, null]],
+      overtaken: true, learned: ["settled", 200, null], changes: 1, audits: settledOnce });
+  }, 180_000);
+
   // ---- The lifetime act audit limits (last: these fill halves and companies of their own, and no audit row is ever removed) ----
 
   /**
@@ -1579,7 +1748,7 @@ const support = await getEmbeddedPostgresTestSupport();
       const read = () => act(a, run, linkA, { operation: "agent.model.read", idempotencyKey: "lost" });
       const { configurationRevision } = await configuration(b, w.adminB, target);
 
-      // The first attempt of a change is held in transit, and a status query finds nothing: not executed, as far as A knows.
+      // The first attempt of a change is held in transit, and a status query finds nothing: it can still arrive.
       proxy.holdNextAct();
       const late = await change("late", M2, configurationRevision);
       const missing = await change("late", M2, configurationRevision);
@@ -1607,7 +1776,7 @@ const support = await getEmbeddedPostgresTestSupport();
         saved: (await configuration(b, w.adminB, target)).adapterConfig.model,
       };
     }
-    const settled = { firstAnswers: ["outcome_unknown", "not_executed", "outcome_unknown"], delivered: [200, "settled", 200],
+    const settled = { firstAnswers: ["outcome_unknown", "outcome_unknown", "outcome_unknown"], delivered: [200, "settled", 200],
       lostAnswer: [true, "settled", 200, true], lateArrival: [true, "settled", 200, M2],
       audits: [[["act_sent", "settled", 200]], [["act_received", "settled", 200]]], changes: 1, added: [0, 0], nextAdded: true, nextReceived: 0, saved: M2 };
     // The receiver refuses over the exchange, so the sender settles the new act as refused; the sender refuses its own at once.
