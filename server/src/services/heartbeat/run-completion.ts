@@ -63,6 +63,7 @@ import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure }
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
+import { recordedUserStopRequestSql } from "../acknowledged-native-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
@@ -74,7 +75,7 @@ import { acknowledgedSteersOf, chatProseBesideCardEnabled, COMMENTARY_BEFORE_OWN
 import { isConversation, settleConversationTurn } from "../agent-conversations.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, not, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
@@ -218,6 +219,8 @@ export interface FailHeartbeatRunInput extends RunCompletionInput {
   predecessorRetirementFallback?: PredecessorRetirementFallback | null;
   /** Settle the possible native Retry renewal after this executor's lease cleanup. */
   deferRetirementRetry?: (finish: (cleanupSettled: boolean) => Promise<void>) => void;
+  /** The run was still preparing: a person's Stop recorded on it decides its end, so no failure is written over it. */
+  yieldToRecordedUserStop?: boolean;
 }
 
 export interface FailHeartbeatRunSetupInput {
@@ -231,6 +234,8 @@ export interface FailHeartbeatRunSetupInput {
   nativeDispatchMayHaveStarted?: boolean;
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "redact">;
   readFailureReportSecrets: () => string[];
+  /** See FailHeartbeatRunInput.yieldToRecordedUserStop. */
+  yieldToRecordedUserStop?: boolean;
 }
 
 /**
@@ -1763,6 +1768,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
     const configFreshnessReceipt = await sessionConfigReceipt(run, configFreshnessResultMetadata, false);
+    // Checked in the write itself: a Stop records its request before it ends the run, and may do so at any moment.
+    const stopCondition = input.yieldToRecordedUserStop && failureOutcome === "failed" ? not(recordedUserStopRequestSql()) : undefined;
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(run.id, failureOutcome, {
       error: message,
       errorCode: stopSnapshot?.errorCode ?? failureErrorCode,
@@ -1807,7 +1814,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
     }, { error: err, phase: "execute", secretValues: readFailureReportSecrets(),
-      ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}) }));
+      ...(deferRunnerRevisionReport ? { runnerRevisionRetry: "pending" as const } : {}) },
+      stopCondition ? { writeCondition: stopCondition } : undefined));
     if (
       !failedRunWrite.updated &&
       !(
@@ -2294,7 +2302,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(workspaceStorageRetry ? { workspaceStorageRetry: "pending" as const } : {}),
       ...(repositoryCatalogRetry ? { repositoryCatalogRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
-    }, { setupFailure: true }).catch(() => ({ run: null, updated: false as const }));
+    }, { setupFailure: true,
+      ...(input.yieldToRecordedUserStop ? { writeCondition: not(recordedUserStopRequestSql()) } : {}) }).catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
     if (!setupFailureWrite.updated) {
       logger.info(
