@@ -1363,6 +1363,17 @@ export interface IssueCommentMetadata {
   attachmentPreparation?: { attachmentId: string };
   /** Ours: a person's explicit Steer of this chat message, saved when a delivery hold deferred it (the run it names). */
   chatExplicitSteer?: { runId: string };
+  /** Server-only: a message from the person's own primary agent in another company (an agent's word, never a person's). */
+  primaryAgentLink?: {
+    linkId: string;
+    messageId: string;
+    inReplyToMessageId: string | null;
+    direction: "inbound" | "outbound";
+    /** Outbound only: where the message stands on this server. */
+    state?: "not_confirmed" | "delivered" | "refused" | "cancelled" | "undelivered";
+    /** Outbound only: the machine code the message ended with. */
+    reason?: string | null;
+  };
   /** Inbound channel attribution; never an authorization input. */
   sourceChannel?: ChatProvider;
   /** Semantic classification, independent of the generic system-notice presentation. */
