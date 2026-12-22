@@ -22,7 +22,7 @@ import {
   type PrimaryAgentLinkExchangeKind,
   type PrimaryAgentLinkPeerRefusal,
 } from "@paperclipai/shared";
-import { hasActAuditRoom, linkCompanyIds } from "./primary-agent-link-storage.js";
+import { hasActAuditRoom, holdsReceivedAct, linkCompanyIds } from "./primary-agent-link-storage.js";
 import { runtimeCanonicalOrigin } from "./cloud-runtime-identity.js";
 import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
 import { WORKLOAD_IDENTITY_ALGORITHM, workloadIdentityPublicOrigin, workloadIdentityService } from "./workload-identity.js";
@@ -519,9 +519,13 @@ async function acceptStatementOnce(
   const [current] = await tx.select().from(primaryAgentLinks)
     .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id))).for("update");
   if (!current || current.peerServer !== link.peerServer) return refusal(404, "no_link", "No link matches.");
-  // Budget before even the replay insert. The claim transaction holds the company
-  // budget lock through the audit insert; control messages never take that lock.
-  if (envelope.kind === "act" && !await hasActAuditRoom(tx, current)) {
+  // Budget a new act before even the replay insert. The claim transaction holds the company
+  // budget lock through the audit insert; control messages never take that lock. Nor does a
+  // status query or a run of an act this half already holds: neither adds an audit row, and a
+  // refusal would tell the sender that a change made here was not.
+  if (envelope.kind === "act" && envelope.attempt !== "status"
+    && !(envelope.actId && await holdsReceivedAct(tx, current, envelope.actId))
+    && !await hasActAuditRoom(tx, current)) {
     return refusal(429, PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.auditLimit, "The lifetime act audit limit was reached.");
   }
   const seen = primaryAgentLinkSeenStatements;

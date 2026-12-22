@@ -373,10 +373,10 @@ status and projection), `in_progress`, `outcome_unknown` or `not_found`. The
 sending server asks by itself, with backoff, for up to ten minutes after an
 unanswered attempt, and a repeat of the agent's call asks too. The time of the
 first query is stored with the unknown outcome, in the same write, so a server
-that starts again resumes the queries independently of receipt purge. If it
-restarts while an unanswered send is still within the 60-second bound, it
-checks again after the bound and asks for status only. `not_found` makes
-the sender's receipt `not_executed`; a later run the person's own message
+that starts again with the guard on resumes the queries independently of receipt
+purge. If it restarts while an unanswered send is still within the 60-second
+bound, it checks again after the bound and asks for status only. `not_found`
+makes the sender's receipt `not_executed`; a later run the person's own message
 started may then send it again with the same key. The
 receiving server lets an act stay `in_progress` for at most 60 seconds (the
 15-second answer timeout plus a margin for a slow route and for clocks between
@@ -473,10 +473,12 @@ each of their links and can stop it.
   key. If no slot is available the rotation rolls back (`429 link_key_limit`).
 - `act_sent` and `act_received` together have a lifetime limit of 50,000
   per half and 200,000 per company, including moved and ended halves. At
-  either limit the full server refuses admission (`429 act_audit_limit`)
-  without inserting a statement, receipt or audit row. The limits do not
-  apply to controls. At 8 KiB per insert the company limit represents about
-  1.6 GB of act audit payloads, excluding database overhead.
+  either limit the full server refuses a new act (`429 act_audit_limit`)
+  without inserting a statement, receipt or audit row. It still answers a
+  repeat of an act it already holds and a status query, and the sender may
+  send again an act it already recorded: none of these adds an audit row.
+  The limits do not apply to controls. At 8 KiB per insert the company limit
+  represents about 1.6 GB of act audit payloads, excluding database overhead.
 - The last hour's 60 control changes on a half and 60 switch changes in a
   company count separately. At either limit, changes that restore contact or
   re-issue a link wait (`429 link_change_limit`). Stops, recorded ends and

@@ -763,7 +763,9 @@ export async function sendPrimaryAgentLinkAct(
       }
     }
     if (!evaluation.usable) throw blockedRefusal(evaluation);
-    if (!await hasActAuditRoom(tx, link)) {
+    // Only a new act needs room. One sent again updates the row it has, and the other server may have run it already:
+    // an attempt can arrive there after the status query found nothing.
+    if (!prior && !await hasActAuditRoom(tx, link)) {
       throw refuse(429, ACT_CODES.auditLimit, "The lifetime act audit limit was reached.");
     }
     if (!evaluation.pairConfirmed || !(link.peerKinds ?? []).includes("act")) return { needsHello: true };

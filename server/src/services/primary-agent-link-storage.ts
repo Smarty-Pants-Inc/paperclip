@@ -1,6 +1,7 @@
 import { and, eq, gt, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
 import {
   companies,
+  primaryAgentLinkActs as acts,
   primaryAgentLinkAuditEvents as audit,
   primaryAgentLinkSigningKeys as keys,
   primaryAgentLinks as links,
@@ -37,6 +38,19 @@ export async function hasActAuditRoom(tx: Db, link: { companyId: string; id: str
     half: sql<number>`count(*) filter (where ${audit.linkId} = ${link.id})::int`,
   }).from(audit).where(and(eq(audit.companyId, link.companyId), inArray(audit.event, ["act_sent", "act_received"])));
   return !!used && used.company < ACT_ROWS_PER_COMPANY && used.half < ACT_ROWS_PER_HALF;
+}
+
+/**
+ * Whether the receiving half already holds this act, asked under the half lock and before the budget. Its receipt and
+ * its audit row commit together, and the audit row outlives the receipt; either one answers a repeat with no new row.
+ */
+export async function holdsReceivedAct(tx: Db, link: { companyId: string; id: string }, actId: string) {
+  const [receipt] = await tx.select({ id: acts.id }).from(acts).where(and(eq(acts.companyId, link.companyId),
+    eq(acts.linkId, link.id), eq(acts.direction, "inbound"), eq(acts.actId, actId))).limit(1);
+  if (receipt) return true;
+  const [event] = await tx.select({ id: audit.id }).from(audit).where(and(eq(audit.companyId, link.companyId),
+    eq(audit.linkId, link.id), eq(audit.event, "act_received"), eq(audit.actId, actId))).limit(1);
+  return !!event;
 }
 
 const HALVES_PER_PEER_COMPANY = 256;

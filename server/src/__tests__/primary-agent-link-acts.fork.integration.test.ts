@@ -43,8 +43,12 @@ type TestServer = {
   stop(): Promise<void>;
 };
 
-/** A pass-through proxy at server B's public address; `dropNextActAnswer` lets B answer one act, then cuts the reply. */
-type Proxy = { origin: string; dropNextActAnswer(): void; dropped(): number; close(): Promise<void> };
+/**
+ * A pass-through proxy at server B's public address; `dropNextActAnswer` lets B answer one act, then cuts the reply.
+ * `holdNextAct` keeps one act in transit, so A gets no answer and B sees it only when the test delivers it.
+ */
+type Proxy = { origin: string; dropNextActAnswer(): void; dropped(): number; holdNextAct(): void;
+  deliverHeldAct(): Promise<{ status: number; body: any }>; close(): Promise<void> };
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("acts over a link between a person's primary agents on two servers", () => {
@@ -64,6 +68,8 @@ const support = await getEmbeddedPostgresTestSupport();
     let target = 0;
     let dropNext = false;
     let droppedCount = 0;
+    let holdNext = false;
+    let held: { assertion: string; body: Buffer } | null = null;
     const server = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -72,6 +78,12 @@ const support = await getEmbeddedPostgresTestSupport();
         let isAct = false;
         if (req.url === EXCHANGE) {
           try { isAct = JSON.parse(body.toString("utf8")).kind === "act"; } catch { isAct = false; }
+        }
+        if (isAct && holdNext) {
+          holdNext = false;
+          held = { assertion: String(req.headers["paperclip-primary-agent-link-assertion"]), body };
+          res.socket?.destroy();
+          return;
         }
         const upstream = httpRequest({ host: "127.0.0.1", port: target, method: req.method, path: req.url, headers: req.headers }, (answer) => {
           const parts: Buffer[] = [];
@@ -99,6 +111,12 @@ const support = await getEmbeddedPostgresTestSupport();
         origin: `http://127.0.0.1:${port}`,
         dropNextActAnswer: () => { dropNext = true; },
         dropped: () => droppedCount,
+        holdNextAct: () => { holdNext = true; },
+        deliverHeldAct: async () => {
+          const res = await fetch(`http://127.0.0.1:${target}${EXCHANGE}`, { method: "POST",
+            headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": held!.assertion }, body: new Uint8Array(held!.body) });
+          return { status: res.status, body: await res.json() };
+        },
         close: async () => { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); },
       },
     };
@@ -1504,5 +1522,155 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(res.body).toMatchObject({ state: "settled", refusal: { code: "stopped" } });
     const half = await adminLink(b, w.adminB, w.ob, w.pLinkB);
     expect(half.state).toBe("stopped");
+  }, 120_000);
+
+  // ---- The lifetime act audit limits (last: these fill halves and companies of their own, and no audit row is ever removed) ----
+
+  /**
+   * Earlier acts' rows go straight into the test database: at 60 an hour, 50,000 of them take more than a month. A
+   * company's limit is filled over three halves that ended, beside the one half that is already full.
+   */
+  async function earlierActs(s: TestServer, linkId: string, limit: "half" | "company", room: number) {
+    const rows = (half: string, count: number) => s.db.execute(sql`insert into primary_agent_link_audit_events
+      (company_id, link_id, event, direction, act_id, actor_type, actor_id, created_at)
+      select company_id, id, 'act_received', 'inbound', gen_random_uuid(), 'agent', 'earlier', now() - interval '30 days'
+      from primary_agent_links cross join generate_series(1, ${count}::int) where id = ${half}`);
+    if (limit === "half") return void await rows(linkId, 50_000 - room);
+    for (const count of [50_000, 50_000, 50_000 - room]) {
+      const [ended] = await s.db.execute(sql`insert into primary_agent_links
+        (company_id, user_id, peer_server, peer_company_id, peer_user_id, checked_at, local_issuer, ended_at, ended_reason)
+        select company_id, user_id, peer_server, gen_random_uuid(), peer_user_id, checked_at, local_issuer, now(), 'primary_agent_replaced'
+        from primary_agent_links where id = ${linkId} returning id`) as unknown as Array<{ id: string }>;
+      await rows(ended!.id, count);
+    }
+  }
+  /** What a company holds for its acts: the budget's rows, every audit row, receipts and used statements. */
+  async function held(s: TestServer, companyId: string) {
+    const [row] = await s.db.execute(sql`select
+      (select count(*)::int from primary_agent_link_audit_events where company_id = ${companyId} and event in ('act_sent', 'act_received')) as acts,
+      (select count(*)::int from primary_agent_link_audit_events where company_id = ${companyId}) as audit,
+      (select count(*)::int from primary_agent_link_acts where company_id = ${companyId}) as receipts,
+      (select count(*)::int from primary_agent_link_seen_statements where company_id = ${companyId} and kind = 'act') as statements`) as unknown as
+      Array<{ acts: number; audit: number; receipts: number; statements: number }>;
+    return row!;
+  }
+
+  it("settles an act both servers recorded when the act audit limit is full, on either server, and refuses only a new act there", async () => {
+    const full = { receiver: { s: b, companyId: await company(b, "Beech") }, sender: { s: a, companyId: await company(a, "Alder") } };
+    await member(b, full.receiver.companyId, w.adminB, "owner");
+    await member(a, full.sender.companyId, w.adminA, "owner");
+    const results: Record<string, unknown> = {};
+    for (const [side, limit] of [["receiver", "half"], ["receiver", "company"], ["sender", "half"], ["sender", "company"]] as const) {
+      const { s, companyId } = full[side];
+      const [companyA, companyB] = side === "receiver" ? [w.oa, companyId] : [companyId, w.ob];
+      const [userA, userB] = [await person(a, "Lee"), await person(b, "Lee")];
+      await member(a, companyA, userA);
+      await member(b, companyB, userB);
+      await grantConfigure(b, w.adminB, companyB, userB, "owner");
+      const agentA = await agent(a, companyA, "Lee's primary agent", userA);
+      const target = await agent(b, companyB, "Lee's primary agent there", userB, true);
+      const linkA = await makeLink(a, w.adminA, companyA, userA, { server: b.origin, companyId: companyB, userId: userB, companyName: "There" });
+      const linkB = await makeLink(b, w.adminB, companyB, userB, { server: a.origin, companyId: companyA, userId: userA, companyName: "Here" });
+      // Room for two more acts.
+      await earlierActs(s, side === "receiver" ? linkB : linkA, limit, 2);
+      const run = await personMessageRun(a, companyA, agentA, userA);
+      const change = async (idempotencyKey: string, model: string, expectedConfigurationRevision: string) =>
+        (await act(a, run, linkA, { operation: "agent.model.update", idempotencyKey, arguments: { model, expectedConfigurationRevision } }));
+      const read = () => act(a, run, linkA, { operation: "agent.model.read", idempotencyKey: "lost" });
+      const { configurationRevision } = await configuration(b, w.adminB, target);
+
+      // The first attempt of a change is held in transit, and a status query finds nothing: not executed, as far as A knows.
+      proxy.holdNextAct();
+      const late = await change("late", M2, configurationRevision);
+      const missing = await change("late", M2, configurationRevision);
+      // A read takes the next place, and its answer is lost.
+      proxy.dropNextActAnswer();
+      const lost = await read();
+      // Now the held change arrives, and B makes it. The limit is full.
+      const delivered = await proxy.deliverHeldAct();
+      const before = await held(s, companyId);
+
+      const asked = await read();
+      const again = await change("late", M2, configurationRevision);
+      const after = await held(s, companyId);
+      const receivedBefore = (await inboundActs(linkB)).length;
+      const next = await change("next", M3, (await configuration(b, w.adminB, target)).configurationRevision);
+      results[`${side} ${limit}`] = {
+        firstAnswers: [late.body.state, missing.body.state, lost.body.state], delivered: [delivered.status, delivered.body.result, delivered.body.status],
+        lostAnswer: [asked.body.actId === lost.body.actId, asked.body.state, asked.body.status, asked.body.result?.agentId === target],
+        lateArrival: [again.body.actId === late.body.actId, again.body.state, again.body.status, again.body.result?.model],
+        audits: [await auditRowsOf(a, late.body.actId), await auditRowsOf(b, late.body.actId)],
+        changes: (await activityOf(late.body.actId)).filter((row) => row.action === "agent.updated").length,
+        acts: [before.acts, after.acts], added: [after.audit - before.audit, after.receipts - before.receipts],
+        next: [next.status, next.body.state ?? null, next.body.status ?? null, next.body.refusal?.code ?? next.body.code],
+        nextAdded: JSON.stringify(await held(s, companyId)) === JSON.stringify(after), nextReceived: (await inboundActs(linkB)).length - receivedBefore,
+        saved: (await configuration(b, w.adminB, target)).adapterConfig.model,
+      };
+    }
+    const settled = { firstAnswers: ["outcome_unknown", "not_executed", "outcome_unknown"], delivered: [200, "settled", 200],
+      lostAnswer: [true, "settled", 200, true], lateArrival: [true, "settled", 200, M2],
+      audits: [[["act_sent", "settled", 200]], [["act_received", "settled", 200]]], changes: 1, added: [0, 0], nextAdded: true, nextReceived: 0, saved: M2 };
+    // The receiver refuses over the exchange, so the sender settles the new act as refused; the sender refuses its own at once.
+    const there = [201, "settled", 429, "act_audit_limit"];
+    const here = [429, null, null, "act_audit_limit"];
+    expect(results).toEqual({
+      "receiver half": { ...settled, acts: [50_000, 50_000], next: there }, "receiver company": { ...settled, acts: [200_000, 200_000], next: there },
+      "sender half": { ...settled, acts: [50_000, 50_000], next: here }, "sender company": { ...settled, acts: [200_000, 200_000], next: here },
+    });
+  }, 240_000);
+
+  it("adds no act audit row at a full limit for a repeat, for another request under the same id or for a status query", async () => {
+    const peer = await madeUpPeer();
+    try {
+      const rey = await person(b, "Rey");
+      await member(b, w.ob, rey);
+      await grantConfigure(b, w.adminB, w.ob, rey, "operator");
+      const reyAgent = await agent(b, w.ob, "Rey's primary agent", rey, true);
+      const remoteRey = `remote-${randomUUID()}`;
+      const linkId = await makeLink(b, w.adminB, w.ob, rey, { server: peer.base, companyId: peer.companyId, userId: remoteRey, companyName: "Juniper" });
+      const send = (kind: string, value: Record<string, unknown>) => {
+        const body = JSON.stringify({ kind, generation: 0, ...value });
+        return peer.post(peer.statement(peer.keys()[0]!, { toUser: rey, fromUser: remoteRey, kind, body }), body);
+      };
+      expect((await send("hello", {})).status).toBe(200);
+      const [half] = await b.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, linkId));
+      const peerGeneration = half!.stopGeneration;
+      const run = (actId: string, args: Record<string, unknown> = {}) => send("act", { peerGeneration, actId, attempt: "run",
+        operation: "agent.model.read", arguments: args, requestSha256: requestHash("agent.model.read", args) });
+      const query = (actId: string) => send("act", { peerGeneration, actId, attempt: "status", requestSha256: requestHash("agent.model.read") });
+      const shape = (res: { status: number; body: any }) => [res.status, res.body.code ?? res.body.result, res.body.status ?? null, res.body.replayed ?? null];
+      await earlierActs(b, linkId, "half", 1);
+      const known = randomUUID();
+      const rows = async () => {
+        const [row] = await b.db.execute(sql`select
+          (select count(*)::int from primary_agent_link_audit_events where link_id = ${linkId} and event = 'act_received') as acts,
+          (select count(*)::int from primary_agent_link_seen_statements where link_id = ${linkId} and kind = 'act') as statements`) as unknown as
+          Array<{ acts: number; statements: number }>;
+        return [row!.acts, row!.statements, (await inboundActs(linkId)).length];
+      };
+      const seen: unknown[] = [];
+      const step = async (name: string, res: Promise<{ status: number; body: any }>) => { seen.push([name, ...shape(await res), await rows()]); };
+      await step("the last place", run(known));
+      await step("a repeat", run(known));
+      await step("another request", run(known, { agentId: reyAgent }));
+      await step("a status query", query(known));
+      await step("a new act", run(randomUUID()));
+      // Its receipt goes after seven days (dated back here), and a server start purges it: the audit row alone still answers.
+      await b.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 60_000) }).where(eq(primaryAgentLinkActs.actId, known));
+      const stop = await b.restart();
+      await vi.waitFor(async () => { expect(await inboundActs(linkId)).toEqual([]); }, { timeout: 30_000, interval: 250 });
+      await stop();
+      await step("a repeat after the purge", run(known));
+      expect(seen).toEqual([
+        ["the last place", 200, "settled", 200, false, [50_000, 1, 1]],
+        ["a repeat", 200, "settled", 200, true, [50_000, 2, 1]],
+        ["another request", 409, "idempotency_conflict", null, null, [50_000, 3, 1]],
+        ["a status query", 200, "settled", 200, true, [50_000, 4, 1]],
+        ["a new act", 429, "act_audit_limit", null, null, [50_000, 4, 1]],
+        ["a repeat after the purge", 200, "settled", 200, true, [50_000, 5, 0]],
+      ]);
+    } finally {
+      await peer.close();
+    }
   }, 120_000);
 });
