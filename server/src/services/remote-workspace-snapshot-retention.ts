@@ -198,6 +198,8 @@ function withoutPin(metadata: Snapshot["metadata"]) {
 function cleanupErrorCode(error: unknown) {
   const storage = storageFailureDiagnosticsFor(error);
   if (storage) return storage.errorCode;
+  // Our own refusals are a fixed text without a code: name the reason, such as a damaged file or a full disk.
+  if (error instanceof Error && /^remote_workspace_[a-z_]{1,64}$/.test(error.message)) return error.message;
   const code = error instanceof Error
     ? Object.getOwnPropertyDescriptor(error, "code")?.value ?? Object.getOwnPropertyDescriptor(error, "name")?.value
     : undefined;
