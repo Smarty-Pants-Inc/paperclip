@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import express from "express";
 import request from "supertest";
-import { expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships,
-  heartbeatRuns, issueApprovals, issueComments, issues, issueThreadInteractions, principalPermissionGrants, runIdentityContexts, userCompanyPreferences,
+  heartbeatRuns, instanceUserRoles, issueApprovals, issueComments, issues, issueThreadInteractions, principalPermissionGrants, runIdentityContexts, userCompanyPreferences,
 } from "@paperclipai/db";
+import { actorMiddleware } from "../middleware/auth.js";
+import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
@@ -211,5 +214,81 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     expect(await w.read()).toMatchObject({ status: "accepted", resolvedByAgentId: w.agentId,
       resolvedByRunId: w.runId, resolvedForUserId: w.userId });
     expect(await w.events()).toHaveLength(1);
+  });
+
+  // A cloud sign-in never takes admin rights from a stored instance_admin row, which older versions left behind, and
+  // removes it. Until that person's next request the row is still there, and it must not widen what their agent answers.
+  const CLOUD_TOKEN = "fixture-tenant-token";
+  afterEach(() => { vi.unstubAllEnvs(); });
+  const cloudManaged = () => vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", CLOUD_TOKEN);
+  const leftoverAdminRow = (userId: string) => ctx.db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
+  const adminRows = (userId: string) => ctx.db.select().from(instanceUserRoles).where(eq(instanceUserRoles.userId, userId));
+  /** The person's own read through the real sign-in of a cloud workspace. */
+  function cloudSignedIn(userId: string, path: string) {
+    const app = express();
+    app.use(express.json(), actorMiddleware(ctx.db, { deploymentMode: "authenticated", resolveSession: async () => null }));
+    for (const factory of [approvalRoutes, issueRoutes]) app.use("/api", factory(ctx.db, {} as never));
+    app.use(errorHandler);
+    return request(app).get(path).set({ "x-paperclip-cloud-tenant-token": CLOUD_TOKEN, "x-paperclip-cloud-user-id": userId,
+      "x-paperclip-cloud-user-email": `${userId}@example.test`, "x-paperclip-cloud-stack-id": "fixture-stack",
+      "x-paperclip-cloud-stack-role": "member" });
+  }
+
+  it.each(verbs)("on a cloud workspace, a leftover admin row does not let the agent %s what the person cannot open", async (verb) => {
+    cloudManaged();
+    const w = await approval("private");
+    await leftoverAdminRow(w.userId);
+    const result = await w.decide(verb);
+    const agent = { http: result.status, code: result.body.code ?? result.body.details?.code, ...await w.state() };
+    expect(await adminRows(w.userId)).toHaveLength(1);
+    const person = await cloudSignedIn(w.userId, w.path);
+    expect({ person: person.status, agent }).toEqual({ person: 404, agent: { http: 403, code: "board_access_required", ...pending } });
+    expect(await adminRows(w.userId)).toEqual([]);
+  });
+
+  it("on a cloud workspace, a leftover admin row does not let the agent answer a card on a task the person cannot open", async () => {
+    cloudManaged();
+    const w = await confirmation("private");
+    await leftoverAdminRow(w.userId);
+    const before = await w.read();
+    const result = await w.accept();
+    const agent = { http: result.status, status: (await w.read()).status, events: (await w.events()).length };
+    expect(await adminRows(w.userId)).toHaveLength(1);
+    const person = await cloudSignedIn(w.userId, w.path);
+    expect({ person: person.status, agent }).toEqual({ person: 404, agent: { http: 403, status: "pending", events: 0 } });
+    expect(await w.read()).toEqual(before);
+  });
+
+  it("on a cloud workspace, the agent still answers on a task the person reads as a member", async () => {
+    cloudManaged();
+    const card = await confirmation("open");
+    await leftoverAdminRow(card.userId);
+    await card.accept().expect(200);
+    await cloudSignedIn(card.userId, card.path).expect(200);
+    for (const [verb, status] of verbs) {
+      const w = await approval("open");
+      await leftoverAdminRow(w.userId);
+      await w.decide(verb).expect(200);
+      expect(await w.state()).toMatchObject({ status, forPerson: true, byAgent: true });
+      await cloudSignedIn(w.userId, w.path).expect(200);
+    }
+  });
+
+  it("on any other server, an instance admin's agent still answers what the admin can answer", async () => {
+    // The workspace sign-in does not exist here: the same headers sign nobody in.
+    const open = await confirmation("open");
+    await cloudSignedIn(open.userId, open.path).expect(404);
+    await request(open.person).get(open.path).expect(200);
+    const card = await confirmation("private");
+    await leftoverAdminRow(card.userId);
+    await request(card.person).get(card.path).expect(200);
+    await card.accept().expect(200);
+    for (const [verb, status] of verbs) {
+      const w = await approval("private");
+      await leftoverAdminRow(w.userId);
+      await request(w.person).get(w.path).expect(200);
+      await w.decide(verb).expect(200);
+      expect(await w.state()).toMatchObject({ status, forPerson: true, byAgent: true });
+    }
   });
 });

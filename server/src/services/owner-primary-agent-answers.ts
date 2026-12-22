@@ -19,6 +19,7 @@ import {
 import { approvalSubmittedByAgentId } from "../lib/approval-records.js";
 import { resolveAttentionCardAudience } from "./attention-receipts.js";
 import { canActorReadApproval, issueReadSqlCondition, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
+import { isCloudManagedInstance } from "./cloud-instance.js";
 import { connectedAppQuestionLink } from "./connected-app-questions.js";
 import { issueApprovalService } from "./issue-approvals.js";
 import {
@@ -320,8 +321,12 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   if (!preference) return NOT_APPLICABLE;
 
   // The agent may see more than the person. Check the person's read independently of the fresh audience.
+  // On a cloud-managed instance admin rights come from the request's stack role, which is not stored for the person.
+  // A stored instance_admin row counts for nothing there, as in the agent's Inbox read: this check can be narrower
+  // than the person's own read, never wider.
   const person: AuthorizationActor = {
     type: "board", userId: forUserId, companyIds: [companyId], isInstanceAdmin: false, source: "board_key",
+    ...(isCloudManagedInstance() ? { ignoreInstanceAdmin: true } : {}),
   };
 
   // The card is P's, by the fresh audience, and P himself could answer it now.
