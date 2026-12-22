@@ -45,6 +45,8 @@ export function registerIssueRecoveryWork(
     locks(scope: Scope): Promise<unknown>;
     watchdogs(scope: { companyId: string; watchdogId: string; onDeferredDeadline: (at: number) => void }): Promise<{ incomplete: number; failed?: number }>;
     schedulingSuppressed(): Promise<boolean>;
+    /** Stuck tasks (stuck-task-agents-first.ts). Returns when the next pass is due, or null while it is off. */
+    stuckTasks?(): Promise<number | null>;
     /** The assigned-work invariant (assigned-work-sweep.ts). */
     assignedWork?: {
       listSuspects(scope: { companyId?: string; issueId?: string; issueIds?: string[]; changed?: SQL }, cursor: string | null, limit: number):
@@ -561,10 +563,22 @@ export function registerIssueRecoveryWork(
   // rows find, so it rebuilds company by company instead of re-checking all.
   for (const queue of [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks,
     ...(assignedWork ? [DELIVERY_QUEUES.assignedWorkInvariant] : [])]) setDatabaseWorkReconnectHint(db, queue, ISSUE_RECOVERY_RELOAD_HINT);
+  // A clock of its own, started at boot and by a change of its settings. No recovery signal wakes it, so it costs
+  // nothing while it is off, and one pass a minute while it is on.
+  const stuckTasks = owner.stuckTasks ? registerScopedDeadlineWork<Entry, undefined>(coordinator, {
+    queue: DELIVERY_QUEUES.stuckTasks,
+    decodeScope: () => undefined,
+    matches: () => true,
+    load: async () => [{ id: DELIVERY_QUEUES.stuckTasks, companyId: "", dueAt: Date.now() }],
+    check: async entry => {
+      const next = await owner.schedulingSuppressed() ? Date.now() + 60_000 : await owner.stuckTasks!();
+      return next === null ? null : { ...entry, dueAt: next };
+    },
+  }, canRun) : null;
   const watchdogs = registerTaskWatchdogWork(db, coordinator, {
     reconcile: owner.watchdogs, enabled: async () => !(await owner.schedulingSuppressed()),
   }, canRun);
-  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs,
+  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs, ...(stuckTasks ? [stuckTasks] : []),
     ...(assignedWork ? [assignedWork] : [])];
   const queues: string[] = [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.activeRecoveryActions,
     DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks, DELIVERY_QUEUES.taskWatchdogs,
@@ -575,7 +589,7 @@ export function registerIssueRecoveryWork(
         const topic = queues.find(queue => workSignalDebug.allows(queue));
         if (topic) workSignalDebug.event(topic, "direct_wake", { queues: queues.join(",") }, "always", wake);
       }
-      for (const worker of workers) worker.invalidate();
+      for (const worker of workers) if (worker !== stuckTasks) worker.invalidate();
     },
     async stop() { await Promise.all(workers.map(worker => worker.stop())); } };
 }
