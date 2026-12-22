@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { modelSettingLabel, useModelAnswers, withAnswerNames } from "@/lib/model-answers";
 import { preferredLoginEnvironmentId, environmentLoginRequiresAgent, environmentSupportsLoginPty } from "@paperclipai/shared";
 import {
   normalizeSubmittedBrowserCode,
@@ -4821,7 +4822,7 @@ function ExperimentalBadge() {
 export type ModelGroupEntry = { group: string; label: string; note?: string };
 
 export function ModelDropdown({
-  models,
+  models: savedModels,
   value,
   onChange,
   open,
@@ -4868,6 +4869,9 @@ export function ModelDropdown({
    * the variant (for example a thinking level) and an optional note. */
   groupModel?: (model: AdapterModel) => ModelGroupEntry | null;
 }) {
+  // Fork: the choices name the model that answers and, beside it, the saved name.
+  const modelAnswers = useModelAnswers();
+  const models = useMemo(() => withAnswerNames(modelAnswers, savedModels), [modelAnswers, savedModels]);
   const [modelSearch, setModelSearch] = useState("");
   const [enteringCustomModel, setEnteringCustomModel] = useState(false);
   const [detectingModel, setDetectingModel] = useState(false);
@@ -4967,7 +4971,7 @@ export function ModelDropdown({
           <option value="" disabled={!allowDefault}>
             {allowDefault ? (defaultLabel ?? "Default") : loadingModels ? "Loading models…" : required ? "Select model (required)" : "Select model"}
           </option>
-          {extraModels.map(id => <option key={id} value={id}>{models.find(model => model.id === id)?.label ?? id}</option>)}
+          {extraModels.map(id => <option key={id} value={id}>{models.find(model => model.id === id)?.label ?? modelSettingLabel(modelAnswers, id) ?? id}</option>)}
           {groupedModels.map(({ provider, heading, entries }) => groupByProvider || heading ? (
             <optgroup key={provider} label={heading ?? provider}>
               {entries.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
@@ -4993,7 +4997,7 @@ export function ModelDropdown({
     <Field label="Model" hint={help.model}>
       <SelectPopover aria-label="Model" value={value}
         displayValue={<span className={cn("truncate", !value && "text-muted-foreground")}>
-          {selected?.label ?? (value || (allowDefault ? (defaultLabel ?? "Default") : required ? "Select model (required)" : "Select model"))}
+          {selected?.label ?? modelSettingLabel(modelAnswers, value) ?? (value || (allowDefault ? (defaultLabel ?? "Default") : required ? "Select model (required)" : "Select model"))}
         </span>}
         open={open}
         onOpenChange={(nextOpen) => {
@@ -5069,7 +5073,7 @@ export function ModelDropdown({
               }}
             >
               <span className="block w-full text-left truncate font-mono text-xs" title={value}>
-                {models.find((m) => m.id === value)?.label ?? value}
+                {models.find((m) => m.id === value)?.label ?? modelSettingLabel(modelAnswers, value) ?? value}
               </span>
               <Badge variant="outline" className={`ml-auto text-(length:--text-nano) px-1.5 ${uiStyle("bg-green-500/15 text-green-400 border-green-500/20", "bg-success-surface text-success border-success/30")}`}>
                 current

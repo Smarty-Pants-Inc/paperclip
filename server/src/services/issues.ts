@@ -1,6 +1,6 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
-import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
+import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -56,6 +56,7 @@ import {
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
 import { type AuthorizationActor, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { isPersonalDashboardConversation } from "./responsibility-privacy.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -4458,6 +4459,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerAgentId: string | null;
     ownerUserId: string | null;
     systemHeld: boolean;
+    fileHold: boolean;
     makerHeld: boolean;
     providerRunId: string | null;
   }[];
@@ -5870,7 +5872,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.systemHeld)) &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.fileHold)) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -5883,6 +5885,7 @@ async function readIssueBlockerAttentionBatch(
             ownerAgentId: string | null;
             ownerUserId: string | null;
             systemHeld: boolean;
+            fileHold: boolean;
             makerHeld: boolean;
             providerRunId: string | null;
           }> = [];
@@ -6045,7 +6048,8 @@ async function readIssueBlockerAttentionBatch(
     ));
     // A save covers the task itself, not its dependencies. Do not let it
     // short-circuit traversal or make an independently blocked path live.
-    const fileHolds = recoveryActionRows.filter(row => row.status === "resolved" && row.systemHeld).map(row => row.id);
+    // Fork: adopted exports, like resolved restore holds, need bounded, same-assignee coverage.
+    const fileHolds = recoveryActionRows.filter(row => row.fileHold).map(row => row.id);
     for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
       for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
     }
@@ -12827,8 +12831,8 @@ export function issueService(db: Db) {
           if (!responsibleUserId) {
             throw unprocessable("Private tasks require a responsible user");
           }
-          // A private welcome chat belongs to its participants before any project exists.
-          if (!(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          // Personal conversations stay private and unfiled; they never create a per-person project.
+          if (!isPersonalDashboardConversation(issueData.originKind ?? null)) {
             const personalProject = await ensurePersonalPrivateProject(tx, companyId, responsibleUserId);
             issueData.projectId = personalProject.id;
           }
@@ -14226,7 +14230,8 @@ export function issueService(db: Db) {
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
         // The old path may become private after detachment. The new task alone cannot prove who may still read it.
-        if (receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||
+        // Fork: a replaced title is withdrawn too.
+        if (replacedTitleIsWithdrawn(receiptExisting, updated.title) || receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||
             (receiptExisting.visibility !== "private" && updated.visibility === "private"))) {
           await recordTaskContentWithdrawn(tx, { companyId: updated.companyId, issueIds: [updated.id] });
         }
