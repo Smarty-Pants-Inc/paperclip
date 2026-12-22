@@ -51,7 +51,8 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * - P's inbox agent policy is not `disabled`, and an `allowlist` names the agent;
  * - the run was started by P's own message in P's own chat with this agent, and by nothing else;
  * - the card or approval was P's when it was made, by the record the server wrote then, and the user assignee, project
- *   and parent of its task, and an approval's links, have not changed since (owner-answer-record.ts);
+ *   and parent of its task and of every task above it, and an approval's links, have not changed since
+ *   (owner-answer-record.ts);
  * - P did not raise the card himself, by any sign-in: the review rule that keeps the sender of a task from deciding it
  *   holds for his agent too, also after that rule or the sender was changed;
  * - none of P's primary agents raised the card, requested the approval or submitted it (read in the card's
@@ -168,7 +169,7 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
     "This agent or another primary agent of this person raised this card, so it waits for the person's own answer: they answer it on the card, or tell the agent that raised it in its own chat so it can record their reply.",
   card_raised_by_person: "This person raised this card themself, so their agent cannot answer it for them.",
   not_recorded_as_theirs:
-    "The server has no record that this was the person's own when it was made, or its task has since changed its user assignee, project or parent, or its links have changed. Only the person answers it.",
+    "The server has no record that this was the person's own when it was made, or its task, or a task above it, has since changed its user assignee, project or parent, or its links have changed. Only the person answers it.",
   own_click_required: OWN_CLICK_REQUIRED_MESSAGE,
   change_consent_his_own:
     "This card asks the person to consent to a change of another agent or of a skill. Only the person answers it, on the card.",

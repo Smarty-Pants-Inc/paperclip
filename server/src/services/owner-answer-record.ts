@@ -16,7 +16,8 @@ import { logger } from "../middleware/logger.js";
  *   POST /companies/{companyId}/approvals for a plain approval with a linked task. A card or approval that another
  *   place makes has no record, and stays the person's own.
  * - A task's part of the state is `issues.owner_change_count`, which a database trigger raises when the task's user
- *   assignee, project or parent really changes. A change further up the parent chain does not raise it.
+ *   assignee, project or parent really changes, for the task and for every task above it, up to the top: the person of a
+ *   task above can be the one whose card it is.
  */
 
 /** The reasons, besides being the addressee, for which a card's fresh audience makes it a person's own. */
@@ -58,11 +59,26 @@ async function personOf(db: Db, companyId: string, sourceKind: "issue_thread_int
   return audience?.kind === "user" && audience.userId && audienceIsPersonal(audience, audience.userId) ? audience.userId : null;
 }
 
-/** Each task's part of the recorded state: its id and its count. A task that cannot be read has none. */
+/** The audience walks this many tasks up from a card's own task (attention.ts, MAX_INSTIGATOR_CHAIN_DEPTH). */
+const MAX_TASKS_ABOVE = 50;
+
+/**
+ * Each task's part of the recorded state: the id and the count of the task and of every task above it, up to the top. A
+ * task that cannot be read, or whose chain goes on above what the audience walks, has none.
+ */
 async function taskStates(db: Db, companyId: string, issueIds: string[]): Promise<Map<string, string>> {
-  const tasks = await db.select({ id: issues.id, count: issues.ownerChangeCount }).from(issues)
-    .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
-  return new Map(tasks.map((task) => [task.id, `${task.id}:${task.count}`]));
+  const chains = await db.execute<{ task: string; state: string; ends: boolean }>(sql`
+    with recursive chain(task, id, parent_id, count, above) as (
+      select id, id, parent_id, owner_change_count, 0 from issues
+        where company_id = ${companyId}::uuid and id = any(${sql.param(issueIds)}::uuid[])
+      union all
+      select chain.task, parent.id, parent.parent_id, parent.owner_change_count, chain.above + 1
+        from chain join issues parent on parent.id = chain.parent_id and parent.company_id = ${companyId}::uuid
+        where chain.above < ${MAX_TASKS_ABOVE}
+    )
+    select task, string_agg(id::text || ':' || count, '>' order by above) as state, bool_or(parent_id is null) as ends
+      from chain group by task`);
+  return new Map([...chains].filter((chain) => chain.ends).map((chain) => [chain.task, chain.state]));
 }
 
 /** Every linked task's state with the moment of its link: taking a link away and making it again is a change. */

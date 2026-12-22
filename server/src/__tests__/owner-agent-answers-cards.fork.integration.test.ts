@@ -1594,6 +1594,51 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(res.body).toMatchObject({ status: "accepted", resolvedByAgentId: w.SP, resolvedForUserId: w.P });
   }, 60_000);
 
+  it("A29f: a move of a task above ends the record, one level up or two, and there and back; an unchanged chain of three is answered", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { card: raise, approval: raiseApproval } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    // P is the project's decision owner: a card on a task that no person made or holds is his.
+    const [project] = await ctx.db.insert(projects).values({ companyId: w.companyId, name: "Launch", decisionOwnerUserId: w.P } as never).returning();
+    const chain = async () => {
+      const top = await task(w, { ...FREE, projectId: project!.id });
+      const middle = await task(w, { ...FREE, projectId: project!.id, parentId: top });
+      const own = await task(w, { ...FREE, projectId: project!.id, parentId: middle });
+      return { top, middle, own };
+    };
+    const outcomes: Record<string, unknown> = {};
+    const both = async (name: string, own: string, moves: Array<[ReturnType<typeof app>, string, Record<string, unknown>]>) => {
+      const row = await raise(own);
+      const asked = await raiseApproval([own]);
+      for (const [http, issueId, body] of moves) await change(http, issueId, body);
+      outcomes[name] = [answerOf(await acceptCard(sp.http, row)), await approve(sp.http, asked.id)];
+    };
+    const ofK = await task(w, madeBy(w.K));
+    const one = await chain();
+    // K puts the task above under K's own task, so the card is K's. P's agent clears that parent, and the card is P's again.
+    await both("the task above moved, and its parent cleared", one.own,
+      [[app(w.asK), one.middle, { parentId: ofK }], [sp.http, one.middle, { parentId: null }]]);
+    const two = await chain();
+    await both("the task two above moved, and its parent cleared", two.own,
+      [[app(w.asK), two.top, { parentId: ofK }], [sp.http, two.top, { parentId: null }]]);
+    const back = await chain();
+    await both("moved by K, and back by K", back.own,
+      [[app(w.asK), back.middle, { parentId: ofK }], [app(w.asK), back.middle, { parentId: back.top }]]);
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(outcomes).map(name => [name, [NOT_THEIRS, NOT_THEIRS]])));
+    // A task above the second linked task counts as one above the first.
+    const first = await chain();
+    const second = await chain();
+    const linkedTwice = await raiseApproval([first.own, second.own].sort());
+    const later = [first, second].sort((a, b) => a.own.localeCompare(b.own))[1]!;
+    await change(app(w.asK), later.middle, { parentId: ofK });
+    await change(sp.http, later.middle, { parentId: null });
+    expect(await approve(sp.http, linkedTwice.id)).toEqual(NOT_THEIRS);
+    const kept = await chain();
+    await both("unchanged", kept.own, [[sp.http, kept.middle, { title: "Renamed", priority: "high" }]]);
+    expect(outcomes.unchanged).toEqual([[200, null], [200, null]]);
+  }, 120_000);
+
   it("A30: a card P raised himself stays P's after the review rule is dropped or the task leaves review and returns; X's card there does not", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);
