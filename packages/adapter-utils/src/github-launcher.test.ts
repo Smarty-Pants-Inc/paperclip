@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, readFile, realpath, writeFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, readFile, readdir, realpath, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -328,7 +328,7 @@ process.exit(result.status ?? 98);
     else cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
     const configRoot = path.join(root, "config");
     if (failure === "config-unwritable") await writeFile(configRoot, "not a directory");
-    const result = await exec(path.join(bin, "git"), ["remote"], { cwd: root, env: {
+    const result = await exec(path.join(bin, "git"), ["var", "GIT_AUTHOR_IDENT"], { cwd: root, env: {
       ...process.env, ...githubBrokerEnvironment({ GH_TOKEN: "host-must-not-leak" }, { url: `http://127.0.0.1:${port}`, token: "private-capability" }),
       GH_CONFIG_DIR: configRoot, PATH: `${bin}:${process.env.PATH}`,
     } });
@@ -570,7 +570,8 @@ process.stdout.write(JSON.stringify({identity, token:process.env.GH_TOKEN ?? nul
     ]) expect((await git(...args)).posts, args.join(" ")).toBe(0);
     expect((await git("-C", "repo", "config", "user.useConfigOnly")).stdout).toBe("true");
     for (const args of [
-      ["-C", "repo", "remote"],
+      ["-C", "repo", "remote", "show", "origin"],
+      ["-C", "repo", "remote", "update"],
       ["-C", "repo", "var", "GIT_AUTHOR_IDENT"],
       ["-C", "repo", "fetch", "--dry-run"],
       ["-C", "repo", "-c", "alias.noop=!true", "noop"],
@@ -581,6 +582,71 @@ process.stdout.write(JSON.stringify({identity, token:process.env.GH_TOKEN ?? nul
     expect((await git("-C", "repo", "commit", "--allow-empty", "-m", "Managed work")).posts).toBe(1);
     expect((await git("-C", "repo", "log", "-1", "--format=%an <%ae>")).stdout).toBe("Managed <managed@example.test>");
   }, 20_000);
+  it("asks no broker for commands that only read or write the local repository", async () => {
+    // A test that builds repositories makes thousands of these calls. Each one that asked cost several sandbox commands.
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-local-plumbing-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const bin = path.join(root, "managed");
+    await mkdir(bin);
+    await writeFile(path.join(bin, "git"), githubLauncherSource(), { mode: 0o700 });
+    let posts = 0;
+    const server = createServer((_req, res) => {
+      posts++;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ status: "available", env: {
+        GH_TOKEN: "managed-token", GIT_AUTHOR_NAME: "Managed", GIT_AUTHOR_EMAIL: "managed@example.test",
+        GIT_COMMITTER_NAME: "Managed", GIT_COMMITTER_EMAIL: "managed@example.test",
+      } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    const env = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${port}`, token: "run-capability" }),
+      HOME: root, GIT_CONFIG_NOSYSTEM: "1", PATH: `${bin}:${process.env.PATH}` };
+    const repo = path.join(root, "repo");
+    const git = async (...args: string[]) => (await exec(path.join(bin, "git"), args, { cwd: root, env })).stdout.trim();
+    await git("init", "-q", "-b", "main", repo);
+    await writeFile(path.join(repo, "file"), "content\n");
+    await git("-C", repo, "add", "file");
+    await git("-C", repo, "commit", "-q", "-m", "First");
+    const commit = await git("-C", repo, "rev-parse", "HEAD");
+    const pack = path.join(root, "pack");
+    posts = 0;
+    for (const args of [
+      ["check-ref-format", "--branch", "topic"],
+      ["remote", "add", "origin", "https://github.com/example/repo.git"],
+      ["remote", "-v"],
+      ["remote", "get-url", "origin"],
+      ["remote", "set-url", "origin", "https://github.com/example/other.git"],
+      ["remote"],
+      ["update-ref", "--create-reflog", "refs/heads/topic", commit],
+      ["reflog", "show", "topic"],
+      ["hash-object", "-w", "file"],
+      ["read-tree", "HEAD"],
+      ["update-index", "--refresh"],
+      ["diff-index", "--quiet", "HEAD"],
+      ["diff-tree", "--root", "HEAD"],
+      ["count-objects"],
+      ["bundle", "create", "-q", `${pack}.bundle`, "HEAD"],
+      ["bundle", "verify", "-q", `${pack}.bundle`],
+      ["pack-refs", "--all"],
+      ["repack", "-q", "-a", "-d"],
+      ["fsck", "--no-progress"],
+      ["gc", "-q"],
+    ]) {
+      await git("-C", repo, ...args);
+      expect(posts, args.join(" ")).toBe(0);
+    }
+    const packed = (await readdir(path.join(repo, ".git/objects/pack"))).find(name => name.endsWith(".pack"))!;
+    await copyFile(path.join(repo, ".git/objects/pack", packed), `${pack}.pack`);
+    await git("-C", repo, "index-pack", `${pack}.pack`);
+    expect(posts, "index-pack").toBe(0);
+    expect(await git("-C", repo, "remote", "get-url", "origin")).toBe("https://github.com/example/other.git");
+    // Commands that record an author still take the managed one.
+    await git("-C", repo, "tag", "-a", "v1", "-m", "Tag");
+    expect(posts).toBe(1);
+  }, 30_000);
+
   it.each([false, true])("lets a local git command fetch a private object with the managed credential only when Git asks (broker file: %s)", async brokerFile => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-lazy-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
@@ -640,6 +706,43 @@ process.exit(spawnSync(${JSON.stringify(realGit)}, args, {stdio: "inherit"}).sta
       { env: { ...env, PAPERCLIP_GITHUB_OPERATION_ACTIVE: "local" } })).rejects.toMatchObject({ code: 1, stdout: "" });
     expect(posts).toBe(2);
   }, 20_000);
+
+  it.each(["granted", "refused"])("asks for a repository-upkeep command's sign-in only when Git does, with access %s", async access => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-upkeep-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const bin = path.join(root, "managed"), realBin = path.join(root, "real");
+    await mkdir(bin); await mkdir(realBin);
+    const realGit = (await exec("sh", ["-c", "command -v git"])).stdout.trim();
+    // Stands in for a command that finds an object missing in a partial clone: its Git child asks for credentials.
+    await writeFile(path.join(realBin, "git"), `#!${process.execPath}
+const result = require("node:child_process").spawnSync(${JSON.stringify(realGit)}, ["credential", "fill"], {env: process.env,
+  input: "protocol=https\\nhost=github.com\\npath=org/private.git\\n\\n", encoding: "utf8"});
+process.stdout.write(JSON.stringify({status: result.status, stdout: result.stdout, token: process.env.PAPERCLIP_GIT_TOKEN ?? process.env.GH_TOKEN ?? null}));
+`, { mode: 0o700 });
+    await writeFile(path.join(bin, "git"), githubLauncherSource(), { mode: 0o700 });
+    let posts = 0;
+    const server = createServer((_req, res) => {
+      posts++;
+      if (access === "refused") { res.writeHead(403); res.end(); return; }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ status: "available", env: { PAPERCLIP_GIT_TOKEN: "managed-token", GH_TOKEN: "managed-token" } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const { port } = server.address() as { port: number };
+    const env = { ...process.env, ...githubBrokerEnvironment({ GH_TOKEN: "host-must-not-leak" }, { url: `http://127.0.0.1:${port}`, token: "run-capability" }),
+      GH_CONFIG_DIR: path.join(root, "config"), PATH: `${bin}${path.delimiter}${realBin}${path.delimiter}${process.env.PATH}` };
+    for (const command of ["check-ref-format", "update-ref", "pack-refs", "reflog", "hash-object", "update-index", "read-tree", "diff-index",
+      "diff-tree", "index-pack", "bundle", "count-objects", "fsck", "repack", "gc", "remote"]) {
+      posts = 0;
+      const { stdout } = await exec(path.join(bin, "git"), [command], { cwd: root, env, timeout: 10_000 });
+      expect(posts, command).toBe(1);
+      const seen = JSON.parse(stdout);
+      expect(seen.token, command).toBeNull();
+      if (access === "granted") expect(seen, command).toMatchObject({ status: 0, stdout: expect.stringContaining("password=managed-token") });
+      else { expect(seen.status, command).not.toBe(0); expect(seen.stdout, command).toBe(""); }
+    }
+  }, 30_000);
 
   it("gives Git the launcher as askpass only for local commands of a connected launcher", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-github-lazy-scope-"));
