@@ -5,7 +5,7 @@ import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:ch
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { createRequire } from "node:module";
-import { chmod, cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -326,10 +326,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       .orderBy(desc(completionContracts.revision)).limit(1);
     if (!contract) return;
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
-    await writeFile(join(shared, "result.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+    // In one step: the model reads this file while the server goes on calling the box, and must never find it half written.
+    const next = join(shared, `result-${randomUUID()}.json`);
+    await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
       summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: true,
         criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
       evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+    await rename(next, join(shared, "result.json"));
   }
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
     "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
