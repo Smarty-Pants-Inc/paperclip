@@ -91,8 +91,9 @@ const staleUnfinishedFinalizerOwner = sql`exists (select 1 from native_run_final
  * saved by older releases carry no marker and are due immediately. A live
  * finalizer lease makes the re-arm due at its expiry (stopProofRearmDueAt). */
 export function stopProofRearmPendingCondition() {
-  return sql`(${issueRecoveryActions.status} in ('active', 'escalated')
-    and ${exhaustedStopProofWait}
+  // Fork: both callers already require workspaceRecoverySourceEligible. An exhausted
+  // save can still owe files after the execution hold was resolved without replay.
+  return sql`(${exhaustedStopProofWait}
     and not ${staleUnfinishedFinalizerOwner}
     and ${issueRecoveryActions.evidence}->'retainedSourceFallback' is null
     and ${issueRecoveryActions.evidence}->'executionReconciliation' is null

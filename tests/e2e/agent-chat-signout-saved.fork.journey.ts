@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -34,7 +34,7 @@ async function authenticatedServer() {
     await Promise.race([exited, new Promise<void>(resolve => setTimeout(resolve, 5000))]);
     if (server.exitCode === null) server.kill("SIGKILL");
     await exited;
-    await rm(home, { recursive: true, force: true });
+    // The agent runs here; its run logs live under `home`, so the folder is kept, not removed.
   } };
 }
 

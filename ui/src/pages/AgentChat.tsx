@@ -87,7 +87,7 @@ export function AgentChat() {
     refetchOnWindowFocus: false,
   });
   const session = useQuery(accountSessionQueryOptions);
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(client);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(client, earlyRouteKey);
   const userId =
     session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const rawEarlyPayload =
