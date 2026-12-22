@@ -344,8 +344,13 @@ export function setIssueExecutionPolicyMonitorScheduledBy(
   };
 }
 
-export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPolicy | null {
+export function normalizeIssueExecutionPolicy(input: unknown, generatedIds?: Set<string>): IssueExecutionPolicy | null {
   if (input == null) return null;
+  function newId() {
+    const id = randomUUID();
+    generatedIds?.add(id);
+    return id;
+  }
   const parsed = issueExecutionPolicySchema.safeParse(input);
   if (!parsed.success) {
     throw unprocessable("Invalid execution policy", parsed.error.flatten());
@@ -355,7 +360,7 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
     .map((stage) => {
       const participants: IssueExecutionStage["participants"] = stage.participants
         .map((participant) => ({
-          id: participant.id ?? randomUUID(),
+          id: participant.id ?? newId(),
           type: participant.type,
           agentId: participant.type === "agent" ? participant.agentId ?? null : null,
           userId: participant.type === "user" ? participant.userId ?? null : null,
@@ -373,7 +378,7 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
 
       if (dedupedParticipants.length === 0) return null;
       return {
-        id: stage.id ?? randomUUID(),
+        id: stage.id ?? newId(),
         type: stage.type,
         approvalsNeeded: 1 as const,
         participants: dedupedParticipants,

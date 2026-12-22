@@ -3,6 +3,7 @@ import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
@@ -457,6 +458,7 @@ export function NewIssueDialog() {
 
 function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) {
   const { visible: workspaceIsolationControlsVisible } = useWorkspaceIsolationControls();
+  const privateControls = !useHiddenSettings().hidden.has("tasks.privacy");
   const { newIssueOpen, newIssueDefaults: sharedDefaults, closeNewIssue, openNewIssue } = useDialog();
   const newIssueDefaults = useMemo(() => ignoreDefaults ? {} as typeof sharedDefaults : sharedDefaults, [ignoreDefaults, sharedDefaults]);
   const readOwner = useDraftOwnerReader();
@@ -1618,7 +1620,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                   options: capabilitiesError ? [] : sandboxSizes, value: sandboxSize, onChange: setSandboxSize, refused: Boolean(sandboxSizeRefusal),
                   unavailableReason: capabilitiesError ? describeError(capabilitiesError).body : undefined,
                 } : undefined,
-                privacy: parentPrivacyUnresolved ? undefined : {
+                privacy: parentPrivacyUnresolved || (!privateControls && !inheritedPrivacyReason && !isPrivate) ? undefined : {
                   private: effectivePrivate,
                   inherited: inheritedPrivacyReason,
                   onChange: (checked) => {
