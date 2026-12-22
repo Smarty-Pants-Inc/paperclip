@@ -4,6 +4,7 @@ import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, piLiveAppComparison,
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
+import { recordNativeCheckpointRejection } from "./session-continuity.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
 import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
@@ -1018,6 +1019,10 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     let nativeResumeCheckpoint: ReturnType<
       typeof rebindNativeSessionCheckpoint
     > = null;
+    let nativeCheckpointRefusalCheck: string | null = null;
+    const noteNativeCheckpointRefusal = (check: string) => {
+      nativeCheckpointRefusalCheck = check;
+    };
     const persistedProfile = persistedRunnerProfile;
     if (persistedNativeExecutionInput) {
       nativeExecution = persistedNativeExecutionInput;
@@ -1075,6 +1080,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           codeModeEnabled: input.config.codeModeEnabled === true,
           lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
           requireSameSession: crash !== undefined, keptPiCrash: crash,
+          onCheckpointRefused: noteNativeCheckpointRefusal,
         });
       }
       if (nativeExecution.provider.kind === "claude_managed") {
@@ -1390,6 +1396,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         refreshTools: context.refreshTools === true,
         requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
         codeModeEnabled: input.config.codeModeEnabled === true,
+        onCheckpointRefused: noteNativeCheckpointRefusal,
         buildExecution,
       });
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
@@ -1421,6 +1428,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           toolRefreshOnResume,
           refreshTools: context.refreshTools === true,
           requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
+          onCheckpointRefused: noteNativeCheckpointRefusal,
           buildExecution,
         });
         nativeExecution = selectedNativeExecution.execution;
@@ -1444,6 +1452,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         nativeRunnerInstanceId = randomUUID();
       }
       nativeSessionId = selectedNativeExecution.normalizedSessionId;
+    }
+    const preparedSessionFreshness = parseObject(input.session.configFreshness?.session);
+    if (nativeResumeCheckpoint === null && nativeCheckpointRefusalCheck !== null
+      && preparedSessionFreshness.taskSessionReused === true) {
+      recordNativeCheckpointRejection(input.session.configFreshness, nativeCheckpointRefusalCheck);
     }
     if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
