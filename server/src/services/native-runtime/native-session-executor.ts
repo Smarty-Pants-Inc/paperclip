@@ -22023,6 +22023,17 @@ function retiredAttachCheck(cut: RetiredAttachCut): string {
     (cut.markerSha256 ? check("runner-process.identity", cut.markerSha256) : "");
 }
 
+/**
+ * Fork: a sandbox that runs out of memory must not lose its user's systemd. That process stands at 100, Pi and its tools
+ * stood at 0, so the kernel could kill it for a few hundred MB in use elsewhere, and the Runner went with it in the middle
+ * of a turn. The Runner raises its own score to 200, and everything it starts inherits it: the kernel then takes the largest
+ * process of the agent's own work. A process may always raise its own score. A higher score is kept, and a sandbox that
+ * doesn't let it write goes on as before.
+ */
+const REMOTE_RUNNER_OOM_SCORE = 200;
+const REMOTE_RUNNER_OOM_SCORE_SCRIPT =
+  'oom_score=; { IFS= read -r oom_score < /proc/self/oom_score_adj; } 2>/dev/null || :; ' +
+  `case "$oom_score" in ""|*[!0-9-]*) ;; *) if test "$oom_score" -lt ${REMOTE_RUNNER_OOM_SCORE}; then { printf ${REMOTE_RUNNER_OOM_SCORE} > /proc/self/oom_score_adj; } 2>/dev/null || :; fi ;; esac; `;
 const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
   'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; diagnostics_directory=$4; shift 4; umask 077; ' +
   'test ! -L "$diagnostics_directory"; if test -e "$diagnostics_directory"; then test -d "$diagnostics_directory"; else mkdir -p -- "$diagnostics_directory"; fi; chmod 0700 "$diagnostics_directory"; ' +
@@ -22038,7 +22049,8 @@ const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
   'stderr_size=0; if test -f "$stderr_log"; then stderr_size=$(wc -c < "$stderr_log" | tr -d " "); fi; ' +
   `if test "\${stderr_size:-0}" -gt ${REMOTE_RUNNER_PROCESS_STDERR_MAX_BYTES}; then mv -f -- "$stderr_log" "$stderr_log.1"; fi; ` +
   `( ( exec sh -c '${REMOTE_RUNNER_PROCESS_STDERR_TRIM_SCRIPT}' paperclip-runner-stderr-trim "$pid" "$stderr_log" </dev/null >/dev/null 2>&1 ) & ); fi; ` +
-  'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; exec "$@" 2>>"$stderr_log"';
+  'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; ' +
+  REMOTE_RUNNER_OOM_SCORE_SCRIPT + 'exec "$@" 2>>"$stderr_log"';
 
 export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT = remoteRunnerChildLaunchScript();
 
