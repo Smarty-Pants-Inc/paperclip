@@ -1,8 +1,9 @@
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   heartbeatRuns, issueAttachments, issueComments, issueDocuments, issueThreadInteractions, issueWorkProducts, type Db,
 } from "@paperclipai/db";
 import { forbidden } from "../errors.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 
 /**
  * Deleting a task erases its messages, question cards, files, documents and work products for good, and its runs lose
@@ -11,10 +12,8 @@ import { forbidden } from "../errors.js";
  */
 export async function assertAgentDeletesNoTaskRecord(tx: Pick<Db, "select">, task: { id: string; companyId: string }) {
   const one = { one: sql<number>`1` };
-  const runOfTask = and(
-    eq(heartbeatRuns.companyId, task.companyId),
-    or(eq(heartbeatRuns.issueId, task.id), sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${task.id}::text`),
-  );
+  // Every way a run names its task, older rows included (heartbeat_runs_company_bound_issue_updated_idx).
+  const runOfTask = and(eq(heartbeatRuns.companyId, task.companyId), eq(boundRunIssueIdSql(), task.id));
   const lookups = {
     messages: () => tx.select(one).from(issueComments).where(eq(issueComments.issueId, task.id)).limit(1),
     cards: () => tx.select(one).from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, task.id)).limit(1),
