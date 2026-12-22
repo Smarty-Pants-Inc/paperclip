@@ -12,6 +12,7 @@ import { logger } from "../../middleware/logger.js";
 import { isRunLogStoreType, type RunLogFinalizeSummary, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
 import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk, sanitizeStructuredRunEventContent } from "./run-log.js";
 import { publishRunSpanBatches, runSpanIndexForWriter } from "./run-span-index.js";
+import { runLogBackground, RUN_LOG_TAKEOVER_WATCH_MS } from "../run-log-watch.fork.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
 import { NATIVE_RUN_SPAN_EVENT_TYPE, NATIVE_RUN_SPAN_SCHEMA } from "../native-runtime/native-run-trace.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -24,6 +25,8 @@ import {
 } from "./run-lifecycle.js";
 
 const MAX_LIVE_LOG_CHUNK_BYTES = 8 * 1024;
+/** Fork: a person who has just written in a chat waits for its first words, before the page can say which run it shows. */
+const CHAT_RUN_LOG_WATCH_MS = 60_000;
 const MAX_SPAN_EVENTS_PER_RECORD = 32;
 const SPAN_RECORD_BYTE_LIMIT = 256 * 1024;
 export const ACTIVE_RUN_OUTPUT_PROGRESS_FLUSH_INTERVAL_MS = 60 * 1000;
@@ -109,6 +112,8 @@ export interface HeartbeatRunOutputInput {
   assertWriterAuthority?: () => Promise<void>;
   runtimeLogSecretValues?: readonly string[];
   deferNativeLogRecovery?: boolean;
+  /** Fork: the run answers a person in a chat. */
+  chat?: boolean;
   signal?: AbortSignal;
 }
 
@@ -319,6 +324,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           previousStore,
           signal: input.signal,
           publishAdmittedBytesPastAbort: true,
+          background: runLogBackground(run.companyId, runId,
+            input.chat ? CHAT_RUN_LOG_WATCH_MS : isNewRunLog(run) ? 0 : RUN_LOG_TAKEOVER_WATCH_MS),
           ...(spanOptIn ? { onSpanBatchesPublished } : {}),
         }), input.signal));
         // Record handle immediately so failRun() can finalize/close the writer even if
@@ -367,6 +374,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     if (redactionResult.status === "rejected") throw redactionResult.reason;
     const currentUserRedactionOptions = redactionResult.value;
     const spanJournalEnabled = spanOptIn && writer.store === "s3_segments";
+    // Fork: nobody watches these pieces, and one background write commits many of them at once. Sent one by one they could fill the
+    // queue between the server processes, which then drops other events. So a write sends its last piece: the run still reads as
+    // active, and a page that has just opened sees the gap before it and reads the log.
+    let lastUnwatched: (() => void) | null = null;
+    const publishLastUnwatched = () => { const publish = lastUnwatched; lastUnwatched = null; publish?.(); };
     const appendIdentityRedactedLog = async (
       stream: "stdout" | "stderr",
       chunk: string,
@@ -387,6 +399,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
       outputSeq += 1;
       const chunkSeq = outputSeq;
       let committed: Promise<number> = Promise.resolve(0);
+      let waits = false;
       if (handle) {
         let nativeLooking = chunk.includes('"paperclip.prp.event"');
         try { nativeLooking ||= JSON.parse(chunk)?.type === "paperclip.prp.event"; } catch { /* Diagnostics need not be JSON. */ }
@@ -396,11 +409,14 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           ts,
           seq: chunkSeq,
           sourceCursor,
+          kind: source?.kind,
           preservesSourceCoverage: source?.kind === "canonical_native" || !nativeLooking,
         };
-        committed = runLogStore.enqueue
-          ? (await runLogStore.enqueue(handle, event)).committed
-          : runLogStore.append(handle, event);
+        if (runLogStore.enqueue) {
+          const admitted = await runLogStore.enqueue(handle, event);
+          committed = admitted.committed;
+          waits = admitted.waits === true;
+        } else committed = runLogStore.append(handle, event);
       }
       const recorded = committed.then(async (appendedBytes) => {
         persistedLogBytes += appendedBytes;
@@ -439,7 +455,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
             ? sanitizedChunk.slice(sanitizedChunk.length - MAX_LIVE_LOG_CHUNK_BYTES)
             : sanitizedChunk;
 
-        publishLiveEvent({
+        const publish = () => publishLiveEvent({
           companyId: run.companyId,
           type: "heartbeat.run.log",
           payload: {
@@ -455,6 +471,13 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
             truncated: payloadChunk.length !== sanitizedChunk.length,
           },
         });
+        if (waits) {
+          if (!lastUnwatched) setImmediate(publishLastUnwatched);
+          lastUnwatched = publish;
+        } else {
+          lastUnwatched = null;
+          publish();
+        }
       });
       if (waitForCommit) await recorded;
       else void recorded.catch(reportRecordingFailure);

@@ -90,6 +90,10 @@ payloads become an authorized `heartbeat.run.activity` notification containing
 only run ID, agent ID, and last-output time. These notifications are coalesced to
 at most one per run per second, driven by output rather than an idle timer.
 
+The same interests decide how often a run's log is written to object storage, when
+`PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS` is set (fork). See
+[Runs that nobody watches](run-evidence-storage.md#runs-that-nobody-watches-fork).
+
 ## Catch-up and ordering
 
 Consumers install their event listener before advertising interest. After the

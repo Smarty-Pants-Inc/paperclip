@@ -37,6 +37,8 @@ export function createLiveEventDelivery(input: {
   authorize(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null>;
   decorate(event: LiveEvent): Promise<LiveEvent>;
   onError(error: unknown): void;
+  /** Fork: the runs this connection shows now. */
+  onInterests?(runIds: ReadonlySet<string>): void;
 }) {
   const { socket } = input;
   let negotiated = false;
@@ -190,6 +192,7 @@ export function createLiveEventDelivery(input: {
       const unnotifiedGap = needsResync && notifiedRevision !== revision;
       revision = Number(message.revision);
       interests = new Set(message.runIds);
+      input.onInterests?.(interests);
       needsResync = unnotifiedGap;
       if (control({ type: "live.subscribed", version: 1, revision })) {
         resync();
