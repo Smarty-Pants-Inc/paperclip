@@ -3,8 +3,8 @@ import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { PREDECESSOR_WAIT_ENDED } from "../native-local-process-stop.js";
 import { NATIVE_PROVIDER_STATE_UNSAVED_KEY } from "./native-session-resume.js";
 
-/** Fork: what the person reads beside the "New session" line. */
-export const UNSAVED_LAST_TURN_REASON = "Your last turn could not be saved, so this answer comes in a new conversation.";
+/** Fork: what the person reads beside the "New session" line. Written as every reason is: it stands inside a sentence of the page. */
+export const UNSAVED_LAST_TURN_REASON = "your last turn could not be saved, so this answer comes in a new conversation";
 /** Fork: the same for the agent, so that it does not doubt what it reads. */
 export const UNSAVED_LAST_TURN_HANDOFF = "Why this conversation is new: the last turn of the one before could not be saved. The person has been told so. "
   + "The task and its files are the same; the history below is what is left of that conversation.";

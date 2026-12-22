@@ -437,7 +437,7 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       const lines = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
         .filter(comment => (comment.metadata as { sourceRunId?: string } | null)?.sourceRunId === next!.row.id);
       await expect.poll(async () => (await lines()).length, { timeout: 10_000 }).toBe(1);
-      expect(await plainReason(t, next!.row.id)).toBe(unsaved ? "Your last turn could not be saved, so this answer comes in a new conversation." : null);
+      expect(await plainReason(t, next!.row.id)).toBe(unsaved ? "your last turn could not be saved, so this answer comes in a new conversation" : null);
       expect(JSON.stringify(next!.turn!.message).includes("the last turn of the one before could not be saved")).toBe(unsaved);
     } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; t.gate.losesSession = false; }
   }, 120_000);
@@ -667,7 +667,7 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       reason: "the saved conversation could not be verified" },
     "a last turn that was never saved": { act: async (t, first) => { await t.db.update(heartbeatRuns).set({ runnerProfileJson:
       sql`${heartbeatRuns.runnerProfileJson} || '{"nativeProviderStateUnsaved": {"code": "native_provider_state_incompatible", "reason": "harness_backup_not_saved"}}'::jsonb` }).where(eq(heartbeatRuns.id, first.row.id)); },
-      reason: "Your last turn could not be saved, so this answer comes in a new conversation." },
+      reason: "your last turn could not be saved, so this answer comes in a new conversation" },
   };
   it.each(Object.entries(endings))("%s begins a new conversation, and the person reads why", async (_name, ending) => {
     const t = await seed(ending.options);
@@ -681,7 +681,7 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(toldAbout(second)).toBeNull();
     // The agent is told the same, and only then.
     const told = JSON.stringify(second.turn!.message).includes("the last turn of the one before could not be saved");
-    expect(told).toBe(ending.reason?.startsWith("Your last turn could not be saved") === true);
+    expect(told).toBe(ending.reason?.startsWith("your last turn could not be saved") === true);
   }, 120_000);
 
   it("a chat keeps its conversation across a secret's new version, and /new begins another", async () => {
