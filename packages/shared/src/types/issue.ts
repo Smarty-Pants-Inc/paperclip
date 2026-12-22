@@ -1283,6 +1283,11 @@ export interface IssueQueuedCommentQueue {
    * Steer or Interrupt. Omitted when there are none.
    */
   firstTurnCommentIds?: string[];
+  /**
+   * Fork: in a chat, every message that still waits for the agent, in the order they go out. Present only when more wait
+   * than `entries` lists: a head that goes out alone (after Interrupt) or is held hides the ones behind it.
+   */
+  waitingCommentIds?: string[];
 }
 
 interface IssueCommentMetadataRowBase {
