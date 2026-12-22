@@ -203,6 +203,7 @@ export class CodexHarnessSession
         void pumpNotifications(this);
       }
       this.emit("run.attached", { runId: input.runId, sameSession: true });
+      if (this.transport.goalProbeFailedOnAttach?.(input.runId)) this.emitOpeningGoal(undefined);
     } finally {
       this.pendingRunAttachment = null;
       settle();

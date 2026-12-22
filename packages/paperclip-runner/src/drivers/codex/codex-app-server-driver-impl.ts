@@ -1082,7 +1082,9 @@ export class CodexAppServerDriver implements HarnessDriver {
     transport: CodexAppServerTransport,
     threadId: string,
   ): Promise<HarnessThreadGoal | null | undefined> {
-    if (!this.#caps.goals) return undefined;
+    // Only a failed question is unknown (undefined). No API, policy off
+    // and a successful empty answer are known absences (null).
+    if (!this.#caps.goals) return null;
     try {
       const response = await transport.request("thread/goal/get", { threadId });
       return parseThreadGoal(response.goal);
@@ -1107,17 +1109,13 @@ export class CodexAppServerDriver implements HarnessDriver {
           this.#goalReason =
             "This Codex app-server does not expose thread goals.";
         }
-        this.#options.onDiagnostic?.(
-          redactCodexDiagnostic(`thread goals unavailable: ${String(error)}`),
-        );
-        return undefined;
+        this.#options.onDiagnostic?.(this.#goalReasonCode);
+        return null;
       }
       // A transport or protocol failure says nothing about what the provider
       // supports, so the capability stays as advertised and the goal is merely
       // unknown until the next call.
-      this.#options.onDiagnostic?.(
-        redactCodexDiagnostic(`thread goal probe failed: ${String(error)}`),
-      );
+      this.#options.onDiagnostic?.("codex_goal_probe_failed");
       return undefined;
     }
   }
@@ -1239,7 +1237,7 @@ export class CodexAppServerDriver implements HarnessDriver {
     runId: string;
     normalizedSessionId: string;
     opened: OpenedCodexThread;
-    goal?: HarnessThreadGoal | null;
+    goal: HarnessThreadGoal | null | undefined;
     goalAvailability: CodexGoalAvailability;
     goalReasonCode: string | null;
     goalReason: string | null;
