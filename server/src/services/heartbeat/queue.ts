@@ -3111,6 +3111,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     await db.transaction(async tx => {
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: run.companyId, issueId });
       await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId });
+      if (beforeCapTurn(cancelled)) {
+        // A cancelled queued cap attempt restored the reporting run's block:
+        // dependency cancellation is not a second decision by the person or board.
+        await tx.select({ id: issues.id }).from(issues).where(and(
+          eq(issues.companyId, run.companyId), eq(issues.id, issueId),
+        )).for("update");
+        const [currentRun] = await tx.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
+        )).for("update");
+        const restored = currentRun && beforeCapTurn(currentRun)
+          ? await capStart(tx as unknown as Db, currentRun, "input")
+          : null;
+        if (restored === "restored") return;
+      }
       await tx
       .update(issues)
       .set({

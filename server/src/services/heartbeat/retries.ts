@@ -1,6 +1,6 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
-import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
+import { beforeCapTurn, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
@@ -2064,6 +2064,27 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         message: "No live scheduled retry exists for this issue",
         scheduledRetry: null,
       };
+    }
+
+    // A person's Retry now on a cap continuation withdraws that automatic
+    // attempt and saves the person's own task Retry instead of promoting it.
+    if (beforeCapTurn(scheduled.run)) {
+      const actorId = input.actor?.actorId ?? scheduled.run.responsibleUserId;
+      if (actorId) {
+        const { requestTaskRetry } = await import("../task-retry.js");
+        const receipt = await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
+          actorId, actorSource: "session", idempotencyKey: `retry-now:${scheduled.run.id}`,
+          observedRunId: scheduled.run.id });
+        const currentRun = receipt.accepted ? await getRun(scheduled.run.id) : null;
+        return receipt.accepted
+          ? { outcome: "promoted" as const,
+              message: "The automatic continuation was withdrawn; your Retry was saved.",
+              scheduledRetry: currentRun
+                ? summarizeIssueScheduledRetryRun({ run: currentRun, agentName: scheduled.agentName })
+                : null }
+          : { outcome: "no_scheduled_retry" as const,
+              message: "No live scheduled retry exists for this issue", scheduledRetry: null };
+      }
     }
 
     const contextSnapshot = {
