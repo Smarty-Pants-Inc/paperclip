@@ -1212,8 +1212,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     ? await preTurnRetrySession(tx, { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, true) : null;
   if (signIn && !signInWriter) return pending("sign_in_stop_pending", recheck)
     ?? { kind: "person_owned", reason: "execution_reconciliation_required" };
-  if (signIn) {
-    const retryAt = transferRetryAt({ failedAt: run.finishedAt, runId: run.id, attempt: consecutive + 1 });
+  // Fork: an earlier failed upload may now be a refused controller
+  // recovery. Use the first attempt's timing, never as permission to retry.
+  const transfer = coordinator?.failureDetail?.transferRetryAfterMs;
+  if (signIn || ((typeof transfer === "number" || failedAtRunnerStageUpload(run))
+    && await readProviderAttemptOutcome(tx, { companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started")) {
+    const retryAt = transferRetryAt({ failedAt: run.finishedAt, runId: run.id, attempt: consecutive + 1,
+      retryAfterMs: typeof transfer === "number" ? transfer : undefined });
     if (retryAt > now) return { kind: "backoff", retryAt };
   }
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);

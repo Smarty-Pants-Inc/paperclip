@@ -114,6 +114,7 @@ import {
   createPluginRunnerTaskOwner,
   verifyPluginRunnerTaskReattachment,
 } from "./plugin-runner-task.js";
+import { transferRetryAfterMs } from "./transfer-refusal.fork.js";
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
@@ -19432,7 +19433,8 @@ async function executePaperclipNativeSessionAttempt(
               checkpointExists: recoveryEvidence.checkpointExists,
               // A recovery run can fail while reopening a saved session, before any journal of
               // its own exists. Record the actual startup boundary, not a guess from its error.
-              ...(beforeFirstTurn && !updatedRun.resultJson?.firstTurnDispatchCommitted ? { beforeFirstTurn: true } : {}),
+              ...(beforeFirstTurn && !updatedRun.resultJson?.firstTurnDispatchCommitted
+                ? { beforeFirstTurn: true, transferRetryAfterMs: transferRetryAfterMs(error) } : {}),
               // Restart recovery relaunches a remote runner for this retry only
               // with this proof that the failed runner is gone.
               ...(recoveryEvidence.recoveryMode === "bootstrap_retry" && nativeRunnerExitConfirmed(error)
