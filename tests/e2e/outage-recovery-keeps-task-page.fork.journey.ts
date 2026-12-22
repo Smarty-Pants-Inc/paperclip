@@ -87,8 +87,9 @@ async function expectReconnecting(page: Page) {
 // A task page restored during a declared outage stays mounted when the connection
 // returns while the identity read is still pending: the hold for unverified saved
 // content must not hide it again, or the composer's typed text and attachments go.
-// The release is that page's alone: another saved task opened before identity
-// answers waits for the answer.
+// The release is that page's alone, for as long as it stays open: another saved task
+// opened before identity answers waits for the answer, and so does the first one
+// when the person goes back to it.
 test("a task page restored in an outage stays mounted, and another saved task waits, until identity answers", async ({ page, request }) => {
   const data = await fixture(request);
   const draft = "A draft typed while the server was away";
@@ -132,19 +133,27 @@ test("a task page restored in an outage stays mounted, and another saved task wa
       dispatchEvent(new PopStateEvent("popstate"));
     }, data.otherRoute);
     await expect(header).toHaveCount(0);
-    const paintedFrames = await page.evaluate(title => new Promise<number>(resolve => {
+    const framesShowing = (title: string) => page.evaluate(wanted => new Promise<number>(resolve => {
       let frames = 0;
       let painted = 0;
       const sample = () => {
         frames += 1;
-        if (document.querySelector('[data-testid="issue-detail-header"]')?.textContent?.includes(title)) painted += 1;
+        const header = document.querySelector('[data-testid="issue-detail-header"]')?.textContent ?? "";
+        if (header.includes(wanted) || document.title.includes(wanted)) painted += 1;
         if (frames < 90) requestAnimationFrame(sample);
         else resolve(painted);
       };
       requestAnimationFrame(sample);
-    }), data.other.title);
-    expect(paintedFrames, "frames showing another saved task before identity answered").toBe(0);
+    }), title);
+    expect.soft(await framesShowing(data.other.title), "frames showing another saved task before identity answered").toBe(0);
+    // Back to the first task: its page was closed in between, so it is a new view and waits too.
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(`${data.route}$`));
+    expect.soft(await framesShowing(data.issue.title), "frames showing the first task again before identity answered").toBe(0);
     releaseSession();
+    await expect(header).toBeVisible();
+    await expect(editor).toContainText(draft);
+    await page.goForward();
     await expect(heading(data.other.title)).toBeVisible();
   } finally {
     releaseSession();
