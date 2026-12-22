@@ -17,6 +17,7 @@ import { WebSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issues,
   startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { DATABASE_WORK_CHANNEL } from "@paperclipai/db/work-signals";
 import type { ControllerCommand } from "../__tests__/fixtures/run-log-controller.fork.js";
 import { startLoopbackObjectStore } from "../__tests__/helpers/loopback-object-store.fork.js";
 import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
@@ -33,7 +34,8 @@ const environment = {
   PAPERCLIP_STORAGE_S3_REGION: "us-east-1", PAPERCLIP_STORAGE_S3_ENDPOINT: objects.endpoint, PAPERCLIP_STORAGE_S3_PREFIX: "fixture",
   PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE: "true",
 };
-const companyId = randomUUID(), agentId = randomUUID(), person = randomUUID();
+const companyId = randomUUID(), agentId = randomUUID();
+let person: string;
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
 let api: ChildProcess;
@@ -59,21 +61,30 @@ beforeAll(async () => {
   db = createDb(database.connectionString);
   await db.insert(companies).values({ id: companyId, name: "Logs", issuePrefix: "LOG" });
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", adapterType: "paperclip_runner" });
-  await db.insert(authUsers).values({ id: person, name: "Reader", email: "reader@example.test", emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
-  await db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
-  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person, status: "active", membershipRole: "owner" });
-  api = startProcess("run-log-api-server.fork.ts", { RUN_LOG_API_DATABASE_URL: database.connectionString });
-  ({ apiUrl } = await answer<{ apiUrl: string }>(api));
-  api.send({ signIn: person });
-  ({ cookie } = await answer<{ cookie: string }>(api));
-}, 2 * EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-afterAll(async () => {
-  if (api?.exitCode === null) {
+/** The API server of a group of tests, with the same setting as its controllers. */
+function withApiServer(backgroundMs?: number) {
+  beforeAll(async () => {
+    person = randomUUID();
+    await db.insert(authUsers).values({ id: person, name: "Reader", email: `${person}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person, status: "active", membershipRole: "owner" });
+    api = startProcess("run-log-api-server.fork.ts", { RUN_LOG_API_DATABASE_URL: database.connectionString,
+      ...(backgroundMs === undefined ? {} : { PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS: String(backgroundMs) }) });
+    ({ apiUrl } = await answer<{ apiUrl: string }>(api));
+    api.send({ signIn: person });
+    ({ cookie } = await answer<{ cookie: string }>(api));
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  afterAll(async () => {
+    if (api.exitCode !== null) return;
     const exited = once(api, "exit");
     api.send("close");
     await exited;
-  }
+  }, 60_000);
+}
+
+afterAll(async () => {
   await db?.$client.end({ timeout: 0 });
   await database?.cleanup();
   await objects.close();
@@ -174,9 +185,9 @@ async function readLog(runId: string) {
 const committedRows = (runId: string) => db.select({ seq: heartbeatRunEvents.sourceSeq }).from(heartbeatRunEvents)
   .where(eq(heartbeatRunEvents.runId, runId)).orderBy(heartbeatRunEvents.seq);
 
-/** A page on the run's task. */
-async function openPage(runId: string) {
-  const socket = new WebSocket(`${apiUrl.replace("http:", "ws:")}/api/companies/${companyId}/events/ws`,
+/** A page on the run's task, or an older client, which never names the runs it shows and receives them all. */
+async function openPage(runId: string, options: { older?: boolean } = {}) {
+  const socket = new WebSocket(`${apiUrl.replace("http:", "ws:")}/api/companies/${companyId}/events/ws${options.older ? "" : "?runInterests=1"}`,
     { headers: { origin: apiUrl, cookie } });
   onTestFinished(() => { socket.terminate(); });
   await once(socket, "open");
@@ -189,8 +200,10 @@ async function openPage(runId: string) {
     check();
   });
   const openedAt = Date.now();
-  socket.send(JSON.stringify({ type: "live.interests", version: 1, revision: 1, runIds: [runId] }));
-  await until(() => seen.find(message => message.type === "live.subscribed"));
+  if (!options.older) {
+    socket.send(JSON.stringify({ type: "live.interests", version: 1, revision: 1, runIds: [runId] }));
+    await until(() => seen.find(message => message.type === "live.subscribed"));
+  }
   return { openedAt, until, logPieces: () => seen.filter(message => message.type === "heartbeat.run.log" && message.payload?.runId === runId) };
 }
 
@@ -202,24 +215,49 @@ async function stream(controller: Awaited<ReturnType<Awaited<ReturnType<typeof s
   }
 }
 
-describe("the log of a run that nobody watches", () => {
-  it("reaches the store at the longer interval, with fewer writes and the same bytes; unset, nothing changes", async () => {
-    const measured = [];
-    for (const backgroundMs of [undefined, 6_000]) {
-      const run = await startRun();
-      const controller = await run.controller({ backgroundMs });
-      await stream(controller, 120);
-      const summary = await controller.finish();
-      const log = await readLog(run.runId);
-      expect(log.events.map(event => event.sourceSeq)).toEqual(Array.from({ length: 120 }, (_, index) => index + 1));
-      expect(log.sha256).toBe(summary.sha256);
-      const open = objects.publications(run.runId).filter(publication => !publication.closed);
-      measured.push({ writes: objects.writes(run.runId), requests: objects.requests(run.runId),
-        gaps: open.slice(1).map((publication, index) => publication.at - open[index]!.at) });
-    }
-    const [unset, background] = measured as [typeof measured[number], typeof measured[number]];
-    console.info("12 s of output at 10 pieces a second:", JSON.stringify(measured));
+/** 12 seconds of output at 10 pieces a second. */
+async function measure(backgroundMs?: number) {
+  const run = await startRun();
+  const controller = await run.controller({ backgroundMs });
+  await stream(controller, 120);
+  const summary = await controller.finish();
+  const log = await readLog(run.runId);
+  expect(log.events.map(event => event.sourceSeq)).toEqual(Array.from({ length: 120 }, (_, index) => index + 1));
+  expect(log.sha256).toBe(summary.sha256);
+  const open = objects.publications(run.runId).filter(publication => !publication.closed);
+  return { writes: objects.writes(run.runId), requests: objects.requests(run.runId),
+    gaps: open.slice(1).map((publication, index) => publication.at - open[index]!.at) };
+}
+let unset: Awaited<ReturnType<typeof measure>>;
+
+describe("without the setting", () => {
+  withApiServer();
+
+  it("writes every run's log each second, and sends nothing about who watches", async () => {
+    const listener = createDb(database.connectionString, { maxConnections: 1 });
+    onTestFinished(() => listener.$client.end({ timeout: 0 }));
+    const topics: string[] = [];
+    await listener.$client.listen(DATABASE_WORK_CHANNEL, payload => { topics.push((JSON.parse(payload) as { topic: string }).topic); });
+    const run = await startRun();
+    const page = await openPage(run.runId), older = await openPage(run.runId, { older: true });
+    const controller = await run.controller();
+    await controller.emit(text("watched"));
+    await Promise.all([page, older].map(client => client.until(() => client.logPieces()[0])));
+    await readLog(run.runId);
+    await controller.finish();
+    unset = await measure();
     expect(Math.min(...unset.gaps)).toBeLessThan(2 * SHORT_MS);
+    expect(topics).toContain("live-events");
+    expect(topics.filter(topic => topic === "run-log-watch")).toEqual([]);
+  }, 120_000);
+});
+
+describe("the log of a run that nobody watches", () => {
+  withApiServer(LONG_MS);
+
+  it("reaches the store at the longer interval, with fewer writes and the same bytes", async () => {
+    const background = await measure(6_000);
+    console.info("12 s of output at 10 pieces a second:", JSON.stringify({ unset, background }));
     expect(background.writes * 3).toBeLessThan(unset.writes);
     expect(background.requests * 3).toBeLessThan(unset.requests);
   }, 120_000);
@@ -297,6 +335,18 @@ describe("the log of a run that nobody watches", () => {
     const open = objects.publications(run.runId);
     expect(open.length).toBeGreaterThan(2);
     expect(Math.max(...open.slice(1).map((publication, index) => publication.at - open[index]!.at))).toBeLessThan(LONG_MS / 3);
+    await controller.finish();
+  }, 120_000);
+
+  it("sends an older client every piece as before, from its connection on", async () => {
+    const run = await startRun();
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    const older = await openPage(run.runId, { older: true });
+    let last = 0;
+    for (let piece = 0; piece < 3; piece++) ({ at: last } = await controller.emit(text(`piece ${piece}`)));
+    await older.until(() => older.logPieces().find(piece => piece.payload!.seq === 3));
+    expect(older.logPieces().map(piece => piece.payload!.seq)).toEqual([1, 2, 3]);
+    expect((await objects.published(run.runId, publication => publication.end > 0)).at - last).toBeLessThan(LONG_MS / 3);
     await controller.finish();
   }, 120_000);
 

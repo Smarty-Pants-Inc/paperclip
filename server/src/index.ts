@@ -1220,7 +1220,8 @@ async function startServerWithDatabaseTeardown(
     stopCrossProcessLiveEvents = crossProcessLiveEvents.stop;
     await crossProcessLiveEvents.ready;
   }
-  // Fork: volume-free servers without cross-process work cannot hear who watches a run on their peer, so no log waits there.
+  // Fork: does nothing unless PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS is set. Volume-free servers without cross-process work cannot hear
+  // who watches a run on their peer, so no log waits there.
   if (crossProcessWork || deploymentListenUrl === null) stopRunLogWatch = registerRunLogWatch(crossProcessWork ? db as any : null).stop;
   const liveEventsWebSocketServer = setupLiveEventsWebSocketServer(server, db as any, {
     deploymentMode: config.deploymentMode,

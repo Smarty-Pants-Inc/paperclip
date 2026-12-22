@@ -778,7 +778,9 @@ export function setupLiveEventsWebSocketServer(
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }
-    const runLogs = watchRunLogsOfConnection(context.companyId);
+    // Fork: today's pages say in the address (LiveUpdatesProvider.tsx) that they name the runs they show.
+    const runLogs = watchRunLogsOfConnection(context.companyId,
+      new URL(req.url ?? "/", "http://localhost").searchParams.get("runInterests") === "1");
     const delivery = createLiveEventDelivery({ socket, companyId: context.companyId, onInterests: runLogs.set, authorize: async (event, reads) => {
       const visible = await visibleEvent(event, reads);
       if (!visible || visible.type !== "heartbeat.run.event") return visible;

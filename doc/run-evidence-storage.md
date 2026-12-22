@@ -133,11 +133,16 @@ keeps the one-second deadline. A record may wait only while all of these hold:
 - **Its own database row is committed.** The store knows such records by their kind (`ROW_BACKED_LOG_KINDS`). Recovery can write them
   again from those rows, in the same process or another. A kind that is not in the list keeps the short deadline, and so does
   everything that waits with it: runner and adapter diagnostics, span batches, and the output of runs without the native runtime.
-- **Nobody watches the run.** A page names the runs it shows (`live.interests`). The process that holds its connection passes them to
-  the controllers at once and every 10 seconds, over the `run-log-watch` notification topic. A controller forgets a run after 30
-  seconds without that. An older client that names no runs watches every run of its company. A read of a running run's log and a
-  plugin session also count. A chat run counts as watched for its first minute, and a run taken over from another process for 15 seconds.
-- **The process can hear.** If nothing has arrived on the topic for 30 seconds, not even a process's own beat, no log waits.
+- **Nobody watches the run.** A page names the runs it shows (`live.interests`), and says so when it connects (`?runInterests=1`). The
+  process that holds its connection passes them to the controllers at once and every 10 seconds, over the `run-log-watch` notification
+  topic. A controller forgets a run after 30 seconds without that. A client that does not say so is an older one, which counts on every
+  piece: from its connection on, it watches every run of its company. A read of a running run's log and a plugin session also count. A
+  chat run counts as watched for its first minute, and a run taken over from another process for 15 seconds.
+- **The writer can hear.** If it has heard no process that serves pages for 30 seconds, no log waits.
+
+Each process sends at most one of these statements in 100 ms, and normally one in 10 seconds. After three failed sends in a row it waits
+for the next renewal. Without the setting nothing is sent. Set the same value on every process: pages of an API process without it are
+not heard.
 
 A waiting batch still goes out at 256 KiB, when somebody starts to watch, on Stop, on shutdown and at the end of the run. One background write
 sends one `heartbeat.run.log` notice, for its last record. A page that opens later sees the gap before that record and reads the log.
