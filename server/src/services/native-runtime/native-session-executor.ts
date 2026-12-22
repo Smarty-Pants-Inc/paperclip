@@ -21101,7 +21101,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
             command: "sh",
             args: [
               "-c",
-              `umask 077; mkdir -p '${escapedParent}' && rm -rf '${escapedTarget}' && ln -s '${escapedSource}' '${escapedTarget}'`,
+              `umask 077; mkdir -p '${escapedParent}' && { find '${escapedTarget}' -type d -exec chmod u+w -- {} + 2>/dev/null || true; } && rm -rf '${escapedTarget}' && ln -s '${escapedSource}' '${escapedTarget}'`,
             ],
             cwd: remoteTarget.remoteCwd,
             bypassSession: true,

@@ -1337,7 +1337,7 @@ describe("remote provider pack manifest", () => {
       const execute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
         expect(command.timeoutMs).toBeGreaterThan(0);
         // Smarty seam: only the stale-pack delete gets 120 s (a 3 GB tree on a busy sandbox); every other command stays <= 30 s.
-        if (command.args?.[1]?.startsWith("rm -rf -- ")) expect(command.timeoutMs).toBe(120_000);
+        if ((command.args?.[1]?.startsWith("find ") && command.args[1].includes(" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- "))) expect(command.timeoutMs).toBe(120_000);
         else expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
         const verification = command.args?.[0] === "-e";
         const packRoot = command.args?.[2];
@@ -1374,7 +1374,7 @@ describe("remote provider pack manifest", () => {
         const sshExecute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
           expect(command.timeoutMs).toBeGreaterThan(0);
           // Fork seam (provider-pack-upload.ts, stale-pack delete): only the stale-pack delete gets 120 s; every other command stays <= 30 s.
-          if (command.args?.[1]?.startsWith("rm -rf -- ")) expect(command.timeoutMs).toBe(120_000);
+          if ((command.args?.[1]?.startsWith("find ") && command.args[1].includes(" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- "))) expect(command.timeoutMs).toBe(120_000);
           else expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
           const verification = command.args?.[0] === "-e";
           return {
@@ -1424,7 +1424,7 @@ describe("remote provider pack manifest", () => {
         const secondWorkspaceExecute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
           expect(command.timeoutMs).toBeGreaterThan(0);
           // Fork seam (provider-pack-upload.ts, stale-pack delete): only the stale-pack delete gets 120 s.
-          if (command.args?.[1]?.startsWith("rm -rf -- ")) expect(command.timeoutMs).toBe(120_000);
+          if ((command.args?.[1]?.startsWith("find ") && command.args[1].includes(" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- "))) expect(command.timeoutMs).toBe(120_000);
           else expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
           if (command.args?.[2] === "paperclip-ssh-provider-pack-discover") {
             return { pid: null, startedAt: null, exitCode: 0, timedOut: false, signal: null, stdout: `${cachedPackRoot}\n`, stderr: "" };
@@ -1468,7 +1468,7 @@ describe("remote provider pack manifest", () => {
         const repairExecute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
           expect(command.timeoutMs).toBeGreaterThan(0);
           // Fork seam (provider-pack-upload.ts, stale-pack delete): only the stale-pack delete gets 120 s.
-          if (command.args?.[1]?.startsWith("rm -rf -- ")) expect(command.timeoutMs).toBe(120_000);
+          if ((command.args?.[1]?.startsWith("find ") && command.args[1].includes(" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- "))) expect(command.timeoutMs).toBe(120_000);
           else expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
           if (command.args?.[2] === "paperclip-ssh-provider-pack-discover") {
             return { pid: null, startedAt: null, exitCode: 0, timedOut: false, signal: null, stdout: `${cachedPackRoot}\n`, stderr: "" };

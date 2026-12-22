@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import { access, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises"; // Fork design difference (Ruling C, signed)
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -66,6 +66,18 @@ function createLocalHomeRunner(homeDir: string): CommandManagedRuntimeRunner {
 
 function sha256Hex(content: string | Buffer): string {
   return createHash("sha256").update(content).digest("hex");
+}
+
+// Fork design difference (Ruling C, signed)
+async function makeTreeWritable(root: string): Promise<void> {
+  const info = await lstat(root).catch(() => null);
+  if (!info || info.isSymbolicLink()) return;
+  if (info.isDirectory()) {
+    if ((info.mode & 0o700) !== 0o700) await chmod(root, (info.mode & 0o777) | 0o700);
+    for (const entry of await readdir(root)) await makeTreeWritable(join(root, entry));
+  } else if (info.isFile() && (info.mode & 0o200) === 0) {
+    await chmod(root, (info.mode & 0o777) | 0o200);
+  }
 }
 
 describe("cachedDirectoryTreeSha256", () => {
@@ -265,6 +277,9 @@ describe("SSH artifact host cache", () => {
       expect(ws2PackStat.isSymbolicLink()).toBe(false);
       expect(await readFile(join(ws2PackTarget, "dist", "index.js"), "utf8")).toBe("console.log('ok');\n");
 
+      // Fork design difference (Ruling C, signed)
+      await chmod(join(entry1, "dist"), 0o700);
+      await rm(join(entry1, "dist", "index.js"));
       await writeFile(join(entry1, "dist", "index.js"), "corrupted();\n");
       await populateCachedSshProviderPack({
         runner,
@@ -316,6 +331,8 @@ describe("SSH artifact host cache", () => {
       });
       expect(rejected.stdout.trim().split(/\r?\n/).filter(Boolean)).not.toContain(symlinkedEntry);
     } finally {
+      // Fork design difference (Ruling C, signed)
+      await makeTreeWritable(root);
       await rm(root, { recursive: true, force: true });
     }
   });
