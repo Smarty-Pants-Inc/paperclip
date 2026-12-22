@@ -20,6 +20,8 @@ import {
   parseNativeExecutionInput,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
+import { nativeSha256 } from "./canonical.js";
+import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
@@ -415,6 +417,7 @@ export { NATIVE_SESSION_PROVIDER_EVENT_TYPES };
 export async function nativeSessionProviderEvidence(
   db: Pick<Db, "select">,
   runIds: string[],
+  companyId?: string,
 ): Promise<Set<string>> {
   if (!runIds.length) return new Set();
   const rows = await db
@@ -422,6 +425,8 @@ export async function nativeSessionProviderEvidence(
     .from(heartbeatRunEvents)
     .where(
       and(
+        // Fork: keep session selection inside the requesting company.
+        companyId === undefined ? undefined : eq(heartbeatRunEvents.companyId, companyId),
         inArray(heartbeatRunEvents.runId, runIds),
         inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
       ),
@@ -429,6 +434,9 @@ export async function nativeSessionProviderEvidence(
     .groupBy(heartbeatRunEvents.runId);
   return new Set(rows.map((row) => row.runId));
 }
+
+// Fork: transient selection authority, not a field a stored run can supply.
+const keptForSuccessor = Symbol("keptForSuccessor");
 
 type NativeSessionResumeSelection = {
   companyId: string;
@@ -441,7 +449,6 @@ type NativeSessionResumeSelection = {
   includeProgressBarrier?: boolean;
 };
 
-const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
 
 export async function findNativeSessionResumeRun(db: Db, input: NativeSessionResumeSelection) {
@@ -453,6 +460,20 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     return null;
   }
   const barrier = await selectNativeSessionResumeBarrier(db, input, []);
+  // Fork: only this decision's successor may use the pin. An upload
+  // failure is never a source; require the exact writer immediately behind it.
+  if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
+    const pin = await readKeptRestart(db, input, barrier);
+    if (pin && !pin.stage) return { ...barrier, [keptForSuccessor]: input.currentRunId };
+    if (pin?.stage) {
+      for (const id of pin.uploads) {
+        if (!await nativeRunHasNoProviderWork(db, input, id, { allowDispatchHandoff: true, allowProcessStartup: true })) return barrier;
+      }
+      const writer = await selectNativeSessionResumeBarrier(db, input, pin.uploads);
+      if (writer?.id === pin.writerId && !writer.supersededByFreshContinuation &&
+        nativeSha256(writer.runnerProfileJson.sessionCheckpoint) === pin.writerDigest) return writer;
+    }
+  }
   // A failed follow-up may have started a process/controller without a turn.
   // Select its inherited source only when every skipped run has no own
   // checkpoint, result or provider progress and inherited that exact session.
@@ -534,8 +555,8 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
     || record(evidence.profile?.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1"
     || checkpoint.activeTurnId != null
     || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
-  if (await readProviderAttemptOutcome(db, { runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
-  return !(await nativeSessionProviderEvidence(db, [run.id])).has(run.id);
+  if (await readProviderAttemptOutcome(db, { companyId: input.companyId, runId: run.id, sinceSeq: 0 }) !== "provider_not_started") return false;
+  return !(await nativeSessionProviderEvidence(db, [run.id], input.companyId)).has(run.id);
 }
 
 /** Ordinary inherited followers can start a process/controller without a turn. */
@@ -644,7 +665,7 @@ export async function nativeRunHasNoProviderWork(db: Db,
       PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence.failureCode ?? "") &&
       (evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null ||
         await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: runId }))) return false;
-  return !(await nativeSessionProviderEvidence(db, [runId])).has(runId);
+  return !(await nativeSessionProviderEvidence(db, [runId], input.companyId)).has(runId);
 }
 
 async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
@@ -689,6 +710,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       exists(db.select({ runId: heartbeatRunEvents.runId })
         .from(heartbeatRunEvents)
         .where(and(
+          eq(heartbeatRunEvents.companyId, input.companyId),
           eq(heartbeatRunEvents.runId, candidates.id),
           inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
         ))),
@@ -801,7 +823,7 @@ export async function prepareNativeSessionBootstrapPersistence(
   },
 ) {
   const hasProviderEvents = (
-    await nativeSessionProviderEvidence(db, [input.run.id])
+    await nativeSessionProviderEvidence(db, [input.run.id], input.execution.binding.companyId)
   ).has(input.run.id);
   const profile = record(input.run.runnerProfileJson);
   if (
@@ -1275,6 +1297,7 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeSessionId: string | null;
     errorCode?: string | null;
     supersededByFreshContinuation?: boolean;
+    [keptForSuccessor]?: string;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -1334,10 +1357,11 @@ export function rebindNativeSessionCheckpoint(input: {
   if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
   if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
-  // Preserve the superseded writer fence. Only the exact successor named by the system's
-  // kept Pi crash decision may read that failed start's checkpoint; all ordinary checks still apply.
+  // Fork: keep the revoked writer fenced, except for its checked successor.
+  // A Pi crash still needs the complete, separate crash proof below.
   const crash = input.keptPiCrash;
-  if (input.previousRun.supersededByFreshContinuation === true || crash !== undefined) {
+  const kept = input.previousRun[keptForSuccessor];
+  if ((input.previousRun.supersededByFreshContinuation === true && (!kept || kept !== input.currentExecution.binding.runId)) || crash !== undefined) {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
     if (!crash || !input.requireSameSession || input.previousRun.supersededByFreshContinuation !== true
