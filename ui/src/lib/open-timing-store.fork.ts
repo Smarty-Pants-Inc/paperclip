@@ -35,43 +35,44 @@ function done(tx: IDBTransaction) {
   });
 }
 
-// A page the browser puts into its back/forward memory stops in the middle of whatever it was doing. If that is a
-// transaction here, it keeps its lock, and the browser discards the page as soon as the next chat asks for the same
-// lock. So a page takes no unfinished reservation with it, and it writes nothing more when it comes back: its opening is
-// over. The last write on leaving (hard-open.fork.ts, a capture listener) runs before this and needs no further callback.
-let over = false;
-let reserving: IDBTransaction | undefined;
-window.addEventListener("pagehide", event => {
-  if (!event.persisted) return;
-  over = true;
-  try { reserving?.abort(); } catch { /* It has committed already. */ }
-});
-
 // Reserve a ring position while the page is alive. IndexedDB serializes this
 // across tabs. On pagehide there may be no further callbacks, so the final
 // write must be possible synchronously, including an explicit commit.
 type Slot = { db: IDBDatabase; key: number };
 
+// A page the browser puts into its back/forward memory stops in the middle of whatever it was doing. An unfinished
+// reservation would keep its lock there, and the browser discards the page as soon as the next chat asks for the same
+// lock. So a page takes its unfinished reservation back when it leaves, and makes it once it has returned.
+let shown = Promise.resolve();
+let reserving: IDBTransaction | undefined;
+window.addEventListener("pagehide", event => {
+  if (!event.persisted) return;
+  shown = new Promise(resolve => window.addEventListener("pageshow", () => resolve(), { once: true }));
+  try { reserving?.abort(); } catch { /* It has committed already. */ }
+});
+
 async function reserve(placeholder: Sample, ready: (slot: Slot) => void) {
   const db = await connect();
-  if (over) return db.close();
-  try {
-    const tx = reserving = db.transaction([NEXT, STORE], "readwrite");
-    const cursor = tx.objectStore(NEXT);
-    const next = cursor.get(0);
-    next.onsuccess = () => {
-      const key = Number.isInteger(next.result) && next.result >= 0 && next.result < LIMIT ? next.result : 0;
-      cursor.put((key + 1) % LIMIT, 0);
-      // Keep an interrupted write distinguishable from zero work and from the old slot.
-      tx.objectStore(STORE).put(placeholder, key);
-      tx.commit?.(); // Without it the lock is held until this page runs again.
-      reserving = undefined;
-      ready({ db, key });
-    };
-    await done(tx);
-  } catch (error) {
-    db.close();
-    throw error;
+  for (;;) {
+    await shown;
+    try {
+      const tx = reserving = db.transaction([NEXT, STORE], "readwrite");
+      const cursor = tx.objectStore(NEXT);
+      const next = cursor.get(0);
+      next.onsuccess = () => {
+        const key = Number.isInteger(next.result) && next.result >= 0 && next.result < LIMIT ? next.result : 0;
+        cursor.put((key + 1) % LIMIT, 0);
+        // Keep an interrupted write distinguishable from zero work and from the old slot.
+        tx.objectStore(STORE).put(placeholder, key);
+        tx.commit?.(); // Otherwise the lock is held until this page runs again.
+        ready({ db, key });
+      };
+      return await done(tx);
+    } catch (error) {
+      if (!error) continue; // Taken back on leaving: a transaction that failed by itself names an error.
+      db.close();
+      throw error;
+    }
   }
 }
 
@@ -89,7 +90,7 @@ export function prepareOpen(chat: boolean, reload: boolean) {
     if (!slot || !sample) return;
     const { db, key } = slot;
     try {
-      if (over || !valid(sample)) return;
+      if (!valid(sample)) return;
       const tx = db.transaction(STORE, "readwrite");
       tx.objectStore(STORE).put(sample, key);
       tx.commit?.();
@@ -99,7 +100,7 @@ export function prepareOpen(chat: boolean, reload: boolean) {
       db.close();
     }
   }
-  if (!over) void reserve(tuple("missing"), reserved => {
+  void reserve(tuple("missing"), reserved => {
     slot = reserved;
     commit();
   }).catch(() => undefined);

@@ -76,6 +76,11 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       heard.add(told);
       seen.push(told.split(" ").slice(2).join(" "));
     });
+    // Until it is loaded anew, a request comes from the kept page itself.
+    page.on("request", request => {
+      const { pathname } = new URL(request.url());
+      if (seen[0]?.startsWith("returned") && !seen.includes("loaded anew") && pathname.startsWith("/api/")) seen.push(`asked for ${pathname.split("/").at(-1)}`);
+    });
     await context.addInitScript(body => {
       if (window !== window.top) return;
       const tell = (line: string) => console.log(`kept-page ${performance.timeOrigin + performance.now()} ${line}`);
@@ -107,13 +112,14 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     const back = async (scenario: string) => {
       seen.length = 0;
       await page.goBack({ waitUntil: "commit" });
-      await expect.poll(() => seen.length > 1 || seen[0] === "loaded anew", { message: `${scenario}: the page tells how it ended`, timeout: 30_000 }).toBe(true);
+      await expect.poll(() => seen.some(line => /^(loaded|text|no text)/.test(line)), { message: `${scenario}: the page tells how it ended`, timeout: 30_000 }).toBe(true);
       console.log("back-after-signout", JSON.stringify({ utc: new Date().toISOString(), scenario, seen }));
       expect(seen[0], `${scenario}: the browser kept the page`).toMatch(/^returned/);
     };
     const nothingShown = async (scenario: string) => {
       await back(scenario);
       expect.soft(seen.filter(line => /shown|^text/.test(line)), `${scenario}: nothing of the kept page is shown`).toEqual([]);
+      expect.soft(seen.filter(line => line.startsWith("asked")), `${scenario}: the kept page asks the server for nothing`).toEqual([]);
     };
     const leave = async (tab: Page) => {
       await openTask(tab);
@@ -125,7 +131,7 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     await leave(page);
     await context.route(`${origin}/api/**`, () => {});
     await back("signed in, no answer from the server");
-    expect(seen[1], "the kept page shows the text without an answer from the server").toMatch(/^text after/);
+    expect(seen.some(line => line.startsWith("text after")), "the kept page shows the text without an answer from the server").toBe(true);
     await context.unroute(`${origin}/api/**`);
     const owner = await page.evaluate(() => localStorage.getItem("paperclip:browser-data-owner"));
 

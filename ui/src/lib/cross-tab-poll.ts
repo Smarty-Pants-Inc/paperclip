@@ -838,6 +838,8 @@ export class SharedPollingCoordinator {
     const leave = () => this.disconnect();
     const returned = () => {
       if (this.channel) return; // The first `pageshow` follows an ordinary load.
+      // Still hidden: this browser belongs to somebody else by now, and the page is being loaded anew (kept-page-owner.ts).
+      if (document.documentElement.hasAttribute("data-kept-page")) return;
       this.connect();
       for (const key of this.resourceListeners.keys()) this.request(key);
     };
