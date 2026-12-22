@@ -10,7 +10,7 @@ import {
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { approvalTasksBefore, recordRouteApprovalOwner, withoutOwnerRecord } from "../services/owner-answer-record.js";
+import { approvalTasksBefore, makeRecordedApproval, withoutOwnerRecord } from "../services/owner-answer-record.js";
 import { approvalFromPlainSite, evaluateOwnerPrimaryAgentAnswer } from "../services/owner-primary-agent-answers.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
@@ -470,7 +470,7 @@ export function approvalRoutes(
     const tasksBefore = uniqueIssueIds.length > 0
       && approvalFromPlainSite({ type: approvalInput.type, payload: approvalInput.payload })
       ? await approvalTasksBefore(db, companyId, uniqueIssueIds) : null;
-    const approval = await svc.create(companyId, {
+    const approvalValues = {
       ...approvalInput,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
       // Fork: the authenticated submitting agent is the requester; callers cannot choose another agent's identity.
@@ -481,15 +481,20 @@ export function approvalRoutes(
       decidedByUserId: null,
       decidedAt: null,
       updatedAt: new Date(),
-    }, "submitted");
-
-    if (uniqueIssueIds.length > 0) {
-      await issueApprovalsSvc.linkManyForApproval(approval.id, uniqueIssueIds, {
-        agentId: actor.agentId,
-        userId: actor.actorType === "user" ? actor.actorId : null,
-      });
-    }
-    await recordRouteApprovalOwner(db, companyId, approval.id, tasksBefore);
+    };
+    const make = async (service: Pick<typeof svc, "create">, links: Pick<typeof issueApprovalsSvc, "linkManyForApproval">) => {
+      const made = await service.create(companyId, approvalValues, "submitted");
+      if (uniqueIssueIds.length > 0) {
+        await links.linkManyForApproval(made.id, uniqueIssueIds, {
+          agentId: actor.agentId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+        });
+      }
+      return made;
+    };
+    const approval = tasksBefore
+      ? await makeRecordedApproval(db, companyId, tasksBefore, (tx) => make(approvalService(tx), issueApprovalService(tx)))
+      : await make(svc, issueApprovalsSvc);
 
     await logActivity(db, {
       companyId,

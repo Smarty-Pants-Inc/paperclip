@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
 import {
@@ -23,6 +23,7 @@ import {
   companies,
   companyMemberships,
   heartbeatRuns,
+  issueAccessGrants,
   issueComments,
   issues,
   issueThreadInteractions,
@@ -1778,6 +1779,129 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     }
     expect(outcomes).toEqual(Object.fromEntries(Object.keys(outcomes).map(name => [name, NOT_THEIRS])));
   }, 120_000);
+
+  it.each(["approve", "reject", "request-revision"])(
+    "A29i: nobody sees an approval before its record is written, so no change in between makes it P's for %s", async (verb) => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const [project] = await ctx.db.insert(projects).values({ companyId: w.companyId, name: "Launch", decisionOwnerUserId: w.P } as never).returning();
+    // K is responsible for the first task, and may read the second, private one: an approval on both is K's.
+    const first = await task(w, { ...FREE, id: `00000000-${randomUUID().slice(9)}`, projectId: project!.id, responsibleUserId: w.K });
+    const second = await task(w, { ...madeBy(w.P), visibility: "private" });
+    await ctx.db.insert(issueAccessGrants).values([["user", w.K], ["agent", w.X], ["agent", w.SP]].map(([subjectType, subjectId]) =>
+      ({ issueId: second, subjectType: subjectType!, subjectId: subjectId!, source: "explicit", grantedByUserId: w.P })));
+    const ask = () => request(raising(w).x).post(`/api/companies/${w.companyId}/approvals`)
+      .send({ type: "request_board_approval", payload: { title: "Order the banner" }, issueIds: [first, second] });
+    const decide = async (id: string) => answerOf(await request(sp.http).post(`/api/approvals/${id}/${verb}`).send({ decisionNote: "As Pat said." }));
+    const ofK = await ask();
+    expect(ofK.status, ofK.text).toBe(201);
+    expect((await decide(ofK.body.id))[0]).toBe(403);
+
+    // The second approval is held at the tasks' locks. A link needs less than that lock, so it is not held.
+    const seen = await ctx.db.transaction(async (tx) => {
+      await tx.execute(sql`select id from issues where id in (${first}, ${second}) for no key update`);
+      const asked = ask().then(res => res);
+      await expect.poll(async () => (await ctx.db.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+        and wait_event_type = 'Lock'`)).length, { timeout: 15_000 }).toBeGreaterThan(0);
+      const visible = await ctx.db.select({ id: approvals.id }).from(approvals)
+        .where(and(eq(approvals.companyId, w.companyId), ne(approvals.id, ofK.body.id)));
+      // P's agent takes away K's access to the private task, as its revoke leaves the grant.
+      await ctx.db.update(issueAccessGrants).set({ revokedAt: new Date() })
+        .where(and(eq(issueAccessGrants.issueId, second), eq(issueAccessGrants.subjectId, w.K)));
+      return { visible: visible.length, asked };
+    });
+    const made = await seen.asked;
+    expect(made.status, made.text).toBe(201);
+    // It was never K's where anyone could see it: it is made after the change, and is P's from its first moment.
+    expect({ seenBeforeItsRecord: seen.visible, answer: await decide(made.body.id) }).toEqual({ seenBeforeItsRecord: 0, answer: [200, null] });
+  }, 60_000);
+
+  it("A29k: while an approval is being made nobody finds it or decides it; K's when made, it stays K's after K loses the access", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const [project] = await ctx.db.insert(projects).values({ companyId: w.companyId, name: "Launch", decisionOwnerUserId: w.P } as never).returning();
+    const first = await task(w, { ...FREE, id: `00000000-${randomUUID().slice(9)}`, projectId: project!.id, responsibleUserId: w.K });
+    const second = await task(w, { ...madeBy(w.P), visibility: "private" });
+    await ctx.db.insert(issueAccessGrants).values([["user", w.K], ["agent", w.X], ["agent", w.SP]].map(([subjectType, subjectId]) =>
+      ({ issueId: second, subjectType: subjectType!, subjectId: subjectId!, source: "explicit", grantedByUserId: w.P })));
+    const verbs = ["approve", "reject", "request-revision"];
+    const all = async (id: string) => Promise.all(verbs.map(async verb =>
+      answerOf(await request(sp.http).post(`/api/approvals/${id}/${verb}`).send({ decisionNote: "As Pat said." }))));
+    // No route can be held between its own writes, so a trigger in this test's own database holds the record's write, and
+    // shows the approval's id in the session's name.
+    await ctx.db.execute(sql.raw(`create function row25_hold_record() returns trigger language plpgsql as $$ begin
+      perform set_config('application_name', new.id::text, true); perform pg_advisory_xact_lock(290011); return new; end $$`));
+    await ctx.db.execute(sql.raw(`create trigger row25_hold_record before update of recorded_for_user_id on approvals
+      for each row when (new.recorded_for_user_id is not null) execute function row25_hold_record()`));
+    let id = "";
+    try {
+      const held = await ctx.db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(290011)`);
+        const asked = request(raising(w).x).post(`/api/companies/${w.companyId}/approvals`)
+          .send({ type: "request_board_approval", payload: { title: "Order the banner" }, issueIds: [first, second] }).then(res => res);
+        await expect.poll(async () => {
+          const waiting = await ctx.db.execute(sql`select application_name from pg_stat_activity
+            where datname = current_database() and wait_event = 'advisory'`) as unknown as Array<{ application_name: string }>;
+          return id = waiting[0]?.application_name ?? "";
+        }, { timeout: 15_000 }).toMatch(/^[0-9a-f-]{36}$/);
+        for (const http of [sp.http, app(w.asP)]) {
+          const list = await request(http).get(`/api/companies/${w.companyId}/approvals`);
+          expect((list.body as Array<{ id: string }>).map(row => row.id)).not.toContain(id);
+        }
+        expect((await all(id)).map(([status]) => status)).toEqual([404, 404, 404]);
+        return { asked };
+      });
+      const done = await held.asked;
+      expect([done.status, done.body.id]).toEqual([201, id]);
+    } finally {
+      await ctx.db.execute(sql.raw("drop trigger row25_hold_record on approvals"));
+      await ctx.db.execute(sql.raw("drop function row25_hold_record()"));
+    }
+    expect((await all(id)).map(([status]) => status)).toEqual([403, 403, 403]);
+    // P's agent takes away K's access to the private task: the approval falls to P, and it was K's when it was made.
+    await ctx.db.update(issueAccessGrants).set({ revokedAt: new Date() })
+      .where(and(eq(issueAccessGrants.issueId, second), eq(issueAccessGrants.subjectId, w.K)));
+    expect(await all(id)).toEqual([NOT_THEIRS, NOT_THEIRS, NOT_THEIRS]);
+    expect(await approvalStatus(id)).toBe("pending");
+  }, 60_000);
+
+  it("A29l: twelve approvals made at once on the same two tasks, linked in both orders, are all made, linked and recorded", async () => {
+    const w = await world();
+    const { x } = raising(w);
+    const one = await task(w, madeBy(w.P));
+    const two = await task(w, madeBy(w.P));
+    for (const orders of [[[one, two], [two, one]], [[one, two], [one, two]]]) {
+      const made = await Promise.all(Array.from({ length: 12 }, (_, index) => request(x).post(`/api/companies/${w.companyId}/approvals`)
+        .send({ type: "request_board_approval", payload: { title: `Order banner ${index}` }, issueIds: orders[index % 2] })));
+      expect(made.map(res => res.status)).toEqual(Array.from({ length: 12 }, () => 201));
+      const rows = await ctx.db.execute(sql`select a.recorded_for_user_id as person, (select count(*)::int from issue_approvals l
+        where l.approval_id = a.id) as links from approvals a where a.company_id = ${w.companyId}
+        order by a.created_at desc limit 12`) as unknown as Array<{ person: string | null; links: number }>;
+      expect(rows.map(row => [row.person, row.links])).toEqual(Array.from({ length: 12 }, () => [w.P, 2]));
+    }
+  }, 60_000);
+
+  it("A29j: when the record cannot be written, the approval and its links stay, and it is P's own to decide", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { approval: raise } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const pTask = await task(w, madeBy(w.P));
+    // No route makes this write fail on demand, so a constraint in this test's own database refuses it.
+    await ctx.db.execute(sql`alter table approvals add constraint row25_no_record check (recorded_for_user_id is null) not valid`);
+    let made: { id: string };
+    try {
+      made = await raise([pTask]);
+    } finally {
+      await ctx.db.execute(sql`alter table approvals drop constraint row25_no_record`);
+    }
+    const linked = await request(app(w.asP)).get(`/api/approvals/${made.id}/issues`);
+    expect((linked.body as Array<{ id: string }>).map(row => row.id)).toEqual([pTask]);
+    expect(await approve(sp.http, made.id)).toEqual(NOT_THEIRS);
+    expect(await approve(app(w.asP), made.id)).toEqual([200, null]);
+  }, 60_000);
 
   it("A30: a card P raised himself stays P's after the review rule is dropped or the task leaves review and returns; X's card there does not", async () => {
     const w = await world();

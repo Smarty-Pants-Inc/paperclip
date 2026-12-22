@@ -171,11 +171,7 @@ function recordFailed(companyId: string, step: "before" | "after", err: unknown)
     "could not record whose approval it is; it stays the person's own");
 }
 
-/**
- * For the approvals route, which makes the approval and its links in steps of their own: the tasks' state before the
- * first step, and the record after the last one. A task that moved in between, or any failure here, leaves the approval
- * without a record, so the person answers it.
- */
+/** The state of the tasks that a new approval is to be linked to, before it is made. Null when one cannot be read. */
 export async function approvalTasksBefore(db: Db, companyId: string, issueIds: string[]): Promise<ReadonlyMap<string, string> | null> {
   try {
     const states = await taskStates(db, companyId, issueIds);
@@ -186,18 +182,29 @@ export async function approvalTasksBefore(db: Db, companyId: string, issueIds: s
   }
 }
 
-export async function recordRouteApprovalOwner(db: Db, companyId: string, approvalId: string, before: ReadonlyMap<string, string> | null) {
-  if (!before) return;
-  try {
-    await db.transaction(async (tx) => {
-      // The tasks' locks first, in id order, then the approval's.
-      await tx.select({ id: issues.id }).from(issues)
-        .where(and(eq(issues.companyId, companyId), inArray(issues.id, [...before.keys()]))).orderBy(issues.id).for("update");
-      await recordApprovalOwner(tx as unknown as Db, companyId, approvalId, before);
-    });
-  } catch (err) {
-    recordFailed(companyId, "after", err);
-  }
+/**
+ * Make an approval, its links and its record in one transaction, under its tasks' locks (in id order, before the
+ * approval's own), so nobody sees or changes it before it has its record. `make` makes the approval and its links. When
+ * a task is not as it was `before`, or the record cannot be written, the approval and its links stay without a record,
+ * and the person answers it.
+ */
+export async function makeRecordedApproval<T extends { id: string }>(
+  db: Db,
+  companyId: string,
+  before: ReadonlyMap<string, string>,
+  make: (tx: Db) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, [...before.keys()]))).orderBy(issues.id).for("update");
+    const made = await make(tx as unknown as Db);
+    try {
+      await tx.transaction((record) => recordApprovalOwner(record as unknown as Db, companyId, made.id, before));
+    } catch (err) {
+      recordFailed(companyId, "after", err);
+    }
+    return made;
+  });
 }
 
 /** Whether the record names this person and nothing it depends on has changed since. */
