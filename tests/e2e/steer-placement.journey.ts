@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { json } from "./agent-chat.shared";
@@ -86,7 +86,7 @@ async function openChat(page: Page, messages: Record<string, string>, interrupt 
     const runs = await json(await page.request.get(`/api/issues/${chat.id}/live-runs`));
     for (const run of runs) await page.request.post(`/api/heartbeat-runs/${run.id}/cancel`, { data: {} });
   };
-  return { dir, waitFor, send, stop, editor, expectSteered };
+  return { dir, waitFor, send, stop, editor, expectSteered, conversation };
 }
 
 test("a text sent while the reply starts stays in the feed until steered", async ({ page }) => {
@@ -194,6 +194,53 @@ for (const order of orders) {
     }
   });
 }
+
+test("a waiting message the person deletes is gone for the agent, and nothing else is", async ({ page }) => {
+  const next = "Then list the open points.";
+  const chat = await openChat(page, { queued, next });
+  writeFileSync(join(chat.dir, "texts.json"), JSON.stringify(["Please review the plan.", queued, next]));
+  const brought = (body: string) => readFileSync(join(chat.dir, "provider.log"), "utf8").split("\n").filter(line => line.includes(`brought: ${body}`)).length;
+  const history = page.getByTestId("task-chat-history-content");
+  try {
+    await chat.send("Please review the plan.");
+    await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
+    for (const body of [queued, next]) {
+      await chat.editor.fill(body);
+      await expect(page.getByTestId("task-chat-composer-send")).toBeEnabled();
+      await page.getByTestId("task-chat-composer-send-menu").click();
+      await page.getByTestId("task-chat-send-mode-queue").click();
+    }
+    const remove = page.getByRole("button", { name: "Delete message" });
+    await expect(remove).toHaveCount(2, { timeout: 20_000 });
+    const { id } = await chat.conversation();
+    const saved = async (): Promise<string[]> => (await json(await page.request.get(`/api/issues/${id}/comments`)))
+      .map((comment: { id: string; body: string }) => `${comment.id} ${comment.body}`).sort();
+    const waiting = async () => (await json(await page.request.get(`/api/issues/${id}/queued-comments`))).entries
+      .map((entry: { comment: { body: string } }) => entry.comment.body);
+    await expect.poll(waiting).toEqual([queued, next]);
+    const before = await saved();
+
+    await history.getByText(queued, { exact: true }).first().hover();
+    await remove.first().click();
+    await expect(history.getByText(queued, { exact: true })).toHaveCount(0, { timeout: 20_000 });
+    await expect.poll(waiting, "the other one still waits").toEqual([next]);
+    expect(await saved(), "one saved message is gone, and no other").toEqual(before.filter(line => !line.endsWith(queued)));
+
+    // The agent gets what still waited, and in the whole chat never the deleted one.
+    await history.getByText(next, { exact: true }).first().hover();
+    await page.getByRole("button", { name: /Stop this reply and answer this message now|Send this message into the running reply/ }).click();
+    await expect.poll(() => brought(next), { timeout: 60_000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(3_000);
+    expect(brought("Please review the plan.")).toBeGreaterThan(0);
+    expect(brought(queued), "requests that brought the deleted message to the agent").toBe(0);
+    await page.reload();
+    await expect(history.getByText(next, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+    await expect(history.getByText(queued, { exact: true })).toHaveCount(0);
+    for (const line of before.filter(line => !line.endsWith(queued))) expect(await saved()).toContain(line);
+  } finally {
+    await chat.stop();
+  }
+});
 
 for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the first is deleted elsewhere", "Stop, and the first is edited elsewhere"]) {
   test(`messages waiting for the next reply keep their place: ${ending}`, async ({ page }, info) => {
