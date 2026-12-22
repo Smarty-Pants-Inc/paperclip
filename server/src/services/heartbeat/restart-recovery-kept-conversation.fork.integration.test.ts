@@ -379,7 +379,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     // Each additional failure is the previous loss's own recorded recovery.
     for (let n = 1; n < losses; n++) {
       const release = await occupySlot();
-      expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "recovery_refused" }))
+      const ended = (await runs(issueId)).at(-1)!.finishedAt!;
+      const wait = await ensureFreshContinuation(db, { companyId, runId, trigger: "recovery_refused", now: ended });
+      expect(wait.kind).toBe("backoff");
+      if (wait.kind !== "backoff") throw new Error("the upload was retried immediately");
+      expect(wait.retryAt.getTime() - ended.getTime()).toBeGreaterThanOrEqual(30_000 * 2 ** (n - 1));
+      expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "recovery_refused", now: wait.retryAt }))
         .toMatchObject({ kind: "continued", delivery: "recorded" });
       await deliverReconciledExecutions(db, heartbeat.wakeup);
       prelaunchFailure = "upload";
@@ -443,7 +448,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       await park(f);
     }
     const release = await occupySlot();
-    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused",
+      now: new Date(Date.now() + 8 * 60_000) }))
       .toMatchObject({ kind: "continued", delivery: waiting ? "saved_input" : "recorded" });
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     if (waiting) await drain();

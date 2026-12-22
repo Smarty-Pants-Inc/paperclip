@@ -1,6 +1,6 @@
 // Fork: a file transfer the sandbox provider refuses before a turn never costs the conversation, and a person's
 // message reaches the model once. Real queue, worker, PostgreSQL, executor and Runner. The provider is a stand-in at
-// its plug-in's RPC edge: it refuses exactly the named transfer, in the plug-in's own words, which carry no status.
+// its plug-in's RPC edge. Exercise both a text-only refusal and the worker's bounded delay hint.
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -86,6 +86,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const answered = new Promise<void>(resolve => { answer = resolve; });
     // Refuse every save in this start, and again as the box is let go. The idle owner's own retry then hangs.
     warmIdleCloseRetryTiming.retryMs = 50;
+    t.provider.retryAfterMs = 93_000;
     t.provider.refuse = async ({ direction, to }) => {
       if (direction !== "out" || !to.includes("/failover-backups/")) return false;
       if ((await t.runs())[1]!.status === "failed" && ++savesAfterFailure > 1) { hanging = true; await answered; }
@@ -101,6 +102,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
         resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
       expect(refused!.error).toContain("Boat signed download failed: the transfer was refused");
       expect(retry).toMatchObject({ status: "scheduled_retry", retryOfRunId: refused!.id });
+      expect.soft(retry!.scheduledRetryAt!.getTime() - refused!.finishedAt!.getTime()).toBeGreaterThanOrEqual(93_000);
       await expect.poll(() => hanging, { timeout: 20_000 }).toBe(true);
       // The box is held for that save at most this long. Then it is stopped with its files kept, and the retry gets another.
       const since = new Date(Date.now() - WARM_CLOSE_HOLD_MS).toISOString();
@@ -108,7 +110,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
         .where(sql`${environmentLeases.issueId} = ${t.issueId} and ${environmentLeases.metadata} ? 'warmCloseOwed'`);
       await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
       expect(await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 })).toMatchObject({ destroyed: 1 });
-      await t.heartbeat.promoteDueScheduledRetries();
+      await t.heartbeat.promoteDueScheduledRetries(new Date(retry!.scheduledRetryAt!.getTime() + 1));
       const retried = t.drain();
       await expect.poll(async () => (await t.runs())[2]!.runtimeMode, { timeout: 20_000 }).toBe("native");
       answer();
@@ -118,8 +120,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 240_000);
 
-  boxIt("keeps the conversation when the upload at the start is refused twice in a row", async () => {
+  boxIt.each([undefined, 93_000])("keeps the conversation when the upload at the start is refused twice in a row, delay: %s", async hint => {
     const first = await firstTurn();
+    t.provider.retryAfterMs = hint;
     let refusals = 0;
     t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && ++refusals <= 2;
     await t.say(WORDS, { refreshTools: true });
@@ -129,6 +132,11 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.heard(WORDS), "no turn began").toBe(0);
     for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass();
     expect.soft(refusals).toBeGreaterThanOrEqual(2);
+    const [, failed, again] = await t.runs();
+    for (const source of [failed!, again!]) {
+      const [record] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.id));
+      expect.soft(record?.failureDetail?.transferRetryAfterMs, source.errorCode ?? "upload").toBe(hint ?? 0);
+    }
     await expectSameConversation(first);
   }, 180_000);
 
@@ -197,6 +205,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     if (opening.status !== "succeeded") {
       expect(opening).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId,
         resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+      const retry = (await t.runs()).find(run => run.retryOfRunId === opening.id);
+      expect.soft(retry!.scheduledRetryAt!.getTime() - opening.finishedAt!.getTime()).toBeGreaterThanOrEqual(30_000);
       await expect.poll(async () => {
         // The early orphan sweep must not stop the owner's only copy. Let each
         // recorded release retry become due without waiting out its backoff.
