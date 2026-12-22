@@ -17,7 +17,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns,
   instanceSettings, instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinkMessages, primaryAgentLinks,
-  userCompanyPreferences, type Db,
+  primaryAgentLinkAuditEvents, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON } from "@paperclipai/shared";
 import { getServerAdapter } from "../adapters/index.js";
@@ -28,6 +28,7 @@ import { issueService } from "../services/issues.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { loadPrimaryAgentLinkGuidance } from "../services/primary-agent-link-guidance.js";
 import { sendPrimaryAgentLinkMessage, startPrimaryAgentLinkMessageWork } from "../services/primary-agent-link-messages.js";
+import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -1252,6 +1253,42 @@ const support = await getEmbeddedPostgresTestSupport();
     const own = await send(s1, p.run, p.link1, { body: "And one more?", idempotencyKey: "full-here" });
     expect([own.status, own.body.code, await held(s1, p.link1)]).toEqual([409, "link_limit", 100_001]);
   }, 120_000);
+
+  it("refuses a text with a key the run was given: nothing is saved here, nothing leaves, and the answer does not repeat it", async () => {
+    const p = await linkedPerson("vera"), key = `made-up-key-${randomUUID()}`;
+    const runId = p.run.headers["x-paperclip-run-id"] as string;
+    await createRunOutputSecretStore(s1.db).registerAll(w.a1, runId, [key, "short"]);
+    let calls = 0;
+    s2.beforeAnswer(async () => { calls += 1; return false; });
+    try {
+      const refused = await send(s1, p.run, p.link1, { body: `Use ${key} for it.`, idempotencyKey: "with-key" });
+      expect([refused.status, refused.body.code, JSON.stringify(refused.body).includes(key)]).toEqual([422, "message_holds_secret", false]);
+    } finally { s2.beforeAnswer(null); }
+    expect([calls, (await threadComments(s1, p.link1)).length, (await threadComments(s2, p.link2)).length]).toEqual([0, 0, 0]);
+    expect(await s1.db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.linkId, p.link1))).toEqual([]);
+    // The same key without the value goes; so does a text with a registered value too short to be told from an ordinary word.
+    expect((await send(s1, p.run, p.link1, { body: "A short word, no key.", idempotencyKey: "with-key" })).body).toMatchObject({ state: "delivered" });
+  });
+
+  it("tries one message at most fifty times for repeated calls, with one audit row each, and then only says where it stands", async () => {
+    const p = await linkedPerson("wim"), input = { body: "Are you there?", idempotencyKey: "again-and-again" };
+    let calls = 0;
+    s2.beforeAnswer(async (kind) => { if (kind === "message") calls += 1; return kind === "message"; }); // Every answer is lost.
+    try {
+      const first = await send(s1, p.run, p.link1, input), id = first.body.messageId as string;
+      const rows = async () => (await s1.db.select({ n: sql<number>`count(*)::int` }).from(primaryAgentLinkAuditEvents)
+        .where(and(eq(primaryAgentLinkAuditEvents.linkId, p.link1), eq(primaryAgentLinkAuditEvents.messageId, id))))[0]!.n;
+      await s1.db.update(primaryAgentLinkMessages).set({ attempts: 47 }).where(eq(primaryAgentLinkMessages.messageId, id));
+      const before = [calls, await rows()] as const;
+      for (let call = 0; call < 6; call += 1) {
+        const again = await send(s1, p.run, p.link1, input);
+        expect([again.status, again.body.messageId, again.body.state]).toEqual([200, id, "not_confirmed"]);
+      }
+      expect([calls - before[0], await rows() - before[1], (await outboxRow(s1, id)).attempts]).toEqual([3, 3, 50]);
+      // The outbox still has it, by its own schedule.
+      expect((await outboxRow(s1, id)).nextAttemptAt).not.toBeNull();
+    } finally { s2.beforeAnswer(null); }
+  });
 
   /** Everything one server knows of a message: its row, its comments and its wakes. */
   async function sides(p: Awaited<ReturnType<typeof linkedPerson>>, messageId: string) {

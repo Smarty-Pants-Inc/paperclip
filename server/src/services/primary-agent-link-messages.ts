@@ -24,6 +24,7 @@ import {
   PRIMARY_AGENT_LINK_ORIGIN_KIND,
   PRIMARY_AGENT_LINK_PEER_CODE_UNRECOGNIZED,
   PRIMARY_AGENT_LINK_REFUSAL_CODES,
+  PRIMARY_AGENT_LINK_REPEATED_SEND_ATTEMPTS,
   PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON,
   PRIMARY_AGENT_LINK_RETRIABLE_EXCHANGE_CODES,
   PRIMARY_AGENT_LINK_RETRY_SCHEDULE_MS,
@@ -43,6 +44,7 @@ import {
 import { HttpError } from "../errors.js";
 import { contentFreeError, logger } from "../middleware/logger.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { MIN_SECRET_OUTPUT_VALUE_LENGTH } from "./agent-identity-redaction.js";
 import { canActorReadIssuePrivacy, currentPrimaryAgentLinkSender, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -71,6 +73,7 @@ import {
 import { linkCompanyIds } from "./primary-agent-link-storage.js";
 import { isPersonalDashboardConversation } from "./responsibility-privacy.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
+import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
 import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 
 /**
@@ -673,6 +676,12 @@ async function sendMessage(
       actor: { actorType: "agent", actorId: actor.agentId, agentId: actor.agentId, runId: actor.runId } });
     if (sourceTrust) throw refuse(403, CODES.sourcePrivate, "Output of a low-trust run cannot be sent to another company.");
 
+    // A key the run was given goes to no other server and into no thread, whatever the agent was told.
+    const secrets = (await registeredSecretValuesForRuns(tx, actor.companyId, [actor.runId!])).get(actor.runId!) ?? [];
+    if (redactRegisteredSecretValues(input.body, secrets.filter((secret) => secret.length >= MIN_SECRET_OUTPUT_VALUE_LENGTH)) !== input.body) {
+      throw refuse(422, CODES.messageHoldsSecret, "This message holds a value that is kept as a secret here. Send it without that value.");
+    }
+
     const messageId = primaryAgentLinkMessageId(link.id, context.source.id, input.idempotencyKey);
     const [prior] = await tx.select().from(primaryAgentLinkMessages).where(and(
       eq(primaryAgentLinkMessages.companyId, link.companyId), eq(primaryAgentLinkMessages.linkId, link.id),
@@ -722,7 +731,7 @@ async function sendMessage(
     if ("needsHello" in accepted) throw refuse(409, CODES.linkPaused, "The other company's server has not confirmed this link yet.");
   }
   let row = accepted.row;
-  if (row.state === "not_confirmed") row = (await attemptDelivery(db, row)) ?? row;
+  if (row.state === "not_confirmed" && row.attempts < PRIMARY_AGENT_LINK_REPEATED_SEND_ATTEMPTS) row = (await attemptDelivery(db, row)) ?? row;
   return { receipt: receiptOf(row, accepted.threadIssueId, !accepted.created), created: accepted.created };
 }
 

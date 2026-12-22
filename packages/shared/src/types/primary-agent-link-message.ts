@@ -39,6 +39,8 @@ export const PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES = {
   waitsForPerson: "waits_for_person",
   messageTooLong: "message_too_long",
   messageInvalid: "message_invalid",
+  /** The text holds a value that is registered as secret for the sending run. Nothing is saved or sent. */
+  messageHoldsSecret: "message_holds_secret",
 } as const;
 export type PrimaryAgentLinkMessageRefusalCode =
   (typeof PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES)[keyof typeof PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES];
@@ -60,6 +62,12 @@ export const PRIMARY_AGENT_LINK_WAKE_MAX_ATTEMPTS = 12;
 export const PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR = 120;
 /** Messages one half keeps for good, sent and received together. Nothing is deleted to make room, so what a link stores has a fixed upper bound. */
 export const PRIMARY_AGENT_LINK_MESSAGES_IN_ALL = 100_000;
+
+/**
+ * How often one message is tried because its sender repeats the call. Each try leaves one audit row, so this bounds them; after it
+ * the same call only says where the message stands, and the outbox goes on by its own schedule until the deadline.
+ */
+export const PRIMARY_AGENT_LINK_REPEATED_SEND_ATTEMPTS = 50;
 
 /**
  * How often an agent may answer from the link's thread without a word from its person. Two agents that answer each

@@ -60,7 +60,7 @@ export function primaryAgentLinkThreadAwaitingPersonSql(companyId: SQLWrapper, i
         ORDER BY m.created_at DESC, m.id DESC LIMIT 1) latest
       WHERE l.company_id = ${companyId} AND l.thread_issue_id = ${issueId} AND ${primaryAgentLinkOpenSql}
         AND NOT (latest.wake_state = 'skipped' AND latest.reason IS NOT NULL AND latest.reason <> 'wake_expired')
-        AND EXISTS (SELECT 1 FROM primary_agent_link_messages m JOIN issue_comments mc ON mc.id = m.comment_id AND mc.issue_id = l.thread_issue_id
+        AND EXISTS (SELECT 1 FROM primary_agent_link_messages m JOIN issue_comments mc ON mc.company_id = l.company_id AND mc.id = m.comment_id AND mc.issue_id = l.thread_issue_id
           WHERE m.company_id = l.company_id AND m.link_id = l.id AND m.direction = 'inbound'
             AND NOT EXISTS (SELECT 1 FROM primary_agent_link_messages a
               WHERE a.company_id = l.company_id AND a.link_id = l.id AND a.direction = 'outbound'

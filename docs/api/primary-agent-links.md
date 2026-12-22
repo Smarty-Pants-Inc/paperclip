@@ -243,7 +243,11 @@ that person, with a standard credential.
   that still waits is not started. The next agent gets it with the first message after
   the link is made again.
 - A message without an answer is tried again for 24 hours, also after a restart, and is
-  delivered once.
+  delivered once. The same call tries it at once, at most 50 times for one message; each
+  try leaves one audit row. After that the call only says where the message stands.
+- A text that holds a value registered as secret for the sending run is refused with
+  `422 message_holds_secret`: nothing is saved or sent. That finds the keys the run was
+  given, not a secret the agent was told in words; its prompt forbids both.
 - **What a message's state says.** `delivered`: the other server has it. `cancelled` and
   `refused`: it does not have it and will not get it. `not_confirmed` with the reason
   `may_have_arrived`: it left this server and no answer came.
