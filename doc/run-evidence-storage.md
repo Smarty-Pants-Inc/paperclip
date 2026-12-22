@@ -177,11 +177,24 @@ cannot append the same source record again. This is a canonical native export;
 generic stdout, stderr, and raw provider traces are not reconstructed from event
 rows. The control ACK and sparse checkpoint formats remain unchanged.
 
-The end of a native run compares the log's last event with the run's newest
-exportable row before it closes the log, and writes missing events first. Waiting for
-them can add at most 30 seconds. If that fails, the log stays open, its size and
-digest stay null in the run's row, and a `native_log_short_at_run_end` lifecycle event
-says so. The next read of the log completes it.
+The end of a native run compares the log's last event with the run's newest exportable
+row before it closes the log, and writes missing events first. This final comparison
+and replay have a 30-second timeout. The run can wait longer, for earlier recovery or
+for writes that the log has already accepted. If the comparison or replay fails or
+times out, the log stays open, and the run tries once to save a
+`native_log_short_at_run_end` lifecycle event. Otherwise the run closes the log in
+three steps, and each can fail. The first step finishes any pending batch. It can
+fail, for example, while saving the last log bytes, writing an index node or
+publishing the new end in the head. If this step fails, the log stays open. An attempt
+tries once, at the first log failure it reports, to save an
+`object_log_persistence_failed` event. The second step marks the log as closed. If the
+store refuses that write, the log stays open. If neither its reply nor a check of the
+head confirms it, the log may already be closed. The third step reads the log back for
+its digest. If only that fails, the log is closed. A failure in the second or third
+step adds no event to the run. A failure in any of the three gives a process warning.
+After every failure described here, the end of the run records no size and no digest.
+The next eligible read tries to complete the log from the rows. If it succeeds, it
+records the size, but no digest.
 
 An event can still commit while the log closes, or after it. An earlier release could
 also close a log that lacked everything since a controller change. So a read that
