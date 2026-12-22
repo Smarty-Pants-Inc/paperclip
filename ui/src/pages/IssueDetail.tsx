@@ -4179,6 +4179,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => window.clearTimeout(timer);
   }, [issueId, contentPaintedAt]);
   const postPaintReady = !taskChatShellEnabled || contentPaintedAt !== null || postPaintFallbackReady;
+  // Restored task content stays held until the session is verified (see the hold below).
+  // The person has not seen a task held that way, so it is marked read only once its
+  // content is painted: the time-based fallback also runs while the content is hidden.
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, issueId);
+  const [heldIssueId, setHeldIssueId] = useState<string | null>(null);
+  useEffect(() => {
+    if (holdSavedPaint && issueId) setHeldIssueId(issueId);
+  }, [holdSavedPaint, issueId]);
+  const readReceiptReady = !holdSavedPaint
+    && (heldIssueId === issueId ? contentPaintedAt !== null : postPaintReady);
   const [conversationSecondaryReadyIssueId, setConversationSecondaryReadyIssueId] = useState<string | null>(null);
   useEffect(() => {
     if (!paginatedConversation || !issueId || !postPaintReady) {
@@ -4433,7 +4443,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     );
   }, [issue?.id, taskInterfaceSettingsLoaded, taskRouteReady]);
 
-  useScheduleIssueDetailContentPaint(Boolean(classicTaskInterfaceEnabled && issue && !commentsLoading));
+  useScheduleIssueDetailContentPaint(Boolean(classicTaskInterfaceEnabled && issue && !commentsLoading && !holdSavedPaint));
   const linkedCommentPending = Boolean(
     linkedCommentId &&
     !comments.some((comment) => comment.id === linkedCommentId) &&
@@ -7577,11 +7587,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     resolvedIssueDetailState,
   ]);
 
-  // Restored task content stays held until the session is verified (see the hold below);
-  // a task held that way is not marked read, since the person has not seen it.
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, issueId);
   useEffect(() => {
-    if (!issueId || !issue?.id || !postPaintReady || holdSavedPaint) return;
+    if (!issueId || !issue?.id || !readReceiptReady) return;
     if (issue.conversationAgentId) return;
     const receipt = readReceiptRef.current?.issueId === issue.id
       ? readReceiptRef.current
@@ -7593,7 +7600,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     receipt.attemptedSessionAt = sessionUpdatedAt;
     pendingReadReceiptsRef.current.set(issue.id, receipt);
     markIssueRead.mutate(receipt);
-  }, [issueId, issue?.id, issue?.conversationAgentId, sessionUpdatedAt, readReceiptRevision, postPaintReady, holdSavedPaint]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [issueId, issue?.id, issue?.conversationAgentId, sessionUpdatedAt, readReceiptRevision, readReceiptReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const mediaGalleryItems = useMemo<GalleryMediaItem[]>(() => {
     const items: GalleryMediaItem[] = [];
