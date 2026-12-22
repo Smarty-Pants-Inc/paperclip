@@ -153,6 +153,8 @@ export function createPluginRunnerTaskOwner(input: {
   configuredEnvironment?: Readonly<Record<string, string>>;
   adoptIdentity?: DurableRecoveryIdentity;
   mapReattachmentError?: (error: unknown) => unknown;
+  /** Fork: a dial the sandbox provider's edge turned away, for the run log. */
+  onDialRefused?: Parameters<typeof connectRunnerPrpIngress>[0]["onDialRefused"];
 }) {
   const taskId = input.taskId;
   if (!taskId) throw new Error("Plugin Runner physical task unavailable");
@@ -549,6 +551,8 @@ export function createPluginRunnerTaskOwner(input: {
           outbound = connectRunnerPrpIngress({
             authority,
             endpoint: ingress,
+            runnerJustLaunched: !input.adoptIdentity, // Fork
+            onDialRefused: input.onDialRefused,
             onStateChange: state => {
               if (state === "authenticated") {
                 authenticatedOnce = true;
