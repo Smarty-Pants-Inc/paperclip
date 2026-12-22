@@ -8354,6 +8354,7 @@ done
         state
     }
 
+    // Fork: tests/pi_compaction.rs covers both native ID families through the Pi RPC transport.
     #[test]
     fn pi_automatic_compaction_keeps_native_identity_without_claiming_manual_success() {
         let mut state = opencode_result_state();
