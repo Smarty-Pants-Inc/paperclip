@@ -43,15 +43,17 @@ export async function personRetryCheckpoint(db: Db, binding: Binding, lostBefore
   } else if (receipt.reason !== "retry_failed_run" || receipt.retryOf !== sourceId) return;
 
   const proof = await untouchedWriter(db, { companyId, agentId, issueId, sourceId, runId });
+  // The proof lists every loss back to the writer, newest first. They
+  // need not be linked by a retry receipt: two independent starts can fail.
   return proof ? { writerId: proof.writerId, writerDigest: proof.writerDigest, writerEventsDigest: proof.writerEventsDigest,
-    digest: nativeSha256({ binding, receipt, proof }) } : undefined;
+    firstLossId: proof.uploads.at(-1), digest: nativeSha256({ binding, receipt, proof }) } : undefined;
 }
 
 /** A Retry interrupted before selection still has the old-worker reset.
  * Only its own server-issued comparison can distinguish it from a real reset. */
 export async function lostBeforeRetrySelection(db: Db, companyId: string, runId: string) {
   const [lost] = await db.select({ agentId: heartbeatRuns.agentId, actor: heartbeatRuns.responsibleUserId,
-    issueId: heartbeatRuns.issueId, sourceId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'previousRunId'`,
+    issueId: heartbeatRuns.issueId, context: heartbeatRuns.contextSnapshot,
     pin: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'personRetryCheckpoint'`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
     eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.runtimeMode, "native"),
@@ -59,10 +61,16 @@ export async function lostBeforeRetrySelection(db: Db, companyId: string, runId:
       and ${heartbeatRuns.runnerProfileJson}->>'sessionCheckpoint' is null
       and ${heartbeatRuns.resultJson}->>'firstTurnDispatchCommitted' is distinct from 'true'
       and ${heartbeatRuns.resultJson}->>'personStop' is null`));
-  if (!lost?.issueId || !lost.actor || typeof lost.sourceId !== "string" || !object(lost.pin).digest) return false;
-  const binding = { companyId, runId, agentId: lost.agentId, issueId: lost.issueId, actor: lost.actor, sourceId: lost.sourceId };
+  const sourceId = lost?.context?.previousRunId;
+  if (!lost?.issueId || !lost.actor || typeof sourceId !== "string" || !object(lost.pin).digest) return false;
+  const binding = { companyId, runId, agentId: lost.agentId, issueId: lost.issueId, actor: lost.actor, sourceId };
   const checked = await personRetryCheckpoint(db, binding, true);
-  if (!checked || checked.digest !== object(lost.pin).digest) return false;
+  if (!checked?.firstLossId || checked.digest !== object(lost.pin).digest) return false;
+  // A controller handover can stop Retry before the ordinary session check.
+  // Do not let the ensuing automatic turn skip that same author boundary.
+  const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
+  if (await restartInputChangesPerson(db, { companyId, agentId: lost.agentId, issueId: lost.issueId, runId,
+    responsibleUserId: lost.actor, context: lost.context ?? {}, verifiedRetrySourceId: checked.firstLossId })) return false;
   const { nativeRunHasNoProviderWork } = await import("./native-session-resume.js");
   return nativeRunHasNoProviderWork(db, binding, runId, { allowDispatchHandoff: true });
 }

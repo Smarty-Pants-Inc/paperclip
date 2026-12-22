@@ -22,10 +22,13 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
   realProcessIt.each([...box.common, ...box.taskControls].map(cause => ({ route: "task", cause })))(
     "the $route continuation after $cause respects the current conversation", box.checkContinuation, 60_000);
 
-  realProcessIt.each(["task", "detail"].flatMap(route => ["pinned", "pin missing", "receipt changed"].map(mode => ({ route, mode }))))(
+  realProcessIt.each(["task", "detail"].flatMap(route => ["pinned", "pin missing", "receipt changed", "A note", "B note"].map(mode => ({ route, mode }))))(
     "a $route Retry interrupted at handover before selection: $mode", async ({ route, mode }) => {
     const { db, companyId, agentId, owner, commenter, heartbeat } = box.current();
     const { issueId, runId, prior } = await lostUpload(owner, 1, true);
+    const body = "Read the elm ledger.";
+    if (mode.endsWith("note")) await issueService(db).addComment(issueId, body,
+      { userId: mode === "A note" ? owner : commenter }, { authorType: "user" });
     const browser = await openBoard(owner, true);
     const release = await occupySlot();
     if (route === "task") await browser.post(`/api/issues/${issueId}/retry`)
@@ -56,7 +59,13 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     expect(history).toHaveLength(4);
     const next = history.at(-1)!;
     expect(next.status).toBe("succeeded");
-    const kept = mode === "pinned";
+    if (mode.endsWith("note")) {
+      const sent = await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+        sql`position(${body} in ${heartbeatRunEvents.payload}::text) > 0`));
+      expect(sent).toEqual([{ run: next.id }]);
+    }
+    const kept = mode === "pinned" || mode === "A note";
     expect.soft(next.nativeSessionId === prior.nativeSessionId).toBe(kept);
     expect((await opens()).slice(1)).toEqual([`${kept ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
   }, 60_000);

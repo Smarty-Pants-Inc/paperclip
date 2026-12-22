@@ -387,13 +387,14 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   // queued keep is not evidence of a resume. All cases check the wire.
   const restoreSteps = ["snapshot_lookup", "snapshot_download", "sandbox_restore"];
   const downloads = ["download", "download refused", "download deadline", "download other"];
-  const common = ["upload", "lease", "settled", "messages", "accepted", "late work", "board", "identity stopped", ...downloads];
+  const between = ["A between uploads", "B between uploads"];
+  const common = ["upload", "lease", "settled", "messages", "accepted", "late work", "board", "identity stopped", ...downloads, ...between];
   const taskControls = ["late writer event", "identity unbound", "identity missing", "new conversation", "stop", "reset", "new writer", "changed account",
     "without copy", "handover", "two uploads", "double press", "earlier work", "restore unknown", "forced reset", "superseded",
     "identity remote", "lost Retry", "lease fresh", "legacy claim", "checkpoint refused", "reconciliation", "provider crash",
     "bad receipt", "changed source", "late copy", ...restoreSteps];
   const automatic = ["late writer event", "settled", ...downloads, "identity stopped", "two uploads", "earlier work", "late download work", "lease fresh",
-    "forced reset", "lost Retry", ...restoreSteps];
+    "forced reset", "lost Retry", ...restoreSteps, ...between, "A before held restore", "B before held restore"];
   async function checkContinuation({ route, cause }: { route: string; cause: string }) {
     const author = cause === "messages" ? commenter : owner;
     if (downloads.includes(cause) || cause === "late download work" || cause === "late writer event") {
@@ -405,7 +406,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const f = await lostUpload(author, 1, true, cause === "messages");
     const { issueId, prior } = f;
     let runId = f.runId;
-    const repeated = cause === "two uploads" || cause === "earlier work" || cause === "lost Retry";
+    const repeated = cause === "two uploads" || cause === "earlier work" || cause === "lost Retry" || between.includes(cause);
+    // Commit visible history before its wake. An independent second loss
+    // must not hide a different author's note from the eventual Retry.
+    const historyNote = between.includes(cause) || cause.endsWith("before held restore") ? "Follow the first note." : null;
+    if (historyNote) await issueService(db).addComment(issueId, historyNote,
+      { userId: cause.startsWith("A ") ? owner : commenter }, { authorType: "user" });
     const browser = route !== "held" || cause === "lost Retry" ? await openBoard(author, true) : undefined;
     if (repeated) {
       prelaunchFailure = "upload";
@@ -441,9 +447,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     if (cause === "superseded") await db.update(heartbeatRuns).set({
       resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('freshContinuationSupersededAt', clock_timestamp())`,
     }).where(source);
-    const restore = restoreSteps.includes(cause) || cause === "restore unknown";
+    const restore = restoreSteps.includes(cause) || cause === "restore unknown" || cause.endsWith("before held restore");
     if (restore) {
-      const step = cause === "restore unknown" ? "after_turn" : cause;
+      const step = cause === "restore unknown" ? "after_turn" : cause.endsWith("before held restore") ? "snapshot_download" : cause;
       await db.update(heartbeatRuns).set({ errorCode: "remote_workspace_restore_failed",
         error: `remote_workspace_restore_failed: step=${step}; remote_workspace_operation_failed: operation=upload transport=provider_error`,
       }).where(source);
@@ -552,7 +558,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(carrier.status).toBe("queued");
     const keep = ["upload", "lease", "handover", "settled", "messages", "without copy", "board", "two uploads", "double press",
       "download", "download refused", "download deadline", "lost Retry", ...restoreSteps].includes(cause)
-      || (cause === "identity stopped" && route !== "task");
+      || (cause === "identity stopped" && route !== "task") || (historyNote !== null && cause.startsWith("A "));
     if (cause === "late work" || cause === "late download work") await turn();
     if (cause === "late writer event") await appendHeartbeatRunEvent(db, { companyId, agentId, runId: prior.id,
       eventType: "turn.started", stream: "provider", level: "info", message: "The previous writer began a later turn." });
@@ -607,6 +613,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       }
     }
     const next = all.at(-1)!;
+    if (historyNote) {
+      const delivered = await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+        sql`position(${historyNote} in ${heartbeatRunEvents.payload}::text) > 0`));
+      expect(delivered).toEqual([{ run: carrier.id }]);
+    }
     expect(next).toMatchObject({ id: carrier.id, status: "succeeded", responsibleUserId: author,
       contextSnapshot: { aiConnection: { sessionIdentity: expect.stringContaining(`${grantId}:${author}:`) } } });
     if (!keep) {
