@@ -1037,10 +1037,13 @@ async function prepareHeartbeatExecutionConfigurationInner(
     connectorSkillInstructions: connectorDelivery.instructions,
     mcpAppContext: preparedMcpAppContext.status === "fulfilled" ? preparedMcpAppContext.value : null,
   };
+  // A setup that holds a value read from 1Password is never kept for warm turns, so every turn reads 1Password again.
+  const holdsOnePasswordValue = secretManifest.some((entry) => entry.provider === "onepassword");
   const canStoreWarmCache = Boolean(
     warmEligible &&
     !followsLocalFolder &&
     !hasStoredVersions &&
+    !holdsOnePasswordValue &&
     warmCacheKey &&
     preAiResolvedConfig &&
     preAiSecretKeys &&
@@ -1172,9 +1175,11 @@ async function prepareHeartbeatExecutionConfigurationInner(
     const nowMs = Date.now();
     const skipReason = !warmEligible
       ? `ineligible:${warmIneligibilityReason ?? "unknown"}`
-      : hasStoredVersions
-        ? "stored_skill_versions"
-        : "missing_pre_ai_snapshot";
+      : holdsOnePasswordValue
+        ? "onepassword_value"
+        : hasStoredVersions
+          ? "stored_skill_versions"
+          : "missing_pre_ai_snapshot";
     nativeRunnerPreparationSpans.push(recordWarmPrepareCacheStoreTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
       startedAtMs: nowMs, endedAtMs: nowMs,
