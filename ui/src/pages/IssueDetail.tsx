@@ -2100,13 +2100,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       return !latest || at > latestAt || (at === latestAt && comment.id > latest.id) ? comment : latest;
     }, null);
     if (!newestPersonComment) return false;
-    const newestAt = new Date(newestPersonComment.createdAt).getTime();
-    const runMetaById = new Map(resolvedLinkedRuns.map(run => [run.runId, run]));
+    // Only a run that this message started answers it. A late answer of the previous turn is newer than a
+    // message that still waits its turn; there, as for a run not read yet, the runs read decides.
+    const answeringRuns = new Map(resolvedLinkedRuns.filter(run => [
+      ...(run.wakeCommentIds ?? []), run.wakeCommentId, run.contextCommentId, ...(run.firstTurnCommentIds ?? []),
+    ].includes(newestPersonComment.id)).map(run => [run.runId, run]));
     return comments.some(comment => {
       if (comment.authorType !== "agent" || comment.deletedAt || comment.presentation?.kind === "system_notice") return false;
-      if (!(new Date(comment.createdAt).getTime() > newestAt)) return false;
       const runId = comment.runId ?? comment.createdByRunId ?? comment.derivedCreatedByRunId;
-      return !!runId && hasVisibleRunAnswer([comment], runId, runMetaById.get(runId)?.resultJson);
+      return !!runId && answeringRuns.has(runId) && hasVisibleRunAnswer([comment], runId, answeringRuns.get(runId)?.resultJson);
     });
   }, [comments, conversationMode, historyExpanded, requestCommentIds.length, resolvedLinkedRuns]);
   useEffect(() => {

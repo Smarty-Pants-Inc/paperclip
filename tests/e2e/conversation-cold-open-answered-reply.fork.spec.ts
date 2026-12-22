@@ -26,7 +26,7 @@ async function seedConversation(
   request: APIRequestContext,
   f: Fixture,
   turns: number,
-  options: { openLast?: boolean; repliedWhileRunning?: boolean; pendingQuestion?: boolean } = {},
+  options: { openLast?: boolean; repliedWhileRunning?: boolean; pendingQuestion?: boolean; followUpBeforeReply?: string } = {},
 ) {
   const userId = await boardUserId(request);
   const chat = await createChat(request, f);
@@ -67,6 +67,11 @@ async function seedConversation(
         });
       }
     }
+    if (options.followUpBeforeReply) {
+      // Sent while the last turn was still working: the turn's own answer is saved after it.
+      const reply = comments.at(-1)!;
+      comments.push({ id: randomUUID(), runId: null, body: options.followUpBeforeReply, at: new Date(+reply.at - 500) });
+    }
     for (const run of runs) {
       await sql`insert into heartbeat_runs (id, company_id, agent_id, issue_id, scope_kind, invocation_source, status,
         runtime_mode, context_snapshot, created_at, started_at, finished_at, log_bytes)
@@ -83,8 +88,8 @@ async function seedConversation(
     for (const comment of comments) {
       const isAgent = comment.runId !== null;
       if (!isAgent) {
-        const run = runs.find((candidate) => candidate.userCommentId === comment.id)!;
-        await sql`insert into agent_wakeup_requests (id, company_id, agent_id, source, trigger_detail, reason,
+        const run = runs.find((candidate) => candidate.userCommentId === comment.id);
+        if (run) await sql`insert into agent_wakeup_requests (id, company_id, agent_id, source, trigger_detail, reason,
           payload, status, requested_by_actor_type, requested_by_actor_id, idempotency_key, run_id,
           requested_at, claimed_at, finished_at, created_at, updated_at)
           values (${randomUUID()}, ${f.company.id}, ${f.agent.id}, 'on_demand', 'manual', 'issue_commented',
@@ -192,11 +197,10 @@ test("a chat whose newest person message has a visible reply reveals it before t
     console.log(`newest-visible=${shown}ms hold-seen=${heldAt}ms hold-released=${releasedAt}ms showedBeforeRelease=${showedBeforeRelease} requestCommentRuns=${heldCount}`);
     console.log(`run-requests=${JSON.stringify(runRequests)}`);
     expect(showedBeforeRelease, `newest message showed at ${shown} ms; hold released at ${releasedAt} ms`).toBe(true);
-    expect(heldCount).toBe(1);
-    expect(runRequests.filter((url) => url.includes("requestCommentIds="))).toHaveLength(1);
+    // The shortcut needs no read of its own: only the page's two run reads go out. The first live connection may
+    // repeat either of them, on the base too, so this compares which reads there are, not how many.
     expect(runRequests.filter((url) => url.includes("runIds="))).toEqual([]);
-    expect(runRequests.filter((url) => url.includes("view=recent")).length).toBeLessThanOrEqual(1);
-    expect(runRequests.length).toBeLessThanOrEqual(2);
+    expect(new Set(runRequests).size).toBeLessThanOrEqual(2);
   } finally {
     release();
     await f.restore();
@@ -338,6 +342,44 @@ test("a visible reply on a still-running turn has the warm status row on the fir
   } finally {
     release();
     if (runId) await settleSeededRun(f, runId);
+    await f.restore();
+  }
+});
+
+test("a late answer of the previous turn does not open the chat before the runs read when a newer message waits", async ({ page, request }) => {
+  const f = await setup(request);
+  let release = () => {};
+  let openRunId: string | null = null;
+  try {
+    const followUp = "Follow-up that waits its turn";
+    const { comments, runs } = await seedConversation(request, f, 12, { openLast: true, repliedWhileRunning: true, followUpBeforeReply: followUp });
+    openRunId = runs.at(-1)!.id;
+    const newestPerson = comments.at(-1)!, lateAnswer = comments.at(-2)!;
+    expect(newestPerson.body).toBe(followUp);
+    expect(lateAnswer.runId).toBe(openRunId);
+    expect(+lateAnswer.at).toBeGreaterThan(+newestPerson.at);
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let heldCount = 0;
+    await page.route(/\/api\/issues\/[^/]+\/runs\?[^#]*requestCommentIds=/, async (route) => {
+      heldCount += 1;
+      await held;
+      await route.continue();
+    });
+    const recentRuns = page.waitForResponse(/\/api\/issues\/[^/]+\/runs\?[^#]*view=recent/);
+    const permission = page.waitForResponse(/\/api\/plugins$/);
+    await page.goto(f.route);
+    await expect.poll(() => heldCount, { timeout: 30_000 }).toBeGreaterThan(0);
+    // Every other answer the first frame waits for is in: only the held read can keep the chat closed.
+    await Promise.all([recentRuns, permission]);
+    const content = page.getByTestId("task-chat-history-content");
+    const openedWhileHeld = await content.waitFor({ state: "visible", timeout: 2_500 }).then(() => true, () => false);
+    expect(openedWhileHeld, "the chat must not open on the previous turn's answer while the runs read is held").toBe(false);
+    release();
+    await expect(content).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(lateAnswer.body, { exact: true })).toBeVisible();
+  } finally {
+    release();
+    if (openRunId) await settleSeededRun(f, openRunId).catch(() => {});
     await f.restore();
   }
 });
