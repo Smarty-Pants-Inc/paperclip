@@ -6,6 +6,7 @@ import {
   currentNativeControllerIdentity,
   evaluateNativeControllerTakeover,
   liveWarmSessionOwnerRetryAt,
+  warmSessionOpenedSinceClose,
   predecessorWarmOwner,
   persistedWarmLifecyclePolicy,
   recordLegacyHostFallbackProof,
@@ -43,7 +44,8 @@ export async function waitForLiveWarmSessionOwner(input: {
   if (!priorWarm) return;
   const finishedAt = prior?.finishedAt ?? null;
   const retryAt = await liveWarmSessionOwnerRetryAt({ owner, finishedAt,
-    idleTimeoutMs: priorWarm.idleTimeoutMs, now: input.now });
+    idleTimeoutMs: priorWarm.idleTimeoutMs, now: input.now,
+    openedSinceClose: () => warmSessionOpenedSinceClose(input.db, owner, binding.runId) });
   if (!retryAt || !owner.controllerBootId) return;
   const checkpointedAt = await input.checkpointedAt();
   if (checkpointedAt && finishedAt && checkpointedAt >= finishedAt) return;
@@ -305,7 +307,8 @@ export async function inspectRemoteWarmSessionRecovery(input: {
   if (prior.owner.phase !== "committed" || prior.owner.leaseOwner) return deny("owner_unsettled");
   const liveOwnerRetryAt = previous.session?.lifecyclePolicy?.mode === "warm"
     ? await liveWarmSessionOwnerRetryAt({ owner: prior.owner, finishedAt: prior.run.finishedAt,
-        idleTimeoutMs: previous.session.lifecyclePolicy.idleTimeoutMs ?? null })
+        idleTimeoutMs: previous.session.lifecyclePolicy.idleTimeoutMs ?? null,
+        openedSinceClose: () => warmSessionOpenedSinceClose(input.db, prior.owner, binding.runId) })
     : null;
   if (liveOwnerRetryAt) {
     throw new NativeControllerRecoveryWaitingError(liveOwnerRetryAt, { runId: identity.runId, controllerBootId: prior.owner.controllerBootId });

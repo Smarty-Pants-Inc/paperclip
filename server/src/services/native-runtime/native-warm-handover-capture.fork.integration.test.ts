@@ -257,7 +257,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         const nextId = randomUUID();
         const [next] = await db.insert(heartbeatRuns).values({ id: nextId, companyId, agentId, status: "running", runtimeMode: "native",
           nativeIssueId: issueId, invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId },
-          nativeSessionId: native.normalizedSessionId }).returning();
+          nativeSessionId: native.normalizedSessionId, startedAt: new Date() }).returning();
         await db.update(issues).set({ executionRunId: nextId }).where(eq(issues.id, issueId));
         const prepared = await prepareNativeHeartbeatRun({ db, run: next!, issue: { id: issueId, title: issue!.title,
           description: null, reviewPolicy: null }, environmentLeaseId: native.environmentLeaseId });
@@ -315,10 +315,14 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         await waitEnds(5_000);
         if (scenario === "opened again") {
           // The session's next run opens it in this process again. Its Runner lives, so the earlier close ends no wait any
-          // more, asked for or not, until this session is closed as well.
+          // more, asked for or not, until this session is closed as well. The earlier close's record stands on its row, also
+          // when the server that writes it is slow and the write lands after the opening.
+          const [closed] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, askedId));
+          expect(closed!.failureDetail).toMatchObject({ warmSessionClosed: { controllerBootId: currentControllerBootId() } });
           await unseal(remoteCwd);
           const holder = await continueSession();
           expect(readNativeSessionIdleWork()).toBe("present");
+          await db.update(nativeRunFinalizations).set({ failureDetail: closed!.failureDetail }).where(eq(nativeRunFinalizations.runId, askedId));
           expect(await waitsOn()).toBe(askedId);
           await requestHandover(askedId);
           await expect(waitEnds(2_000)).rejects.toThrow("Timed out waiting for the end of the wait");
