@@ -200,7 +200,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { nativeRunOnlyWaitedForPredecessor, waitedRunActedForWriter } from "../native-local-process-stop.js";
-import { checkPreTurnOpening, preTurnRetrySession, samePreTurnWriter } from "../native-runtime/pre-turn-session.js";
+import { checkPreTurnOpening, preTurnRetrySession, replacementRetryPin, samePreTurnWriter } from "../native-runtime/pre-turn-session.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -2400,9 +2400,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Release and the bounded scheduler can insert a retry directly, without wakeup().
       // Bind that retry at its first claim, before preparation can replace a saved session.
       const inherited = claimedRun.contextSnapshot?.preTurnRetrySession;
-      if (!run.startedAt && claimedRun.contextSnapshot && await checkPreTurnOpening(tx,
-        { companyId: run.companyId, agentId: run.agentId, issueId, runId: claimedRun.id },
-        claimedRun.responsibleUserId, claimedRun.contextSnapshot)) {
+      const binding = { companyId: run.companyId, agentId: run.agentId, issueId, runId: claimedRun.id };
+      // Fork: the next receiver must prove the whole Retry before session preparation.
+      const replacement = !run.startedAt && claimedRun.retryOfRunId && agent.adapterType === "paperclip_runner" &&
+        parseObject(inherited).receivingRunId !== claimedRun.id && claimedRun.contextSnapshot?.forceFreshSession !== true &&
+        claimedRun.contextSnapshot?.requireSameSession !== true &&
+        (claimedRun.scheduledRetryReason === "agent_directory_busy" || claimedRun.contextSnapshot?.wakeReason === "issue_continuation_needed")
+        ? await replacementRetryPin(tx, binding, claimedRun.retryOfRunId, claimedRun.id) : null;
+      if (replacement) claimedRun.contextSnapshot = { ...claimedRun.contextSnapshot, preTurnRetrySession: replacement };
+      if (!run.startedAt && claimedRun.contextSnapshot && (await checkPreTurnOpening(tx, binding,
+        claimedRun.responsibleUserId, claimedRun.contextSnapshot) || replacement)) {
         await tx.update(heartbeatRuns).set({ contextSnapshot: claimedRun.contextSnapshot })
           .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, claimedRun.id)));
       } else if (!run.startedAt && parseObject(inherited).receivingRunId !== claimedRun.id) {

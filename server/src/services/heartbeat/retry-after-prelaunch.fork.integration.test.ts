@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect } from "vitest";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { boardAuthService } from "../board-auth.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
@@ -12,6 +12,8 @@ import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../f
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { preTurnFailure } from "../native-runtime/pre-turn-session.js";
 import { issueService } from "../issues.js";
+import { AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
+import { AgentDirectoryOperationBusyError } from "../agent-directory-working-copies.js";
 import { useRestartRecovery } from "../../__tests__/helpers/restart-recovery.js";
 
 describeEmbeddedPostgres("restart recovery of a task with a kept native conversation", () => {
@@ -20,6 +22,111 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     drain, opens, runs, wakeWhere, taskWakes, openBoard, occupySlot,
     settlePrelaunchFailure, lostUpload,
   } = box;
+
+  const press = async (route: string, browser: Awaited<ReturnType<typeof openBoard>>, issueId: string, runId: string) => {
+    const { agentId } = box.current();
+    const release = await occupySlot();
+    if (route === "task") await browser.post(`/api/issues/${issueId}/retry`)
+      .send({ idempotencyKey: randomUUID(), observedRunId: runId }).expect(202);
+    else await browser.post(`/api/agents/${agentId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual",
+      reason: "retry_failed_run", failedRunId: runId, payload: { issueId }, idempotencyKey: randomUUID() }).expect(202);
+    const queued = (await runs(issueId)).at(-1)!;
+    expect(queued.status).toBe("queued");
+    await release();
+    return queued;
+  };
+  const waitForDirectory = () => {
+    box.beforeSelection = undefined;
+    throw new AgentDirectoryPreparationDeferral(new AgentDirectoryOperationBusyError());
+  };
+  const promote = async (issueId: string) => {
+    const scheduled = (await runs(issueId)).at(-1)!;
+    expect(scheduled.status).toBe("scheduled_retry");
+    await box.current().heartbeat.promoteDueScheduledRetries(new Date(scheduled.scheduledRetryAt!.getTime() + 1));
+    await drain();
+  };
+
+  realProcessIt.each(["task", "detail"].flatMap(route => ["directory", "startup Stop", "directory with late work"].map(reason => ({ route, reason }))))(
+    "a $route Retry looks past a proved cancellation before the failed start: $reason", async ({ route, reason }) => {
+      const { db, companyId, agentId, heartbeat, owner } = box.current();
+      const issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId, title: "Check the ledger", status: "in_progress",
+        assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+      await box.taskDirectory(issueId);
+      const open = async () => {
+        await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", manualUserWake: true, reason: "manual",
+          requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, taskId: issueId } });
+        await drain();
+      };
+      await open();
+      await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "in_progress" });
+      const browser = await openBoard(owner, true);
+      if (reason !== "startup Stop") box.beforeSelection = waitForDirectory;
+      else box.afterClaim = async id => {
+        box.afterClaim = undefined;
+        await browser.post(`/api/heartbeat-runs/${id}/cancel`).send({}).expect(200);
+      };
+      await open();
+      const [writer, stopped] = await runs(issueId);
+      expect(stopped).toMatchObject({ status: "cancelled", startedAt: expect.any(Date) });
+      box.prelaunchFailure = "upload";
+      if (reason !== "startup Stop") await promote(issueId);
+      else await open();
+      box.prelaunchFailure = null;
+      const failed = (await runs(issueId)).at(-1)!;
+      expect(failed).toMatchObject({ status: "failed", errorCode: "native_session_interrupted" });
+      await settlePrelaunchFailure(issueId, failed.id);
+      await press(route, browser, issueId, failed.id);
+      if (reason === "directory with late work") await appendHeartbeatRunEvent(db, { companyId, agentId, runId: stopped!.id,
+        eventType: "turn.accepted", stream: "provider", level: "info", message: "A late acceptance contradicts the wait." });
+      await drain();
+      const next = (await runs(issueId)).at(-1)!;
+      if (reason === "directory with late work") {
+        expect(next).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+        expect(await opens()).toHaveLength(1);
+        return;
+      }
+      expect(next).toMatchObject({ status: "succeeded", nativeSessionId: writer!.nativeSessionId });
+      expect((await opens()).slice(1)).toEqual([`thread/resume:thread-${writer!.nativeSessionId}`]);
+    }, 90_000);
+
+  realProcessIt.each(["task", "detail"].flatMap(route => ["setup", "directory"].flatMap(reason =>
+    ["late turn", "another author", "unchanged"].map(change => ({ route, reason, change })))))(
+    "the replacement of a $route Retry after $reason checks the whole interval: $change", async ({ route, reason, change }) => {
+      const { db, companyId, agentId, owner, commenter } = box.current();
+      const { issueId, runId, prior } = await lostUpload(owner, 1, true);
+      const browser = await openBoard(owner, true);
+      const queued = await press(route, browser, issueId, runId);
+      box.checkRetryWriter(queued, prior);
+      const note = "Check the cedar ledger.";
+      box.beforeSelection = async id => {
+        box.beforeSelection = undefined;
+        if (id !== queued.id) throw new Error("Unexpected first receiver");
+        if (change === "late turn") await appendHeartbeatRunEvent(db, { companyId, agentId, runId,
+          eventType: "turn.accepted", stream: "provider", level: "info", message: "The earlier opening was accepted." });
+        if (change === "another author") await issueService(db).addComment(issueId, note, { userId: commenter }, { authorType: "user" });
+        if (reason === "directory") waitForDirectory();
+        throw new Error("The workspace could not be prepared");
+      };
+      await drain();
+      if (reason === "directory") await promote(issueId);
+      else await drain();
+      const history = await runs(issueId);
+      expect(history).toHaveLength(4);
+      const [receiver, next] = history.slice(2);
+      expect(receiver).toMatchObject({ id: queued.id, status: reason === "directory" ? "cancelled" : "failed" });
+      if (change === "late turn") {
+        expect(next).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+        expect(await opens()).toHaveLength(1);
+      } else {
+        expect(next?.status).toBe("succeeded");
+        expect(next!.nativeSessionId === prior.nativeSessionId).toBe(change === "unchanged");
+        expect((await opens()).slice(1)).toEqual([`${change === "unchanged" ? "thread/resume" : "thread/start"}:thread-${next!.nativeSessionId}`]);
+        if (change === "another author") expect(await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+          sql`position(${note} in ${heartbeatRunEvents.payload}::text) > 0`))).toEqual([{ run: next!.id }]);
+      }
+    }, 90_000);
 
   realProcessIt.each([...box.common, ...box.taskControls].map(cause => ({ route: "task", cause })))(
     "the $route continuation after $cause respects the current conversation", box.checkContinuation, 60_000);

@@ -44,6 +44,7 @@ export function useRestartRecovery() {
   let prelaunchFailure: "upload" | "restart" | null;
   let stageError: string;
   let afterClaim: ((id: string) => Promise<void>) | undefined;
+  let beforeSelection: typeof afterClaim;
   const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
 
   beforeEach(async () => {
@@ -55,6 +56,7 @@ export function useRestartRecovery() {
     const root = join(runtimeRoot, agentId), proxy = join(root, "local-provider"), reply = join(root, "result.json");
     calls = join(root, "opens");
     afterClaim = undefined;
+    beforeSelection = undefined;
     prelaunchFailure = null;
     stageError = "Boat signed upload failed";
     await mkdir(root);
@@ -98,7 +100,8 @@ createInterface({input:process.stdin}).on('line', line => {
 });
 process.stdin.on('end', () => child.stdin.end());
 child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
-    heartbeat = heartbeatService(db, { beforeRunAttempt: async id => afterClaim?.(id), nativeSessionBackendFactory: execution => {
+    heartbeat = heartbeatService(db, { beforeRunAttempt: async id => afterClaim?.(id),
+      beforeNativeRuntimeSelection: async id => beforeSelection?.(id), nativeSessionBackendFactory: execution => {
       const { runId } = execution.binding;
       const opened = (async () => {
         const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
@@ -716,6 +719,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     get api() { return api; },
     set prelaunchFailure(value: typeof prelaunchFailure) { prelaunchFailure = value; },
     set afterClaim(value: typeof afterClaim) { afterClaim = value; },
+    set beforeSelection(value: typeof beforeSelection) { beforeSelection = value; },
     drain, opens, runs, wakeWhere, taskWhere, taskWakes, exitEvent, openBoard, occupySlot, taskDirectory,
     interrupted, record, retry, park, settlePrelaunchFailure, lostUpload, peerSend, sendAfterClaim,
     common, taskControls, automatic, checkContinuation, checkRetryWriter,
