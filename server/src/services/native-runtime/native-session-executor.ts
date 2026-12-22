@@ -407,7 +407,7 @@ import {
 import { usesLiveApps } from "./app-tool-contract.js";
 import { liveAppsForExecution, warmAppCatalog } from "./live-assigned-mcp-tools.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
-import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
+import { HindsightPagesNotClearedError, prepareHindsightPagesTurnInput, type OpenPagesGateway } from "./hindsight-pages-controller.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
@@ -584,6 +584,16 @@ class NativeResultPendingFinalizationError extends Error {
     super("native_result_pending_finalization");
     this.name = "NativeResultPendingFinalizationError";
   }
+}
+
+/** Fork: false once a Stop or a cancellation is recorded that the first turn's reservation below would refuse. A failed read says nothing. */
+async function firstTurnMayStillBegin(db: Db, binding: NativeExecutionInput["binding"]): Promise<boolean> {
+  const rows = await db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId))).catch(() => null);
+  if (!rows) return true;
+  const result = record(rows[0]?.result), cancellation = record(result.nativeCancellation);
+  return rows[0]?.status === "running" && !result.startupCancellation && !result.executionCancellation && !result.personStop && !result.personStopHeld
+    && !(cancellation.scope === "run" && ["pending", "acknowledged"].includes(String(cancellation.dispatchState)));
 }
 
 export class NativeCancellationPendingRecoveryError extends Error {
@@ -14266,6 +14276,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
   piLegacyMcpDigest?: string;
+  /** Fork: a run with live apps has no gateway of its own; the Pages step opens this one for itself. Never sent to the Runner. */
+  openHindsightPagesGateway?: OpenPagesGateway;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -14543,8 +14555,17 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
+        openGateway: input.openHindsightPagesGateway,
         afterFirstInput, newTurn,
-      })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
+        assertWaiting: async () => {
+          if (startup.executionContext?.signal.aborted || !await firstTurnMayStillBegin(input.db, input.execution.binding)) throw new NativeCancellationPendingRecoveryError();
+        },
+      })).catch(error => {
+        if (error instanceof NativeCancellationPendingRecoveryError || error instanceof HindsightPagesNotClearedError) throw error;
+        logger.warn({ err: error, runId }, "hindsight_pages.controller_failed");
+        return null;
+      });
+      pagesLine.catch(() => undefined); // read by prepareAttachmentPrompt, which may come later or never
       const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");
       const prepareWakeAttachmentPrompt = async () => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
