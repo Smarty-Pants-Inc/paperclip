@@ -10,7 +10,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { activityLog, agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations } from "@paperclipai/db";
@@ -23,6 +23,8 @@ import type { StorageService } from "../../storage/types.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
+import { buildEffectiveRunWorkspaceConfigMetadata, recordWorkspaceConfigFreshnessOperation, resolveExecutionWorkspaceConfigFreshness } from "../heartbeat/workspaces.js";
+import { workspaceOperationService } from "../workspace-operations.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { UNRESTORED_FILES_NEXT_ACTION } from "../legacy-execution-recovery.js";
@@ -158,6 +160,12 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
     sessionIdAfter?: "inherited" | "own"; commands?: readonly string[]; phase?: "observed" | "terminal_failure";
     /** False when the Stop never reached the Runner. */
     dispatched?: boolean;
+    /** The row that run preparation records when the run's configuration changed since the last run. */
+    configurationRow?: "succeeded" | "running";
+    /** Preparation also ran a provision command that wrote a file. */
+    provisioned?: boolean;
+    /** Cancelled at the hand-off, before any Runner or Stop was involved. */
+    beforeHandOff?: boolean;
   } = {}) {
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: ids.run,
       agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
@@ -183,11 +191,41 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
     const prepared = await prepareRemoteWorkspace({ db, storage, workspace: claimed, runId,
       lease: followUpLease as EnvironmentLease, target: { ...box, leaseId } });
     expect(prepared.remoteRoot).toBe(first.remoteRoot);
-    await insertWarmHandoverJournal({ runId, inheritedRunId: ids.run, commands: options.commands ?? ["runner.suspend"] });
+    if (!options.beforeHandOff) await insertWarmHandoverJournal({ runId, inheritedRunId: ids.run, commands: options.commands ?? ["runner.suspend"] });
     if (options.turnEvent) await appendHeartbeatRunEvent(db, { companyId: ids.company, runId, agentId: ids.agent,
       eventType: "turn.started", stream: "system" });
     if (options.workspaceOperation) await db.insert(workspaceOperations).values({ companyId: ids.company, heartbeatRunId: runId,
       executionWorkspaceId: reserved.id, phase: "remote_workspace_save", status: "running", startedAt: new Date() } as never);
+    const recorder = workspaceOperationService(db).createRecorder({ companyId: ids.company, heartbeatRunId: runId,
+      executionWorkspaceId: reserved.id, issueId: ids.issue });
+    if (options.configurationRow === "succeeded") {
+      // The server's own decision about a changed environment. A remote workspace stays in use, also when it says "replace".
+      const settings = (environment: string) => buildEffectiveRunWorkspaceConfigMetadata({ mode: "isolated_workspace", projectId: null,
+        projectWorkspaceId: null, strategyType: "project_primary", workspaceStrategy: null, repoUrl: null, repoRef: null,
+        configSnapshot: null, environment, realization: null });
+      const decision = resolveExecutionWorkspaceConfigFreshness({ hasExistingWorkspace: true, existingWorkspaceMetadata: null,
+        inferredMetadata: settings("before"), nextMetadata: settings("after") });
+      expect(decision.changedCategories).toEqual(["environment"]);
+      await recordWorkspaceConfigFreshnessOperation({ recorder, runId, decision, hasExistingWorkspace: true, reuseRequested: true, workspaceReused: true,
+        configSnapshotRefreshed: decision.shouldRefreshConfigSnapshot, previousWorkspaceId: reserved.id, activeWorkspaceId: reserved.id });
+    }
+    // A controller that stopped while it recorded the row leaves it running.
+    if (options.configurationRow === "running") await db.insert(workspaceOperations).values({ companyId: ids.company, heartbeatRunId: runId,
+      executionWorkspaceId: reserved.id, phase: "workspace_config_freshness", status: "running", startedAt: new Date() });
+    if (options.provisioned) await recorder.recordOperation({ phase: "workspace_provision", run: async () => {
+      await fs.writeFile(path.join(prepared.remoteRoot, "provisioned.txt"), "made by the provision command\n");
+      return { status: "succeeded" };
+    } });
+    // The recorder logs its own errors and goes on, so show that the row exists.
+    if (options.configurationRow) expect(await db.select({ status: workspaceOperations.status, workspaceId: workspaceOperations.executionWorkspaceId })
+      .from(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, runId), eq(workspaceOperations.phase, "workspace_config_freshness"))))
+      .toEqual([{ status: options.configurationRow, workspaceId: reserved.id }]);
+    if (options.beforeHandOff) {
+      const [cancelled] = await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "issue_terminal_status" })
+        .where(eq(heartbeatRuns.id, runId)).returning();
+      await db.insert(nativeRunFinalizations).values({ companyId: ids.company, runId, issueId: ids.issue, phase: "observed" });
+      return { runId, run: cancelled!, workspaceId: reserved.id, saved, remoteRoot: prepared.remoteRoot };
+    }
     const [running] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     // The Stop (a pause's, or a person's), acknowledged by the Runner: the run is cancelled before its first turn.
     const [cancelled] = await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
@@ -240,6 +278,43 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
       dirty: false, writerRunId: null, snapshotId: f.saved!.snapshotId });
   }, 60_000);
 
+  it("a configuration that changed before the Stop does not hold the workspace of a run that wrote no file", async () => {
+    const f = await warmFollowUpStoppedWhileStarting({ configurationRow: "succeeded" });
+    await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true });
+    const after = await holds(f.runId);
+    expect(after.result).not.toHaveProperty("workspaceRestoreFailure");
+    expect(after.actions).toHaveLength(0);
+    expect(after.blocker).toBeNull();
+    expect(readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata)).toMatchObject({
+      dirty: false, writerRunId: null, snapshotId: f.saved!.snapshotId });
+    expect(await fs.readFile(path.join(f.remoteRoot, "notes.txt"), "utf8")).toBe("step 1\n");
+  }, 60_000);
+
+  // The task's next run takes the workspace over by itself: nothing saves the files of a run cancelled at the hand-off.
+  it.each([
+    ["starts after a changed configuration", { configurationRow: "succeeded" }, true],
+    ["waits while the configuration row is still running", { configurationRow: "running" }, false],
+    ["waits after a changed configuration when a provision command wrote a file", { configurationRow: "succeeded", provisioned: true }, false],
+  ] as const)("the run after one that was cancelled at the hand-off %s", async (_label, options, starts) => {
+    const f = await warmFollowUpStoppedWhileStarting({ ...options, beforeHandOff: true });
+    const next = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: next, companyId: ids.company, agentId: ids.agent, issueId: ids.issue, nativeIssueId: ids.issue,
+      status: "running", runtimeMode: "native", contextSnapshot: { issueId: ids.issue } });
+    const taken = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: next, agentId: ids.agent,
+      environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: f.workspaceId, source: { kind: "empty" } })
+      .then(() => "taken", (error: unknown) => String(error));
+    const authority = readRemoteWorkspaceAuthority((await workspace(f.workspaceId)).metadata)!;
+    if (starts) {
+      expect(taken).toBe("taken");
+      expect(authority).toMatchObject({ writerRunId: next, snapshotId: f.saved!.snapshotId });
+    } else {
+      expect(taken).not.toBe("taken");
+      expect(authority).toMatchObject({ dirty: true, writerRunId: f.runId });
+    }
+    expect(await fs.readFile(path.join(f.remoteRoot, "notes.txt"), "utf8")).toBe("step 1\n");
+    if ("provisioned" in options) expect(await fs.readFile(path.join(f.remoteRoot, "provisioned.txt"), "utf8")).toBe("made by the provision command\n");
+  }, 60_000);
+
   it.each([
     ["its run carries a session of its own", { sessionIdAfter: "own", phase: "terminal_failure" }],
     ["it inherited the warm session but its journal holds a work command",
@@ -248,6 +323,9 @@ suite("a warm follow-up stopped while starting hands its unchanged workspace on 
       { sessionIdAfter: "inherited", phase: "terminal_failure", dispatched: false }],
     ["it had a turn", { turnEvent: true }],
     ["it recorded a workspace operation", { workspaceOperation: true }],
+    ["its configuration changed and a provision command wrote a file", { configurationRow: "succeeded", provisioned: true }],
+    ["its configuration changed and it had a turn", { configurationRow: "succeeded", turnEvent: true }],
+    ["its configuration row is still running", { configurationRow: "running" }],
   ] as const)("keeps the hold when %s", async (_label, options) => {
     const f = await warmFollowUpStoppedWhileStarting(options);
     await preserveNativeFailedWorkspace(db, f.run, { allowPreterminal: true });

@@ -2629,13 +2629,13 @@ async function warmRunnerPortTakenBySuccessor(db: Db, entry: WarmNativeSession):
 
 /** A failed close is complete when its Runner is proven gone, its sandbox is destroyed, the run's own sandbox lease has a stop receipt, or a later run launched its own Runner on the same sandbox. */
 async function warmCloseFailureProvesOwnerGone(entry: WarmNativeSession, error: unknown, db = entry.sandboxLeaseDb,
-  allowUnsettledStop = true): Promise<boolean> {
+  allowUnsettledStop = true, asksSandbox = true): Promise<boolean> {
   const diagnostic = readRemoteRunnerRecoveryError(error);
   if (diagnostic?.stage === "process_verification" && diagnostic.reason === "process_not_running") return true;
   const runnerIdMissing = diagnostic?.stage === "process_verification" && diagnostic.reason === "process_runner_id_missing";
   const logEvidence = Boolean(entry.sandboxRunner) && !entry.closeFailureEvidenceLogged
     && (diagnostic !== null || error instanceof NativeSessionCloseUnrecoverableError);
-  const inspection = entry.sandboxRunner && (runnerIdMissing || logEvidence)
+  const inspection = asksSandbox && entry.sandboxRunner && (runnerIdMissing || logEvidence)
     ? await inspectSandboxSessionRunner({ runner: entry.sandboxRunner.runner,
       stateDirectory: remoteRunnerStateDirectory(entry.sandboxRunner.remoteCwd, entry.normalizedSessionId) }) : null;
   if (logEvidence) {
@@ -12568,7 +12568,10 @@ function armWarmNativeSessionIdleTimer(
         const rejection = error instanceof AggregateError ? error.errors[0] : error;
         const repeated = current.lastIdleCloseRejection !== undefined && current.lastIdleCloseRejection === rejection;
         current.lastIdleCloseRejection = rejection;
-        return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop).then(gone => {
+        // Fork: once the last retry returned its earlier failure, only the database is asked. A command in the sandbox could
+        // wake it, or keep it from stopping by itself, every few minutes for as long as this owner is kept.
+        const asksSandbox = !repeated || (current.idleCloseRetries ?? 0) <= WARM_IDLE_CLOSE_MAX_RETRIES;
+        return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop, asksSandbox).then(gone => {
           if (gone) {
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
               providerLeaseId: current.providerLeaseId ?? null },
@@ -18684,7 +18687,7 @@ async function executePaperclipNativeSessionAttempt(
               }).where(and(eq(heartbeatRuns.companyId, input.execution.binding.companyId),
                 eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.status, "running"))).catch(async (error: unknown) => {
                   await input.onLog?.("stderr", `[paperclip-runner] the continuity reason was not saved on the run: ${
-                    redactOutputText(error instanceof Error ? error.message : String(error)).slice(-1_000)}\n`);
+                    Object.values(boundedErrorFields(error)).join(" ")}\n`);
                 });
             },
             onSession: async (session) => {
