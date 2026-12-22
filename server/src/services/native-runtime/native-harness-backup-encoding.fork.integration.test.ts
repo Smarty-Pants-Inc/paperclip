@@ -1,7 +1,11 @@
 // test-budget:allow-standalone-db: one database for compressed and plain backups of one session, restored and exported.
+import { execFile } from "node:child_process";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { watch } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { eq } from "drizzle-orm";
 import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -43,23 +47,27 @@ describeEmbeddedPostgres("compressed native harness backups", () => {
     await writeFile(join(root, member), session, { mode: 0o600 });
     await writeFile(join(root, "runner", "tool.sh"), "#!/bin/sh\n"); await chmod(join(root, "runner", "tool.sh"), 0o750);
     const scopeDigest = sha(randomUUID());
-    const save = async (encoding: "none" | "zstd" | "gzip") => {
+    const save = async (encoding: "none" | "zstd" | "gzip", signal?: AbortSignal) => {
       vi.stubEnv("PAPERCLIP_HARNESS_BACKUP_ENCODING", encoding);
       await writeFile(join(root, "manifest.json"), JSON.stringify({ schema: "paperclip.native-harness-backup.v1", normalizedSessionId,
         runnerInstanceId, providerKind: "pi_rpc", driverKind: "pi_rpc", revision: randomUUID(),
         providerSessionIdentity: { providerSessionId: sessionId, providerBackendSessionId: sessionId } }));
-      await persistNativeHarnessBackup({ db, owner, storage, root, scopeDigest });
+      await persistNativeHarnessBackup({ db, owner, storage, root, scopeDigest, signal });
       return current();
     };
     const current = async () => (await db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, scopeDigest)))
       .find(row => row.status === "current")!;
     const restore = async () => {
       const backupRoot = join(runtimeRoot, randomUUID(), "failover-backups");
-      return { backupRoot, restored: await restoreDurableNativeHarnessBackup({ db, storage, companyId, scopeDigest, backupRoot }) };
+      let sizes: { byteSize: number; archiveBytes: number } | undefined;
+      const restored = await restoreDurableNativeHarnessBackup({ db, storage, companyId, scopeDigest, backupRoot,
+        onRestored: ({ byteSize, archiveBytes }) => { sizes = { byteSize, archiveBytes }; } });
+      return { backupRoot, restored, sizes };
     };
     const restoresWhole = async () => {
-      const { backupRoot, restored } = await restore();
+      const { backupRoot, restored, sizes } = await restore(), { reference } = await current();
       expect(restored).toBe(true);
+      expect(sizes).toEqual({ byteSize: reference.byteSize, archiveBytes: reference.plaintextBytes ?? reference.byteSize });
       for (const file of [member, "manifest.json", join("runner", "tool.sh")]) {
         expect((await readFile(join(backupRoot, "current", file))).equals(await readFile(join(root, file)))).toBe(true);
       }
@@ -81,7 +89,7 @@ describeEmbeddedPostgres("compressed native harness backups", () => {
       return { code: result.rows[0]!.code, coverage: result.coverage[0]!.status,
         session: result.rows[0]!.code === "ok" ? await readFile(join(outDir, "root", row.id, "session.jsonl"), "utf8") : null };
     };
-    return { db, storage, companyId, scopeDigest, root, member, session, save, current, restoresWhole, refuses, exported };
+    return { db, storage, companyId, scopeDigest, root, runtimeRoot, restore, member, session, save, current, restoresWhole, refuses, exported };
   }
   type Fixture = Awaited<ReturnType<typeof fixture>>;
   const setReference = (f: Fixture, id: string, reference: Record<string, unknown>) =>
@@ -186,5 +194,52 @@ describeEmbeddedPostgres("compressed native harness backups", () => {
     await expect(f.save("gzip")).rejects.toThrow('PAPERCLIP_HARNESS_BACKUP_ENCODING must be "none" or "zstd"');
     expect((await f.current()).id).toBe(row.id);
     expect(await f.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.scopeDigest, f.scopeDigest))).toHaveLength(1);
+  });
+
+  it("stores a backup that compression does not make smaller in the old form, at its old size", async () => {
+    const f = await fixture(), blob = join("runner", "blob.bin"), content = randomBytes(64 * 1024 * 1024);
+    await rm(join(f.root, "runner"), { recursive: true });
+    await mkdir(join(f.root, "runner")); await writeFile(join(f.root, blob), content);
+    const plain = await f.save("none"), asked = await f.save("zstd");
+    expect(Object.keys(asked.reference).sort()).toEqual(Object.keys(plain.reference).sort());
+    expect(asked.reference).toMatchObject({ schema: V1, byteSize: plain.reference.byteSize });
+    const { backupRoot, restored } = await f.restore();
+    expect(restored).toBe(true);
+    expect(sha(await readFile(join(backupRoot, "current", blob)))).toBe(sha(content));
+  });
+
+  it("keeps the last backup when a save is stopped while it compresses", async () => {
+    const f = await fixture(), row = await f.save("zstd"), scratch = await mkdtemp(join(f.runtimeRoot, "scratch-"));
+    await writeFile(join(f.root, "runner", "blob.bin"), randomBytes(64 * 1024 * 1024));
+    vi.stubEnv("TMPDIR", scratch);
+    const stop = new AbortController(), watcher = watch(scratch, { recursive: true }, (_event, name) => {
+      if (name?.endsWith("encrypted")) stop.abort(new Error("stopped by the test"));
+    });
+    try { await expect(f.save("zstd", stop.signal)).rejects.toThrow(/aborted|stopped by the test/); }
+    finally { watcher.close(); }
+    expect(stop.signal.aborted).toBe(true);
+    expect((await f.current()).id).toBe(row.id);
+    await rm(join(f.root, "runner", "blob.bin"));
+    expect((await f.restore()).restored).toBe(true);
+  });
+
+  it("closes each file once when compression is stopped", async () => {
+    const root = await mkdtemp(join((await fixture()).runtimeRoot, "stop-"));
+    await writeFile(join(root, "source"), randomBytes(32 * 1024 * 1024));
+    // Node reports a descriptor that is closed twice on the standard error of the process that did it.
+    const { stdout, stderr } = await promisify(execFile)(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", `
+      import { watch } from "node:fs";
+      import { encryptFileOffThread } from ${JSON.stringify(fileURLToPath(new URL("../../storage/file-crypto-pool.ts", import.meta.url)))};
+      const outcomes = [];
+      for (const name of ["one", "two", "three", "four"]) {
+        const stop = new AbortController(), watcher = watch(".", (_event, file) => { if (file === name) stop.abort(); });
+        await encryptFileOffThread({ source: "source", target: name, compress: "zstd", detachTag: true, prefix: new Uint8Array(),
+          key: new Uint8Array(32), iv: new Uint8Array(12), aad: new Uint8Array(1) }, stop.signal)
+          .then(() => outcomes.push("finished"), error => outcomes.push(error.name));
+        watcher.close();
+      }
+      console.log(JSON.stringify(outcomes));`], { cwd: root, env: { PATH: process.env.PATH, HOME: root } });
+    expect(JSON.parse(stdout)).toEqual(["AbortError", "AbortError", "AbortError", "AbortError"]);
+    expect(stderr).toBe("");
   });
 });

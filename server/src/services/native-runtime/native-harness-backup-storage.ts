@@ -196,7 +196,8 @@ nativeHarnessBackupEncoding();
 /**
  * One read of the private archive digests it, compresses it when asked,
  * encrypts it and digests the stored bytes, on a worker thread. The tag stays
- * in the wrapped key record.
+ * in the wrapped key record. An archive that compression does not make smaller
+ * is sealed again as it is, in the v1 form, so no backup grows.
  */
 async function sealArchive(archive: string, target: string, binding: Binding, encoding: "zstd" | undefined, signal?: AbortSignal):
   Promise<NativeHarnessObjectFormat & Pick<Reference, "plaintextBytes" | "sha256" | "byteSize" | "material">> {
@@ -206,6 +207,10 @@ async function sealArchive(archive: string, target: string, binding: Binding, en
     const sealed = await encryptFileOffThread({ source: archive, target, detachTag: true, compress: encoding, prefix: new Uint8Array(),
       key, iv, aad: aad({ ...binding, ...format }) }, signal);
     if (sealed.authTag?.length !== 16) fail("seal_invalid");
+    if (encoding && sealed.byteSize >= sealed.plaintextBytes) {
+      await rm(target);
+      return await sealArchive(archive, target, binding, undefined, signal);
+    }
     const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
     return { ...format, ...(encoding ? { plaintextBytes: plaintext.byteSize } : {}), sha256: sealed.sha256, byteSize: sealed.byteSize,
       material: createLocalEncryptedCipher("write").encrypt(JSON.stringify({ ...format, ...binding, key: key.toString("base64"),
@@ -418,7 +423,8 @@ async function withTransferProgressDeadline<T>(
 }
 
 export interface NativeHarnessRestoreTimings {
-  byteSize: number; downloadMs: number; checkMs: number; unpackMs: number; providerArtifactsMs: number; publishMs: number;
+  /** The bytes that were downloaded, and the size of the archive in them. They differ for a compressed backup. */
+  byteSize: number; archiveBytes: number; downloadMs: number; checkMs: number; unpackMs: number; providerArtifactsMs: number; publishMs: number;
 }
 
 export async function restoreDurableNativeHarnessBackup(input: {
@@ -494,7 +500,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
       await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
         backupRoot: input.backupRoot, pendingRoot: pending });
     } finally { await removeNativeHarnessBackup(pending); }
-    input.onRestored?.({ byteSize: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs, publishMs: lap() });
+    input.onRestored?.({ byteSize: ref.byteSize, archiveBytes: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs, publishMs: lap() });
     return true;
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
 }

@@ -163,12 +163,16 @@ function fileCryptoWorker(require: NodeJS.Require): void {
           await writeAll(target, store(bytes(job.prefix)));
           let plaintextBytes = 0;
           if (job.compress) {
-            const source = fs.createReadStream("", { fd: input, autoClose: false, highWaterMark: 256 * 1024 });
+            const source = input;
             try {
-              await pipeline(source, async function* (parts: AsyncIterable<Buffer>) {
-                for await (const part of parts) {
+              // Read the descriptor itself: a stream over it would close it on a stop, and this job closes it too.
+              await pipeline(async function* () {
+                for (;;) {
                   if (Atomics.load(cancel, 0) !== 0) throw new Error("cancelled");
-                  plaintext.update(part); plaintextBytes += part.length;
+                  const { bytesRead, buffer } = await readFrom(source, Buffer.allocUnsafeSlow(256 * 1024), 0, 256 * 1024, null);
+                  if (bytesRead === 0) return;
+                  const part = buffer.subarray(0, bytesRead);
+                  plaintext.update(part); plaintextBytes += bytesRead;
                   yield part;
                 }
               }, zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } }), async (parts: AsyncIterable<Buffer>) => {
