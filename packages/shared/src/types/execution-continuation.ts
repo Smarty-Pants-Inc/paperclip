@@ -53,6 +53,16 @@ export interface ExecutionContinuationEnvelope {
   resumeDelta?: {
     baseRunId: string;
     messages: ExecutionContinuationEnvelope["messages"];
+    /** Ours: a person's messages of this delta that the session was never told of. An opening that leaves one out still owes it. */
+    owedMessageIds?: string[];
+    /** Ours: the session was told of every message outside this delta, so the delta holds only what is new to it. */
+    historyAccounted?: true;
+    /** Ours: messages of this delta that an earlier turn showed the session cut, at this revision. True when the session
+     * was told a message since that was written later. */
+    shownCut?: Record<string, boolean>;
+    /** Ours: messages of this delta that a turn of this session carried and that was cut: the session may hold them, and
+     * may have acted on them. */
+    cutTurnMessageIds?: string[];
   };
   recoveryOutcomes?: Array<{ recoveryActionId: string; decision: unknown }>;
   completedWork: string | null;

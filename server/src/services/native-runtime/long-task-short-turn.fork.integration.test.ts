@@ -1,0 +1,647 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { and, asc, eq, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import { expect } from "vitest";
+import { agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
+  issues, nativeRunFinalizations } from "@paperclipai/db";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt,
+  waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
+  type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { errorHandler } from "../../middleware/index.js";
+import { agentRoutes } from "../../routes/agents.js";
+import { contextCompactionService } from "../context-compaction.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { heartbeatService } from "../heartbeat.js";
+import { instanceSettingsService } from "../instance-settings.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { requestTaskRetry } from "../task-retry.js";
+
+type Run = typeof heartbeatRuns.$inferSelect;
+type Shown = { id: string; authorType: string; body: string; bodyTruncated?: boolean; note?: string };
+/** One turn as the provider received it. */
+type Turn = { thread: string; compact: boolean; text: string; messages: Shown[] };
+
+const json = (value: unknown) => (value ?? {}) as Record<string, any>;
+/** What a turn says beside a message it carries whole after an earlier one showed it cut. */
+const SHORTENED = "You saw this one shortened.";
+const SHORTENED_BEFORE_LATER = "You saw this one shortened; it was written before later messages you already have; what was said later still holds.";
+/** What a turn says of messages that a cut turn carried. */
+const IN_CUT_TURN = "These messages may already stand in the turn that was cut. Check what was done before you do it again.";
+
+// Fork suite. A task with a long history keeps one provider conversation over many wakes. Real heartbeat, queue admission,
+// runnerd, PRP and run completion on a real database; the provider command is a proxy around the fake app server that
+// records the text of every turn the Runner starts. Each assertion reads that text: what the conversation was told.
+describeEmbeddedPostgres("a long task's kept conversation is told only what is new (fork)", () => {
+  const fixture = nativeRestartFixture();
+
+  async function task(options: { provider?: "pi_rpc" | "codex"; history?: number; bytes?: number } = {}) {
+    const provider = options.provider ?? "codex", history = options.history ?? 400, bytes = options.bytes ?? 940;
+    const { companyId, runtimeRoot, temporary } = fixture.current;
+    const db = createDb(temporary.connectionString);
+    const agentId = randomUUID(), helper = randomUUID(), issueId = randomUUID(), avery = randomUUID(), blake = randomUUID();
+    const root = join(runtimeRoot, issueId), proxy = join(root, "provider-proxy"), report = join(root, "reply.json");
+    const turnLog = join(root, "turns"), refuseResume = join(root, "refuse-resume");
+    const crashOnResume = join(root, "crash-on-resume"), failTurns = join(root, "fail-turns");
+    await mkdir(root);
+    await writeFile(turnLog, "");
+    await writeFile(proxy, `#!${process.execPath}
+const { spawn } = require('node:child_process');
+const { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { createInterface } = require('node:readline');
+const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
+  '--terminal-result-file', ${JSON.stringify(report)}, '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
+const pi = ${JSON.stringify(provider === "pi_rpc")};
+const requests = new Map();
+// The fake app server gives every new thread the same id. A real provider does not: number them.
+const count = ${JSON.stringify(join(root, "threads"))};
+const threads = () => existsSync(count) ? Number(readFileSync(count, 'utf8')) : 0;
+// The provider dies: the Runner sees its process end.
+const die = flag => { rmSync(flag); child.kill('SIGKILL'); process.exit(1); };
+createInterface({input:child.stdout}).on('line', line => {
+  const frame = JSON.parse(line.split('codex-thread-1').join('kept-thread-'+threads()));
+  const request = requests.get(frame.id);
+  requests.delete(frame.id);
+  if (pi && frame.result && request) {
+    const {method, params} = request;
+    if (method === 'initialize') frame.result = { user: { sessionId: 'pi' }, serverInfo: { name: 'pi', version: 'fixture' } };
+    if (method === 'thread/start' || method === 'thread/resume') {
+      const id = frame.result.thread.id;
+      frame.result = { thread: { id, sessionId: id, cwd: params.cwd }, model: params.model };
+    }
+    if (method === 'turn/start') frame.result = { turn: { id: frame.result.turn.id, status: 'inProgress' } };
+  }
+  if (frame.method === 'turn/completed' && existsSync(${JSON.stringify(failTurns)})) frame.params.turn.status = 'failed';
+  process.stdout.write(JSON.stringify(frame)+'\\n');
+});
+createInterface({input:process.stdin}).on('line', line => {
+  const {id, method, params} = JSON.parse(line);
+  if (id !== undefined) requests.set(id, {method, params});
+  if (method === 'thread/start') writeFileSync(count, String(threads() + 1));
+  if (method === 'thread/resume' && existsSync(${JSON.stringify(crashOnResume)})) die(${JSON.stringify(crashOnResume)});
+  // The provider no longer has the saved thread.
+  if (method === 'thread/resume' && existsSync(${JSON.stringify(refuseResume)})) {
+    rmSync(${JSON.stringify(refuseResume)});
+    requests.delete(id);
+    process.stdout.write(JSON.stringify({ id, error: { code: -32600, message: 'no rollout found for thread id ' + params.threadId } })+'\\n');
+    return;
+  }
+  if (method === 'turn/start') appendFileSync(${JSON.stringify(turnLog)}, JSON.stringify({ thread: params.threadId,
+    text: (params.input ?? []).map(item => item.text ?? '').join('\\n') })+'\\n');
+  child.stdin.write(line.replace(/kept-thread-\\d+/g, 'codex-thread-1')+'\\n');
+});
+process.stdin.on('end', () => child.stdin.end());
+child.on('exit', code => process.exit(code ?? 0));
+`, { mode: 0o700 });
+    for (const [id, name] of [[avery, "Avery"], [blake, "Blake"]] as const) {
+      await db.insert(authUsers).values({ id, name, email: `${name.toLowerCase()}-${id.slice(0, 8)}@example.test`, emailVerified: true,
+        createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalId: id, principalType: "user", status: "active",
+        membershipRole: id === avery ? "owner" : "member" });
+    }
+    await db.update(companies).set({ defaultResponsibleUserId: avery }).where(eq(companies.id, companyId));
+    const model = provider === "pi_rpc" ? "example/model" : "test-model";
+    for (const [id, name] of [[agentId, "Worker"], [helper, "Helper"]] as const) {
+      await db.insert(agents).values({ id, companyId, name, role: "engineer", status: "active", adapterType: "paperclip_runner",
+        adapterConfig: { provider, model, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
+    }
+    await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
+      assigneeAgentId: agentId, responsibleUserId: avery, createdByUserId: avery });
+    // The history: a person and the agent in turn, one message a minute, the newest a day old.
+    const start = Date.now() - (history + 24 * 60) * 60_000;
+    const old: string[] = [];
+    for (let from = 0; from < history; from += 200) {
+      old.push(...(await db.insert(issueComments).values(Array.from({ length: Math.min(200, history - from) }, (_, offset) => {
+        const index = from + offset, at = new Date(start + index * 60_000);
+        return { companyId, issueId, body: `Entry ${index}: ${"ledger line ".repeat(Math.ceil(bytes / 12)).slice(0, bytes)}`,
+          createdAt: at, updatedAt: at,
+          ...(index % 2 ? { authorType: "agent" as const, authorAgentId: agentId } : { authorType: "user" as const, authorUserId: avery }) };
+      })).returning({ id: issueComments.id })).map(row => row.id));
+    }
+    const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
+    // A session's Runner state: a replaced session starts in a new directory and stays there.
+    const stateDirectories = new Map<string, string>();
+    const gates: { beforeClaim?: (runId: string) => Promise<void> } = {};
+    async function driver(execution: NativeExecutionInput, replacement = false) {
+      const { runId } = execution.binding, sessionId = execution.session.normalizedSessionId!;
+      if (replacement) stateDirectories.set(sessionId, join(root, `replacement-${runId}`));
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const contract = execution.completionContract.contract;
+      await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: `March checked in ${runId}.`,
+        completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
+          criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
+        evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+      return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
+        const bundle = createRunnerdCodexTransport({
+          ...(provider === "pi_rpc" ? { provider: "pi_rpc" as const, piProxyPath: proxy, piRpcModel: model, codexCommand: fakeCodexAppServer }
+            : { codexCommand: proxy }),
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexArgs: [],
+          stateDirectory: stateDirectories.get(sessionId) ?? join(root, sessionId),
+          lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
+          providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
+          prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: execution.binding.executionWorkspaceId!, runId,
+            normalizedSessionId: sessionId, turnId: `turn-${runId}`, itemId: `item-${runId}` },
+          controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
+        });
+        transports.push(bundle);
+        return bundle.transport;
+      } });
+    }
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
+      // Called once the runtime chose the native path for the run (its receipt is saved), before its session opens.
+      const gate = gates.beforeClaim;
+      delete gates.beforeClaim;
+      const backend = (async () => { await gate?.(execution.binding.runId); return driver(execution); })();
+      backend.catch(() => undefined);
+      return {
+        descriptor: async () => (await backend).descriptor(),
+        openSession: async input => (await backend).openSession(input),
+        recoverSession: async (session, recovery) => (await backend).recoverSession!(session, recovery),
+        openReplacementSession: async input => (await driver(execution, true)).openSession(input),
+      };
+    } });
+    // The board's own Stop route, as the signed-in person who presses it.
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: avery, companyIds: [companyId], isInstanceAdmin: false } as never;
+      next();
+    });
+    app.use("/api", agentRoutes(db));
+    app.use(errorHandler);
+    const stop = (runId: string) => request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({}).then(response => response.status);
+    const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
+      .orderBy(asc(heartbeatRuns.createdAt));
+    async function turns(): Promise<Turn[]> {
+      return (await readFile(turnLog, "utf8")).split("\n").filter(Boolean).map(line => {
+        const { thread, text } = JSON.parse(line) as { thread: string; text: string };
+        const envelope = text.startsWith("{") ? json(JSON.parse(text.split("\n")[0]!)) : {};
+        const compact = envelope.schema === "paperclip.native-continuation.v1";
+        // Messages that joined the first turn follow the events, after a blank line.
+        return { thread, compact, text, messages: compact ? json(JSON.parse(String(envelope.events).split("\n")[0]!)).messages as Shown[] : [] };
+      });
+    }
+    async function drain() {
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      for (const bundle of transports.splice(0)) await bundle.transport.close().catch(() => undefined);
+      // The agent closes the task with each result; the next message is still about the same open task.
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+    }
+    const say = async (body: string, userId = avery) => (await db.insert(issueComments).values({ companyId, issueId, body,
+      ...(userId === helper ? { authorType: "agent" as const, authorAgentId: helper } : { authorType: "user" as const, authorUserId: userId }) }).returning())[0]!;
+    const wake = (commentId: string, userId = avery, context: Record<string, unknown> = {}) => heartbeat.wakeup(agentId, { source: "automation",
+      triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId,
+      payload: { issueId, commentId, mutation: "comment" }, contextSnapshot: { issueId, taskId: issueId, commentId, wakeCommentId: commentId,
+        source: "issue.comment", wakeReason: "issue_commented", ...context } });
+    /** A message, a person's or the other agent's, wakes the agent. Returns it, its run and the turn the provider received. */
+    async function send(body: string, sent: { by?: typeof avery; context?: Record<string, unknown> } = {}) {
+      const before = (await turns()).length;
+      const comment = await say(body, sent.by);
+      await wake(comment.id, sent.by === helper ? avery : sent.by, sent.context);
+      await drain();
+      const run = (await runs()).at(-1)!, after = await turns();
+      expect(run.status, run.error ?? "the run").toBe("succeeded");
+      expect(after).toHaveLength(before + 1);
+      return { comment, run, turn: after.at(-1)! };
+    }
+    /** The task's files stay in one directory that a later run can use again. */
+    async function keepDirectory() {
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+      const cwd = join(root, "files");
+      await mkdir(cwd);
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: issueId, mode: "isolated_workspace",
+        strategyType: "isolated_workspace", name: "Task files", status: "active", cwd, providerType: "local_fs", providerRef: cwd }).returning();
+      await db.update(issues).set({ executionWorkspaceId: workspace!.id, executionWorkspacePreference: "reuse_existing",
+        executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "project_primary" } } }).where(eq(issues.id, issueId));
+    }
+    const ids = (turn: Turn) => turn.messages.map(message => message.id);
+    /** The server that recorded this run's opening knew no more than what the opening carried whole. */
+    const asOlderServer = (runId: string) => db.update(heartbeatRuns).set({
+      runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'nativeOpeningHistory'` }).where(eq(heartbeatRuns.id, runId));
+    return { db, heartbeat, companyId, agentId, issueId, avery, blake, helper, old, gates, stop, runs, turns, drain, say, wake, send, ids, asOlderServer,
+      refuseNextResume: () => writeFile(refuseResume, ""), crashNextResume: () => writeFile(crashOnResume, ""),
+      failTurns: (on: boolean) => on ? writeFile(failTurns, "") : rm(failTurns), keepDirectory };
+  }
+
+  /** A turn's messages without the page's own "New session" line, which a new conversation's start posts. */
+  const said = (turn: Turn) => turn.messages.filter(message => message.authorType !== "system");
+
+  /** The messages of a long opening, from the block of its prompt that holds them. */
+  const inLongOpening = (turn: Turn) => {
+    const prompt = String(json(json(JSON.parse(turn.text.split("\n")[0]!)).task).prompt);
+    const block = prompt.split("\n").find(line => line.startsWith('{"version":1,'));
+    return json(JSON.parse(block!)).messages as Shown[];
+  };
+  /** The messages of a turn that have a sentence beside them. */
+  const notes = (messages: Shown[]) => messages.flatMap(({ id, note }) => note ? [[id, note]] : []);
+
+  /** What one run's row holds, in bytes of text: its receipt, its read marks, its saved continuation. */
+  async function rowBytes(db: ReturnType<typeof createDb>, runId: string) {
+    const size = (value: ReturnType<typeof sql>) => sql<number>`coalesce(octet_length((${value})::text), 0)`;
+    const profile = heartbeatRuns.runnerProfileJson, context = heartbeatRuns.contextSnapshot;
+    const [row] = await db.select({
+      whole: size(sql`${profile}->'nativeDeliveredContinuationMessages'`),
+      bootstrapWhole: size(sql`${profile}->'nativeBootstrapDeliveredContinuationMessages'`),
+      history: size(sql`${profile}->'nativeOpeningHistory'`),
+      readMarks: size(sql`${context}->'nativeContinuationReadState'`),
+      savedMessages: size(sql`${context}->'executionContinuation'->'messages'`),
+      savedDelta: size(sql`${context}->'executionContinuation'->'resumeDelta'`),
+      profile: size(sql`${profile}`), context: size(sql`${context}`),
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    return row!;
+  }
+
+  realProcessIt.each(["codex", "pi_rpc"] as const)(
+    "sends a task of 1,600 messages its long history once, then only each new message (%s)", async provider => {
+      const t = await task({ provider, history: 1_600 });
+      const sent = [];
+      for (const body of ["Please check April.", "And May.", "And June."]) sent.push(await t.send(body));
+      for (const [index, { run, turn }] of sent.entries()) {
+        process.stderr.write(`[long task ${provider}] wake ${index + 1}: ${turn.compact ? "compact" : "long"} turn of ${
+          Buffer.byteLength(turn.text)} bytes; row ${JSON.stringify(await rowBytes(t.db, run.id))}\n`);
+      }
+      expect(new Set(sent.map(({ turn }) => turn.thread)).size, "one provider conversation").toBe(1);
+      expect(sent.map(({ turn }) => turn.compact), "compact turns").toEqual([false, true, true]);
+      expect(sent[0]!.turn.text).toContain("This history is bounded to fit one turn");
+      for (const { comment, turn } of sent.slice(1)) {
+        expect(turn.messages).toEqual([expect.objectContaining({ id: comment.id, body: comment.body })]);
+      }
+      // The receipt keeps no list of what was left out: it stays far under 100 KB for 1,600 messages.
+      for (const { run } of sent) expect((await rowBytes(t.db, run.id)).history).toBeLessThan(4_096);
+    }, 300_000);
+
+  realProcessIt("sends an old message again, whole, once it was edited", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const edited = t.old[3]!, body = "Entry 3, corrected: the total is 42.";
+    await t.db.update(issueComments).set({ body, updatedAt: new Date() }).where(eq(issueComments.id, edited));
+    const second = await t.send("And May.");
+    expect(second.turn.messages).toEqual([expect.objectContaining({ id: edited, body }), expect.objectContaining({ id: second.comment.id })]);
+    const third = await t.send("And June.");
+    expect(t.ids(third.turn)).toEqual([third.comment.id]);
+  }, 300_000);
+
+  // A person's messages that came between two turns and that a long opening left out were never told: the next short turn
+  // carries them whole. Here the task's brief changes, so the kept conversation takes the long form for that reason.
+  realProcessIt("owes a person's messages that arrived since the last turn and that a long opening left out or cut", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const long = await t.say(`Rules for May: ${"r".repeat(20_000)} END OF RULES`);
+    const between = [];
+    for (let index = 0; index < 9; index += 1) between.push(await t.say(`Note ${index}: ${"n".repeat(12_000)} END OF NOTE ${index}`));
+    await t.db.update(issues).set({ description: "April to June." }).where(eq(issues.id, t.issueId));
+    const second = await t.send("And May.");
+    expect(second.turn.compact).toBe(false);
+    const missed = [long, ...between].filter((comment, index) => !second.turn.text.includes(index === 0 ? "END OF RULES" : `END OF NOTE ${index - 1}`));
+    expect(missed.length, "messages the long opening left out").toBeGreaterThan(1);
+    const third = await t.send("And June.");
+    expect(third.turn.compact).toBe(true);
+    expect(third.turn.messages).toEqual([...missed, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    const fourth = await t.send("And July.");
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+  }, 300_000);
+
+  realProcessIt("cuts one message that is over the short turn's limit, with its id and the call that reads it", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const second = await t.send(`START OF PASTE ${"p".repeat(300_000)} END OF PASTE`);
+    expect(second.turn.compact).toBe(true);
+    expect(t.ids(second.turn)).toEqual([second.comment.id]);
+    const [cut] = second.turn.messages;
+    expect(cut).toMatchObject({ bodyTruncated: true });
+    expect(cut!.body).toContain("START OF PASTE");
+    expect(cut!.body).toContain("END OF PASTE");
+    expect(cut!.body).toContain(`"GET /api/issues/{id}/comments/{commentId}"`);
+    expect(cut!.body).toContain(second.comment.id);
+    // Still the newest message of its writer when another person's message wakes the agent: it is not told yet.
+    const third = await t.send("Please look at the paste.", { by: t.blake });
+    expect(t.ids(third.turn)).toEqual([second.comment.id, third.comment.id]);
+    // Its writer said something newer: the conversation knows the message, its id and how to read it.
+    const fourth = await t.send("And May.");
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+  }, 300_000);
+
+  // Together over the limit, though none is alone: the newest go whole, the others are cut for now and follow whole.
+  realProcessIt("sends several messages that are over the limit together over two short turns, each whole once", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const big = [];
+    for (let index = 0; index < 4; index += 1) big.push(await t.say(`Table ${index}: ${"t".repeat(100_000)} END OF TABLE ${index}`));
+    const second = await t.send("And May."), third = await t.send("And June."), fourth = await t.send("And July.");
+    expect([second, third, fourth].map(({ turn }) => turn.compact)).toEqual([true, true, true]);
+    expect(t.ids(second.turn)).toEqual([...big, second.comment].map(comment => comment.id));
+    const whole = (turn: Turn) => turn.messages.filter(message => !message.bodyTruncated).map(message => message.id);
+    expect(whole(second.turn)).toEqual([big[2]!.id, big[3]!.id, second.comment.id]);
+    expect(whole(third.turn)).toEqual([big[0]!.id, big[1]!.id, third.comment.id]);
+    expect(t.ids(third.turn)).toEqual(whole(third.turn));
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+    // The turn says how many it shortened, and only then.
+    expect(second.turn.text).toContain("2 earlier messages are shortened here; they follow whole.");
+    expect(third.turn.text).not.toContain("shortened here");
+    // Each of the two that comes whole now is older than messages the conversation has.
+    expect([second, third, fourth].map(({ turn }) => notes(turn.messages)))
+      .toEqual([[], [[big[0]!.id, SHORTENED_BEFORE_LATER], [big[1]!.id, SHORTENED_BEFORE_LATER]], []]);
+  }, 300_000);
+
+  // The third message, which wakes the agent, corrects the second. The three are over the limit together.
+  realProcessIt.each(["codex", "pi_rpc"] as const)("shows a correction after the message it corrects, also when that one is cut (%s)", async provider => {
+    const t = await task({ provider });
+    await t.send("Please check April.");
+    const rates = await t.say(`Rates: ${"r".repeat(20_000)} END OF RATES`);
+    const total = await t.say(`START OF TOTALS The total is 41. ${"t".repeat(200_000)} END OF TOTALS`);
+    const second = await t.send(`Correction to my totals: the total is 42, not 41. ${"c".repeat(60_000)} END OF CORRECTION`);
+    expect(second.turn.compact).toBe(true);
+    const [first, cut, correction] = second.turn.messages;
+    expect(second.turn.messages, "in the order of writing").toHaveLength(3);
+    expect(first).toMatchObject({ id: rates.id, body: rates.body });
+    expect(cut).toMatchObject({ id: total.id, bodyTruncated: true });
+    expect(correction).toMatchObject({ id: second.comment.id, body: second.comment.body });
+    expect(cut!.body).toContain("The total is 41.");
+    expect(cut!.body).toContain(`"GET /api/issues/{id}/comments/{commentId}"`);
+    expect(cut!.body).toContain(total.id);
+    expect(second.turn.text).toContain("1 earlier message is shortened here; it follows whole.");
+    const third = await t.send("And May.");
+    expect(third.turn.messages).toEqual([total, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    // It comes after its correction now, and says so. No other message does, in any turn.
+    const fourth = await t.send("And June.");
+    expect([second, third, fourth].map(({ turn }) => notes(turn.messages))).toEqual([[], [[total.id, SHORTENED_BEFORE_LATER]], []]);
+  }, 300_000);
+
+  realProcessIt("says nothing of an earlier cut beside a message that was edited since: it is new", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const total = await t.say(`START OF TOTALS The total is 41. ${"t".repeat(200_000)} END OF TOTALS`);
+    const second = await t.send(`Correction to my totals: the total is 42, not 41. ${"c".repeat(60_000)} END OF CORRECTION`);
+    expect(second.turn.messages.map(({ id, bodyTruncated }) => [id, bodyTruncated ?? false])).toEqual([[total.id, true], [second.comment.id, false]]);
+    const body = "The totals, corrected: 43.";
+    await t.db.update(issueComments).set({ body, updatedAt: new Date() }).where(eq(issueComments.id, total.id));
+    const third = await t.send("And May.");
+    expect(third.turn.messages).toEqual([{ id: total.id, body }, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    expect(notes(third.turn.messages)).toEqual([]);
+  }, 300_000);
+
+  // The first turn cuts a joined message at 16,000 characters. The brief changes, so the kept conversation takes the long
+  // form, which has room for all of this short task's messages.
+  realProcessIt.each(["codex", "pi_rpc"] as const)("says in a long opening too that a message was shown cut before (%s)", async provider => {
+    const t = await task({ provider, history: 6 });
+    await t.send("Please check April.");
+    let rates: typeof issueComments.$inferSelect | undefined;
+    t.gates.beforeClaim = async () => {
+      rates = await t.say(`The new rates: ${"9 ".repeat(10_000)} END OF RATES`);
+      for (const comment of [rates, await t.say("The rates hold from May on.")]) await t.wake(comment.id);
+    };
+    const second = await t.send("And May.");
+    expect(second.turn.text).toContain("The new rates");
+    expect(second.turn.text).toContain("The rates hold from May on.");
+    expect(second.turn.text).not.toContain("END OF RATES");
+    await t.db.update(issues).set({ description: "April to June." }).where(eq(issues.id, t.issueId));
+    const third = await t.send("And June.");
+    expect(third.turn).toMatchObject({ compact: false, thread: second.turn.thread });
+    expect(third.turn.text).toContain("END OF RATES");
+    expect(notes(inLongOpening(third.turn))).toEqual([[rates!.id, SHORTENED_BEFORE_LATER]]);
+    const fourth = await t.send("And July.");
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+    expect(notes(fourth.turn.messages)).toEqual([]);
+  }, 300_000);
+
+  realProcessIt("does not repeat a message that joined a starting run's first turn whole, and carries whole one it cut", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    let joined: Array<typeof issueComments.$inferSelect> = [];
+    t.gates.beforeClaim = async () => {
+      joined = [await t.say("One more thing: use the new rates."), await t.say(`The new rates: ${"9 ".repeat(10_000)} END OF RATES`)];
+      for (const comment of joined) await t.wake(comment.id);
+    };
+    const second = await t.send("And May.");
+    expect(t.ids(second.turn)).toEqual([second.comment.id]);
+    expect(second.turn.text).toContain("use the new rates");
+    expect(second.turn.text).not.toContain("END OF RATES");
+    const third = await t.send("And June.");
+    expect(third.turn.messages).toEqual([joined[1]!, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+  }, 300_000);
+
+  // The run's opening was prepared and its receipt saved, but its person pressed Stop before its turn: the receipt proves
+  // nothing. The next opening is a long one, for the Stop; what it owes is what the conversation was not told.
+  realProcessIt("owes the message of a run that was refused before its first turn", async () => {
+    const t = await task();
+    const first = await t.send("Please check April.");
+    let stopping: Promise<number> | undefined;
+    t.gates.beforeClaim = async runId => {
+      // The run's coordinator row is held until the Stop is recorded, so that the executor can't claim the run before it.
+      await t.db.transaction(async tx => {
+        await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)).for("update");
+        stopping = t.stop(runId);
+        await waitForCondition("the Stop recorded on the starting run", async () =>
+          json((await t.db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]?.result)
+            .startupCancellation != null, 30_000);
+      });
+    };
+    const refused = await t.say("Check May, but skip the 14th.");
+    await t.wake(refused.id);
+    await t.drain();
+    expect(await stopping).toBe(200);
+    const run = (await t.runs()).at(-1)!;
+    expect(run).toMatchObject({ status: "cancelled", contextSnapshot: { wakeCommentId: refused.id } });
+    expect(json(json(run.runnerProfileJson).nativeDeliveredContinuationMessages)[refused.id], "its saved receipt").toBe(refused.updatedAt.toISOString());
+    const next = await t.send("And June.");
+    expect(next.turn.thread).toBe(first.turn.thread);
+    expect(next.turn.text).toContain(refused.body);
+    const delta = json(json(json(next.run.contextSnapshot).executionContinuation).resumeDelta).messages as Shown[];
+    expect(delta.map(message => message.id)).toEqual([refused.id, next.comment.id]);
+    const third = await t.send("And July.");
+    expect(t.ids(third.turn)).toEqual([third.comment.id]);
+  }, 300_000);
+
+  realProcessIt("counts no delivery to a compaction between two wakes, and stays short after it", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const between = await t.say("Skip the 14th.");
+    await contextCompactionService(t.db, { wakeup: t.heartbeat.wakeup }).request({ companyId: t.companyId,
+      issue: { id: t.issueId, assigneeAgentId: t.agentId, status: "in_progress" }, userId: t.avery });
+    await t.drain();
+    expect((await t.runs()).at(-1)).toMatchObject({ status: "succeeded", contextSnapshot: { contextCompactionRequestId: expect.any(String) } });
+    const next = await t.send("And May.");
+    expect(next.turn.compact).toBe(true);
+    expect(t.ids(next.turn)).toEqual([between.id, next.comment.id]);
+  }, 300_000);
+
+  // The message that wakes the first turn is cut there: the next turn carries it whole, though no person wrote it.
+  realProcessIt("starts a new conversation with no receipt of the old one, and owes it the message it was woken for", async () => {
+    const t = await task();
+    const first = await t.send("Please check April.");
+    const second = await t.send(`Hand-over: ${"h".repeat(12_000)} MIDDLE ${"h".repeat(12_000)} END`, { by: t.helper, context: { forceFreshSession: true } });
+    expect(second.turn.thread).not.toBe(first.turn.thread);
+    expect(second.turn.compact).toBe(false);
+    expect(second.turn.text).toContain("Please check April.");
+    expect(second.turn.text).not.toContain("MIDDLE");
+    const third = await t.send("And June.");
+    expect(third.turn.thread).toBe(second.turn.thread);
+    expect(said(third.turn)).toEqual([second.comment, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    // Nobody said anything after it that the conversation knows.
+    expect(notes(third.turn.messages)).toEqual([[second.comment.id, SHORTENED]]);
+    const fourth = await t.send("And July.");
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+  }, 300_000);
+
+  // The Runner could not resume the saved thread and opened a new one with the long form. What the old thread had been
+  // told, the new one was not: a person's message the long form cut follows whole.
+  realProcessIt("does not carry the old thread's receipt into the thread that replaced it", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const long = await t.send(`Rules for May: ${"r".repeat(40_000)} MIDDLE ${"r".repeat(40_000)} END OF RULES`);
+    expect(long.turn.compact).toBe(true);
+    await t.refuseNextResume();
+    const third = await t.send("And June.");
+    expect(third.turn.thread).not.toBe(long.turn.thread);
+    expect(third.turn.compact).toBe(false);
+    expect(third.turn.text).not.toContain("MIDDLE");
+    const fourth = await t.send("And July.");
+    expect(fourth.turn.thread).toBe(third.turn.thread);
+    expect(said(fourth.turn)).toEqual([long.comment, fourth.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+  }, 300_000);
+
+  /** Ten messages of a person, too long for one long opening, that a turn no message started then carries whole. */
+  async function notesBeforeTurn(t: Awaited<ReturnType<typeof task>>) {
+    const notes = [];
+    for (let index = 0; index < 10; index += 1) notes.push(await t.say(`Note ${index}: ${"n".repeat(12_000)} END OF NOTE ${index}`));
+    await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      requestedByActorType: "system", payload: { issueId: t.issueId },
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, source: "issue.continuation", wakeReason: "issue_continuation_needed" } });
+    await t.drain();
+    return notes;
+  }
+  const wholeIn = (turns: Turn[], notes: Array<{ id: string }>) =>
+    notes.filter((_note, index) => turns.some(turn => turn.text.includes(`END OF NOTE ${index}`))).map(note => note.id);
+
+  // The turn began and did not end well, and a restart's recovery keeps the conversation: nothing shows that its saved
+  // state holds what the turn carried.
+  realProcessIt("sends again what a cut turn carried, when a restart keeps the conversation", async () => {
+    const t = await task();
+    await t.keepDirectory();
+    const first = await t.send("Please check April.");
+    await t.failTurns(true);
+    const before = (await t.turns()).length;
+    const notes = await notesBeforeTurn(t);
+    await t.failTurns(false);
+    const cut = (await t.turns()).slice(before), run = (await t.runs()).at(-1)!;
+    expect(run.status).toBe("failed");
+    expect(wholeIn(cut.slice(0, 1), notes), "the cut turn carried them").toEqual(notes.map(note => note.id));
+    // One machine can't lose a remote controller: only the failure's class is set, as in the restart recovery suite.
+    await t.db.update(heartbeatRuns).set({ errorCode: "native_session_interrupted", error: "runner_remote_process_identity_unavailable" })
+      .where(eq(heartbeatRuns.id, run.id));
+    const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.avery, actorSource: "session",
+      initiatedBy: "restart_recovery", observedRunId: run.id, idempotencyKey: `native-restart:${run.id}` });
+    expect(retry.accepted).toBe(true);
+    await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
+    await t.drain();
+    await t.send("And May.");
+    const after = (await t.turns()).slice(before + cut.length);
+    expect(after.map(turn => turn.thread), "one kept conversation").toEqual([first.turn.thread, first.turn.thread]);
+    expect(wholeIn(after, notes)).toEqual(notes.map(note => note.id));
+    const last = await t.send("And June.");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  // The cut turn may have done what its message asks. The same message comes again in the same conversation.
+  realProcessIt("says of a message that a cut turn carried that the turn may have acted on it", async () => {
+    const t = await task({ history: 6 });
+    await t.keepDirectory();
+    const first = await t.send("Please check April.");
+    expect(first.turn.text).not.toContain(IN_CUT_TURN);
+    const before = (await t.turns()).length;
+    await t.failTurns(true);
+    const mail = await t.say("Send the mail to the printer.");
+    await t.wake(mail.id);
+    await t.drain();
+    await t.failTurns(false);
+    expect((await t.runs()).at(-1)!.status).toBe("failed");
+    const may = await t.say("And May.");
+    await t.wake(may.id);
+    await t.drain();
+    const [cut, ...again] = (await t.turns()).slice(before);
+    expect(cut!.text).toContain(mail.body);
+    expect(cut!.text).not.toContain(IN_CUT_TURN);
+    // The task's own next wake takes the long form (its turn is cut too), the person's next message the short one.
+    expect(again.map(({ compact, thread }) => [compact, thread])).toEqual([[false, first.turn.thread], [true, first.turn.thread]]);
+    expect(again[0]!.text).toContain(`Messages ${mail.id}: ${IN_CUT_TURN}`);
+    const { sentInCutTurn } = json(JSON.parse(String(json(JSON.parse(again[1]!.text.split("\n")[0]!)).events)));
+    expect(sentInCutTurn, "not the new message").toEqual({ messageIds: [mail.id], note: IN_CUT_TURN });
+    // A turn that ended well settles it.
+    const last = await t.send("And June.");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+    expect(last.turn.text).not.toContain(IN_CUT_TURN);
+  }, 300_000);
+
+  // The provider died when the Runner resumed it, before any turn. The recovery keeps the conversation.
+  realProcessIt("sends what a run was to carry whose provider crashed before its turn, when the crash keeps the conversation", async () => {
+    const t = await task({ provider: "pi_rpc" });
+    const first = await t.send("Please check April.");
+    await t.crashNextResume();
+    const before = (await t.turns()).length;
+    const notes = await notesBeforeTurn(t);
+    const run = (await t.runs()).at(-1)!;
+    expect(run).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
+    expect(await t.turns()).toHaveLength(before);
+    expect(Object.keys(json(json(run.runnerProfileJson).nativeDeliveredContinuationMessages)), "its saved receipt")
+      .toEqual(expect.arrayContaining(notes.map(note => note.id)));
+    await settleUnrecoverableExecutions(t.db, new Date());
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    await t.drain();
+    await t.send("And May.");
+    const after = (await t.turns()).slice(before);
+    expect(after.map(turn => turn.thread), "one kept conversation").toEqual(after.map(() => first.turn.thread));
+    expect(wholeIn(after, notes)).toEqual(notes.map(note => note.id));
+    const last = await t.send("And June.");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
+  }, 300_000);
+
+  realProcessIt("recognises an unchanged message whose saved copy is masked, and stores no text in the receipt", async () => {
+    const t = await task(), secret = `pw-${randomUUID()}`;
+    await t.db.update(issueComments).set({ body: `Entry 5: the password is ${secret}.` }).where(eq(issueComments.id, t.old[5]!));
+    // Registered on an earlier run of the task, so that the first opening already masks it.
+    const [earlier] = await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status: "succeeded",
+      invocationSource: "on_demand", createdAt: new Date(Date.now() - 86_400_000), contextSnapshot: { issueId: t.issueId } }).returning();
+    await createRunSecretRedactionRegistry(t.db).register(t.companyId, earlier!.id, secret);
+    const first = await t.send("Please check April.");
+    const saved = json(json(first.run.contextSnapshot).executionContinuation).messages as Shown[];
+    const masked = saved.find(message => message.id === t.old[5])!;
+    expect(masked.body).toContain("Entry 5: the password is ");
+    expect(JSON.stringify([first.run.contextSnapshot, first.run.runnerProfileJson])).not.toContain(secret);
+    const second = await t.send("And May.");
+    expect(t.ids(second.turn)).toEqual([second.comment.id]);
+    // The receipt holds ids and revisions only.
+    const receipt = JSON.stringify(json(second.run.runnerProfileJson).nativeOpeningHistory);
+    expect(receipt).not.toContain("password");
+    expect(receipt).not.toContain("And May.");
+  }, 300_000);
+
+  realProcessIt("sends the long form once more after an older server's receipt, and is short from then on", async () => {
+    const t = await task();
+    const first = await t.send("Please check April.");
+    await t.asOlderServer(first.run.id);
+    const second = await t.send("And May."), third = await t.send("And June.");
+    expect([second, third].map(({ turn }) => turn.compact)).toEqual([false, true]);
+    expect(second.turn.thread).toBe(first.turn.thread);
+    expect(t.ids(third.turn)).toEqual([third.comment.id]);
+  }, 300_000);
+
+  // The conversation wrote this text itself in its last run. Once someone edits it, it is new.
+  realProcessIt("does not tell a conversation its own last comment, unless it was edited since", async () => {
+    const t = await task();
+    const first = await t.send("Please check April.");
+    const own = (runId: string) => t.db.select().from(issueComments).where(and(eq(issueComments.issueId, t.issueId),
+      eq(issueComments.createdByRunId, runId), eq(issueComments.authorAgentId, t.agentId)));
+    expect(await own(first.run.id), "the run's own comment").toHaveLength(1);
+    const second = await t.send("And May.");
+    expect(t.ids(second.turn)).toEqual([second.comment.id]);
+    const [answer] = await own(second.run.id);
+    await t.db.update(issueComments).set({ body: "March was NOT checked.", updatedAt: new Date() }).where(eq(issueComments.id, answer!.id));
+    const third = await t.send("And June.");
+    expect(t.ids(third.turn)).toEqual([answer!.id, third.comment.id]);
+  }, 300_000);
+});
