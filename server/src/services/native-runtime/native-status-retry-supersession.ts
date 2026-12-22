@@ -2,6 +2,7 @@ import { agentWakeupRequests, heartbeatRuns, personStopReceipts, statusDecisionE
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
+import { unansweredHandedInputs } from "../conversation-owed-input.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE } from "./native-agent-blocker.js";
@@ -150,7 +151,21 @@ export async function retireStoppedNativeStatusRetry(db: Db, wake: typeof agentW
 const STOP_HELD_RETRY_CAUSES = [NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_ENVIRONMENT_BLOCKER_CODE,
   NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_TOOL_CALL_LIMIT_CODE];
 
+/** Whether this turn took a steered message and still owes it, or its opening. releaseUncoveredSteeredWakes gives those back on
+ * one wake when the run ends, and that wake is the turn's one continuation. */
+async function owesSteeredTurnInput(db: Db, input: { companyId: string; runId: string }) {
+  const [run] = await db.select({ issueId: heartbeatRuns.nativeIssueId, opening: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
+    acks: sql<Record<string, unknown> | null>`${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'` })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+  const steered = Object.keys(run?.acks ?? {});
+  return !!run?.issueId && steered.length > 0 && (await unansweredHandedInputs(db, input.companyId, run.issueId, run.opening ? [run.opening, ...steered] : steered)).length > 0;
+}
+
 export async function withoutStoppedRunRetry(db: Db, input: { companyId: string; runId: string; decision: NativeStatusDecision }) {
+  const failed = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && effect.cause === NATIVE_RUN_FAILED_RETRY_CAUSE;
+  if (input.decision.effects.some(failed) && await owesSteeredTurnInput(db, input)) {
+    return { ...input.decision, effects: input.decision.effects.filter(effect => !failed(effect)) };
+  }
   const held = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && STOP_HELD_RETRY_CAUSES.includes(effect.cause);
   if (!input.decision.effects.some(held) || !await personStoppedRun(db, { companyId: input.companyId, id: input.runId })) return input.decision;
   return { ...input.decision, effects: input.decision.effects.filter(effect => !held(effect)) };
