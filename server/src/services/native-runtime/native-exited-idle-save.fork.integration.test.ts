@@ -44,7 +44,7 @@ suite("published idle turn after a failed transfer", () => {
 
   it.each(["ready long foreign", "ready long matching", "ready short", "ready rewrite", "ready append",
     "ready private newer", "ready published newer",
-    "exact repeat", "shorter repeat", "shorter transfer only",
+    "exact repeat", "shorter repeat", "shorter transfer only", "shorter private repeat", "older private repeat",
     "exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
     "changed transcript", "truncated transcript", "foreign header", "one turn behind", "local setup error",
     "generation changed after admission", "reconnected", "reconnected with other work", "reconnect count regressed"])(
@@ -134,7 +134,7 @@ suite("published idle turn after a failed transfer", () => {
       await put(join(stateDir, transcript), history);
       const backupRoot = join(root, "failover-backups", "current"), captureRoot = join(root, "failover-backups", "warm", "current");
       await cp(stateDir, join(captureRoot, "runner"), { recursive: true });
-      const publishedBehind = fault === "one turn behind" || fault === "shorter transfer only"
+      const publishedBehind = fault === "one turn behind" || fault === "shorter transfer only" || fault === "shorter private repeat"
         || fault === "ready append" || fault === "ready private newer";
       if (publishedBehind) {
         // A valid archive and receipt for this provider session, but for its previous turn.
@@ -149,8 +149,8 @@ suite("published idle turn after a failed transfer", () => {
           workspace: nativeSessionWorkspaceScope(prior), provider: { driverKind: "pi_rpc", identity: { kind: "pi_rpc" } }, normalizedSessionId }),
         authorizedProviderLeaseId: providerLeaseId, normalizedSessionId, runnerInstanceId, completedAt: manifest.completedAt });
       // Either root can be one turn ahead of the other.
-      if (fault === "ready private newer") await put(join(captureRoot, "runner", transcript), history);
-      if (fault === "ready published newer") await put(join(captureRoot, "runner", transcript), previousHistory);
+      if (fault === "ready private newer" || fault === "shorter private repeat") await put(join(captureRoot, "runner", transcript), history);
+      if (fault === "ready published newer" || fault === "older private repeat") await put(join(captureRoot, "runner", transcript), previousHistory);
       if (fault.startsWith("reconnect")) {
         await put(join(stateDir, "runner-state.json"), { ...idle, reconnectCount: fault === "reconnect count regressed" ? 0 : 2,
           diagnostics: [...idle.diagnostics, "connection closed"],
@@ -218,7 +218,7 @@ suite("published idle turn after a failed transfer", () => {
                 !resolve(file.targetPath).startsWith(`${root}/failover-backups/warm/.pending-`)) throw new Error("outside fixture");
             if (fault.endsWith("repeat") || fault === "shorter transfer only") {
               if (transfers === 1) {
-                if (fault === "shorter repeat") await put(join(stateDir, transcript), previousHistory);
+                if (fault === "shorter repeat" || fault === "shorter private repeat") await put(join(stateDir, transcript), previousHistory);
                 throw new Error("Boat signed download failed");
               }
               await cp(stateDir, file.targetPath, { recursive: true });
@@ -263,10 +263,11 @@ suite("published idle turn after a failed transfer", () => {
           launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
           revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => { admissions++; } } });
       if (fault.endsWith("repeat") || fault === "shorter transfer only") {
-        if (fault === "exact repeat") await expect(prepare).resolves.toHaveProperty("recoverSession");
+        const keep = fault === "exact repeat" || fault === "older private repeat";
+        if (keep) await expect(prepare).resolves.toHaveProperty("recoverSession");
         else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
         expect(transfers).toBe(2);
-        expect(admissions).toBe(fault === "exact repeat" ? 1 : 0);
+        expect(admissions).toBe(keep ? 1 : 0);
         expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe(publishedBehind ? previousHistory : history);
         expect(await readFile(join(captureRoot, "runner", transcript), "utf8")).toBe(fault === "shorter transfer only" ? previousHistory : history);
         return;

@@ -26654,15 +26654,17 @@ async function createRunnerdBackendWithinSessionClaim(
                     const historyInput = { normalizedSessionId, providerSessionId,
                       signal: input.executionContext?.signal ?? new AbortController().signal };
                     // After a lost GET both copies could show the same valid but
-                    // shorter history. Require the published prefix, and compare
+                    // shorter history. Require both prior prefixes, and compare
                     // the full transfer with the box even if publication lagged.
                     const current = resolve(harnessBackupRoot(root), "current");
+                    const privateCopy = resolve(backupRoot, "current");
                     const prior = lostDownload && await lstat(current).catch((error: NodeJS.ErrnoException) => {
                       if (error.code !== "ENOENT") throw error;
                       return null;
                     }) ? await savedPiHistory({ ...historyInput, root: current }) : undefined;
-                    const prefix = lostDownload ? await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: prior })
-                      : await idlePiHistory({ ...historyInput, root: pendingRoot }, [resolve(backupRoot, "current"), current]);
+                    const prefix = lostDownload
+                      ? await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: prior }, [privateCopy])
+                      : await idlePiHistory({ ...historyInput, root: pendingRoot }, [privateCopy, current]);
                     if (lostDownload && (!prefix || !verified.runnerBytes || !verified.providerBytes ||
                         !await checkLive(activeRemoteRunner, remoteStateDirectory, { sessionHash: idleHash(normalizedSessionId),
                           history: prefix.sha256, runner: idleHash(verified.runnerBytes), provider: idleHash(verified.providerBytes) }))) {

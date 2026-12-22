@@ -397,17 +397,22 @@ async function hasPiMember(root: string, session: string) {
   return true;
 }
 
-/** Only an idle archive may omit the stock member, and only if there was
- * no such member to preserve. This is not proof of a previously saved turn. */
-export async function idlePiHistory(input: PiHistoryInput, priorRoots: string[] = []) {
+async function requiredPiPrefixes(input: PiHistoryInput, priorRoots: string[]) {
   // Before rotating the private save, protect both it and the published
   // save. They may be different lengths, and either may be the newer one.
   const prefixes = input.prefix ? [input.prefix] : [];
   for (const root of priorRoots) {
     if (await hasPiMember(root, input.normalizedSessionId)) {
-      prefixes.push(await readPiHistory({ ...input, root }, true));
+      prefixes.push(await readPiHistory({ ...input, root }, true, []));
     }
   }
+  return prefixes;
+}
+
+/** Only an idle archive may omit the stock member, and only if there was
+ * no such member to preserve. This is not proof of a previously saved turn. */
+export async function idlePiHistory(input: PiHistoryInput, priorRoots: string[] = []) {
+  const prefixes = await requiredPiPrefixes(input, priorRoots);
   if (!await hasPiMember(input.root, input.normalizedSessionId)) {
     if (prefixes.length) return refuse("export_session_missing");
     return undefined;
@@ -417,8 +422,8 @@ export async function idlePiHistory(input: PiHistoryInput, priorRoots: string[] 
 
 /** Read the same Pi member as export, without writing it anywhere. A successor must still contain
  * the complete saved prefix, even if the provider appended entries when it suspended. */
-export function savedPiHistory(input: PiHistoryInput) {
-  return readPiHistory(input, false);
+export async function savedPiHistory(input: PiHistoryInput, priorRoots: string[] = []) {
+  return readPiHistory(input, false, await requiredPiPrefixes(input, priorRoots));
 }
 
 // A Pi session header can have arbitrarily large metadata before or after
@@ -471,7 +476,7 @@ function idleHeaderIdentity() {
   };
 }
 
-async function readPiHistory(input: PiHistoryInput, idle: boolean, prefixes = input.prefix ? [input.prefix] : []) {
+async function readPiHistory(input: PiHistoryInput, idle: boolean, prefixes: NonNullable<PiHistoryInput["prefix"]>[]) {
   const member = join(await realpath(input.root), ...piMember(input.normalizedSessionId));
   if (await realpath(member) !== member) return refuse("export_archive_invalid");
   const file = await open(member, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
