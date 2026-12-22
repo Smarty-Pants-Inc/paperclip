@@ -1503,7 +1503,7 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     input.signal?.throwIfAborted();
     if (!saved) throw new Error("remote_workspace_snapshot_unavailable");
     // Every limit counts the expanded files, so a workspace gets the same answer however its save is stored.
-    const expandedBytes = saved.byteSize > limits.maxArchiveBytes ? saved.byteSize : await savedWorkspaceExpandedBytes(storage, saved, input.signal);
+    const expandedBytes = await savedWorkspaceExpandedBytes(storage, saved, input.signal);
     if (expandedBytes > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
     // Decryption can hold ciphertext, plaintext, and its atomic publication at
     // once. Bound filesystem allocation overhead even for many tiny entries.

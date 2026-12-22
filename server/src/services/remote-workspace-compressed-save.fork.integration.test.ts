@@ -264,9 +264,6 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(grown.body.length).toBeGreaterThan(grown.size);
     expect(grown.body.length).toBeLessThan(grown.size * 1.001);
 
-    // The limit on an extracted save counts the files, not the smaller stored object.
-    await expect(createSavedWorkspaceLoader(db, storage, { limits: { maxArchiveBytes: compressed.byteSize! + 1 } })({
-      companyId: ids.company, workspaceId: first.workspaceId, snapshotId: compressed.id })).rejects.toMatchObject({ status: 422, details: { code: "too_large" } });
     // Once the retention worker has seen it, an idle workspace with this save lets the server sleep.
     await remoteWorkspaceSnapshotRetentionService(db, { storage }).tick();
     expect(await db.execute(sql.raw(`SELECT (${passiveRemoteWorkspace("w")}) AS passive FROM execution_workspaces w WHERE w.id = '${first.workspaceId}'`)))
@@ -280,6 +277,26 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(await gitState(second.root)).toEqual(state);
     expect(await second.save()).toMatchObject({ format: PLAIN, status: "committed", manifestDigest: ordinary.manifestDigest });
     expect(await answers()).toEqual(fromCompressed);
+  }, 120_000);
+
+  it.each([["shorter", false], ["longer", true]] as const)("gives both formats the same Files limits when the compressed save is the %s one", async (_, grows) => {
+    const first = await nextRun(), { root, save } = await first.prepare();
+    if (grows) await fs.writeFile(path.join(root, "grows.bin"), Buffer.concat([Buffer.alloc(600), randomBytes(4_000_000)]));
+    else await work(root);
+    const ordinary = await save({ boundary: "ordinary" }), size = ordinary.byteSize!, scratch = 3 * size + 1000 * 16 * 1024;
+    const opens = (snapshotId: string, limits: { maxArchiveBytes?: number; maxScratchBytes?: number }) => createSavedWorkspaceLoader(db, storage,
+      { limits: { maxEntries: 1000, ...limits } })({ companyId: ids.company, workspaceId: first.workspaceId, snapshotId })
+      .then(async loaded => { await loaded.cleanup(); return "opens"; }, (error: { details?: { code?: string } }) => error.details?.code);
+    // Each limit exactly at the ordinary save's size, and one byte below it.
+    const atTheLimits = async (snapshotId: string) => [await opens(snapshotId, { maxArchiveBytes: size }), await opens(snapshotId, { maxArchiveBytes: size - 1 }),
+      await opens(snapshotId, { maxScratchBytes: scratch }), await opens(snapshotId, { maxScratchBytes: scratch - 1 })];
+    expect(await atTheLimits(ordinary.id)).toEqual(["opens", "too_large", "opens", "workspace_unavailable"]);
+    await fs.rm(path.join(root, ".paperclip-runtime", "workspace-capture-cache"), { recursive: true, force: true });
+    compressing = true;
+    const compressed = await save();
+    expect(compressed.format).toBe(COMPRESSED);
+    expect(compressed.byteSize! > size).toBe(grows);
+    expect(await atTheLimits(compressed.id)).toEqual(["opens", "too_large", "opens", "workspace_unavailable"]);
   }, 120_000);
 
   it("finishes a compressed save whose upload was stored before the server stopped", async () => {
@@ -311,6 +328,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       ["bytes behind a large file's compressed data", "large.log", append, "file_hash_mismatch"],
       ["a small file that expands past its listed size", "notes.txt", () => deflateRawSync("untracked line\n".repeat(2001)), "file_size_exceeded"],
       ["a large file that expands past its listed size", "large.log", () => deflateRawSync("0".repeat(40_000_000)), "file_size_exceeded"],
+      ["an archive that claims far less than it holds", null, whole => {
+        const claimed = Buffer.from(whole); claimed.writeBigUInt64BE(1n, 10 + whole.readUInt32BE(6)); return claimed; }, "size_mismatch"],
       ["a format that this build does not know", null, whole => Buffer.concat([Buffer.from("PCWS3\n"), whole.subarray(6)]), "invalid_header"],
     ];
     for (const [index, [what, name, change, reasons]] of cases.entries()) {

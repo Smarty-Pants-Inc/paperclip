@@ -89,6 +89,7 @@ async function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntrie
   const entries = new Map<string, SavedArchiveEntry>(), children = new Map<string, SavedArchiveEntry[]>([["", []]]);
   const table = await readTable?.((manifest.entries as Array<{ type?: unknown } | null>).filter(entry => entry?.type === "file").length);
   let offset = WORKSPACE_ARCHIVE_HEAD_BYTES + manifestBytes.length + (table?.length ?? 0), row = COMPRESSED_ARCHIVE_TOTAL_BYTES;
+  let expanded = 0n;
   for (const raw of manifest.entries as Array<Record<string, unknown>>) {
     const relative = raw?.path;
     if (unsafePath(relative) || entries.has(relative as string)) invalid("invalid_entry");
@@ -106,6 +107,7 @@ async function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntrie
         if (table[row] === 1 && stored && entry.size) entry.deflatedSize = stored;
         else if (table[row] !== 0 || stored !== entry.size) invalid("invalid_file");
         row += COMPRESSED_ARCHIVE_ROW_BYTES;
+        expanded += BigInt(entry.size);
       }
       offset += entry.deflatedSize ?? entry.size;
     } else if (raw.type === "directory" || raw.type === "symlink") {
@@ -115,7 +117,7 @@ async function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntrie
     entries.set(entryPath, entry);
     children.get(parent)!.push(entry);
   }
-  if (!Number.isSafeInteger(offset) || offset !== archiveBytes) invalid("size_mismatch");
+  if (!Number.isSafeInteger(offset) || offset !== archiveBytes || table && table.readBigUInt64BE(0) !== expanded) invalid("size_mismatch");
   for (const list of children.values()) list.sort((a, b) => a.name.localeCompare(b.name));
   return { entries, children, charge: manifestBytes.length + entries.size * INDEX_ENTRY_BYTES };
 }
@@ -153,13 +155,20 @@ async function* expandFile(stored: Readable, entry: SavedArchiveEntry, start: nu
   } finally { inflate.destroy(); await settled; }
 }
 
-/** The size that the limits of an extracted save count: what the archive holds, not how it is stored. */
+/**
+ * The size that the limits of an extracted save count: exactly the stored size that the same folder has in the
+ * first format, encryption included. So both formats get the same answer at every limit.
+ */
 export async function savedWorkspaceExpandedBytes(storage: StorageService, saved: WorkspaceSnapshotRef, signal?: AbortSignal): Promise<number> {
   if (saved.format !== COMPRESSED_WORKSPACE_ARCHIVE_FORMAT) return saved.byteSize;
   const ranges = await openWorkspaceSnapshotRanges({ storage, reference: saved, signal });
   try {
-    return Math.max(saved.byteSize, await expandedWorkspaceArchiveBytes(ranges.plaintextBytes,
-      async (start, length) => readAll(await ranges.read(start, length, signal), length)));
+    const expanded = saved.byteSize - ranges.plaintextBytes + await expandedWorkspaceArchiveBytes(ranges.plaintextBytes,
+      async (start, length) => readAll(await ranges.read(start, length, signal), length));
+    // The sandbox wrote the total. The rows and a file that grows add far less than an eighth, so a larger object
+    // does not hold what it says: refuse it before it is downloaded into scratch reserved for the smaller size.
+    if (saved.byteSize > expanded + expanded / 8) invalid("size_mismatch");
+    return expanded;
   } finally { ranges.close(); }
 }
 
