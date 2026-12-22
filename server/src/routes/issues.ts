@@ -17650,10 +17650,11 @@ export function issueRoutes(
 
       // Fork: restoring a closed task's assignment must not reset its status or terminal timestamps.
       // Only agents acting for a person can originate a waiting hand-over.
-      const primaryAgentHandover = assigneeWillChange && !isClosedIssueStatus(nextStatus)
+      const primaryAgentHandover = assigneeWillChange
         && !!authenticatedActorResponsibleUserId(req)?.trim()
         ? await authorizationService(db).parkPrimaryAgentHandover({
           actor: req.actor, companyId: existing.companyId, agentId: nextAssigneeAgentId, task: existing,
+          staysClosed: isClosedIssueStatus(nextStatus),
         }) : null;
       const reassignWaitsForPrimaryAgentAcceptance = primaryAgentHandover?.status === "backlog";
       // Fork: a waiting hand-over stays parked in backlog instead of waking the main agent.

@@ -1962,6 +1962,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     /** The task as it is now, for an existing one. A new task answers to nobody yet. */
     task?: { id: string; projectId: string | null; parentId: string | null; responsibleUserId: string | null;
       assigneeAgentId: string | null; assigneeUserId: string | null; status: string } | null;
+    /** The task stays closed: nothing starts or waits now, but whoever reopens it must not start a run as the person before. */
+    staysClosed?: boolean;
   }): Promise<PrimaryAgentHandover | null> {
     const { actor, companyId, agentId, task } = input;
     if (actor.type !== "agent" || !actor.agentId || !agentId || actor.companyId !== companyId
@@ -1981,7 +1983,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         explanation: `This is ${primaryAgentOwnerPossessive(owners)} main agent, and its owner does not take work for it from other people's agents. Ask its owner, or give the task to another agent.` });
       throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
     }
-    if (choice === "wait") return {
+    if (choice === "wait" && !input.staysClosed) return {
       status: "backlog",
       kvLabels: { [PRIMARY_AGENT_HANDOVER_WAIT_LABEL]: PRIMARY_AGENT_HANDOVER_WAIT_VALUE },
       issueFields: handoverRecord(actor.agentId, person),

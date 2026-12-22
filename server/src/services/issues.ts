@@ -14030,6 +14030,7 @@ export function issueService(db: Db) {
           handover = await authorizationService(tx).parkPrimaryAgentHandover({
             actor: primaryAgentHandover.actor, companyId: receiptExisting.companyId,
             agentId: patch.assigneeAgentId ?? null, task: receiptExisting,
+            staysClosed: ["done", "cancelled"].includes(patch.status ?? receiptExisting.status),
           });
           if (!handover || (handover.status === "backlog") !== primaryAgentHandover.waits) {
             throw conflict("What happens to work given to this main agent changed meanwhile. Read the task again and retry.", {

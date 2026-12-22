@@ -363,6 +363,24 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a task given to another per
     expect((await saved(id)).assigneeAgentId).toBeNull();
     await expect.poll(async () => (await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, started.id)))[0]!.status, { timeout: 15_000 }).toBe("cancelled");
   });
+  it.each(["start", "wait", "no"])("never runs as the owner when a closed task is given and then reopened (%s)", async choice => {
+    const id = await create(boss);
+    const completedAt = new Date("2025-01-02T00:00:00Z");
+    await server.db.update(issues).set({ status: "done", completedAt }).where(eq(issues.id, id));
+    await choose(choice);
+    const given = await call(worker, "PATCH", `/issues/${id}`, { assigneeAgentId: main });
+    if (choice === "no") {
+      expect(given.status, given.text).toBe(403);
+      expect(await saved(id)).toMatchObject({ assigneeAgentId: null, responsibleUserId: boss, status: "done" });
+      return;
+    }
+    expect(given.status, given.text).toBe(200);
+    // Still closed, as it was: giving it does not reopen it.
+    expect(await saved(id)).toMatchObject({ assigneeAgentId: main, responsibleUserId: asker, status: "done", completedAt });
+    expect(await wakes(id)).toEqual([]);
+    expect((await call(worker, "PATCH", `/issues/${id}`, { status: "todo" })).status).toBe(200);
+    expect((await expectWakeRun(id)).responsibleUserId).toBe(asker);
+  });
   it("lets the owner take the task off the main agent", async () => {
     const id = await create(worker, { assigneeAgentId: main });
     await expectStarted(id, worker);
