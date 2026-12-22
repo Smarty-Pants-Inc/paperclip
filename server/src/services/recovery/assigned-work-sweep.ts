@@ -1047,7 +1047,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     if (fresh?.kind === "person_owned" && fresh.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
       pace?.release();
       if (claimed.restoredTo) {
-        await revertRestoredBlock(issue, claimed);
+        // Fork: the limit's own hold replaces the one the claim resolved. A task has one active hold.
+        await revertRestoredBlock(issue, { ...claimed, resolvedHold: null });
       }
       const settled = await db.transaction(async tx => {
         const [current] = await tx.select(issueColumns).from(issues)

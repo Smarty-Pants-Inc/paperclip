@@ -178,12 +178,19 @@ describe("a task on hold after a failed setup", () => {
       await db.update(heartbeatRuns).set({ createdAt: sql`${heartbeatRuns.createdAt} ${back}`, finishedAt: sql`${heartbeatRuns.finishedAt} ${back}` })
         .where(eq(heartbeatRuns.companyId, companyId));
     };
+    /** The next try is `minutes` away, so the runs so far move back. Without this a day of failed runs would lie in the
+     * same real minutes, and the company-wide brake for runs that fail before they start would pause the sweep. */
+    const later = async (minutes: number) => {
+      const back = sql`- make_interval(mins => ${minutes})`;
+      await db.update(heartbeatRuns).set({ createdAt: sql`${heartbeatRuns.createdAt} ${back}`, startedAt: sql`${heartbeatRuns.startedAt} ${back}`,
+        finishedAt: sql`${heartbeatRuns.finishedAt} ${back}` }).where(eq(heartbeatRuns.companyId, companyId));
+    };
     /** Who named Blocked since the hold, in order. */
     const blockedRecords = async () => (await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
       eq(activityLog.entityId, issueId))).orderBy(asc(activityLog.createdAt)))
       .filter(row => (row.details?.status ?? row.details?.toStatus) === "blocked").map(row => `${row.actorType}:${row.action}`);
     return { companyId, agentId, otherAgentId, issueId, machines, heartbeat, patch, patchAsAgent, finishedRun, reassess, task, runs, continuations,
-      failSetup, sweep, age, blockedRecords };
+      failSetup, sweep, age, later, blockedRecords };
   }
   const HOLD = "system:issue.updated", REPEAT = "system:issue.status_decision_recorded";
 
@@ -264,6 +271,39 @@ describe("a task on hold after a failed setup", () => {
     expect(await f.sweep()).toMatchObject({ outcome: "repaired" });
     expect((await f.continuations()).map(run => run.status)).toEqual(["failed", "succeeded"]);
   }, 120_000);
+
+  it("outlasts a long shortage of machines", async () => {
+    const f = await heldTask();
+    // Twelve tries over eighteen hours, all without a machine.
+    for (let attempt = 1; attempt <= 12; attempt += 1) {
+      await f.sweep(attempt * 90);
+      await f.reassess();
+      await f.later(90);
+    }
+    expect((await f.continuations()).map(run => run.errorCode)).toEqual(Array(12).fill("setup_failed"));
+    f.machines.available = true;
+    expect(await f.sweep(13 * 90)).toMatchObject({ outcome: "repaired" });
+    expect((await f.continuations()).at(-1)).toMatchObject({ status: "succeeded" });
+  }, 180_000);
+
+  it("asks a person once when the setup stays broken for longer than a day", async () => {
+    const f = await heldTask();
+    const activeHolds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, f.issueId),
+      eq(issueRecoveryActions.status, "active")));
+    let hours = 0;
+    while ((await activeHolds())[0]?.cause !== "fresh_continuation_limit_reached" && hours < 80) {
+      hours += 4;
+      await f.sweep(hours * 60);
+      await f.later(4 * 60);
+    }
+    expect(hours).toBeGreaterThan(24);
+    expect(await activeHolds()).toMatchObject([{ cause: "fresh_continuation_limit_reached", ownerType: "board" }]);
+    const count = (await f.continuations()).length;
+    f.machines.available = true;
+    expect(await f.sweep((hours + 4) * 60)).toMatchObject({ outcome: "ok", verdict: { reason: "board_confirmation" } });
+    expect(await f.continuations()).toHaveLength(count);
+    expect((await f.task()).status).toBe("blocked");
+  }, 180_000);
 
   it("starts no second run beside a queued one", async () => {
     const f = await heldTask();
