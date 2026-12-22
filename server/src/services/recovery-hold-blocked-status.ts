@@ -37,7 +37,6 @@ export function holdOwnsBlockedStatus(
   const block = nativeWorkspaceFinalizationBlockSchema.safeParse(action.evidence.workspaceFinalizationBlock);
   // A native no-replay hold records the Blocked status version its run's failure set.
   const failureBlock = object(action.evidence.nativeFailureBlock);
-  const blockedAt = issue.blockedTransitionAt?.getTime();
   return issue.status === "blocked" && (block.success
     ? block.data.issueId === issue.id && block.data.runId === run.id
       && block.data.statusVersion === Number(issue.statusVersion) && block.data.priorDecisionId === issue.lastStatusDecisionId
@@ -45,9 +44,20 @@ export function holdOwnsBlockedStatus(
       ? failureBlock.runId === run.id && failureBlock.statusVersion === Number(issue.statusVersion)
       // Fork: the release of a review that the system stopped sets no Blocked without a receipt. Without one the block is
       // somebody else's, however close in time.
-      : run.errorCode !== "github_review_superseded"
-        && action.evidence.workspaceFinalizationBlock === undefined && issue.lastStatusDecisionId === null && blockedAt !== undefined
-        && run.finishedAt !== null && blockedAt >= run.finishedAt.getTime() - 1_000 && blockedAt <= action.createdAt.getTime() + 60_000);
+      : run.errorCode !== "github_review_superseded" && blockedBesideUnreceiptedHold(action, issue, run));
+}
+
+/** Fork: the task was blocked at about the time of a hold that carries no receipt of a block, and nothing decided its
+ * status since. That is no proof of whose block it is: it may name the way on, but never undo the block. */
+export function blockedBesideUnreceiptedHold(
+  action: Pick<typeof issueRecoveryActions.$inferSelect, "evidence" | "createdAt">,
+  issue: Pick<typeof issues.$inferSelect, "status" | "lastStatusDecisionId" | "blockedTransitionAt">,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "finishedAt">,
+): boolean {
+  const blockedAt = issue.blockedTransitionAt?.getTime();
+  return issue.status === "blocked" && action.evidence.nativeFailureBlock === undefined
+    && action.evidence.workspaceFinalizationBlock === undefined && issue.lastStatusDecisionId === null && blockedAt !== undefined
+    && run.finishedAt !== null && blockedAt >= run.finishedAt.getTime() - 1_000 && blockedAt <= action.createdAt.getTime() + 60_000;
 }
 
 const RESTORABLE_PRIOR_STATUSES = new Set(["backlog", "todo", "in_progress", "in_review"]);
