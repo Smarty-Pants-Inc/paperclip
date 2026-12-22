@@ -25,6 +25,7 @@ import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
@@ -567,7 +568,6 @@ async function isUnstartedInheritedFollowUp(
     processPid: number | null; processGroupId: number | null; processStartedAt: Date | null;
     runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
 ): Promise<boolean> {
-  if (run.supersededByFreshContinuation) return false;
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
@@ -575,6 +575,15 @@ async function isUnstartedInheritedFollowUp(
       record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  // A recorded continuation revokes the failed writer, not the predecessor's conversation.
+  // Only skip it to the exact inherited checkpoint (source fields and cursor checked above).
+  if (run.status === "failed" && identity.runId === run.id && identity.companyId === input.companyId
+    && identity.agentId === input.agentId && identity.issueId === input.issueId && checkpoint.cursor == null) {
+    // Fork: a pre-turn failure can still belong to a live or retrying coordinator.
+    const failed = await preTurnFailure(db, { ...input, runId: run.id });
+    if (failed) return failed.lease === null && (failed.phase === null || failed.phase === "terminal_failure");
+  }
+  if (run.supersededByFreshContinuation) return false;
   // Upstream: a failed run that never opened its session left no provider work. Upstream takes this shortcut only for
   // a run with no process identity, its own session identity, no cursor and no controller recovery; any of those may
   // mean a turn started.
@@ -1348,9 +1357,12 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("provider_side_effect_pending", false, true); } catch { /* measuring only */ }
     return null;
   }
-  // A failed provider terminal remains the progress barrier, but its session
-  // is unusable. The builder starts fresh in the same workspace.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) {
+  // Fork: only the successor with the rechecked, stopped transport pin
+  // can read a failed terminal. This is never permission to replace it.
+  const acceptedTransport = input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED &&
+    input.previousRun[keptForSuccessor] === input.currentExecution.binding.runId &&
+    input.previousRun.supersededByFreshContinuation === true && input.currentExecution.provider.kind === "pi_rpc";
+  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED && !acceptedTransport) {
     try { warnRefusal("provider_terminal_failed", false, true); } catch { /* measuring only */ }
     return null;
   }
@@ -1517,7 +1529,7 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("remote_workspace_root", "assigned", "moved"); } catch { /* measuring only */ }
     return null;
   }
-  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true
+  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true || acceptedTransport
     ? ("same_session_only" as const)
     : !input.refreshTools && priorSemanticResult.reportedWorkDisposition === "yielded" &&
         priorContinuation.kind === "response_wake"
