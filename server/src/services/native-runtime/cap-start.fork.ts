@@ -157,14 +157,16 @@ async function operatorAuthorized(tx: Db, run: Run, actionId: string) {
 
 /** A terminal attempt that never reserved the turn cannot lend its cap
  * authority to a replacement, regardless of the scheduler's retry reason. */
-export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">,
-  reconciliationActionId?: string | null) {
+export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">
+  & Partial<Pick<Run, "contextSnapshot">>, reconciliationActionId?: string | null) {
   if (!candidate.scheduledRetryReason || !candidate.issueId) return false;
   const issueId = candidate.issueId;
   if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE) {
     // The second try has its own retry reason. Only its key says that it still carries a cap.
-    const [keyed] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
-      eq(heartbeatRuns.id, candidate.id), sql`${heartbeatRuns.contextSnapshot} ? ${CAP_START_RETRY_KEY}`));
+    // Every other retry passes here too, so read the key from the row. Ask the database only for a row without its context.
+    const keyed = candidate.contextSnapshot !== undefined ? Boolean(candidate.contextSnapshot?.[CAP_START_RETRY_KEY]) :
+      (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
+        eq(heartbeatRuns.id, candidate.id), sql`${heartbeatRuns.contextSnapshot} ? ${CAP_START_RETRY_KEY}`))).length > 0;
     if (!keyed) return false;
   }
   return db.transaction(async tx => {

@@ -1455,7 +1455,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         await issueApprovalService(db).link(issueId, approval!.id, { userId });
       };
       expect(await due()).toMatchObject({ outcome: "promoted" });
-      let previous = runId;
+      let previous: string = runId;
       const starting = heartbeatService(db, { beforeRunAttempt: async id => {
         await db.insert(environmentLeases).values({ ...box, heartbeatRunId: id, status: "active" });
         if (order === "blocked during the start") await block();
