@@ -29,8 +29,6 @@ import {
 import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { assertInboxReadGrantScopes, assertNoInboxReadWidening, dropInboxReadOnReactivation } from "./inbox-read-grant-scope.js";
-import { APPROVALS_DECIDE_PERMISSION } from "./approvals-decide-grant.js";
-// Fork: approvals:decide is a person's own delegation to their current main agent; generic grant setters never write it.
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -1071,12 +1069,9 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
-    // Fork: approvals:decide is personal, so invitation, plugin and generic grant writers never carry it.
-    const keptGrants = grants.filter((grant) =>
-      grant.permissionKey !== APPROVALS_DECIDE_PERMISSION);
-    await assertInboxReadGrantScopes(db, companyId, keptGrants);
+    await assertInboxReadGrantScopes(db, companyId, grants);
     await db.transaction(async (tx) => {
-      await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, keptGrants);
+      await assertNoInboxReadWidening(tx as unknown as Db, companyId, principalType, principalId, grants);
       await tx
         .delete(principalPermissionGrants)
         .where(
@@ -1086,9 +1081,9 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.principalId, principalId),
           ),
         );
-      if (keptGrants.length === 0) return;
+      if (grants.length === 0) return;
       await tx.insert(principalPermissionGrants).values(
-        keptGrants.map((grant) => ({
+        grants.map((grant) => ({
           companyId,
           principalType,
           principalId,
