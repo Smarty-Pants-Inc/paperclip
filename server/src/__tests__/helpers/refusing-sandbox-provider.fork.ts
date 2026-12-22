@@ -65,6 +65,7 @@ const { randomUUID } = require("node:crypto");
 const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
+process.on("uncaughtException", error => { appendFileSync(shared + "/model-died", String(error.stack) + "\\n"); process.exit(1); });
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
 const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transcript = home + "/session.jsonl";
 mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -482,6 +483,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     heard: async (words: string) => (await model()).filter(e => e.event === "turn" && e.text!.includes(words)).length,
     holds: () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)),
     async close() {
+      if (existsSync(join(shared, "model-died"))) process.stdout.write(`MODEL-DIED ${readFileSync(join(shared, "model-died"), "utf8")}\n`);
+      for (const box of boxes.values()) try {
+        const network = readlinkSync(`/proc/${box.pid}/ns/net`);
+        const running = readdirSync("/proc").filter(id => /^\d+$/.test(id)).flatMap(id => {
+          try { return readlinkSync(`/proc/${id}/ns/net`) === network ? [readFileSync(`/proc/${id}/cmdline`, "utf8").replaceAll("\0", " ").slice(-80)] : []; } catch { return []; }
+        });
+        process.stdout.write(`BOX-PROCESSES ${JSON.stringify(running)}\n`);
+      } catch { /* the box is gone */ }
       provider.refuse = () => false;
       for (const child of others) if (child.exitCode === null && child.signalCode === null) {
         const ended = new Promise(resolve => child.once("exit", resolve));
