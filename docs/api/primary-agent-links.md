@@ -245,10 +245,10 @@ that person, with a standard credential.
 - A message without an answer is tried again for 24 hours, also after a restart, and is
   delivered once. The same call tries it at once, at most 50 times for one message; each
   try leaves one audit row. After that the call only says where the message stands.
-- A text that holds a whole value registered as secret for the run that writes it is
-  refused with `422 message_holds_secret`. Nothing is saved, nothing leaves, and the
-  answer names the place, not the value. That finds the keys the run was given; any other
-  is not found, and the prompt forbids it.
+- A text that holds a whole value registered as secret for the run that writes it, or
+  something that has the shape of a key or a password, is refused with
+  `422 message_holds_secret`. Nothing is saved, nothing leaves, and the answer names the
+  place, not the value. A secret told in plain words is not found; the prompt forbids it.
 - **What a message's state says.** `delivered`: the other server has it. `cancelled` and
   `refused`: it does not have it and will not get it. `not_confirmed` with the reason
   `may_have_arrived`: it left this server and no answer came.

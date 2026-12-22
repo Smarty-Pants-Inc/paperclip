@@ -44,6 +44,7 @@ import {
 import { HttpError } from "../errors.js";
 import { contentFreeError, logger } from "../middleware/logger.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { redactSensitiveText } from "../redaction.js";
 import { MIN_SECRET_OUTPUT_VALUE_LENGTH } from "./agent-identity-redaction.js";
 import { canActorReadIssuePrivacy, currentPrimaryAgentLinkSender, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -676,12 +677,16 @@ async function sendMessage(
       actor: { actorType: "agent", actorId: actor.agentId, agentId: actor.agentId, runId: actor.runId } });
     if (sourceTrust) throw refuse(403, CODES.sourcePrivate, "Output of a low-trust run cannot be sent to another company.");
 
-    // A key the run was given goes to no other server and into no thread, whatever the agent was told. Only a whole value counts: a text
-    // may well end with the word or the address that a value begins with. When the registry can't be read, nothing goes.
+    // Keys and passwords go to no other server and into no thread, whatever the agent was told: neither a whole value registered for
+    // this run (a text may well end with the word such a value begins with), nor what the masker of stored texts takes for one. When the
+    // registry can't be read, nothing goes.
     const registered = (await registeredSecretValuesForRuns(tx, actor.companyId, [actor.runId!])).get(actor.runId!) ?? [];
     const held = redactionForms(registered.filter((value) => value.length >= MIN_SECRET_OUTPUT_VALUE_LENGTH)).find((form) => input.body.includes(form));
-    if (held) {
-      throw refuse(422, CODES.messageHoldsSecret, `This message holds a value that is kept as a secret here, at character ${input.body.indexOf(held) + 1}. Write it without that value.`);
+    const masked = held ? input.body : redactSensitiveText(input.body);
+    if (held || masked !== input.body) {
+      let at = held ? input.body.indexOf(held) : 0;
+      while (!held && at < input.body.length && input.body[at] === masked[at]) at += 1;
+      throw refuse(422, CODES.messageHoldsSecret, `This message holds a key or a password, or something that reads like one, at character ${at + 1}. Write it without that.`);
     }
 
     const messageId = primaryAgentLinkMessageId(link.id, context.source.id, input.idempotencyKey);
