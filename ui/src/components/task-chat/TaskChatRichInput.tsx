@@ -25,7 +25,6 @@ interface TaskChatRichInputProps {
   ariaLabelledBy?: string;
   testId?: string;
   attachAriaLabel?: string;
-  showImageAttachControls?: boolean;
   questionAnswer?: boolean;
   plainText?: boolean;
 }
@@ -45,7 +44,6 @@ export function TaskChatRichInput({
   ariaLabelledBy,
   testId = "task-chat-rich-input",
   attachAriaLabel = "Attach image",
-  showImageAttachControls = false,
   questionAnswer = false,
   plainText = false,
 }: TaskChatRichInputProps) {
@@ -178,11 +176,16 @@ export function TaskChatRichInput({
       aria-labelledby={ariaLabelledBy}
       data-testid={testId}
       data-question-answer={questionAnswer || undefined}
+      onMouseDown={(event) => {
+        // The whole box is the field: a press beside the text keeps the caret, or gives it.
+        const target = event.target as Element;
+        if (!editorMounted || disabled || !event.currentTarget.contains(target)) return;
+        if (target.closest("button, input, textarea, [contenteditable]")) return;
+        event.preventDefault();
+        if (!event.currentTarget.querySelector(":is(textarea, [contenteditable]):focus")) editorRef.current?.focus();
+      }}
       onClick={(event) => {
-        if (editorMounted || disabled) return;
-        const target = event.target;
-        if (target instanceof Element && target.closest("button, input")) return;
-        activateEditor();
+        if (!editorMounted && !(event.target as Element).closest("button, input")) activateEditor();
       }}
     >
       {editorMounted ? (
@@ -228,8 +231,8 @@ export function TaskChatRichInput({
           }}
         />
       )}
-      {imageUploadHandler && (questionAnswer || showImageAttachControls) ? (
-        <div className={cn("flex", questionAnswer ? "mt-2" : "mt-1")}>
+      {imageUploadHandler && questionAnswer ? (
+        <div className="mt-2 flex">
           <input
             ref={fileInputRef}
             type="file"
@@ -244,10 +247,7 @@ export function TaskChatRichInput({
             type="button"
             size="icon"
             variant="ghost"
-            className={cn(
-              "size-8 text-muted-foreground hover:text-foreground dark:hover:bg-accent",
-              !questionAnswer && "-ml-3",
-            )}
+            className="size-8 text-muted-foreground hover:text-foreground dark:hover:bg-accent"
             aria-label={attachAriaLabel}
             title="Attach image"
             disabled={disabled || uploading}
