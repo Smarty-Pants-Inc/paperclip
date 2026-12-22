@@ -170,6 +170,19 @@ starts a fresh session with the full task context, because the original session 
 not know that work. The skipped state moves to `continuity-breaks/`. The session backup stays in
 its place, so a server stop during the move loses nothing.
 
+### A server stop while a finished turn's session is saved
+
+A session save is stored in three steps: a `pending` row, the upload, and a check that
+makes the save `current`. If the server stops between the upload and the check, the
+session's next run finishes the job before it restores. It reads the whole object and
+makes the save `current`, so the conversation continues with that turn.
+
+- This happens only when the save is the last state of the session: its run finished
+  and its result is committed, no controller holds that run, the `current` save is from
+  an earlier run, and the session did no work after the save.
+- If the object is missing or damaged, the row stays `pending` and the run restores
+  the `current` save, as before. The server log says so.
+
 ### Recovering a deploy blocked by missing process metadata
 
 If the currently installed version already has a running local-agent heartbeat

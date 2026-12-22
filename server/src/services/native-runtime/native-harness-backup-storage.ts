@@ -1,4 +1,5 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { publishInterruptedNativeHarnessBackup } from "./native-harness-backup-interrupted.fork.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -251,6 +252,8 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
         lock: "native_harness_backups", operation: "backup_publication",
       }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
         .where(eq(nativeHarnessBackups.id, ref.id)).for("update"));
+      // Fork: the session's next run already published this whole save (native-harness-backup-interrupted.fork.ts).
+      if (pending?.status === "current") return;
       if (pending?.status !== "pending") fail("publication_retired");
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId)).where(and(scope(ref),
@@ -411,6 +414,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
+  await publishInterruptedNativeHarnessBackup(input);
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));
   if (!row) return false;
   const ref = reference(row);
