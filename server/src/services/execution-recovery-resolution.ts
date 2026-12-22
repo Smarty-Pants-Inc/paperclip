@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { STALL_HOLD_CAUSES } from "./native-runtime/kept-restart-source.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
@@ -18,7 +19,7 @@ import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { logger } from "../middleware/logger.js";
-import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNull, not, notInArray, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   agents,
@@ -948,6 +949,8 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
                 and not ${laterTaskRunFollowsSql()}))))`,
         sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         eq(issueRecoveryActions.kind, "active_run_watchdog"),
+        // Fork: a stalled run's hold waits for a person. Settled here, it would leave a Blocked task that nothing explains or continues.
+        notInArray(issueRecoveryActions.cause, [...STALL_HOLD_CAUSES]),
         // A fresh continuation that backed off is checked again when due.
         freshContinuationCheckDue(new Date()),
         or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), and(
@@ -1224,6 +1227,7 @@ export async function settleUnrecoverableExecutions(
           !action ||
           action.evidence.runId !== runId ||
           !["active", "escalated"].includes(action.status) ||
+          (STALL_HOLD_CAUSES as readonly string[]).includes(action.cause) ||
           (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id ||
           !["failed", "timed_out", "interrupted", "cancelled"].includes(
             run.status,

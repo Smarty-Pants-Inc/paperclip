@@ -36,7 +36,8 @@ The silent active-run watchdog also stops a stalled native turn: one whose provi
 
 - A live Pi turn is interrupted. The task stays open and goes on by itself in the same conversation. A second stall in a row blocks the task for the board. No run follows until a person sends a message; an agent's comment waits.
 - A turn that does not end within a minute after the interrupt, or that runs on another provider, is cancelled. The task gets the hold `stalled_conversation_kept`. No run starts by itself. The next message of the person whose conversation it is goes on from the saved point. A message from anyone else starts a new conversation in its place, and the old one cannot be continued after that.
-- A run that cannot be cancelled in three attempts gets the hold `stalled_stop_unsettled`.
+- When the stop of a cancelled run is not proven, nothing is promised: the hold is `stalled_stop_unsettled` and says so. The next message starts a new conversation. It waits as long as a process of the old provider still lives.
+- A run that cannot be cancelled in three attempts gets the same hold. If the run then ends by itself, the hold goes.
 
 The stop leaves these runs alone: a run that a person or a Pause is stopping, a run before its first provider event, a run with a proposed result or a pending question, a run on a blocked, closed or in-review task, and a run with a snooze, continue or false-positive decision.
 

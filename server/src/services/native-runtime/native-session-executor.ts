@@ -548,6 +548,8 @@ import { readNativeRunnerRetirement, recordNativeRunnerRetirementStopped, rememb
 type ActiveNativeSession = {
   /** Fork: the watchdog may judge this session's turn (recordSessionAttachedAgain). */
   stallClockReady?: boolean;
+  /** Fork: settles once the cancellation's own interrupt was answered, or was given up (settleStalledNativeTurn). */
+  cancellationAnswered?: Promise<void>;
   session: NativeSession;
   providerKind: NativeProviderKind;
   cancelRequested: boolean;
@@ -13554,21 +13556,36 @@ export function holdsWatchedNativeSession(runId: string): boolean {
   return activeNativeSessions.get(runId)?.stallClockReady === true;
 }
 
+/** The Runner waits up to 30 seconds for a provider's answer. The stall's own interrupt can still be before the cancellation's. */
+const CANCELLATION_ANSWER_MS = 65_000;
 /** Fork: settle the cancelled turn of a stalled run. A provider that ignored the interrupt ignores the cancellation's too,
  * and its executor and Runner would wait for ever for the turn's end. The session closes, and it answers with a receipt
  * for this exact run, session and turn only when the Runner's shutdown settled. Only a run that is already cancelled on
- * this controller is settled. False: no such receipt within the time, so the Runner is not proven stopped. */
+ * this controller is settled. False: no such receipt within the time, so the Runner is not proven stopped.
+ *
+ * The close ends the provider without asking it, but the Runner takes one command at a time. With a frozen provider it is
+ * still waiting for the answer to the cancellation's interrupt, for 30 seconds, and the close gives up long before that.
+ * So the close starts once the Runner is through with that interrupt.
+ *
+ * Without a receipt the session is closed all the same: its executor ends, and with it the run's environment. Until then
+ * the task's next message waits behind this run. */
 export async function settleStalledNativeTurn(input: { runId: string; sessionId: string; turnId: string; timeoutMs: number }): Promise<boolean> {
   const active = activeNativeSessions.get(input.runId);
   if (!active?.cancelRequested || !active.session.settleCancelledTurn) return false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const within = async <T>(work: Promise<T>, ms: number): Promise<T | null> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try { return await Promise.race([work, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), ms); })]); }
+    finally { clearTimeout(timer); }
+  };
+  if (active.cancellationAnswered) await within(active.cancellationAnswered, CANCELLATION_ANSWER_MS);
+  let settled = false;
   try {
-    const receipt = await Promise.race([
-      active.session.settleCancelledTurn({ turnId: input.turnId, reason: "stalled_turn_stopped" }),
-      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), input.timeoutMs); }),
-    ]);
-    return receipt?.runId === input.runId && receipt.normalizedSessionId === input.sessionId && receipt.turnId === input.turnId;
-  } finally { clearTimeout(timer); }
+    const receipt = await within(active.session.settleCancelledTurn({ turnId: input.turnId, reason: "stalled_turn_stopped" }), input.timeoutMs);
+    settled = receipt?.runId === input.runId && receipt.normalizedSessionId === input.sessionId && receipt.turnId === input.turnId;
+  } finally {
+    if (!settled) void active.session.close({ reason: "stalled_turn_unsettled" }).catch(() => undefined);
+  }
+  return settled;
 }
 
 const nativeCancellationsInFlight = new Map<string, Promise<unknown>>();
@@ -13997,6 +14014,7 @@ async function performNativeCancellation(
               reason,
               signal: cancellationAbort.signal,
             }).cleanup;
+            active.cancellationAnswered = cleanup.then(() => undefined, () => undefined);
             let cleanupTimer: ReturnType<typeof setTimeout> | undefined;
             const settled = await Promise.race([
               cleanup.then(

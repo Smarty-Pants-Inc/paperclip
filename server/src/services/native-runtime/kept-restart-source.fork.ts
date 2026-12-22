@@ -13,6 +13,9 @@ import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 
 /** The watchdog stopped the run because its turn made no progress (services/stalled-turn.fork.ts). */
 export const RUN_STALLED_CODE = "run_stalled";
+/** The holds of such a stop (services/stalled-turn.fork.ts). They say what becomes of the conversation, so only a person's
+ * message, a Retry or the stop itself ends them. The sweep of executions that cannot be recovered leaves them alone. */
+export const STALL_HOLD_CAUSES = ["stalled_conversation_kept", "stalled_stop_unsettled"] as const;
 const stoppedAsStalled = (run: { status: string; errorCode: string | null }) => run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE;
 
 // The exact stored error, not a substring in provider output.

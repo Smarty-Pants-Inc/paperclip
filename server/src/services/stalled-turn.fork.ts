@@ -21,7 +21,7 @@ import type { CancelRunOptions } from "./heartbeat/run-control.js";
 import { isHeartbeatRunTerminalStatus } from "./heartbeat/terminal-status.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { activeNativeExecutionRunIds } from "./native-runtime/native-active-runs.js";
-import { pinKeptRestart, RUN_STALLED_CODE } from "./native-runtime/kept-restart-source.fork.js";
+import { pinKeptRestart, RUN_STALLED_CODE, STALL_HOLD_CAUSES } from "./native-runtime/kept-restart-source.fork.js";
 import type { NativeStatusDecision } from "./native-runtime/status-arbiter.js";
 import type { NativeTaskSessionPublicationContext } from "./native-runtime/native-task-session-publication.js";
 import { sharedAudienceSessionParams } from "./managed-ai-session-personal-use.js";
@@ -39,7 +39,7 @@ export const STALLED_STOP_UNSETTLED = "stalled_stop_unsettled";
 const INTERRUPT_TIMEOUT_MS = 10_000;
 /** How long an interrupted turn has to end, from the interrupt or from the last thing the provider still did after it. */
 const SETTLE_MS = 60_000;
-/** The session's own close has bounds below this one. */
+/** The session's own close has bounds below this one. Before it, the Runner may first have to answer an interrupt (settleStalledNativeTurn). */
 const RUNNER_SETTLE_MS = 60_000;
 const CANCEL_ATTEMPTS = 3;
 const CANCEL_RETRY_MS = 5 * 60_000;
@@ -383,7 +383,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     const [run] = await tx.select().from(heartbeatRuns).where(runScope(companyId, runId));
     const [hold] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "active"),
-      inArray(issueRecoveryActions.cause, [STALLED_CONVERSATION_KEPT, STALLED_STOP_UNSETTLED]),
+      inArray(issueRecoveryActions.cause, [...STALL_HOLD_CAUSES]),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`)).for("update");
     const stop = readStallTurnStop(run?.resultJson);
     if (run?.status !== "cancelled" || !hold || !stop) return;
@@ -428,7 +428,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
  * says something untrue now, and it would keep back the task's next run: it goes, and the wakes behind it go on. */
 async function withdrawStalledHold(db: Db, { companyId, runId, issueId }: { companyId: string; runId: string; issueId: string }) {
   const own = and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "active"),
-    inArray(issueRecoveryActions.cause, [STALLED_CONVERSATION_KEPT, STALLED_STOP_UNSETTLED]), sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`);
+    inArray(issueRecoveryActions.cause, [...STALL_HOLD_CAUSES]), sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`);
   const [held] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(own).limit(1);
   if (held) await db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");

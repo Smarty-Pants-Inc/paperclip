@@ -21,7 +21,11 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import { heartbeatService } from "../heartbeat.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
 import { readProcessStartedAt } from "../hot-restart.js";
-import { detachNativeSessionsForRestart, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { detachNativeSessionsForRestart, scopedRunnerdStateRoot, verifyStoppedNativeSessionForAutomaticReplacement } from "./native-session-executor.js";
+import { reconcileSafeNativeReplacements } from "./native-safe-replacement.js";
+import { reconcileAbandonedExecutionControl } from "../execution-control-reconciliation.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { deliverExecutionStatuses } from "../execution-status-delivery.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 
@@ -33,9 +37,9 @@ describeEmbeddedPostgres("a stalled turn keeps its conversation (fork)", () => {
   const fixture = nativeRestartFixture();
   // A test that fails leaves its turn open: every task's runs end with the test, before its database clients close.
   const tasks: Array<{ close(): Promise<void> }> = [];
-  const scenario = (name: string, body: () => Promise<void>) => realProcessIt(name, async () => {
+  const scenario = (name: string, body: () => Promise<void>, timeoutMs = 120_000) => realProcessIt(name, async () => {
     try { await body(); } finally { for (const open of tasks.splice(0)) await open.close(); }
-  }, 120_000);
+  }, timeoutMs);
 
   async function task(options: { provider?: "pi_rpc" | "codex"; lifecycle?: "per_turn" | "warm"; firstRun?: false } = {}) {
     const provider = options.provider ?? "pi_rpc", lifecycle = options.lifecycle ?? "per_turn";
@@ -294,6 +298,12 @@ child.on('exit', code => process.exit(code ?? 0));
         await server.registerActiveRunSilenceWork(coordinator, () => true).ready;
         await server.registerIssueStateRecoveryWork(coordinator, () => true).ready;
         await server.registerDeferredReceiptWork(coordinator, () => true).ready;
+        // The server's execution control (index.ts), in its order. These sweeps settle and continue the holds of ended runs.
+        await reconcileAbandonedExecutionControl(db);
+        await deliverExecutionStatuses(db);
+        await settleUnrecoverableExecutions(db);
+        await reconcileSafeNativeReplacements(db, new Date(), { verifyStoppedSession: run => verifyStoppedNativeSessionForAutomaticReplacement(db, run) });
+        await deliverReconciledExecutions(db, server.wakeup);
       } finally {
         await coordinator.stop();
         for (const [key, value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
@@ -669,6 +679,10 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await activeHolds(t)).toEqual([]);
   });
 
+  /** The provider's processes: everything that this Runner started, and what those started. */
+  const processesBelow = (pid: number): number[] => spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout.trim().split("\n")
+    .filter(Boolean).map(Number).flatMap(child => [child, ...processesBelow(child)]);
+
   /** A turn that takes the interrupt and never ends: its run is cancelled, and the task gets a hold. */
   async function heldTask(t: Task, options: { waiting?: string } = {}) {
     const run = await t.openTurn(t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
@@ -977,6 +991,7 @@ child.on('exit', code => process.exit(code ?? 0));
     await t.quiet(run, 2);
     // The Runner's process hangs: it answers nothing, its own shutdown included.
     const runner = Number(execFileSync("pgrep", ["-f", `connect/${run}`], { encoding: "utf8" }).trim().split("\n")[0]);
+    const provider = processesBelow(runner);
     process.kill(runner, "SIGSTOP");
     try {
       await t.workers();
@@ -988,7 +1003,39 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(hold!.nextAction).not.toContain("continue");
       expect(await t.runs()).toHaveLength(2);
     } finally { try { process.kill(runner, "SIGCONT"); } catch { /* it is gone */ } }
-  });
+    // The hold stays until a person writes, and their message waits while anything of the old provider still lives. Then it
+    // is answered, in a new conversation, as the hold says.
+    await Promise.all(t.working);
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_stop_unsettled" }]);
+    for (const pid of provider) if (processAlive(pid)) process.kill(pid, "SIGKILL");
+    await waitForCondition("the old provider is gone", async () => !provider.some(processAlive));
+    const next = await t.openTurn(t.avery, "Please go on.");
+    expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
+    expect(await activeHolds(t)).toEqual([]);
+  }, 240_000);
+
+  scenario("a provider that is frozen together with its driver is ended, and one message goes on in the same conversation", async () => {
+    const t = await task();
+    const run = await t.openTurn();
+    const frozen = processesBelow(Number(execFileSync("pgrep", ["-f", `connect/${run}`], { encoding: "utf8" }).trim().split("\n")[0]));
+    expect(frozen.length).toBeGreaterThan(1);
+    for (const pid of frozen) process.kill(pid, "SIGSTOP");
+    await t.quiet(run, 31);
+    await t.workers();
+    expect(await t.read(run)).toMatchObject({ status: "running", resultJson: { stallTurnStop: { interrupt: { state: "unconfirmed" } } } });
+    await t.quiet(run, 2);
+    await t.workers();
+    await Promise.all(t.working);
+    // Nothing of it can write any more, so the saved point is good.
+    expect(frozen.filter(processAlive)).toEqual([]);
+    expect(await t.read(run)).toMatchObject({ status: "cancelled", errorCode: "run_stalled", resultJson: { stallTurnStop: { settlement: { settled: true } } } });
+    for (let i = 0; i < 2; i++) { await t.workers(); await t.drain(); }
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_conversation_kept", nextAction: expect.stringContaining("A message from Avery continues it.") }]);
+    expect(await t.runs()).toHaveLength(2);
+    await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
+    // The Runner waits 30 seconds for a frozen provider's answer, once for each of the two interrupts.
+  }, 240_000);
 
   scenario("a message from someone else that was steered into the stalled turn does not make the conversation theirs", async () => {
     const t = await task();
