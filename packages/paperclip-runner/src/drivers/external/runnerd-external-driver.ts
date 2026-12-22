@@ -24,6 +24,7 @@ export interface RunnerdExternalDriverOptions {
   runnerArtifact?: { version: string; digest: string };
   runnerReconnectGraceMs?: number;
   recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
+  persistToolResultBody?: CapabilityRunnerdCodexTransportOptions["persistToolResultBody"];
   runnerStateDirectory?: string;
   runnerProcessLauncher?: CapabilityRunnerdCodexTransportOptions["runnerProcessLauncher"];
   /** Reads the checkpoint from the execution target. Missing state cannot authorize replay. */
@@ -177,6 +178,15 @@ class RunnerdExternalSession implements HarnessSession {
     const binary = o.runnerBinary ?? defaultCapabilityRunnerdBinary();
     const artifact = o.runnerArtifact ?? readRunnerdArtifactBinding(binary);
     const handleSemanticInput: NonNullable<DurablePrpControlPlaneOptions["onSemanticToolInput"]> = async call => {
+      const acknowledge = async (result: unknown, isError: boolean) => {
+        if (!o.persistToolResultBody) return { result, isError };
+        const resultStoreAcknowledgement = await o.persistToolResultBody({
+          callId: call.callId, operationId: call.operationId, result, isError,
+        }).catch(() => undefined);
+        return resultStoreAcknowledgement
+          ? { result, isError, resultStoreAcknowledgement }
+          : { result, isError };
+      };
       if (call.operationId === "paperclip_finish" || call.operationId === "paperclip_block") {
         let completionInput: unknown;
         try {
@@ -186,20 +196,20 @@ class RunnerdExternalSession implements HarnessSession {
               threadId: o.identity.normalizedSessionId, turnId: o.identity.turnId, arguments: {},
             }) : undefined);
         } catch (error) {
-          return { result: { error: error instanceof Error ? error.message : "Completion rejected" }, isError: true };
+          return acknowledge({ error: error instanceof Error ? error.message : "Completion rejected" }, true);
         }
         const result = validatePrpStructuredRunResult(completionInput);
         if (!result.ok || (call.operationId === "paperclip_block") !== (result.ok && result.result.reportedWorkDisposition === "blocked")) {
-          return { result: { error: "Invalid completion report. Use the admitted completion contract and the correct completion tool." }, isError: true };
+          return acknowledge({ error: "Invalid completion report. Use the admitted completion contract and the correct completion tool." }, true);
         }
-        try { return { result: { accepted: true, completionReport: result.result, feedback: await o.completionFeedback?.(result.result) ?? "Completion accepted; finish the external turn." } }; }
-        catch (error) { return { result: { error: error instanceof Error ? error.message : "Completion rejected" }, isError: true }; }
+        try { return await acknowledge({ accepted: true, completionReport: result.result, feedback: await o.completionFeedback?.(result.result) ?? "Completion accepted; finish the external turn." }, false); }
+        catch (error) { return acknowledge({ error: error instanceof Error ? error.message : "Completion rejected" }, true); }
       }
       if (!o.dynamicToolHandler) throw new Error("dot_semantic_authority_unavailable");
       const result = await o.dynamicToolHandler({ tool: call.operationId, callId: call.callId,
         threadId: o.identity.normalizedSessionId, turnId: o.identity.turnId, arguments: call.input });
       const outcome = result && typeof result === "object" ? (result as Record<string, unknown>).outcome : undefined;
-      return { result, isError: typeof outcome === "string" && !["completed", "succeeded", "success"].includes(outcome) };
+      return acknowledge(result, typeof outcome === "string" && !["completed", "succeeded", "success"].includes(outcome));
     };
     const core = this.#core = new DurablePrpControlPlane({
       identity: o.identity, stateDirectory: resolve(o.stateDirectory, "control-plane"),
@@ -218,9 +228,18 @@ class RunnerdExternalSession implements HarnessSession {
         this.#wake();
       },
       onSemanticToolInput: handleSemanticInput,
-      recoverSemanticToolInput: async call =>
-        call.operationId === "paperclip_finish" || call.operationId === "paperclip_block"
-          ? handleSemanticInput(call) : o.recoverSemanticToolInput?.(call) ?? null,
+      recoverSemanticToolInput: async call => {
+        if (call.operationId === "paperclip_finish" || call.operationId === "paperclip_block") {
+          return handleSemanticInput(call);
+        }
+        const outcome = await o.recoverSemanticToolInput?.(call) ?? null;
+        if (!outcome) return null;
+        const resultStoreAcknowledgement = await o.persistToolResultBody?.({
+          callId: call.callId, operationId: call.operationId,
+          result: outcome.result, isError: outcome.isError === true,
+        }).catch(() => undefined);
+        return resultStoreAcknowledgement ? { ...outcome, resultStoreAcknowledgement } : outcome;
+      },
     });
     // Rehydrate the projection from the authenticated transport journal. Broker
     // persistence happens before ACK, so these events have durable projections.

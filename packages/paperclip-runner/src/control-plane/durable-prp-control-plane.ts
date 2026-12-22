@@ -373,6 +373,13 @@ export class SemanticToolHandedOffError extends Error {
   }
 }
 
+/** Server custody acknowledgement for a tool result body the runner stores out of line. */
+export interface SemanticToolResultStoreAcknowledgement {
+  readonly sha256: string;
+  readonly bytes: number;
+  readonly artifactId?: string;
+}
+
 export interface DurablePrpControlPlaneOptions {
   stateDirectory: string;
   identity: DurableRecoveryIdentity;
@@ -398,7 +405,11 @@ export interface DurablePrpControlPlaneOptions {
       readonly turnId: string;
       readonly itemId: string;
     };
-  }) => Promise<{ readonly result: unknown; readonly isError?: boolean }>;
+  }) => Promise<{
+    readonly result: unknown;
+    readonly isError?: boolean;
+    readonly resultStoreAcknowledgement?: SemanticToolResultStoreAcknowledgement;
+  }>;
   /** Persist the canonical event before the runner receives its cumulative ACK. */
   onCommittedEvent?: (event: PrpEvent) => Promise<void>;
   /**
@@ -410,7 +421,11 @@ export interface DurablePrpControlPlaneOptions {
   recoverSemanticToolInput?: (
     input: Parameters<NonNullable<DurablePrpControlPlaneOptions["onSemanticToolInput"]>>[0]
       & { readonly admission: SemanticInputAdmission },
-  ) => Promise<{ readonly result: unknown; readonly isError?: boolean } | null>;
+  ) => Promise<{
+    readonly result: unknown;
+    readonly isError?: boolean;
+    readonly resultStoreAcknowledgement?: SemanticToolResultStoreAcknowledgement;
+  } | null>;
   /** End the owning run when a tool result exhausts the command-count bound. */
   onCommandJournalFull?: (error: Error) => void;
   /** Stop this exact owner after a proven, authenticated permanent integrity fault. */
@@ -4236,7 +4251,8 @@ export class DurablePrpControlPlane {
         if (!outcome || this.#getCommand(commandId)) continue;
         const { input: _callbackInput, ...metadata } = call;
         this.#queueSemanticToolResult({ ...metadata, inputDigest },
-          outcome.result, outcome.isError === true, commandId);
+          outcome.result, outcome.isError === true, commandId,
+          outcome.resultStoreAcknowledgement);
         await this.flushCheckpoint();
       } finally {
         this.#pendingSemanticCalls.delete(commandId);
@@ -4247,9 +4263,20 @@ export class DurablePrpControlPlane {
   /** A result too large for one PRP command still settles its call, as a
    * bounded error, so the provider's waiter is answered now instead of by its
    * own transport timer (#24335). The full result is never sent or retried. */
-  #queueSemanticToolResult(metadata: Record<string, unknown>, result: unknown, isError: boolean, commandId: string): void {
+  #queueSemanticToolResult(
+    metadata: Record<string, unknown>,
+    result: unknown,
+    isError: boolean,
+    commandId: string,
+    resultStoreAcknowledgement?: SemanticToolResultStoreAcknowledgement,
+  ): void {
     try {
-      this.queueCommand("semantic_tool.result", { ...metadata, result, isError }, commandId, true);
+      this.queueCommand("semantic_tool.result", {
+        ...metadata,
+        result,
+        isError,
+        ...(resultStoreAcknowledgement ? { resultStoreAcknowledgement } : {}),
+      }, commandId, true);
     } catch (error) {
       if (!(error instanceof CommandJournalLimitError) || error.code !== "command_payload_too_large") throw error;
       this.queueCommand("semantic_tool.result", { ...metadata, isError: true, result: { error: {
@@ -6747,14 +6774,24 @@ export class DurablePrpControlPlane {
             this.disconnectActiveRunner();
           }
         };
-        const queueResult = (result: unknown, isError: boolean): void => {
+        const queueResult = (
+          result: unknown,
+          isError: boolean,
+          resultStoreAcknowledgement?: SemanticToolResultStoreAcknowledgement,
+        ): void => {
           if (this.#semanticCallbacksRetired) return;
           try {
             // Retain the full input once in its canonical event. Copying a
             // large write into its result command can exceed the wire bound
             // after the write has already committed. Bind it by exact digest.
             const { input: _input, ...metadata } = call;
-            this.#queueSemanticToolResult({ ...metadata, inputDigest: liveInputDigest! }, result, isError, commandId);
+            this.#queueSemanticToolResult(
+              { ...metadata, inputDigest: liveInputDigest! },
+              result,
+              isError,
+              commandId,
+              resultStoreAcknowledgement,
+            );
             // Its journaled result settles it; recovery never asks again.
             this.#liveDispatchedSemanticCalls.delete(commandId);
           } catch (error) {
@@ -6769,7 +6806,7 @@ export class DurablePrpControlPlane {
         dispatched = true;
         void outcome
           .then((outcome) =>
-            queueResult(outcome.result, outcome.isError === true),
+            queueResult(outcome.result, outcome.isError === true, outcome.resultStoreAcknowledgement),
           )
           .catch((error: unknown) => {
             if (error instanceof SemanticToolHandedOffError) return;

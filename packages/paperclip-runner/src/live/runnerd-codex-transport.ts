@@ -106,6 +106,7 @@ import {
   type RunnerProcessHandle,
   type RunnerProcessConnection,
   type DurablePrpControlPlaneOptions,
+  type SemanticToolResultStoreAcknowledgement,
   runAttachToolCatalogFits,
   runAttachToolCatalogBytes,
   initialCatalogRejections,
@@ -2079,6 +2080,17 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   onAccountingEvent?: (event: PrpEvent) => Promise<void>;
   onRecoveryAccountingEvent?: (event: PrpEvent, sourceIdentity: DurableRecoveryIdentity) => Promise<void>;
   recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
+  /**
+   * Save the exact result body the runner keeps out of line on the server.
+   * The returned digest is acknowledged on semantic_tool.result so the runner
+   * may prune its own copy only after matching those bytes.
+   */
+  persistToolResultBody?: (input: {
+    readonly callId: string;
+    readonly operationId: string;
+    readonly result: unknown;
+    readonly isError: boolean;
+  }) => Promise<SemanticToolResultStoreAcknowledgement | undefined>;
   cursorCloud?: import("../contracts/cursor-cloud.js").NativeCursorCloudConfig;
   cursorCloudProxyPath?: string;
   cursorCloudProxySha256?: string;
@@ -8895,7 +8907,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return this.#startupComplete && this.#handlerInstalled ? this.#handleSemanticCallInOrder(call) : null;
     }
     const outcome = await this.options.recoverSemanticToolInput?.(call);
-    return outcome ? this.#bindSemanticToolOutcome(call, outcome) : null;
+    return outcome ? await this.#bindSemanticToolOutcome(call, outcome) : null;
   }
 
   async #dispatchSemanticToolInput(call: Parameters<NonNullable<DurablePrpControlPlaneOptions["onSemanticToolInput"]>>[0]) {
@@ -9040,7 +9052,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.options.provider === "acpx" &&
         (call.operationId === "paperclip_finish" || call.operationId === "paperclip_block"),
     );
-    return this.#bindSemanticToolOutcome(call, outcome);
+    return await this.#bindSemanticToolOutcome(call, outcome);
   }
 
   #providerStartedTurns() {
@@ -9073,14 +9085,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#queue.push({ method: "turn/started", params: rehydrateRunnerdTurnNotification(start.payload, this.#threadId, start.turnId, "turn/started") });
   }
 
-  #bindSemanticToolOutcome(call: { operationId: string; callId: string }, outcome: { result: unknown; isError?: boolean }) {
+  async #bindSemanticToolOutcome(call: { operationId: string; callId: string }, outcome: { result: unknown; isError?: boolean }) {
+    let bound: { result: unknown; isError?: boolean } = outcome;
     if (call.operationId === "call_api") {
       const result = record(outcome.result);
       if (
         result.operationId !== call.operationId ||
         result.callId !== call.callId
       ) {
-        return {
+        bound = {
           ...outcome,
           result: {
             ok: !outcome.isError,
@@ -9093,7 +9106,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         };
       }
     }
-    return outcome;
+    if (!this.options.persistToolResultBody) return bound;
+    let acknowledgement: SemanticToolResultStoreAcknowledgement | undefined;
+    try {
+      acknowledgement = await this.options.persistToolResultBody({
+        callId: call.callId,
+        operationId: call.operationId,
+        result: bound.result,
+        isError: bound.isError === true,
+      });
+    } catch {
+      acknowledgement = undefined;
+    }
+    return acknowledgement ? { ...bound, resultStoreAcknowledgement: acknowledgement } : bound;
   }
 
   async #startTurn(

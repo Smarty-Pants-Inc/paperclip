@@ -3754,6 +3754,11 @@ export class SessionAuthorityEpoch {
       ? await this.toolTrace.execute({ ...call, operation: this.#authority.telemetryOperation?.(call.tool) }, execute)
       : await execute());
   }
+
+  async persistToolResultBody(result: unknown) {
+    this.#assertCurrent();
+    return this.#authority.persistToolResultBody(result);
+  }
 }
 
 const sessionToolAuthorityEpochs = new Map<string, SessionAuthorityEpoch>();
@@ -24439,6 +24444,10 @@ async function createRunnerdBackendWithinSessionClaim(
               remoteWarmRecoveryIdentity: input.remoteWarmRecovery?.identity,
             })
           : undefined,
+        persistToolResultBody: async ({ result }) => {
+          const current = sessionToolAuthorityEpochs.get(sessionScopeId);
+          return current?.persistToolResultBody(result);
+        },
         ...(provider.kind === "codex" ? { disableCodexWebSearch: "webSearch" in provider && provider.webSearch === "disabled" } : {}),
         ...(provider.kind === "acpx" ? { acpxAgent: provider.agent,
           acpxCandidateProfile: provider.agent === "pi" ? undefined : resolveAcpxQualification(provider, process.env),
@@ -24515,6 +24524,10 @@ async function createRunnerdBackendWithinSessionClaim(
         runnerReconnectGraceMs: remoteDot ? REMOTE_RUNNER_RECONNECT_GRACE_MS : undefined,
         recoverSemanticToolInput: (call: { operationId: string; callId: string; input: unknown; admission: SemanticInputAdmission }) =>
           authorityEpoch.recover({ tool: call.operationId, callId: call.callId, arguments: call.input }, call.admission),
+        persistToolResultBody: async ({ result }: { result: unknown }) => {
+          const current = sessionToolAuthorityEpochs.get(sessionScopeId);
+          return current?.persistToolResultBody(result);
+        },
         ...(remoteDot ?? {}),
         identity: { runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
           runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
@@ -27292,6 +27305,10 @@ async function createRunnerdBackendWithinSessionClaim(
           authorityEpoch,
           remoteWarmRecoveryIdentity: input.remoteWarmRecovery?.identity,
         }),
+        persistToolResultBody: async ({ result }) => {
+          const current = sessionToolAuthorityEpochs.get(sessionScopeId);
+          return current?.persistToolResultBody(result);
+        },
         codexCommand: remoteCodexBinary ?? undefined,
         sourceCodexHome: remoteTarget
           ? resolveSourceCodexHome(runnerEnvironment ?? buildNativeProviderEnvironment({}))

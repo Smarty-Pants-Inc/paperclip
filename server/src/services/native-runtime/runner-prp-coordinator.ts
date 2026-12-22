@@ -24,6 +24,7 @@ import {
   registerNativeQuestionCommandTarget,
 } from "./native-question-bridge.js";
 import { PaperclipRunnerSemanticAuthority } from "./runner-semantic-authority.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -232,6 +233,12 @@ export function runnerPrpCoordinator(
         runId: input.runId,
         agentId: input.agentId,
       });
+      const resultBodyStorage = new PaperclipRunnerToolAuthority(db, {
+        companyId: input.companyId,
+        issueId: input.issueId,
+        runId: input.runId,
+        agentId: input.agentId,
+      });
       const semanticTools = await semanticAuthority.listAlwaysAvailableTools();
       const storeBinding = {
         companyId: input.companyId,
@@ -300,7 +307,13 @@ export function runnerPrpCoordinator(
             correlation: call.correlation,
             input: call.input,
           });
-          return { result, isError: !result.ok };
+          const isError = !result.ok;
+          const resultStoreAcknowledgement = await resultBodyStorage
+            .persistToolResultBody(result)
+            .catch(() => undefined);
+          return resultStoreAcknowledgement
+            ? { result, isError, resultStoreAcknowledgement }
+            : { result, isError };
         },
       });
 
