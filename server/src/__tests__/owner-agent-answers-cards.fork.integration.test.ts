@@ -2149,6 +2149,22 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(await answersNow(w, sp.http)).toEqual(GOAL);
   }, 60_000);
 
+  it("A33f: another company's goal action on this chat's session does not block P's agent from answering", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const session = await goalSession(w);
+    await session.end();
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const other = await seedCompanyWithBoardAccess(ctx.db, "OB");
+    const [row] = await ctx.db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(
+      eq(agentTaskSessions.companyId, w.companyId), eq(agentTaskSessions.agentId, w.SP), eq(agentTaskSessions.taskKey, w.pChat),
+    ));
+    // The company and session have separate foreign keys, so the database accepts this mismatch.
+    await ctx.db.insert(agentSessionGoalActions).values({ companyId: other.companyId, sessionId: row!.id,
+      requestId: randomUUID(), action: "create", payloadJson: {}, status: "pending" });
+    expect(await answersNow(w, sp.http)).toEqual(ANSWERED);
+  }, 60_000);
+
   it("A33d: a session that never had a goal, or whose goal was done before the turn, leaves P's agent its answers", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);

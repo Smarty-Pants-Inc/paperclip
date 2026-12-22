@@ -177,7 +177,7 @@ export function issueApprovalService(db: Db) {
       const { issue } = await assertIssueAndApprovalSameCompany(issueId, approvalId);
       await writeApprovalChange(db, issue.companyId, tx => changeLinks(tx, issue.companyId, approvalId, () => tx
         .delete(issueApprovals)
-        .where(and(eq(issueApprovals.issueId, issueId), eq(issueApprovals.approvalId, approvalId)))
+        .where(and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issueId), eq(issueApprovals.approvalId, approvalId)))
         .returning({ issueId: issueApprovals.issueId })), { issueIds: [issueId] });
     },
 

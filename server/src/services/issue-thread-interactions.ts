@@ -2521,6 +2521,7 @@ async function expireStaleRequestConfirmationTarget(
       })
       .where(
         and(
+          eq(issueThreadInteractions.companyId, args.row.companyId),
           eq(issueThreadInteractions.id, args.row.id),
           eq(issueThreadInteractions.status, "pending"),
         ),
@@ -3262,6 +3263,7 @@ export function issueThreadInteractionService(
         })
         .where(
           and(
+            eq(issueThreadInteractions.companyId, lockedCurrent.companyId),
             eq(issueThreadInteractions.id, lockedCurrent.id),
             eq(issueThreadInteractions.status, "pending"),
           ),
@@ -3631,6 +3633,7 @@ export function issueThreadInteractionService(
         })
         .where(
           and(
+            eq(issueThreadInteractions.companyId, lockedCurrent.companyId),
             eq(issueThreadInteractions.id, lockedCurrent.id),
             eq(issueThreadInteractions.status, "pending"),
           ),
@@ -6399,6 +6402,7 @@ export function issueThreadInteractionService(
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -6678,6 +6682,7 @@ export function issueThreadInteractionService(
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -6805,6 +6810,7 @@ export function issueThreadInteractionService(
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -6910,6 +6916,7 @@ export function issueThreadInteractionService(
         })
         .where(
           and(
+            eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.id, interactionId),
             eq(issueThreadInteractions.status, "pending"),
           ),
@@ -7005,6 +7012,7 @@ export function issueThreadInteractionService(
             })
             .where(
               and(
+                eq(issueThreadInteractions.companyId, row.companyId),
                 eq(issueThreadInteractions.id, row.id),
                 eq(issueThreadInteractions.status, "pending"),
               ),
@@ -7334,6 +7342,7 @@ export function issueThreadInteractionService(
             })
             .where(
               and(
+                eq(issueThreadInteractions.companyId, row.companyId),
                 eq(issueThreadInteractions.id, row.id),
                 eq(issueThreadInteractions.status, "pending"),
               ),
@@ -7481,6 +7490,7 @@ export function issueThreadInteractionService(
               })
               .where(
                 and(
+                  eq(issueThreadInteractions.companyId, row.companyId),
                   eq(issueThreadInteractions.id, row.id),
                   eq(issueThreadInteractions.status, "pending"),
                 ),
@@ -7614,6 +7624,7 @@ export function issueThreadInteractionService(
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -7745,6 +7756,7 @@ export function issueThreadInteractionService(
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -7945,6 +7957,7 @@ export function issueThreadInteractionService(
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),
@@ -8027,6 +8040,7 @@ export function issueThreadInteractionService(
           })
           .where(
             and(
+              eq(issueThreadInteractions.companyId, issue.companyId),
               eq(issueThreadInteractions.id, interactionId),
               eq(issueThreadInteractions.status, "pending"),
             ),

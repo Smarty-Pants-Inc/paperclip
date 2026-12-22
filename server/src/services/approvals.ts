@@ -105,7 +105,7 @@ export function approvalRecords(db: Db) {
           decidedAt: now,
           updatedAt: now,
         })
-        .where(and(eq(approvals.id, id), inArray(approvals.status, resolvableStatuses)))
+        .where(and(eq(approvals.companyId, existing.companyId), eq(approvals.id, id), inArray(approvals.status, resolvableStatuses)))
         .returning()
         .then((rows) => rows[0] ?? null);
       }, { approvalId: id });
@@ -166,7 +166,7 @@ export function approvalRecords(db: Db) {
           decidedAt: now,
           updatedAt: now,
         })
-        .where(eq(approvals.id, id))
+        .where(and(eq(approvals.companyId, existing.companyId), eq(approvals.id, id)))
         .returning()
         .then((rows) => rows[0]), { approvalId: id });
       if (existing.payload?.kind === "record_requirement_review") {
@@ -195,7 +195,7 @@ export function approvalRecords(db: Db) {
             decidedAt: null, updatedAt: new Date(),
             // Another task named in the payload ends the record of whose approval it is, also when it is changed back later.
             ...(namesSameTasks(locked.payload, prepared) ? {} : NO_OWNER_RECORD) })
-          .where(and(eq(approvals.id, id), eq(approvals.status, "revision_requested")))
+          .where(and(eq(approvals.companyId, locked.companyId), eq(approvals.id, id), eq(approvals.status, "revision_requested")))
           .returning().then(rows => rows[0]), { approvalId: id });
       });
     },
@@ -309,7 +309,7 @@ export function approvalService(db: Db) {
         userId,
       });
     }
-    const resolved = await resolveApproval(id, status, userId, note);
+    const resolved = await resolveApproval(id, status, userId, note, db, undefined, undefined, approval.companyId);
     if (resolved.applied && approval.payload?.kind === "record_requirement_review") {
       await syncRecordReviewFromBoardApproval({
         db,

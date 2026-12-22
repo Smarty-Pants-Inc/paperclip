@@ -118,7 +118,11 @@ async function sessionHadGoal(
   const [session] = await db
     .select({ id: agentTaskSessions.id, goal: agentTaskSessions.goalJson, createdAt: agentTaskSessions.createdAt })
     .from(agentTaskSessions)
-    .innerJoin(agents, and(eq(agents.id, agentTaskSessions.agentId), eq(agents.adapterType, agentTaskSessions.adapterType)))
+    .innerJoin(agents, and(
+      eq(agents.id, agentTaskSessions.agentId),
+      eq(agents.companyId, agentTaskSessions.companyId),
+      eq(agents.adapterType, agentTaskSessions.adapterType),
+    ))
     .where(and(
       eq(agentTaskSessions.companyId, run.companyId),
       eq(agentTaskSessions.agentId, run.agentId),
@@ -131,6 +135,7 @@ async function sessionHadGoal(
       .select({ id: agentSessionGoalActions.id })
       .from(agentSessionGoalActions)
       .where(and(
+        eq(agentSessionGoalActions.companyId, run.companyId),
         eq(agentSessionGoalActions.sessionId, session.id),
         or(
           notInArray(agentSessionGoalActions.status, ["completed", "failed"]),
