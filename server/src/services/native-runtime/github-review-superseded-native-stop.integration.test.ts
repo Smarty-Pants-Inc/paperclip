@@ -263,12 +263,12 @@ for await (const line of createInterface({input:process.stdin})) {
 
   /** Fork: a release no longer blocks the task of a superseded review. These cases are about tasks that an earlier release
    * left Blocked, so put the task back in that state: Blocked by the stopped run, with that run's hold open. */
-  async function blockedByEarlierRelease(f: Awaited<ReturnType<typeof runningReviewWithNewerHead>>) {
+  async function blockedByEarlierRelease(f: Awaited<ReturnType<typeof runningReviewWithNewerHead>>, runId = f.run.id) {
     const blocked = await issueService(db).update(f.issueId, { status: "blocked" });
     const reopened = await db.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null, resolutionNote: null,
-      evidence: { runId: f.run.id, originalFailureCode: "github_review_superseded",
-        nativeFailureBlock: { runId: f.run.id, statusVersion: blocked!.statusVersion } } })
-      .where(eq(issueRecoveryActions.fingerprint, `native-continuation:${f.run.id}`)).returning({ id: issueRecoveryActions.id });
+      evidence: { runId, originalFailureCode: "github_review_superseded",
+        nativeFailureBlock: { runId, statusVersion: blocked!.statusVersion } } })
+      .where(eq(issueRecoveryActions.fingerprint, `native-continuation:${runId}`)).returning({ id: issueRecoveryActions.id });
     expect(reopened).toHaveLength(1);
   }
 
@@ -348,6 +348,7 @@ for await (const line of createInterface({input:process.stdin})) {
     await expect(review.execute({ ...f.session, runId: statusRun.id }, "read_pull_request", { section: "metadata" }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
     await heartbeat.drainActiveRunExecutions();
+    await blockedByEarlierRelease(f, statusRun.id);
     // Without a saved GitHub receipt, the comment keeps a person's rule.
     const refusals: string[] = [];
     const admit = (queued: boolean) => db.transaction(async tx => {
