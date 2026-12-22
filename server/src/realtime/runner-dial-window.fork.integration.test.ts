@@ -23,8 +23,9 @@ const debugDir = resolve(import.meta.dirname, "../../../packages/paperclip-runne
 const runnerBinary = join(debugDir, "paperclip-runnerd"), fakeCodex = join(debugDir, "fake-codex-app-server");
 const SHUT_OUT_MS = 65_000;
 
-type Edge = "rate_limited" | "retry_after" | "retry_late" | "retry_soon" | "retry_too_late" | "held" | "starting";
-const RETRY_AFTER_S: Partial<Record<Edge, number>> = { retry_after: 7, retry_soon: 2, retry_late: 13, retry_too_late: 600 };
+type Edge = "rate_limited" | "retry_after" | "retry_late" | "retry_soon" | "retry_too_late" | "retry_far" | "retry_date" | "held" | "dripping" | "starting";
+const RETRY_AFTER_S: Partial<Record<Edge, number>> = { retry_after: 7, retry_soon: 2, retry_late: 13, retry_too_late: 600, retry_far: 100_000 };
+const retryAfter = (edge: Edge) => edge === "retry_date" ? new Date(Date.now() + 118_000).toUTCString() : RETRY_AFTER_S[edge];
 type Dial = { at: number; outcome: "refused" | "held" | "forwarded" | "not_listening" };
 
 describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dial through a provider shut-out", () => {
@@ -68,10 +69,18 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
       openedAt ??= at + shutOutMs;
       socket.on("error", () => undefined);
       if (at < openedAt) {
-        dials.push({ at, outcome: edge === "held" ? "held" : "refused" });
-        if (edge === "held") return;
+        const held = edge === "held" || edge === "dripping";
+        dials.push({ at, outcome: held ? "held" : "refused" });
+        if (edge === "dripping") {
+          // Half an upgrade answer, one byte a second.
+          let sent = 0;
+          const answer = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
+          const drip = setInterval(() => { if (sent < answer.length) socket.write(answer[sent++]!); }, 1_000);
+          socket.once("close", () => clearInterval(drip));
+        }
+        if (held) return;
         const status = edge === "starting" ? "502 Bad Gateway" : "429 Too Many Requests";
-        socket.end(`HTTP/1.1 ${status}\r\n${RETRY_AFTER_S[edge] ? `Retry-After: ${RETRY_AFTER_S[edge]}\r\n` : ""}Connection: close\r\nContent-Length: 0\r\n\r\n`);
+        socket.end(`HTTP/1.1 ${status}\r\n${retryAfter(edge) ? `Retry-After: ${retryAfter(edge)}\r\n` : ""}Connection: close\r\nContent-Length: 0\r\n\r\n`);
         return;
       }
       let connected = false;
@@ -250,8 +259,9 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     expect(o).toMatchObject({ launches: 1, dialsAfterStop: 0, runnerAlive: false });
   }, 60_000);
 
-  it("ends the start at once, with no early dial, when the Retry-After outlasts the wait", async () => {
-    const o = await start("retry_too_late", 5_000, { startupDeadlineMs: 16_000 });
+  it.each([["600 s", "retry_too_late"], ["100,000 s", "retry_far"], ["a date 118 s ahead", "retry_date"]] as const)(
+    "ends the start at once, with no early dial, when the Retry-After outlasts the wait (%s)", async (_name, edge) => {
+    const o = await start(edge, 5_000, { startupDeadlineMs: 16_000 });
     expect(o.thread).toBeNull();
     expect(o.error).toContain("runner_ingress_unavailable");
     expect(o.dials.map(dial => dial.outcome)).toEqual(["refused"]);
@@ -259,14 +269,14 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     expect(o.elapsedMs).toBeLessThan(5_000);
   }, 60_000);
 
-  it("cuts a held handshake off at the start's own deadline", async () => {
-    const o = await start("held", SHUT_OUT_MS, { startupDeadlineMs: 16_000 });
+  it.each(["held", "dripping"] as const)("cuts a handshake off at the start's own deadline (%s)", async edge => {
+    const o = await start(edge, SHUT_OUT_MS, { startupDeadlineMs: 16_000 });
     expect(o.thread).toBeNull();
     expect(o.error).toContain("runner_ingress_unavailable");
     expect(o.elapsedMs).toBeGreaterThanOrEqual(15_900);
     expect(o.elapsedMs).toBeLessThan(18_000);
     expect(o.refusals.at(-1)).toMatchObject({ httpStatus: null, redialInMs: null });
-  }, 60_000);
+  }, 120_000);
 
   it("obeys a Retry-After that ends inside the wait's last part", async () => {
     // Asked for 13 s of a 16 s wait, whose last dial would otherwise start at 12 s, still inside the shut-out.
