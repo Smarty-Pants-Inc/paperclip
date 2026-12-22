@@ -13,12 +13,12 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, agents, approvals, authUsers,
-  companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issueComments, issues, primaryAgentLinkActs,
+  activityLog, agentApiKeys, agentRuntimeState, agentSessionGoalActions, agentTaskSessions, agentWakeupRequests, agents, approvals, authUsers,
+  companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, instanceUserRoles, issueComments, issues, primaryAgentLinkActs,
   primaryAgentLinks, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -313,7 +313,7 @@ const support = await getEmbeddedPostgresTestSupport();
     if (existing) return existing.id;
     const [row] = await s.db.insert(agentWakeupRequests).values({ companyId: input.companyId, agentId: input.agentId,
       source: input.source ?? "on_demand", triggerDetail: "manual", reason: input.reason ?? "issue_commented",
-      payload: { issueId: input.issueId, commentId: input.commentId }, status: "queued", idempotencyKey: key,
+      payload: { issueId: input.issueId, commentId: input.commentId, _paperclipWakeContext: { source: "issue.comment" } }, status: "queued", idempotencyKey: key,
       requestedByActorType: input.byType ?? "user", requestedByActorId: input.byId }).returning();
     return row!.id;
   }
@@ -1588,7 +1588,7 @@ const support = await getEmbeddedPostgresTestSupport();
         arguments: { model, expectedConfigurationRevision: configurationRevision } }) };
     };
     return {
-      userA, agentA, linkB, change,
+      userA, agentA, linkA, linkB, change,
       message: (write?: (issueId: string) => Promise<string>) => personMessageRun(a, w.oa, agentA, userA, write),
       saved: async () => (await configuration(b, w.adminB, target)).adapterConfig.model,
       onB: async (verb: "admin-stop" | "admin-restart") => {
@@ -1962,6 +1962,57 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(shapeOf(await lost.send(await joins(both, await own(both.issueId))))).toEqual(["settled", 200, null]);
   }, 240_000);
 
+  it("counts a message only as its chat delivered it, not when a caller wakes the agent with an old one", async () => {
+    const zoe = await linkedPerson("Zoe");
+    const lost = await lostAct(zoe, "zoe-lost");
+    const next = await zoe.change("zoe-new");
+    const before = await zoe.saved();
+    const old = await zoe.message();
+    // The control: as the chat delivered it, the message starts a run that acts.
+    expect(shapeOf(await act(a, old, zoe.linkA, { operation: "agent.model.read", idempotencyKey: "zoe-read" }))).toEqual(["settled", 200, null]);
+    const kept = (await inboundActs(zoe.linkB)).map((row) => row.actId);
+    const key = await boardKeyOf(zoe.userA);
+    /** The person's key wakes the agent and names the old message as the chat's delivery would. Returns the request the server saved. */
+    const wake = async (route: string, more: Record<string, unknown> = {}) => {
+      const since = new Date();
+      const res = await request(a.origin).post(`/api/agents/${zoe.agentA}/${route}`).set(key).send({ source: "on_demand", triggerDetail: "manual",
+        reason: "issue_commented", idempotencyKey: `conversation-comment:${old.commentId}`,
+        payload: { issueId: old.issueId, commentId: old.commentId, _paperclipWakeContext: { source: "issue.comment" }, manualUserWake: false }, ...more });
+      const [saved] = await a.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, zoe.agentA),
+        gte(agentWakeupRequests.requestedAt, since))).orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
+      return { status: res.status, saved };
+    };
+    const codes = async (run: Run) => [(await next.send(run)).body.code, (await lost.send(run)).body.code];
+    // A message that waited behind another turn has a reason of its own, and so has the refusal.
+    const reason = (value: string) => a.db.update(agentWakeupRequests).set({ reason: value }).where(eq(agentWakeupRequests.runId, old.runId));
+    await reason("issue_execution_promoted");
+    const waited = await next.send(old);
+    expect([waited.status, waited.body.code]).toEqual([403, "origin_not_person"]);
+    expect(waited.body.error).toContain("had waited behind another one");
+    await reason("issue_commented");
+    // Joined to the person's live turn, as one more request of the run.
+    const joined = await wake("wakeup");
+    expect(joined.saved, `${joined.status}`).toBeDefined();
+    await a.db.update(agentWakeupRequests).set({ status: "claimed", reason: "issue_commented", runId: old.runId }).where(eq(agentWakeupRequests.id, joined.saved!.id));
+    expect(await codes(old)).toEqual(["origin_mixed", "origin_mixed"]);
+    // As the start of a run: from both wake routes, and as a retry of the old run, which may name no message.
+    const started: Record<string, unknown> = {};
+    for (const [name, route, more] of [["retry", "wakeup", { failedRunId: old.runId, reason: "retry_failed_run", payload: undefined, idempotencyKey: undefined }],
+      ["wakeup", "wakeup", {}], ["invoke", "heartbeat/invoke", {}]] as const) {
+      await a.db.update(heartbeatRuns).set({ status: name === "retry" ? "failed" : "succeeded", finishedAt: new Date() })
+        .where(and(eq(heartbeatRuns.issueId, old.issueId), inArray(heartbeatRuns.status, ["running", "queued"])));
+      await a.db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, old.issueId));
+      const { status, saved } = await wake(route, more);
+      if (!saved) { started[name] = [status, "no request"]; continue; }
+      const run = await startRun(a, { companyId: w.oa, agentId: zoe.agentA, issueId: old.issueId, responsibleUserId: zoe.userA, keyUserId: zoe.userA,
+        receiptId: saved.id, context: { wakeCommentIds: [old.commentId] } });
+      started[name] = await codes(run);
+    }
+    const refused = ["origin_not_person", "origin_not_person"];
+    expect(started).toEqual({ wakeup: refused, invoke: refused, retry: refused });
+    expect([await zoe.saved(), (await inboundActs(zoe.linkB)).map((row) => row.actId)]).toEqual([before, kept]);
+  }, 180_000);
+
   it("refuses an act in a turn into which anything but the person's own signed-in message was steered", async () => {
     const max = await linkedPerson("Max");
     const lost = await lostAct(max, "max-lost");
@@ -1988,6 +2039,86 @@ const support = await getEmbeddedPostgresTestSupport();
     const [first] = await steer(byKey, "rejected");
     const [, again] = await steer(own, "accepted", own);
     expect([shapeOf(first!), again!.body.state]).toEqual([["settled", 200, null], "settled"]);
+  }, 180_000);
+
+  it("refuses an act in a turn in which a question was asked, or whose chat has a goal that was not complete before the run", async () => {
+    const eve = await linkedPerson("Eve");
+    const lost = await lostAct(eve, "eve-lost");
+    const next = await eve.change("eve-new");
+    const run = await eve.message();
+    let step = 0;
+    /** What the run's own events, and the chat's session, hold of requests and goals. */
+    const turn = async (events: Array<[type: string, payload: Record<string, unknown>]>,
+      session?: { status: string | null; action?: { at: Date; status: string } }) => {
+      await a.db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.runId));
+      await a.db.delete(agentSessionGoalActions).where(eq(agentSessionGoalActions.companyId, w.oa));
+      await a.db.delete(agentTaskSessions).where(eq(agentTaskSessions.taskKey, run.issueId));
+      for (const [index, [eventType, payload]] of events.entries()) {
+        await a.db.insert(heartbeatRunEvents).values({ companyId: w.oa, runId: run.runId, agentId: eve.agentA, seq: index + 1, eventType,
+          payload: { prpEvent: { payload } } });
+      }
+      if (session) {
+        const [row] = await a.db.insert(agentTaskSessions).values({ companyId: w.oa, agentId: eve.agentA, adapterType: "process", taskKey: run.issueId,
+          goalJson: session.status ? { objective: "Change its model.", status: session.status } : null, goalStatus: session.status }).returning();
+        if (session.action) {
+          await a.db.insert(agentSessionGoalActions).values({ companyId: w.oa, sessionId: row!.id, requestId: randomUUID(), action: "clear",
+            payloadJson: {}, status: session.action.status, createdAt: session.action.at });
+        }
+      }
+    };
+    const read = () => act(a, run, eve.linkA, { operation: "agent.model.read", idempotencyKey: `eve-read-${step += 1}` });
+    const request = (requestKind?: string): [string, Record<string, unknown>] => ["runtime_request.created", { request: { requestKind } }];
+    const goal = (status?: string, completedAt?: Date, type = "session.goal.snapshot"): [string, Record<string, unknown>] =>
+      [type, { goal: { objective: "Change its model.", status, completedAt } }];
+    const refusedBy = async (words: string) => {
+      const answers = [await next.send(run), await lost.send(run)];
+      return answers.every((res) => res.status === 403 && res.body.code === "origin_mixed") && answers[0]!.body.error.includes(words);
+    };
+    const refused: Record<string, boolean> = {};
+    for (const kind of ["runtime", "user_input", "elicitation", "a kind of later", undefined]) {
+      await turn([request("command_approval"), request(kind), ["runtime_request.resolved", {}]]);
+      refused[`question: ${kind}`] = await refusedBy("A question was asked in this turn");
+    }
+    const before = new Date(Date.now() - 3_600_000);
+    for (const [name, ...state] of [
+      ["goal active", [], { status: "active" }], ["goal paused", [], { status: "paused" }],
+      ["goal action still open", [], { status: "complete", action: { at: before, status: "pending" } }],
+      ["goal action since the run started", [], { status: null, action: { at: new Date(), status: "completed" } }],
+      ["goal active in the turn, complete now", [goal("active")], { status: "complete" }], ["goal of an unknown state", [goal()]],
+      ["goal completed in the turn", [goal("complete", new Date(), "session.goal.updated")], { status: "complete" }],
+      ["goal completed at an unknown time", [goal("complete", undefined, "session.goal.updated")], { status: "complete" }],
+      ["goal cleared in the turn", [["session.goal.cleared", {}]], { status: null }],
+    ] as Array<[string, ...Parameters<typeof turn>]>) {
+      await turn(...state);
+      refused[name] = await refusedBy("This chat's session has a goal");
+    }
+    // The chat had a session, whose row and goal went with a change of the agent's model; a later event made an empty row. Then
+    // the run's own snapshot, which may be of a new session, does not help.
+    const began = (sessionIdBefore: string | null) => a.db.update(heartbeatRuns).set({ sessionIdBefore }).where(eq(heartbeatRuns.id, run.runId));
+    const noGoal: [string, Record<string, unknown>] = ["session.goal.snapshot", { goal: null }];
+    await began("session-1");
+    await turn([noGoal], { status: null });
+    refused["session reset, known to the run"] = await refusedBy("This chat's session was reset since its last turn");
+    await began(null);
+    const [earlier] = await a.db.insert(heartbeatRuns).values({ companyId: w.oa, agentId: eve.agentA, status: "failed", runtimeMode: "native",
+      invocationSource: "on_demand", issueId: run.issueId, createdAt: before, contextSnapshot: { issueId: run.issueId } }).returning();
+    await turn([noGoal]);
+    refused["session reset, after an earlier native run"] = await refusedBy("This chat's session was reset since its last turn");
+    expect(Object.entries(refused).filter(([, value]) => !value)).toEqual([]);
+    expect(await inboundActs(eve.linkB)).toEqual([]);
+    // The first turn after a new session was asked for, and the first turn in a new chat.
+    await a.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: run.issueId, conversationSessionGeneration: 7 } }).where(eq(heartbeatRuns.id, earlier!.id));
+    expect(shapeOf(await read())).toEqual(["settled", 200, null]);
+    await a.db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, earlier!.id));
+    await turn([], { status: null });
+    expect(shapeOf(await read())).toEqual(["settled", 200, null]);
+    // A permission prompt takes only a decision, and a goal that was complete before the run steers nothing.
+    await turn([...["command_approval", "file_approval", "permission_approval"].map(request), goal("complete", before),
+      goal("complete", before, "session.goal.updated")],
+      { status: "complete", action: { at: before, status: "completed" } });
+    expect(shapeOf(await read())).toEqual(["settled", 200, null]);
+    await turn([]);
+    expect(shapeOf(await lost.send(run))).toEqual(["settled", 200, null]);
   }, 180_000);
 
   it("stops counting a waiting message when another kind of sign-in edits it or adds a file to it", async () => {

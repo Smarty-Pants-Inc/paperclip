@@ -361,9 +361,21 @@ when the person's message was joined by input they did not write;
 A steer the person sent into a run their message started counts as theirs;
 it never makes eligible a run something else started. Anything else steered
 into the turn refuses its acts from then on (`403 origin_mixed`): the
-primary agent finishes the turn and asks the person to write again. A later
-wake the person did not start cannot act: the primary agent asks the person
-again.
+primary agent finishes the turn and asks the person to write again.
+
+A question that the agent asks with its question tool does the same, whoever
+answers it. So does a goal in the chat's session, unless it was complete
+before the run started: a goal's words and every comment written while it is
+worked on go into the turn. Neither says who sent the words. After a change
+of the agent's own model or provider, in the turn or since the last one, the
+server has no record of an earlier goal, and the turn is refused too. The
+primary agent finishes the turn and asks the person in the chat instead, not
+with the question tool or a card, and to clear a goal that is still there.
+Only the person's next message starts a turn that may act. A permission
+prompt changes nothing. A message that waited behind another turn does not
+count when its own turn comes, and neither does an old message that a wake
+names again. A later wake the person did not start cannot act: the primary
+agent asks the person again.
 
 ### One act, one outcome
 

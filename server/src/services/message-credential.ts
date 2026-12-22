@@ -2,10 +2,10 @@ import type { ClientScopes } from "@paperclipai/shared";
 
 /**
  * The kind of sign-in that sent a message in a person's chat with an agent. The comment routes save it on the message
- * when it is sent (issue_comments.sender_credential), from the request's authenticated actor: no request sets it, and
- * nothing changes it later. A message is written as the person whichever of these sent it, so a check that needs the
- * person's own word reads this mark by its own rule. A message with no mark (another sender, or one from before the mark
- * existed) is nobody's word.
+ * when it is sent (issue_comments.sender_credential), from the request's authenticated actor: no request sets it. After
+ * that it is only cleared, when another kind of sign-in edits the message or adds a file to it. A message is written as
+ * the person whichever of these sent it, so a check that needs the person's own word reads this mark by its own rule. A
+ * message with no mark (another sender, or one from before the mark existed) is nobody's word.
  */
 export const MESSAGE_CREDENTIALS = [
   /** The person, in a browser session. */

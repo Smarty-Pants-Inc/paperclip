@@ -1,8 +1,11 @@
-import { and, asc, eq, isNull, ne } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import {
   agentApiKeys,
+  agentSessionGoalActions,
+  agentTaskSessions,
   agentWakeupRequests,
   agents,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
   issues,
@@ -23,6 +26,7 @@ import {
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../lib/queued-comment-context.js";
 import { canActorReadIssuePrivacy, currentPrimaryAgentLinkSender, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { credentialIsSignedInPerson } from "./message-credential.js";
 import { readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
@@ -251,16 +255,24 @@ export async function checkPrimaryAgentLinkSender(
 // ---- Where an act may start: the origin predicate ----
 
 const CONVERSATION_COMMENT_KEY = "conversation-comment:";
+/** Requests of the provider that take only a decision. */
+const APPROVAL_REQUESTS: ReadonlySet<string> = new Set(["command_approval", "file_approval", "permission_approval"]);
 
 type WakeReceipt = typeof agentWakeupRequests.$inferSelect;
 type Comment = typeof issueComments.$inferSelect;
 
-/** Test 3: one request is the chat's delivery of one comment, asked for by the person, for this chat. Returns the comment id. */
+/**
+ * Test 3: one request is the chat's delivery of one comment, asked for by the person, for this chat. Returns the comment id.
+ * Every other field here can come from a caller of the agent's wake routes, who may name an old message. The saved context is
+ * the server's own, and only the delivery of a comment has this source; a wake by hand carries its own mark.
+ */
 function personChatRequest(request: WakeReceipt, chatId: string, person: string): string | null {
   const commentId = typeof request.payload?.commentId === "string" ? request.payload.commentId : null;
   if (!commentId || !isUuidLike(commentId)) return null;
   if (request.source !== "on_demand" || request.reason !== "issue_commented") return null;
   if (request.requestedByActorType !== "user" || request.requestedByActorId !== person) return null;
+  const context = request.payload?.[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown> | null | undefined;
+  if (context?.source !== "issue.comment" || request.payload?.manualUserWake === true) return null;
   if (request.payload?.issueId !== chatId || request.idempotencyKey !== `${CONVERSATION_COMMENT_KEY}${commentId}`) return null;
   return commentId;
 }
@@ -289,14 +301,21 @@ function personWrote(comment: Comment | undefined, chatId: string, companyId: st
  * 5. Every other request joined to the run passes 3 and 4 too, and 6. every comment the run's context names is one
  *    of those (`origin_mixed` otherwise). A steer the person sent into the run counts as theirs.
  * 7. Everything steered into the live turn is a message that passes 4 too (`origin_mixed` otherwise).
+ * 8. Nothing else could bring words into the turn: no question was asked in it, and the chat's session has no goal but one
+ *    that was complete before the run, by a record from before the run (`origin_mixed` otherwise, the person's own answer or goal too). Neither a question's
+ *    answer nor a goal says who sent the words.
  * A missing row or a form the check does not know refuses (`origin_unproven`). The predicate proves that the person's
  * message started the run; it does not prove that they asked for the particular call.
  */
 export async function primaryAgentLinkActOrigin(tx: Db, input: { context: RunContext; agentId: string; person: string }) {
   const { run, source } = input.context;
-  const notPerson = () => refuse(403, ACT_CODES.originNotPerson, "This run was not started by a message the person sent signed in, in their chat with you; ask them again there.");
+  const notPerson = () => refuse(403, ACT_CODES.originNotPerson, "This run was not started by a message that the person sent signed in and the chat delivered in this turn; ask them again in their chat with you.");
+  const waitedBehind = () => refuse(403, ACT_CODES.originNotPerson, "This turn started only after it had waited behind another one, so it can't act on the other server. Finish it, and ask the person to write again in their chat.");
   const mixed = () => refuse(403, ACT_CODES.originMixed, "This run also holds input the person did not write signed in; ask them again in their chat.");
   const steeredByOther = () => refuse(403, ACT_CODES.originMixed, "A message that the person did not send signed in arrived while this turn was running, so this turn can't act on the other server. Finish the turn, and ask the person to write again after it.");
+  const askedInTurn = () => refuse(403, ACT_CODES.originMixed, "A question was asked in this turn, so this turn can't act on the other server. Finish the turn, and ask the person in the chat, not with a question tool or a card; their next message counts.");
+  const goalInTurn = () => refuse(403, ACT_CODES.originMixed, "This chat's session has a goal that isn't complete, or a goal was changed while this turn was running, so this turn can't act on the other server. Finish the turn, and ask the person to clear the goal if there is one and to write again in the chat; that message counts.");
+  const sessionReset = () => refuse(403, ACT_CODES.originMixed, "This chat's session was reset since its last turn, so the server can't tell whether a goal steers this turn, and it can't act on the other server. Finish the turn, and ask the person to write again in the chat; that message counts.");
   const unproven = () => refuse(403, ACT_CODES.originUnproven, "This run's start is not recorded; ask the person again in their chat.");
   if (source.companyId !== run.companyId || source.conversationAgentId !== input.agentId || source.conversationUserId !== input.person) throw notPerson();
   if (!run.wakeupRequestId) throw unproven();
@@ -314,6 +333,8 @@ export async function primaryAgentLinkActOrigin(tx: Db, input: { context: RunCon
     }
     return comments.get(id);
   };
+  // A wake that waited behind another turn gets this reason when its own turn comes.
+  if (initiating.reason === "issue_execution_promoted") throw waitedBehind();
   const initialComment = personChatRequest(initiating, source.id, input.person);
   if (!initialComment || !personWrote(await readComment(initialComment), source.id, run.companyId, input.person)) throw notPerson();
   const verified = new Set<string>([initialComment]);
@@ -340,6 +361,45 @@ export async function primaryAgentLinkActOrigin(tx: Db, input: { context: RunCon
   for (const { messageId } of steered) {
     const comment = messageId ? await readComment(messageId) : undefined;
     if (!personWrote(comment, source.id, run.companyId, input.person)) throw steeredByOther();
+  }
+  // The answer to a question goes into the turn as the provider's own request, from a card or from the run. The run's events
+  // have the question before anyone can answer. An approval carries no words; every other kind of request does, a kind this
+  // check does not know too.
+  const inTurn = await tx.select({
+    eventType: heartbeatRunEvents.eventType,
+    requestKind: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,request,requestKind}'`,
+    hasGoal: sql<boolean>`coalesce(jsonb_typeof(${heartbeatRunEvents.payload} #> '{prpEvent,payload,goal}') = 'object', false)`,
+    goalStatus: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,goal,status}'`,
+    goalCompletedAt: sql<string | null>`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,goal,completedAt}'`,
+  }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    inArray(heartbeatRunEvents.eventType, ["runtime_request.created", "session.goal.snapshot", "session.goal.updated", "session.goal.cleared"])));
+  if (inTurn.some((event) => event.eventType === "runtime_request.created" && !APPROVAL_REQUESTS.has(event.requestKind ?? ""))) throw askedInTurn();
+  // A goal's words go to the session, and while it is worked on each comment in the chat goes into the turn with no steer
+  // record (automatic-goal-comment-steering.ts), another agent's too. So no goal but one that was complete before the run.
+  const sessions = await tx.select({ id: agentTaskSessions.id, createdAt: agentTaskSessions.createdAt, goalStatus: agentTaskSessions.goalStatus,
+    goalCompletedAt: sql<string | null>`${agentTaskSessions.goalJson} ->> 'completedAt'`,
+    hasGoal: sql<boolean>`${agentTaskSessions.goalJson} is not null or ${agentTaskSessions.goalStatus} is not null` }).from(agentTaskSessions).where(and(
+    eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId), eq(agentTaskSessions.taskKey, source.id)));
+  const inThisRun = (completedAt: string | null) => !(Date.parse(completedAt ?? "") < run.createdAt.getTime());
+  if (inTurn.some((event) => event.eventType === "session.goal.cleared"
+    || (event.eventType === "session.goal.updated" && event.hasGoal && inThisRun(event.goalCompletedAt)))
+    || [...inTurn, ...sessions].some((entry) => entry.hasGoal
+      && (entry.goalStatus !== "complete" || (entry.goalCompletedAt !== null && inThisRun(entry.goalCompletedAt))))) throw goalInTurn();
+  const [goalAction] = sessions.length ? await tx.select({ id: agentSessionGoalActions.id }).from(agentSessionGoalActions).where(and(
+    eq(agentSessionGoalActions.companyId, run.companyId), inArray(agentSessionGoalActions.sessionId, sessions.map((session) => session.id)),
+    or(notInArray(agentSessionGoalActions.status, ["completed", "failed"]), gte(agentSessionGoalActions.createdAt, run.createdAt)))).limit(1) : [];
+  if (goalAction) throw goalInTurn();
+  // A change of the agent's model or provider deletes the session's row, with its goal and goal actions, and the run's own
+  // snapshot may be of another session. So a chat that had a session before this run needs the row from before it.
+  if (!sessions.some((session) => session.createdAt <= run.createdAt)) {
+    const generation = sql<unknown>`${heartbeatRuns.contextSnapshot} -> 'conversationSessionGeneration'`;
+    const [earlier] = run.sessionIdBefore ? [run] : await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.runtimeMode, "native"),
+      or(eq(heartbeatRuns.nativeIssueId, source.id), eq(heartbeatRuns.issueId, source.id)), ne(heartbeatRuns.id, run.id),
+      lte(heartbeatRuns.createdAt, run.createdAt),
+      sql`${generation} is not distinct from (select this_run.context_snapshot -> 'conversationSessionGeneration' from heartbeat_runs this_run where this_run.id = ${run.id})`,
+    )).limit(1);
+    if (earlier) throw sessionReset();
   }
   return { originCommentId: initialComment };
 }
