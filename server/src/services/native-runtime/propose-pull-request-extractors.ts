@@ -194,14 +194,19 @@ export async function extractLocalWorkspaceGitPatch(input: {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-index-"));
   const tmpIndex = path.join(tmpDir, "index");
   try {
-    const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
-    const resolvedIndex = path.resolve(repoDir, indexPath);
-    const indexStat = await stat(resolvedIndex).catch(() => null);
-    if (indexStat?.isFile()) {
-      await copyFile(resolvedIndex, tmpIndex);
-      // A newer index timestamp can make Git trust stale stat data for a same-size edit.
-      // Round down so even a subsecond timestamp loss forces a content check.
-      await utimes(tmpIndex, indexStat.atime, Math.floor(indexStat.mtimeMs / 1000));
+    try {
+      const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
+      const resolvedIndex = path.resolve(repoDir, indexPath);
+      const indexStat = await stat(resolvedIndex).catch(() => null);
+      if (indexStat?.isFile()) {
+        await copyFile(resolvedIndex, tmpIndex);
+        // A newer index timestamp can make Git trust stale stat data for a same-size edit.
+        // Round down so even a subsecond timestamp loss forces a content check.
+        await utimes(tmpIndex, indexStat.atime, Math.floor(indexStat.mtimeMs / 1000));
+      }
+    } catch {
+      // Go on with an empty index. Remove a partial copy, or one that kept a newer timestamp.
+      await rm(tmpIndex, { force: true });
     }
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
     await runReadOnlyGit(repoDir, ["add", "-A"], indexEnv);
