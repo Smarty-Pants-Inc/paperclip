@@ -149,6 +149,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     agent.companyId,
     readNonEmptyString(context.issueId),
     commentIds,
+    agent.id,
   );
   const issueRedactionValuesPromise = issueRef
     ? createRunSecretRedactionRegistry(db).redactionValuesForIssue(agent.companyId, issueRef.id)

@@ -36,6 +36,7 @@ import type { Db } from "@paperclipai/db";
 import {
   PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES,
   PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   CHAT_PROVIDERS,
   CONNECTION_INTENT_AGENT_GUIDANCE,
   CONNECTION_RUNTIME_TOOL_NAMES,
@@ -72,6 +73,7 @@ import {
   toolConnections,
   toolProfileEntries,
   toolProfiles,
+  userCompanyPreferences,
 } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { isAiConnectionIncompatible } from "../ai-connection-runtime.js";
@@ -2402,7 +2404,21 @@ export async function attestReviewedExternalChatRun(input: {
   throw new ReviewedChatBindingNotReadyError();
 }
 
-export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]) {
+/**
+ * Fork: a wake can name any comment of the company, with or without its task. A comment of a person's primary agent link
+ * thread goes only to the agent that thread is assigned to and that is still this person's primary agent, and only into a
+ * run of that thread: the saved context of a run without a task is open to everyone in the company.
+ */
+function linkThreadCommentCondition(issueId: string | null, agentId: string | null) {
+  const reader = issueId && agentId ? sql`t.assignee_agent_id = ${agentId} and exists (
+      select 1 from ${userCompanyPreferences} p join ${companyMemberships} m on m.company_id = p.company_id
+        and m.principal_type = 'user' and m.principal_id = p.user_id and m.status = 'active'
+      where p.company_id = t.company_id and p.user_id = t.responsible_user_id and p.primary_agent_id = ${agentId})` : sql`false`;
+  return sql`not exists (select 1 from ${issues} t where t.id = ${issueComments.issueId} and t.company_id = ${issueComments.companyId}
+    and t.origin_kind = ${PRIMARY_AGENT_LINK_ORIGIN_KIND} and not coalesce(${reader}, false))`;
+}
+
+export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[], agentId: string | null = null) {
   if (commentIds.length === 0) return [];
   return db
     .select({
@@ -2430,6 +2446,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
         eq(issueComments.companyId, companyId),
         issueId ? eq(issueComments.issueId, issueId) : undefined,
         inArray(issueComments.id, commentIds),
+        linkThreadCommentCondition(issueId, agentId),
       ),
     );
 }
@@ -2662,7 +2679,7 @@ export async function buildPaperclipWakePayload(input: {
 
   const commentRows = input.wakeCommentRows
     ? input.wakeCommentRows.filter(row => row.companyId === input.companyId && (!issueId || row.issueId === issueId) && commentIds.includes(row.id))
-    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds);
+    : await readHeartbeatWakeComments(input.db, input.companyId, issueId, commentIds, input.agentId ?? null);
 
   const commentsById = new Map(
     commentRows.map((comment) => [comment.id, comment]),

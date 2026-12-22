@@ -15,11 +15,12 @@ import { and, eq } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentApiKeys, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issues,
+  agentApiKeys, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issueComments, issues,
   primaryAgentLinks, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { readHeartbeatWakeComments } from "../services/heartbeat/run-preparation.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -200,6 +201,12 @@ const support = await getEmbeddedPostgresTestSupport();
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk as Buffer);
       const { runId, agentId, context } = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Delivered;
+      if (!context.issueId) {
+        deliveries.push({ runId, agentId, context, answers: [] });
+        res.writeHead(200, { "content-type": "application/json" }).end("{}");
+        for (const wake of deliveryWaiters.splice(0)) wake();
+        return;
+      }
       // The agent answers in the task it was woken for and finishes it, with its own key, as an agent does in its run.
       const task = `/api/issues/${String(context.issueId)}`;
       const headers = { ...await agentKey(w.a2, agentId, w.ada), "x-paperclip-run-id": runId };
@@ -293,5 +300,51 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(after.filter((entry) => entry.author === "user").map((entry) => entry.body)).toEqual([words]);
     await heartbeat.drainActiveRunExecutions();
     await finish(alder);
+  }, 150_000);
+
+  it("puts the words of a link thread into no run but that thread's own, of the agent that is its person's primary agent now", async () => {
+    const receiverOrigin = `http://127.0.0.1:${(receiver.address() as AddressInfo).port}`;
+    const [message] = await db.select().from(issueComments).where(and(eq(issueComments.issueId, w.thread), eq(issueComments.body, w.firstText)));
+    const task = await liveRun({ companyId: w.a2, agentId: w.workerA2, responsibleUserId: w.ben });
+    const [ordinary] = await db.insert(issueComments).values({ companyId: w.a2, issueId: task.issueId, authorType: "user", authorUserId: w.ben,
+      body: "The paint for the hall is here." }).returning();
+    // Somebody wakes an agent with the comment's id, and names its task or none.
+    const wokenWith = async (person: string, agentId: string, comment: { id: string; body: string }, issueId?: string) => {
+      const commentId = comment.id;
+      const wake = await request(origin).post(`/api/agents/${agentId}/wakeup`).set(asPerson(person)).send({ payload: { commentId, ...(issueId ? { issueId } : {}) } });
+      expect(wake.status, JSON.stringify(wake.body)).toBe(202);
+      await heartbeat.drainActiveRunExecutions();
+      const [kept] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.body.id));
+      const context = kept!.contextSnapshot as Record<string, unknown>;
+      expect([context.issueId ?? null, context.wakeCommentId]).toEqual([issueId ?? null, commentId]);
+      // The run's saved context, which holds the prompt built for the agent; the run as that person opens it; and what the agent was
+      // handed. Today a run without a task that names a comment is ended after its preparation, before its agent starts.
+      const run = await request(origin).get(`/api/heartbeat-runs/${wake.body.id}`).set(asPerson(person));
+      const handed = deliveries.find((delivery) => delivery.runId === wake.body.id)?.context ?? null;
+      const holds = (value: unknown) => JSON.stringify(value ?? null).includes(comment.body);
+      return { saved: holds(context), opened: run.status === 200 && holds(run.body), handed: holds(handed), wake: holds(context.paperclipWake) };
+    };
+    const nowhere = { saved: false, opened: false, handed: false, wake: false };
+    const bens = await agent(w.a2, "Ben's helper", [], { url: receiverOrigin });
+    expect(await wokenWith(w.ben, bens, ordinary!)).toMatchObject({ saved: true, opened: true });
+    expect.soft(await wokenWith(w.ben, bens, message!)).toEqual(nowhere);
+    // An instance admin may wake Ada's own agent. A run without a task is open to the company, so the words are not in it either.
+    expect.soft(await wokenWith(w.ivy, w.adaA2, message!)).toEqual(nowhere);
+    // In the thread itself Ada's agent gets them, and Ada may open that run.
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, w.thread));
+    const [written] = await db.insert(issueComments).values({ companyId: w.a2, issueId: w.thread, authorType: "user", authorUserId: w.ada,
+      body: "Which day suits the painters?" }).returning();
+    const asked = written!;
+    expect(await wokenWith(w.ada, w.adaA2, asked, w.thread)).toEqual({ saved: true, opened: true, handed: true, wake: true });
+
+    // Still the thread's assignee, but Ada's primary agent no more: the comment is not loaded for it. (Replacing an agent through
+    // the product also takes the thread from it at once.)
+    const loaded = async () => (await readHeartbeatWakeComments(db, w.a2, w.thread, [asked.id], w.adaA2)).map((comment) => comment.body);
+    const primary = (agentId: string) => db.update(userCompanyPreferences).set({ primaryAgentId: agentId })
+      .where(and(eq(userCompanyPreferences.companyId, w.a2), eq(userCompanyPreferences.userId, w.ada)));
+    expect(await loaded()).toEqual([asked.body]);
+    await primary(await agent(w.a2, "Ada's next primary agent"));
+    try { expect(await loaded()).toEqual([]); } finally { await primary(w.adaA2); }
+    await finish(task);
   }, 150_000);
 });
