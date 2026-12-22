@@ -708,10 +708,10 @@ type Answer = { status: number; body: any };
     const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
     const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
     const kid = `made-up-${randomUUID()}`;
-    const companyId = randomUUID();
+    const companyId = randomUUID(), otherCompanyId = randomUUID();
     const peer = { keys: "published" as "published" | "withdrawn" | "down", keyReads: 0 };
     const http = createServer((req, res) => {
-      if (req.method === "GET" && req.url === `/oidc/companies/${companyId}/primary-agent-links/jwks.json`) {
+      if (req.method === "GET" && [companyId, otherCompanyId].some((id) => req.url === `/oidc/companies/${id}/primary-agent-links/jwks.json`)) {
         peer.keyReads += 1;
         res.writeHead(peer.keys === "down" ? 500 : 200, { "content-type": "application/json" });
         res.end(JSON.stringify({ keys: peer.keys === "withdrawn" ? [] : [{ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, kid, alg: "ES256", use: "sig" }] }));
@@ -725,12 +725,12 @@ type Answer = { status: number; body: any };
     if (!address || typeof address === "string") throw new Error("No HTTP test address");
     const base = `http://127.0.0.1:${address.port}`;
     const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-    async function send(target: Started, toCompany: string, toUser: string, fromUser: string, envelope: Record<string, unknown>) {
+    async function send(target: Started, toCompany: string, toUser: string, fromUser: string, envelope: Record<string, unknown>, fromCompany = companyId) {
       const body = JSON.stringify(envelope);
       const header = part({ alg: "ES256", typ: "paperclip-primary-agent-link+jwt", kid });
       const now = Math.floor(Date.now() / 1000);
       const claims = part({
-        iss: `${base}/oidc/companies/${companyId}/primary-agent-links`, sub: `primary-agent-link-user:${fromUser}`,
+        iss: `${base}/oidc/companies/${fromCompany}/primary-agent-links`, sub: `primary-agent-link-user:${fromUser}`,
         aud: `${target.base}${EXCHANGE}`, to_company: toCompany, to_user: toUser, kind: envelope.kind,
         body_sha256: createHash("sha256").update(body).digest("hex"), iat: now, nbf: now, exp: now + 60, jti: randomUUID(),
       });
@@ -742,7 +742,7 @@ type Answer = { status: number; body: any };
       });
       return { status: res.status, body: await res.json().catch(() => null) };
     }
-    return Object.assign(peer, { base, companyId, send, close: () => new Promise<void>((resolve) => http.close(() => resolve())) });
+    return Object.assign(peer, { base, companyId, otherCompanyId, send, close: () => new Promise<void>((resolve) => http.close(() => resolve())) });
   }
 
   beforeAll(async () => {
@@ -1113,6 +1113,158 @@ type Answer = { status: number; body: any };
       http.closeAllConnections();
       await new Promise<void>((resolve) => http.close(() => resolve()));
     }
+  }, 120_000);
+
+  /** What this server sent to another one since `from`: each address, each header and each field, the signed ones too. */
+  const sentSince = (from: number) => vi.mocked(guardedRemoteHttpFetch).mock.calls.slice(from).map(([url, init]) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    const statement = headers["Paperclip-Primary-Agent-Link-Assertion"];
+    return { to: String(url), method: init?.method ?? "GET", headers: Object.keys(headers).sort(),
+      signed: statement ? JSON.parse(Buffer.from(statement.split(".")[1]!, "base64url").toString("utf8")) as Record<string, unknown> : null,
+      body: init?.body ? JSON.parse(Buffer.from(init.body as Uint8Array).toString("utf8")) as Record<string, unknown> : null };
+  });
+
+  it("a connected assistant, a key, an agent, a control credential or a support login makes neither a link nor a code for the person it acts for", async () => {
+    const p = await pair("Principal");
+    const code = await claimFor(p);
+    const board = { type: "board", userId: p.one.userId, isInstanceAdmin: true, companyIds: [ids.acorn], memberships: [{ companyId: ids.acorn, membershipRole: "owner", status: "active" }] };
+    const callers: Record<string, Record<string, unknown>> = {
+      assistant: { ...board, source: "mcp_oauth" }, key: { ...board, source: "board_key" }, control: { ...board, source: "cloud_control" },
+      support: { ...board, source: "cloud_tenant", supportSession: true }, unnamed: { ...board, source: undefined },
+      agent: { type: "agent", source: "agent_jwt", agentId: p.one.agentId, companyId: ids.acorn, onBehalfOfUserId: p.one.userId, runId: randomUUID() },
+    };
+    let actor: Record<string, unknown> = {};
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as any).actor = actor; next(); });
+    app.use("/api", primaryAgentLinkRoutes(one.db));
+    app.use(errorHandler);
+    const http = createServer(app);
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const address = http.address();
+    if (!address || typeof address === "string") throw new Error("No HTTP test address");
+    const acting = { ...one, base: `http://127.0.0.1:${address.port}` };
+    const peer = bodyFor(p, code).peer;
+    const before = vi.mocked(guardedRemoteHttpFetch).mock.calls.length;
+    try {
+      for (const [name, caller] of Object.entries(callers)) {
+        actor = caller;
+        const own = [
+          await call(acting, "POST", accountLinks(ids.acorn), {}, bodyFor(p, code)),
+          await call(acting, "POST", `${accountLinks(ids.acorn)}/claims`, {}, { peer }),
+          await call(acting, "GET", personLinks(ids.acorn)),
+        ];
+        expect({ name, own: own.map((answer) => [answer.status, answer.body?.code]) }).toEqual({ name, own: own.map(() => [403, "signed_in_person_required"]) });
+        if (!["assistant", "agent"].includes(name)) continue;
+        // The first contact of an admin's link is an admin's own act as well.
+        const first = await call(acting, "POST", `/api/companies/${ids.acorn}/primary-agent-links`, {}, { userId: p.one.userId, peer, checkedAt: new Date().toISOString() });
+        expect({ name, first: [first.status, first.body?.code] }).toEqual({ name, first: [403, "instance_admin_required"] });
+      }
+    } finally {
+      http.closeAllConnections();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+    }
+    expect(await one.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, p.one.userId))).toHaveLength(0);
+    expect(await one.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.userId, p.one.userId))).toHaveLength(0);
+    expect(sentSince(before)).toEqual([]);
+    expect((await linkWithClaim(one, p.one.userId, ids.acorn, bodyFor(p, code))).status, "the person's own code still works for them").toBe(201);
+  }, 120_000);
+
+  it("a code opens only the one pair it was made for: another company, person, account or server gets nothing, on either side", async () => {
+    const peer = await fakePeer(), stranger = await fakePeer();
+    const [birch, cedar] = [randomUUID(), randomUUID()];
+    await one.db.insert(companies).values({ id: birch, name: "Birch", issuePrefix: `BI${birch.slice(0, 4).toUpperCase()}` });
+    await two.db.insert(companies).values({ id: cedar, name: "Cedar", issuePrefix: `CE${cedar.slice(0, 4).toUpperCase()}` });
+    const alsoIn = async (server: Started, companyId: string, userId: string) => {
+      const agentId = randomUUID();
+      await member(server.db, companyId, userId);
+      await agent(server.db, companyId, agentId, "Their agent there");
+      await primary(server.db, companyId, userId, agentId);
+    };
+    const halvesOf = async (userId: string) => [
+      ...await one.db.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, userId)),
+      ...await two.db.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, userId)),
+    ].length;
+    const unused = async (userId: string) => (await two.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.userId, userId))).map((row) => row.acceptedAt);
+    try {
+      // What another server sends, rightly signed by it each time.
+      const local = await localAccount(two, ids.bluebird, "Bound"), neighbour = await localAccount(two, ids.bluebird, "Neighbour");
+      await alsoIn(two, cedar, local.userId);
+      const from = `made-up-${randomUUID()}`;
+      const claim = await makeClaim(two, local.userId, ids.bluebird, { peer: { server: peer.base, companyId: peer.companyId, userId: from } });
+      const envelope = { kind: "account_link", generation: 0, claimToken: claim.body.claimToken };
+      const wrong = {
+        "the person's other company": await peer.send(two, cedar, local.userId, from, envelope),
+        "another person of the company": await peer.send(two, ids.bluebird, neighbour.userId, from, envelope),
+        "another account over there": await peer.send(two, ids.bluebird, local.userId, `made-up-${randomUUID()}`, envelope),
+        "another company over there": await peer.send(two, ids.bluebird, local.userId, from, envelope, peer.otherCompanyId),
+        "another server": await stranger.send(two, ids.bluebird, local.userId, from, envelope),
+      };
+      expect(Object.fromEntries(Object.entries(wrong).map(([what, answer]) => [what, [answer.status, answer.body?.code, Object.keys(answer.body ?? {}).sort()]])))
+        .toEqual({
+          "the person's other company": [403, "claim_invalid", ["code", "error"]],
+          "another person of the company": [401, "assertion_invalid", ["code", "error"]],
+          "another account over there": [401, "assertion_invalid", ["code", "error"]],
+          "another company over there": [401, "assertion_invalid", ["code", "error"]],
+          "another server": [401, "assertion_invalid", ["code", "error"]],
+        });
+      expect([await halvesOf(local.userId), await halvesOf(neighbour.userId), await unused(local.userId)]).toEqual([0, 0, [null]]);
+      const right = await peer.send(two, ids.bluebird, local.userId, from, envelope);
+      expect([right.status, Object.keys(right.body).sort()]).toEqual([200, ["accountLinkId", "claimExpiresAt", "generation", "linkId", "ok", "state"]]);
+
+      // What the person themselves sends from here, with the code in the wrong place.
+      const p = await pair("Mixed up");
+      await alsoIn(one, birch, p.one.userId);
+      await alsoIn(two, cedar, p.two.userId);
+      const code = await claimFor(p);
+      const elsewhere = [
+        await linkWithClaim(one, p.one.userId, birch, bodyFor(p, code)),
+        await linkWithClaim(one, p.one.userId, ids.acorn, { peer: { ...bodyFor(p, code).peer, companyId: cedar }, claimToken: code }),
+      ];
+      expect(elsewhere.map((answer) => [answer.status, answer.body?.code])).toEqual([[401, "assertion_invalid"], [403, "claim_invalid"]]);
+      expect([await halvesOf(p.one.userId), await halvesOf(p.two.userId), await unused(p.two.userId)]).toEqual([0, 0, [null]]);
+      expect((await linkWithClaim(one, p.one.userId, ids.acorn, bodyFor(p, code))).status, "in its own place it works").toBe(201);
+    } finally {
+      await peer.close();
+      await stranger.close();
+    }
+  }, 120_000);
+
+  it("first contact and a person's own link send ids to the one address on record, and nothing else", async () => {
+    const calls = () => vi.mocked(guardedRemoteHttpFetch).mock.calls.length;
+    const address = `${two.base}${EXCHANGE}`;
+    const headers = ["Paperclip-Primary-Agent-Link-Assertion", "accept", "content-type"];
+    const signed = (p: Pair, kind: string) => ({
+      iss: `${one.base}/oidc/companies/${ids.acorn}/primary-agent-links`, sub: `primary-agent-link-user:${p.one.userId}`, aud: address,
+      to_company: ids.bluebird, to_user: p.two.userId, kind, body_sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+      iat: expect.any(Number), nbf: expect.any(Number), exp: expect.any(Number), jti: expect.any(String),
+    });
+    // An instance admin makes a half here; the other server has none yet.
+    const first = await pair("First contact");
+    const admin = randomUUID();
+    await person(one.db, admin);
+    await one.db.insert(instanceUserRoles).values({ userId: admin, role: "instance_admin" });
+    let from = calls();
+    const made = await call(one, "POST", `/api/companies/${ids.acorn}/primary-agent-links`, asSession(admin), {
+      userId: first.one.userId, peer: { server: two.base, companyId: ids.bluebird, userId: first.two.userId, companyName: "Bluebird, as we call it" }, checkedAt: new Date().toISOString(),
+    });
+    expect(made.status).toBe(201);
+    const hellos = sentSince(from).filter((sent) => sent.to.startsWith(two.base));
+    expect(hellos.length).toBeGreaterThan(0);
+    for (const sent of hellos) expect(sent).toEqual({ to: address, method: "POST", headers, signed: signed(first, "hello"), body: { kind: "hello", generation: expect.any(Number) } });
+    expect(sentSince(from).filter((sent) => !sent.to.startsWith(two.base) && !sent.to.startsWith(one.base))).toEqual([]);
+    // The person links their own accounts: the code goes out once, in the body of that one call.
+    const own = await pair("Own link");
+    const code = await claimFor(own);
+    from = calls();
+    expect((await linkWithClaim(one, own.one.userId, ids.acorn, bodyFor(own, code))).status).toBe(201);
+    const exchanged = sentSince(from).filter((sent) => sent.to === address && sent.signed?.sub === `primary-agent-link-user:${own.one.userId}`);
+    expect(exchanged.filter((sent) => sent.signed?.kind === "account_link"))
+      .toEqual([{ to: address, method: "POST", headers, signed: signed(own, "account_link"), body: { kind: "account_link", generation: expect.any(Number), claimToken: code } }]);
+    for (const sent of exchanged.filter((sent) => sent.signed?.kind !== "account_link")) {
+      expect(sent).toEqual({ to: address, method: "POST", headers, signed: signed(own, "hello"), body: { kind: "hello", generation: expect.any(Number) } });
+    }
+    expect(JSON.stringify(sentSince(from)).split(code).length - 1, "the code is sent once").toBe(1);
   }, 120_000);
 
   /** Takes slots of a company with stopped halves, as of a company that moved its server. */
