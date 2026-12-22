@@ -1,8 +1,8 @@
 // test-budget:allow-standalone-db: one database for compressed and plain backups of one session, restored and exported.
-import { createCipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { zstdCompressSync } from "node:zlib";
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { eq } from "drizzle-orm";
 import { heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { afterEach, expect, it, vi } from "vitest";
@@ -125,6 +125,21 @@ describeEmbeddedPostgres("compressed native harness backups", () => {
     expect((await f.save("none")).reference.schema).toBe(V1);
     expect((await f.save("zstd")).reference.schema).toBe(V2);
     await f.restoresWhole();
+  });
+
+  it("stores one plain zstd frame that carries its own checksum and needs no dictionary", async () => {
+    const f = await fixture(), row = await f.save("zstd"), chunks: Buffer[] = [];
+    for await (const chunk of (await f.storage.getObject(f.companyId, row.reference.objectKey as string)).stream) chunks.push(chunk as Buffer);
+    const wrapped = JSON.parse(createLocalEncryptedCipher("read").decrypt(row.reference.material as never)) as Record<"key" | "iv" | "tag", string>
+      & { plaintext: { sha256: string; byteSize: number } };
+    const decipher = createDecipheriv("aes-256-gcm", Buffer.from(wrapped.key, "base64"), Buffer.from(wrapped.iv, "base64"));
+    decipher.setAAD(Buffer.from(JSON.stringify([V2, "zstd", f.companyId, f.scopeDigest, row.id]))); decipher.setAuthTag(Buffer.from(wrapped.tag, "base64"));
+    const frame = Buffer.concat([decipher.update(Buffer.concat(chunks)), decipher.final()]);
+    // RFC 8878, 3.1.1: the magic number, then the descriptor. Bit 2 is the content checksum, bits 0 and 1 the dictionary id.
+    expect(frame.readUInt32LE(0)).toBe(0xfd2fb528);
+    expect(frame[4]! & 0b111).toBe(0b100);
+    const archive = zstdDecompressSync(frame);
+    expect({ sha256: sha(archive), byteSize: archive.length }).toEqual(wrapped.plaintext);
   });
 
   it("refuses by name a row whose format does not match its object, and a damaged object", async () => {
