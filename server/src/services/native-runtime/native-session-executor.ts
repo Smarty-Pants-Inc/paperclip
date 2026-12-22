@@ -131,7 +131,7 @@ import { runPreparationSignal } from "../adapter-execution-control.js";
 import { waitForPredecessorClose, type WarmPreparationClose } from "./warm-close-admission.fork.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./native-startup-cleanup.js";
-import { endedByStallInterrupt, readStallTurnStop, recordSessionAttachedAgain, stalledTurnResult } from "../stalled-turn.fork.js";
+import { endedByStallInterrupt, readStallTurnStop, recordSessionAttachedAgain, stallErrorName, stalledTurnResult } from "../stalled-turn.fork.js";
 import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
 import { coldAdmissionTimeoutMs, nativeRunAttachReservedBytes } from "../../vendor/paperclip-runner/index.js";
 import { applyObservabilityEnvironment, type ProviderObservabilityLaunch } from "@paperclipai/adapter-utils/agent-observability";
@@ -18060,7 +18060,7 @@ async function executePaperclipNativeSessionAttempt(
                 .limit(1);
               // A person's Stop (seam 0233) owes no task result: its short final reply ends the turn.
               const [stopRun] = await input.db.select({ resultJson: heartbeatRuns.resultJson, status: heartbeatRuns.status }).from(heartbeatRuns)
-                .where(eq(heartbeatRuns.id, input.execution.binding.runId)).limit(1);
+                .where(and(eq(heartbeatRuns.companyId, input.execution.binding.companyId), eq(heartbeatRuns.id, input.execution.binding.runId))).limit(1);
               const stalledTurn = stopRun && terminalEvent.turnId === readStallTurnStop(stopRun.resultJson)?.turnId
                 ? await endedByStallInterrupt(input.db, { id: input.execution.binding.runId, companyId: input.execution.binding.companyId,
                   status: stopRun.status, resultJson: stopRun.resultJson }) : null;
@@ -18367,7 +18367,7 @@ async function executePaperclipNativeSessionAttempt(
                 // Fork: a run that did provider work before this attachment was without a controller for a time, and nothing it
                 // did was recorded. Its stall clock starts here (stalled-turn.fork.ts). Without this record it is not judged.
                 active.stallClockReady = await recordSessionAttachedAgain(input.db, input.execution.binding).then(() => true, error => {
-                  logger.warn({ err: error, runId: input.execution.binding.runId }, "could not record that a session was attached again");
+                  logger.warn({ errorName: stallErrorName(error), runId: input.execution.binding.runId }, "could not record that a session was attached again");
                   return false;
                 });
                 activeNativeSessions.set(input.execution.binding.runId, active);

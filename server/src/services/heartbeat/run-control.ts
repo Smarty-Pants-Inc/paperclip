@@ -1,5 +1,5 @@
 import { RUN_STALLED_CODE, stalledStopOverBy } from "../native-runtime/kept-restart-source.fork.js";
-import { settleStalledHold } from "../stalled-turn.fork.js";
+import { settleStalledHold, stalledRunPeerUntil } from "../stalled-turn.fork.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -1663,9 +1663,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (!sourceId || !isUuidLike(sourceId)) continue;
       const run = await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;
-      // Fork: a server that went during a stalled run's stop leaves no event behind that wakes this message.
-      const stopOverBy = stalledStopOverBy(run);
-      if (stopOverBy !== null && stopOverBy > Date.now()) scope.onDeferredDeadline?.(stopOverBy);
+      // Neither the stop bound nor a lease expiry sends a notification. On renewal, the
+      // next check reads the new deadline. Admission rechecks ownership under lock.
+      if (run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE) {
+        const peerUntil = await stalledRunPeerUntil(db, run.companyId, run.id);
+        const checkAt = peerUntil ?? stalledStopOverBy(run);
+        if (checkAt !== null && checkAt > Date.now()) {
+          scope.onDeferredDeadline?.(checkAt);
+          if (peerUntil !== null) continue;
+        }
+      }
       if (canContinueCancelledRun(run)) {
         await resumeSavedComments(wake.companyId, wake.id).catch(err => {
           scope.onError?.(err);

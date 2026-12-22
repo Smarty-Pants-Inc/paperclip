@@ -103,7 +103,7 @@ import {
 import { canApplyTaskWorkspaceSelectionAtAdmission, taskWorkspaceRuntimeSelectionEnabled } from "./execution-workspace-policy.js";
 import { agentExecutionStopBlocker } from "./agent-execution-stop.js";
 import { withoutQueuedRunsKeptForCompanyPause } from "./pause-turn-before-cancel.js";
-import { createStalledTurnStop, logInterruptedStall, saveStalledFirstConversation, settleStalledHold } from "./stalled-turn.fork.js";
+import { createStalledTurnStop, logInterruptedStall, saveStalledFirstConversation, settleStalledHold, stallErrorName } from "./stalled-turn.fork.js";
 import {
   cancelHeartbeatNativeRun,
   terminateHeartbeatRunProcess,
@@ -4882,7 +4882,7 @@ export function heartbeatService(
               attempt: nativeRunFinalizations.attempt,
             })
             .from(nativeRunFinalizations)
-            .where(eq(nativeRunFinalizations.runId, run.id))
+            .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))
             .limit(1)
             .then((rows) => rows[0] ?? null);
           await appendRunEvent(run, {
@@ -5442,13 +5442,13 @@ export function heartbeatService(
         // server that starts later finds the same record (stalled-turn.fork.ts).
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && latestRun.resultJson?.stallTurnStop) {
           if (taskSessionPublication) await saveStalledFirstConversation(db, { companyId: latestRun.companyId, runId: latestRun.id, context: taskSessionPublication })
-            .catch(error => logger.warn({ err: error, runId: run.id }, "Could not save a stalled run's conversation to its task"));
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not save a stalled run's conversation to its task"));
           await settleStalledHold(db, { companyId: latestRun.companyId, runId: latestRun.id })
-            .catch(error => logger.warn({ err: error, runId: run.id }, "Could not pin a stalled run's conversation"));
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not pin a stalled run's conversation"));
           await dispatchPendingNativeStatusWakeups({ companyId: latestRun.companyId })
-            .catch(error => logger.warn({ err: error, runId: run.id }, "Could not start the run that a stalled turn owes"));
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not start the run that a stalled turn owes"));
           await logInterruptedStall(db, latestRun)
-            .catch(error => logger.warn({ err: error, runId: run.id }, "Could not log how a stalled turn ended"));
+            .catch(error => logger.warn({ errorName: stallErrorName(error), runId: run.id }, "Could not log how a stalled turn ended"));
         }
         if (latestRun?.status === "cancelled" && !nativeDispatchStarted && !nativeOwnershipHeld &&
             (latestRun.runtimeMode === "native" ||

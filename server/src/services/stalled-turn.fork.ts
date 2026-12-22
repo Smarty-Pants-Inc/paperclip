@@ -17,6 +17,7 @@ import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
+import { nativeRunHeldByLivePeerUntil } from "./heartbeat/recovery-run-ownership.js";
 import type { CancelRunOptions } from "./heartbeat/run-control.js";
 import { isHeartbeatRunTerminalStatus } from "./heartbeat/terminal-status.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -137,7 +138,7 @@ export async function recordSessionAttachedAgain(db: Db, binding: { companyId: s
 async function isSecondStallInARow(tx: Tx, run: Run, issueId: string, turnId: string): Promise<boolean> {
   const [previous] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
     eq(heartbeatRuns.nativeIssueId, issueId), ne(heartbeatRuns.id, run.id), sql`${heartbeatRuns.startedAt} is not null`,
-    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select newer.created_at, newer.id from heartbeat_runs newer where newer.id = ${run.id})`,
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select newer.created_at, newer.id from heartbeat_runs newer where newer.company_id = ${run.companyId} and newer.id = ${run.id})`,
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   const stall = await endedByStallInterrupt(tx, run) ?? (previous && await endedByStallInterrupt(tx, previous));
   if (!stall) return false;
@@ -270,7 +271,7 @@ export function createStalledTurnStop(db: Db, cancelRun: (runId: string, reason:
     const { holdsWatchedNativeSession } = await import("./native-runtime/native-session-executor.js");
     if (!processMayOwnRuns() || !activeNativeExecutionRunIds.has(runId) || !holdsWatchedNativeSession(runId)) return { stopped: false };
     const on = await enabled().catch((error: unknown) => {
-      logger.warn({ runId, errorName: error instanceof Error ? error.name : typeof error }, "stalled turn: the switch could not be read");
+      logger.warn({ runId, errorName: stallErrorName(error) }, "stalled turn: the switch could not be read");
       return false;
     });
     const claim = await claimStalledTurn(db, companyId, runId, limits, on);
@@ -279,10 +280,10 @@ export function createStalledTurnStop(db: Db, cancelRun: (runId: string, reason:
     const activity = (action: string, details: Record<string, unknown> = {}) => logActivity(db, { companyId, actorType: "system", actorId: "system",
       agentId: run.agentId, runId, action, entityType: "heartbeat_run", entityId: runId, details: { sourceIssueId: issueId, turnId: stop.turnId,
         lastProgressAt: stop.lastProgressAt, limitMs: stop.limitMs, toolCallOpen: stop.toolCallOpen, ...details } })
-      .catch((error: unknown) => logger.warn({ runId, errorName: error instanceof Error ? error.name : typeof error }, "stalled turn: activity not saved"));
+      .catch((error: unknown) => logger.warn({ runId, errorName: stallErrorName(error) }, "stalled turn: activity not saved"));
     if (claim.kind === "unsettled") {
       await activity("heartbeat.stalled_run_unsettled");
-      await logStalledStop(db, run, stop, "not_stopped");
+      logStalledStop(run, stop, "not_stopped");
       return { stopped: false };
     }
     if (claim.kind === "interrupt") {
@@ -302,9 +303,9 @@ export function createStalledTurnStop(db: Db, cancelRun: (runId: string, reason:
     const reason = stoppedReason(stop);
     const cancelled = await cancelRun(runId, reason, { errorCode: RUN_STALLED_CODE, expectedStatus: "running", finishRecordedStop: true,
       suppressImmediateRecovery: true, eventMessage: reason, eventPayload: { reason: RUN_STALLED_CODE, turnId: stop.turnId },
-      onSettlementError: error => logger.warn({ runId, errorName: error instanceof Error ? error.name : typeof error }, "stalled run: cleanup after its stop failed"),
+      onSettlementError: error => logger.warn({ runId, errorName: stallErrorName(error) }, "stalled run: cleanup after its stop failed"),
     }).catch((error: unknown) => {
-      logger.warn({ runId, errorName: error instanceof Error ? error.name : typeof error }, "stalled run: the stop did not settle");
+      logger.warn({ runId, errorName: stallErrorName(error) }, "stalled run: the stop did not settle");
       return null;
     });
     if (cancelled?.status !== "cancelled") return { stopped: false, retryAt: Date.parse(stop.nextCheckAt) };
@@ -313,7 +314,7 @@ export function createStalledTurnStop(db: Db, cancelRun: (runId: string, reason:
     const { settleStalledNativeTurn } = await import("./native-runtime/native-session-executor.js");
     const receipt = await settleStalledNativeTurn({ runId, sessionId: run.nativeSessionId ?? "", turnId: stop.turnId, timeoutMs: RUNNER_SETTLE_MS })
       .catch((error: unknown) => {
-        logger.warn({ runId, errorName: error instanceof Error ? error.name : typeof error }, "stalled run: its Runner's stop is not proven");
+        logger.warn({ runId, errorName: stallErrorName(error) }, "stalled run: its Runner's stop is not proven");
         return false;
       });
     const settled = receipt || await turnHasEnded(db, companyId, runId, stop.turnId);
@@ -335,24 +336,39 @@ async function turnHasEnded(db: Pick<Db, "select">, companyId: string, runId: st
   return ended !== undefined;
 }
 
-/** The one line for the operator about each stop of a stalled turn, once it is known how it ended. It holds no text of a
- * message or a command: a shell command's `name` is the command itself, so such a call is only called a command. */
-async function logStalledStop(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId" | "nativeIssueId">, stop: StallTurnStop,
-  ended: "interrupted" | "failed" | "held_with_saved_point" | "held_without_saved_point" | "not_stopped"): Promise<void> {
-  const field = (name: string) => sql<string | null>`${heartbeatRunEvents.payload} #>> ${`{prpEvent,payload,${name}}`}::text[]`;
-  const [call] = stop.toolCallOpen ? await db.select({ name: field("name"), transport: field("transport") }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "tool.execution.started"),
-    sql`${prpTurnId} = ${stop.turnId}`)).orderBy(desc(heartbeatRunEvents.seq)).limit(1) : [];
+/** Provider errors can carry private input even in their name. Emit only fixed categories. */
+export function stallErrorName(error: unknown): string {
+  if (error instanceof TypeError) return "TypeError";
+  if (error instanceof RangeError) return "RangeError";
+  if (error instanceof SyntaxError) return "SyntaxError";
+  return error instanceof Error ? "Error" : "UnknownError";
+}
+
+/** No provider-supplied names: even a syntactically valid tool name can contain command text. */
+function logStalledStop(run: Pick<Run, "id" | "nativeIssueId">, stop: StallTurnStop,
+  ended: "interrupted" | "failed" | "held_with_saved_point" | "held_without_saved_point" | "not_stopped"): void {
   logger.warn({ runId: run.id, issueId: run.nativeIssueId, ended, limit: stop.toolCallOpen ? "open_tool_call" : "turn", limitMinutes: stop.limitMs / 60_000,
-    quietMinutes: Math.round((Date.parse(stop.requestedAt) - Date.parse(stop.lastProgressAt)) / 60_000), secondInARow: stop.secondInARow,
-    ...(stop.toolCallOpen ? { openTool: call?.transport !== "process" && /^[\w.:/-]{1,80}$/.test(call?.name ?? "") ? call!.name : "command" } : {}) },
-  "stalled turn stopped");
+    quietMinutes: Math.round((Date.parse(stop.requestedAt) - Date.parse(stop.lastProgressAt)) / 60_000), secondInARow: stop.secondInARow },
+    "stalled turn stopped");
 }
 
 /** The same line for a turn that the interrupt ended. A cancelled run's line comes with its hold (settleStalledHold). */
 export async function logInterruptedStall(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId" | "status" | "resultJson" | "nativeIssueId">): Promise<void> {
   const stop = run.status === "cancelled" ? null : await endedByStallInterrupt(db, run);
-  if (stop) await logStalledStop(db, run, stop, run.status === "failed" ? "failed" : "interrupted");
+  if (stop) logStalledStop(run, stop, run.status === "failed" ? "failed" : "interrupted");
+}
+
+/** The provider's stop is not the end of the executor's writes. On the page server the
+ * local set is empty: use the same lease and database clock as native recovery. Read
+ * under the coordinator lock before settling; an unlocked read only schedules a check. */
+export async function stalledRunPeerUntil(db: Pick<Db, "select">, companyId: string, runId: string): Promise<number | null> {
+  const [row] = await db.select({ until: nativeRunHeldByLivePeerUntil() }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
+  return row?.until?.getTime() ?? null;
+}
+
+export async function stalledRunStillOwned(db: Pick<Db, "select">, companyId: string, runId: string) {
+  return activeNativeExecutionRunIds.has(runId) || await stalledRunPeerUntil(db, companyId, runId) !== null;
 }
 
 /**
@@ -378,6 +394,7 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     // The coordinator, the task, then the run: the order of the run's own finalization.
     const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
       eq(nativeRunFinalizations.runId, runId))).for("update");
+    if (!coordinator || coordinator.issueId !== issueId || await stalledRunStillOwned(tx, companyId, runId)) return;
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
     await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(runScope(companyId, runId)).for("no key update");
     const [run] = await tx.select().from(heartbeatRuns).where(runScope(companyId, runId));
@@ -388,15 +405,13 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     const stop = readStallTurnStop(run?.resultJson);
     if (run?.status !== "cancelled" || !hold || !stop) return;
     // No finalizer will come for a cancelled run without a result: a hold that its own release did not make must close it.
-    // But not while this controller still ends the provider. Its lease is its right to save the Runner's commands: without
-    // it the command that ends the provider is refused, and the controller leaves the Runner alive for a next owner.
-    const stillEnding = !stop.settlement && activeNativeExecutionRunIds.has(runId);
-    if (coordinator && !stillEnding && !coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase)) {
+    if (!coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase)) {
       await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null,
-        recoveryState: "blocked", failureCode: RUN_STALLED_CODE, updatedAt: new Date() }).where(eq(nativeRunFinalizations.runId, runId));
+        recoveryState: "blocked", failureCode: RUN_STALLED_CODE, updatedAt: new Date() }).where(and(
+          eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
     }
     const now = new Date();
-    if (stop.settlement?.settled && !activeNativeExecutionRunIds.has(runId)) {
+    if (stop.settlement?.settled && !record(hold.evidence.stalledConversation).keptCheckpoint) {
       const person = await personOfRun(tx, run);
       const keptCheckpoint = person ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, false) : undefined;
       await tx.update(issueRecoveryActions).set({ cause: STALLED_CONVERSATION_KEPT, updatedAt: now,
@@ -404,14 +419,14 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
         nextAction: `Paperclip stopped a run whose turn made no progress for ${minutes(stop.limitMs)}. ` + (keptCheckpoint
           ? `Its conversation is saved. A message from ${person!.name} continues it. A message from anyone else starts a new conversation in its place, and this one can't be continued after that.`
           : "Its conversation has no saved point. The next message starts a new conversation."),
-      }).where(eq(issueRecoveryActions.id, hold.id));
-      if (!hold.evidence.stalledConversation) await logStalledStop(tx, run, stop, keptCheckpoint ? "held_with_saved_point" : "held_without_saved_point");
+      }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
+      if (!hold.evidence.stalledConversation) logStalledStop(run, stop, keptCheckpoint ? "held_with_saved_point" : "held_without_saved_point");
     } else if (stop.settlement && !stop.settlement.settled) {
       await tx.update(issueRecoveryActions).set({ cause: STALLED_STOP_UNSETTLED, updatedAt: now,
         nextAction: `Paperclip cancelled a run whose turn made no progress for ${minutes(stop.limitMs)}, but could not confirm that its Runner stopped. `
           + "Open the run and check its environment. Once the run has stopped, the next message starts a new conversation.",
-      }).where(eq(issueRecoveryActions.id, hold.id));
-      if (!hold.nextAction?.includes("could not confirm")) await logStalledStop(tx, run, stop, "held_without_saved_point");
+      }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
+      if (!hold.nextAction?.includes("could not confirm")) logStalledStop(run, stop, "held_without_saved_point");
     }
     // A message that came while the stop was under way waits for this decision.
     if (stop.settlement) await notifyDeferredWakesForIssue(tx, { companyId, issueId });
@@ -468,7 +483,8 @@ export async function saveStalledFirstConversation(db: Db, input: { companyId: s
     if (!row || row.lastRunId || record(row.sessionParamsJson).sessionId || !row.goalSourceId?.endsWith(`:${runId}`)) return;
     await tx.update(agentTaskSessions).set({ sessionParamsJson: await sharedAudienceSessionParams(tx, { ...context.sessionParamsJson, sessionId: run.nativeSessionId },
       context.sharedAudience, { companyId, runId }), sessionDisplayId: typeof saved.providerSessionId === "string" ? saved.providerSessionId : saved.sessionId,
-      lastRunId: runId, lastError: null, updatedAt: new Date() }).where(eq(agentTaskSessions.id, row.id));
+      lastRunId: runId, lastError: null, updatedAt: new Date() }).where(and(
+        eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.id, row.id)));
   });
 }
 
