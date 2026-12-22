@@ -47,6 +47,8 @@ import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-to
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
+import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
 import { failedAtRunnerStageUpload, pinKeptRestart } from "./native-runtime/kept-restart-source.fork.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode, isRecoveryRun }
   from "./continuation-cause.js";
@@ -206,7 +208,8 @@ export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.
 // Fork: these releases already have their own decision and receiver checks.
 export function restartOwnsKeep(evidence: Record<string, unknown>) {
   const fresh = object(evidence.freshContinuation);
-  return fresh.restartWithoutSavedInput === true || fresh.keptCheckpoint != null;
+  return fresh.restartWithoutSavedInput === true || fresh.keptCheckpoint != null || fresh.restartStageUpload === true
+    || (fresh.failureCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT && !fresh.preTurnWriter);
 }
 
 /** A new execution environment need not replace a conversation the failed run never used. */
@@ -1240,11 +1243,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // No turn to replay: even a continuation on a different machine can keep the task's session.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
   // Fork: the upload and no-input restart policies have their own checkpoint pins.
-  const stage = !providerCrash && failedAtRunnerStageUpload(run) && await nativeSessionUntouchedByRun(tx, run);
-  const preTurnWriter = providerCrash || stage ? null : await preTurnRetrySession(tx, { companyId, issueId: issue.id,
+  const stage = failedAtRunnerStageUpload(run);
+  const handover = run.errorCode === NATIVE_WARM_OWNER_HANDOVER_TIMEOUT;
+  const untouched = !providerCrash && (stage || handover) && run.runtimeMode === "native" && run.contextSnapshot?.forceFreshSession !== true
+    && await readProviderAttemptOutcome(tx, { companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started";
+  const preTurnWriter = providerCrash || stage || handover ? null : await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
-  const restart = !providerCrash && !stage && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
-  const sessionKept = providerCrash || stage || preTurnWriter !== null || restart;
+  const restart = !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
+  const sessionKept = providerCrash || untouched || preTurnWriter !== null || restart;
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -1275,10 +1281,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // on the decision that can let its own successor read the checkpoint.
   const savedWake = delivery === "saved_input" ? await markSavedInputContinuation(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, sourceRunId: run.id, sessionKept, reviewWakeId: review?.id }) : undefined;
-  const keptCheckpoint = restart || (stage && (delivery === "recorded" || savedWake))
-    ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage, savedWake) : undefined;
+  const keptCheckpoint = restart || (stage && untouched && (delivery === "recorded" || savedWake))
+    ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage && untouched, savedWake) : undefined;
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     ...(keptCheckpoint ? { keptCheckpoint } : {}),
+    // No pin is also a decision: only the restart rules may select a writer.
+    ...(stage && untouched && !keptCheckpoint ? { restartStageUpload: true } : {}),
     // Fork: interrupted setup can keep the prior writer without a checkpoint
     // of its own. Distinguish that decision from the existing lease-only keep.
     ...(restart ? { restartWithoutSavedInput: true } : {}),

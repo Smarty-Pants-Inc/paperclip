@@ -17,7 +17,7 @@ type Source = { companyId: string; runId: string; issueId?: string; agentId?: st
 
 /** A failure of this run, not just its last attempt. Missing usage/acceptance is not a proof:
  * require a before-turn receipt or a controller that never acquired this run's authority. */
-export async function preTurnFailure(db: Reader, input: Source) {
+export async function preTurnFailure(db: Reader, input: Source, legacy = false) {
   const [row] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: boundRunIssueIdSql(), sessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId,
@@ -70,7 +70,10 @@ export async function preTurnFailure(db: Reader, input: Source) {
     return { ...row, sessionId: saved.sessionId };
   }
   if (row.mode !== "native") return null;
-  if (failedOnlyOnControllerLease(row) || failedAtRunnerStageUpload(row)) return row;
+  // Fork: after settlement only the restart selector can pass the upload barrier.
+  // The older unpinned receipt reader checks its original pointer separately.
+  if (failedAtRunnerStageUpload(row)) return !legacy && result.freshContinuationSupersededAt ? null : row;
+  if (failedOnlyOnControllerLease(row)) return row;
   if (!row.issueId || !row.sessionId || !row.runnerInstanceId || row.lease || row.adopted
     || (row.phase !== "terminal_failure" && row.phase !== "retryable_failure")) return null;
   // This module is also loaded from the queue's startup graph.
@@ -145,7 +148,7 @@ export async function preTurnRetrySession(db: Reader, input: Required<Source>, l
  * Under the task lock, recover the ID only from an unchanged pointer that
  * predates that attempt and agrees with its recorded conversation. */
 export async function legacyPreTurnWriter(db: Reader, input: Required<Source>) {
-  const source = await preTurnFailure(db, input);
+  const source = await preTurnFailure(db, input, true);
   if (!source || source.mode !== "native" || !source.sessionId ||
       !(failedOnlyOnControllerLease(source) || failedAtRunnerStageUpload(source))) return null;
   const saved = await savedTaskSession(db, input, true);
