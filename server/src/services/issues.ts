@@ -16560,6 +16560,14 @@ export function issueService(db: Db) {
       if (!comment) throw new Error("Failed to create issue comment");
       if (insertedNewComment && authorType === "user" && issue.conversationAgentId) {
         await emitChatStartedIfFirstOwnerTurn(dbOrTx, { issueId, actor, commentIds: [comment.id] });
+      } else if (insertedNewComment && !issue.conversationAgentId && authorType === "user"
+          && actor.userId && actor.userId === comment.authorUserId && !actor.agentId && !createdByRunId
+          && comment.body.trim() && comment.body.trim() !== "/new") {
+        // POST comments can reopen blocked → todo, keep in_progress, or arrive
+        // while todo. Bind against the pending hand-back, with responsibility
+        // under this lock.
+        const { recordSavedInputReply } = await import("./fresh-continuation-fallback.js");
+        await recordSavedInputReply(dbOrTx, comment);
       }
       if (options?.completionReply && actor.agentId && createdByRunId) await acknowledgeChatCompletionReply(dbOrTx, createdByRunId, comment.id);
 

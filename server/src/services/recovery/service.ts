@@ -952,6 +952,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "configuration_incomplete",
   "pi_model_provider_required",
   "native_provider_model_rejected",
+  // Fork: every automatic attempt would meet the same refusal.
+  "native_turn_start_refused",
   "provider_tool_definition_invalid",
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",
