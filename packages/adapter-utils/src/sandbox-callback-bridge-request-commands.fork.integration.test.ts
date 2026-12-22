@@ -71,13 +71,17 @@ async function startBridge(options: { answer?: (body: string) => Promise<void>; 
   cleanups.push(async () => { api.closeAllConnections(); await new Promise((resolve) => api.close(resolve)); });
 
   const commands: string[] = [], pollsWithText: boolean[] = [];
+  let running = 0; // Commands other than polls. A caller has its answer before the command that wrote it has ended.
   const bridge = (await startAdapterExecutionTargetPaperclipBridge({
     runId: "run-commands", adapterKey: "codex", runtimeRootDir: null, hostApiToken: "token",
     hostApiUrl: `http://127.0.0.1:${(api.address() as AddressInfo).port}`, enableSandboxDuplexBridge: false, timeoutSec: 30,
     target: { kind: "remote", transport: "sandbox", remoteCwd: root, timeoutMs: 30_000, streamRunLogs: false,
       runner: { execute: async (input) => {
+        const poll = purpose(input.args?.at(-1) ?? "", "") === "empty poll";
+        if (!poll) running += 1;
         const result = await run(input.command, input.args ?? [], input);
         commands.push(purpose(input.args?.at(-1) ?? "", result.stdout));
+        if (!poll) running -= 1;
         if (commands.at(-1) === "poll") pollsWithText.push(/^\t/m.test(result.stdout));
         if (commands.at(-1) === "poll") await options.afterPoll?.(path.join(bridge.env.PAPERCLIP_BRIDGE_QUEUE_DIR!, "requests"));
         return result;
@@ -95,14 +99,17 @@ async function startBridge(options: { answer?: (body: string) => Promise<void>; 
     return response.status;
   };
   const spent = () => commands.filter((command) => command !== "empty poll" && command !== "other");
-  return { post, get, asked, bodies, commands, pollsWithText, spent, requests, queued: () => readdirSync(requests).filter((name) => name.endsWith(".json")) };
+  const queued = () => readdirSync(requests).filter((name) => name.endsWith(".json"));
+  /** The queue is empty, and every command that a request cost has ended and is counted. */
+  const done = () => until(() => queued().length === 0 && running === 0);
+  return { post, get, asked, bodies, commands, pollsWithText, spent, requests, queued, done };
 }
 
 describe("what a request on the file bridge costs in commands", () => {
   it("one after the other: a read costs a poll and a write, and the queue is empty after each", async () => {
     const bridge = await startBridge();
     for (const word of ["one", "two", "three"]) expect(await bridge.get(word)).toBe(200);
-    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(await bridge.done()).toBe(true);
     expect(bridge.asked).toEqual(["one", "two", "three"].map((word) => `GET /api/issues/${word}`));
     expect(bridge.spent()).toEqual(["poll", "write", "poll", "write", "poll", "write"]);
   }, 60_000);
@@ -129,7 +136,7 @@ describe("what a request on the file bridge costs in commands", () => {
     const bridge = await startBridge();
     const words = ["first", "zwölf Äpfel 🍏", "third\nwith a line and a tab\t."];
     for (const text of words) expect((await bridge.post(text)).status).toBe(200);
-    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(await bridge.done()).toBe(true);
     expect(bridge.bodies.map((body) => (JSON.parse(body) as { text: string }).text)).toEqual(words);
     expect(bridge.spent()).toEqual(words.flatMap(() => ["poll", "read", "write"]));
   }, 60_000);
@@ -138,7 +145,7 @@ describe("what a request on the file bridge costs in commands", () => {
     const { createBridgeBodyReservation, getBridgeBodyReservedBytesForTest, HTTP2_BRIDGE_MAX_PROCESS_BODY_BYTES } = await import("./http2-bridge-server.js");
     const bridge = await startBridge();
     expect((await bridge.post("before")).status).toBe(200);
-    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(await bridge.done()).toBe(true);
     const others = createBridgeBodyReservation();
     cleanups.push(async () => others.release());
     const next = async () => { const polls = bridge.commands.length; return until(() => bridge.commands.length > polls + 2); };
@@ -146,7 +153,7 @@ describe("what a request on the file bridge costs in commands", () => {
     const taking = setInterval(() => others.reserve(HTTP2_BRIDGE_MAX_PROCESS_BODY_BYTES - getBridgeBodyReservedBytesForTest()), 1);
     try { expect(await next()).toBe(true); } finally { clearInterval(taking); }
     expect((await bridge.post("while it is full")).status).toBe(503);
-    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(await bridge.done()).toBe(true);
     others.release();
     expect(await next()).toBe(true);
     expect(await bridge.get("after")).toBe(200);
@@ -163,6 +170,7 @@ describe("what a request on the file bridge costs in commands", () => {
     const text = "x".repeat(200_000) + "the end";
     expect(await bridge.post(text)).toEqual({ status: 200, body: { got: JSON.stringify({ text }).length, last: JSON.stringify({ text }).slice(-20) } });
     expect(bridge.bodies).toEqual([JSON.stringify({ text })]);
+    expect(await bridge.done()).toBe(true);
     expect(bridge.spent()).toEqual(["poll", "size", "read", "write"]);
   }, 60_000);
 
@@ -172,7 +180,7 @@ describe("what a request on the file bridge costs in commands", () => {
     const answers = await Promise.all(words.map((text) => bridge.post(text)));
     answers.forEach(({ status, body }, index) => expect([status, body.got]).toEqual([200, JSON.stringify({ text: words[index] }).length]));
     expect(bridge.bodies.map((body) => (JSON.parse(body) as { text: string }).text).sort()).toEqual([...words].sort());
-    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    expect(await bridge.done()).toBe(true);
     // Never more than before: at most the four commands of a request that waited its turn, beside the polls.
     expect(bridge.spent().filter((command) => command !== "poll").length).toBeLessThanOrEqual(20 * 4);
   }, 60_000);
@@ -284,7 +292,9 @@ describe("what a request on the file bridge costs in commands", () => {
     } };
     const worker = await startSandboxCallbackBridgeWorker({ client, queueDir: path.join(root, "queue"), iterationTimeoutMs: 300, watchdogTimeoutMs: 60_000,
       authorizeRequest: () => null, handleRequest: async () => ({ status: 200 }) });
-    cleanups.push(() => worker.stop({ drainTimeoutMs: 100 })); // Also when a check below fails.
+    // Also when a check below fails: the next case starts with no poll of this one running, and with nothing held.
+    const stopped = async () => { await worker.stop({ drainTimeoutMs: 100 }); return until(() => ended === begun && getBridgeBodyReservedBytesForTest() === held); };
+    cleanups.push(stopped);
     expect(await until(() => begun === 1)).toBe(true);
     await sleep(1_500);
     expect([begun, ended, getBridgeBodyReservedBytesForTest() - held]).toEqual([1, 0, share]);
@@ -294,8 +304,7 @@ describe("what a request on the file bridge costs in commands", () => {
     expect([ended, late]).toEqual([1, share]);
     // A late answer that is still decoded, for nobody, has its share for that as well.
     expect(decoded).toEqual(timeoutMs === 600 ? [] : [share]);
-    await worker.stop({ drainTimeoutMs: 100 });
-    expect(await until(() => ended === begun && getBridgeBodyReservedBytesForTest() === held)).toBe(true);
+    expect(await stopped()).toBe(true);
   }, 60_000);
 
   it("a poll's share is held while its text is decoded, and what the worker keeps of it is reserved from then on", async () => {
@@ -318,13 +327,13 @@ describe("what a request on the file bridge costs in commands", () => {
     await writeFile(path.join(queue, "requests", "one.json"), request);
     const worker = await startSandboxCallbackBridgeWorker({ client, queueDir: queue, authorizeRequest: () => null,
       handleRequest: async () => { serving.push(getBridgeBodyReservedBytesForTest() - held); return { status: 200 }; } });
-    cleanups.push(() => worker.stop({ drainTimeoutMs: 100 }));
+    const stopped = async () => { await worker.stop({ drainTimeoutMs: 1_000 }); return until(() => getBridgeBodyReservedBytesForTest() === held); };
+    cleanups.push(stopped);
     expect(await until(() => serving.length === 1)).toBe(true);
     expect(decoded).toEqual([share]);
     expect(serving[0]).toBeGreaterThanOrEqual(6 * request.length);
     expect(serving[0]).toBeLessThan(share);
-    await worker.stop({ drainTimeoutMs: 1_000 });
-    expect(await until(() => getBridgeBodyReservedBytesForTest() === held)).toBe(true);
+    expect(await stopped()).toBe(true);
   }, 60_000);
 
   // The real script prints the queue, and then its shell ends with an error, or never ends and is stopped at the time limit.
