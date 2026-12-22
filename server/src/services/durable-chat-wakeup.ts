@@ -1,6 +1,7 @@
 import { slackDeliveryMeetsMentionRequirement } from "./chat-channels/slack/wake-authority.js";
 import { createHash } from "node:crypto";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, issues, type Db } from "@paperclipai/db";
+import { CHAT_PROVIDERS } from "@paperclipai/shared";
 import { and, desc, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-authorization-error.js";
@@ -94,6 +95,12 @@ export function registerInboundChatSenderAuthority(db: Db, authority: InboundCha
 
 export function inboundChatSenderAuthority(db: Db): InboundChatSenderAuthority | undefined {
   return inboundChatSenderAuthorities.get(db);
+}
+
+/** A chat run on a task in review is not checked out; its setup asks the chat about every sender instead. */
+export function isReviewedChatRun(issueStatus: string | null | undefined, source: unknown): boolean {
+  return issueStatus === "in_review" &&
+    CHAT_PROVIDERS.some((provider) => source === `chat:${provider}` || source === `chat:${provider}:recovery`);
 }
 
 export interface FailedChatRunRetryAuthorizationInput {

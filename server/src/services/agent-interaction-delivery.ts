@@ -4,7 +4,7 @@ import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeat
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
-import { inboundChatSenderAuthority } from "./durable-chat-wakeup.js";
+import { inboundChatSenderAuthority, isReviewedChatRun } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
@@ -433,8 +433,8 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
   if (run.status !== "queued") return { run, denied: false, denials: {} };
   const issueId = run.nativeIssueId ?? run.issueId ?? string(record(run.contextSnapshot).issueId);
   return db.transaction(async tx => {
-    if (issueId) await tx.select({ id: issues.id }).from(issues)
-      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
+    const [issue] = issueId ? await tx.select({ status: issues.status }).from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update") : [];
     const wakes = await tx.select(INTERACTION_WAKE_COLUMNS).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
       or(eq(agentWakeupRequests.runId, run.id), run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined),
@@ -449,7 +449,9 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
       [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
-    const authority = current.startedAt ? undefined : inboundChatSenderAuthority(db);
+    // The setup of a reviewed chat run makes the same check, and fails the run.
+    const authority = current.startedAt || isReviewedChatRun(issue?.status, record(current.contextSnapshot).source)
+      ? undefined : inboundChatSenderAuthority(db);
     const senderMayStart = authority && issueId
       ? (commentId: string) => authority(tx as unknown as Db, { companyId: run.companyId, issueId, commentId }) : undefined;
     if (issueId && allIds.length) {

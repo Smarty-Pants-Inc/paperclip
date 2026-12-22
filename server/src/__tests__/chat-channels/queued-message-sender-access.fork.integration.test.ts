@@ -55,23 +55,29 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     return heartbeat;
   }
 
-  /** One server slot, held by another agent's turn on an ordinary task. */
+  /** One server slot, held by another agent's turn on an ordinary task. The file's cases share the slot, and a run
+   * an earlier case left waiting starts first. So the scheduler makes its passes until no run of this case waits. */
   async function fullServer(companyId: string, agentId: string, heartbeat: ReturnType<typeof heartbeatService>, turn: ReturnType<typeof turns>) {
     vi.stubEnv("PAPERCLIP_SERVER_MAX_RUNNING_RUNS", "1");
     const [task] = await h.db.insert(issues).values({ companyId, title: "Long task", status: "todo", assigneeAgentId: agentId }).returning();
     await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned", payload: { issueId: task!.id },
       requestedByActorType: "system", requestedByActorId: null, contextSnapshot: { issueId: task!.id, taskId: task!.id, wakeReason: "issue_assigned" } });
     await turn.holding();
+    const waiting = () => h.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
+    const schedule = async () => {
+      for (let pass = 0; pass === 0 || (pass < 20 && (await waiting()).length > 0); pass++) {
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+      }
+    };
     return async () => {
       await turn.release();
       await vi.waitFor(async () => expect((await runsOf(task!.id))[0]!.status).toBe("succeeded"), wait);
       await heartbeat.drainActiveRunExecutions();
-      // The scheduler's own passes, as a server makes them.
-      await heartbeat.resumeQueuedRuns();
-      await heartbeat.drainActiveRunExecutions();
+      await schedule();
       await heartbeat.reconcileStrandedAssignedIssues();
-      await heartbeat.resumeQueuedRuns();
-      await heartbeat.drainActiveRunExecutions();
+      await schedule();
     };
   }
 

@@ -390,6 +390,7 @@ import {
 } from "./run-identity.js";
 import {
   authorizeFailedChatRunRetryWake,
+  isReviewedChatRun,
 } from "./durable-chat-wakeup.js";
 import { prepareHeartbeatGitHubLaunchers } from "./heartbeat-github-launchers.js";
 import {
@@ -417,7 +418,6 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  CHAT_PROVIDERS,
   ISSUE_BLOCKER_STALLED_WAKE_REASON,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
   isEnvironmentDriverSupportedForAdapter,
@@ -2877,12 +2877,7 @@ export function heartbeatService(
       }
       if (
         issueId &&
-        ((issueContext?.status === "in_review" &&
-          CHAT_PROVIDERS.some(
-            (provider) =>
-              context.source === `chat:${provider}` ||
-              context.source === `chat:${provider}:recovery`,
-          )) ||
+        (isReviewedChatRun(issueContext?.status, context.source) ||
           (context.source === "issue.interaction.respond" &&
             context.externalChatContinuation === true &&
             context.interactionKind === "ask_user_questions" &&
