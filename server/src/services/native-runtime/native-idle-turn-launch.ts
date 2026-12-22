@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { canonicalNativeJson } from "./canonical.js";
 import type { NativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
@@ -27,20 +27,22 @@ export function idleTurnCheck(cut: IdleTurnCut, suspendedPrefixBytes?: number): 
 
 // A tie cannot prove that work preceded the save. Check the source too if a run lost its binding.
 // Fork: asks the conversation's own runs, not every event of the company since the save. One caller holds the run's ownership row
-// meanwhile. A Runner serves one session of one task, so a run that lost its binding is found by the task. Every event moves its
-// run's updated_at on (run-activity-clock.ts), so a run last touched before the save holds none after it; an hour is left for
-// clocks that differ. OFFSET 0 keeps the planner from turning the check of each run into a read of all events.
+// meanwhile. A Runner serves one session of one task, so a run that lost its binding is found by the task, and its events by the
+// index on run, source and sequence (an event with a source always has one). Every event moves its run's updated_at on
+// (run-activity-clock.ts), so a run last touched before the save holds none after it; an hour is left for clocks that differ.
+// OFFSET 0 keeps the planner from turning the check of each run into a read of all events.
 const CLOCK_DIFFERENCE_MS = 60 * 60_000;
 export async function hasWorkSinceIdleSave(db: Pick<Db, "select">, owner: { companyId: string; issueId: string }, stamp: NativeHarnessBackupStamp) {
   const savedAt = new Date(stamp.completedAt), ownSession = eq(heartbeatRuns.nativeSessionId, stamp.normalizedSessionId);
+  const worked = (...source: SQL[]) => sql`exists (select 1 from ${heartbeatRunEvents} where ${and(
+    eq(heartbeatRunEvents.runId, heartbeatRuns.id), eq(heartbeatRunEvents.companyId, owner.companyId), ...source,
+    inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES), gte(heartbeatRunEvents.createdAt, savedAt))} offset 0)`;
   const [work] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, owner.companyId),
     or(ownSession, eq(heartbeatRuns.nativeIssueId, owner.issueId), eq(heartbeatRuns.issueId, owner.issueId)),
     gte(heartbeatRuns.updatedAt, new Date(savedAt.getTime() - CLOCK_DIFFERENCE_MS)),
-    sql`exists (select 1 from ${heartbeatRunEvents} where ${and(
-      eq(heartbeatRunEvents.runId, heartbeatRuns.id), eq(heartbeatRunEvents.companyId, owner.companyId),
-      or(ownSession, eq(heartbeatRunEvents.sourceInstanceId, stamp.runnerInstanceId)),
-      inArray(heartbeatRunEvents.eventType, PROVIDER_WORK_EVENT_TYPES), gte(heartbeatRunEvents.createdAt, savedAt))} offset 0)`)).limit(1);
+    or(and(ownSession, worked()),
+      worked(eq(heartbeatRunEvents.sourceInstanceId, stamp.runnerInstanceId), isNotNull(heartbeatRunEvents.sourceSeq))))).limit(1);
   return !!work;
 }
 

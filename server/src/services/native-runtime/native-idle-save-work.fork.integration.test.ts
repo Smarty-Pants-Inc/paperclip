@@ -42,7 +42,7 @@ describe.skipIf(!support.supported)("work since a conversation's idle save", () 
       return id;
     };
     const event = (runId: string, createdAt: Date, own: Partial<typeof heartbeatRunEvents.$inferInsert> = {}) => db.insert(heartbeatRunEvents).values({
-      companyId, runId, agentId, seq: Math.floor(Math.random() * 1e9), eventType: "item.started", createdAt, ...own });
+      companyId, runId, agentId, seq: Math.floor(Math.random() * 1e9), eventType: "item.started", createdAt, ...(own.sourceInstanceId ? { sourceSeq: 1 } : {}), ...own });
     return { companyId, agentId, issueId, otherIssueId, sessionId, runnerInstanceId, stamp, run, event, ask: () => hasWorkSinceIdleSave(db, { companyId, issueId }, stamp) };
   }
 
@@ -53,9 +53,11 @@ describe.skipIf(!support.supported)("work since a conversation's idle save", () 
     const busy = Array.from({ length: 200 }, () => randomUUID());
     await db.insert(heartbeatRuns).values(busy.map(id => ({ id, companyId: f.companyId, agentId: f.agentId, status: "succeeded", runtimeMode: "native" as const,
       nativeSessionId: randomUUID(), nativeIssueId: f.otherIssueId, finishedAt: now, updatedAt: now })));
-    await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, source_instance_id, created_at, payload)
-      select ${f.companyId}::uuid, r.id, ${f.agentId}::uuid, n, 'item.started', 'another-runner', ${now.toISOString()}::timestamptz, jsonb_build_object('text', repeat('x', 300))
-      from generate_series(1, 300) n cross join unnest(${sql.param(busy)}::uuid[]) r(id)`);
+    // Another conversation of the same task worked since, too.
+    const sameTask = await f.run(now, { nativeSessionId: randomUUID(), nativeIssueId: f.issueId });
+    await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, source_instance_id, source_seq, created_at, payload)
+      select ${f.companyId}::uuid, r.id, ${f.agentId}::uuid, n, 'item.started', 'another-runner', n, ${now.toISOString()}::timestamptz, jsonb_build_object('text', repeat('x', 300))
+      from generate_series(1, 300) n cross join unnest(${sql.param([...busy, sameTask])}::uuid[]) r(id)`);
     await db.execute(sql`analyze heartbeat_run_events`);
     await db.execute(sql`analyze heartbeat_runs`);
     const pages = async ({ query, params }: Statement) => {
@@ -67,7 +69,7 @@ describe.skipIf(!support.supported)("work since a conversation's idle save", () 
     expect(await f.ask()).toBe(false);
     const asked = sent.filter(({ query }) => query.includes("heartbeat_run_events"));
     expect(asked).toHaveLength(1);
-    expect(await pages(asked[0]!)).toBeLessThan(100);
+    expect(await pages(asked[0]!)).toBeLessThan(40);
   }, 60_000);
 
   // The question as it was asked before: every event of the company since the save.
