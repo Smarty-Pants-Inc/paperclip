@@ -63,10 +63,15 @@ test("opening a chat while a reply runs reads each finished run's history once",
     await page.goto(`/${f.company.issuePrefix}/chats/${f.agent.id}`);
     await expect(page.getByText(`Answer ${FINISHED - 1}`, { exact: true })).toBeVisible({ timeout: 45_000 });
     await expect.poll(() => finished.filter(id => reads.some(read => read.run === id)).length, { timeout: 20_000 }).toBeGreaterThan(0);
-    await page.waitForTimeout(4_000); // Every read, and any second one, is out by now.
+    await page.waitForTimeout(6_000); // Every read, and any second one, is out by now.
+    const live = () => reads.filter(read => !finished.includes(read.run));
+    const settledAt = live().length;
+    await page.waitForTimeout(5_000); // Longer than two rounds of the poll that stands in for a live line that is not ready.
     const perRun = finished.map(id => reads.filter(read => read.run === id).map(read => `${read.ms}${read.query}`));
-    console.log("chat-history-read-once", JSON.stringify({ utc: new Date().toISOString(), finished: perRun, live: reads.filter(read => !finished.includes(read.run)).map(read => `${read.ms}${read.query}`) }));
+    console.log("chat-history-read-once", JSON.stringify({ utc: new Date().toISOString(), finished: perRun, live: live().map(read => `${read.ms}${read.query}`) }));
     expect(Math.max(...perRun.map(list => list.length)), "reads of one finished run's history").toBe(1);
+    expect(live().filter(read => read.query.includes("afterSeq=0&")).length, "reads of the running reply's history from its first row").toBe(1);
+    expect(live().length - settledAt, "reads of the running reply while its live line is ready and brings nothing new").toBe(0);
   } finally {
     // The run that "is running" has no process behind it: end it in the database, where it was made.
     const sql = database();

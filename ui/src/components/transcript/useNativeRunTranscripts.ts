@@ -105,6 +105,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const [liveEnvironmentByRun, setLiveEnvironmentByRun] = useState<ReadonlyMap<string, "reused" | "fresh">>(new Map());
   const historyReadsRef = useRef(new Map<string, AbortSignal>());
   const readStartedAtRef = useRef(new WeakMap<AbortSignal, number>());
+  // A reader outlives a change of the live line's state, so it asks for the state as it is now.
+  const streamHealthyRef = useRef(false);
   const interruptedReadsRef = useRef(new Set<string>());
   // Runs whose terminal status the socket delivered before the run list caught up.
   const endedRunsRef = useRef(new Set<string>());
@@ -187,6 +189,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
 
 
   useEffect(() => {
+    streamHealthyRef.current = stream.healthy;
     const context = [stream.healthy, stream.epoch, retryGeneration, options.enabled, options.companyId, queryClient];
     const changed = context.map((value, index) => value !== refreshContextRef.current[index]);
     const streamChanged = changed[0] || changed[1];
@@ -400,7 +403,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         setHydratedRunIds((previous) => previous.has(run.id) ? previous : new Set([...previous, run.id]));
         if (pendingRefresh) {
           void refreshRun();
-        } else if ((isLive(run.status) && !stream.healthy) || failed) {
+        } else if ((isLive(run.status) && !streamHealthyRef.current) || failed) {
           timer = window.setTimeout(() => {
             timer = undefined;
             void refreshRun();
