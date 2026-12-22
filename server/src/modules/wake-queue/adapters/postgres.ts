@@ -41,7 +41,9 @@ import { nativeManualAdmissionHoldsExecution } from "../../../services/native-ru
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
-import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { appliedPiCutDecision, piCheckpointSession, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { hasNewerIssueRun } from "../../../services/native-runtime/native-run-ownership.js";
+import { eligibleIssueMonitorWait } from "../../../services/issue-monitors.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -93,7 +95,7 @@ import { executionRetryAccounting } from "../../../services/execution-recovery-a
 import { issueService, resolveChatOriginPublicationBindings } from "../../../services/issues.js";
 import { issueRecoveryActionService } from "../../../services/issue-recovery-actions.js";
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
-import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
+import { admitExplicitNativeContinuation, hasRequestedStopMark } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
@@ -1383,8 +1385,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
   if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;
-  // A committed task decision stands. A cancellation receipt alone still needs explicit new input.
-  const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx) }).from(nativeRunFinalizations)
+  // A committed task decision stands. A run-only cancellation did not decide the task.
+  const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx), decisionId: nativeRunFinalizations.decisionId }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),
       eq(nativeRunFinalizations.phase, "committed")));
   if (committed && !committed.runOnly) return false;
@@ -1431,6 +1433,36 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       ),
     )
     .limit(1);
+  // Fork: a cancelled Pi turn that nobody asked to stop leaves its own continuation,
+  // not a board block. A control's mark wins even if its terminal also says unknown.
+  const binding = { companyId: issue.companyId, issueId: issue.id, agentId: run.agentId, runId: run.id };
+  const cancellation = readRunCancellation(run.resultJson);
+  const cut = committed?.decisionId && run.driverKind === "pi_rpc" && run.nativeIssueId === issue.id &&
+    run.status === "cancelled" && run.errorCode === "cancelled" && cancellation?.source === "unknown" &&
+    cancellation.expected === false && cancellation.initiator.type === "system" && !hasRequestedStopMark(run) &&
+    !await personStoppedRun(tx, run) && await appliedPiCutDecision(tx, binding, committed.decisionId);
+  let repeatedCut = false;
+  if (cut) {
+    if (existing.length || issue.status !== "in_progress" || issue.assigneeUserId ||
+        issue.statusVersion !== run.resultJson?.statusVersionAfter || await hasNewerIssueRun(tx, binding)) return true;
+    const [prior] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), piCutWatchdog(),
+      sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${run.id}`)).limit(1);
+    repeatedCut = Boolean(prior);
+    if (!repeatedCut) {
+      const session = await piCheckpointSession(tx, binding);
+      const monitor = eligibleIssueMonitorWait(issue, run.agentId, now);
+      await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: issue.companyId, sourceIssueId: issue.id,
+        kind: "active_run_watchdog", ownerType: "system", returnOwnerAgentId: run.agentId,
+        cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${run.id}`,
+        evidence: { runId: run.id, originalFailureCode: run.errorCode, piCutDecisionId: committed.decisionId,
+          crashStatusVersion: issue.statusVersion, crashStatusDecisionId: issue.lastStatusDecisionId,
+          ...(session && { crashSession: session }), ...(monitor && { piCutMonitorAt: monitor }) },
+        nextAction: "The turn was interrupted. Paperclip will continue the task.", maxAttempts: 1, wakePolicy: null });
+      return true;
+    }
+  }
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
   if (issue.status !== "blocked") {
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);
@@ -1477,13 +1509,13 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       companyId: issue.companyId,
       sourceIssueId: issue.id,
       kind: "active_run_watchdog",
-      // Only the uncommitted turn is still eligible for the system's fresh continuation.
       ownerType: committed ? "board" : "system",
       returnOwnerAgentId: run.agentId,
       cause: "native_continuation_requires_reconciliation",
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}) },
-      nextAction: "The run stopped before it finished.",
+      nextAction: repeatedCut ? "The turn and its automatic follow-up were both interrupted. Review the task before retrying."
+        : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,

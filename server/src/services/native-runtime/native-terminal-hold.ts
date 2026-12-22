@@ -53,11 +53,24 @@ export function automaticTurnStillOwned(task: Pick<typeof issues.$inferSelect, k
 
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
 type CrashSession = { nativeSessionId: string; sessionId: string; providerSessionId: string };
-export type KeptPiCrash = CrashSession & RunBinding & { sourceRunId: string };
+export type KeptPiCrash = CrashSession & RunBinding & { sourceRunId: string; cancelledTurn?: true };
 
 /** The watchdog records the exact three identities only on the first crash of a saved Pi session.
  * A second failure consumes no more attempts, even with a different sandbox (or none). */
 export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<CrashSession | null> {
+  const session = await piCheckpointSession(db, binding);
+  if (!session) return null;
+  const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, session.nativeSessionId),
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
+      where source.company_id = ${binding.companyId} and source.id = ${binding.runId})`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return previous?.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE ? null : session;
+}
+
+// Fork: a committed Pi cancellation and an attach crash need the same three identities.
+export async function piCheckpointSession(db: Db, binding: RunBinding): Promise<CrashSession | null> {
   const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'` }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.id, binding.runId),
@@ -69,13 +82,6 @@ export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<
     || identity.issueId !== binding.issueId || identity.agentId !== binding.agentId || identity.sessionId !== run.nativeSessionId
     || typeof checkpoint?.sessionId !== "string" || !checkpoint.sessionId
     || typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId) return null;
-  const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
-    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
-      where source.company_id = ${binding.companyId} and source.id = ${binding.runId})`))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (previous?.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) return null;
   return { nativeSessionId: run.nativeSessionId, sessionId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId };
 }
 
@@ -95,12 +101,12 @@ export async function crashSourceStillSaved(tx: Db, binding: RunBinding) {
 /** A wake can demand an exact resume, but only the watchdog's committed delivery can authorize one.
  * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
-  const [row] = await db.select({ sourceRunId: heartbeatRuns.retryOfRunId, evidence: issueRecoveryActions.evidence })
+  const [row] = await db.select({ sourceRunId: heartbeatRuns.retryOfRunId, evidence: issueRecoveryActions.evidence, cause: issueRecoveryActions.cause })
     .from(heartbeatRuns).innerJoin(issueRecoveryActions, and(
       eq(issueRecoveryActions.companyId, heartbeatRuns.companyId), eq(issueRecoveryActions.sourceIssueId, binding.issueId),
       eq(issueRecoveryActions.returnOwnerAgentId, heartbeatRuns.agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
       eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.outcome, "restored"),
-      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+      or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), piCutWatchdog()),
       sql`${issueRecoveryActions.id}::text = ${heartbeatRuns.contextSnapshot}->>'recoveryActionId'`,
       sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${heartbeatRuns.id}::text`,
     )).innerJoin(agentTaskSessions, and(
@@ -112,11 +118,13 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
       eq(heartbeatRuns.agentId, binding.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`));
   const fresh = row?.evidence.freshContinuation as { session?: string; failureCode?: string; sourceRunId?: string } | undefined;
   const saved = row?.evidence.crashSession as Partial<CrashSession> | undefined;
+  const cut = row?.cause === NATIVE_TERMINAL_HOLD_CAUSE;
   if (!row?.sourceRunId || row.evidence.runId !== row.sourceRunId || row.evidence.continuationDelivery !== "delivered"
-    || fresh?.sourceRunId !== row.sourceRunId || fresh?.session !== "kept" || fresh.failureCode !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE
+    || fresh?.sourceRunId !== row.sourceRunId || fresh?.session !== "kept" || fresh.failureCode !== (cut ? "cancelled" : NATIVE_PROVIDER_CRASH_HOLD_CAUSE)
     || typeof saved?.nativeSessionId !== "string" || !saved.nativeSessionId || typeof saved.sessionId !== "string" || !saved.sessionId
     || typeof saved.providerSessionId !== "string" || !saved.providerSessionId) return null;
-  return { ...binding, sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
+  if (cut && !await appliedPiCutDecision(db, { ...binding, runId: row.sourceRunId }, row.evidence.piCutDecisionId)) return null;
+  return { ...binding, ...(cut && { cancelledTurn: true as const }), sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
     sessionId: saved.sessionId, providerSessionId: saved.providerSessionId };
 }
 
@@ -168,6 +176,25 @@ export function systemHeldNativeTerminalHoldCondition() {
     ),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;
+}
+
+// Fork: only the release writer can mint this receipt. It is never inferred from the incoming wake.
+export function piCutWatchdog() {
+  return and(eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
+    sql`${issueRecoveryActions.evidence}->>'piCutDecisionId' is not null`)!;
+}
+
+export async function appliedPiCutDecision(db: Db, binding: RunBinding, decisionId: unknown) {
+  if (typeof decisionId !== "string") return false;
+  const [decision] = await db.select({ id: statusDecisions.id }).from(statusDecisions)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, binding.companyId),
+      eq(nativeRunFinalizations.issueId, binding.issueId), eq(nativeRunFinalizations.runId, binding.runId),
+      eq(nativeRunFinalizations.phase, "committed"), eq(nativeRunFinalizations.decisionId, statusDecisions.id)))
+    .where(and(eq(statusDecisions.companyId, binding.companyId), eq(statusDecisions.issueId, binding.issueId),
+      eq(statusDecisions.runId, binding.runId), sql`${statusDecisions.id}::text = ${decisionId}`,
+      eq(statusDecisions.reasonCode, "cancellation_run_only"), eq(statusDecisions.applicationState, "applied"),
+      runOnlyCancellationCondition(db)));
+  return Boolean(decision);
 }
 
 /** A committed cancellation can just release run resources. It gives the task no new direction. */

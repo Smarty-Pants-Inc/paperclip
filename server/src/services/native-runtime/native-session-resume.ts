@@ -1335,7 +1335,9 @@ export function rebindNativeSessionCheckpoint(input: {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
     if (!crash || !input.requireSameSession || input.previousRun.supersededByFreshContinuation !== true
-      || input.previousRun.errorCode !== NATIVE_PROVIDER_PROCESS_CRASHED || input.previousRun.id !== crash.sourceRunId
+      // Fork: only the exact delivered run-only cancellation may substitute for an attach crash.
+      || input.previousRun.errorCode !== (crash.cancelledTurn ? "cancelled" : NATIVE_PROVIDER_PROCESS_CRASHED)
+      || input.previousRun.id !== crash.sourceRunId
       || binding.companyId !== crash.companyId || binding.issueId !== crash.issueId || binding.agentId !== crash.agentId
       || binding.runId !== crash.runId || provider.kind !== "pi_rpc" || session.normalizedSessionId !== crash.nativeSessionId
       || saved.sessionId !== crash.sessionId || saved.providerSessionId !== crash.providerSessionId) return null;
