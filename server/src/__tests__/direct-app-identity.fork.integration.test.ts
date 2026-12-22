@@ -6,7 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns,
   issues, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolProfiles } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { createListingFixture } from "./helpers/tool-gateway-listing-fixture.js";
+import { createListingFixture, recordingDb } from "./helpers/tool-gateway-listing-fixture.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { acceptSteeredIdentity, captureRunIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
@@ -75,17 +75,26 @@ describe("direct names after an accepted instruction", () => {
       expect(initial.context?.id).toBeTruthy();
       await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "agent", targetId: agentId });
       await db.insert(connectionGrants).values({ companyId, connectionId, kind: "organization", isDefault: true });
-      const gateway = createToolGatewayService(db, { toolActionSigningSecret: randomUUID() });
+      const recorded = recordingDb(db);
+      const gateway = createToolGatewayService(recorded.db, { toolActionSigningSecret: randomUUID() });
       const apps = createLiveAssignedMcpTools({ db, binding, gateway, budget: { toolCatalog: undefined } });
       authority = new PaperclipRunnerToolAuthority(db, { ...binding, assignedMcpTools: apps });
       await authority.prepareDirectTools();
-      const search = async () => (await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "tool_0001" } }) as
+      const search = async (query: string) => (await apps.execute({ tool: SEARCH_TOOL, arguments: { query } }) as
         Awaited<ReturnType<typeof gateway.searchRunTools>>).tools[0]!;
-      const old = await search();
       const name = apps.directToolNames!.find(key => key.includes("tool_0001"))!;
       expect(name, JSON.stringify(apps.directToolNames)).toBeTruthy();
+      const old = await search(name);
+      expect(old.name).toBe(name); // A wrapper using the exact direct alias still owns its ref.
       const direct = (query: string) => apps.execute({ tool: name, arguments: { query } });
-      await direct("before");
+      const candidateReads = async (query: string) => {
+        recorded.statements.length = 0;
+        await direct(query);
+        return recorded.statements.filter(s => s.includes('from "tool_catalog_entries" inner join "tool_connections"') &&
+          s.includes('"version_hash"') && !s.includes('"input_schema"')).length;
+      };
+      const unchanged = await candidateReads("before");
+      expect(unchanged).toBe(1); // Invocation only, no second lookup for discovery.
       expect(calls).toEqual(["before"]);
       const author = scenario === "same person" ? a : b;
       const message = await issueService(db).addComment(issueId, "Check April.", { userId: author }, { authorType: "user" });
@@ -108,10 +117,11 @@ describe("direct names after an accepted instruction", () => {
           eq(toolCatalogEntries.companyId, companyId), eq(toolCatalogEntries.id, f.entries[1]!.id)));
         await expect(direct("after")).rejects.toMatchObject({ reasonCode: "tool_definition_changed" });
       } else {
-        await wrap(await search());
-        await direct("after");
+        await wrap(await search("tool_0001"));
+        expect(await candidateReads("after")).toBe(unchanged + 1);
+        expect(await candidateReads("again")).toBe(unchanged);
         await expect(wrap(old)).rejects.toMatchObject({ reasonCode: "run_tool_reference_invalid" });
-        expect(calls).toEqual(["before", "wrapped", "after"]);
+        expect(calls).toEqual(["before", "wrapped", "after", "again"]);
         const audit = await db.select({ user: activityLog.responsibleUserId }).from(activityLog).where(and(
           eq(activityLog.companyId, companyId), eq(activityLog.runId, run!.id), eq(activityLog.action, "tool_gateway.call_completed")))
           .orderBy(activityLog.createdAt);
