@@ -8,7 +8,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueRecoveryActions, issues,
+  heartbeatRuns, issueComments, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -281,6 +281,12 @@ describe("a task on hold after a failed setup", () => {
       await f.later(90);
     }
     expect((await f.continuations()).map(run => run.errorCode)).toEqual(Array(12).fill("setup_failed"));
+    // One notice for the whole wait. It says that the task goes on by itself, and it names the latest try.
+    const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
+    expect(notices.map(notice => notice.presentation?.title)).toEqual(["Waiting for a machine"]);
+    expect(notices[0]!.body).toContain("It tries again by itself");
+    expect(notices[0]!.metadata?.sourceRunId).toBe((await f.runs()).at(-1)!.id);
+    expect(notices[0]!.updatedAt.getTime()).toBeGreaterThan(notices[0]!.createdAt.getTime());
     f.machines.available = true;
     expect(await f.sweep(13 * 90)).toMatchObject({ outcome: "repaired" });
     expect((await f.continuations()).at(-1)).toMatchObject({ status: "succeeded" });
