@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createLocalAgentJwt, verifyLocalAgentJwt } from "../agent-auth-jwt.js";
+import { runTokenVerificationSecrets } from "../run-token-secret.fork.js";
 import { createRuntimeToolsToken, verifyRuntimeToolsToken } from "../runtime-tools-token.js";
 import { createRunnerAttachmentGrant, verifyRunnerAttachmentGrant } from "../services/native-runtime/runner-attachment-download.js";
 
@@ -54,11 +55,13 @@ describe("replacing the secret that signs run tokens", () => {
       expect(read(later)).toBeUndefined();
     });
 
-    it(`refuses ${name} made with the earlier secret without a set time, with one that cannot be read, and after it`, () => {
+    it(`refuses ${name} made with the earlier secret without a set time, with one that cannot be read or is too far off, and after it`, () => {
       configure(BEFORE);
       const earlier = make();
       for (const settings of [REPLACED, { ...OVERLAP, PAPERCLIP_AGENT_JWT_PREVIOUS_SECRET_UNTIL: undefined },
-        { ...OVERLAP, PAPERCLIP_AGENT_JWT_PREVIOUS_SECRET_UNTIL: "soon" }, { ...OVERLAP, PAPERCLIP_AGENT_JWT_PREVIOUS_SECRET_UNTIL: NOW }]) {
+        { ...OVERLAP, PAPERCLIP_AGENT_JWT_PREVIOUS_SECRET_UNTIL: "soon" }, { ...OVERLAP, PAPERCLIP_AGENT_JWT_PREVIOUS_SECRET_UNTIL: NOW },
+        // A slip in the year: no server keeps the earlier secret for longer than a day after its start.
+        { ...OVERLAP, PAPERCLIP_AGENT_JWT_PREVIOUS_SECRET_UNTIL: "2099-01-01T18:00:00.000Z" }]) {
         configure(settings);
         expect(read(earlier)).toBeUndefined();
       }
@@ -72,4 +75,14 @@ describe("replacing the secret that signs run tokens", () => {
       expect(read(last)).toBeUndefined();
     });
   }
+
+  it("counts the day from the start of the process, not from the moment of the question", () => {
+    const secrets = (until: string, now: string) => runTokenVerificationSecrets(
+      { ...OVERLAP, PAPERCLIP_AGENT_JWT_PREVIOUS_SECRET_UNTIL: until }, Date.parse(now), Date.parse(NOW));
+    expect(secrets("2026-01-02T12:00:00.000Z", NOW)).toEqual(["replacing-secret", "earlier-secret"]);
+    expect(secrets("2026-01-02T12:00:00.000Z", "2026-01-02T11:59:59.000Z")).toEqual(["replacing-secret", "earlier-secret"]);
+    // A second more, and it does not begin to verify later on either.
+    expect(secrets("2026-01-02T12:00:01.000Z", NOW)).toEqual(["replacing-secret"]);
+    expect(secrets("2026-01-02T12:00:01.000Z", "2026-01-02T11:00:00.000Z")).toEqual(["replacing-secret"]);
+  });
 });
