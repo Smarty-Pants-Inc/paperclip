@@ -233,6 +233,7 @@ import {
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
   NO_RUNNING_EXECUTION_NOTICE_TITLE,
+  buildWaitingForSetupNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryEscalationNotice,
   type StrandedRecoveryNoticeSeed,
@@ -5033,6 +5034,7 @@ export function recoveryService(
     const failureStage = input.latestRun?.errorCode === "native_session_interrupted"
       ? await readRunFailureStage(tx, input.issue.companyId, input.latestRun.id) : undefined;
     const versionFailure = isClaudeCodeVersionFailure(input.latestRun) ? describeClaudeCodeVersionFailure(input.latestRun) : null;
+    // Fork: say that the task goes on by itself when the sweep continues this hold.
     const waitsForSetup = recoveryCause === "stranded_assigned_issue" && retryOffered && recoveryAction.ownerType === "board"
       && input.latestRun?.agentId === input.issue.assigneeAgentId
       && isSetupFailureBeforeProviderWork({ errorCode: input.latestRun?.errorCode ?? null, resultJson: input.latestRun?.resultJson });
@@ -5041,6 +5043,7 @@ export function recoveryService(
         ? { title: "Assignment refused", tone: "danger", body: recoveryAction.nextAction, nextAction: recoveryAction.nextAction }
         : versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
+        : waitsForSetup ? buildWaitingForSetupNoticeSeed(readRunFailureCause(input.latestRun?.resultJson) === "lease_acquire_failed")
         : input.notice ?? (recoveryCause === "configuration_incomplete"
           ? buildConfigurationIncompleteRecoveryNoticeSeed(readConfigurationIncompletePayload(input.latestRun))
           : undefined),
