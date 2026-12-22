@@ -132,3 +132,29 @@ for (const width of [393, 1280]) {
     }
   });
 }
+
+// The order can have been changed in another window. The chat shows the order the server delivers in, so that "next" is
+// always the first of the waiting messages.
+test("waiting messages stand in the order the server delivers them", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await send(page, { action: "hold" });
+    await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    const texts = ["Sent first.", "Sent second."];
+    for (const text of texts) await send(page, text);
+    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(2, { timeout: 20_000 });
+    await inOrder(page, texts);
+    const chat = await json(await request.get(f.chatPath));
+    const queue = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+    const ids = queue.entries.map((entry: { comment: { id: string } }) => entry.comment.id);
+    await json(await request.put(`/api/issues/${chat.id}/queued-comments/order`, { data: {
+      queueId: queue.queueId, revision: queue.revision, orderedCommentIds: [...ids].reverse(),
+    } }));
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(2, { timeout: 30_000 });
+    await inOrder(page, [...texts].reverse());
+  } finally {
+    await f.restore();
+  }
+});

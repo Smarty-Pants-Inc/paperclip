@@ -805,6 +805,8 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 const NONE_WAITING: ReadonlySet<string> = new Set();
+/** From the end of a message's wait in the queue to the read that names its run. */
+const LEFT_QUEUE_GRACE_MS = 8_000;
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   composerInactive?: boolean; // the dock is drawn but inert until the task's pause state is known
@@ -2663,9 +2665,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // durable provenance on reload; never latch a browser-local delivery guess.
   const waitingInLogCommentIds = useSameEntries(currentWaitingInLogCommentIds ?? NONE_WAITING);
   // Fork: between two replies the queue can be read empty while the next message is on its way to the agent. A message seen
-  // waiting here keeps its place below until a run has it; after a reload the ordinary rules below decide.
-  const seenWaitingInLog = useRef(new Set<string>());
-  waitingInLogCommentIds.forEach(id => seenWaitingInLog.current.add(id));
+  // waiting here keeps its place below until a run has it, or for the moments the server needs to start that run: the
+  // running reply can also take it by reading the chat, and then no run ever names it. After that, and after a reload,
+  // the ordinary rules below decide.
+  const seenWaitingInLog = useRef(new Map<string, number | null>());
+  const [leftQueueRead, setLeftQueueRead] = useState(0);
+  waitingInLogCommentIds.forEach(id => seenWaitingInLog.current.set(id, null));
+  useEffect(() => {
+    const left = [...seenWaitingInLog.current].filter(([id, at]) => at === null && !waitingInLogCommentIds.has(id));
+    if (!left.length) return;
+    for (const [id] of left) seenWaitingInLog.current.set(id, Date.now());
+    window.setTimeout(() => setLeftQueueRead(read => read + 1), LEFT_QUEUE_GRACE_MS);
+  }, [waitingInLogCommentIds]);
   const pinnedInputIds = useMemo(() => {
     const acknowledged = new Set(inputHeardPoints.keys());
     const queuedTargets = new Map([
@@ -2680,12 +2691,16 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         (entry.kind === "thinking" || entry.kind === "tool_call" || entry.kind === "tool_result" || entry.kind === "diff" ||
           (entry.kind === "assistant" && Boolean(entry.text.trim())))));
     const pinned = new Set<string>();
+    const justWaited = (id: string) => {
+      const leftAt = seenWaitingInLog.current.get(id);
+      return leftAt === null || (leftAt !== undefined && Date.now() - leftAt < LEFT_QUEUE_GRACE_MS);
+    };
     let olderUnheard = false;
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
       if (comment.deletedAt || comment.authorType !== "user" || comment.conversationSessionGeneration != null || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
       // Fork: a message that waits in the log stays below everything already delivered, in the order sent.
       if (waitingInLogCommentIds.has(comment.id) ||
-        (seenWaitingInLog.current.has(comment.id) && !comment.consumedByRunId && !comment.steeredIntoRunId &&
+        (justWaited(comment.id) && !comment.consumedByRunId && !comment.steeredIntoRunId &&
           !runs.some(run => openingInputsByRun.get(run.id)?.questionIds.has(comment.id)))) {
         pinned.add(comment.id);
         olderUnheard = true;
@@ -2717,7 +2732,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return pinned;
   }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds,
-    rawTranscriptByRun, nativeTranscriptByRun, replyCommentsByRun, waitingInLogCommentIds]);
+    rawTranscriptByRun, nativeTranscriptByRun, replyCommentsByRun, waitingInLogCommentIds, leftQueueRead]);
 
   // Fork: a message that waited here is drawn at the start of the run that opens with it, also before the saved anchor that
   // says the same arrives; without this it would jump above the reply it waited for.
@@ -2726,6 +2741,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const run = runs.find(run => openingInputsByRun.get(run.id)?.questionIds.has(comment.id));
     return run ? [[comment.id, toMs(run.createdAt)] as const] : [];
   })), [conversationMode, comments, runs, openingInputsByRun, pinnedInputIds]));
+
+  // Fork: waiting messages stand in the order the server delivers them, which is the order sent unless someone changed it.
+  const waitingPlaces = useSameEntries(useMemo(() => {
+    const waiting = (queuedMessageQueue?.entries ?? []).map(entry => entry.comment).filter(comment => waitingInLogCommentIds.has(comment.id));
+    const ms = Math.max(...waiting.map(comment => toMs(comment.createdAt)));
+    const inSendOrder = waiting.every((comment, index) => index === 0 || toMs(comment.createdAt) >= toMs(waiting[index - 1]!.createdAt));
+    return new Map(inSendOrder ? [] : waiting.map((comment, index) => [comment.id, ms + index / 1_000] as const));
+  }, [queuedMessageQueue, waitingInLogCommentIds]));
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId: builtSteeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringOpeningSlotByCommentId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
@@ -3175,7 +3198,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
             ? toMs(comment.conversationAnchorAt)
             // A steered input sent before the opening read sits at the opening, after its work (rank).
-            : steeringOpeningSlotByCommentId.get(comment.id)?.ms ?? Math.max(toMs(comment.createdAt), (isInput && waitedInputRunStarts.get(comment.id)) || 0),
+            : steeringOpeningSlotByCommentId.get(comment.id)?.ms ?? Math.max(toMs(comment.createdAt), (isInput && (waitingPlaces.get(comment.id) ?? waitedInputRunStarts.get(comment.id))) || 0),
         rank: isInput ? steeringOpeningSlotByCommentId.get(comment.id)?.rank ?? 0 : 0,
         // A standalone opening reply can share its request's exact send time.
         // Input wins that tie even when the saved reply has no sequence yet.
@@ -3443,6 +3466,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     heldPaperclipRunnerFinalText,
     tailOwnerStartedAtMs,
     waitedInputRunStarts,
+    waitingPlaces,
   ]);
 
   const legacyTimelineAnchorsByRun = useMemo(() => {
