@@ -24236,6 +24236,11 @@ async function createRunnerdBackendWithinSessionClaim(
         });
       }, onDispatched: input.onTaskDispatched,
       mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
+      // Fork: name a shut-out in the run log, as the execution driver does for its own ingress.
+      onDialRefused: ({ httpStatus, refusals, redialInMs }) => {
+        void input.onLog?.("stderr", `[paperclip-runner] transport mode=plugin_task dial_refused http_status=${
+          httpStatus ?? "none"} refusals=${refusals} redial_in_ms=${redialInMs}\n`);
+      },
     };
     if (input.remoteWarmRecovery?.releasedSource && description.releaseResumeVersion !== 1) throw new Error("Plugin Runner release/resume unavailable");
     if (input.execution.session.lifecyclePolicy.mode === "warm" && (!credentials.accountIdentity || description.warmTaskVersion !== 1)) throw new Error("Plugin warm task capability or account unavailable");

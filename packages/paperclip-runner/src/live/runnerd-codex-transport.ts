@@ -10915,7 +10915,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const priorConnectionCount = this.#core.store.state.connectionCount;
         let recoveredHandle: RunnerProcessHandle;
         try {
-          const ticket = this.#core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+          const ticket = this.#core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
           await this.#core.flushCheckpoint();
           if (this.#closed || this.#failure !== null) return;
           recoveredHandle = restart(ticket, this.#core.store.state.identity, this.#restartConnection);

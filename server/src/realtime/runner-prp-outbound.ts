@@ -18,17 +18,20 @@ const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 5_000] as const;
 // Before the first authentication runnerd is usually still starting, and it
 // listens within tens of ms of its start: redial on a short fixed step for a
 // bounded number of dials, then fall back to the recovery backoff.
-// Fork: 250 ms steps for the same 3 s (they were 100 ms): most dials of an ordinary start met a port not open yet, and
-// each one counts toward the shut-out above. A start waits about 0.1 s longer at most.
-const STARTUP_REDIAL_MS = 250, STARTUP_FAST_REDIALS = 12;
+// Fork: each dial that meets a port not open yet counts toward the shut-out above, and most dials of an ordinary start
+// did. Measured on 396 production starts, a Runner listens about 0.3 s after the first dial, so that dial waits 300 ms
+// and the next ones come every 250 ms (they were 100 ms) for the same 3 s.
+const STARTUP_FIRST_DIAL_MS = 300, STARTUP_REDIAL_MS = 250, STARTUP_FAST_REDIALS = 12;
 // Fork: a dial the provider's edge turned away is not a Runner still starting, and dialling faster can prolong the
-// shut-out. A 429 waits for its Retry-After, or these steps; a refused or held dial starts as low as a starting Runner's
+// shut-out. A 429 waits for its Retry-After as sent, or these steps; a refused or held dial starts as low as a starting Runner's
 // redial, since the first dials of an ordinary start can meet a port that is not open yet, and doubles from there.
 // Every wait is jittered so runs do not return together.
 const RATE_LIMITED_REDIAL_MS = [2_000, 4_000, 8_000] as const;
 const REFUSED_REDIAL_MS = [100, 150, 250, 500, 1_000, 2_000, 4_000, 8_000] as const;
-// The last dial of a wait keeps this much of the deadline for the sign-in that follows it.
-const FINAL_REDIAL_RESERVE_MS = 5_000;
+// The last dial of a wait starts no later than this before the deadline, so its 15 s handshake and the sign-in still fit.
+// A refusal of that dial ends the wait. When a Retry-After asks for longer than the wait has, that one dial comes early on
+// purpose: without it a live run's conversation would be lost for certain. (A shorter wait keeps a quarter of itself.)
+const FINAL_REDIAL_RESERVE_MS = 20_000;
 // A runner can legitimately stay silent for many minutes while its provider
 // waits on a long foreground tool call. Protocol pings distinguish that quiet
 // but live runner from a half-open connection (for example a preview proxy that
@@ -433,6 +436,8 @@ export function connectRunnerPrpIngress(input: {
   authority: DurablePrpControlPlane;
   endpoint: RunnerIngressEndpoint;
   startupDeadlineMs?: number;
+  /** Fork: the Runner was launched a moment ago and may not listen yet; one held from before already does. */
+  runnerJustLaunched?: boolean;
   recoveryGraceMs?: number;
   /** How often to ping an authenticated runner connection. */
   livenessIntervalMs?: number;
@@ -513,13 +518,16 @@ export function connectRunnerPrpIngress(input: {
     let consecutiveRefreshes = 0;
     let refusals = 0;
     let recoveryDeadline = startupDeadline;
+    let waitMs = input.startupDeadlineMs ?? DEFAULT_STARTUP_DEADLINE_MS;
+    if (input.runnerJustLaunched) await delay(STARTUP_FIRST_DIAL_MS, abort.signal);
     // A runner whose connection lease lapsed exits without another
     // authenticated frame. Keep the authority's reason so the run log and the
     // terminal error name it instead of a generic transport loss.
     let leaseFailureCode: RunnerIngressFailureCode | null = null;
     while (!abort.signal.aborted) {
+      const dialledAt = Date.now();
       try {
-        input.onStateChange?.(attempt === 0 ? "connecting" : "reconnecting");
+        input.onStateChange?.(attempt + refusals === 0 ? "connecting" : "reconnecting");
         if (abort.signal.aborted) return;
         signInAttempts += 1;
         // A frame dispatched after the readiness wait (for example the welcome
@@ -583,6 +591,7 @@ export function connectRunnerPrpIngress(input: {
         }
         if (abort.signal.aborted) return;
         recoveryDeadline = Date.now() + recoveryGraceMs;
+        waitMs = recoveryGraceMs;
         const leaseFailure = input.authority.connectionLeaseFailure ?? null;
         if (leaseFailure) {
           leaseFailureCode = "runner_connection_lease_expired";
@@ -630,7 +639,9 @@ export function connectRunnerPrpIngress(input: {
             failure = refreshError;
           }
         }
-        if (Date.now() >= recoveryDeadline) {
+        const refusal = edgeRefusal(endpoint, error, statusCode);
+        const lastDialAt = recoveryDeadline - Math.min(FINAL_REDIAL_RESERVE_MS, waitMs / 4);
+        if (Date.now() >= recoveryDeadline || (refusal !== null && dialledAt >= lastDialAt)) {
           // A lapsed lease is the root cause even when a later reconnect
           // fails authentication; keep that failure as the cause.
           const signInProgress = currentSignInProgress(
@@ -666,7 +677,6 @@ export function connectRunnerPrpIngress(input: {
           failureReject(terminal);
           return;
         }
-        const refusal = edgeRefusal(endpoint, error, statusCode);
         if (refusal !== null) {
           const steps = refusal === "rate_limited" ? RATE_LIMITED_REDIAL_MS : REFUSED_REDIAL_MS;
           const asked = (error as { retryAfterMs?: number | null }).retryAfterMs ?? null;
@@ -674,9 +684,7 @@ export function connectRunnerPrpIngress(input: {
             ? asked * (1 + random() * 0.25)
             : steps[Math.min(refusals, steps.length - 1)]! * (0.75 + random() * 0.5);
           refusals += 1;
-          const remaining = recoveryDeadline - Date.now();
-          const redialInMs = Math.max(1, Math.round(Math.min(wait,
-            remaining > FINAL_REDIAL_RESERVE_MS ? remaining - FINAL_REDIAL_RESERVE_MS : remaining)));
+          const redialInMs = Math.max(1, Math.round(Math.min(wait, lastDialAt - Date.now())));
           input.onDialRefused?.({ httpStatus: statusCode, refusals, redialInMs });
           await delay(redialInMs, abort.signal);
           continue;
