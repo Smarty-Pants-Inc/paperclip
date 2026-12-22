@@ -1933,6 +1933,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     });
   }
 
+  /** The same rule as personHasOwnerAccess, from the memberships this decision has already read. */
+  async function personKeepsOwnerRight(actor: AuthorizationActor, companyId: string) {
+    const person = actor.onBehalfOfUserId?.trim();
+    if (!person) return true;
+    const membership = await getActiveMembership(companyId, "user", person);
+    return Boolean(membership && (membership.membershipRole === "owner" || await isInstanceAdmin(person)));
+  }
+
   /** Fork: the single owner rule for a primary agent's hand-over acceptance and backlog exit. */
   async function primaryAgentHandoverOwnerRule(input: {
     actor: AuthorizationActor;
@@ -4285,7 +4293,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     // The privacy layer is last: keep all earlier authorization and interaction decisions.
     // Fork: in a run that belongs to somebody else, the owner's right to private work counts only if they are an owner too.
     if (intersectedDecision.allowed && readActor?.ownerPrimary === true
-      && await ownerPrimaryAccess(db, input.actor, input.resource.companyId)) return intersectedDecision;
+      && await personKeepsOwnerRight(input.actor, input.resource.companyId)) return intersectedDecision;
     if (
       input.action === "project:read"
       && input.resource.type === "project"

@@ -1009,6 +1009,22 @@ export function buildHostServices(
     return actors.find(actor => actor.type === "agent");
   };
   /**
+   * Fork: a task this call gave to another person's main agent starts at once, so wake that agent once. A plug-in may not
+   * ask for the wake itself: waking another person's main agent without a task stays refused. A task that waits, or one
+   * an earlier call made (a deduplicated create returns it), is left alone.
+   */
+  const wakeStartedHandover = (issue: Issue, actor: AuthorizationActor, since: Date) => {
+    if (!issue.assigneeAgentId || !issue.handedOverAt || new Date(issue.handedOverAt) < since
+      || issue.handedOverByAgentId !== actor.agentId || isWaitingPrimaryAgentHandover(issue)
+      || !["todo", "in_progress"].includes(issue.status)) return;
+    void heartbeat.wakeup(issue.assigneeAgentId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: issue.id, mutation: "plugin_hand_over", pluginId, pluginKey },
+      requestedByActorType: "agent", requestedByActorId: actor.agentId!,
+      contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_assigned", source: "plugin.issue.hand_over" },
+    }).catch((err: unknown) => logger.warn({ err, issueId: issue.id, agentId: issue.assigneeAgentId }, "failed to wake the main agent on a plug-in hand-over"));
+  };
+  /**
    * A person's conversation with their primary agent is written only by that person and instance admins, also
    * through a plugin: by the person the plugin writes as, or the person the calling run acts for. A plugin
    * writing on its own, with neither, keeps today's behaviour.
@@ -2198,6 +2214,7 @@ export function buildHostServices(
         }
         await assertPluginTaskModelPolicy(companyId, issueInput.assigneeAgentId, issueInput.assigneeAdapterOverrides, "task_create");
         const assignmentActor = await assertPluginOriginMayControlAgent(companyId, issueInput.assigneeAgentId, "tasks:assign", actorUserId);
+        const callStartedAt = new Date();
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
           assignmentActor,
@@ -2224,6 +2241,7 @@ export function buildHostServices(
             blockedByIssueIds: params.blockedByIssueIds ?? [],
           },
         });
+        if (assignmentActor) wakeStartedHandover(issue, assignmentActor, callStartedAt);
         return issue;
       },
       async update(params) {
@@ -2265,6 +2283,7 @@ export function buildHostServices(
             ? patch.assigneeAdapterOverrides : existing.assigneeAdapterOverrides;
           await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign");
         }
+        const callStartedAt = new Date();
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
           actorAgentId,
@@ -2287,6 +2306,7 @@ export function buildHostServices(
             },
           },
         });
+        if (handoverActor && handoverWaits === false) wakeStartedHandover(updated, handoverActor, callStartedAt);
         return updated;
       },
       async getRelations(params) {
