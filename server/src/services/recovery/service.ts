@@ -4209,6 +4209,8 @@ export function recoveryService(
           actionId: action.id,
           companyId: action.companyId,
           issueId: issue.id,
+          // Fork: saved input cannot lift a board hold on a blocked task.
+          blockedBoardHold: action.ownerType === "board" && issue.status === "blocked",
         })),
     );
 

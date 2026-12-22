@@ -12,6 +12,7 @@ import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
+import { pendingHeldReview } from "../held-github-review.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
   isProcessRunAdmissionClosed,
@@ -5293,6 +5294,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (!pending || ((savedPerson?.kind !== "answer") && !opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
                 !(opts.queuedCommentInterruptId && await readQueuedInteractionResponse(tx as unknown as Db,
                   agent.companyId, issueId, pending.payload)))) {
+              return { kind: "deferred" as const };
+            }
+            // Fork: by-id workers can race the task-wide drain. Only the
+            // reauthorized live review may take this reserved dispatch slot.
+            const selected = await pendingHeldReview(tx as unknown as Db, agent.companyId, issueId, agentId);
+            if (selected && (selected !== pending.id || durableRequest?.id !== selected || !durableRequest.resumeDeferred)) {
               return { kind: "deferred" as const };
             }
             incomingRequestedAt = pending.requestedAt;
