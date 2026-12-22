@@ -35,6 +35,12 @@ function done(tx: IDBTransaction) {
   });
 }
 
+// A page that comes back from the browser's back/forward memory writes nothing more: its opening is over. A transaction
+// that begins in that instant makes the browser discard the returning page and load it anew. The last write on leaving
+// (hard-open.fork.ts, a capture listener) runs before this one.
+let over = false;
+window.addEventListener("pagehide", event => { if (event.persisted) over = true; });
+
 // Reserve a ring position while the page is alive. IndexedDB serializes this
 // across tabs. On pagehide there may be no further callbacks, so the final
 // write must be possible synchronously, including an explicit commit.
@@ -42,6 +48,7 @@ type Slot = { db: IDBDatabase; key: number };
 
 async function reserve(placeholder: Sample, ready: (slot: Slot) => void) {
   const db = await connect();
+  if (over) return db.close();
   try {
     const tx = db.transaction([NEXT, STORE], "readwrite");
     const cursor = tx.objectStore(NEXT);
@@ -74,7 +81,7 @@ export function prepareOpen(chat: boolean, reload: boolean) {
     if (!slot || !sample) return;
     const { db, key } = slot;
     try {
-      if (!valid(sample)) return;
+      if (over || !valid(sample)) return;
       const tx = db.transaction(STORE, "readwrite");
       tx.objectStore(STORE).put(sample, key);
       tx.commit?.();
@@ -84,7 +91,7 @@ export function prepareOpen(chat: boolean, reload: boolean) {
       db.close();
     }
   }
-  void reserve(tuple("missing"), reserved => {
+  if (!over) void reserve(tuple("missing"), reserved => {
     slot = reserved;
     commit();
   }).catch(() => undefined);
