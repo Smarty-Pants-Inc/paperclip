@@ -15,12 +15,18 @@ import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
 
+const FLAGGED = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
+
 // Pi's first turn, captured at turn/completed with a synthetic provider. Only
 // rawStopReason=refusal carries this code; an ordinary 400 is not a refusal.
 const failures = {
   policy: { code: "provider_policy_refusal", message: "Provider declined this request.", providerFailure: {
     schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request",
     message: "Provider declined this request.", providerCode: "provider_policy_refusal", retryability: "requires_action" } },
+  // OpenAI's own words for a request it stopped. The Pi driver types them by the same sentence (paperclip-integration#1194).
+  flag: { code: "provider_policy_refusal", message: FLAGGED, providerFailure: {
+    schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request",
+    message: FLAGGED, providerCode: "provider_policy_refusal", retryability: "requires_action" } },
   ordinary: { code: "pi_provider_error", message: '400 {"error":{"type":"invalid_request_error"}}', providerFailure: {
     schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request",
     message: '400 {"error":{"type":"invalid_request_error"}}', retryability: "requires_action" } },
@@ -35,8 +41,8 @@ const failures = {
 describeEmbeddedPostgres("a provider refused the first task turn", () => {
   const fixture = nativeRestartFixture();
   const continues = ["after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage",
-    "ordinary", "overload", "other turn"] as const;
-  it.each(["policy", "zero output", "earlier turn", ...continues, "model", "new owner", "board block", "Stop"] as const)("commits one decision: %s", async scenario => {
+    "ordinary", "overload", "other turn", "flag"] as const;
+  it.each(["policy", "zero output", "earlier turn", ...continues, "model", "new owner", "board block", "Stop", "flag again"] as const)("commits one decision: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const { db, issueId, runId, native, preparedProfile } = await fixture.seedRun(randomUUID());
     const userId = randomUUID();
@@ -54,11 +60,23 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) } });
     await db.update(heartbeatRuns).set({ driverKind: "pi_rpc", responsibleUserId: userId,
       runnerProfileJson: { ...preparedProfile, provider: "pi_rpc", nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, runId));
+    if (scenario === "flag again") {
+      // This run is the one automatic continuation of a turn that failed before it.
+      const wake = { companyId, agentId, source: "automation", triggerDetail: "system", reason: "issue_status_changed", requestedByActorType: "system" as const };
+      const [intent] = await db.insert(agentWakeupRequests).values({ ...wake, status: "completed", requestedByActorId: "native-status-committer",
+        payload: { issueId, retryCause: "native_run_failed" } }).returning();
+      const [receipt] = await db.insert(agentWakeupRequests).values({ ...wake, status: "claimed", runId,
+        requestedByActorId: `native-status-wake-dispatch:${intent!.id}`, payload: { issueId } }).returning();
+      const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      await db.update(heartbeatRuns).set({ wakeupRequestId: receipt!.id,
+        contextSnapshot: { ...current!.contextSnapshot, nativeStatusWakeIntentId: intent!.id } }).where(eq(heartbeatRuns.id, runId));
+    }
     const identity = { companyId, agentId, runId, issueId, sessionId };
     const port = new PaperclipControlPlanePort(db, { ...identity, completionContractId: contract!.id,
       completionContractSha256: contract!.canonicalSha256, sourceInstanceId, controlPlaneSourceInstanceId: randomUUID() });
     await port.openRun({ identity, backendKind: "runner", sourceInstanceId });
-    const error = scenario === "ordinary" || scenario === "overload" || scenario === "model" ? failures[scenario] : failures.policy;
+    const error = scenario === "ordinary" || scenario === "overload" || scenario === "model" || scenario === "flag" ? failures[scenario]
+      : scenario === "flag again" ? failures.flag : failures.policy;
     let sourceSeq = 0;
     const append = async (eventType: PrpEvent["eventType"], payload: Record<string, unknown>,
       eventTurn = scenario === "other turn" ? "other" : turnId) => {
