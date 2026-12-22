@@ -290,27 +290,25 @@ export async function resolveCurrentWakeCommentsBinding(
 ): Promise<CurrentWakeCommentsBinding | null> {
   const bound = await db
     .select({
-      run: {
-        runtimeMode: heartbeatRuns.runtimeMode,
-        status: heartbeatRuns.status,
-        // Every key read below; the wake's comments and continuation stay behind.
-        contextSnapshot: heartbeatRunJsonKeys(
-          heartbeatRuns.contextSnapshot,
-          ["paperclipExternalChatExecutionBound", "paperclipWake"],
-          {
-            paperclipWake: [
-              "externalChatProvider",
-              "commentIds",
-              "attachmentOmissions",
-              "commentWindow",
-              "checkedOutByHarness",
-              "externalChatExecutionBound",
-              "fallbackFetchNeeded",
-              "latestCommentId",
-            ],
-          },
-        ),
-      },
+      runtimeMode: heartbeatRuns.runtimeMode,
+      status: heartbeatRuns.status,
+      // Every key read below; the wake's comments and continuation stay behind.
+      contextSnapshot: heartbeatRunJsonKeys(
+        heartbeatRuns.contextSnapshot,
+        ["paperclipExternalChatExecutionBound", "paperclipWake"],
+        {
+          paperclipWake: [
+            "externalChatProvider",
+            "commentIds",
+            "attachmentOmissions",
+            "commentWindow",
+            "checkedOutByHarness",
+            "externalChatExecutionBound",
+            "fallbackFetchNeeded",
+            "latestCommentId",
+          ],
+        },
+      ),
       issueAssigneeAgentId: issues.assigneeAgentId,
       issueExecutionRunId: issues.executionRunId,
     })
@@ -331,15 +329,15 @@ export async function resolveCurrentWakeCommentsBinding(
     .then((rows) => rows[0] ?? null);
   if (
     !bound ||
-    bound.run.runtimeMode !== "native" ||
-    bound.run.status !== "running" ||
+    bound.runtimeMode !== "native" ||
+    bound.status !== "running" ||
     bound.issueAssigneeAgentId !== input.agentId ||
     bound.issueExecutionRunId !== input.runId
   ) {
     return null;
   }
 
-  const wake = record(record(bound.run.contextSnapshot).paperclipWake);
+  const wake = record(record(bound.contextSnapshot).paperclipWake);
   const provider = nonEmptyString(wake.externalChatProvider);
   const commentIds = commentIdsFromWakePayload(wake);
   const attachmentOmissions = attachmentOmissionsFromWakePayload(
@@ -353,7 +351,7 @@ export async function resolveCurrentWakeCommentsBinding(
     (wake.checkedOutByHarness !== true &&
       !(
         wake.externalChatExecutionBound === true &&
-        record(bound.run.contextSnapshot)
+        record(bound.contextSnapshot)
           .paperclipExternalChatExecutionBound === true
       )) ||
     wake.fallbackFetchNeeded !== true ||
