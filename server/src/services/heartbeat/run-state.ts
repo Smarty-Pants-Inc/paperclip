@@ -17,6 +17,7 @@ import { isCanonicalUuid, sqlPositiveIntLiteral } from "../../database-id-filter
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
 import { taskSessionLinkReplaceable } from "../native-runtime/native-task-session-publication.js";
+import { piCheckpointSession, unrequestedPiCut } from "../native-runtime/native-terminal-hold.js";
 import fs from "node:fs/promises";
 import {
   and,
@@ -1121,6 +1122,9 @@ export function shouldResetTaskSessionForWake(
 export function describeSessionResetReason(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
+  // Fork: name the release decision, not the generic reset flag it set.
+  if (contextSnapshot?.forceFreshSession === true && typeof contextSnapshot.piCutDecisionId === "string")
+    return "Paperclip starts a new conversation because the interrupted turn left no saved checkpoint.";
   if (contextSnapshot?.forceFreshSession === true)
     return "forceFreshSession was requested";
 
@@ -1978,8 +1982,19 @@ export function createHeartbeatRunState(db: Db) {
         ? await tx.select().from(issues).where(and(eq(issues.id, input.taskKey), eq(issues.companyId, input.companyId))).for("update")
         : [];
       if (isConversation(issue)) {
-        const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId)) : [];
-        if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
+        const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.lastRunId),
+          eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId))) : [];
+        if (!run || run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return null;
+        if (run.status === "cancelled") {
+          // Fork: a cut after Pi accepted the person's message advances only its
+          // own live chat stub. A Stop, a reset or another writer always wins.
+          if (issue.conversationAgentId !== input.agentId || issue.assigneeAgentId !== input.agentId ||
+              input.adapterType !== "paperclip_runner" || !await unrequestedPiCut(tx as unknown as Db, run, issue.id, run.resultJson?.decisionId)) return null;
+          const saved = await piCheckpointSession(tx as unknown as Db, { companyId: input.companyId, agentId: input.agentId,
+            issueId: issue.id, runId: run.id });
+          if (!saved || saved.nativeSessionId !== input.sessionParamsJson?.sessionId || saved.providerSessionId !== input.sessionDisplayId) return null;
+          input = { ...input, ownedStubOf: { runId: run.id, startedAt: run.startedAt } };
+        }
       }
     const sessionRow = tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey)));
     const existing = await (input.ownedStubOf ? sessionRow.for("update") : sessionRow).then((rows) => rows[0] ?? null);

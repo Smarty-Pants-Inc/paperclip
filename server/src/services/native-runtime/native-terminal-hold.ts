@@ -1,8 +1,13 @@
 import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
-import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { activityLog, agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
+import { hasPendingLinkedApproval } from "../issue-approvals.js";
+import { activeIssueInteractionCondition } from "../issue-question-context.js";
+import { readRunCancellation } from "../run-cancellation.js";
+import { hasRequestedStopMark } from "../explicit-native-continuation.js";
+import { personStoppedRun } from "./native-status-retry-supersession.js";
 
 /**
  * A native run that stops before it finishes on its assignee's open task leaves a terminal hold. The system owns
@@ -24,7 +29,8 @@ export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PRO
 /** Only the system wake needs the old task decision. A person's own message or Retry
  * may carry the same session requirement, but has its own admission authority. */
 export function automaticCrashResume(context: Record<string, unknown>) {
-  return context.requireSameSession === true &&
+  // Fork: a cut without a saved checkpoint still needs the same board-decision fence.
+  return (context.requireSameSession === true || typeof context.piCutDecisionId === "string") &&
     (context.source === "execution.reconciled" || context.crashStatusVersion !== undefined);
 }
 
@@ -53,11 +59,24 @@ export function automaticTurnStillOwned(task: Pick<typeof issues.$inferSelect, k
 
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
 type CrashSession = { nativeSessionId: string; sessionId: string; providerSessionId: string };
-export type KeptPiCrash = CrashSession & RunBinding & { sourceRunId: string };
+export type KeptPiCrash = CrashSession & RunBinding & { sourceRunId: string; cancelledTurn?: true };
 
 /** The watchdog records the exact three identities only on the first crash of a saved Pi session.
  * A second failure consumes no more attempts, even with a different sandbox (or none). */
 export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<CrashSession | null> {
+  const session = await piCheckpointSession(db, binding);
+  if (!session) return null;
+  const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, session.nativeSessionId),
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
+      where source.company_id = ${binding.companyId} and source.id = ${binding.runId})`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+  return previous?.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE ? null : session;
+}
+
+// Fork: a committed Pi cancellation and an attach crash need the same three identities.
+export async function piCheckpointSession(db: Db, binding: RunBinding): Promise<CrashSession | null> {
   const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'` }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.id, binding.runId),
@@ -69,13 +88,6 @@ export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<
     || identity.issueId !== binding.issueId || identity.agentId !== binding.agentId || identity.sessionId !== run.nativeSessionId
     || typeof checkpoint?.sessionId !== "string" || !checkpoint.sessionId
     || typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId) return null;
-  const [previous] = await db.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
-    eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
-    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select source.created_at, source.id from heartbeat_runs source
-      where source.company_id = ${binding.companyId} and source.id = ${binding.runId})`))
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (previous?.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) return null;
   return { nativeSessionId: run.nativeSessionId, sessionId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId };
 }
 
@@ -95,12 +107,12 @@ export async function crashSourceStillSaved(tx: Db, binding: RunBinding) {
 /** A wake can demand an exact resume, but only the watchdog's committed delivery can authorize one.
  * In particular an unrelated wake naming a resolved hold cannot use its predecessor. */
 export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<KeptPiCrash | null> {
-  const [row] = await db.select({ sourceRunId: heartbeatRuns.retryOfRunId, evidence: issueRecoveryActions.evidence })
+  const [row] = await db.select({ sourceRunId: heartbeatRuns.retryOfRunId, evidence: issueRecoveryActions.evidence, cause: issueRecoveryActions.cause })
     .from(heartbeatRuns).innerJoin(issueRecoveryActions, and(
       eq(issueRecoveryActions.companyId, heartbeatRuns.companyId), eq(issueRecoveryActions.sourceIssueId, binding.issueId),
       eq(issueRecoveryActions.returnOwnerAgentId, heartbeatRuns.agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
       eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.outcome, "restored"),
-      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+      or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), piCutWatchdog()),
       sql`${issueRecoveryActions.id}::text = ${heartbeatRuns.contextSnapshot}->>'recoveryActionId'`,
       sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${heartbeatRuns.id}::text`,
     )).innerJoin(agentTaskSessions, and(
@@ -112,11 +124,13 @@ export async function readKeptPiCrash(db: Db, binding: RunBinding): Promise<Kept
       eq(heartbeatRuns.agentId, binding.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${binding.issueId}`));
   const fresh = row?.evidence.freshContinuation as { session?: string; failureCode?: string; sourceRunId?: string } | undefined;
   const saved = row?.evidence.crashSession as Partial<CrashSession> | undefined;
+  const cut = row?.cause === NATIVE_TERMINAL_HOLD_CAUSE;
   if (!row?.sourceRunId || row.evidence.runId !== row.sourceRunId || row.evidence.continuationDelivery !== "delivered"
-    || fresh?.sourceRunId !== row.sourceRunId || fresh?.session !== "kept" || fresh.failureCode !== NATIVE_PROVIDER_CRASH_HOLD_CAUSE
+    || fresh?.sourceRunId !== row.sourceRunId || fresh?.session !== "kept" || fresh.failureCode !== (cut ? "cancelled" : NATIVE_PROVIDER_CRASH_HOLD_CAUSE)
     || typeof saved?.nativeSessionId !== "string" || !saved.nativeSessionId || typeof saved.sessionId !== "string" || !saved.sessionId
     || typeof saved.providerSessionId !== "string" || !saved.providerSessionId) return null;
-  return { ...binding, sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
+  if (cut && !await appliedPiCutDecision(db, { ...binding, runId: row.sourceRunId }, row.evidence.piCutDecisionId)) return null;
+  return { ...binding, ...(cut && { cancelledTurn: true as const }), sourceRunId: row.sourceRunId, nativeSessionId: saved.nativeSessionId,
     sessionId: saved.sessionId, providerSessionId: saved.providerSessionId };
 }
 
@@ -168,6 +182,78 @@ export function systemHeldNativeTerminalHoldCondition() {
     ),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;
+}
+
+// Fork: only the release writer can mint this receipt. It is never inferred from the incoming wake.
+export function piCutWatchdog() {
+  return and(eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
+    sql`${issueRecoveryActions.evidence}->>'piCutDecisionId' is not null`)!;
+}
+
+// A linked approval or interaction need not change the task's status version.
+export async function piCutDecisionPending(db: Db, companyId: string, issueId: string) {
+  if (await hasPendingLinkedApproval(db, companyId, issueId)) return true;
+  const [pending] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition())).limit(1);
+  return Boolean(pending);
+}
+
+// Fork: the chat publisher and the release writer require the same positive proof.
+export async function unrequestedPiCut(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "agentId" | "nativeIssueId" | "runtimeMode" | "driverKind" | "status" | "errorCode" | "resultJson" | "contextSnapshot">,
+  issueId: string, decisionId: unknown) {
+  if (process.env.PAPERCLIP_PI_CUT_CONTINUATION !== "on" || run.runtimeMode !== "native" || run.driverKind !== "pi_rpc" ||
+      run.nativeIssueId !== issueId || run.status !== "cancelled" || run.errorCode !== "cancelled") return false;
+  const cancel = readRunCancellation(run.resultJson);
+  return cancel?.source === "unknown" && !cancel.expected && cancel.initiator.type === "system" && !hasRequestedStopMark(run) &&
+    !await personStoppedRun(db, run) && await appliedPiCutDecision(db,
+      { companyId: run.companyId, agentId: run.agentId, runId: run.id, issueId }, decisionId);
+}
+
+// Fork: the worker can check out its own To do task *inside* the turn. A version
+// bump by itself proves neither that checkout nor a person's decision to stop.
+export async function piCutStatusAuthor(db: Db, binding: RunBinding,
+  task: Pick<typeof issues.$inferSelect, "status" | "statusVersion" | "lastStatusDecisionId">, dispatched: number) {
+  if (task.lastStatusDecisionId) {
+    const [decision] = await db.select({ runId: statusDecisions.runId }).from(statusDecisions).where(and(
+      eq(statusDecisions.companyId, binding.companyId), eq(statusDecisions.issueId, binding.issueId),
+      eq(statusDecisions.id, task.lastStatusDecisionId), eq(statusDecisions.applicationState, "applied"),
+      eq(statusDecisions.toStatus, task.status), ne(statusDecisions.reasonCode, "cancellation_run_only"),
+      sql`${statusDecisions.decisionJson}->>'projectedStatusVersion' = ${String(task.statusVersion)}`));
+    if (decision) return decision.runId === binding.runId ? "self" : "other";
+  }
+  // Activity isn't versioned. Attribute only a single change witnessed by a
+  // single matching transition since the provider accepted this run's opening.
+  if (task.statusVersion !== dispatched + 1) return "unknown";
+  const changes = await db.select({ runId: activityLog.runId, actor: activityLog.actorType, agentId: activityLog.agentId })
+    .from(activityLog).where(and(eq(activityLog.companyId, binding.companyId), eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, binding.issueId), inArray(activityLog.action, ["issue.checked_out", "issue.updated"]),
+      sql`${activityLog.details}->>'status' = ${task.status}`,
+      sql`${activityLog.details}#>>'{_previous,status}' <> ${task.status}`,
+      sql`${activityLog.createdAt} >= (select min(${heartbeatRunEvents.createdAt}) from ${heartbeatRunEvents}
+        where ${heartbeatRunEvents.companyId} = ${binding.companyId} and ${heartbeatRunEvents.runId} = ${binding.runId}
+        and ${heartbeatRunEvents.eventType} = 'turn.accepted')`)).limit(2);
+  const [change] = changes;
+  if (!change || changes.length !== 1) return "unknown";
+  if (change.actor === "user" || (change.runId && change.runId !== binding.runId)) return "other";
+  return change.runId === binding.runId && change.actor === "agent" && change.agentId === binding.agentId ? "self" : "unknown";
+}
+
+export async function appliedPiCutDecision(db: Db, binding: RunBinding, decisionId: unknown) {
+  if (typeof decisionId !== "string") return false;
+  const [decision] = await db.select({ id: statusDecisions.id }).from(statusDecisions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+      eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.driverKind, "pi_rpc"),
+      eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "cancelled")))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, binding.companyId),
+      eq(nativeRunFinalizations.issueId, binding.issueId), eq(nativeRunFinalizations.runId, binding.runId),
+      eq(nativeRunFinalizations.phase, "committed"), eq(nativeRunFinalizations.decisionId, statusDecisions.id)))
+    .where(and(eq(statusDecisions.companyId, binding.companyId), eq(statusDecisions.issueId, binding.issueId),
+      eq(statusDecisions.runId, binding.runId), sql`${statusDecisions.id}::text = ${decisionId}`,
+      eq(statusDecisions.reasonCode, "cancellation_run_only"), eq(statusDecisions.applicationState, "applied"),
+      runOnlyCancellationCondition(db)));
+  return Boolean(decision);
 }
 
 /** A committed cancellation can just release run resources. It gives the task no new direction. */

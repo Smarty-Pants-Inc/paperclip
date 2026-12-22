@@ -22,7 +22,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, crashSourceStillSaved, piCutDecisionPending } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
@@ -5721,11 +5721,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
+          let automaticCut = false;
           delete enrichedContextSnapshot.requireSameSession;
           delete enrichedContextSnapshot.settledDependencyDecision;
           delete enrichedContextSnapshot.savedPersonDecision;
           delete enrichedContextSnapshot.crashStatusVersion;
           delete enrichedContextSnapshot.crashStatusDecisionId;
+          delete enrichedContextSnapshot.piCutDecisionId;
           let reconciledRecoveryActionId: string | null = null;
           let reconciledRestoreRetryCount: number | null = null;
           if (executionReconciliationWake) {
@@ -5837,7 +5839,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // recorded (active or already finished, from a person's Retry or
             // saved input) consumes it, and a task that moved to review gets none.
             keptCrash = requiresCrashResume(action.evidence);
-            const staleCrash = keptCrash && !crashDecisionCurrent(issue, action.evidence);
+            const cut = typeof action.evidence.piCutDecisionId === "string";
+            const staleCrash = (keptCrash || cut) && !crashDecisionCurrent(issue, action.evidence);
             // A run stood down before any work (a dispatch refusal or a
             // pre-dispatch resource wait) never continued it.
             const freshRecordedAt = readNonEmptyString(parseObject(action.evidence.freshContinuation).recordedAt);
@@ -5857,6 +5860,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   delivery: intervening ? "delivered" : "invalidated", continuationRunId: intervening?.id ?? null });
                 return { kind: "skipped" as const };
               }
+            }
+            if (cut) {
+              if ((!keptCrash && action.evidence.piCutNoCheckpoint !== true) ||
+                  await piCutDecisionPending(tx as unknown as Db, issue.companyId, issue.id)) return { kind: "deferred" as const };
+              automaticCut = true;
+              enrichedContextSnapshot.piCutDecisionId = action.evidence.piCutDecisionId;
             }
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId),
@@ -5883,6 +5892,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   primaryId: action.id, delivery: "invalidated" });
                 return { kind: "skipped" as const };
               }
+            }
+            if (keptCrash || cut) {
               // The task lock validated this watchdog's receipt. Carry it through checkout and final dispatch.
               enrichedContextSnapshot.crashStatusVersion = issue.statusVersion;
               enrichedContextSnapshot.crashStatusDecisionId = issue.lastStatusDecisionId;
@@ -6034,6 +6045,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     error => logger.warn({ ...scope, err: error }, "person comment could not request the Retry")));
               }
               return deferBlockedExecution(continuationHold());
+            }
+            if (fresh && (fresh.kind === "continued" || fresh.kind === "already_continued")) {
+              const [record] = await tx.select({ decision: sql<Record<string, unknown> | null>`${issueRecoveryActions.evidence}->'freshContinuationDecision'` })
+                .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
+                  eq(issueRecoveryActions.id, fresh.recoveryActionId)));
+              if (record?.decision && typeof record.decision === "object") enrichedContextSnapshot.freshContinuationDecision = record.decision;
             }
             return { kind: "skipped" as const };
           }
@@ -7394,7 +7411,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(issue, tx),
             async recordContinuationDelivery(runId) {
               // Bind an automatic crash continuation to its run before dispatch can read the decision.
-              if (ownsReconstructionContinuation || (keptCrash && reconciledSourceRunId)) {
+              if (ownsReconstructionContinuation || ((keptCrash || automaticCut) && reconciledSourceRunId)) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
                   continuationDelivery: "delivered", continuationRunId: runId,
                 })}::jsonb` }).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
@@ -7410,6 +7427,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          if (newRun.wakeupRequestId && enrichedContextSnapshot.freshContinuationDecision
+              && typeof enrichedContextSnapshot.freshContinuationDecision === "object") {
+            await tx.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb),
+              '{freshContinuationDecision,wakeId}', to_jsonb(${newRun.wakeupRequestId}::text))` })
+              .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, newRun.id)));
+          }
           // The new run is now the latest attempt under this issue lock. Leave
           // one visible record for the person, not a wake or a task-wide hold.
           if (heldRunId && liveRestartIds.length) {
