@@ -10394,7 +10394,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }).catch(async error => {
       // Losing this Runner too starts its own recovery, which sends the pending stop again.
       if (this.#handle !== handle || await this.#runnerProvenExited()) return;
-      this.#failTransport(new Error(`provider_transport_failed: a replaced runner left its turn open and it could not be ended: ${error instanceof Error ? error.message : String(error)}`));
+      this.#failTransport(new Error(`provider_transport_failed: a replaced runner left its turn open and it could not be ended: ${openTurnErrorWords(error)}`));
     });
   }
 
@@ -10430,7 +10430,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         gone = await this.#openTurnHasNoProvider(turnId);
       } catch (error) {
         if (watching() && withoutProvider === "") this.#releaseAnswers();
-        if (watching()) this.#diagnostic(`replaced runner did not report its open turn; asking again: ${error instanceof Error ? error.message : String(error)}`);
+        if (watching()) this.#diagnostic(`replaced runner did not report its open turn; asking again: ${openTurnErrorWords(error)}`);
       } finally {
         clearTimeout(unanswered);
       }
@@ -10475,15 +10475,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       connected: () => core.activeRunnerConnectionCount() === 1,
       assertWaiting: async () => {
         this.#throwIfFailed();
-        if (this.#closed) throw new Error("runnerd transport closed while waiting for the stop of the open turn");
-        if (await this.#runnerProvenExited()) throw new Error("runnerd exited while waiting for the stop of the open turn");
+        if (this.#closed) throw new OpenTurnError("runnerd transport closed while waiting for the stop of the open turn");
+        if (await this.#runnerProvenExited()) throw new OpenTurnError("runnerd exited while waiting for the stop of the open turn");
       },
       connectedMs: this.options.openTurnBounds?.stopConnectedMs ?? OPEN_TURN_BOUNDS.stopConnectedMs,
       totalMs: this.options.openTurnBounds?.stopTotalMs ?? OPEN_TURN_BOUNDS.stopTotalMs,
       waitStep: maxDelayMs => this.#waitForStateChange(maxDelayMs),
     });
     const command = core.getCommand(stop.commandId);
-    if (!command || confirmedStopTurnId(command) !== turnId) throw new Error(`the runner did not confirm the stop of the open turn (${command?.status ?? "no command"})`);
+    if (!command || confirmedStopTurnId(command) !== turnId) throw new OpenTurnError(`the runner did not confirm the stop of the open turn (${command?.status ?? "no command"})`);
     this.#releaseAnswers();
     this.#diagnostic(`ended provider turn ${turnId}, which the replaced runner left open`);
     this.#pumpEventsSafely();
@@ -10503,7 +10503,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await this.#stopOpenTurn(turnId, true);
       return true;
     } catch (error) {
-      if (!this.#closed) this.#diagnostic(`the open turn could not be stopped after its interrupt was refused: ${error instanceof Error ? error.message : String(error)}`);
+      if (!this.#closed) this.#diagnostic(`the open turn could not be stopped after its interrupt was refused: ${openTurnErrorWords(error)}`);
       return false;
     }
   }
@@ -11961,6 +11961,17 @@ export function rejectedInitialCatalogCommand(error: unknown, identity: InitialC
   return receipt.commandId;
 }
 
+/** Fork: an open turn could not be ended, for a reason in fixed words. */
+class OpenTurnError extends Error {}
+
+/** Fork: any other error is named in a log line by its class and the Runner's code only. Its text can hold anything. */
+function openTurnErrorWords(error: unknown): string {
+  if (error instanceof OpenTurnError) return error.message;
+  const code = record(record(record((error as RunnerCommandFailure | null)?.runnerCommandResult).result)).code;
+  return [error instanceof Error ? error.constructor.name : typeof error,
+    ...(typeof code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(code) ? [code] : [])].join(" ");
+}
+
 /**
  * Fork: waits for the Runner's answer to one command. A Runner that is cut off
  * cannot answer, so only time with a connection counts against `connectedMs`;
@@ -11980,7 +11991,7 @@ async function waitForAnswerWhileConnected(input: {
   while (!input.answered()) {
     await input.assertWaiting();
     const at = Date.now();
-    if (connectedLeft <= 0 || at >= endsAt) throw new Error("the runner did not answer in time");
+    if (connectedLeft <= 0 || at >= endsAt) throw new OpenTurnError("the runner did not answer in time");
     const connected = input.connected();
     await input.waitStep(Math.min(1_000, endsAt - at, connected ? connectedLeft : Infinity));
     if (connected && input.connected()) connectedLeft -= Date.now() - at;
