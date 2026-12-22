@@ -8,6 +8,7 @@ import { requestedRunCancellation } from "../run-cancellation.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { hasNewerIssueRun } from "./native-run-ownership.js";
+import { readPredecessorRetirementFallback } from "./predecessor-retirement.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
 
@@ -162,7 +163,11 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
     // took over. It may not enqueue, but no longer owns a status change.
     if (!["cancelled", "failed", "interrupted", "timed_out"].includes(run.status) ||
       await hasNewerIssueRun(tx as unknown as Db, { companyId: run.companyId, issueId, runId: run.id })) return true;
-    const result = await capStart(tx as unknown as Db, run, "contention");
+    // The server recorded that this start did no provider work and that the next attempt takes a fresh box.
+    // While nothing else waits on the task, the continuation keeps that second try, as any other run does.
+    const freshBoxNext = run.status === "failed" && readPredecessorRetirementFallback(run.resultJson) !== null;
+    const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : "contention");
+    if (result === "quiet") return false;
     if (result === "restored" && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
       .where(eq(heartbeatRuns.id, run.id));
     return true;
