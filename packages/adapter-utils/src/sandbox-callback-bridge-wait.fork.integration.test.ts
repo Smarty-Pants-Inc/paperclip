@@ -8,6 +8,7 @@
 // process, shell commands and queue files, with a real HTTP server as the API.
 // Only the provider is missing: the runner starts each command on this machine.
 import { execFile, spawnSync, type ChildProcess } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -316,6 +317,46 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
     ]);
     expect(outcomes.map((outcome) => outcome.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
     expect([slowRequest, slowRequestAfterWake, slowListingAfterWake].map((each) => each.failures)).toEqual([[], [], []]);
+  }, 60_000);
+
+  it("restarts the watchdog when a wait returns names before a slow listing", async () => {
+    // Each command finishes within its own limit (18 s and 10 s), but together
+    // they span the watchdog's 20 s timeout and its 4 s check interval.
+    let wait: QueuePoll | undefined;
+    let name = "";
+    let listed: string | undefined;
+    const { request, waiting, openWaits, failures, stop } = await startBridge({
+      onPoll: async (poll, reply) => {
+        const result = await reply;
+        // Hold the real replies in transit, counting from each command's start.
+        if (poll === wait) {
+          name = result.stdout.trim();
+          await sleep(poll.at + 17_000 - performance.now());
+        } else if (wait?.endedAt && !poll.waits && listed === undefined) {
+          listed = result.stdout.split("\n")[0];
+          await sleep(poll.at + 8_500 - performance.now());
+        }
+        return result;
+      },
+    });
+    expect(await until(waiting, 5_000)).toBe(true);
+    wait = openWaits()[0]!;
+
+    // Only the API serves HTTP in this process; the gateway runs in its own.
+    const arrivals = channel("http.server.request.start");
+    let apiCalls = 0;
+    const countCall = () => { apiCalls++; };
+    arrivals.subscribe(countCall);
+    try {
+      await request();
+      await stop();
+    } finally {
+      arrivals.unsubscribe(countCall);
+    }
+    expect(name).toMatch(/^[\w-]+\.json$/);
+    expect(listed).toBe(name);
+    expect(apiCalls).toBe(1);
+    expect(failures).toEqual([]);
   }, 60_000);
 
   it.each([
