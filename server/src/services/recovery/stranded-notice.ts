@@ -189,11 +189,10 @@ export function buildNoRunningExecutionNoticeSeed(input: {
 }
 
 /** Fork: the run could not be set up, and the assigned-work sweep tries the task again without a person. */
-export function buildWaitingForSetupNoticeSeed(noMachine: boolean): StrandedRecoveryNoticeSeed {
+export function buildWaitingForSetupNoticeSeed(card: { title: string; message: string }): StrandedRecoveryNoticeSeed {
   return {
-    body: `Paperclip could not ${noMachine ? "get a machine for this task" : "set up this task's run"}, so no agent work started. `
-      + "It tries again by itself for about a day, and then asks you. To start it now, press Retry.",
-    title: noMachine ? "Waiting for a machine" : "Waiting to start",
+    body: card.message,
+    title: card.title,
     tone: "warning",
     nextAction: "Paperclip tries again by itself.",
   };

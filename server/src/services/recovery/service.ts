@@ -143,7 +143,8 @@ import {
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
-import { canContinueRecoveryRunAutomatically, isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
+import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitOf, setupWaitText } from "../setup-wait.fork.js";
+import { canContinueRecoveryRunAutomatically, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isCompanyEmergencyStop, isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -3278,6 +3279,8 @@ export function recoveryService(
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
+    const setupWait = recoveryCause === "stranded_assigned_issue" && input.latestRun?.agentId === input.issue.assigneeAgentId
+      ? await setupWaitOf(database as Db, { companyId: input.issue.companyId, issueId: input.issue.id }, input.latestRun) : null;
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
       sourceIssueId: input.issue.id,
@@ -3309,11 +3312,13 @@ export function recoveryService(
         }),
         failureSummary:
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
+        ...(setupWait ? setupWaitEvidence(setupWait) : {}),
       },
       evidenceOnCreate: refusal
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
       nextAction: refusal ? refusal.nextAction
+        : setupWait ? setupWaitText(setupWaitCard(setupWait))
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -5035,15 +5040,13 @@ export function recoveryService(
       ? await readRunFailureStage(tx, input.issue.companyId, input.latestRun.id) : undefined;
     const versionFailure = isClaudeCodeVersionFailure(input.latestRun) ? describeClaudeCodeVersionFailure(input.latestRun) : null;
     // Fork: say that the task goes on by itself when the sweep continues this hold.
-    const waitsForSetup = recoveryCause === "stranded_assigned_issue" && retryOffered && recoveryAction.ownerType === "board"
-      && input.latestRun?.agentId === input.issue.assigneeAgentId
-      && isSetupFailureBeforeProviderWork({ errorCode: input.latestRun?.errorCode ?? null, resultJson: input.latestRun?.resultJson });
+    const setupWait = readSetupWait(recoveryAction.evidence);
     const escalationNotice = buildStrandedRecoveryEscalationNotice({
       seed: refused
         ? { title: "Assignment refused", tone: "danger", body: recoveryAction.nextAction, nextAction: recoveryAction.nextAction }
         : versionFailure
         ? { title: "Claude Code version is incompatible", tone: "danger", body: versionFailure, nextAction: versionFailure }
-        : waitsForSetup ? buildWaitingForSetupNoticeSeed(readRunFailureCause(input.latestRun?.resultJson) === "lease_acquire_failed")
+        : setupWait && retryOffered ? buildWaitingForSetupNoticeSeed(setupWaitCard(setupWait))
         : input.notice ?? (recoveryCause === "configuration_incomplete"
           ? buildConfigurationIncompleteRecoveryNoticeSeed(readConfigurationIncompletePayload(input.latestRun))
           : undefined),
@@ -5136,7 +5139,7 @@ export function recoveryService(
         // A committed start contradicts the generic Retry note, not a more specific failure that replaced it.
         // Fork: the next try of the same wait renews its notice instead of adding one.
         } else if ((!deliveryOwned || escalationNotice.presentation.title !== NO_RUNNING_EXECUTION_NOTICE_TITLE)
-          && !(waitsForSetup && await renewWaitingNotice(tx, input.issue, input.latestRun!, escalationNotice))) {
+          && !(setupWait && await renewWaitingNotice(tx, input.issue, input.latestRun!, escalationNotice))) {
           await transactionIssuesSvc.addComment(
             input.issue.id,
             escalationNotice.body,
