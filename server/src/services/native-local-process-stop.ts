@@ -303,8 +303,12 @@ export async function nativeRunNeverLaunched(db: Db, run: Pick<typeof heartbeatR
 
 /** Fork: the run ended while it waited for the turn before it, and launched nothing: the conversation is as that turn left it. */
 export async function nativeRunOnlyWaitedForPredecessor(db: Db, input: { companyId: string; runId: string }): Promise<boolean> {
-  const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
-  return run !== undefined && await hasRunEvent(db, run, PREDECESSOR_WAIT_ENDED) && await nativeRunNeverLaunched(db, run);
+  if (!await hasRunEvent(db, { id: input.runId, companyId: input.companyId }, PREDECESSOR_WAIT_ENDED)) return false;
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
+    errorCode: heartbeatRuns.errorCode, processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId, nativeSessionId: heartbeatRuns.nativeSessionId,
+    runnerInstanceId: heartbeatRuns.runnerInstanceId, nativeIssueId: heartbeatRuns.nativeIssueId,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  return run !== undefined && await nativeRunNeverLaunched(db, run);
 }
 
 /** A native run the cleanup gate refused before it asked for a runner. Its

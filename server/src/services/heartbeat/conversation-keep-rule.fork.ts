@@ -26,7 +26,9 @@ import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner
  *    WHY: it can hold what was read with the first person's own access.
  *    WHERE: on a managed account managedAiTaskSessionCompatible, word for word as before this rule, which keeps nothing
  *    without its yes. On every account samePerson below: a change of settings keeps the conversation only for the one person
- *    its last run acted for. For another person it ends, as before; where nothing differs it goes on, as before.
+ *    its last run acted for. For another person it ends, as before; where nothing differs it goes on, as before. A run that
+ *    a timer or the server started acts for the person responsible for the task, or for the agent, so that person's next
+ *    message goes on. Only a run for whom nobody at all could be found differs from every person.
  * 3. Another AI account: another login, key, address or route.
  *    WHY: the provider keeps the thread for the account and the program that wrote it. Another model or effort on the same
  *    route and login continues it: Pi opens the saved file and switches before the turn starts.

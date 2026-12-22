@@ -24,12 +24,11 @@ export async function earlierSecretValues(db: Db, input: {
   const known = new Set(input.known);
   const unknown = input.registered.filter(value => !known.has(value));
   if (!unknown.length) return [];
-  // Every secret that a run of this task ever had, not only those in the present settings.
-  const runs = input.issueId ? await db.selectDistinct({ manifest: sql<unknown>`${heartbeatRuns.contextSnapshot} #> '{paperclipSecrets,manifest}'` })
+  // Every secret that a run of this task ever had, not only those in the present settings. A run's context can be megabytes, and
+  // each use of it in a query opens it again: found by the row's own columns, which every native run has, it is opened once.
+  const runs = input.issueId ? await db.select({ manifest: sql<unknown>`${heartbeatRuns.contextSnapshot} #> '{paperclipSecrets,manifest}'` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
-      or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${input.issueId}`),
-      sql`jsonb_typeof(${heartbeatRuns.contextSnapshot} #> '{paperclipSecrets,manifest}') = 'array'`)) : [];
+      or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId)))) : [];
   const secretIds = [...new Set([input.secretManifest, ...runs.map(run => run.manifest)].flatMap(secretIdsIn))];
   const secrets = secretIds.length ? await db.select({ managedMode: companySecrets.managedMode }).from(companySecrets)
     .where(and(eq(companySecrets.companyId, input.companyId), inArray(companySecrets.id, secretIds))) : [];

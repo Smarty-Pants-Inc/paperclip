@@ -271,6 +271,22 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     } finally { warmRetirementSaveWait.delaysMs = delays; warmIdleCloseRetryTiming.retryMs = retryMs; }
   }, 120_000);
 
+  it.each([true, false])("a first save that merely takes long is named to the person too, a quick one is not (long: %s)", async long => {
+    const t = await seed({ warm: true });
+    const first = await t.run();
+    expectStarted(first, t.first);
+    const sayAfterMs = warmRetirementSaveWait.sayAfterMs;
+    if (long) warmRetirementSaveWait.sayAfterMs = 100;
+    try {
+      await t.saveSettings({ idleTimeoutMs: 200_000 });
+      if (long) t.gate.duringSave = () => new Promise(resolve => setTimeout(resolve, 1_000));
+      const second = await t.run();
+      expectSameConversation(first, second, t.first);
+      const events = await t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, second.row.id), eq(heartbeatRunEvents.eventType, "native.runner_connection"))).orderBy(heartbeatRunEvents.seq);
+      expect(events.map(event => event.payload?.state)).toEqual(long ? ["saving_last_turn", "restored"] : []);
+    } finally { warmRetirementSaveWait.sayAfterMs = sayAfterMs; t.gate.duringSave = undefined; }
+  }, 120_000);
+
   it.each(["while it waits to repeat the save", "while a save hangs"])("a Stop %s ends the run at once, and the conversation stays", async when => {
     const t = await seed({ warm: true });
     const first = await t.run();

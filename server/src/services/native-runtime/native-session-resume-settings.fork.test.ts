@@ -95,7 +95,7 @@ describe("a failed save of a settled conversation", () => {
   it("is still owed for 90 seconds at most inside a start, the attempts included, after 5, 15 and 30 seconds or what the refusal asks for", () => {
     const failed = (retryAfterMs?: number) => { const error = Object.assign(new Error("Download failed with status 522"), { retryAfterMs }); noteFailedProviderStateSave(error); return error; };
     const at = (repeats: number, elapsed: number, asked?: number, random = 0) => predecessorSaveStillOwed(failed(asked), { repeats, since: 1_000, now: 1_000 + elapsed, random: () => random })?.waitMs ?? null;
-    expect(warmRetirementSaveWait).toEqual({ delaysMs: [5_000, 15_000, 30_000], askedLimitMs: 30_000, limitMs: 90_000 });
+    expect(warmRetirementSaveWait).toEqual({ delaysMs: [5_000, 15_000, 30_000], askedLimitMs: 30_000, limitMs: 90_000, sayAfterMs: 5_000 });
     expect([at(0, 0), at(1, 5_000), at(2, 20_000), at(3, 50_000)]).toEqual([5_000, 15_000, 30_000, null]);
     // With the whole spread the three still fit; the time the attempts themselves take counts too.
     expect([at(0, 0, undefined, 1), at(1, 6_000, undefined, 1), at(2, 24_000, undefined, 1)]).toEqual([6_000, 18_000, 36_000]);
