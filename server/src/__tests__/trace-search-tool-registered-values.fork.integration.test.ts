@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -79,7 +79,12 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
       if (request.method === "GET" && url.pathname === "/trace-search-deny/trace-search/deny.json") {
         const bytes = Buffer.from(denyBody);
-        response.writeHead(200, { "content-type": "application/json", "content-length": String(bytes.length) });
+        response.writeHead(200, {
+          "content-type": "application/json",
+          "content-length": String(bytes.length),
+          "x-amz-meta-checked-at": new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+          "x-amz-meta-sha256": createHash("sha256").update(bytes).digest("hex"),
+        });
         response.end(bytes);
         return;
       }
