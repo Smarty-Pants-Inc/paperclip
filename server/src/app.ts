@@ -241,7 +241,7 @@ import { pluginUiStaticRoutes } from "./routes/plugin-ui-static.js";
 import { readBrandedStaticIndexHtml } from "./static-index-html.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
-import { applyUiBranding } from "./ui-branding.js";
+import { applyUiBranding, uiThemeMarker } from "./ui-branding.js";
 import { logger } from "./middleware/logger.js";
 import {
   DEFAULT_LOCAL_PLUGIN_DIR,
@@ -566,6 +566,12 @@ export async function createApp(
   const staticUi = express.Router();
   app.locals.paperclipDb = db;
   const isWarmStandby = opts.cloudWarmStandby ?? (() => false);
+  // A page that lists themes gets the list and the instance's choice. A plain page is returned as it is. An unclaimed
+  // standby page gets the list alone, with no settings read; a settings read failure serves the build's own look.
+  const withUiTheme = async (html: string) => {
+    const mark = uiThemeMarker(html);
+    return mark ? mark(isWarmStandby() ? null : await instanceSettingsService(db).getGeneral().then((general) => general.uiTheme, () => null)) : html;
+  };
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) useCommitBoundDatabaseWorkSignals(db);
   const canReconcileControllerWork = mayOwnRuns ? () => !isWarmStandby() : () => false;
@@ -1302,8 +1308,8 @@ export async function createApp(
         staticUi.use("/assets", retained.serve);
       }
       // Serve root/index through the same runtime HTML transform as SPA routes.
-      staticUi.get(["/", "/index.html"], (_req, res) => {
-        res.type("html").set("Cache-Control", "no-cache").send(readBrandedStaticIndexHtml(uiDist));
+      staticUi.get(["/", "/index.html"], async (_req, res) => {
+        res.type("html").set("Cache-Control", "no-cache").send(await withUiTheme(readBrandedStaticIndexHtml(uiDist)));
       });
       // Non-hashed static files (favicon.ico, manifest, robots.txt, etc.):
       // short cache so operators who swap them out see the new version
@@ -1326,7 +1332,7 @@ export async function createApp(
       // with a MIME-type error, and cache that broken response. Return 404
       // instead. The index.html response itself is no-cache so a subsequent
       // deploy's updated asset hashes are picked up on next load.
-      staticUi.get(/.*/, (req, res) => {
+      staticUi.get(/.*/, async (req, res) => {
         if (req.path.startsWith("/assets/")) {
           res.status(404).end();
           return;
@@ -1335,7 +1341,7 @@ export async function createApp(
           .status(200)
           .set("Content-Type", "text/html")
           .set("Cache-Control", "no-cache")
-          .end(readBrandedStaticIndexHtml(uiDist));
+          .end(await withUiTheme(readBrandedStaticIndexHtml(uiDist)));
       });
     } else {
       console.warn("[paperclip] UI dist not found; running in API-only mode");
@@ -1426,7 +1432,7 @@ export async function createApp(
         return;
       }
       try {
-        const html = await renderViteHtml.render(req.originalUrl);
+        const html = await withUiTheme(await renderViteHtml.render(req.originalUrl));
         res.status(200).set({ "Content-Type": "text/html" }).end(html);
       } catch (err) {
         next(err);
