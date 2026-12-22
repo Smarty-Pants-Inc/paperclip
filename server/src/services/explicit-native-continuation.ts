@@ -54,7 +54,9 @@ import { chatRunSourceMessageId } from "./chat-channels/run-origin.js";
 import { HttpError } from "../errors.js";
 import { readObject } from "../lib/objects.js";
 import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
-import { canResumePreservedResultFinalization } from "./preserved-result-finalization.js";
+import { canResumePreservedResultFinalization, newerResultAttempt } from "./preserved-result-finalization.js";
+import { retireSavedResult, savedResultRetirementProof, type SavedResultRetirement } from "./superseded-preserved-result.fork.js";
+import { savedInputFollowsStops } from "./saved-receipt-authority.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
@@ -245,6 +247,8 @@ export async function admitExplicitNativeContinuation(input: {
   queuedCommentInterruptId?: string;
   /** Internal delivery of an unconsumed, user-authored saved queue entry. */
   queuedCommentRequestId?: string;
+  /** Fork: only the locked, re-verified question receipt can take this path. */
+  resumingSavedResultAnswer?: boolean;
   durableChatRequest?: DurableChatWakeupRequest;
   interactionPayload?: unknown;
   dryRun?: boolean;
@@ -370,7 +374,14 @@ export async function admitExplicitNativeContinuation(input: {
     not(restoreHoldReleasedForCurrentOwnerPredicate()),
     or(executionBlockerPredicate(), and(
       inArray(issueRecoveryActions.cause, ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"]),
-      sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' = 'recovered'`,
+      // A saved run reference can precede settlement of its preservation
+      // operation. Keep its result in the decision throughout that window.
+      or(sql`${issueRecoveryActions.evidence}#>>'{workspaceRecovery,status}' = 'recovered'`, and(
+        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled','running','awaiting_evidence')`,
+        sql`exists (select 1 from ${nativeRunFinalizations} f
+          where f.company_id = ${companyId} and f.issue_id = ${issueId} and f.phase = 'terminal_failure'
+            and f.run_id::text = ${issueRecoveryActions.evidence}->>'runId' and f.result_id is not null)`)),
       sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
       sql`${issueRecoveryActions.evidence}->'explicitUserContinuation' is null`,
       sql`not exists (select 1 from ${heartbeatRuns} completed
@@ -444,6 +455,7 @@ export async function admitExplicitNativeContinuation(input: {
     remote: boolean; leaseIds: string[] }> = [];
   const stoppedSessions: Array<{ evidence: Record<string, unknown>; retire: () => boolean }> = [];
   const cancelledStartupIds = new Set<string>();
+  const superseded = new Map<string, SavedResultRetirement>();
   for (const action of sourceChecks) {
     // R53: a live hold resting on the workspace's Git state continues only through the
     // fallback after a person's refused Retry, never through a strategy chosen here,
@@ -549,6 +561,19 @@ export async function admitExplicitNativeContinuation(input: {
         sql`${nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson)} = 'succeeded'`,
       )).limit(1);
       const recovery = readSystemRecovery(action.evidence);
+      // Fork: only the old writer's own completed save can retire its hold.
+      // The newer run is a reason not to apply the result, never a save receipt.
+      const newer = completedResult && coordinator.phase === "terminal_failure" && run.runnerProfileJson?.remoteWorkspace != null &&
+        ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"].includes(action.cause)
+        ? await newerResultAttempt(db, companyId, issueId, run) : null;
+      if (newer) {
+        if (coordinator.failureCode !== action.cause || run.runtimeMode !== "native" || run.status !== "failed")
+          return blocked("previous_execution_unverified", PREVIOUS_EXECUTION_UNVERIFIED);
+        const proof = await savedResultRetirementProof(db, issueId, run, action, newer, coordinator.resultId);
+        if (!proof) return blocked("workspace_repair_required",
+          "Your last run's files are not saved yet. Your request is saved and will continue when file recovery is verified.");
+        superseded.set(run.id, proof);
+      }
       const snapshotSettled = completedResult && freshIntent && action.id && recovery?.state === "complete"
         && await verifiedWorkspaceSnapshotReceipt(db, { companyId, issueId, runId: run.id,
           actionId: action.id, operationIds: recovery.preservationOperationIds });
@@ -560,11 +585,11 @@ export async function admitExplicitNativeContinuation(input: {
       // The wait ends when preserved-result finalization coalesces this intent
       // (resumeTaskRetry or the recovery sweep). Records that do not prove an
       // applicable result (Stop, newer run, other owner) keep today's turn.
-      if (repairedTerminal && taskRetry?.sourceRunId === run.id && taskRetry.strategy === "evaluate"
+      if (completedResult && !newer && taskRetry?.sourceRunId === run.id && taskRetry.strategy === "evaluate"
         && await canResumePreservedResultFinalization(db, companyId, run.id,
           ["scheduled", "running", "awaiting_evidence"].includes(recovery?.state ?? "") ? "pending" : "ready"))
         return blocked("finalizing_saved_result", "Paperclip is finishing the saved result.");
-      if (completedResult && !repairedTerminal && !(freshIntent && snapshotSettled)) {
+      if (completedResult && !newer && !repairedTerminal && !(freshIntent && snapshotSettled)) {
         // Nothing finishes the saved result while a stopped copyback owner is
         // unverified. The run's live retained recovery records that hold; name
         // its board action instead of an endless finalizing wait (RC-50).
@@ -607,7 +632,7 @@ export async function admitExplicitNativeContinuation(input: {
     // A repaired export no longer blocks execution. Its machine receipt still
     // binds the saved user turn; finalized file state alone is insufficient.
     if (["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"].includes(action.cause)
-      && !freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) return blocked("workspace_repair_required",
+      && !superseded.has(run.id) && !freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) return blocked("workspace_repair_required",
       "Paperclip is recovering saved work before continuing. Your message is saved.");
     if ((run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" || hasRequiredWorkspaceRecovery(run.resultJson))
       && !freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) {
@@ -789,13 +814,16 @@ export async function admitExplicitNativeContinuation(input: {
     // captured: the Retry waits for the capture and continues from it, or starts fresh once the capture is exhausted.
     if (freshIntent && await pendingFailedWriterCapture(db, run)) return blocked("workspace_repair_required",
       "Paperclip is recovering saved work before continuing. Your message is saved.");
-    if (freshIntent && !await hasVerifiedWorkspaceRepair(db, run)) {
+    if (freshIntent && !superseded.has(run.id) && !await hasVerifiedWorkspaceRepair(db, run)) {
       freshSources.set(run.id, freshIntent);
       freshCandidates.push({ run, intent: freshIntent, cause: action.cause, evidence: strategyEvidence, remote,
         leaseIds: leases.map(lease => lease.id) });
     }
     sources.push(run);
   }
+  if (input.resumingSavedResultAnswer && (!response || !superseded.size)) return null;
+  if (superseded.size && !await savedInputFollowsStops(db, task, agentId, authorizedAt))
+    return blocked("message_predates_stop", "This message arrived before the previous run stopped. Send a new message to continue.");
   if (freshCandidates.length) {
     // R2: keep the task's own workspace when its single prior writer is
     // contained and the directory is safe to reuse. Otherwise start the fresh
@@ -872,6 +900,7 @@ export async function admitExplicitNativeContinuation(input: {
       }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
     }
   });
+  for (const proof of superseded.values()) await retireSavedResult(db, task, actorId, proof);
   if (nativeSources.length) await db.update(nativeRunFinalizations).set({
     failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ replacementDenied: "explicit_user_continuation" })}::jsonb`,
     updatedAt: new Date(),

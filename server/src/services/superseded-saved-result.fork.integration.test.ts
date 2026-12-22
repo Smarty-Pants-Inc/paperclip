@@ -41,7 +41,7 @@ describe("continuing a chat after its saved result was overtaken", () => {
   async function seed(options: {
     newest?: boolean; missing?: boolean; pending?: boolean; advanced?: boolean;
     unreconciled?: boolean; busy?: boolean; committed?: boolean; legacyLast?: boolean;
-    cancelledResult?: boolean; task?: boolean; noBaseline?: boolean; shared?: boolean;
+    cancelledResult?: boolean; task?: boolean; noBaseline?: boolean; shared?: boolean; noProjection?: boolean;
   } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = randomUUID(), issueId = randomUUID(), workspaceId = randomUUID();
     const a = randomUUID(), b = randomUUID(), c = randomUUID(), resultId = randomUUID(), contractId = randomUUID();
@@ -88,7 +88,7 @@ describe("continuing a chat after its saved result was overtaken", () => {
         startedAt: at(2 + n * 10), createdAt: at(1 + n * 10), finishedAt: at(4 + n * 10), nativePhase: "terminal_failure",
         errorCode: cause, error: cause, completionContractId: first ? contractId : null, completionContractSha256: first ? contractId : null,
         runnerProfileJson: { remoteWorkspace: reference, ...(options.cancelledResult ? { nativeResourceDisposition: "destroy" } : {}) },
-        resultJson: first ? { prpRunTerminalState: terminal.terminal.runTerminalState } : { workspaceRestoreFailure: "restore_failed",
+        resultJson: first ? options.noProjection ? {} : { prpRunTerminalState: terminal.terminal.runTerminalState } : { workspaceRestoreFailure: "restore_failed",
           workspaceRestoreRecovery: { schema: "paperclip.workspace-restore-recovery.v1", leaseIds: [lease.id] } } });
       if (first) {
         const turnId = randomUUID(), canonicalSha256 = `sha256:${nativeSha256({ ...terminal, turnId })}`;
@@ -212,8 +212,8 @@ describe("continuing a chat after its saved result was overtaken", () => {
     return runs[0]!;
   }
 
-  it("hands recovered files back once when the accepted turn was cancelled rather than successful", async () => {
-    const f = await seed({ newest: true, task: true, cancelledResult: true });
+  it.each([false, true])("hands recovered files back on a cancelled turn (missing run projection: %s)", async noProjection => {
+    const f = await seed({ newest: true, task: true, cancelledResult: true, noProjection });
     const seen: string[] = [];
     await Promise.all(await reconcileRetainedWorkspaces(db, environmentRuntimeService(db), async run => {
       seen.push(run.id);
@@ -247,6 +247,17 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(wake?.status).toBe("deferred_issue_execution");
     expect(wake?.payload?.executionWait).toMatchObject({ reason: "workspace_repair_required", message: expect.stringContaining("not saved") });
     expect((await f.coordinator()).failureCode).toBe(exhausted);
+  });
+
+  it("keeps input until the earlier writer's recovery settles, even when the reference already says saved", async () => {
+    const f = await seed({ pending: true });
+    await f.send("Wait for the earlier writer");
+    expect(await f.successors()).toHaveLength(0);
+    expect((await f.wakes())[0]?.payload?.executionWait).toMatchObject({ reason: "workspace_repair_required" });
+    await f.recover();
+    await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000) }).where(eq(agentWakeupRequests.companyId, f.companyId));
+    await f.sweep();
+    await expectOne(f);
   });
 
   it("waits for the newest result and re-enters its finalizer without a second turn", async () => {
@@ -394,12 +405,30 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(await f.successors()).toHaveLength(0);
   });
 
-  it.each(["private chat", "already posted", "shared", "withheld", "deleted", "different person"])(
+  it("does not deliver a waiting answer over a subsequent Stop", async () => {
+    const f = await seed({ missing: true });
+    await f.answer();
+    const [waiting] = await f.wakes();
+    expect(waiting?.status).toBe("deferred_issue_execution");
+    const now = new Date();
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      contextSnapshot: { issueId: f.issueId }, status: "cancelled", finishedAt: now,
+      resultJson: { personStop: { requestedAt: now.toISOString() } } });
+    await db.update(workspaceOperations).set({ status: "succeeded" }).where(eq(workspaceOperations.id, f.source.operationId));
+    await f.sweep();
+    expect(await f.successors()).toHaveLength(0);
+    expect((await f.coordinator()).failureCode).toBe(exhausted);
+  });
+
+  it.each(["private chat", "already posted", "shared", "withheld", "deleted", "different person", "withdrawn"])(
     "presents only the missing answer in the original private chat: %s", async kind => {
       const f = await seed({ shared: kind === "shared" });
       if (kind === "already posted" || kind === "deleted") await db.insert(issueComments).values({ companyId: f.companyId,
         issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: f.a,
         body: f.terminal.result.summary, deletedAt: kind === "deleted" ? new Date() : null });
+      if (kind === "withdrawn") await db.update(heartbeatRuns).set({
+        resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('contentDeletedAt', now())`,
+      }).where(eq(heartbeatRuns.id, f.a));
       if (kind === "withheld") await db.update(heartbeatRuns).set({
         contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"skipIssueComment":true}'::jsonb`,
       }).where(eq(heartbeatRuns.id, f.a));
@@ -413,7 +442,7 @@ describe("continuing a chat after its saved result was overtaken", () => {
       const next = await expectOne(f);
       const notices = await db.select().from(issueComments).where(and(eq(issueComments.companyId, f.companyId),
         eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")));
-      const hidden = ["already posted", "withheld", "deleted"].includes(kind);
+      const hidden = ["already posted", "withheld", "deleted", "withdrawn"].includes(kind);
       expect(notices).toHaveLength(hidden ? 0 : 1);
       if (!hidden) {
         expect(notices[0]?.body).toContain("earlier");
@@ -434,7 +463,8 @@ describe("continuing a chat after its saved result was overtaken", () => {
     const f = await seed({ newest: kind !== "newer run", task: true, cancelledResult: kind !== "accepted success" });
     if (kind === "person Stop") await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "execution_finalization_deadline_exceeded",
       resultJson: { personStop: { requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, f.a));
-    await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.a, trigger: "held_recovery" });
+    await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.a, trigger: "held_recovery",
+      recoveredCancellationActionId: f.source.actionId });
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.source.actionId));
     expect(hold!.evidence.freshContinuation).toBeUndefined();
   });
