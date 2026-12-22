@@ -155,16 +155,23 @@ export async function workspaceArchive(input: {
     const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(relative), target));
     return resolved !== ".." && !resolved.startsWith("../");
   };
-  const git = (cwd: string, args: string[], stdin?: string) => new Promise<string>((resolve, reject) => {
+  // The box uses one Git command policy for both buffered replies and streaming inventories.
+  // No hooks, inherited repository selection, or lazy fetches when counting objects at restore.
+  const gitCommand = <T>(cwd: string, args: string[], start: (file: string, argv: string[],
+    options: { signal: AbortSignal | undefined; timeout: number; env: NodeJS.ProcessEnv }) => T, environment = process.env): T => {
     check();
-    const command = child.execFile("git", ["-c", "core.fsmonitor=false", "-c", "pack.threads=1", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
-      signal: input.signal, timeout: gitTimeoutMs(), maxBuffer: 64 * 1024 * 1024,
-      env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
+    return start("git", ["-c", "core.fsmonitor=false", "-c", "pack.threads=1", "-c", "protocol.allow=never", "-c", `core.hooksPath=${os.devNull}`, "-C", cwd, ...args], {
+      signal: input.signal, timeout: gitTimeoutMs(),
+      env: { ...environment, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0",
         GIT_DIR: undefined, GIT_COMMON_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined,
         GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_CONFIG_COUNT: "0", GIT_TEMPLATE_DIR: undefined,
         GIT_AUTHOR_NAME: "Paperclip", GIT_COMMITTER_NAME: "Paperclip", GIT_AUTHOR_EMAIL: "workspace@paperclip.invalid", GIT_COMMITTER_EMAIL: "workspace@paperclip.invalid",
         GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000", GIT_NO_LAZY_FETCH: "1" },
-    }, (error, stdout) => error ? reject(error) : inputError ? reject(inputError) : resolve(stdout));
+    });
+  };
+  const git = (cwd: string, args: string[], stdin?: string) => new Promise<string>((resolve, reject) => {
+    const command = gitCommand(cwd, args, (file, argv, options) => child.execFile(file, argv,
+      { ...options, maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => error ? reject(error) : inputError ? reject(inputError) : resolve(stdout)));
     // Git can exit before it reads all of its input, for example when it
     // rejects a ref update. The write then fails with EPIPE. Report git's own
     // failure; the input error matters only if git claims success.
@@ -178,11 +185,9 @@ export async function workspaceArchive(input: {
   // dropped stash. Git lists the names in order and without doubles, so the digest depends on the names only.
   type GitObjects = { path: string; count: number; digest: string };
   const gitObjectNames = async (repo: string, relative: string): Promise<GitObjects> => {
-    check();
-    const names = child.spawn("git", ["-c", `core.hooksPath=${os.devNull}`, "-C", repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], {
-      signal: input.signal, timeout: gitTimeoutMs(), stdio: ["ignore", "pipe", "ignore"],
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0" },
-    });
+    const names = gitCommand(repo, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
+      (file, argv, options) => child.spawn(file, argv, { ...options, stdio: ["ignore", "pipe", "ignore"] }),
+      { PATH: process.env.PATH, HOME: process.env.HOME });
     const closed = new Promise<number | null>((resolve, reject) => { names.once("error", reject); names.once("close", resolve); });
     closed.catch(() => undefined);
     const digest = crypto.createHash("sha256"); let count = 0;
