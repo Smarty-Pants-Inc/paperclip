@@ -176,26 +176,31 @@ export async function resolveResponsibleUserIdForActivity(db: ActivityDb, input:
 // run is queued or running, and each list call writes one of these rows. Sent live, each row reaches every open page of the
 // company, and each page then refetches the company list. The row stays as it was; the activity feed shows it on its next fetch.
 // An agent's tool calls each write three or four such rows. The change a call makes has its own live event, and the reply shows
-// the call itself; these rows only record it. A refused, failed, deferred or waiting call is still sent live.
-const ROW_ONLY_ACTIVITY_ACTIONS: ReadonlySet<string> = new Set([
-  "provider_trace.metadata_listed",
-  "tool_gateway.discovery",
-  "tool_gateway.call_allowed",
-  "tool_gateway.call_completed",
-  "runner.artifact_install",
-]);
-
+// the call itself; the row of a call that went well only records it. One that was refused, failed or is not known to have
+// worked is sent live, whatever its action is called.
 function isRowOnlyActivity({ action, details }: Record<string, unknown>): boolean {
-  if (typeof action !== "string") return false;
-  // An API call's receipt; an open chat reads only that of a deleted task, to mark the task it had created.
-  if (action === "runner.api_called") return (details as { operationId?: unknown } | null)?.operationId !== "DELETE /api/issues/{id}";
-  return ROW_ONLY_ACTIVITY_ACTIONS.has(action);
+  const { decision, outcome, operationId } = (details ?? {}) as Record<string, unknown>;
+  switch (action) {
+    case "provider_trace.metadata_listed":
+      return true;
+    case "tool_gateway.discovery":
+    case "tool_gateway.call_allowed":
+    case "tool_gateway.call_completed":
+      return decision === "allow";
+    case "runner.artifact_install":
+      return outcome === "started" || outcome === "completed";
+    case "runner.api_called":
+      // An open chat reads the receipt of a deleted task, to mark the task it had created.
+      return outcome === "succeeded" && operationId !== "DELETE /api/issues/{id}";
+    default:
+      return false;
+  }
 }
 
 export function publishActivity(publication: ActivityPublication) {
   const finish = beginRunPhase("execution.realtime");
   try {
-    // Fork: see ROW_ONLY_ACTIVITY_ACTIONS. No plugin event maps to these actions, so there is nothing else to send.
+    // Fork: see isRowOnlyActivity. No plugin event maps to these actions, so there is nothing else to send.
     if (isRowOnlyActivity(publication.payload)) return;
     if (isDashboardActivity(publication.payload.entityType)) {
       // The company bus carries only an invalidation. Each viewer fetches their own data.

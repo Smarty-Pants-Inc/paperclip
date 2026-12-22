@@ -42,8 +42,9 @@ test("an agent's tool calls do not make the person's open page read its chat lis
   expect(calls, "the agent was using tools all the while").toBeGreaterThan(8);
   expect.soft(reads, "chat list reads in 5 s of tool calls").toBeLessThanOrEqual(1);
 
-  // The agent's message still reaches the open page by itself: its list is read again, and the chat shows it.
-  await expect.poll(() => lists.length, { timeout: 45_000 }).toBeGreaterThan(reads);
-  await page.goto(`/${company.issuePrefix}/chats/${agent.id}`);
-  await expect(page.getByText(/^Finished after \d+ tool calls\.$/)).toBeVisible({ timeout: 30_000 });
+  // The person stays on this page. The agent's message, its first word after the tool calls, still arrives here by itself.
+  expect(await page.getByLabel(/unread chats/).count(), "nothing to read while the agent only uses tools").toBe(0);
+  await expect(page.getByLabel(/unread chats/)).toHaveCount(1, { timeout: 60_000 });
+  const messages = await json(await request.get(`/api/issues/${chat.id}/comments?order=asc`)) as { body: string }[];
+  expect(messages.map(message => message.body).filter(body => /^Finished after \d+ tool calls\.$/.test(body))).toHaveLength(1);
 });

@@ -1,7 +1,7 @@
 // Fork-only suite: an agent's tool call writes audit rows ("found", "allowed", "completed", an API receipt, a file put in place).
 // Each row used to go out as a live `activity.logged` event to every open page of the company, and a page that knows the task
 // then read its chat list and more again, for every call. The rows are still written with the same fields; they are not sent live.
-// What a person may have to see at once still is: a refused, failed, deferred or waiting call, and the receipt of a deleted task.
+// What a person may have to see at once still is: a refused, failed, unconfirmed or waiting call, and the receipt of a deleted task.
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterEach, expect, it } from "vitest";
@@ -13,18 +13,26 @@ import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgr
 
 const DELETE_TASK = "DELETE /api/issues/{id}";
 const rowOnly: [string, Record<string, unknown>][] = [
-  ["tool_gateway.discovery", { toolCount: 3 }],
-  ["tool_gateway.call_allowed", { tool: "example_read" }],
-  ["tool_gateway.call_completed", { tool: "example_read" }],
+  ["tool_gateway.discovery", { decision: "allow", visibleToolCount: 3 }],
+  ["tool_gateway.call_allowed", { decision: "allow", tool: "example_read" }],
+  ["tool_gateway.call_completed", { decision: "allow", tool: "example_read" }],
   ["runner.artifact_install", { outcome: "started" }],
-  ["runner.api_called", { operationId: "GET /api/issues/{id}", outcome: "succeeded" }],
+  ["runner.artifact_install", { outcome: "completed" }],
+  ["runner.api_called", { operationId: "PATCH /api/issues/{id}", outcome: "succeeded" }],
   ["runner.api_called", { operationId: "POST /api/issues/{id}/comments", outcome: "succeeded" }],
 ];
+// The same actions when the call did not go well, or went on a person's word, and every other action.
 const sentLive: [string, Record<string, unknown>][] = [
-  ["tool_gateway.call_denied", { tool: "example_write" }],
+  ["tool_gateway.discovery", { decision: "deny", reasonCode: "gateway_token_action_denied" }],
+  ["tool_gateway.call_allowed", { decision: "approved", tool: "example_write" }],
+  ["tool_gateway.call_denied", { decision: "deny", tool: "example_write" }],
   ["tool_gateway.call_failed", { tool: "example_write" }],
   ["tool_gateway.call_deferred", { tool: "example_write" }],
   ["tool_gateway.approval_requested", { tool: "example_write" }],
+  ["runner.artifact_install", { outcome: "refused" }],
+  ["runner.artifact_install", { outcome: "unconfirmed" }],
+  ["runner.api_called", { operationId: "PATCH /api/issues/{id}", outcome: "failed" }],
+  ["runner.api_called", { operationId: "PATCH /api/issues/{id}", outcome: "unknown" }],
   ["runner.api_called", { operationId: DELETE_TASK, pathParams: { id: "example" }, outcome: "succeeded" }],
   ["issue.updated", { status: "in_progress" }],
 ];
@@ -60,7 +68,7 @@ describeEmbeddedPostgres("a tool call's audit rows are saved and not sent live (
     expect(rowOnly.map(([action]) => action).filter(action => (PLUGIN_EVENT_TYPES as readonly string[]).includes(action))).toEqual([]);
   });
 
-  it("still sends a refused, failed, deferred or waiting call, a deleted task's receipt and the task's own changes", async () => {
+  it("still sends a refused, failed, unconfirmed or waiting call, a deleted task's receipt and the task's own changes", async () => {
     const { rows, live } = await write(sentLive);
     expect(rows).toHaveLength(sentLive.length);
     const actions = sentLive.map(([action]) => action);
