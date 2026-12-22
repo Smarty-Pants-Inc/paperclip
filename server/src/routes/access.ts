@@ -2198,6 +2198,20 @@ async function resolveActorEmail(db: Db, req: Request): Promise<string | null> {
   return user?.email ?? null;
 }
 
+// A rejoin may reuse an older request. Only the activity committed with this
+// particular claim identifies the account; an email or another link does not.
+async function claimedHumanJoinRequest(db: Db, companyId: string, inviteId: string, userId: string) {
+  const [same] = await db.select({ row: joinRequests }).from(activityLog)
+    .innerJoin(joinRequests, sql`${joinRequests.id}::text = ${activityLog.entityId}`)
+    .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "join.requested"),
+      eq(activityLog.entityType, "join_request"), eq(activityLog.actorType, "user"),
+      eq(activityLog.actorId, userId),
+      sql`${activityLog.details} ->> 'inviteId' = ${inviteId}`,
+      eq(joinRequests.companyId, companyId), eq(joinRequests.requestType, "human"),
+      eq(joinRequests.status, "approved"))).limit(1);
+  return same?.row ?? null;
+}
+
 async function resolveAcceptedInviteJoinRequest(
   db: Db,
   req: Request,
@@ -3341,12 +3355,10 @@ export function accessRoutes(
     const userId = joinRequest.requestingUserId;
     if (joinRequest.requestType !== "human" || !userId) throw conflict("Join request missing user identity");
     const writer = accessService(tx);
-    // Serialize different named links for the same account, even before its first membership.
     // The membership, grants and approval use this transaction (the service's nested writes
     // are savepoints). A legacy pending request can already have an active membership.
     let finishOnly = false;
     if (invitePrimaryAgent(invite)) {
-      await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, userId)).for("no key update");
       finishOnly = (await writer.getMembership(companyId, "user", userId))?.status === "active";
       if (finishOnly && !invite.acceptedAt) throw conflict("You already belong to this company");
     }
@@ -3626,7 +3638,16 @@ export function accessRoutes(
     const decision = named && invite.acceptedAt && userId && invite.companyId
       ? await recordedInviteDecision(db, invite.companyId, userId, invite.id, named.agentId)
       : null;
-    if (invite.acceptedAt && !inviteJoinRequest && !decision) throw notFound("Invite not found");
+    const companyId = invite.companyId;
+    const direct = inviteJoinRequest?.inviteId === invite.id;
+    const ownRequest = userId && direct && inviteJoinRequest.requestType === "human" &&
+      findReusableHumanJoinRequest([inviteJoinRequest], {
+        requestingUserId: userId,
+        requestEmailSnapshot: named || inviteJoinRequest.requestingUserId === userId ? null : await resolveActorEmail(db, req),
+      });
+    const claim = named && invite.acceptedAt && userId && companyId && !direct && !decision
+      ? await claimedHumanJoinRequest(db, companyId, invite.id, userId) : null;
+    if (invite.acceptedAt && !inviteJoinRequest && !decision && !claim) throw notFound("Invite not found");
 
     const companyBranding = await getInviteCompanyBranding(invite.companyId, token);
     const inviterName = invite.invitedByUserId
@@ -3634,23 +3655,21 @@ export function accessRoutes(
           (m) => m.get(invite.invitedByUserId!)?.name ?? null
         )
       : null;
-    // A used link may name its agent only to the account on its own request. An email snapshot
-    // or another request reused during a rejoin is not proof that this account used this link.
-    const ownRequest = userId && inviteJoinRequest?.inviteId === invite.id &&
-      findReusableHumanJoinRequest([inviteJoinRequest], { requestingUserId: userId });
-    const companyId = invite.companyId;
-    const active = named && userId && companyId && (!invite.acceptedAt || ownRequest || decision)
+    // A claim can finish a missing decision for a member, never restore access.
+    const active = named && userId && companyId && (!invite.acceptedAt || ownRequest || claim || decision)
       ? (await withUncachedMembershipReads(() => access.getMembership(companyId, "user", userId)))?.status === "active"
       : undefined;
     res.json({
       ...toInviteSummaryResponse(req, token, invite, companyBranding, opts.authPublicBaseUrl),
       invitedByUserName: inviterName,
-      joinRequestStatus: inviteJoinRequest?.status ?? null,
-      joinRequestType: inviteJoinRequest?.requestType ?? null,
-      primaryAgent: !invite.acceptedAt || ownRequest ? await invitePrimaryAgentDisclosure(db, invite) : null,
+      joinRequestStatus: claim?.status ?? inviteJoinRequest?.status ?? null,
+      joinRequestType: claim?.requestType ?? inviteJoinRequest?.requestType ?? null,
+      ...(userId && invite.acceptedAt && invite.allowedJoinTypes !== "agent"
+        ? { canReplayHumanInvite: Boolean(ownRequest) } : {}),
+      primaryAgent: !invite.acceptedAt || ownRequest || (claim && active) ? await invitePrimaryAgentDisclosure(db, invite) : null,
       ...(active !== undefined ? { activeInviteMember: active } : {}),
       ...(decision ? { primaryAgentDecision: decision } : {}),
-      ...(ownRequest && active && !decision ? { canFinishPrimaryAgent: true } : {}),
+      ...((ownRequest || claim) && active && !decision ? { canFinishPrimaryAgent: true } : {}),
     });
   });
 
@@ -3969,6 +3988,10 @@ export function accessRoutes(
           return;
         }
       }
+      // This lookup is only for the finish-only path below. Never use an old
+      // request to replay membership or grants.
+      const claim = binding && active && inviteAlreadyAccepted && !existingJoinRequestForInvite
+        ? await claimedHumanJoinRequest(db, companyId, invite.id, binding.userId) : null;
       const adapterType = req.body.adapterType ?? null;
       if (requestType === "agent") {
         assertLegacyAgentInviteAdapterType(
@@ -3977,7 +4000,7 @@ export function accessRoutes(
       }
       if (
         inviteAlreadyAccepted &&
-        !canReplayHumanInviteAccept &&
+        !canReplayHumanInviteAccept && !claim &&
         !canReplayOpenClawGatewayInviteAccept({
           requestType,
           adapterType,
@@ -4000,14 +4023,15 @@ export function accessRoutes(
           );
         }
       }
-      if (binding && active && existingJoinRequestForInvite?.status === "approved") {
+      const finishRequest = claim ?? existingJoinRequestForInvite;
+      if (binding && active && finishRequest?.status === "approved") {
         if (!sessionMember) {
           const scope = { companyId, userId: binding.userId };
           invalidateMembershipReadCache(db, scope);
           invalidatePermissionGrantReadCache(db, scope);
         }
         const primaryAgent = await bindInvitedPrimaryAgent(db, binding);
-        res.status(202).json({ ...toJoinRequestResponse(existingJoinRequestForInvite), primaryAgent });
+        res.status(202).json({ ...toJoinRequestResponse(finishRequest), primaryAgent });
         return;
       }
 
@@ -4129,6 +4153,10 @@ export function accessRoutes(
       });
       const publications: ActivityPublication[] = [];
       let approvedNow = false;
+      // Both fresh claims and replays lock the person before writing a request.
+      const lockPerson = async (tx: Db) => {
+        if (binding) await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, binding.userId)).for("no key update");
+      };
       const complete = async (tx: Db, row: typeof joinRequests.$inferSelect) => {
         if (requestType !== "human") return row;
         // Save the claimant with the claim, including on reuse. Publish only after commit.
@@ -4153,19 +4181,13 @@ export function accessRoutes(
           if (actorRequestingUserId && claim.count === 0) {
             // The winning transaction already committed. Only the identical claimant
             // gets its request back, without another approval or a second grant.
-            const [same] = await tx.select({ row: joinRequests }).from(activityLog)
-              .innerJoin(joinRequests, sql`${joinRequests.id}::text = ${activityLog.entityId}`)
-              .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, "join.requested"),
-                eq(activityLog.entityType, "join_request"), eq(activityLog.actorType, "user"),
-                eq(activityLog.actorId, actorRequestingUserId),
-                sql`${activityLog.details} ->> 'inviteId' = ${invite.id}`,
-                eq(joinRequests.companyId, companyId), eq(joinRequests.requestType, "human"),
-                eq(joinRequests.status, "approved"))).limit(1);
+            const same = await claimedHumanJoinRequest(tx as unknown as Db, companyId, invite.id, actorRequestingUserId);
             if (!same) throw notFound("Invite not found");
-            return same.row;
+            return same;
           }
           if (active) throw conflict("You already belong to this company");
           await notifyRetentionWork(tx, "join_request");
+          await lockPerson(tx as unknown as Db);
           if (existingHumanJoinRequest) return complete(tx as unknown as Db, existingHumanJoinRequest);
 
           const insert = tx
@@ -4201,6 +4223,7 @@ export function accessRoutes(
           return complete(tx as unknown as Db, row);
         })
         : await writeJoinRequestChange(db, async tx => {
+          await lockPerson(tx);
           const [row] = await tx.update(joinRequests)
             .set({
               requestIp: requestIp(req),

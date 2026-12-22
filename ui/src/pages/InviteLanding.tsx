@@ -8,6 +8,7 @@ import { CompanyPatternIcon } from "@/components/CompanyPatternIcon";
 import { useCompany } from "@/context/CompanyContext";
 import { Link, useNavigate, useParams } from "@/lib/router";
 import { accessApi, type InviteAgentDecision } from "../api/access";
+import { ApiError } from "../api/api-error";
 import { describeError } from "../api/errors";
 import { AuthApiError, authApi, authErrorServerMessage } from "../api/auth";
 import { fetchCompanyListForCurrentAccount, useCompanyListQuery } from "../api/companies-query";
@@ -252,7 +253,8 @@ export function InviteLandingPage() {
   });
   const inviteQuery = useQuery({
     queryKey: queryKeys.access.invite(token),
-    queryFn: () => accessApi.getInvite(token),
+    // A read after a lost reply must not share the previous request or hang indefinitely.
+    queryFn: ({ signal }) => accessApi.getInvite(token, { signal, fresh: true, timeoutMs: 15_000 }),
     enabled: token.length > 0,
     // Fetch alongside the session, but never keep a used link's disclosure for another visit.
     gcTime: 0,
@@ -324,6 +326,21 @@ export function InviteLandingPage() {
   const namedPrimaryAgent = openOnly ? null : invite?.primaryAgent ?? null;
   const decided = invite?.primaryAgentDecision;
   const recordedNotice = agentNoticeFor(decided);
+  const notFound = inviteQuery.error instanceof ApiError && inviteQuery.error.status === 404;
+  // Older summaries did not distinguish a reused request from a direct one.
+  const usedUp = !isCurrentMember && !finishing && (invite?.canReplayHumanInvite === false ||
+    (invite?.canReplayHumanInvite === undefined && decided && !namedPrimaryAgent && invite?.activeInviteMember === false));
+  const uncertain = error && (inviteQuery.fetchStatus !== "idle" || inviteQuery.isError);
+  const offer = namedPrimaryAgent && !decided && (
+    <p className="text-sm leading-6" data-testid="invite-primary-agent">
+      {uncertain
+        ? `We could not check the result. If the assignment is still pending, accepting makes ${namedPrimaryAgent.name} your main agent in ${companyDisplayName} and you follow it.`
+        : sessionQuery.data && !error && !finishing
+        ? `This will grant or complete your access to ${companyDisplayName} and make ${namedPrimaryAgent.name} your main agent there. You will follow it.`
+        : `When you accept, ${namedPrimaryAgent.name} becomes your main agent in ${companyDisplayName}, and you follow it.`}
+      {" "}After that, only an instance admin can change it. An existing main agent will not be replaced.
+    </p>
+  );
   const canCompleteAcceptedHumanInvite =
     inviteJoinRequestType === "human" &&
     (inviteJoinRequestStatus === "pending_approval" || inviteJoinRequestStatus === "approved");
@@ -340,6 +357,7 @@ export function InviteLandingPage() {
     Boolean(sessionQuery.data) &&
     Boolean(invite) &&
     !showsAgentForm &&
+    !usedUp && !notFound &&
     invite?.inviteType !== "bootstrap_ceo" &&
     (!inviteJoinRequestStatus || canCompleteAcceptedHumanInvite) &&
     !isCheckingExistingMembership &&
@@ -400,10 +418,10 @@ export function InviteLandingPage() {
         if (!agentNotice) navigate("/", { replace: true });
       }
     },
-    onError: async (err) => {
+    onError: (err) => {
       setError(describeError(err).body);
-      // A network failure can hide a committed decision. Never keep offering it on faith.
-      await inviteQuery.refetch();
+      // A lost response can hide a committed decision. Don't block retry on the read.
+      void inviteQuery.refetch();
     },
   });
 
@@ -554,7 +572,16 @@ export function InviteLandingPage() {
     return <div className="mx-auto max-w-xl py-10 text-sm text-muted-foreground">Checking your access...</div>;
   }
 
-  if (inviteQuery.error || !invite) {
+  if (!invite && !notFound) {
+    return (
+      <div className="mx-auto max-w-xl space-y-4 py-10">
+        <p role="alert">{describeError(inviteQuery.error).body}</p>
+        <Button onClick={() => void inviteQuery.refetch()}>Try again</Button>
+      </div>
+    );
+  }
+
+  if (notFound || !invite) {
     return (
       <div className="mx-auto max-w-xl py-10">
         <div className="border border-border bg-card p-6" data-testid="invite-error">
@@ -576,16 +603,17 @@ export function InviteLandingPage() {
     );
   }
 
-  if (inviteJoinRequestStatus && !canCompleteAcceptedHumanInvite) {
+  if (usedUp || (inviteJoinRequestStatus && !canCompleteAcceptedHumanInvite)) {
     return (
       <div className="mx-auto max-w-xl py-10">
         <div className="border border-border bg-card p-6" data-testid="invite-error">
-          <h1 className="text-lg font-semibold">Invite not available</h1>
+          <h1 className="text-lg font-semibold">{usedUp ? "Invite used" : "Invite not available"}</h1>
           <p className="mt-2 text-sm text-muted-foreground">
             {inviteJoinRequestStatus === "rejected"
               ? "This join request was not approved."
-              : "This invite has already been used."}
+              : "This invite has already been used. Ask an admin to send you a new one."}
           </p>
+          {recordedNotice ? <p role="status" className="mt-2 text-sm">{recordedNotice}</p> : null}
         </div>
       </div>
     );
@@ -658,17 +686,9 @@ export function InviteLandingPage() {
             {recordedNotice ? (
               <p role="status" data-testid="invite-primary-agent-not-set">{recordedNotice}</p>
             ) : null}
-            {namedPrimaryAgent ? (
-              <div className={uiStyle("border border-zinc-800 p-4", "border border-border p-4")} data-testid="invite-primary-agent">
-                <div className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-zinc-500", "text-muted-foreground")}`}>Your main agent</div>
-                <p className={uiStyle("mt-2 text-sm leading-6 text-zinc-100", "mt-2 text-sm leading-6 text-foreground")}>
-                  {decided
-                    ? `This invite named ${namedPrimaryAgent.name}. Accepting again will not change your main agent.`
-                    : error
-                      ? `This invite named ${namedPrimaryAgent.name}. Check the result before trying again.`
-                      : `When you accept, ${namedPrimaryAgent.name} becomes your main agent in ${companyDisplayName}, and you follow it. After that, only an instance admin can change it. An existing main agent will not be replaced.`}
-                </p>
-              </div>
+            {requiresHumanAccount ? offer : null}
+            {decided && namedPrimaryAgent ? (
+              <p className="text-sm">This invite named {namedPrimaryAgent.name}. Accepting again will not change your main agent.</p>
             ) : null}
 
             {inviteMessage ? (
@@ -900,21 +920,20 @@ export function InviteLandingPage() {
                         ? "Accept bootstrap invite"
                         : "Accept organization invite"}
                   </h2>
-                  <p className={uiStyle("mt-1 text-sm text-zinc-400", "mt-1 text-sm text-muted-foreground")}>
+                  {!offer && <p className={uiStyle("mt-1 text-sm text-zinc-400", "mt-1 text-sm text-muted-foreground")}>
                     {shouldAutoAcceptHumanInvite
                       ? `Granting your access to ${companyDisplayName}.`
                       : finishing
-                      ? namedPrimaryAgent
-                        ? "Finish this invite to confirm your main agent."
-                        : "The named agent is no longer available. Finish the invite without assigning it."
+                      ? "The named agent is no longer available. Finish the invite without assigning it."
                       : openOnly
-                      ? `This account already belongs to ${companyDisplayName}.`
-                      : `This will ${
-                          invite.inviteType === "bootstrap_ceo" ? "finish setting up Paperclip" : `grant or complete your access to ${companyDisplayName}`
-                        }${namedPrimaryAgent && !decided && !error ? ` and make ${namedPrimaryAgent.name} your main agent there` : ""}.`}
-                  </p>
+                      ? decided?.bound ? "This invite set your main agent." : `This account already belongs to ${companyDisplayName}.`
+                      : invite.inviteType === "bootstrap_ceo"
+                      ? "This will finish setting up Paperclip."
+                      : `This will grant or complete your access to ${companyDisplayName}.`}
+                  </p>}
                 </div>
-                {error ? <p className={uiStyle("text-xs text-red-400", "text-xs text-destructive")}>{error}</p> : null}
+                {error && !(openOnly && decided?.bound) ? <p role="alert" className={uiStyle("text-xs text-red-400", "text-xs text-destructive")}>{error}</p> : null}
+                {offer}
                 {shouldAutoAcceptHumanInvite ? (
                   <div className={uiStyle("text-sm text-zinc-400", "text-sm text-muted-foreground")}>
                     {acceptMutation.isPending ? "Submitting request..." : "Finishing sign-in..."}

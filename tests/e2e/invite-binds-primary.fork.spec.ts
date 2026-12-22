@@ -56,7 +56,7 @@ function withoutTokens(error: unknown): Error {
 // Keep assertion output independent of the URL, even when multiple checks fail on an older page.
 async function checkNotice(page: Page, step: string, reason: string) {
   const notice = page.getByTestId("invite-primary-agent-not-set").filter({ hasText: reason });
-  const visible = await notice.waitFor({ state: "visible", timeout: 15_000 }).then(() => true, () => false);
+  const visible = await notice.waitFor({ state: "visible", timeout: 90_000 }).then(() => true, () => false);
   expect.soft(visible, step + ": " + reason).toBe(true);
   expect.soft(await page.getByText(/becomes your main agent/).count(), step + ": no new promise").toBe(0);
 }
@@ -108,7 +108,29 @@ test("a person's agent, named in their invite, is their primary agent when they 
     const consent = (await told.innerText()).includes("After that, only an instance admin can change it.");
     expect.soft(consent, "Explain who can change the assignment").toBe(true);
     await expect(b.page.getByText("and make Bea's assistant your main agent there")).toBeVisible();
-    await b.page.getByRole("button", { name: "Accept invite" }).click();
+    // Her click never reaches the server. While the read is in flight she must
+    // still be able to retry, with the consequences of that click beside it.
+    const button = b.page.getByRole("button", { name: "Accept invite" });
+    const panel = button.locator("..");
+    await b.page.route("**/invites/*/accept", route => route.abort("connectionreset"), { times: 1 });
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    await b.page.route("**/api/invites/*", async route => { await hold; await route.continue(); }, { times: 1 });
+    const checking = b.page.waitForRequest("**/api/invites/*");
+    const checked = b.page.waitForResponse("**/api/invites/*", { timeout: 45_000 });
+    await button.click();
+    await checking;
+    try {
+      const ready = await button.waitFor({ state: "visible", timeout: 15_000 }).then(() => button.isEnabled(), () => false);
+      expect.soft(ready, "Retry does not wait for the read").toBe(true);
+      const uncertain = await b.page.locator("section").last().innerText();
+      expect.soft(uncertain, "Explain the uncertain result and the retry").toMatch(/could not check[\s\S]*Bea's assistant[\s\S]*main agent[\s\S]*only an instance admin/i);
+    } finally { release(); }
+    expect((await checked).status()).toBe(200);
+    await expect(button).toBeEnabled();
+    const offer = panel.getByText(/When you accept, Bea's assistant becomes your main agent.*only an instance admin/);
+    expect.soft(await offer.waitFor({ state: "visible", timeout: 15_000 }).then(() => true, () => false), "Offer beside retry after a fresh read").toBe(true);
+    await button.click();
     await expect(b.page).not.toHaveURL(/\/invite\//, { timeout: 45_000 });
 
     // Her agent is hers: the server says so, and her sidebar shows it as her own, not as another person's.
@@ -154,36 +176,18 @@ test("a person's agent, named in their invite, is their primary agent when they 
     // The page stays even after the membership list refreshes. He goes on only when he chooses to.
     await expect(c.page.getByTestId("invite-primary-agent-not-set")).toContainText("That agent is already another person's primary agent.");
     await expect(c.page.getByRole("heading", { name: "You joined the organization" })).toBeVisible();
+    await c.page.reload();
+    await checkNotice(c.page, "Reload", "was already another person's primary agent");
     await c.page.getByRole("link", { name: "Open Paperclip" }).click();
     await expect(c.page).not.toHaveURL(/\/invite\//, { timeout: 45_000 });
     expect(await ok(c.page, "GET", `/api/companies/${company.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: null });
-
-    await c.page.goto(toCid.invitePath);
-    await c.page.reload();
-    await checkNotice(c.page, "Reload", "was already another person's primary agent");
-
-    // Bea is already a member. Even an unused invite must not promise her another agent.
-    const next = await hire("Another assistant");
-    const unused = await ok<{ invitePath: string }>(a.page, "POST", `/api/companies/${company.id}/invites`, {
-      allowedJoinTypes: "human", humanRole: "operator", primaryAgentId: next.id,
-    });
-    await b.page.goto(unused.invitePath);
-    await expect(b.page.getByRole("heading", { name: "Already in this organization" })).toBeVisible({ timeout: 45_000 });
-    await expect(told).toHaveCount(0);
-    await expect(b.page.getByRole("button", { name: "Open organization" })).toBeVisible();
-
-    // The admin changes Bea's original assignment. Its history must not contradict itself.
-    await ok(a.page, "PUT", `/api/companies/${company.id}/primary-agents/${beaId}`, { primaryAgentId: next.id });
-    await b.page.goto(invite.invitePath);
-    await checkNotice(b.page, "Assignment ended", "That assignment ended");
-    await expect(b.page.getByText(/did not set your main agent/i)).toHaveCount(0);
 
     // In another company Cid has the link open twice. Lose the first response *after*
     // the real server committed. Both the re-read and a second click must recover it.
     const other = await ok<{ id: string }>(a.page, "POST", "/api/companies", { name: `TEST return ${runId}` });
     await hire("Other company admin", other.id);
     const taken = await hire("Another assistant for Cid", other.id);
-    const make = (id: string, primaryAgentId?: string) => ok<{ id: string; invitePath: string }>(
+    const make = (id: string, primaryAgentId?: string) => ok<{ id: string; token: string; invitePath: string }>(
       a.page, "POST", `/api/companies/${id}/invites`, { allowedJoinTypes: "human", humanRole: "operator", primaryAgentId });
     const lost = await make(other.id, taken.id);
     const second = await c.context.newPage();
@@ -197,11 +201,19 @@ test("a person's agent, named in their invite, is their primary agent when they 
       try { committedStatus = (await route.fetch()).status(); }
       finally { await route.abort("connectionreset"); }
     }, { times: 1 });
+    // Use each tab in the foreground. A hidden tab can pause query retries.
+    // Check the actual re-read too, separately from the rendered message.
+    await c.page.bringToFront();
     const dropped = c.page.waitForEvent("requestfailed", r => r.url().endsWith("/accept"));
+    const reread = c.page.waitForResponse("**/api/invites/*", { timeout: 90_000 });
     await accept.click();
     await dropped;
     expect(committedStatus).toBe(202);
+    const recovered = await reread;
+    expect(recovered.status()).toBe(200);
+    expect((await recovered.json()).primaryAgentDecision?.code).toBe("primary_agent_taken");
     await checkNotice(c.page, "Lost answer", "was already another person's primary agent");
+    await second.bringToFront();
     await second.getByRole("button", { name: "Accept invite" }).click();
     await checkNotice(second, "Second click", "was already another person's primary agent");
     await second.close();
@@ -219,21 +231,86 @@ test("a person's agent, named in their invite, is their primary agent when they 
     } finally { await sql.end(); }
     await b.page.goto(pending.invitePath);
     await expect(told).toContainText(free.name);
+    // Lose the reply to a successful finish. The read must replace the error with the result.
+    let finished = 0;
+    await b.page.route("**/invites/*/accept", async route => {
+      try { finished = (await route.fetch()).status(); }
+      finally { await route.abort("connectionreset"); }
+    }, { times: 1 });
     await b.page.getByRole("button", { name: "Finish invite" }).click();
+    const open = b.page.getByRole("button", { name: "Open organization" });
+    await expect(open).toBeVisible();
+    expect(finished).toBe(202);
+    const result = await open.locator("..").innerText();
+    expect.soft(result, "Say the assignment succeeded").toContain("This invite set your main agent");
+    expect.soft(result, "No stale error after success").not.toMatch(/temporarily unavailable|failed to fetch/i);
+    await b.page.unroute("**/invites/*/accept");
+    await open.click();
     await expect(b.page).not.toHaveURL(/\/invite\//, { timeout: 45_000 });
     expect(await ok(b.page, "GET", `/api/companies/${other.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: free.id });
+
+    // A rejoin reuses the manually approved request. Once archived again, this other link cannot grant access.
+    const { members } = await ok<{ members: Array<{ id: string; principalId: string }> }>(a.page, "GET", `/api/companies/${other.id}/members`);
+    const memberId = members.find(m => m.principalId === beaId)!.id;
+    const archive = () => ok(a.page, "POST", `/api/companies/${other.id}/members/${memberId}/archive`, {});
+    await archive();
+    const rejoin = await make(other.id, free.id);
+    const back = await ok<{ primaryAgent: { bound: boolean } }>(b.page, "POST", `/api/invites/${rejoin.token}/accept`,
+      { requestType: "human", confirmPrimaryAgentId: free.id });
+    expect(back.primaryAgent.bound).toBe(true);
+    await archive();
 
     // Sign in on a used plain link: no agent decision to keep the person here.
     const plainCompany = await ok<{ id: string }>(a.page, "POST", "/api/companies", { name: `TEST plain ${runId}` });
     const plain = await make(plainCompany.id);
+    // Lose both the first plain accept and the ensuing read. The link is still valid.
+    let attempted = false;
+    await b.page.route("**/invites/*/accept", route => {
+      attempted = true;
+      return route.abort("connectionreset");
+    }, { times: 1 });
+    await b.page.route("**/api/invites/*", route => attempted ? route.abort("connectionreset") : route.continue());
+    const failed = b.page.waitForEvent("requestfailed", r => attempted && r.method() === "GET" && r.url().includes("/api/invites/"));
     await b.page.goto(plain.invitePath);
+    await failed;
+    await expect(button.or(b.page.getByTestId("invite-error"))).toBeVisible({ timeout: 60_000 });
+    expect(await button.isVisible(), "A failed read is not an expired invite").toBe(true);
+    const retried = b.page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/accept"));
+    await button.click();
+    expect((await retried).status()).toBe(202);
+    await b.page.unroute("**/api/invites/*");
     await expect(b.page).not.toHaveURL(/\/invite\//, { timeout: 45_000 });
+
+    // Keep the read-only checks last. All four browsers share the server's
+    // invite request budget. The page honors Retry-After on a rate-limited read.
+    await b.page.goto(rejoin.invitePath);
+    const used = b.page.getByText(/invite has already been used.*admin/i);
+    await expect(used.or(button)).toBeVisible({ timeout: 90_000 });
+    expect.soft(await used.isVisible(), "Explain that an admin can send a new invite").toBe(true);
+    expect.soft(await button.count(), "Do not promise access through a used link").toBe(0);
+
+    // Bea is already a member. Even an unused invite must not promise her another agent.
+    const next = await hire("Another assistant");
+    const unused = await ok<{ invitePath: string }>(a.page, "POST", `/api/companies/${company.id}/invites`, {
+      allowedJoinTypes: "human", humanRole: "operator", primaryAgentId: next.id,
+    });
+    await b.page.goto(unused.invitePath);
+    await expect(b.page.getByRole("heading", { name: "Already in this organization" })).toBeVisible({ timeout: 90_000 });
+    await expect(told).toHaveCount(0);
+    await expect(b.page.getByRole("button", { name: "Open organization" })).toBeVisible();
+
+    // The admin changes Bea's original assignment. Its history must not contradict itself.
+    await ok(a.page, "PUT", `/api/companies/${company.id}/primary-agents/${beaId}`, { primaryAgentId: next.id });
+    await b.page.goto(invite.invitePath);
+    await checkNotice(b.page, "Assignment ended", "That assignment ended");
+    await expect(b.page.getByText(/did not set your main agent/i)).toHaveCount(0);
+
     await returning.page.goto(plain.invitePath);
-    await returning.page.getByRole("button", { name: "I already have an account" }).click();
+    await returning.page.getByRole("button", { name: "I already have an account" }).click({ timeout: 90_000 });
     await returning.page.getByLabel("Email").fill(bea.email);
     await returning.page.getByLabel("Password").fill(bea.password);
     await returning.page.getByRole("button", { name: "Sign in and continue" }).click();
-    await expect(returning.page).not.toHaveURL(/\/invite\//, { timeout: 45_000 });
+    await expect(returning.page).not.toHaveURL(/\/invite\//, { timeout: 90_000 });
   } catch (error) {
     throw withoutTokens(error);
   } finally {

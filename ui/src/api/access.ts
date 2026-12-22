@@ -33,6 +33,8 @@ type InviteSummary = {
   /** The agent that accepting makes this person's primary agent, when the invite names one. */
   primaryAgent?: { id: string; name: string } | null;
   canFinishPrimaryAgent?: boolean;
+  /** Only the person's direct request can grant access again on a used link. */
+  canReplayHumanInvite?: boolean;
   activeInviteMember?: boolean;
   primaryAgentDecision?: InviteAgentDecision;
 };
@@ -316,7 +318,7 @@ export const accessApi = {
       input,
     ),
 
-  getInvite: (token: string) => api.get<InviteSummary>(`/invites/${token}`),
+  getInvite: (token: string, options?: RequestOptions) => api.get<InviteSummary>(`/invites/${token}`, options),
   getInviteOnboarding: (token: string) =>
     api.get<InviteOnboardingManifest>(`/invites/${token}/onboarding`),
 

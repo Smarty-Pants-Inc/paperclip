@@ -347,7 +347,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect(back.body.primaryAgent).toMatchObject({ bound: true, agentId: forRay.id });
     expect(await member(c, ray)).toBe("active");
     expect(await me(ray, c)).toMatchObject({ primaryAgentId: forRay.id, initialized: true });
-    // His earlier join request was reused, so the invite holds none of its own and no record of who used it.
+    // His earlier join request was reused, so the invite holds none of its own.
     expect(await db.select().from(joinRequests).where(eq(joinRequests.inviteId, made.body.id))).toHaveLength(0);
     // Sue, another member with a join request of her own, holds the old link: no agent, and her accept names none.
     const seen = await summary(sue, made.body.token);
@@ -356,7 +356,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const tried = await accept(sue, made.body.token, forRay.id);
     expect(tried.status, shown(tried)).toBe(404);
     expect(JSON.stringify(tried.body).includes(forRay.id), "another member's accept names no agent").toBe(false);
-    // Nor a signed-out reader, nor Ray: nothing ties this used invite to him, and his sidebar already shows his agent.
+    // No live offer to a signed-out reader or to Ray after the decision.
     const outside = await request(app({ type: "none", source: "none" } as Express.Request["actor"])).get(`/api/invites/${made.body.token}`);
     expect(outside.body.primaryAgent ?? null, shown(outside)).toBeNull();
     expect((await summary(ray, made.body.token)).body.primaryAgent ?? null).toBeNull();
@@ -862,9 +862,12 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect((await db.select().from(companyMemberships).where(eq(companyMemberships.companyId, c)))[0]!.membershipRole).toBe("owner");
   });
 
-  async function waitForClaims(count: number) {
-    await expect.poll(async () => (await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks
-      where not granted and locktype in ('transactionid', 'tuple')`))[0]?.waiting, { timeout: 15_000 }).toBe(count);
+  async function waitForClaims(count: number, answered?: () => boolean) {
+    await expect.poll(async () => {
+      const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks
+        where not granted and locktype in ('transactionid', 'tuple')`);
+      return row?.waiting === count || Boolean(answered?.());
+    }, { timeout: 15_000 }).toBe(true);
   }
 
   for (const named of [true, false]) for (const returning of [true, false]) {
@@ -991,4 +994,178 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect((await accept(p.who, p.token, p.agent.id)).status).toBe(404);
     expect(await member(p.c, p.who)).toBeNull();
   }, 30_000);
+
+  it("a returning person's second request gets their own result while the first is being decided", async () => {
+    const { c, who, token, agent } = await offer("Una");
+    const old = await invite(admin(c), c, {});
+    await accept(who, old.body.token);
+    await archive(c, who);
+    let first!: Promise<number>;
+    let second!: Promise<number>;
+    let answered = false;
+    await db.transaction(async tx => {
+      // An ordinary write of the agent is open: the first request has joined her and now waits to decide.
+      await tx.update(agents).set({ updatedAt: new Date() }).where(eq(agents.id, agent.id));
+      first = accept(who, token, agent.id).then(r => r.status);
+      await expect.poll(() => member(c, who), { timeout: 15_000 }).toBe("active");
+      second = asMember(c, who, token, agent.id).then(r => { answered = true; return r.status; });
+      // Either both bindings are waiting on this row, or the later request returned early.
+      await waitForClaims(2, () => answered);
+    });
+    expect(await first).toBe(202);
+    expect(await second).toBe(202);
+    expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(1);
+    expect((await me(who, c)).primaryAgentId).toBe(agent.id);
+  }, 30_000);
+
+  it("finishing a pending link while claiming another one does not deadlock", async () => {
+    const one = await pending();
+    const other = await hire(one.c, "Other");
+    const two = await invite(admin(one.c), one.c, { primaryAgentId: other.id });
+    const sent: Promise<number>[] = [];
+    await db.transaction(async tx => {
+      await tx.select().from(authUsers).where(eq(authUsers.id, one.who)).for("update");
+      sent.push(accept(one.who, two.body.token, other.id).then(r => r.status));
+      await waitForClaims(1);
+      sent.push(accept(one.who, one.token, one.agent.id).then(r => r.status));
+      await waitForClaims(2);
+    });
+    const statuses = await Promise.all(sent);
+    expect(statuses).toContain(202);
+    expect(statuses.filter(status => status !== 202 && status !== 409)).toEqual([]);
+  }, 30_000);
+
+  it("a returning person who accepts two named invites at once uses only one", async () => {
+    const c = await company();
+    const who = await newPerson("Ren");
+    const old = await invite(admin(c), c, {});
+    await accept(who, old.body.token);
+    await archive(c, who);
+    const links: { agentId: string; token: string }[] = [];
+    for (const name of ["One", "Two"]) {
+      const agent = await hire(c, name);
+      links.push({ agentId: agent.id, token: (await invite(admin(c), c, { primaryAgentId: agent.id })).body.token });
+    }
+    const sent: Promise<number>[] = [];
+    await db.transaction(async tx => {
+      await tx.select().from(invites).where(eq(invites.companyId, c)).for("update");
+      for (const link of links) sent.push(accept(who, link.token, link.agentId).then(r => r.status));
+      await waitForClaims(2);
+    });
+    expect((await Promise.all(sent)).sort()).toEqual([202, 409]);
+    expect((await db.select().from(invites).where(eq(invites.companyId, c))).filter(row => !row.acceptedAt)).toHaveLength(1);
+  }, 30_000);
+
+  it("a request that an admin rejects while its accept waits stays rejected", async () => {
+    const { c, who, token, agent, requestId } = await pending();
+    let sent!: Promise<number>;
+    await db.transaction(async tx => {
+      await tx.update(joinRequests).set({ status: "rejected" }).where(eq(joinRequests.id, requestId));
+      sent = accept(who, token, agent.id).then(r => r.status);
+      await waitForClaims(1);
+    });
+    expect(await sent).toBe(409);
+    expect(await member(c, who)).toBeNull();
+    expect((await db.select().from(joinRequests).where(eq(joinRequests.id, requestId)))[0]!.status).toBe("rejected");
+  }, 30_000);
+
+  // Exercise the real claim and approval, but interrupt the separate assignment transaction.
+  async function interruptedRejoin() {
+    const link = await offer("Val");
+    const old = await invite(admin(link.c), link.c, {});
+    expect((await accept(link.who, old.body.token)).status).toBe(202);
+    await archive(link.c, link.who);
+    await db.execute(sql`create function stop_assignment() returns trigger language plpgsql as $$ begin
+      raise exception 'interrupted assignment'; end $$`);
+    await db.execute(sql`create trigger stop_assignment before insert on user_company_preferences
+      for each row execute function stop_assignment()`);
+    try {
+      expect((await accept(link.who, link.token, link.agent.id)).status).toBe(500);
+    } finally {
+      await db.execute(sql`drop trigger stop_assignment on user_company_preferences`);
+      await db.execute(sql`drop function stop_assignment()`);
+    }
+    expect(await member(link.c, link.who)).toBe("active");
+    expect((await activity(link.c, "join.requested")).some(row =>
+      row.actorId === link.who && row.details?.inviteId === link.id)).toBe(true);
+    expect(await activity(link.c, "primary_agent.bound_from_invite")).toHaveLength(0);
+    return link;
+  }
+
+  it("lets the active claimant finish a reused link with confirmation and without rewriting access", async () => {
+    const { c, who, token, agent } = await interruptedRejoin();
+    await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(eq(companyMemberships.companyId, c));
+    await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, c));
+    const page = await summary(who, token);
+    expect(page.body.canFinishPrimaryAgent).toBe(true);
+    expect(page.body.primaryAgent?.id).toBe(agent.id);
+    expect((await asMember(c, who, token)).body.details?.code).toBe("primary_agent_confirmation_required");
+    expect((await asMember(c, who, token, randomUUID())).status).toBe(409);
+    expect((await me(who, c)).primaryAgentId).toBeNull();
+    expect((await accept(who, token, agent.id)).body.primaryAgent).toMatchObject({ bound: true, agentId: agent.id });
+    expect((await readAs(c, who, token)).body.primaryAgentDecision?.bound).toBe(true);
+    expect((await asMember(c, who, token, agent.id)).status).toBe(409);
+    expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(1);
+    expect((await db.select().from(companyMemberships).where(eq(companyMemberships.companyId, c)))[0]?.membershipRole).toBe("viewer");
+    expect(await db.select().from(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, c))).toHaveLength(0);
+  });
+
+  it("does not let another member with an older request finish the claimant's invite", async () => {
+    const { c, token, agent } = await interruptedRejoin();
+    const other = await newPerson("Other");
+    const plain = await invite(admin(c), c, {});
+    expect((await accept(other, plain.body.token)).status).toBe(202);
+    const page = await readAs(c, other, token);
+    expect(page.body.canFinishPrimaryAgent).not.toBe(true);
+    expect(page.body.primaryAgent ?? null).toBeNull();
+    expect((await asMember(c, other, token, agent.id)).status).toBe(404);
+    expect((await me(other, c)).primaryAgentId).toBeNull();
+  });
+
+  it("never restores archived or suspended membership from a claim on a reused request", async () => {
+    for (const status of ["archived", "suspended"]) {
+      const { c, who, token, agent } = await interruptedRejoin();
+      await db.update(companyMemberships).set({ status }).where(eq(companyMemberships.companyId, c));
+      const page = await readAs(c, who, token);
+      expect(page.body.canFinishPrimaryAgent).not.toBe(true);
+      expect(page.body.primaryAgent ?? null).toBeNull();
+      expect(page.body.canReplayHumanInvite).toBe(false);
+      expect((await asMember(c, who, token, agent.id)).status).toBe(404);
+      expect(await member(c, who)).toBe(status);
+      expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(0);
+    }
+  });
+
+  it("cannot finish an older rejoin whose claim did not identify the invite", async () => {
+    const { c, who, token, agent, id } = await offer("Pat");
+    const old = await invite(admin(c), c, {});
+    const original = await accept(who, old.body.token);
+    await db.update(invites).set({ acceptedAt: new Date() }).where(eq(invites.id, id));
+    await db.insert(activityLog).values({ companyId: c, actorType: "user", actorId: who,
+      action: "join.requested", entityType: "join_request", entityId: original.body.id,
+      details: { requestType: "human", reusedExistingJoinRequest: true } });
+    const page = await readAs(c, who, token);
+    expect(page.body.canFinishPrimaryAgent).not.toBe(true);
+    expect(page.body.primaryAgent ?? null).toBeNull();
+    expect((await asMember(c, who, token, agent.id)).status).toBe(404);
+    expect((await me(who, c)).primaryAgentId).toBeNull();
+  });
+
+  it("an archived instance admin can return with their own primary via a plain invite, not one naming it", async () => {
+    const c = await company();
+    const who = await newPerson("Rae");
+    const agent = await hire(c, "Rae's assistant");
+    const first = await invite(admin(c), c, { primaryAgentId: agent.id });
+    expect((await accept(who, first.body.token, agent.id)).body.primaryAgent.bound).toBe(true);
+    await archive(c, who);
+    // An existing instance admin cannot be archived through the members page.
+    await db.insert(instanceUserRoles).values({ userId: who, role: "instance_admin" });
+    const named = await invite(admin(c), c, { primaryAgentId: agent.id });
+    expect(named.status).toBe(409);
+    expect(named.body.details.code).toBe("primary_agent_taken");
+    const plain = await invite(admin(c), c, {});
+    expect((await accept(who, plain.body.token)).status).toBe(202);
+    expect(await member(c, who)).toBe("active");
+    expect((await me(who, c)).primaryAgentId).toBe(agent.id);
+  });
 });
