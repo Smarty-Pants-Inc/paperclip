@@ -101,3 +101,33 @@ test("a page whose code is still loading shows that it loads, beside the sidebar
     await f.restore();
   }
 });
+
+// Choosing another company opens the page the person last had there, in both directions.
+test("a company switch returns to the page the person last had there", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const other = await json(await request.post("/api/companies", { data: { name: `Second company ${Date.now()}` } }));
+    await json(await request.post(`/api/companies/${other.id}/agents`, { data: { name: "Beta", adapterType: "process",
+      adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"] }, runtimeConfig: { heartbeat: { enabled: false } } } }));
+    const choose = async (company: { name: string }) => {
+      const menu = page.getByRole("button", { name: /organization switcher/ }).first();
+      await menu.click();
+      await page.getByRole("menuitem").filter({ hasText: company.name }).first().click();
+      await expect(menu).toHaveAttribute("aria-label", `Open ${company.name} organization switcher`);
+    };
+    await page.goto(f.route);
+    await expect(page.locator(COMPOSER).last()).toBeVisible({ timeout: 30_000 });
+    await choose(other);
+    await expect(page).toHaveURL(new RegExp(`/${other.issuePrefix}/`));
+    await page.getByRole("link", { name: /^Inbox/ }).first().click();
+    await expect(page).toHaveURL(new RegExp(`/${other.issuePrefix}/decisions$`));
+    await expect(page.getByText("Needs attention").first()).toBeVisible({ timeout: 30_000 });
+    await choose(f.company);
+    await expect(page).toHaveURL(new RegExp(`${f.route}$`));
+    await expect(page.locator(COMPOSER).last()).toBeVisible({ timeout: 30_000 });
+    await choose(other);
+    await expect(page).toHaveURL(new RegExp(`/${other.issuePrefix}/decisions$`));
+  } finally {
+    await f.restore();
+  }
+});
