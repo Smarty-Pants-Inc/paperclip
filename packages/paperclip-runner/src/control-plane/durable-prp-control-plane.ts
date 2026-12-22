@@ -4441,9 +4441,11 @@ export class DurablePrpControlPlane {
     this.#server = null;
     this.#port = null;
     if (server !== null) {
-      await new Promise<void>((resolveClose) =>
-        server.close(() => resolveClose()),
-      );
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+        // Fork: a socket that was accepted and has not signed in yet is in no list of connections; it would keep the listener open for ever.
+        server.closeAllConnections();
+      });
     }
   }
 
