@@ -21,6 +21,9 @@ its `paletteId`. A write refuses a set that the server does not have. A read of
 a stored record shows such a set as `cap-v1`, and keeps the palette and the
 uploaded picture.
 
+A pack may also export `mountLook` from `ui/src/lib/character-pack.ts`: its own
+control for choosing a look, on the agent's Identity page. Without it, nothing shows.
+
 ## Rendering and URLs
 
 `GET /api/agent-avatars/cap-v1/bubblegum-sky/rest.png?size=24&scale=2`

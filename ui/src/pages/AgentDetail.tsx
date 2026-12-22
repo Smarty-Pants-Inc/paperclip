@@ -14,6 +14,7 @@ import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperc
 import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
+import { AgentLook } from "../components/AgentLook";
 import { characterStateForAgent, HEARTBEAT_RUN_LIST_DEFAULT_LIMIT } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
@@ -1122,7 +1123,11 @@ export function AgentDetail() {
       )}
 
       {activeView === "instructions" && (
-        <div><PromptsTab
+        <div><AgentLook agent={agent} onSave={(appearance) => agentsApi.update(agent.id, { appearance }, agent.companyId).then((saved) => { // Not headerUpdate: after a rename elsewhere it moves the page and drops unsaved text.
+          queryClient.setQueriesData<AgentDetailRecord>({ queryKey: ["agents", "detail"] }, (old) => old?.id === saved.id ? { ...old, appearance: saved.appearance, avatarUrl: saved.avatarUrl } : undefined); // undefined leaves other pages alone, with any read they are due.
+          return queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(saved.id) });
+        })} />
+        <PromptsTab
           agent={agent}
           companyId={resolvedCompanyId ?? undefined}
           showSaveNotice={false}
