@@ -212,11 +212,22 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     expect(o).toMatchObject({ launches: 1, dialsAfterStop: 0, runnerAlive: false });
   }, 60_000);
 
-  // A Retry-After longer than the wait: one dial, on purpose early enough to sign in, then the end.
-  it("makes one last dial with time left to sign in when the Retry-After outlasts the wait", async () => {
+  it("ends the start at once, with no early dial, when the Retry-After outlasts the wait", async () => {
     const o = await start("retry_too_late", 5_000, { startupDeadlineMs: 16_000 });
-    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1 });
-    expect(o.dials.map(dial => dial.outcome).filter(outcome => outcome !== "not_listening")).toEqual(["refused", "forwarded"]);
+    expect(o.thread).toBeNull();
+    expect(o.error).toContain("runner_ingress_unavailable");
+    expect(o.dials.map(dial => dial.outcome)).toEqual(["refused"]);
+    expect(o.refusals).toEqual([{ httpStatus: 429, refusals: 1, redialInMs: null }]);
+    expect(o.elapsedMs).toBeLessThan(5_000);
+  }, 60_000);
+
+  it("cuts a held handshake off at the start's own deadline", async () => {
+    const o = await start("held", SHUT_OUT_MS, { startupDeadlineMs: 16_000 });
+    expect(o.thread).toBeNull();
+    expect(o.error).toContain("runner_ingress_unavailable");
+    expect(o.elapsedMs).toBeGreaterThanOrEqual(15_900);
+    expect(o.elapsedMs).toBeLessThan(18_000);
+    expect(o.refusals.at(-1)).toMatchObject({ httpStatus: null, redialInMs: null });
   }, 60_000);
 
   it("obeys a Retry-After that ends inside the wait's last part", async () => {
@@ -228,20 +239,18 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
   }, 60_000);
 
   it("ends with the shut-out's own error when the last dial is refused too", async () => {
-    // The edge opens a second before the deadline: too late for a sign-in.
-    const o = await start("retry_too_late", 14_500, { startupDeadlineMs: 16_000 });
+    // Steps of about 2 s and 4 s: the third dial is the one a quarter of the wait before the deadline, and the last.
+    const o = await start("rate_limited", SHUT_OUT_MS, { startupDeadlineMs: 4_000 });
     expect(o.thread).toBeNull();
     expect(o.error).toContain("runner_ingress_unavailable");
-    expect(o.dials.map(dial => dial.outcome)).toEqual(["refused", "refused"]);
-    // Both are in the run log's report, the one that ended the wait too.
-    expect(o.refusals).toEqual([{ httpStatus: 429, refusals: 1, redialInMs: expect.any(Number) }, { httpStatus: 429, refusals: 2, redialInMs: null }]);
+    expect(o.dials.map(dial => dial.outcome)).toEqual(["refused", "refused", "refused"]);
+    // Every refusal is in the run log's report, the one that ended the wait too.
+    expect(o.refusals).toHaveLength(o.dials.length);
+    expect(o.refusals.at(-1)).toEqual({ httpStatus: 429, refusals: o.dials.length, redialInMs: null });
   }, 60_000);
 
-  it.each([
-    ["the edge asks for a short wait, twice", "retry_soon", 3_500],
-    ["the edge asks for longer than the wait", "retry_too_late", 5_000],
-  ] as const)("brings a live run back to the same Runner when %s", async (_name, edge, shutOutMs) => {
-    const o = await start(edge, shutOutMs, { recoveryGraceMs: 16_000, dropOnceLive: true });
+  it("brings a live run back to the same Runner when the edge asks for a short wait, twice", async () => {
+    const o = await start("retry_soon", 3_500, { recoveryGraceMs: 16_000, dropOnceLive: true });
     expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1, live: { error: null, thread: "codex-thread-1" } });
     expect(o.dials.filter(dial => dial.outcome === "refused").length).toBeGreaterThanOrEqual(1);
   }, 90_000);
