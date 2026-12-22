@@ -301,7 +301,8 @@ import {
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
 } from "./issue-execution-policy.js";
-import { scheduledIssueMonitorWait } from "./issue-monitors.js";
+import { scheduledIssueMonitorWait, verifyIssueMonitorWake } from "./issue-monitors.js";
+import { isDueCheckWake } from "../modules/run-dispatch/index.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { sandboxProviderForAssignee } from "./agent-runner-selection.js";
@@ -13888,6 +13889,29 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // Fork: the scheduler has spent this check's time already. Repeating
+        // In Review must not take its lock away just before dispatch. The
+        // status route can also project executionState on a status-only edit.
+        if (issueData.status === "in_review" && receiptExisting.status === "in_review" &&
+            receiptExisting.executionRunId && receiptExisting.assigneeAgentId &&
+            Object.keys(issueData).every(key => key === "status" || key === "executionState")) {
+          const [run] = await (tx as Db).select({ contextSnapshot: heartbeatRuns.contextSnapshot,
+            wakeupRequestId: heartbeatRuns.wakeupRequestId }).from(heartbeatRuns).where(and(
+            eq(heartbeatRuns.companyId, receiptExisting.companyId), eq(heartbeatRuns.issueId, id),
+            eq(heartbeatRuns.id, receiptExisting.executionRunId), eq(heartbeatRuns.agentId, receiptExisting.assigneeAgentId),
+            eq(heartbeatRuns.status, "running"),
+          ));
+          if (run?.wakeupRequestId && isDueCheckWake(run.contextSnapshot) &&
+              (!receiptExisting.monitorNextCheckAt || receiptExisting.monitorNextCheckAt.toISOString() === run.contextSnapshot?.nextCheckAt) &&
+              await verifyIssueMonitorWake(tx, {
+                ...run, companyId: receiptExisting.companyId, issueId: id, agentId: receiptExisting.assigneeAgentId,
+              })) {
+            delete patch.checkoutRunId;
+            delete patch.executionRunId;
+            delete patch.executionAgentNameKey;
+            delete patch.executionLockedAt;
+          }
+        }
         // A descriptor-only PATCH may have validated while a release was
         // uncommitted. Its action belongs only on a still-blocked task.
         if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {

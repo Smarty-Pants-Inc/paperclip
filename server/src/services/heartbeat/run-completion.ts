@@ -2967,5 +2967,5 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
   }
 
-  return { completeRun, failRun, failRunSetup };
+  return { completeRun, failRun, failRunSetup, settleUnclaimedNativeCoordinator };
 }

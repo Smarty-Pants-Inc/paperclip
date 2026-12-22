@@ -95,6 +95,7 @@ import {
   WORKSPACE_BUSY_RETRY_REASON,
   allowsIssueInteractionWake,
   deriveCommentId,
+  isDueCheckWake,
   isNonAssigneeWorkspaceBusyRetry,
   isResolvedInteractionContinuationWakeContext,
 } from "../domain/wake-context.js";
@@ -156,6 +157,8 @@ type LoadStalenessFactsInput = {
   issueId: string;
   contextSnapshot: Record<string, unknown>;
   scheduledRetryReason: string | null;
+  /** Fork: this check, or the run it retries, may have taken its turn. That turn can set the task's next check itself. */
+  dueCheckTookTurn: boolean;
 };
 type CancelSuppressedRetryInput = {
   removalWait?: RemovalWait;
@@ -874,6 +877,9 @@ export function createPostgresRunDispatchAdapter(
       pendingAddressedCardId,
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
+      isDueCheckWake: isDueCheckWake(context),
+      dueCheckRescheduled: Boolean(issue?.monitorNextCheckAt && isDueCheckWake(context) && !input.dueCheckTookTurn &&
+        issue.monitorNextCheckAt.toISOString() !== context.nextCheckAt),
       isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
       continuationParkApplies,
       continuationParksExecutor,
@@ -1479,6 +1485,7 @@ export function createPostgresRunDispatchAdapter(
     executionRunId: issues.executionRunId,
     checkoutRunId: issues.checkoutRunId,
     executionState: issues.executionState,
+    monitorNextCheckAt: issues.monitorNextCheckAt,
   };
   type StalenessIssueRow = Pick<typeof issues.$inferSelect, keyof typeof stalenessIssueFields>;
 
@@ -1526,6 +1533,7 @@ export function createPostgresRunDispatchAdapter(
           issueId,
           contextSnapshot,
           scheduledRetryReason: run.scheduledRetryReason,
+          dueCheckTookTurn: Boolean(run.retryOfRunId) || run.resultJson?.firstTurnDispatchCommitted === true,
         },
         now,
         tx,
@@ -1884,7 +1892,8 @@ export function createPostgresRunDispatchAdapter(
           const facts = await loadStalenessFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
             saved: savedDecision(run), requireExecution: true, requiresRemovalCheckout: Boolean(removal), responsibleUserId: run.responsibleUserId,
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
-            issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
+            issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason,
+            dueCheckTookTurn: Boolean(run.retryOfRunId) || run.resultJson?.firstTurnDispatchCommitted === true }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);
           // A new wait can leave both checkout and execution ownership intact.
           if (!semantic.stale && removal) {

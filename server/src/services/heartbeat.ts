@@ -592,6 +592,7 @@ import {
   isNonAssigneeWorkspaceBusyRetry,
   extractWakeCommentIds,
   deriveCommentId,
+  isDueCheckWake,
   isResolvedInteractionContinuationWakeContext,
 } from "../modules/run-dispatch/index.js";
 import {
@@ -2960,7 +2961,8 @@ export function heartbeatService(
             checkedOutIssue = await timePreparation("issue_checkout", () => issuesSvc.checkout(
               issueId,
               agent.id,
-              harnessCheckoutStatuses(context),
+              // Fork: like a tool-call-cap continuation, a due check never takes over a blocked task.
+              isDueCheckWake(context) ? ["todo", "backlog"] : harnessCheckoutStatuses(context),
               run.id,
               { companyId: agent.companyId },
             ));
@@ -3896,7 +3898,7 @@ export function heartbeatService(
           }
           return { dispatched: false };
         }
-        const enforceContinuationOwnership = Boolean(issueId && (saved || automaticCrash || removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
+        const enforceContinuationOwnership = Boolean(issueId && (saved || automaticCrash || removal || isDueCheckWake(context) || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
             "native_resume_refused_continuation", "pi_tool_call_limit_reached"].includes(run.scheduledRetryReason ?? "")
@@ -3924,6 +3926,9 @@ export function heartbeatService(
         if (gate.dispatched) return gate;
         if ("admissionBlockReason" in gate) throw conflict(gate.admissionBlockReason);
         if (gate.cancellation.outcome === "cancelled") {
+          // Fork: left open, the row of this check would hold back every later check of the task.
+          if (isDueCheckWake(context)) await runCompletion.settleUnclaimedNativeCoordinator(run).catch(error =>
+            logger.warn({ err: error, runId: run.id }, "could not close the native coordinator of a cancelled check"));
           applyRunDispatchPostCommitEffects(
             gate.cancellation.postCommitEffects,
           );
