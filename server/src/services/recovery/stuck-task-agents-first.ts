@@ -255,7 +255,7 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
     const [review] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId }).from(issues)
       .where(and(eq(issues.companyId, row.companyId), eq(issues.id, row.watchdogIssueId)));
     // Before the watchdog's own pass reopens the review for this agent, its old status says nothing.
-    if (!review || review.assigneeAgentId !== row.watchdogAgentId || !row.lastObservedFingerprint) return at - askedAt >= STUCK_TASK_AGENT_MS;
+    if (!review || review.assigneeAgentId && review.assigneeAgentId !== row.watchdogAgentId || !row.lastObservedFingerprint) return at - askedAt >= STUCK_TASK_AGENT_MS;
     if (["done", "cancelled", "blocked"].includes(review.status)) return true;
     return at - askedAt >= STUCK_TASK_AGENT_MS;
   }
@@ -356,12 +356,23 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
         .where(stuckRows(companyId, issueId, [STUCK_TASK_STARTED, STUCK_TASK_MOVING, STUCK_TASK_AGAIN]))
         .orderBy(desc(activityLog.createdAt)).limit(1);
       if (last?.action === STUCK_TASK_MOVING) await record(STUCK_TASK_AGAIN, { state });
+      // While a person has the review in hand no other agent is asked, and one card is enough: also when the review
+      // got its own card only after the task was handed over. Then the task's card gives way until the review is back.
+      const withPerson = row.status === "waiting" ? null : await reviewWithPerson(tx, row);
+      if (withPerson === "card") {
+        if (row.status === "person") await tx.update(issueWatchdogs).set({ status: "active", updatedAt: at }).where(eq(issueWatchdogs.id, row.id));
+        return;
+      }
       if (row.status === "person") return;
-      // While a person has the review in hand no other agent is asked, and one card is enough.
-      const withPerson = row.status === "active" ? await reviewWithPerson(tx, row) : null;
-      if (withPerson === "card") return;
       const since = (await startedAt(tx, companyId, issueId) ?? row.createdAt).getTime();
       const age = at.getTime() - since;
+      const [handedBefore] = await tx.select({ id: activityLog.id }).from(activityLog)
+        .where(and(stuckRows(companyId, issueId, [STUCK_TASK_PERSON_ASKED]), gte(activityLog.createdAt, new Date(since)))).limit(1);
+      if (handedBefore) {
+        // The task's card had given way to the review's. The person gave the review back and the task is still stuck.
+        await tx.update(issueWatchdogs).set({ status: "person", updatedAt: at }).where(eq(issueWatchdogs.id, row.id));
+        return;
+      }
       if (age < STUCK_TASK_FIRST_ASK_MS) return;
       const asked = await tx.select({ agentId: activityLog.agentId, createdAt: activityLog.createdAt }).from(activityLog)
         .where(and(stuckRows(companyId, issueId, [STUCK_TASK_AGENT_ASKED]), gte(activityLog.createdAt, new Date(since)))).orderBy(desc(activityLog.createdAt));
@@ -433,7 +444,7 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
   async function reconcile(scope: { companyId: string }): Promise<void> {
     const { companyId } = scope;
     const { enabled, askAgents } = await deps.settings();
-    if (!enabled) return standDown();
+    if (!enabled) return standDown(companyId);
     const watched = (await db.select().from(issueWatchdogs).where(and(eq(issueWatchdogs.companyId, companyId),
       inArray(issueWatchdogs.status, ["waiting", "active", "person"])))).filter(isStuckTaskWatchdog);
     const stuck = await readStuck(companyId);
@@ -453,24 +464,21 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(): Promise<{ enabl
     return [...rows].length > 0;
   }
 
-  /** Switched off: the feed goes back to every card, and the watchdogs this rule set stop asking. */
-  async function standDown() {
-    const queues = [DELIVERY_QUEUES.stuckTasks, PASS_CLAIM];
-    const [marked, watching] = await Promise.all([
-      db.selectDistinct({ companyId: issueRecoveryFullPasses.companyId }).from(issueRecoveryFullPasses).where(inArray(issueRecoveryFullPasses.queue, queues)),
-      db.selectDistinct({ companyId: issueWatchdogs.companyId }).from(issueWatchdogs).where(and(ownRow, ne(issueWatchdogs.status, "disabled"))),
-    ]);
-    for (const companyId of new Set([...marked, ...watching].map(row => row.companyId))) {
-      await db.delete(issueRecoveryFullPasses).where(and(eq(issueRecoveryFullPasses.companyId, companyId), inArray(issueRecoveryFullPasses.queue, queues)));
-      const ours = await db.select().from(issueWatchdogs).where(and(eq(issueWatchdogs.companyId, companyId), ownRow, ne(issueWatchdogs.status, "disabled")));
-      for (const row of ours) await retire(db, row, now());
-    }
+  /** Switched off: this company's feed goes back to every card, and the watchdogs this rule set there stop asking. */
+  async function standDown(companyId: string) {
+    await db.delete(issueRecoveryFullPasses).where(and(eq(issueRecoveryFullPasses.companyId, companyId),
+      inArray(issueRecoveryFullPasses.queue, [DELIVERY_QUEUES.stuckTasks, PASS_CLAIM])));
+    const ours = await db.select().from(issueWatchdogs).where(and(eq(issueWatchdogs.companyId, companyId), ownRow, ne(issueWatchdogs.status, "disabled")));
+    for (const row of ours) await retire(db, row, now());
   }
 
   /** One pass over every active company, by one server at a time. Returns when the next is due, or null while the
    * quiet period is off: then nothing here touches the database again until the setting changes. */
   async function runDue(): Promise<number | null> {
-    if (!(await deps.settings()).enabled) { await standDown(); return null; }
+    if (!(await deps.settings()).enabled) {
+      for (const { id } of await db.select({ id: companies.id }).from(companies)) await standDown(id);
+      return null;
+    }
     const active = await db.select({ id: companies.id }).from(companies).where(eq(companies.status, "active"));
     for (const { id } of active) {
       try {

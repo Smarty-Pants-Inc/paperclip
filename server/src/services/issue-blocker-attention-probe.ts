@@ -131,10 +131,12 @@ export function explicitBlockerCandidateCondition(tableAlias?: "bi") {
 }
 
 /** Fork: an agent asked to get a stuck task moving is not progress on that task.
- * It reads stuck until it moves. A watchdog that a person or an agent set still counts. */
+ * It reads stuck until it moves. A watchdog that a person or an agent set still counts, also one saved with this
+ * rule's own text. The review left behind by a rule that was switched off does not. */
 export function notStuckTaskReview(id: SQL = sql`${issues.id}`, companyId: SQL = sql`${issues.companyId}`, originKind: SQL = sql`${issues.originKind}`) {
   return sql`(${originKind} <> 'task_watchdog' or not exists (select 1 from ${issueWatchdogs}
-    where ${issueWatchdogs.companyId} = ${companyId} and ${issueWatchdogs.watchdogIssueId} = ${id} and ${issueWatchdogs.instructions} = ${STUCK_TASK_INSTRUCTIONS}))`;
+    where ${issueWatchdogs.companyId} = ${companyId} and ${issueWatchdogs.watchdogIssueId} = ${id} and ${issueWatchdogs.instructions} = ${STUCK_TASK_INSTRUCTIONS}
+      and (${issueWatchdogs.status} = 'disabled' or ${issueWatchdogs.updatedByUserId} is null and ${issueWatchdogs.updatedByAgentId} is null)))`;
 }
 
 /** Canonical open non-hidden child-blocker predicate shared between the probe and BFS. */

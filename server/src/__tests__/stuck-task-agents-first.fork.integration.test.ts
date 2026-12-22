@@ -284,6 +284,14 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
     expect((await s.steps(id)).map(step => step.agentId)).toEqual([null, s.workerId, null]);
     const [review] = await h.db.select({ status: issues.status, user: issues.assigneeUserId }).from(issues).where(eq(issues.id, row!.watchdogIssueId!));
     expect(review).toEqual({ status: "todo", user: person });
+    // The person moves it to review, so it gets a card of its own: one card, not two.
+    await issueService(h.db).update(row!.watchdogIssueId!, { status: "in_review" });
+    await s.pass(32);
+    expect((await s.cards()).map(card => card.subject.id)).toEqual([row!.watchdogIssueId]);
+    // Handed back unfinished, the task's own card returns.
+    await issueService(h.db).update(row!.watchdogIssueId!, { status: "done" });
+    await s.pass(33);
+    expect((await s.cards()).map(card => card.subject.id)).toEqual([id]);
   }, 60_000);
 
   it("switches off company by company, and leaves a watchdog alone that a person saved with the same text", async () => {
@@ -297,6 +305,14 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
     const foreign = await h.insertIssue({ companyId: other.companyId, identifier: "OTH-2", title: "Theirs", status: "blocked", assigneeAgentId: other.workerId });
     await h.db.insert(issueWatchdogs).values({ companyId: other.companyId, issueId: foreign, watchdogAgentId: other.workerId,
       instructions: STUCK_TASK_INSTRUCTIONS, createdByUserId: "their-user", updatedByUserId: "their-user" });
+    // A watchdog that a person saved with this text counts its review as live work, as every watchdog of a person does.
+    const review = (await h.db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, taken)))[0]!.watchdogIssueId!;
+    await h.db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, review));
+    const [root] = (await issueService(h.db).listBlockerAttentionRoots(s.companyId, { status: "blocked" })).filter(issue => issue.id === taken);
+    expect((await issueService(h.db).listBlockerAttention(s.companyId, [root!])).get(taken)).toMatchObject({ blockingTreeLive: true });
+    // A second company's own row of this rule survives a pass over the first company alone.
+    const foreignOurs = await h.insertIssue({ companyId: other.companyId, identifier: "OTH-3", title: "Ours there", status: "blocked", assigneeAgentId: other.workerId });
+    await h.db.insert(issueWatchdogs).values({ companyId: other.companyId, issueId: foreignOurs, watchdogAgentId: other.workerId, instructions: STUCK_TASK_INSTRUCTIONS, status: "waiting" });
     const theirs = async () => (await h.db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, foreign)))[0];
     const before = await theirs();
     await s.pass(12);
@@ -306,6 +322,7 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
     expect(await watch(taken)).toMatchObject({ status: "active", watchdogAgentId: s.managerId, updatedByUserId: person });
     expect(await watch(ours)).toMatchObject({ status: "disabled", updatedByUserId: null });
     expect(await theirs()).toEqual(before);
+    expect((await h.db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, foreignOurs)))[0]!.status).toBe("waiting");
   }, 60_000);
 
   it("never touches a watchdog that someone switched off, its own included, and shows today's card there", async () => {
