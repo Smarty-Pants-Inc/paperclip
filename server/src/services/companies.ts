@@ -38,8 +38,9 @@ import {
   rekeyCompanyIssueIdentifiers,
 } from "./issue-prefix.js";
 import { environmentService } from "./environments.js";
-import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { builtInAgentService } from "./built-in-agents.js";
+import { announcePrimaryAgentLinksAfterSwitch, onPrimaryAgentLinkSwitchChanged } from "./primary-agent-links.js";
 import type { Company } from "@paperclipai/shared";
 
 
@@ -164,6 +165,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     feedbackDataSharingConsentAt: companies.feedbackDataSharingConsentAt,
     feedbackDataSharingConsentByUserId: companies.feedbackDataSharingConsentByUserId,
     feedbackDataSharingTermsVersion: companies.feedbackDataSharingTermsVersion,
+    primaryAgentsCrossCompanyEnabled: companies.primaryAgentsCrossCompanyEnabled,
     logoAssetId: companyLogos.assetId,
     createdAt: companies.createdAt,
     updatedAt: companies.updatedAt,
@@ -325,6 +327,51 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       if (!row) return null;
       const company = enrichCompany(row);
       return options.withServiceAccounts === true ? withServiceAccounts(db, company) : company;
+    },
+
+    /**
+     * The setting's own route calls this after checking that a signed-in owner or instance admin sent it.
+     * The old value is read under the company's row lock, so two changes never log the same "from".
+     * One activity row per actual change; setting the value it already has writes nothing.
+     */
+    setPrimaryAgentsCrossCompany: async (id: string, enabled: boolean, actorUserId: string) => {
+      if (!UUID_RE.test(id)) return null;
+      const changed = await db.transaction(async (tx) => {
+        const [locked] = await tx
+          .select({ enabled: companies.primaryAgentsCrossCompanyEnabled })
+          .from(companies)
+          .where(eq(companies.id, id))
+          .for("update");
+        if (!locked) return null;
+        if (locked.enabled === enabled) return { publication: null };
+        await tx
+          .update(companies)
+          .set({ primaryAgentsCrossCompanyEnabled: enabled, updatedAt: new Date() })
+          .where(eq(companies.id, id));
+        // Links between a person's primary agents change with the setting, in this transaction: their stop
+        // history advances, their waiting work stops, and the change is in their audit.
+        await onPrimaryAgentLinkSwitchChanged(tx as unknown as Db, id, {
+          kind: "company_setting", on: enabled, actor: { actorType: "user", actorId: actorUserId },
+        });
+        const { publication } = await persistActivity(tx as unknown as Db, {
+          companyId: id,
+          actorType: "user",
+          actorId: actorUserId,
+          action: "company.primary_agents_cross_company_updated",
+          entityType: "company",
+          entityId: id,
+          details: { from: locked.enabled, to: enabled },
+        });
+        return { publication };
+      });
+      if (!changed) return null;
+      if (changed.publication) publishActivity(changed.publication);
+      // Turned back on: say hello to the other half of each link that is usable again. Nothing goes out on Off.
+      if (changed.publication && enabled) await announcePrimaryAgentLinksAfterSwitch(db, id);
+      const row = await getCompanyQuery(db)
+        .where(eq(companies.id, id))
+        .then((rows) => rows[0] ?? null);
+      return row ? enrichCompany(row) : null;
     },
 
     create: async (data: Omit<typeof companies.$inferInsert, "lastResumedAt">) => {

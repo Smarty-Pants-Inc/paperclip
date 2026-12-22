@@ -176,6 +176,8 @@ describe("instance settings service", () => {
       enableWorkspaceDirtyQuarantineRepair: false,
       enableOwnerInstanceAdmin: false,
       enableSandboxDuplexBridge: false,
+      enablePrimaryAgentLinks: true,
+      enableQueuedMessageSteerCountdown: false,
       enableMcpTasks: false,
       enableAntigravitySwarm: false,
       enableRunnerPreviewIngress: false,

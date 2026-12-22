@@ -64,6 +64,7 @@ import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
+import { primaryAgentLinkSettingsAfterCommitHook, primaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
 const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.strip();
@@ -237,6 +238,8 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      // Absent => links run; only carry through the kill switch while it is on.
+      ...(parsed.data.primaryAgentLinksStopped ? { primaryAgentLinksStopped: true } : {}),
     };
   }
   return {
@@ -309,6 +312,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableWorkspaceDirtyQuarantineRepair: parsed.data.enableWorkspaceDirtyQuarantineRepair ?? true,
       enableOwnerInstanceAdmin: parsed.data.enableOwnerInstanceAdmin ?? false,
       enableSandboxDuplexBridge: parsed.data.enableSandboxDuplexBridge ?? false,
+      // On by default; an explicit false stays an off switch.
+      enablePrimaryAgentLinks: parsed.data.enablePrimaryAgentLinks !== false,
       enableMcpTasks: parsed.data.enableMcpTasks ?? false,
       enableAntigravitySwarm: parsed.data.enableAntigravitySwarm ?? false,
       enableRunnerPreviewIngress: parsed.data.enableRunnerPreviewIngress ?? false,
@@ -329,6 +334,11 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     remoteWorkspaceStorageEnabled: !(
       raw !== null && typeof raw === "object" && !Array.isArray(raw)
       && "remoteWorkspaceStorageEnabled" in raw && raw.remoteWorkspaceStorageEnabled === false
+    ),
+    // Nor an instance admin turning links between a person's primary agents off.
+    enablePrimaryAgentLinks: !(
+      raw !== null && typeof raw === "object" && !Array.isArray(raw)
+      && "enablePrimaryAgentLinks" in raw && raw.enablePrimaryAgentLinks === false
     ),
   };
 }
@@ -495,8 +505,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
       enforcedManagedConfig,
     );
+    // The links guard reads as on unless explicitly turned off.
+    const projected = { ...experimental, enablePrimaryAgentLinks: experimental.enablePrimaryAgentLinks !== false };
     // Self-hosted responses stay byte-identical: no managedKeys field at all.
-    return managedConfig ? { ...experimental, managedKeys } : experimental;
+    return managedConfig ? { ...projected, managedKeys } : projected;
   }
 
   function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
@@ -660,13 +672,29 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       if (Object.hasOwn(patch, "executionMode")) {
         await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
       }
+      const linksWereStopped = storedGeneral.primaryAgentLinksStopped === true;
+      const linksStopped = nextGeneral.primaryAgentLinksStopped === true;
+      const linkSwitchHook = primaryAgentLinkSettingsSwitchHook();
+      linkSwitch = null;
+      if (linksWereStopped !== linksStopped && linkSwitchHook) {
+        await linkSwitchHook(runner as Db, { kind: "kill_switch", on: linksStopped });
+        linkSwitch = { kind: "kill_switch", on: linksStopped };
+      }
       return settings;
       };
-      // Only execution-policy writes need to commit with held-turn retirement.
-      return Object.hasOwn(patch, "executionMode") ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db);
+      // Only a real change of the links' kill switch is passed on, after the commit; saving its value again is not.
+      let linkSwitch: { kind: "kill_switch"; on: boolean } | null = null;
+      // Execution-policy writes commit with held-turn retirement; the links' kill switch with the links' stop history.
+      const saved = await (Object.hasOwn(patch, "executionMode") || Object.hasOwn(patch, "primaryAgentLinksStopped")
+        ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db));
+      const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
+      if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);
+      return saved;
     },
 
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
+      // Only a real change of the links' guard is passed on, after the commit; saving its value again is not.
+      let linkSwitch: { kind: "links_enabled"; on: boolean } | null = null;
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
         if (key === "enablePublicMcp" || key === "enableAwsConnector" || key === "enableGitHubReviewBots") continue;
@@ -745,12 +773,21 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           .returning();
         const row = rows[0] ?? current;
         const settings = toInstanceSettings(row, projectExperimental(row.experimental));
+        const linkSwitchHook = primaryAgentLinkSettingsSwitchHook();
+        linkSwitch = null;
+        if ((currentView.enablePrimaryAgentLinks === true) !== (settings.experimental.enablePrimaryAgentLinks === true)
+          && linkSwitchHook) {
+          linkSwitch = { kind: "links_enabled", on: settings.experimental.enablePrimaryAgentLinks === true };
+          await linkSwitchHook(tx as unknown as Db, linkSwitch);
+        }
         if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
           currentView.enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
           await requestHeldNativeConfigurationEndForSettings(tx as unknown as Db, settings, consumers);
         }
         return rows;
       });
+      const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
+      if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);
       return toInstanceSettings(updated ?? current);
     }),
 

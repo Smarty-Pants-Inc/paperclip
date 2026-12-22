@@ -1329,6 +1329,20 @@ export const issueCommentMetadataSchema = z
     bodyFormat: z.literal("plain").optional(),
     attachmentPreparation: z.object({ attachmentId: z.uuid() }).strict().optional(),
     chatExplicitSteer: z.object({ runId: z.uuid() }).strict().optional(),
+    /**
+     * Server-only: a message from the person's own primary agent in another company, delivered through their link.
+     * It is an agent's word, never a person's. The server writes it; a comment sent by a client cannot carry it.
+     */
+    primaryAgentLink: z.object({
+      linkId: z.uuid(),
+      messageId: z.uuid(),
+      inReplyToMessageId: z.uuid().nullable(),
+      direction: z.enum(["inbound", "outbound"]),
+      /** Outbound only: where the message stands on this server, kept current by the server. */
+      state: z.enum(["not_confirmed", "delivered", "refused", "cancelled", "undelivered"]).optional(),
+      /** Outbound only: the machine code the message ended with (never text from the other server). */
+      reason: z.string().regex(/^[a-z0-9_]{1,64}$/).nullable().optional(),
+    }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     kind: z.literal(UNRECOVERED_FILES_NOTICE_KIND).optional(),
     successorRunId: z.string().guid().nullable().optional(),
@@ -1357,7 +1371,7 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.bodyFormat !== undefined || metadata.sections.length > 0, {
+  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.resubmittedCommentIds !== undefined || metadata.bodyFormat !== undefined || metadata.primaryAgentLink !== undefined || metadata.sections.length > 0, {
     path: ["sections"],
     message: "Comment metadata requires at least one section",
   });
@@ -1387,7 +1401,8 @@ export const addIssueCommentSchema = z.object({
   onBehalfOfUserId: z.string().trim().min(1).optional().nullable(),
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
-  metadata: issueCommentMetadataSchema.nullable().optional(),
+  metadata: issueCommentMetadataSchema.nullable().optional()
+    .refine(metadata => metadata?.primaryAgentLink === undefined, { message: "Only the server marks a primary agent link message" }),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),

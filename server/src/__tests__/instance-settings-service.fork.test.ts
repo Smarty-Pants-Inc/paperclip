@@ -76,6 +76,7 @@ describe("instance settings service", () => {
       enableWorkspaceBranchReconcileForward: true,
       enableWorkspaceDirtyQuarantineRepair: false,
       enableOwnerInstanceAdmin: false,
+      enablePrimaryAgentLinks: true,
       enableSandboxDuplexBridge: false,
       enableMcpTasks: false,
       enableAntigravitySwarm: false,
@@ -87,5 +88,11 @@ describe("instance settings service", () => {
       worktreeRunExecutionActivatedAt: null,
       worktreeRunExecutionActivationInstanceId: null,
     });
+  });
+
+  it("keeps an instance admin's switched-off links guard when another stored setting is malformed", () => {
+    const stored = { enablePrimaryAgentLinks: false, enableDecisions: "invalid" };
+    expect(normalizeExperimentalSettings(stored).enablePrimaryAgentLinks).toBe(false);
+    expect(normalizeExperimentalSettings({ enableDecisions: "invalid" }).enablePrimaryAgentLinks).toBe(true);
   });
 });

@@ -4,6 +4,7 @@ import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
+import { PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
@@ -12831,7 +12832,9 @@ export function issueService(db: Db) {
             throw unprocessable("Private tasks require a responsible user");
           }
           // A private welcome chat belongs to its participants before any project exists.
-          if (!(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          // A primary agent link thread belongs to its person and their primary agent alone, in no project.
+          if (!(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)
+            && issueData.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND) {
             const personalProject = await ensurePersonalPrivateProject(tx, companyId, responsibleUserId);
             issueData.projectId = personalProject.id;
           }
@@ -13487,6 +13490,16 @@ export function issueService(db: Db) {
         }
       } else if (data.scope === "chat") {
         throw unprocessable("Non-conversation issues cannot have scope 'chat'");
+      }
+      if (existing.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND) {
+        // The server owns a link thread's identity: its person, its primary agent, its privacy and its place.
+        const fixed = ["assigneeAgentId", "assigneeUserId", "responsibleUserId", "visibility", "projectId", "parentId",
+          "channelId", "originKind", "originId", "privacyParentIssueId", "conversationAgentId", "conversationUserId"] as const;
+        const requested = data as Record<string, unknown>;
+        const current = existing as unknown as Record<string, unknown>;
+        if (fixed.some((field) => requested[field] !== undefined && requested[field] !== current[field])) {
+          throw unprocessable("A primary agent link thread keeps its person, its primary agent and its privacy");
+        }
       }
 
       const {

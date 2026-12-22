@@ -1,0 +1,819 @@
+// test-budget:allow-standalone-db: one assembled server for one-server links, or two assembled servers each with its own embedded database and its own 127.0.0.1 listener, talking real HTTP
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { createServer, type Server as HttpServer } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, instanceUserRoles,
+  primaryAgentAccountLinks, primaryAgentLinks, userCompanyPreferences, type Db,
+} from "@paperclipai/db";
+import { createApp } from "../app.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const SESSION_HEADER = "x-test-session-user";
+const EXCHANGE = "/api/primary-agent-link-exchange";
+const support = await getEmbeddedPostgresTestSupport();
+
+type Started = {
+  name?: string;
+  port: number;
+  base: string;
+  db: Db;
+  connectionString?: string;
+  http: HttpServer;
+  shutdown: () => Promise<void>;
+  cleanup: () => Promise<void>;
+};
+
+type Answer = { status: number; body: any };
+
+(support.supported ? describe : describe.skip)("a signed-in person links their own two companies on one server", () => {
+  let home: string;
+  let one: Started;
+  const ids = {
+    acorn: randomUUID(), aspen: randomUUID(),
+    admin: randomUUID(), owner: randomUUID(), ada: randomUUID(), ben: randomUUID(), cara: randomUUID(),
+    dina: randomUUID(), finn: randomUUID(), outsider: randomUUID(), gus: randomUUID(), hana: randomUUID(),
+    jon: randomUUID(), lena: randomUUID(), max: randomUUID(), nora: randomUUID(), jules: randomUUID(),
+    ivy: randomUUID(), cedar: randomUUID(),
+  };
+  const agentIds = {
+    adaAcorn: randomUUID(), adaAspen: randomUUID(),
+    gusAcorn: randomUUID(), gusAspen: randomUUID(),
+    hanaAcorn: randomUUID(), hanaAspen: randomUUID(),
+    jonAcorn: randomUUID(), jonAspen: randomUUID(), jonAcornNext: randomUUID(),
+    lenaAcorn: randomUUID(), lenaAspen: randomUUID(),
+    maxAcorn: randomUUID(), maxAspen: randomUUID(),
+    noraAcorn: randomUUID(), noraAspen: randomUUID(),
+    julesAcorn: randomUUID(), julesAspen: randomUUID(),
+    ivyAcorn: randomUUID(), ivyAspen: randomUUID(),
+    benAcorn: randomUUID(), dinaAcorn: randomUUID(), dinaAspen: randomUUID(),
+    finnAcorn: randomUUID(), finnAspen: randomUUID(),
+  };
+  const tokens: Record<string, string> = {};
+  const checked = "2026-12-01T00:00:00.000Z";
+
+  async function startServer(): Promise<Started> {
+    const database = await startEmbeddedPostgresTestDatabase("primary-agent-account-links-");
+    const db = createDb(database.connectionString);
+    const http = createServer();
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const address = http.address();
+    if (!address || typeof address === "string") throw new Error("No HTTP test address");
+    const base = `http://127.0.0.1:${address.port}`;
+    const app = await createApp(db, {
+      uiMode: "none", serverPort: address.port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
+      deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
+      managedPluginAutoInstall: [], authPublicBaseUrl: base,
+      storageService: createStorageService(createLocalDiskStorageProvider(join(home, "storage-one"))),
+      decisionServiceOptions: { wakeOriginAgent: async () => null },
+      resolveSession: async (req) => {
+        const userId = req.header(SESSION_HEADER);
+        return userId
+          ? { session: { id: `session-${userId}`, userId }, user: { id: userId, name: "Made-up person", email: `${userId}@example.test` } }
+          : null;
+      },
+    } as Parameters<typeof createApp>[1]);
+    await app.locals.bundledPluginsStartup;
+    http.on("request", app);
+    return {
+      port: address.port, base, db, http, connectionString: database.connectionString,
+      shutdown: async () => { await app.locals.paperclipShutdown?.(); },
+      cleanup: async () => {
+        await db.$client.end({ timeout: 5 });
+        await database.cleanup();
+      },
+    };
+  }
+
+  async function person(db: Db, id: string) {
+    await db.insert(authUsers).values({ id, name: "Made-up person", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+  }
+  async function member(db: Db, companyId: string, userId: string, role: "owner" | "operator" = "operator") {
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: role, status: "active" });
+  }
+  async function agent(db: Db, companyId: string, id: string, name: string, role: "ceo" | "engineer" = "engineer") {
+    await db.insert(agents).values({ id, companyId, name, role, adapterType: "process", status: "idle" });
+  }
+  async function primary(db: Db, companyId: string, userId: string, agentId: string) {
+    await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
+  }
+  async function agentKey(db: Db, companyId: string, agentId: string, responsibleUserId: string) {
+    const token = `agent-${randomUUID()}`;
+    await db.insert(agentApiKeys).values({ companyId, agentId, name: "Made-up key", responsibleUserId, keyHash: createHash("sha256").update(token).digest("hex") });
+    return token;
+  }
+  async function boardKey(db: Db, userId: string) {
+    const token = `board-${randomUUID()}`;
+    await db.insert(boardApiKeys).values({ userId, name: "Made-up board key", keyHash: createHash("sha256").update(token).digest("hex") });
+    return token;
+  }
+
+  const asSession = (userId: string) => ({ [SESSION_HEADER]: userId });
+  const asBearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+  async function call(method: string, path: string, headers: Record<string, string> = {}, body?: unknown): Promise<Answer> {
+    const res = await fetch(`${one.base}${path}`, {
+      method,
+      headers: { "content-type": "application/json", origin: one.base, ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed: unknown = text;
+    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
+    return { status: res.status, body: parsed };
+  }
+
+  const links = (companyId: string) => `/api/companies/${companyId}/primary-agent-links`;
+  const accountLinks = (companyId: string) => `/api/companies/${companyId}/primary-agent-account-links`;
+  const linkOwn = (companyId: string, userId: string, body: unknown) =>
+    call("POST", accountLinks(companyId), asSession(userId), body);
+  const peerOf = (companyId: string, userId: string, companyName?: string) => ({
+    peer: { companyId, userId, ...(companyName ? { companyName } : {}) },
+  });
+  const makeAsAdmin = (companyId: string, userId: string, peerCompanyId: string, peerUserId = userId) =>
+    call("POST", links(companyId), asSession(ids.admin), {
+      userId,
+      peer: { server: one.base, companyId: peerCompanyId, userId: peerUserId, companyName: peerCompanyId === ids.aspen ? "Aspen" : "Acorn" },
+      checkedAt: checked,
+    });
+  const setGeneral = (body: unknown) => call("PATCH", "/api/instance/settings/general", asSession(ids.admin), body);
+  const setGuard = (on: boolean) =>
+    call("PATCH", "/api/instance/settings/experimental", asSession(ids.admin), { enablePrimaryAgentLinks: on });
+  const setCompanySetting = (companyId: string, enabled: boolean) =>
+    call("PUT", `/api/companies/${companyId}/primary-agents-cross-company`, asSession(ids.owner), { enabled });
+  const adminLinksOf = async (companyId: string, userId: string) => {
+    const res = await call("GET", `${links(companyId)}?userId=${userId}`, asSession(ids.admin));
+    expect(res.status).toBe(200);
+    return res.body.links as any[];
+  };
+  const ownLinks = async (companyId: string, userId: string) => {
+    const res = await call("GET", `${links(companyId)}/me`, asSession(userId));
+    expect(res.status).toBe(200);
+    return res.body.links as any[];
+  };
+  async function rawLinks(userId: string) {
+    return await one.db.$client.unsafe(
+      "select id, company_id, user_id, primary_agent_id, peer_server, peer_company_id, peer_user_id, checked_at, "
+      + "made_by_user_id, made_by_kind, account_link_id, stop_generation, peer_generation, confirmed_generation "
+      + "from primary_agent_links where user_id = $1 order by company_id",
+      [userId],
+    ) as unknown as Array<Record<string, any>>;
+  }
+  async function rawCount(table: string, column: string, value: string): Promise<number> {
+    const rows = await one.db.$client.unsafe(
+      `select count(*)::int as n from ${table} where ${column} = $1`, [value],
+    ) as unknown as Array<{ n: number }>;
+    return rows[0]?.n ?? 0;
+  }
+
+  beforeAll(async () => {
+    home = await mkdtemp(join(tmpdir(), "paperclip-primary-agent-account-links-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(home, "master.key"));
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "");
+    vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", "");
+    vi.stubEnv("PAPERCLIP_API_URL", "");
+    vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK", "true");
+    one = await startServer();
+
+    const db = one.db;
+    const userIds = [ids.admin, ids.owner, ids.ada, ids.ben, ids.cara, ids.dina, ids.finn, ids.outsider,
+      ids.gus, ids.hana, ids.jon, ids.lena, ids.max, ids.nora, ids.jules, ids.ivy];
+    for (const id of userIds) await person(db, id);
+    await db.insert(instanceUserRoles).values({ userId: ids.admin, role: "instance_admin" });
+    await db.insert(companies).values([
+      { id: ids.acorn, name: "Acorn", issuePrefix: `AC${ids.acorn.slice(0, 4).toUpperCase()}` },
+      { id: ids.aspen, name: "Aspen", issuePrefix: `AS${ids.aspen.slice(0, 4).toUpperCase()}` },
+    ]);
+    await member(db, ids.acorn, ids.owner, "owner");
+    await member(db, ids.aspen, ids.owner, "owner");
+    await member(db, ids.acorn, ids.admin, "owner");
+    await member(db, ids.aspen, ids.admin, "owner");
+    await member(db, ids.acorn, ids.ben);
+    await member(db, ids.acorn, ids.cara);
+    for (const id of [ids.ada, ids.dina, ids.finn, ids.gus, ids.hana, ids.jon, ids.lena, ids.max, ids.nora, ids.jules, ids.ivy]) {
+      await member(db, ids.acorn, id);
+      await member(db, ids.aspen, id);
+    }
+    await agent(db, ids.acorn, agentIds.adaAcorn, "Ada's Acorn agent");
+    await agent(db, ids.aspen, agentIds.adaAspen, "Ada's Aspen agent");
+    await agent(db, ids.acorn, agentIds.gusAcorn, "Gus's Acorn agent");
+    await agent(db, ids.aspen, agentIds.gusAspen, "Gus's Aspen agent");
+    await agent(db, ids.acorn, agentIds.hanaAcorn, "Hana's Acorn agent");
+    await agent(db, ids.aspen, agentIds.hanaAspen, "Hana's Aspen agent");
+    await agent(db, ids.acorn, agentIds.jonAcorn, "Jon's Acorn agent");
+    await agent(db, ids.aspen, agentIds.jonAspen, "Jon's Aspen agent");
+    await agent(db, ids.acorn, agentIds.jonAcornNext, "Jon's next Acorn agent");
+    await agent(db, ids.acorn, agentIds.lenaAcorn, "Lena's Acorn agent");
+    await agent(db, ids.aspen, agentIds.lenaAspen, "Lena's Aspen agent");
+    await agent(db, ids.acorn, agentIds.maxAcorn, "Max's Acorn agent");
+    await agent(db, ids.aspen, agentIds.maxAspen, "Max's Aspen agent");
+    await agent(db, ids.acorn, agentIds.noraAcorn, "Nora's Acorn agent");
+    await agent(db, ids.aspen, agentIds.noraAspen, "Nora's Aspen agent");
+    await agent(db, ids.acorn, agentIds.julesAcorn, "Jules's Acorn agent");
+    await agent(db, ids.aspen, agentIds.julesAspen, "Jules's Aspen agent");
+    await agent(db, ids.acorn, agentIds.ivyAcorn, "Ivy's Acorn agent");
+    await agent(db, ids.aspen, agentIds.ivyAspen, "Ivy's Aspen agent");
+    await agent(db, ids.acorn, agentIds.benAcorn, "Ben's Acorn agent");
+    await agent(db, ids.acorn, agentIds.dinaAcorn, "Dina's Acorn agent");
+    await agent(db, ids.aspen, agentIds.dinaAspen, "Dina's Aspen agent");
+    await agent(db, ids.acorn, agentIds.finnAcorn, "Finn's Acorn agent");
+    await agent(db, ids.aspen, agentIds.finnAspen, "Finn's Aspen agent");
+    await primary(db, ids.acorn, ids.ada, agentIds.adaAcorn);
+    await primary(db, ids.aspen, ids.ada, agentIds.adaAspen);
+    await primary(db, ids.acorn, ids.gus, agentIds.gusAcorn);
+    await primary(db, ids.aspen, ids.gus, agentIds.gusAspen);
+    await primary(db, ids.acorn, ids.hana, agentIds.hanaAcorn);
+    await primary(db, ids.aspen, ids.hana, agentIds.hanaAspen);
+    await primary(db, ids.acorn, ids.jon, agentIds.jonAcorn);
+    await primary(db, ids.aspen, ids.jon, agentIds.jonAspen);
+    await primary(db, ids.acorn, ids.lena, agentIds.lenaAcorn);
+    await primary(db, ids.aspen, ids.lena, agentIds.lenaAspen);
+    await primary(db, ids.acorn, ids.max, agentIds.maxAcorn);
+    await primary(db, ids.aspen, ids.max, agentIds.maxAspen);
+    await primary(db, ids.acorn, ids.nora, agentIds.noraAcorn);
+    await primary(db, ids.aspen, ids.nora, agentIds.noraAspen);
+    await primary(db, ids.acorn, ids.jules, agentIds.julesAcorn);
+    await primary(db, ids.aspen, ids.jules, agentIds.julesAspen);
+    await primary(db, ids.acorn, ids.ivy, agentIds.ivyAcorn);
+    await primary(db, ids.aspen, ids.ivy, agentIds.ivyAspen);
+    await primary(db, ids.acorn, ids.ben, agentIds.benAcorn);
+    await primary(db, ids.acorn, ids.dina, agentIds.dinaAcorn);
+    await primary(db, ids.aspen, ids.finn, agentIds.finnAspen);
+    tokens.adaAgent = await agentKey(db, ids.acorn, agentIds.adaAcorn, ids.ada);
+    tokens.adaBoard = await boardKey(db, ids.ada);
+  }, 300_000);
+
+  afterAll(async () => {
+    if (one) {
+      await one.shutdown();
+      one.http.closeAllConnections();
+      await new Promise<void>((resolve) => one.http.close(() => resolve()));
+      await one.cleanup();
+    }
+    vi.unstubAllEnvs();
+    if (home) await rm(home, { recursive: true, force: true });
+  }, 120_000);
+
+  it("defaults the guard on: a fresh server needs no admin PATCH; explicit false turns it off", async () => {
+    // Red on the base head: the admin make is refused 422 links_disabled because the guard defaults off.
+    const adminMade = await makeAsAdmin(ids.acorn, ids.ivy, ids.aspen);
+    expect({ status: adminMade.status, created: adminMade.body?.created, code: adminMade.body?.code })
+      .toEqual({ status: 201, created: true, code: undefined });
+    const experimental = await call("GET", "/api/instance/settings/experimental", asSession(ids.admin));
+    expect(experimental.body?.enablePrimaryAgentLinks).toBe(true);
+    // The person links their own two companies with no admin PATCH at all.
+    const jules = await linkOwn(ids.acorn, ids.jules, peerOf(ids.aspen, ids.jules, "Aspen"));
+    expect({ status: jules.status, code: jules.body?.code }).toEqual({ status: 201, code: undefined });
+    // Explicit false stays an off switch: existing halves pause and new person links are refused.
+    expect((await setGuard(false)).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.jules)).map((link: any) => [link.state, link.blocks])).toEqual([["paused", ["links_disabled"]]]);
+    expect((await ownLinks(ids.aspen, ids.jules)).map((link: any) => [link.state, link.blocks])).toEqual([["paused", ["links_disabled"]]]);
+    const refused = await linkOwn(ids.acorn, ids.lena, peerOf(ids.aspen, ids.lena, "Aspen"));
+    expect({ status: refused.status, code: refused.body?.code }).toEqual({ status: 422, code: "links_disabled" });
+    expect((await setGuard(true)).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.jules)).map((link: any) => link.state)).toEqual(["open"]);
+    expect((await ownLinks(ids.aspen, ids.jules)).map((link: any) => link.state)).toEqual(["open"]);
+  }, 120_000);
+
+  it("ONE call links a signed-in person's two companies on one server: both halves in one transaction, person-made, confirmed", async () => {
+    const before = await rawCount("primary_agent_links", "user_id", ids.ada);
+    expect(before).toBe(0);
+    const res = await linkOwn(ids.acorn, ids.ada, peerOf(ids.aspen, ids.ada, "Aspen"));
+    expect({ status: res.status, created: res.body?.created }).toEqual({ status: 201, created: true });
+    const rows = await rawLinks(ids.ada);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.company_id).sort()).toEqual([ids.acorn, ids.aspen].sort());
+    // Both halves are person-made by this one call and share the one account-link row.
+    expect(rows.map((row) => row.made_by_kind)).toEqual(["person", "person"]);
+    expect(rows.map((row) => row.made_by_user_id)).toEqual([ids.ada, ids.ada]);
+    expect(rows[0]!.account_link_id).toEqual(expect.any(String));
+    expect(rows[1]!.account_link_id).toBe(rows[0]!.account_link_id);
+    expect(await rawCount("primary_agent_account_links", "id", rows[0]!.account_link_id)).toBe(1);
+    const accountLink = (await one.db.$client.unsafe(
+      "select id, company_id, user_id, peer_server, peer_company_id, peer_user_id, accepted_at from primary_agent_account_links where id = $1",
+      [rows[0]!.account_link_id],
+    ) as unknown as Array<Record<string, any>>)[0]!;
+    expect([accountLink.company_id, accountLink.user_id, accountLink.peer_server, accountLink.peer_company_id, accountLink.peer_user_id])
+      .toEqual([ids.acorn, ids.ada, one.base, ids.aspen, ids.ada]);
+    expect(accountLink.accepted_at).toBeTruthy();
+    // Reciprocal halves, each bound to the person's primary agent in that company.
+    const acorn = rows.find((row) => row.company_id === ids.acorn)!;
+    const aspen = rows.find((row) => row.company_id === ids.aspen)!;
+    expect([acorn.primary_agent_id, acorn.peer_company_id, acorn.peer_user_id, acorn.peer_server])
+      .toEqual([agentIds.adaAcorn, ids.aspen, ids.ada, one.base]);
+    expect([aspen.primary_agent_id, aspen.peer_company_id, aspen.peer_user_id, aspen.peer_server])
+      .toEqual([agentIds.adaAspen, ids.acorn, ids.ada, one.base]);
+    // checkedAt is the person's own link time, not an operator's earlier evidence date.
+    expect(new Date(acorn.checked_at).getTime()).toBeGreaterThan(Date.now() - 60_000);
+    // Both halves confirmed by the automatic hello.
+    expect(rows.every((row) => row.peer_generation !== null && row.confirmed_generation === row.stop_generation)).toBe(true);
+    expect((await ownLinks(ids.acorn, ids.ada)).map((link: any) => link.state)).toEqual(["open"]);
+    expect((await ownLinks(ids.aspen, ids.ada)).map((link: any) => link.state)).toEqual(["open"]);
+    const audit = await one.db.$client.unsafe(
+      "select event, actor_type, actor_id from primary_agent_link_audit_events where link_id = any($1::uuid[]) and event = 'link_made'",
+      [rows.map((row) => row.id)],
+    ) as unknown as Array<{ event: string; actor_type: string; actor_id: string }>;
+    expect(audit).toHaveLength(2);
+    expect(audit.every((event) => event.actor_type === "user" && event.actor_id === ids.ada)).toBe(true);
+    // Calling again is idempotent: same two halves, no new link row.
+    const again = await linkOwn(ids.acorn, ids.ada, peerOf(ids.aspen, ids.ada, "Aspen"));
+    expect({ status: again.status, created: again.body?.created, remade: again.body?.remade })
+      .toEqual({ status: 200, created: false, remade: false });
+    expect(await rawLinks(ids.ada)).toHaveLength(2);
+    expect(await rawCount("primary_agent_account_links", "user_id", ids.ada)).toBe(1);
+  }, 120_000);
+
+  it("upgrade risk: existing halves paused only by the old default-off guard reopen when the default flips on; stored stops stay", async () => {
+    // Existing halves made while the guard was explicitly on, before the upgrade.
+    expect((await setGuard(true)).status).toBe(200);
+    for (const userId of [ids.max, ids.nora]) {
+      expect((await makeAsAdmin(ids.acorn, userId, ids.aspen)).status).toBe(201);
+      expect((await makeAsAdmin(ids.aspen, userId, ids.acorn)).status).toBe(201);
+    }
+    // Nora stops hers as a person before the upgrade.
+    const noraAcorn = (await adminLinksOf(ids.acorn, ids.nora))[0]!;
+    expect((await call("POST", `${links(ids.acorn)}/me/${noraAcorn.id}/stop`, asSession(ids.nora), {})).status).toBe(200);
+    // Simulate the upgrade: an old row with no explicit guard key, so the schema default now applies.
+    await one.db.$client.unsafe(
+      "update instance_settings set experimental = coalesce(experimental, '{}'::jsonb) - 'enablePrimaryAgentLinks' where singleton_key = 'default'",
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, 2_100));
+    // Red on the base head: default off keeps Max's halves paused with links_disabled.
+    expect((await adminLinksOf(ids.acorn, ids.max)).map((link: any) => [link.state, link.blocks]))
+      .toEqual([["open", []]]);
+    expect((await adminLinksOf(ids.aspen, ids.max)).map((link: any) => [link.state, link.blocks]))
+      .toEqual([["open", []]]);
+    // A stored person stop is never cleared by the default flip.
+    expect((await adminLinksOf(ids.acorn, ids.nora)).map((link: any) => [link.state, link.stoppedBy]))
+      .toEqual([["stopped", "person"]]);
+    expect((await adminLinksOf(ids.aspen, ids.nora)).map((link: any) => [link.state, link.peerRefusal]))
+      .toEqual([["stopped", "stopped"]]);
+  }, 120_000);
+
+  it("refuses the person route's bad callers, inactive members, missing primary agents, switches, other people and other servers — and leaves no half", async () => {
+    const lenaBody = peerOf(ids.aspen, ids.lena, "Aspen");
+    // Agents and API keys cannot use the person route.
+    const byAgent = await call("POST", accountLinks(ids.acorn), asBearer(tokens.adaAgent), lenaBody);
+    const byBoardKey = await call("POST", accountLinks(ids.acorn), asBearer(tokens.adaBoard), lenaBody);
+    expect([byAgent.status, byAgent.body?.code, byBoardKey.status, byBoardKey.body?.code])
+      .toEqual([403, "signed_in_person_required", 403, "signed_in_person_required"]);
+    // A signed-in non-member of the company gets no route access.
+    expect((await linkOwn(ids.acorn, ids.outsider, lenaBody)).status).toBe(403);
+    // Member of Acorn only: the peer company membership fails, and Acorn gets no half (one transaction).
+    const ben = await linkOwn(ids.acorn, ids.ben, peerOf(ids.aspen, ids.ben, "Aspen"));
+    expect({ status: ben.status, code: ben.body?.code }).toEqual({ status: 422, code: "member_inactive" });
+    expect(await rawCount("primary_agent_links", "user_id", ids.ben)).toBe(0);
+    // Member without a primary agent, on the local side and on the peer side.
+    const cara = await linkOwn(ids.acorn, ids.cara, peerOf(ids.aspen, ids.cara, "Aspen"));
+    const dina = await linkOwn(ids.acorn, ids.dina, peerOf(ids.aspen, ids.dina, "Aspen"));
+    const finn = await linkOwn(ids.acorn, ids.finn, peerOf(ids.aspen, ids.finn, "Aspen"));
+    expect([cara.status, cara.body?.code, dina.status, dina.body?.code, finn.status, finn.body?.code])
+      .toEqual([422, "no_primary_agent", 422, "no_primary_agent", 422, "no_primary_agent"]);
+    // Company setting off in either company.
+    expect((await setCompanySetting(ids.acorn, false)).status).toBe(200);
+    const acornOff = await linkOwn(ids.acorn, ids.lena, lenaBody);
+    expect((await setCompanySetting(ids.acorn, true)).status).toBe(200);
+    expect((await setCompanySetting(ids.aspen, false)).status).toBe(200);
+    const aspenOff = await linkOwn(ids.acorn, ids.lena, lenaBody);
+    expect((await setCompanySetting(ids.aspen, true)).status).toBe(200);
+    expect([acornOff.status, acornOff.body?.code, aspenOff.status, aspenOff.body?.code])
+      .toEqual([422, "company_setting_off", 422, "company_setting_off"]);
+    // Server kill switch.
+    expect((await setGeneral({ primaryAgentLinksStopped: true })).status).toBe(200);
+    const killed = await linkOwn(ids.acorn, ids.lena, lenaBody);
+    expect((await setGeneral({ primaryAgentLinksStopped: false })).status).toBe(200);
+    expect({ status: killed.status, code: killed.body?.code }).toEqual({ status: 422, code: "kill_switch_on" });
+    // Explicit guard off.
+    expect((await setGuard(false)).status).toBe(200);
+    const guardOff = await linkOwn(ids.acorn, ids.lena, lenaBody);
+    expect((await setGuard(true)).status).toBe(200);
+    expect({ status: guardOff.status, code: guardOff.body?.code }).toEqual({ status: 422, code: "links_disabled" });
+    // Another person's account on the same server, linking a company to itself, and a different server.
+    const otherPerson = await linkOwn(ids.acorn, ids.lena, peerOf(ids.aspen, ids.ada, "Aspen"));
+    const self = await linkOwn(ids.acorn, ids.lena, { peer: { companyId: ids.acorn, userId: ids.lena } });
+    const otherServer = await linkOwn(ids.acorn, ids.lena, { peer: { server: "https://other.example.test", companyId: ids.aspen, userId: ids.lena } });
+    expect([otherPerson.status, otherPerson.body?.code, self.status, self.body?.code, otherServer.status, otherServer.body?.code])
+      .toEqual([403, "not_link_person", 422, "self_link", 422, "claim_required"]);
+    for (const userId of [ids.lena, ids.ben, ids.cara, ids.dina, ids.finn]) {
+      expect(await rawCount("primary_agent_links", "user_id", userId)).toBe(0);
+    }
+    expect(await rawCount("primary_agent_account_links", "user_id", ids.lena)).toBe(0);
+  }, 180_000);
+
+  it("turn-off still works in both directions and both companies: setting, guard and kill switch pause and restore", async () => {
+    // A fresh company's own setting defaults on.
+    await one.db.insert(companies).values({ id: ids.cedar, name: "Cedar", issuePrefix: `CD${ids.cedar.slice(0, 4).toUpperCase()}` });
+    const [cedar] = await one.db.select({ enabled: companies.primaryAgentsCrossCompanyEnabled }).from(companies).where(eq(companies.id, ids.cedar));
+    expect(cedar?.enabled).toBe(true);
+    expect((await linkOwn(ids.acorn, ids.gus, peerOf(ids.aspen, ids.gus, "Aspen"))).status).toBe(201);
+    expect((await ownLinks(ids.acorn, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+    expect((await ownLinks(ids.aspen, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+    const aspenId = (await ownLinks(ids.aspen, ids.gus))[0]!.id as string;
+    const acornId = (await ownLinks(ids.acorn, ids.gus))[0]!.id as string;
+    // Acorn's setting off pauses Acorn's half; Aspen's half learns at its next call and is refused paused.
+    expect((await setCompanySetting(ids.acorn, false)).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.gus)).map((link: any) => [link.state, link.blocks]))
+      .toEqual([["paused", ["company_setting_off"]]]);
+    expect((await call("POST", `${links(ids.aspen)}/${aspenId}/reissue`, asSession(ids.admin), {})).status).toBe(200);
+    expect((await ownLinks(ids.aspen, ids.gus)).map((link: any) => [link.state, link.peerRefusal]))
+      .toEqual([["paused", "paused"]]);
+    expect((await setCompanySetting(ids.acorn, true)).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+    expect((await ownLinks(ids.aspen, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+    // Aspen's setting off pauses Aspen's half; Acorn's half learns at its next call.
+    expect((await setCompanySetting(ids.aspen, false)).status).toBe(200);
+    expect((await ownLinks(ids.aspen, ids.gus)).map((link: any) => [link.state, link.blocks]))
+      .toEqual([["paused", ["company_setting_off"]]]);
+    expect((await call("POST", `${links(ids.acorn)}/${acornId}/reissue`, asSession(ids.admin), {})).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.gus)).map((link: any) => [link.state, link.peerRefusal]))
+      .toEqual([["paused", "paused"]]);
+    expect((await setCompanySetting(ids.aspen, true)).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+    expect((await ownLinks(ids.aspen, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+    // Explicit guard false pauses both directions; true restores both.
+    expect((await setGuard(false)).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.gus)).map((link: any) => [link.state, link.blocks]))
+      .toEqual([["paused", ["links_disabled"]]]);
+    expect((await ownLinks(ids.aspen, ids.gus)).map((link: any) => [link.state, link.blocks]))
+      .toEqual([["paused", ["links_disabled"]]]);
+    expect((await setGuard(true)).status).toBe(200);
+    await vi.waitFor(async () => {
+      expect((await ownLinks(ids.acorn, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+      expect((await ownLinks(ids.aspen, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+    }, { timeout: 15_000, interval: 250 });
+    // The kill switch pauses both directions; off restores both.
+    expect((await setGeneral({ primaryAgentLinksStopped: true })).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.gus)).map((link: any) => [link.state, link.blocks]))
+      .toEqual([["paused", ["kill_switch_on"]]]);
+    expect((await ownLinks(ids.aspen, ids.gus)).map((link: any) => [link.state, link.blocks]))
+      .toEqual([["paused", ["kill_switch_on"]]]);
+    expect((await setGeneral({ primaryAgentLinksStopped: false })).status).toBe(200);
+    await vi.waitFor(async () => {
+      expect((await ownLinks(ids.acorn, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+      expect((await ownLinks(ids.aspen, ids.gus)).map((link: any) => link.state)).toEqual(["open"]);
+    }, { timeout: 15_000, interval: 250 });
+  }, 180_000);
+
+  it("lifecycle: stop/restart work as today; an archived membership and a replaced primary agent end person-made halves", async () => {
+    // Stop and restart as the person, then as an admin, on a person-made link.
+    expect((await linkOwn(ids.acorn, ids.hana, peerOf(ids.aspen, ids.hana, "Aspen"))).status).toBe(201);
+    const hanaAcorn = (await ownLinks(ids.acorn, ids.hana))[0]!;
+    const hanaAspen = (await ownLinks(ids.aspen, ids.hana))[0]!;
+    const stopped = await call("POST", `${links(ids.acorn)}/me/${hanaAcorn.id}/stop`, asSession(ids.hana), {});
+    expect(stopped.status).toBe(200);
+    expect(stopped.body.links.map((link: any) => [link.state, link.stoppedBy])).toEqual([["stopped", "person"]]);
+    expect((await ownLinks(ids.aspen, ids.hana)).map((link: any) => [link.state, link.peerRefusal]))
+      .toEqual([["stopped", "stopped"]]);
+    const restarted = await call("POST", `${links(ids.acorn)}/me/${hanaAcorn.id}/restart`, asSession(ids.hana), {});
+    expect(restarted.status).toBe(200);
+    expect(restarted.body.links.map((link: any) => link.state)).toEqual(["open"]);
+    expect((await ownLinks(ids.aspen, ids.hana)).map((link: any) => link.state)).toEqual(["open"]);
+    expect((await call("POST", `${links(ids.acorn)}/${hanaAcorn.id}/admin-stop`, asSession(ids.admin), {})).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.hana)).map((link: any) => [link.state, link.stoppedBy]))
+      .toEqual([["stopped", "admin"]]);
+    expect((await call("POST", `${links(ids.acorn)}/${hanaAcorn.id}/admin-restart`, asSession(ids.admin), {})).status).toBe(200);
+    expect((await ownLinks(ids.acorn, ids.hana)).map((link: any) => link.state)).toEqual(["open"]);
+    // Archived membership in Acorn ends the person-made Acorn half; Aspen's half sees stopped at its next call.
+    const [membership] = await one.db.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, ids.acorn), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, ids.hana),
+    ));
+    const archived = await call("POST", `/api/companies/${ids.acorn}/members/${membership!.id}/archive`, asSession(ids.admin), {});
+    expect({ status: archived.status, error: archived.body?.error }).toEqual({ status: 200, error: undefined });
+    const hanaEnded = await adminLinksOf(ids.acorn, ids.hana);
+    expect(hanaEnded.map((link: any) => [link.state, link.stoppedBy, link.madeAt !== undefined]))
+      .toEqual([["stopped", "membership_ended", true]]);
+    expect((await call("POST", `${links(ids.aspen)}/${hanaAspen.id}/reissue`, asSession(ids.admin), {})).status).toBe(200);
+    expect((await adminLinksOf(ids.aspen, ids.hana)).map((link: any) => [link.state, link.peerRefusal]))
+      .toEqual([["stopped", "stopped"]]);
+    // A replaced primary agent ends the person-made Acorn half; Aspen's half sees stopped at its next call.
+    expect((await linkOwn(ids.acorn, ids.jon, peerOf(ids.aspen, ids.jon, "Aspen"))).status).toBe(201);
+    const jonAspen = (await ownLinks(ids.aspen, ids.jon))[0]!;
+    const replaced = await call("PUT", `/api/companies/${ids.acorn}/primary-agents/${ids.jon}`, asSession(ids.admin), {
+      primaryAgentId: agentIds.jonAcornNext,
+    });
+    expect({ status: replaced.status, error: replaced.body?.error }).toEqual({ status: 200, error: undefined });
+    const jonEnded = await adminLinksOf(ids.acorn, ids.jon);
+    expect(jonEnded.map((link: any) => [link.state, link.stoppedBy])).toEqual([["stopped", "primary_agent_replaced"]]);
+    expect((await call("POST", `${links(ids.aspen)}/${jonAspen.id}/reissue`, asSession(ids.admin), {})).status).toBe(200);
+    expect((await adminLinksOf(ids.aspen, ids.jon)).map((link: any) => [link.state, link.peerRefusal]))
+      .toEqual([["stopped", "stopped"]]);
+  }, 180_000);
+});
+
+(support.supported ? describe : describe.skip)("a person links their own accounts across two servers with a claim", () => {
+  let home: string;
+  let one: Started;
+  let two: Started;
+  const ids = { acorn: randomUUID(), bluebird: randomUUID() };
+
+  async function startServer(name: string): Promise<Started> {
+    const database = await startEmbeddedPostgresTestDatabase(`primary-agent-account-links-${name}-`);
+    const db = createDb(database.connectionString);
+    const http = createServer();
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const address = http.address();
+    if (!address || typeof address === "string") throw new Error("No HTTP test address");
+    const base = `http://127.0.0.1:${address.port}`;
+    const app = await createApp(db, {
+      uiMode: "none", serverPort: address.port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
+      deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
+      managedPluginAutoInstall: [], authPublicBaseUrl: base,
+      storageService: createStorageService(createLocalDiskStorageProvider(join(home, `storage-${name}`))),
+      decisionServiceOptions: { wakeOriginAgent: async () => null },
+      resolveSession: async (req) => {
+        const userId = req.header(SESSION_HEADER);
+        return userId
+          ? { session: { id: `session-${userId}`, userId }, user: { id: userId, name: "Made-up person", email: `${userId}@example.test` } }
+          : null;
+      },
+    } as Parameters<typeof createApp>[1]);
+    await app.locals.bundledPluginsStartup;
+    http.on("request", app);
+    return {
+      name, port: address.port, base, db, http,
+      shutdown: async () => { await app.locals.paperclipShutdown?.(); },
+      cleanup: async () => {
+        await db.$client.end({ timeout: 5 });
+        await database.cleanup();
+      },
+    };
+  }
+
+  async function person(db: Db, id: string) {
+    await db.insert(authUsers).values({ id, name: "Made-up person", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+  }
+  async function member(db: Db, companyId: string, userId: string) {
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "operator", status: "active" });
+  }
+  async function agent(db: Db, companyId: string, id: string, name: string) {
+    await db.insert(agents).values({ id, companyId, name, role: "engineer", adapterType: "process", status: "idle" });
+  }
+  async function primary(db: Db, companyId: string, userId: string, agentId: string) {
+    await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
+  }
+
+  const asSession = (userId: string) => ({ [SESSION_HEADER]: userId });
+
+  async function call(server: Started, method: string, path: string, headers: Record<string, string> = {}, body?: unknown): Promise<Answer> {
+    const res = await fetch(`${server.base}${path}`, {
+      method,
+      headers: { "content-type": "application/json", origin: server.base, ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed: unknown = text;
+    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
+    return { status: res.status, body: parsed };
+  }
+
+  const accountLinks = (companyId: string) => `/api/companies/${companyId}/primary-agent-account-links`;
+  const personLinks = (companyId: string) => `/api/companies/${companyId}/primary-agent-links/me`;
+  const makeClaim = (server: Started, userId: string, companyId: string, body: unknown) =>
+    call(server, "POST", `${accountLinks(companyId)}/claims`, asSession(userId), body);
+  const linkWithClaim = (server: Started, userId: string, companyId: string, body: unknown) =>
+    call(server, "POST", accountLinks(companyId), asSession(userId), body);
+
+  /** One made-up person's account on one server: active member with a chosen primary agent. */
+  async function localAccount(server: Started, companyId: string, label: string) {
+    const userId = randomUUID();
+    const agentId = randomUUID();
+    await person(server.db, userId);
+    await member(server.db, companyId, userId);
+    await agent(server.db, companyId, agentId, `${label}'s agent`);
+    await primary(server.db, companyId, userId, agentId);
+    return { userId, agentId };
+  }
+
+  /** A made-up pair of accounts for one person: one on server one, one on server two. */
+  async function pair(label: string) {
+    return {
+      one: await localAccount(one, ids.acorn, `${label} in Acorn`),
+      two: await localAccount(two, ids.bluebird, `${label} in Bluebird`),
+    };
+  }
+
+  /**
+   * A made-up other server that signs with its own key and publishes its own link key set: a dishonest peer
+   * could do this. It is used to prove the receiver anchors verification to the peer_server recorded on its own
+   * claim, never to the issuer named in the statement.
+   */
+  async function fakePeer() {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
+    const kid = `made-up-${randomUUID()}`;
+    const companyId = randomUUID();
+    const http = createServer((req, res) => {
+      if (req.method === "GET" && req.url === `/oidc/companies/${companyId}/primary-agent-links/jwks.json`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ keys: [{ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, kid, alg: "ES256", use: "sig" }] }));
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const address = http.address();
+    if (!address || typeof address === "string") throw new Error("No HTTP test address");
+    const base = `http://127.0.0.1:${address.port}`;
+    const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    async function send(target: Started, toCompany: string, toUser: string, fromUser: string, envelope: Record<string, unknown>) {
+      const body = JSON.stringify(envelope);
+      const header = part({ alg: "ES256", typ: "paperclip-primary-agent-link+jwt", kid });
+      const now = Math.floor(Date.now() / 1000);
+      const claims = part({
+        iss: `${base}/oidc/companies/${companyId}/primary-agent-links`, sub: `primary-agent-link-user:${fromUser}`,
+        aud: `${target.base}${EXCHANGE}`, to_company: toCompany, to_user: toUser, kind: envelope.kind,
+        body_sha256: createHash("sha256").update(body).digest("hex"), iat: now, nbf: now, exp: now + 60, jti: randomUUID(),
+      });
+      const signature = sign("sha256", Buffer.from(`${header}.${claims}`), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
+      const res = await fetch(`${target.base}${EXCHANGE}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": `${header}.${claims}.${signature}` },
+        body,
+      });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    }
+    return { base, companyId, send, close: () => new Promise<void>((resolve) => http.close(() => resolve())) };
+  }
+
+  beforeAll(async () => {
+    home = await mkdtemp(join(tmpdir(), "paperclip-primary-agent-account-links-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(home, "master.key"));
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "");
+    vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", "");
+    vi.stubEnv("PAPERCLIP_API_URL", "");
+    // An isolated TEST box: both servers listen on 127.0.0.1 over http.
+    vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK", "true");
+    one = await startServer("one");
+    two = await startServer("two");
+    await one.db.insert(companies).values({ id: ids.acorn, name: "Acorn", issuePrefix: `AC${ids.acorn.slice(0, 4).toUpperCase()}` });
+    await two.db.insert(companies).values({ id: ids.bluebird, name: "Bluebird", issuePrefix: `BB${ids.bluebird.slice(0, 4).toUpperCase()}` });
+  }, 300_000);
+
+  afterAll(async () => {
+    for (const server of [one, two]) {
+      if (!server) continue;
+      await server.shutdown();
+      server.http.closeAllConnections();
+      await new Promise<void>((resolve) => server.http.close(() => resolve()));
+    }
+    for (const server of [one, two]) await server?.cleanup();
+    vi.unstubAllEnvs();
+    if (home) await rm(home, { recursive: true, force: true });
+  }, 120_000);
+
+  it("RED test 3: Ada signed in at server B mints a claim, then links A to B with it on server A; both halves exist and confirm by hello with no admin call", async () => {
+    const ada = await pair("Ada");
+    const claim = await makeClaim(two, ada.two.userId, ids.bluebird, {
+      peer: { server: one.base, companyId: ids.acorn, userId: ada.one.userId },
+    });
+    expect({ status: claim.status, hasToken: typeof claim.body?.claimToken === "string" && claim.body.claimToken.length >= 40 })
+      .toEqual({ status: 201, hasToken: true });
+    const claimToken = claim.body.claimToken as string;
+    const claimId = claim.body.accountLinkId as string;
+    // At rest only the hash of the one-time token exists, bound to the signed-in person, company and peer origin.
+    const [storedClaim] = await two.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.id, claimId));
+    expect({
+      companyId: storedClaim?.companyId, userId: storedClaim?.userId,
+      peerServer: storedClaim?.peerServer, peerCompanyId: storedClaim?.peerCompanyId, peerUserId: storedClaim?.peerUserId,
+      hashed: storedClaim?.claimTokenHash === createHash("sha256").update(claimToken).digest("hex"),
+      notRaw: storedClaim?.claimTokenHash !== claimToken,
+      accepted: storedClaim?.acceptedAt ?? null,
+    }).toEqual({
+      companyId: ids.bluebird, userId: ada.two.userId,
+      peerServer: one.base, peerCompanyId: ids.acorn, peerUserId: ada.one.userId,
+      hashed: true, notRaw: true, accepted: null,
+    });
+
+    const linked = await linkWithClaim(one, ada.one.userId, ids.acorn, {
+      peer: { server: two.base, companyId: ids.bluebird, userId: ada.two.userId },
+      claimToken,
+    });
+    expect({ status: linked.status, created: linked.body?.created }).toEqual({ status: 201, created: true });
+
+    // Both halves exist, are the person's own, are confirmed by the signed hello, and no admin made either.
+    const halvesOne = await one.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, ada.one.userId));
+    const halvesTwo = await two.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, ada.two.userId));
+    expect(halvesOne).toHaveLength(1);
+    expect(halvesTwo).toHaveLength(1);
+    const [onOne, onTwo] = [halvesOne[0]!, halvesTwo[0]!];
+    expect({
+      one: [onOne.companyId, onOne.peerServer, onOne.peerCompanyId, onOne.peerUserId, onOne.madeByKind, onOne.madeByUserId],
+      two: [onTwo.companyId, onTwo.peerServer, onTwo.peerCompanyId, onTwo.peerUserId, onTwo.madeByKind, onTwo.madeByUserId],
+    }).toEqual({
+      one: [ids.acorn, two.base, ids.bluebird, ada.two.userId, "person", ada.one.userId],
+      two: [ids.bluebird, one.base, ids.acorn, ada.one.userId, "person", ada.two.userId],
+    });
+    expect([onOne.accountLinkId, onTwo.accountLinkId]).toEqual([claimId, claimId]);
+    expect([onOne.peerGeneration, onOne.confirmedGeneration, onOne.stopGeneration]).toEqual([onTwo.stopGeneration, onOne.stopGeneration, 0]);
+    expect([onTwo.peerGeneration, onTwo.confirmedGeneration, onTwo.stopGeneration]).toEqual([onOne.stopGeneration, onTwo.stopGeneration, 0]);
+    const accepted = (await two.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.id, claimId)))[0];
+    expect(accepted?.acceptedAt).toBeInstanceOf(Date);
+    // Both people's own views show the link open.
+    const ownOne = await call(one, "GET", personLinks(ids.acorn), asSession(ada.one.userId));
+    const ownTwo = await call(two, "GET", personLinks(ids.bluebird), asSession(ada.two.userId));
+    expect([ownOne.status, ownOne.body?.links?.[0]?.state, ownTwo.status, ownTwo.body?.links?.[0]?.state])
+      .toEqual([200, "open", 200, "open"]);
+  }, 120_000);
+
+  it("a weak or unknown claim token is refused and writes no half on either server", async () => {
+    const weak = await pair("Weak");
+    const refused = await linkWithClaim(one, weak.one.userId, ids.acorn, {
+      peer: { server: two.base, companyId: ids.bluebird, userId: weak.two.userId },
+      claimToken: "not-a-real-claim-token",
+    });
+    expect({ status: refused.status, code: refused.body?.code }).toEqual({ status: 403, code: "claim_invalid" });
+    expect(await one.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, weak.one.userId))).toHaveLength(0);
+    expect(await two.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, weak.two.userId))).toHaveLength(0);
+  }, 120_000);
+
+  it("a replayed claim token is refused on the second use and leaves the accepted link unchanged", async () => {
+    const replay = await pair("Replay");
+    const claim = await makeClaim(two, replay.two.userId, ids.bluebird, {
+      peer: { server: one.base, companyId: ids.acorn, userId: replay.one.userId },
+    });
+    expect(claim.status).toBe(201);
+    const body = {
+      peer: { server: two.base, companyId: ids.bluebird, userId: replay.two.userId },
+      claimToken: claim.body.claimToken as string,
+    };
+    expect((await linkWithClaim(one, replay.one.userId, ids.acorn, body)).status).toBe(201);
+    const beforeOne = await one.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, replay.one.userId));
+    const beforeTwo = await two.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, replay.two.userId));
+    const again = await linkWithClaim(one, replay.one.userId, ids.acorn, body);
+    expect({ status: again.status, code: again.body?.code }).toEqual({ status: 409, code: "claim_replayed" });
+    expect(await one.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, replay.one.userId))).toEqual(beforeOne);
+    expect(await two.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, replay.two.userId))).toEqual(beforeTwo);
+  }, 120_000);
+
+  it("an expired claim token is refused and writes no half on either server", async () => {
+    const expired = await pair("Expired");
+    const claim = await makeClaim(two, expired.two.userId, ids.bluebird, {
+      peer: { server: one.base, companyId: ids.acorn, userId: expired.one.userId },
+    });
+    expect(claim.status).toBe(201);
+    await two.db.update(primaryAgentAccountLinks)
+      .set({ claimExpiresAt: new Date(Date.now() - 60_000) })
+      .where(eq(primaryAgentAccountLinks.id, claim.body.accountLinkId as string));
+    const refused = await linkWithClaim(one, expired.one.userId, ids.acorn, {
+      peer: { server: two.base, companyId: ids.bluebird, userId: expired.two.userId },
+      claimToken: claim.body.claimToken as string,
+    });
+    expect({ status: refused.status, code: refused.body?.code }).toEqual({ status: 409, code: "claim_expired" });
+    expect(await one.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, expired.one.userId))).toHaveLength(0);
+    expect(await two.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, expired.two.userId))).toHaveLength(0);
+    const row = (await two.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.id, claim.body.accountLinkId as string)))[0];
+    expect(row?.acceptedAt ?? null).toBeNull();
+  }, 120_000);
+
+  it("a claim token is bound to the signed-in user it was minted for", async () => {
+    const owner = await pair("BoundOwner");
+    const other = await localAccount(one, ids.acorn, "Someone else in Acorn");
+    const claim = await makeClaim(two, owner.two.userId, ids.bluebird, {
+      peer: { server: one.base, companyId: ids.acorn, userId: owner.one.userId },
+    });
+    expect(claim.status).toBe(201);
+    // Another signed-in person on server A presents the owner's claim: the statement's sub is not the claim's peer user.
+    const refused = await linkWithClaim(one, other.userId, ids.acorn, {
+      peer: { server: two.base, companyId: ids.bluebird, userId: owner.two.userId },
+      claimToken: claim.body.claimToken as string,
+    });
+    expect({ status: refused.status, code: refused.body?.code }).toEqual({ status: 401, code: "assertion_invalid" });
+    expect(await one.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, other.userId))).toHaveLength(0);
+    expect(await two.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, owner.two.userId))).toHaveLength(0);
+    const row = (await two.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.id, claim.body.accountLinkId as string)))[0];
+    expect(row?.acceptedAt ?? null).toBeNull();
+  }, 120_000);
+
+  it("the key anchor is the peer_server recorded on the claim, never the statement's issuer", async () => {
+    const target = await pair("Anchor");
+    const claim = await makeClaim(two, target.two.userId, ids.bluebird, {
+      peer: { server: one.base, companyId: ids.acorn, userId: target.one.userId },
+    });
+    expect(claim.status).toBe(201);
+    const attacker = await fakePeer();
+    try {
+      // The attacker signs its own account_link statement with its own published key and names itself as issuer.
+      const answer = await attacker.send(two, ids.bluebird, target.two.userId, target.one.userId, {
+        kind: "account_link", generation: 0, claimToken: claim.body.claimToken as string,
+      });
+      expect({ status: answer.status, code: answer.body?.code }).toEqual({ status: 401, code: "assertion_invalid" });
+      expect(await two.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, target.two.userId))).toHaveLength(0);
+      const row = (await two.db.select().from(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.id, claim.body.accountLinkId as string)))[0];
+      expect(row?.acceptedAt ?? null).toBeNull();
+      expect(row?.peerServer).toBe(one.base);
+    } finally {
+      await attacker.close();
+    }
+  }, 120_000);
+});

@@ -31,6 +31,10 @@ export const instanceGeneralSettingsSchema = z.object({
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
+  // Kill switch for links between a person's primary agents in two companies. On: every link on this server
+  // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
+  // Absent means off.
+  primaryAgentLinksStopped: z.boolean().optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z
@@ -106,6 +110,9 @@ export const instanceExperimentalSettingsSchema = z.object({
   // off the host keeps the file bridge for every run with no manifest change and
   // no redeploy. The host reads this per run before it selects the transport.
   enableSandboxDuplexBridge: z.boolean().default(false),
+  // Guard for links between a person's primary agents in two companies. On by default: a signed-in person
+  // links their own accounts without an admin step. Explicit false (or the kill switch) pauses every link.
+  enablePrimaryAgentLinks: z.boolean().default(true),
   // MCP Tasks (io.modelcontextprotocol/tasks): durable long provider calls.
   // Off: Paperclip never declares the extension, so servers never return tasks.
   enableMcpTasks: z.boolean().default(false),
