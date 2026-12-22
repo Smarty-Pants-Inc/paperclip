@@ -1,7 +1,7 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
-import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
+import { piCutWatchdog, systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import type { providerHoldRuns } from "./attention-provider-limits.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 
@@ -39,8 +39,17 @@ function savingFiles() {
     and (${adoptedExport} or ${retainedFiles}))`;
 }
 
+// Fork: settlement closes the watchdog before delivery queues the cut turn's successor.
+// Only that pending handoff covers the wait; a refusal or a board handoff ends it.
+function pendingPiCut() {
+  const { kind, ownerType, status, outcome, evidence } = issueRecoveryActions;
+  return and(eq(kind, "active_run_watchdog"), eq(ownerType, "system"), eq(status, "resolved"),
+    eq(outcome, "restored"), piCutWatchdog(), sql`${evidence}->>'continuationDelivery' = 'pending'`,
+    sql`${evidence}#>>'{freshContinuation,sourceRunId}' = ${evidence}->>'runId'`)!;
+}
+
 export function blockerHoldCondition() {
-  return sql<boolean>`(${issueRecoveryActions.status} in ('active', 'escalated') or ${savingFiles()})`;
+  return sql<boolean>`(${issueRecoveryActions.status} in ('active', 'escalated') or ${savingFiles()} or ${pendingPiCut()})`;
 }
 
 /** Only fetch runs for file holds in this graph. Use the sweep's source and
@@ -99,7 +108,7 @@ export function hasOpenRecovery(companyId: SQL, issueId: SQL) {
 
 export function blockerHoldFields() {
   return {
-    systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
+    systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()} or ${pendingPiCut()}, false)`,
     fileHold: sql<boolean>`coalesce(${savingFiles()}, false)`,
     // The correction runs on the maker's originating task, not this blocked one.
     makerHeld: sql<boolean>`coalesce(${and(
