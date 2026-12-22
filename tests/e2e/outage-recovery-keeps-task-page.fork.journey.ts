@@ -53,8 +53,9 @@ async function fixture(request: APIRequestContext) {
   }));
   // The same title as the first task: only its address and identifier tell them apart.
   const twin = await json(await request.post(`/api/companies/${company.id}/issues`, {
-    data: { title: issue.title, description: "The same title, saved before the outage.", status: "backlog", assigneeAgentId: null, assigneeUserId: null },
+    data: { title: issue.title, description: "The same title, saved before the outage.", status: "backlog", assigneeAgentId: null, assigneeUserId: null, allowDuplicate: true },
   }));
+  expect(twin.identifier).not.toBe(issue.identifier);
   const route = (item: { identifier: string }) => `/${company.issuePrefix}/issues/${item.identifier}`;
   return { company, issue, other, twin, route: route(issue), otherRoute: route(other), twinRoute: route(twin) };
 }
