@@ -61,6 +61,7 @@
     "tests/e2e/disconnect-resilience.spec.ts": 112800,
     "tests/e2e/disconnect-write-recovery.spec.ts": 65350,
     "tests/e2e/document-image-gallery.spec.ts": 44050,
+    "tests/e2e/company-cross-company-setting.fork.spec.ts": 5400,
     "tests/e2e/mcp-user-stories.spec.ts": 33500,
     "tests/e2e/new-task-picker-touch.spec.ts": 25400,
     "tests/e2e/onboarding-resume.spec.ts": 35200,
