@@ -284,6 +284,7 @@ describe("what a request on the file bridge costs in commands", () => {
     } };
     const worker = await startSandboxCallbackBridgeWorker({ client, queueDir: path.join(root, "queue"), iterationTimeoutMs: 300, watchdogTimeoutMs: 60_000,
       authorizeRequest: () => null, handleRequest: async () => ({ status: 200 }) });
+    cleanups.push(() => worker.stop({ drainTimeoutMs: 100 })); // Also when a check below fails.
     expect(await until(() => begun === 1)).toBe(true);
     await sleep(1_500);
     expect([begun, ended, getBridgeBodyReservedBytesForTest() - held]).toEqual([1, 0, share]);
@@ -317,6 +318,7 @@ describe("what a request on the file bridge costs in commands", () => {
     await writeFile(path.join(queue, "requests", "one.json"), request);
     const worker = await startSandboxCallbackBridgeWorker({ client, queueDir: queue, authorizeRequest: () => null,
       handleRequest: async () => { serving.push(getBridgeBodyReservedBytesForTest() - held); return { status: 200 }; } });
+    cleanups.push(() => worker.stop({ drainTimeoutMs: 100 }));
     expect(await until(() => serving.length === 1)).toBe(true);
     expect(decoded).toEqual([share]);
     expect(serving[0]).toBeGreaterThanOrEqual(6 * request.length);
