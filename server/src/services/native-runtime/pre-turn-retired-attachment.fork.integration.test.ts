@@ -152,6 +152,24 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
   const open = piConversationFixture();
   beforeEach(() => { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex")); });
   afterEach(() => { vi.unstubAllEnvs(); });
+  realProcessIt("keeps the person's changed queue order for two unread requests", async () => {
+    const t = await open(undefined, true);
+    const { companyId, issueId, agentId, owner } = t;
+    const [a, b] = await t.db.insert(issueComments).values(["April", "June"].map((month, i) => ({
+      companyId, issueId, authorType: "user" as const, authorUserId: owner, body: `Check ${month}.`,
+      createdAt: new Date(Date.now() - 1000 + i),
+    }))).returning();
+    // The board moved the second message ahead of the first. The queue
+    // delivers both, in that order; neither was part of an earlier turn.
+    const wakeCommentIds = [b!.id, a!.id];
+    await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: a!.id, mutation: "comment", wakeCommentIds },
+      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: a!.id, wakeCommentIds, source: "issue.comment", wakeReason: "issue_commented" } });
+    expect((await t.drain()).at(-1)?.status).toBe("succeeded");
+    const last = (await readFile(join(t.root, "request-order"), "utf8")).trim().split("\n").at(-1)!;
+    expect(JSON.parse(last)).toEqual([`Earlier request from the user, message ${b!.id}:`,
+      `Latest request from the user, message ${a!.id}:`]);
+  }, 90_000);
   realProcessIt("a person's /new still clears the writer if the first opening then fails", async () => {
     const t = await open("chat", true);
     const task = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
