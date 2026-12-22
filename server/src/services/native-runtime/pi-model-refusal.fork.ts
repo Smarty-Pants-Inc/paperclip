@@ -28,7 +28,9 @@ export async function piModelRefusalOwners(db: Db, binding: {
   const physical = await findNativeSessionResumeRun(db, { ...selection, includeProgressBarrier: true });
   if (physical?.id !== attachment.runId) return null;
   const writer = await findNativeSessionResumeRun(db, selection);
-  if (!writer || writer.id === attachment.runId || writer.status !== "succeeded" || writer.supersededByFreshContinuation) return null;
+  // The last turn owns the session however it ended: the person's next message also goes on after a failed or a stopped one.
+  if (!writer || writer.id === attachment.runId || !["succeeded", "failed", "cancelled"].includes(writer.status)
+      || writer.supersededByFreshContinuation) return null;
   const header = await loadNativeRunnerCheckpointHeader(db, { companyId, issueId, runId: writer.id });
   const prior = header && Buffer.byteLength(header) <= NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES
     ? inspectDurablePrpCheckpointHeader(header) : null;

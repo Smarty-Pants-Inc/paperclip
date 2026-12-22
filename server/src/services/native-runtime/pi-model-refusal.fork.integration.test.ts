@@ -1,16 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { asc, eq, sql } from "drizzle-orm";
+import { asc, desc, eq, sql } from "drizzle-orm";
 import { afterEach, expect, vi } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, environments, environmentLeases, heartbeatRuns,
   issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
-import { importNativeControllerRecovery } from "./native-controller-recovery.js";
+import { createNativeControllerRecovery, importNativeControllerRecovery } from "./native-controller-recovery.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { heartbeatService } from "../heartbeat.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
@@ -39,7 +39,8 @@ const { randomUUID } = require("node:crypto");
 const { appendFileSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const scenario = ${JSON.stringify(scenario)};
-const failTurn = ["policy", "started"].includes(scenario) && require("node:fs").existsSync(__dirname + "/frames");
+const declined = require("node:fs").existsSync(__dirname + "/declined");
+const failTurn = declined || ["policy", "started"].includes(scenario) && require("node:fs").existsSync(__dirname + "/frames");
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", __dirname + "/provider.json",
   ...(failTurn ? ["--fail-turn-immediately"] : ["--terminal-result-file", __dirname + "/reply"]), "--durable-turn-ids"], {stdio:["pipe","pipe","inherit"]});
 const send = frame => process.stdout.write(JSON.stringify(frame)+"\\n");
@@ -49,7 +50,7 @@ createInterface({input:child.stdout}).on("line", line => {
   const frame = JSON.parse(line.replaceAll("codex-thread-1", thread));
   if (frame.result?.thread) frame.result.thread.sessionId = thread;
   if (failTurn && frame.method === "turn/completed" && frame.params.turn.status === "failed") {
-    const policy = scenario === "policy";
+    const policy = declined || scenario === "policy";
     const message = "Provider declined this request.";
     const code = policy ? "provider_policy_refusal" : "model_not_found";
     frame.params.turn.error = { code, message, providerFailure: { schema: "paperclip.provider-failure.v1",
@@ -97,9 +98,11 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
   afterEach(() => { vi.restoreAllMocks(); });
   realProcessIt.each(["resume only", "unavailable", "same pack", "successor pack", "reset", "missing", "authentication", "quota_exhausted", "policy", "started",
     "reason not saved", "warm", "warm, last answer on another server",
-    "warm, last answer on another server and without a record of its settings"])("selects the conversation: %s", async scenario => {
+    "warm, last answer on another server and without a record of its settings",
+    "warm, last turn failed", "warm, last turn stopped"])("selects the conversation: %s", async scenario => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const warm = scenario.startsWith("warm"), moved = scenario.includes("on another server"), unrecorded = scenario.includes("without a record");
+    const ended = scenario === "warm, last turn failed" ? "failed" : scenario === "warm, last turn stopped" ? "cancelled" : null;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId);
@@ -223,6 +226,10 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
         const runnerInstanceId = run!.runnerInstanceId!;
         return createNativeSessionBackend(execution, { runnerInstanceId, codexTransportFactory: recovery => {
           if (!warm) directory = recovery?.persistedSession || !transports.length ? scopedRunnerdStateRoot(execution) : join(root, runId);
+          // The Runner's launcher continues the journal that this server's files hold, as in production.
+          const journal = join("control-plane", "control-plane-state.json");
+          if (warm && existsSync(join(projection, journal)))
+            writeFileSync(join(directory, journal), readFileSync(join(projection, journal)), { mode: 0o600 });
           const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: command, piRpcModel: execution.provider.model ?? undefined,
             runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [],
             stateDirectory: directory, lifecyclePolicy: execution.session.lifecyclePolicy,
@@ -260,6 +267,10 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
         contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
       await heartbeat.resumeQueuedRuns();
       await heartbeat.drainActiveRunExecutions();
+      if (ended) {
+        const [latest] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+        expect(latest!.errorCode, `"${body}": ${latest!.error}`).not.toBe("native_session_interrupted");
+      }
       const closes = await Promise.allSettled(transports.splice(0).map(bundle => bundle.transport.close()));
       expect.soft(closes.filter(close => close.status === "rejected")).toHaveLength(0);
       if (projection) {
@@ -281,6 +292,13 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
         // import that adopts the supervisor file.
         if (run.status === "succeeded" && !(unrecorded && server === "two")) expect(await importNativeControllerRecovery(db, { companyId, agentId, issueId, runId: run.id,
           normalizedSessionId: run.nativeSessionId!, expectedConfigDigest: envelope.configDigest, supervisor: envelope })).toEqual({ kind: "imported" });
+        // A turn that failed has the same record beside its saved session; the server writes it when it launches the Runner itself.
+        if (run.status === "failed" && run.errorCode !== "native_provider_model_rejected") await db.update(heartbeatRuns).set({
+          runnerProfileJson: { ...run.runnerProfileJson, nativeControllerRecovery: createNativeControllerRecovery(
+            run.runnerProfileJson!.sessionCheckpoint as never,
+            { configDigest: envelope.configDigest, processConfigDigest: envelope.processConfigDigest ?? null },
+            { runId: run.id, runnerInstanceId: run.runnerInstanceId!, normalizedSessionId: run.nativeSessionId! }) },
+        }).where(eq(heartbeatRuns.id, run.id));
       }
       const [pointer] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
       console.info("OBS", JSON.stringify({ scenario, n: runs.length, id: run.id, status: run.status, code: run.errorCode,
@@ -306,6 +324,15 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
       server = "two";
       first = await wake("Check the green parcel.", original);
       expect(first.run.status, first.run.error ?? "second turn").toBe("succeeded");
+      skip = 2;
+    }
+    if (ended) {
+      if (ended === "failed") await writeFile(join(root, "declined"), "");
+      first = await wake("Check the green parcel.", original);
+      await rm(join(root, "declined"), { force: true });
+      // The Stop is put in: the turn has run, and its row reads as after a person's Stop.
+      if (ended === "cancelled") await db.update(heartbeatRuns).set({ status: ended }).where(eq(heartbeatRuns.id, first.run.id));
+      else expect(first.run.status).toBe(ended);
       skip = 2;
     }
     const second = await wake(question, changed);
@@ -348,7 +375,7 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
     expect.soft(card).toMatchObject({ state: "waiting_for_user", userAction: "choose_model", rejectedModel: changed });
     expect.soft(second.pointer?.lastRunId).toBe(first.run.id);
     expect.soft(second.run.nativeSessionId).toBe(first.run.nativeSessionId);
-    expect(await frames()).toMatchObject([{ method: moved ? "thread/resume" : "thread/start", thread }, { method: "turn/start", thread },
+    expect(await frames()).toMatchObject([{ method: moved || ended ? "thread/resume" : "thread/start", thread }, { method: "turn/start", thread },
       { method: "thread/resume", thread, refused: true }]);
     expect.soft(second.run.runnerProfileJson?.failedBeforeProviderTurn).toMatchObject({ proof: { noProviderTurn: true } });
     if (scenario === "reset") {
