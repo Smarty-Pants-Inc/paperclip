@@ -17,8 +17,8 @@ to the same call on the other. The other server says `hello` before it answers: 
 that has arrived the link stands, even when the answer is lost. When neither
 arrives, or when a link has ended because the person's primary agent changed or their membership came back,
 they make a new code and call again: a half that exists stays as it is, an ended
-one opens again, and a stop is never lifted. So a success says that the halves exist, not
-that the link is open: its `state` can be `stopped`. A refusal of the other server is
+one opens again, and a stop is never lifted. A success does not say
+that the link is open: read its `state`, which can be `stopped`. A refusal of the other server is
 passed on with its status; a code of its that this server does not know becomes
 `invalid_answer`, so its limit of changes arrives as `429 invalid_answer`. An instance admin may still make, stop, restart and re-issue
 an administrative link. The person stops and restarts their own link. An
@@ -290,7 +290,8 @@ that person, with a standard credential.
 | GET | `/oidc/companies/{companyId}/primary-agent-links/jwks.json` | the company's link key set; `404` while the guard is off |
 | POST | `/api/primary-agent-link-exchange` | `200 { ok, state, generation }` for `hello` and `stop` |
 
-Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 paused` while links or
+Exchange refusals (treat a code not named here by its status): `401 assertion_invalid`,
+`404 no_link`, `409 paused` while links or
 the company's setting are off here, `413 body_too_large` and `400` or
 `422 envelope_invalid`; for `hello` also `409 stopped` or `paused` by the half's own
 state; for `hello` and `stop` also `409 stale_generation` or `statement_replayed` and
@@ -312,12 +313,9 @@ other company comes only from the admin's make call.
   A person's own link takes a slot in each company; when the other server's company
   is full, nothing is left on either. Normalized server origins and the local maker
   id each have a 1,024-byte limit (`422 link_field_too_long`).
-- A person keeps at most 64 claims in a company (`409 link_limit`). A new claim for the
-  same other company takes the place of the one before it, and the row stays. An unused
-  claim is worth nothing ten minutes after it was made. Its row goes in two cases only.
-  When the person links the same two companies with a claim of the other server instead,
-  the one made here goes at once, expired or not. And when they make a claim here for
-  another company for which they have none yet, those that have been expired for a day go.
+- A person keeps at most 64 claims in a company (`409 link_limit`). Rely only on
+  the newest claim for the same other company, and only for ten minutes: an older or
+  unused one may be removed at any time, and may also still be there later.
 - All of a company's links share up to 32 signing keys. The last slot is
   unavailable to a planned rotation. Before adding a key, the server removes
   only keys retired for more than 24 hours, never an active, next or retiring
