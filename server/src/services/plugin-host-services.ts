@@ -1837,7 +1837,7 @@ export function buildHostServices(
         const taskId = (params as { taskId?: unknown } | undefined)?.taskId;
         if (typeof taskId !== "string" || !taskId || typeof stage !== "string"
           || !(RUN_STARTUP_STAGES as readonly string[]).includes(stage)) return;
-        reportPluginStartupStage(pluginId, taskId, stage as RunStartupStage, context?.acquiringRun);
+        reportPluginStartupStage(pluginId, taskId, stage as RunStartupStage, context?.startupStageCall);
       },
     },
 

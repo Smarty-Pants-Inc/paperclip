@@ -29,6 +29,8 @@ import {
   clearAllRunStartupStages,
   getRunStartupStage,
   noteRunStartupStep,
+  openPluginStartupWindow,
+  reportPluginStartupStage,
 } from "../services/run-startup-stage.js";
 import { NativeExecutionContext } from "../services/native-runtime/native-execution-context.js";
 
@@ -420,6 +422,40 @@ databaseSuite("a plugin reports Waiting for a clean sandbox during environment a
       live.stop();
     }
   }, 60_000);
+
+  it.each(["the same company", "another company"] as const)(
+    "ignores a report that an acquire makes for an ordinary task of the same plugin (%s)", async (where) => {
+      const token = randomUUID(), scenario = scenarioFor(token), taskId = `task-${randomUUID()}`;
+      const busy = await seedRun("plugin", randomUUID());
+      const live = trackStages(busy.companyId);
+      beginRunStartupStages({ id: busy.runId, companyId: busy.companyId, agentId: busy.agentId, issueId: busy.issueId });
+      // A task operation of the busy run is under way, as executeEnvironmentTask opens it.
+      const close = openPluginStartupWindow(pluginId, taskId, busy.runId);
+      const reporting = await seedRun("sandbox", token, { reportTaskId: taskId }, where === "the same company" ? busy.companyId : undefined);
+      beginRunStartupStages({ id: reporting.runId, companyId: reporting.companyId, agentId: reporting.agentId, issueId: reporting.issueId });
+      const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
+      const acquire = createRunPreparationTiming(reporting.runId)("workspace_environment_acquire", () => runtime.acquireRunLease(acquireInput(reporting)));
+      try {
+        await scenario.entered.promise;
+        expect(getRunStartupStage(busy.runId)?.stage).toBe("getting_ready");
+        scenario.reply.resolve({ ok: true, providerLeaseId: `lease-${token}` });
+        await acquire;
+        expect(live.all.map(entry => entry.stage)).not.toContain("waiting_for_sandbox");
+        // The task's own operation still shows its stage; one of another task or company does not.
+        const report = (call: { companyId: string; taskId?: string }) => reportPluginStartupStage(pluginId, taskId, "starting_environment", call);
+        expect(report({ companyId: busy.companyId, taskId: "another task" })).toBe(false);
+        expect(report({ companyId: randomUUID(), taskId })).toBe(false);
+        expect(report({ companyId: randomUUID() })).toBe(false);
+        expect(getRunStartupStage(busy.runId)?.stage).toBe("getting_ready");
+        expect(report({ companyId: busy.companyId, taskId })).toBe(true);
+        expect(getRunStartupStage(busy.runId)?.stage).toBe("starting_environment");
+      } finally {
+        scenario.reply.resolve({ ok: true, providerLeaseId: `lease-${token}` });
+        await acquire.catch(() => undefined);
+        close();
+        live.stop();
+      }
+    }, 60_000);
 
   it("leaves the run stage unchanged when the plugin reports nothing", async () => {
     const token = randomUUID();

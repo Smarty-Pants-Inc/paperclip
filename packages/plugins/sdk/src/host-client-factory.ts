@@ -815,8 +815,8 @@ export function createHostClientHandlers(
 
     // Environment tasks
     "environmentTasks.reportStartupStage": gated("environmentTasks.reportStartupStage", async (params, context) => {
-      // Only a report from inside an acquire call needs its origin; a task's own report goes on as before.
-      return context?.acquiringRun
+      // The host's record of the call a report comes from, so that a report can only name its own run or task.
+      return context?.startupStageCall
         ? services.environmentTasks.reportStartupStage(params, context)
         : services.environmentTasks.reportStartupStage(params);
     }),

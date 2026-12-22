@@ -219,18 +219,20 @@ export function openPluginAcquireStartupWindow(
  * A plugin reports the stage of its task. Accepted only inside an open window
  * for that plugin and task, and only before the run's agent turn starts.
  *
- * For an acquire call the report must also come from inside a call for the
- * same run and company. `acquiringRun` is the host's own record of the call
- * the report arrived from; the plugin can't set it.
+ * Fork: `call` is the host's own record of the call that the report arrived
+ * from; the plugin can't set it. A report from an acquire call finds only the
+ * window of that acquire, for the same run. A report from a task operation
+ * finds only that task. Both must be of the run's own company, so one plugin
+ * process that serves many runs at once can't change another run's display. A
+ * report from outside any call has no record and keeps the window's rule alone.
  */
 export function reportPluginStartupStage(pluginId: string, taskId: string, stage: RunStartupStage,
-  acquiringRun?: { companyId: string; runId: string }): boolean {
+  call?: { companyId: string; runId?: string; taskId?: string }): boolean {
   if (!STAGE_ORDER.has(stage)) return false;
-  const key = windowKey(pluginId, taskId), acquire = acquireWindows.get(key);
-  const slot = pluginWindows.get(key) ?? (acquire && acquire.runId === acquiringRun?.runId ? acquire : undefined);
-  if (!slot) return false;
+  const slot = (call?.runId === undefined ? pluginWindows : acquireWindows).get(windowKey(pluginId, taskId));
+  if (!slot || (call?.runId ?? slot.runId) !== slot.runId || (call?.taskId ?? taskId) !== taskId) return false;
   const entry = entriesByRunId.get(slot.runId);
-  if (!entry || entry.stage === null || (slot === acquire && entry.companyId !== acquiringRun?.companyId)) return false;
+  if (!entry || entry.stage === null || (call && entry.companyId !== call.companyId)) return false;
   const shown = shownStage(entry);
   entry.pluginStage = stage;
   entry.updatedAt = new Date();
