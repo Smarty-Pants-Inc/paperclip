@@ -8,7 +8,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import {
-  agents, agentTaskSessions, agentWakeupRequests, authAccounts, authUsers, companies, companyMemberships,
+  agents, agentTaskSessions, agentWakeupRequests, authAccounts, authUsers, companies, companyMemberships, principalPermissionGrants,
   createDb, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { createApp } from "../../app.js";
@@ -392,7 +392,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     return { issueId, runId, prior, pointerId: pointer!.id, earlier: lost.id };
   }
 
-  realProcessIt.each(["recorded", "waiting comment", "later Send", "provider started", "superseded writer", "late work",
+  realProcessIt.each(["recorded", "waiting comment", "later Send", "foreign events", "provider started", "superseded writer", "late work",
     "writer changed", "late settlement", "controller checkpoint", "provider event", "reset", "pointer B",
     "no copy on another session", "unrelated pointer", "wrong session", "repeat recorded", "repeat waiting comment", "repeat with work",
     "four upload losses"])(
@@ -420,6 +420,18 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const providerStarted = () => appendHeartbeatRunEvent(db, { companyId, agentId, runId: f.runId, eventType: "turn.started",
       stream: "provider", level: "info", message: "Provider work" });
     if (mode === "provider started") await providerStarted();
+    if (mode === "foreign events") {
+      const foreign = randomUUID();
+      await db.insert(companies).values({ id: foreign, name: "Separate company", issuePrefix: `OT${foreign.slice(0, 8).toUpperCase()}` });
+      // The event foreign keys are independent. A mismatched event may not
+      // supply evidence for this run or give the other company a checkpoint.
+      await db.insert(heartbeatRunEvents).values(["session.started", "turn.started", "item.completed"].map((eventType, index) => ({
+        companyId: foreign, agentId, runId: f.runId, eventType, seq: 1_000_000 + index, stream: "provider",
+        payload: { prpEvent: { turnId: "other-turn" } },
+      })));
+      expect(await findNativeSessionResumeRun(db, { companyId: foreign, agentId, issueId: f.issueId,
+        normalizedSessionId: previous.nativeSessionId!, beforeCreatedAt: new Date() })).toBeNull();
+    }
     if (waiting) {
       await db.insert(issueComments).values({ id: f.commentId, companyId, issueId: f.issueId, authorType: "user", authorUserId: actor,
         body: "The latest person input on this task." });
@@ -460,7 +472,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, previous.id)));
     const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: f.issueId, normalizedSessionId: previous.nativeSessionId!,
       currentRunId: carrier.id, beforeCreatedAt: carrier.createdAt });
-    const keep = ["waiting comment", "recorded", "pointer B", "no copy on another session", "repeat recorded", "repeat waiting comment",
+    const keep = ["waiting comment", "recorded", "foreign events", "pointer B", "no copy on another session", "repeat recorded", "repeat waiting comment",
       "four upload losses"].includes(mode);
     expect.soft(selected?.id).toBe(keep ? previous.id : f.runId);
     await release();
@@ -482,6 +494,53 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       `thread-${previous.nativeSessionId}`, `thread-${previous.nativeSessionId}`,
     ]);
     expect(await opens()).toEqual([`thread/start:thread-${previous.nativeSessionId}`, `thread/resume:thread-${previous.nativeSessionId}`]);
+  }, 60_000);
+
+  realProcessIt.each(["same account", "different account"])(
+    "a signed-in Send parked between settlement and delivery starts fresh once: %s", async account => {
+    const f = await interrupted({ actor: owner, writer: owner, hold: true });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: commenter, permissionKey: "agents:create" });
+    const sender = await openBoard(commenter);
+    const paused = await sender.post(`/api/agents/${agentId}/pause`).send({});
+    expect(paused.status, paused.body.error).toBe(200);
+    const text = "Check the amber ledger once.";
+    const comment = await sender.post(`/api/issues/${f.issueId}/comments`).send({ body: text }).expect(201);
+    await waitForCondition("the second person's wake is parked", async () => (await taskWakes(f.issueId))
+      .some(w => w.payload?.commentId === comment.body.id && w.status === "deferred_issue_execution"));
+    const same = account === "same account";
+    let expectedGrant = grantId;
+    if (!same) {
+      const next = await aiConnectionService(db).save(companyId, owner, { provider: "openai", method: "api_key", ownership: "shared",
+        name: "Different account", apiKey: "fixture-other", agentIds: [], allAgents: true }, `other-${agentId}`);
+      expectedGrant = next.grantId;
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 },
+        aiConnection: { provider: "openai", method: "api_key", mode: "shared", ...next } } })
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    }
+    const release = await occupySlot();
+    const resumed = await sender.post(`/api/agents/${agentId}/resume`).send({});
+    expect(resumed.status, resumed.body.error).toBe(200);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await release();
+    await drain();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drain();
+    const all = await runs(f.issueId);
+    const next = all.at(-1)!;
+    const deliveries = await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+      sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`));
+    expect(all).toHaveLength(3);
+    expect(deliveries).toEqual([{ run: next.id }]);
+    // The recorded system wake still acts for the interrupted person, not
+    // the message's author. It cannot take that person's old conversation.
+    expect(comment.body.authorUserId).toBe(commenter);
+    expect(next).toMatchObject({ status: "succeeded", responsibleUserId: owner,
+      contextSnapshot: { forceFreshSession: true, aiConnection: { sessionIdentity: expect.stringContaining(`${expectedGrant}:${owner}:`) } } });
+    expect(next.nativeSessionId).not.toBe(f.prior.nativeSessionId);
+    expect((await opens()).slice(1)).toEqual([`thread/start:thread-${next.nativeSessionId}`]);
   }, 60_000);
 
   realProcessIt.each(["Retry", "recorded", "upload", "upload Retry", "earlier upload"])(

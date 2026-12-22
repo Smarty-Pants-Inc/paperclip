@@ -20,7 +20,7 @@ import {
   reattachHoldScope as configuredReattachHoldScope,
   type ReattachHoldScope,
 } from "./run-admission.js";
-import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { continueFreshInTransaction, freshContinuationKeepsSession, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
@@ -5976,6 +5976,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             keptCrash = continuationToDeliver.requireSameSession === true && !explicitReset;
           }
           if (keptCrash) enrichedContextSnapshot.requireSameSession = true;
+          // Fork: recheck while holding the task lock. A message or Retry
+          // parked since settlement cannot inherit a no-input keep. Leave
+          // receipt adoption and the separate exact crash policy unchanged.
+          if (!keptCrash && (reconciledSourceRunId || continuationToDeliver?.sessionKept) && enrichedContextSnapshot.forceFreshSession !== true) {
+            const [waiting] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+              .where(waitingPersonReceipt(issue.companyId, issue.id)).limit(1);
+            if (waiting) enrichedContextSnapshot.forceFreshSession = true;
+          }
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {

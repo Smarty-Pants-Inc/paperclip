@@ -271,6 +271,12 @@ export async function nativeSessionKeepForSourceRun(db: Pick<Db, "select">, inpu
   return Boolean(run && await restartCanKeepSession(db, run));
 }
 
+// Fork: the no-waiting-input decision and its delivery must see the same receipts.
+export function waitingPersonReceipt(companyId: string, issueId: string) {
+  return and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`);
+}
+
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
   sessionKept: boolean }) {
   // Wake-queue loads recovery adapters that import this module during startup.
@@ -902,9 +908,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // task through normal admission once nothing blocks it; a second, automatic
   // continuation would run after it.
   const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
-    personOwn: sql<boolean>`${personOwnWake()}` }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`))
+    personOwn: sql<boolean>`${personOwnWake()}` }).from(agentWakeupRequests).where(waitingPersonReceipt(companyId, issue.id))
     // Read past receipts whose input was already delivered: those are skipped below, not counted against a limit.
     .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(50);
   // Saved input continues the task only while it still holds something the
