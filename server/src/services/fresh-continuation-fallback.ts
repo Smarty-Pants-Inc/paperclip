@@ -1,9 +1,11 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { nativeCancelledTerminalCondition } from "./native-runtime/native-accepted-outcome.js";
+import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
-  issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
+  issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
   EXECUTION_RECONCILIATION_CAUSES, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
@@ -179,6 +181,8 @@ type Input = {
    */
   savedInputOnly?: boolean;
   assignedWorkClaim?: true;
+  // Fork: workspace recovery can hand back only its own cancelled result.
+  recoveredCancellationActionId?: string;
   // Fork: only the held worker observes the live head, outside its transaction.
   heldReview?: HeldReviewObservation;
 };
@@ -208,16 +212,18 @@ export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.
  * or (Fork) at the Runner stage upload (`failedAtRunnerStageUpload`), before any provider turn: no turn of the task's
  * session ran in it, so nothing in that session can be replayed.
  */
-export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
+export async function nativeSessionUntouchedByRun(tx: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot" | "resultJson">): Promise<boolean> {
-  // Fork: a failed upload does not cancel the request to start a new conversation.
-  if (run.contextSnapshot?.forceFreshSession === true && failedAtRunnerStageUpload(run)) return false;
   if (run.runtimeMode !== "native" || !(failedOnlyOnControllerLease(run) || failedAtRunnerStageUpload(run))) return false;
+  // Fork: preserve a real fresh request. A pre-selection handover loss can
+  // still carry the older worker's default, but must prove the Retry again.
+  if (run.contextSnapshot?.forceFreshSession === true && (!failedOnlyOnControllerLease(run) ||
+    !await (await import("./native-runtime/person-retry-checkpoint.fork.js")).lostBeforeRetrySelection(tx, run.companyId, run.id))) return false;
   return await readProviderAttemptOutcome(tx, { companyId: run.companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started";
 }
 
 /** `nativeSessionUntouchedByRun` for a run named by id: its automatic continuation resumes the task's session. */
-export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }) {
+export async function nativeSessionUntouchedBySourceRun(db: Db, input: { companyId: string; runId: string }) {
   const [run] = await db.select({ id: heartbeatRuns.id, runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode,
     error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson,
     status: heartbeatRuns.status }).from(heartbeatRuns)
@@ -280,20 +286,20 @@ export async function nativeSessionKeepForSourceRun(db: Pick<Db, "select">, inpu
 // the recovery's inherited identity. A resolved card has its own wake.
 export async function restartInputChangesPerson(db: Db, input: {
   companyId: string; issueId: string; agentId: string; runId: string; responsibleUserId: string | null;
-  context: Record<string, unknown>;
+  context: Record<string, unknown>; verifiedRetrySourceId?: string;
 }): Promise<boolean> {
-  const { companyId, issueId, agentId, runId, context } = input;
+  const { companyId, issueId, agentId, runId, context, verifiedRetrySourceId } = input;
   const comments = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId]
     .filter((id): id is string => typeof id === "string" && id.length > 0))];
   const card = context.interactionId;
   // The opening also reads task history. A later message or answer can be
   // visible there before its wake has joined (or even been delivered). Use
   // the interrupted run's exact database timestamp, not the prior writer's.
-  // Fork: follow only server-recorded automatic deliveries. The retry table
-  // link can survive a coalesced wake whose reason now describes a comment.
-  // A second restart must not move the person or the history boundary forward.
+  // Fork: a manual Retry starts at its independently verified failed run,
+  // never a source named only by the wake. Follow any earlier automatic
+  // deliveries too: a second restart cannot move the history boundary.
   const origin = sql`(with recursive chain(id, depth) as (
-    select ${runId}::uuid, 0
+    select ${verifiedRetrySourceId ?? runId}::uuid, ${verifiedRetrySourceId ? 1 : 0}::int
     union all
     select source.id, chain.depth + 1 from chain
     join ${heartbeatRuns} child on child.id = chain.id and child.company_id = ${companyId}
@@ -333,8 +339,9 @@ export async function restartInputChangesPerson(db: Db, input: {
         and ${issueThreadInteractions.resolvedByUserId} is distinct from ${heartbeatRuns}.responsible_user_id
     )`,
   }).from(heartbeatRuns).innerJoin(origin, sql`restart_origin.id = ${heartbeatRuns.id}`)
-    .where(eq(heartbeatRuns.companyId, companyId)).limit(1);
-  if (!decision) return false;
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueId}`)).limit(1);
+  if (!decision) return !!verifiedRetrySourceId;
   if (!decision.person || decision.person !== input.responsibleUserId || decision.otherInput || !comments.every(isUuidLike)) return true;
   if (card) {
     if (typeof card !== "string" || !isUuidLike(card)) return true;
@@ -793,6 +800,24 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(issueRecoveryActions.sourceIssueId, issue.id),
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`)))
     .orderBy(asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).for("update");
+  // Fork: workspace recovery may hand back its own files hold only when
+  // the terminal failure left a cancelled result, not an applicable answer.
+  const returnedHold = holds.find(h => h.id === input.recoveredCancellationActionId);
+  if (input.recoveredCancellationActionId) {
+    const refused = { kind: "not_applicable", reason: "no_saved_cancellation" } as const;
+    if (input.trigger !== "held_recovery" || !returnedHold || returnedHold.status !== "active"
+      || returnedHold.ownerType !== "system" || isHumanGate(returnedHold) || returnedHold.cause !== run.errorCode
+      || run.errorCode !== "native_workspace_sync_out_retry_exhausted" || hasRecordedUserStopRequest(run) || personStopOutcome(run.resultJson)
+      || coordinator?.phase !== "terminal_failure" || !coordinator.resultId || coordinator.leaseOwner
+      || coordinator.failureDetail?.successorRunId || coordinator.failureCode !== run.errorCode) return refused;
+    const [cancelled] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      .innerJoin(nativeRunResults, and(eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.issueId, issueId),
+        eq(nativeRunResults.runId, run.id), eq(nativeRunResults.id, coordinator.resultId), eq(nativeRunResults.schemaStatus, "accepted"),
+        nativeCancelledTerminalCondition(nativeRunResults.resultJson)))
+      .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, returnedHold.id),
+        completedWorkspaceRecoveryCondition(run.id, { copybackOnly: true })));
+    if (!cancelled || !await hasVerifiedWorkspaceRepair(tx, run)) return refused;
+  }
   // Both the interruption worker and the held-work sweep authorize their
   // next turn here. Retire only this attempt's automatic replay permission;
   // a save still in progress or an independent human gate keeps its owner.
@@ -817,7 +842,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // The holds this decision owns: reconciliation holds that still block the
   // task. Workspace restore/repair holds stay with workspace recovery, and
   // resolved history is never rewritten.
-  const ownedHolds = holds.filter(hold => isOwnedReconciliationHold(hold, run));
+  const ownedHolds = holds.filter(hold => hold === returnedHold || isOwnedReconciliationHold(hold, run));
 
   const [refused] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
@@ -923,7 +948,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (filesWait) return filesWait;
   const waits: Array<FreshContinuationResult | null> = [];
   if (adapterExecutionControls.has(run.id)) waits.push(pending("execution_settling", recheck));
-  if (coordinator?.leaseOwner || (coordinator?.resultId && coordinator.phase !== "committed")
+  if (coordinator?.leaseOwner || (coordinator?.resultId && coordinator.phase !== "committed" && !returnedHold)
     || (coordinator?.nextAttemptAt && coordinator.nextAttemptAt > now))
     waits.push(pending("native_finalizer_active",
       coordinator?.nextAttemptAt && coordinator.nextAttemptAt > now ? coordinator.nextAttemptAt : recheck));
@@ -949,7 +974,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Past the bound, a hold that workspace recovery still owns is settled too:
   // the continuation never uses that workspace (isolation below).
   // A Git-state Retry receipt also settles the run's own export hold that rested on it.
-  const owned = pastBound() ? holds.filter(hold => isOwnedReconciliationHold(hold, run)
+  const owned = pastBound() ? holds.filter(hold => hold === returnedHold || isOwnedReconciliationHold(hold, run)
     || (isRestoreHold(hold) && blocksExecution(hold) && !isHumanGate(hold))
     || (gitStateRetry && blocksExecution(hold) && gitStateSaveRest(readSystemRecovery(hold.evidence)) !== null)) : ownedHolds;
 
@@ -1105,7 +1130,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: a recorded restart without waiting input can also keep its verified conversation.
   const untouched = !providerCrash && await nativeSessionUntouchedByRun(tx, run);
   const restart = !providerCrash && !untouched && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
-  const sessionKept = providerCrash || untouched || restart;
+  const keepAtSettlement = providerCrash || untouched || restart;
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -1135,10 +1160,20 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: keep the supersession fence. Record the exact writer and session
   // on the decision that can let its own successor read the checkpoint.
   const savedWake = delivery === "saved_input" ? await markSavedInputContinuation(tx, { companyId, issueId: issue.id,
-    agentId: run.agentId, sourceRunId: run.id, sessionKept, reviewWakeId: review?.id }) : undefined;
+    agentId: run.agentId, sourceRunId: run.id, sessionKept: keepAtSettlement, reviewWakeId: review?.id }) : undefined;
   const stage = untouched && failedAtRunnerStageUpload(run);
-  const keptCheckpoint = restart || (stage && (delivery === "recorded" || savedWake))
+  const originalPin = restart || (stage && (delivery === "recorded" || savedWake))
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage, savedWake) : undefined;
+  // Fork: this task settled before the new worker. No older keep decision
+  // exists for an intervening loss, so require the same proof as a Retry.
+  const held = !originalPin && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
+    !savedWakes.length && holds.some(hold => hold.status === "resolved" && hold.outcome === "blocked" &&
+      hold.evidence.runId === run.id && readSystemRecovery(hold.evidence)?.state === "complete")
+    ? await (await import("./native-runtime/person-retry-checkpoint.fork.js")).untouchedWriter(tx, {
+      companyId, agentId: run.agentId, issueId: issue.id, sourceId: run.id, held: true,
+    }) : undefined;
+  const keptCheckpoint = held ? { ...held, stage: true, held: true } : originalPin;
+  const sessionKept = keepAtSettlement || Boolean(held);
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     ...(keptCheckpoint ? { keptCheckpoint } : {}),
     // Fork: interrupted setup can keep the prior writer without a checkpoint
