@@ -511,10 +511,27 @@ export const withEventMarkers = (text: string) => text.replaceAll(JSON.stringify
 /** Marks an arguments summary in which a value registered for the run is masked, whole or in pieces. */
 export const RUN_SECRET_MASKED = "run_secret";
 
+/** In JSON text: a field's name with its plain value, or a string alone. The last string of a cut text has no end. */
+const JSON_NAME_AND_VALUE_RE = /("(?:[^"\\]|\\.)*":)(?:-?\d[\d.eE+-]*|true|false)|("(?:[^"\\]|\\.)*":)?"(?:[^"\\]|\\.)*(?:"|$)/gs;
+/** The end of a string that was cut, with half of a character that the cut left. */
+const CUT_END_RE = /(?:\\ud[89ab][0-9a-f]{2})?\.\.\.\[truncated\]"?$/i;
+
+/** `text`, JSON text of a call's arguments, with a mask for each name and value that `stored`, another masked text of the
+ * same arguments, does not show. Masks inside a string of `text` stay, and the text around them is looked for. */
+function maskedWhereStoredIs(text: string, stored: string): string {
+  const mask = JSON.stringify(REDACTED_EVENT_VALUE);
+  const shows = (part: string) => part.replace(CUT_END_RE, "").split(REDACTED_EVENT_VALUE).every((piece) => stored.includes(piece));
+  return text.replace(JSON_NAME_AND_VALUE_RE, (token: string, nameOfPlain: string | undefined, nameOfString: string | undefined) => {
+    if (shows(token)) return token;
+    const field = nameOfPlain ?? nameOfString;
+    return field ? `${shows(field) ? field : `${mask}:`}${mask}` : mask;
+  });
+}
+
 /** An event's arguments summary as it is read. An event stored before events took their invocation's text can show more of
  * the arguments than the invocation does: it is read with the invocation's text, masked as an event's text is, and the
- * row is not rewritten. Deleted content stays deleted. A row with the run's values masked, or with a mask where the
- * invocation has none (a value used as a field's name), is read as stored. */
+ * row is not rewritten. What the event masks stays masked, and its text past the invocation's cuts is not shown. Deleted
+ * content stays deleted. A row with the run's values masked holds the invocation's text already. */
 export function readableEventArguments<T extends ToolRedactedValueSummary | null>(
   stored: T,
   invocation: ToolRedactedValueSummary | null | undefined,
@@ -525,9 +542,10 @@ export function readableEventArguments<T extends ToolRedactedValueSummary | null
     const parsed: unknown = JSON.parse(text);
     if (isPlainObject(parsed)) text = stableSerialize(redactEventPayload(parsed));
   } catch { /* A text cut at its end is masked as text only. */ }
-  const summary = withEventMarkers(redactSensitiveText(text));
-  if (stored.summary.includes(REDACTED_EVENT_VALUE) && !summary.includes(REDACTED_EVENT_VALUE)) return stored;
-  return { ...stored, summary,
+  text = withEventMarkers(redactSensitiveText(text));
+  // Its flags cover the whole text, so they also tell of a mask past the end of what was stored.
+  const masksSomething = Boolean(stored.redactedFields?.length) || stored.summary.includes(REDACTED_EVENT_VALUE);
+  return { ...stored, summary: masksSomething ? maskedWhereStoredIs(text, stored.summary) : text,
     redactedFields: [...new Set([...(stored.redactedFields ?? []), ...(invocation.redactedFields ?? [])])] };
 }
 

@@ -506,6 +506,62 @@ describe.skipIf(!support.supported)("the tool gateway's audit of refused and fai
     }
   });
 
+  // An older event can mask what its invocation leaves out or shows: a value past a cut, in a 51st entry or as a field's
+  // name. The mask is kept, and the rest of the older text does not come back with it.
+  it("an older event keeps its masks when it is read, and shows no more than its invocation beside them", async () => {
+    const f = await fixtureWithRegisteredValue();
+    const MASK = "***REDACTED***";
+    const start = "A long note. ".repeat(45);
+    const items = Array.from({ length: 50 }, (_, index) => `entry ${index + 1}`);
+    const cases: Record<string, { parameters: Record<string, unknown>; invocation: unknown; event?: string; readable: unknown }> = {
+      "a value past the cuts": {
+        parameters: { body: `${start}then ${REGISTERED} and the last words`, items: [...items, `entry 51 ${REGISTERED}`], noteId: "n-1" },
+        invocation: { body: `${start.slice(0, 500)}...[truncated]`, items, noteId: "n-1" },
+        readable: { body: `${start.slice(0, 500)}...[truncated]`, items, noteId: "n-1" },
+      },
+      "a value as a field's name": {
+        parameters: { [REGISTERED]: "a name", noteId: "n-2" },
+        invocation: { [REGISTERED]: "a name", noteId: "n-2" },
+        readable: { [MASK]: MASK, noteId: "n-2" },
+      },
+      // The invocation's text ends at 4,000 characters too, so it is not whole JSON; the event masked a number by its name.
+      "a number the event masked by its name": {
+        parameters: { noteId: "n-4", passwd: 471147114711, zone: "x" },
+        invocation: '{"noteId":"n-4","passwd":471147114711,"zone":"x...[truncated]',
+        event: `{"noteId":"n-4","passwd":"${MASK}","zone":"x"}`,
+        readable: `{"noteId":"n-4","passwd":"${MASK}","zone":"x...[truncated]`,
+      },
+      // The older event's own text ends at 4,000 characters, before the name it masked.
+      "a value past the end of the event's text": {
+        parameters: { body: "A long note. ".repeat(400), [REGISTERED]: "a name", noteId: "n-3" },
+        invocation: { body: `${start.slice(0, 500)}...[truncated]`, [REGISTERED]: "a name", noteId: "n-3" },
+        readable: { body: `${start.slice(0, 500)}...[truncated]`, [MASK]: MASK },
+      },
+    };
+    const text = (value: unknown) => typeof value === "string" ? value : JSON.stringify(value);
+    for (const [name, { parameters, invocation, event: eventText, readable }] of Object.entries(cases)) {
+      const called = await f.call("note_read", parameters);
+      expect(called.status, JSON.stringify(called.body)).toBe(200);
+      const invocationId = called.body.invocationId as string;
+      const itsInvocation = and(eq(toolInvocations.companyId, f.companyId), eq(toolInvocations.id, invocationId));
+      const itsEvent = and(eq(toolCallEvents.companyId, f.companyId), eq(toolCallEvents.invocationId, invocationId), eq(toolCallEvents.eventType, "call_completed"));
+      const [event] = await db.select().from(toolCallEvents).where(itsEvent);
+      // Both rows as the build before this fix stored them: the event masks whole values in one text of all arguments.
+      const whole = eventText ?? JSON.stringify(parameters).replaceAll(REGISTERED, MASK);
+      const before = { ...event!.requestSummary!, summary: whole.length > 4000 ? `${whole.slice(0, 3997)}...` : whole, redactedFields: ["sensitive_value"] };
+      await db.update(toolInvocations).set({ argumentsSummary: { ...event!.requestSummary!, summary: text(invocation), redactedFields: [] } }).where(itsInvocation);
+      await db.update(toolCallEvents).set({ requestSummary: before }).where(itsEvent);
+
+      const { shown } = await pagesOf(f, invocationId, "call_completed");
+      for (const [where, summary] of Object.entries(shown)) {
+        expect.soft(typeof readable === "string" ? summary.summary : JSON.parse(summary.summary), `${name}, in ${where}`).toEqual(readable);
+        expect.soft(summary, `${name}, in ${where}`).toMatchObject({ sha256: before.sha256, sizeBytes: before.sizeBytes });
+      }
+      const [after] = await db.select().from(toolCallEvents).where(itsEvent);
+      expect(after!.requestSummary).toEqual(before);
+    }
+  });
+
   // The other way round: a credential inside a link was masked in the event, and stood in the invocation of the same call.
   it("a call's invocation masks a credential in a link as the call's event does", async () => {
     const f = await fixture();
