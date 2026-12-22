@@ -3389,8 +3389,10 @@ export class DurablePrpControlPlane {
   #connectionProcessing = new Map<AuthorityConnection, Promise<void>>();
   #connectionLeaseFailure: DurablePrpConnectionLeaseFailure | null = null;
   /** Fork: each running callback with the run identity that admitted it. A warm Runner's next run replaces
-   * `#identity`; the Runner has then expired the earlier run's open calls, so they are not this run's debt. */
-  #pendingSemanticCalls = new Map<string, DurableRecoveryIdentity>();
+   * `#identity`; the Runner has then expired the earlier run's open calls, so they are not this run's debt.
+   * `dispatched` is true only once this controller handed the call to its tool handler: a reservation that still waits
+   * for its checkpoint, and a recovery that still looks up an earlier controller's receipt, stay false. */
+  #pendingSemanticCalls = new Map<string, { identity: DurableRecoveryIdentity; dispatched: boolean }>();
   /** Result command ids whose callback this instance dispatched live and has
    * not journaled a result for. A queued result removes its id, so only
    * in-flight and failed dispatches remain. */
@@ -4223,7 +4225,7 @@ export class DurablePrpControlPlane {
       if (typeof semantic.callId !== "string" || typeof semantic.operationId !== "string") continue;
       const commandId = semanticToolCommandId(identity.runId, semantic.callId);
       if (this.#pendingSemanticCalls.has(commandId) || this.#getCommand(commandId)) continue;
-      this.#pendingSemanticCalls.set(commandId, identity);
+      this.#pendingSemanticCalls.set(commandId, { identity, dispatched: false });
       try {
         // The result's digest is taken from the journal input before the callback runs. The callback gets
         // a copy, so it cannot edit the journal record the checkpoint holds, and an edit to its copy cannot
@@ -4368,14 +4370,15 @@ export class DurablePrpControlPlane {
   /** Fork: callbacks still running for the current run. */
   #runningSemanticCallCount(): number {
     let count = 0;
-    for (const owner of this.#pendingSemanticCalls.values()) if (owner === this.#identity) count += 1;
+    for (const { identity } of this.#pendingSemanticCalls.values()) if (identity === this.#identity) count += 1;
     return count;
   }
 
   /**
    * Fork: the current run's calls that nothing can use an answer to any more: this controller dispatched them, no
    * result is journaled, and the provider turn that issued them has closed. Empty while anything else is unsettled
-   * (an open turn's call, a result on its way to the Runner, a failed dispatch), which keeps its own wait.
+   * (an open turn's call, a result on its way to the Runner, a failed dispatch, the recovery of an earlier
+   * controller's call, whose receipt may still hold the real result), which keeps its own wait.
    */
   #unansweredClosedTurnCalls(): Array<{ commandId: string; event: PrpEvent; semantic: Record<string, unknown> & { callId: string; operationId: string } }> {
     if (this.#semanticResultPersistenceFailed || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return [];
@@ -4392,7 +4395,8 @@ export class DurablePrpControlPlane {
       if (lastTurnStart > lastTurnEnd || index > lastTurnEnd
         || typeof semantic?.callId !== "string" || typeof semantic.operationId !== "string") return [];
       const commandId = semanticToolCommandId(this.#identity.runId, semantic.callId);
-      if (this.#pendingSemanticCalls.get(commandId) !== this.#identity || this.#getCommand(commandId)) return [];
+      const pending = this.#pendingSemanticCalls.get(commandId);
+      if (pending?.identity !== this.#identity || !pending.dispatched || this.#getCommand(commandId)) return [];
       calls.push({ commandId, event, semantic: semantic as Record<string, unknown> & { callId: string; operationId: string } });
     }
     return calls;
@@ -4406,24 +4410,53 @@ export class DurablePrpControlPlane {
   /**
    * Fork: at close, journal each such call as unanswered, its outcome unknown. The Runner does the same when the next
    * run attaches (`expire_closed_turn_calls`); a close that retires the Runner never gets there. The callback is not
-   * stopped or repeated, and its late answer is dropped. Returns how many calls it settled.
+   * stopped or repeated, and its late answer is dropped. A write that fails takes the path of any other result that
+   * could not be saved: that call and the ones after it stay unsettled, and the close goes on to refuse the Runner.
+   * Returns how many calls it settled.
    */
   settleUnansweredClosedTurnCalls(): number {
     const calls = this.#unansweredClosedTurnCalls();
     const identity = this.#identity;
+    let settled = 0;
     for (const { commandId, event, semantic } of calls) {
       const outcome = unansweredToolCallbackOutcome();
-      this.queueCommand("semantic_tool.result", {
-        callId: semantic.callId, operationId: semantic.operationId,
-        sourceEventId: event.sourceEventId, sourceEventType: event.eventType,
-        correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
-          turnId: identity.turnId, itemId: event.itemId ?? identity.itemId },
-        inputDigest: canonicalDigest(semantic.input), result: outcome.result, isError: true,
-      }, commandId, true);
+      try {
+        this.queueCommand("semantic_tool.result", {
+          callId: semantic.callId, operationId: semantic.operationId,
+          sourceEventId: event.sourceEventId, sourceEventType: event.eventType,
+          correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
+            turnId: identity.turnId, itemId: event.itemId ?? identity.itemId },
+          inputDigest: canonicalDigest(semantic.input), result: outcome.result, isError: true,
+        }, commandId, true);
+      } catch (error) {
+        this.#recordSemanticResultFailure(semantic, "persist_result", error);
+        break;
+      }
       this.#settledUnansweredCalls.add(commandId);
       this.#pendingSemanticCalls.delete(commandId);
+      settled += 1;
     }
-    return calls.length;
+    return settled;
+  }
+
+  /** Fork: one failure path for a live result and for a call settled at close. The call stays unsettled, so this
+   * controller never proves a reusable close again. */
+  #recordSemanticResultFailure(call: { callId: string; operationId: string }, stage: "persist_result" | "dispatch", error: unknown): void {
+    this.#semanticResultPersistenceFailed = true;
+    // Keep diagnostics bounded and content-free. Exception messages can
+    // contain tool bodies or credentials; retain only known error codes.
+    const storageCode = error && typeof error === "object" && "code" in error ? error.code : null;
+    const code = error instanceof CommandJournalLimitError ? error.code
+      : typeof storageCode === "string" && ["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EIO", "EROFS"].includes(storageCode)
+        ? storageCode : stage === "dispatch" ? "dispatcher_rejected" : "result_persistence_failed";
+    this.#semanticResultFailures.push({ callId: call.callId, operationId: call.operationId, stage, code });
+    this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
+    try {
+      if (stage === "persist_result" && error instanceof CommandJournalLimitError
+        && error.code === "command_journal_full") this.#onCommandJournalFull?.(error);
+    } finally {
+      this.disconnectActiveRunner();
+    }
   }
 
   /** A reusable close requires every admitted callback's exact durable result. */
@@ -4451,6 +4484,7 @@ export class DurablePrpControlPlane {
       persistenceFailed: this.#semanticResultPersistenceFailed,
       failures: this.#semanticResultFailures,
       callbacksRunning: this.#runningSemanticCallCount(),
+      earlierRunCallbacksRunning: this.#pendingSemanticCalls.size - this.#runningSemanticCallCount(),
       pending: pending.map((entry) => {
         const event = entry.envelope.payload as Record<string, unknown>;
         const payload = event.payload as Record<string, unknown>;
@@ -6779,7 +6813,7 @@ export class DurablePrpControlPlane {
     // Reserve the original callback before exposing its checkpoint wait to
     // recovery. A missing saved outcome must never suppress first dispatch.
     if (ownsLiveDispatch) {
-      this.#pendingSemanticCalls.set(liveCommandId!, identity);
+      this.#pendingSemanticCalls.set(liveCommandId!, { identity, dispatched: false });
       this.#liveDispatchedSemanticCalls.add(liveCommandId!);
     }
     let dispatched = false;
@@ -6796,23 +6830,8 @@ export class DurablePrpControlPlane {
       if (!this.#retainsSourceInputs() && ownsLiveDispatch && liveCall && liveCommandId && this.#onSemanticToolInput && !this.#getCommand(liveCommandId)) {
         const call = liveCall;
         const commandId = liveCommandId;
-        const recordFailure = (stage: "persist_result" | "dispatch", error: unknown) => {
-          this.#semanticResultPersistenceFailed = true;
-          // Keep diagnostics bounded and content-free. Exception messages can
-          // contain tool bodies or credentials; retain only known error codes.
-          const storageCode = error && typeof error === "object" && "code" in error ? error.code : null;
-          const code = error instanceof CommandJournalLimitError ? error.code
-            : typeof storageCode === "string" && ["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EIO", "EROFS"].includes(storageCode)
-              ? storageCode : stage === "dispatch" ? "dispatcher_rejected" : "result_persistence_failed";
-          this.#semanticResultFailures.push({ callId: call.callId, operationId: call.operationId, stage, code });
-          this.#semanticResultFailures = this.#semanticResultFailures.slice(-20);
-          try {
-            if (stage === "persist_result" && error instanceof CommandJournalLimitError
-              && error.code === "command_journal_full") this.#onCommandJournalFull?.(error);
-          } finally {
-            this.disconnectActiveRunner();
-          }
-        };
+        const recordFailure = (stage: "persist_result" | "dispatch", error: unknown) =>
+          this.#recordSemanticResultFailure(call, stage, error);
         // Fork: an answer or a failure that comes after its run was replaced, or after the close journaled this call
         // as unanswered, has no waiter. Queued, the answer would fail in the Runner and block every later close;
         // recorded, the failure would disconnect the Runner from the run that uses it now.
@@ -6841,6 +6860,8 @@ export class DurablePrpControlPlane {
         crashPoint("runner.semantic_tool.after_input_before_dispatch");
         const outcome = this.#onSemanticToolInput(call);
         dispatched = true;
+        const running = this.#pendingSemanticCalls.get(commandId);
+        if (running) running.dispatched = true;
         void outcome
           .then((outcome) =>
             queueResult(outcome.result, outcome.isError === true),
