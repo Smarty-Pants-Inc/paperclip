@@ -93,8 +93,8 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     title: "Stop stalled runs",
     description: "Stop an agent's turn that has made no progress for its time limit, and keep its conversation. When off, such a run is only reported, and a task that is already held stays held.",
     tier: "managed",
-    cloudDefault: true,
-    selfHostedDefault: true,
+    cloudDefault: false,
+    selfHostedDefault: false,
   },
   enableIsolatedWorkspacesByDefault: {
     title: "Isolated Workspaces By Default",

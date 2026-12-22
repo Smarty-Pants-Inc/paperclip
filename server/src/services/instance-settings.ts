@@ -263,7 +263,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableManagedSandboxOnly: parsed.data.enableManagedSandboxOnly ?? false,
       enableIsolatedWorkspaces: parsed.data.enableIsolatedWorkspaces ?? false,
       remoteWorkspaceStorageEnabled: parsed.data.remoteWorkspaceStorageEnabled ?? true,
-      enableStalledRunStop: parsed.data.enableStalledRunStop ?? true,
+      enableStalledRunStop: parsed.data.enableStalledRunStop ?? false,
       enableIsolatedWorkspacesByDefault: parsed.data.enableIsolatedWorkspacesByDefault ?? false,
       enableStreamlinedLeftNavigation: parsed.data.enableStreamlinedLeftNavigation ?? true,
       enableStreamlinedUi: parsed.data.enableStreamlinedUi ?? true,
@@ -337,11 +337,6 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     remoteWorkspaceStorageEnabled: !(
       raw !== null && typeof raw === "object" && !Array.isArray(raw)
       && "remoteWorkspaceStorageEnabled" in raw && raw.remoteWorkspaceStorageEnabled === false
-    ),
-    // Fork: nor the switch that keeps the watchdog from stopping runs.
-    enableStalledRunStop: !(
-      raw !== null && typeof raw === "object" && !Array.isArray(raw)
-      && "enableStalledRunStop" in raw && raw.enableStalledRunStop === false
     ),
   };
 }

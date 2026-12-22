@@ -47,7 +47,7 @@ describeEmbeddedPostgres("a stalled turn keeps its conversation (fork)", () => {
     try { await body(); } finally { for (const open of tasks.splice(0)) await open.close(); }
   }, timeoutMs);
 
-  async function task(options: { provider?: "pi_rpc" | "codex"; lifecycle?: "per_turn" | "warm"; firstRun?: false } = {}) {
+  async function task(options: { provider?: "pi_rpc" | "codex"; lifecycle?: "per_turn" | "warm"; firstRun?: false; switchedOn?: false } = {}) {
     const provider = options.provider ?? "pi_rpc", lifecycle = options.lifecycle ?? "per_turn";
     const { runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString), companyId = randomUUID();
@@ -225,6 +225,8 @@ child.on('exit', code => process.exit(code ?? 0));
       .then(response => response);
     const setting = (patch: Record<string, boolean>) => request(app).patch("/api/instance/settings/experimental").set("x-person", avery).send(patch)
       .then(response => response);
+    // The stop is off by default. The settings are the server's, and one test may not leave them to the next.
+    expect((await setting({ enableStalledRunStop: options.switchedOn !== false })).status).toBe(200);
     const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
       .orderBy(asc(heartbeatRuns.createdAt));
     async function drain() {
@@ -900,6 +902,25 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.delivered(steered.id)).toEqual([]);
     for (const { id } of (await t.runs()).slice(2))
       expect((await t.read(id)).resultJson?.queuedSteeringAcknowledgements ?? {}).not.toHaveProperty(steered.id);
+  });
+
+  scenario("a message that a person's Stop gave back and that they send again gets its run, with the switch off as well", async () => {
+    const t = await task({ switchedOn: false });
+    const run = await t.openTurn();
+    const steered = await t.comment(t.avery, "And May.");
+    await t.handBack([steered.id]);
+    expect((await t.stop(run, t.avery)).status).toBe(200);
+    await Promise.all(t.working);
+    expect((await t.read(run)).resultJson).toMatchObject({ personStop: { userId: t.avery, returned: [steered.id] } });
+    // The page puts its text back into the input box, and Send makes a new message of it.
+    await t.hold();
+    const again = await t.commentOnPage(t.avery, "And May.");
+    t.working.push(t.drain());
+    const next = await t.opened("the run of the message that was sent again has an open turn");
+    await expectSameConversation(t, next);
+    expect(await t.delivered(again.id)).toEqual([next]);
+    expect(await t.delivered(steered.id)).toEqual([]);
+    expect(await t.runs()).toHaveLength(3);
   });
 
   scenario("a restart after the next run was admitted and before it started: that one run goes on", async () => {
