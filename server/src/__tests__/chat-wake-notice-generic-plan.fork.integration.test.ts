@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentWakeupRequests,
@@ -193,12 +194,12 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     return `'${text.replace(/'/g, "''")}'`;
   };
 
-  /** EXPLAIN ANALYZE of the statement as a prepared statement under a forced generic plan. */
-  async function genericPlanChatActions(statement: Captured) {
+  /** EXPLAIN ANALYZE of the statement as a prepared statement, by default under a forced generic plan. */
+  async function genericPlanChatActions(statement: Captured, planCacheMode = "force_generic_plan") {
     const name = `wake_notice_${randomUUID().replace(/-/g, "_")}`;
     const args = statement.params.length ? `(${statement.params.map(literal).join(", ")})` : "";
     const [row] = await db.$client.begin(async (tx) => {
-      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`SET LOCAL plan_cache_mode = ${planCacheMode}`);
       await tx.unsafe(`PREPARE ${name} AS ${statement.sql}`);
       const plan = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE ${name}${args}`);
       await tx.unsafe(`DEALLOCATE ${name}`);
@@ -206,7 +207,11 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     });
     const scans: string[] = [];
     let blocks = 0;
+    let rows = 0;
+    const plan = (row!["QUERY PLAN"] as Array<{ Plan: PlanNode }>)[0]!.Plan;
+    const totalBlocks = Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0);
     const walk = (node: PlanNode) => {
+      rows += Number(node["Actual Rows"] ?? 0) * Number(node["Actual Loops"] ?? 1);
       const index = String(node["Index Name"] ?? "");
       if (node["Relation Name"] === "chat_actions" || index.startsWith("chat_actions_")) {
         scans.push(`${String(node["Node Type"] ?? "")}:${index}`);
@@ -214,8 +219,8 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
       }
       for (const child of (node.Plans as PlanNode[] | undefined) ?? []) walk(child);
     };
-    walk((row!["QUERY PLAN"] as Array<{ Plan: PlanNode }>)[0]!.Plan);
-    return { scans, blocks };
+    walk(plan);
+    return { scans, blocks, totalBlocks, rows };
   }
 
   // Soft, so one run reports every statement that misses its index.
@@ -276,4 +281,137 @@ describeEmbeddedPostgres("inbound wake-notice sweep under generic plans", () => 
     expectPartialIndexPlan(await genericPlanChatActions(issuePage!), "issue page");
     expectPartialIndexPlan(await genericPlanChatActions(authorization!), "publication authorization");
   }, 60_000);
+
+  const BUSY = { tasks: 200, conversations: 300, wakes: 400, endpointActions: 8_000 };
+  // Rows handed on by all steps of the plan, and pages read. With the wakes read once: about 0.1 million rows and
+  // 0.07 million pages. With them read again for each joined row: over 7 million rows and 5 million pages.
+  const BUSY_ROW_BOUND = 400_000;
+  const BUSY_BLOCK_BOUND = 300_000;
+  const CONVERSATION_INDEX = "chat_actions_wake_by_conversation_test_idx";
+
+  /**
+   * One agent and one endpoint with many tasks, conversations and actions. The wakes are a fixed, mixed-up set:
+   * waiting, cancelled, failed, skipped, folded into another wake, silently settled, with a removed comment, with a
+   * queue notice that is still visible or already followed up, an older session generation, and task ids that are
+   * in capitals, malformed or another task's.
+   */
+  async function seedBusyEndpoint() {
+    const { companyId, endpointId } = await seed();
+    const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, endpointId));
+    const [principal] = await db.select().from(chatExternalPrincipals).where(eq(chatExternalPrincipals.companyId, companyId));
+    const agentId = endpoint!.assignedAgentId;
+    const ids = [companyId, endpointId, agentId, principal!.id];
+    // Each kind of row has its own id prefix within the company, so rows can refer to each other by number.
+    const key = (kind: string, n: string) => `md5($1::uuid::text || '${kind}' || (${n})::text)::uuid`;
+    const wake = `(select g, conversation, 1 + (conversation - 1) % ${BUSY.tasks} as task, g * 37 % 100 as fate, g * 53 % 100 as extra
+      from (select g, 1 + g * 7919 % ${BUSY.conversations} as conversation from generate_series(1, ${BUSY.wakes}) g) w) w`;
+    const owner = `case when extra < 6 and g > 1 then ${key("wake", "g - 1")} else ${key("wake", "g")} end`;
+    await db.$client.begin(async (tx) => {
+      const run = (text: string) => tx.unsafe(
+        `with ids as (select $1::uuid, $2::uuid, $3::uuid, $4::uuid) ${text}`, ids);
+      await run(`insert into issues (id, company_id, title, status, assignee_agent_id)
+        select ${key("task", "g")}, $1::uuid, 'Busy ' || g,
+          (array['in_progress', 'todo', 'in_review', 'blocked', 'done', 'backlog', 'cancelled'])[1 + g % 7], $3::uuid
+        from generate_series(1, ${BUSY.tasks}) g`);
+      await run(`insert into chat_conversations (id, company_id, endpoint_id, external_conversation_id, external_label, issue_id, state, session_generation)
+        select ${key("conversation", "g")}, $1::uuid, $2::uuid, 'busy-' || g, 'busy', ${key("task", `1 + (g - 1) % ${BUSY.tasks}`)},
+          case when g % 17 = 0 then 'completed' when g % 5 = 0 then 'active' else 'waiting' end, 1 + (g % 50 = 0)::int
+        from generate_series(1, ${BUSY.conversations}) g`);
+      await run(`insert into chat_deliveries (id, company_id, endpoint_id, conversation_id, principal_id, provider_event_id, deduplication_key, event_kind, state, normalized_event)
+        select ${key("delivery", "g")}, $1::uuid, $2::uuid, ${key("conversation", "conversation")}, $4::uuid, 'busy-' || g, 'busy-' || g, 'message',
+          case when g % 97 = 0 then 'failed' else 'processed' end, '{}'::jsonb from ${wake}`);
+      await run(`insert into issue_comments (id, company_id, issue_id, author_type, author_user_id, body, deleted_at)
+        select ${key("comment", "g")}, $1::uuid, ${key("task", "task")}, 'user', 'user-1', 'hello', case when g % 9 = 0 then now() end from ${wake}`);
+      await run(`insert into chat_actions (id, company_id, endpoint_id, delivery_id, conversation_id, principal_id, kind, provider_action_id, status, created_at, payload)
+        select ${key("wake", "g")}, $1::uuid, $2::uuid, ${key("delivery", "g")}, ${key("conversation", "conversation")},
+          case when g % 89 = 0 then null else $4::uuid end, 'inbound_wakeup', 'busy-wake-' || g,
+          case when g % 83 = 0 then 'issued' when g % 41 = 0 then 'failed' else 'processed' end, now() - (g * interval '1 minute'),
+          jsonb_build_object('version', 1, 'agentId', $3::uuid, 'commentId', ${key("comment", "g")},
+            'issueId', case when g % 43 = 0 then upper(${key("task", "task")}::text) when g % 47 = 0 then 'not-a-uuid'
+              when g % 53 = 0 then replace(${key("task", "task")}::text, '-', '')
+              when g % 59 = 0 then ${key("task", `1 + task % ${BUSY.tasks}`)}::text else ${key("task", "task")}::text end,
+            'sessionGeneration', case when g % 61 = 0 then 9 else 1 + (conversation % 50 = 0)::int end,
+            'requestedByActorType', 'user', 'requestedByActorId', 'user-1') from ${wake}`);
+      await run(`insert into agent_wakeup_requests (id, company_id, agent_id, source, status, payload)
+        select ${key("wake", "g")}, $1::uuid, $3::uuid, 'on_demand',
+          case when fate < 50 then 'completed' when fate < 75 then 'deferred_issue_execution' when fate < 84 then 'cancelled'
+            when fate < 92 then 'failed' else 'skipped' end,
+          jsonb_build_object('issueId', ${key("task", "task")})
+            || case when extra < 6 and g > 1 then jsonb_build_object('coalescedIntoWakeupRequestId', ${key("wake", "g - 1")}) else '{}'::jsonb end
+            || case when extra > 96 then '{"silentSettlement": true}'::jsonb else '{}'::jsonb end from ${wake}`);
+      const queued = `wake:' || ${owner} || ':queued:' || $2::uuid || ':' || ${key("conversation", "conversation")}`;
+      await run(`insert into chat_publications (id, company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, state, provider_message_id, payload)
+        select ${key("notice", "g")}, $1::uuid, $2::uuid, ${key("conversation", "conversation")}, ${key("task", "task")}, ${key("comment", "g")},
+          '${queued}, 'published', 'notice-' || g, '{"text": "Queued"}'::jsonb from ${wake} where fate >= 50 and g % 3 <> 0 on conflict do nothing`);
+      await run(`insert into chat_message_links (company_id, endpoint_id, conversation_id, publication_id, provider_message_id, direction)
+        select p.company_id, p.endpoint_id, p.conversation_id, p.id, p.provider_message_id, 'outbound' from chat_publications p
+        where p.company_id = $1::uuid and p.provider_message_id like 'notice-%' and p.provider_message_id not like '%7'`);
+      await run(`insert into chat_publications (company_id, endpoint_id, conversation_id, issue_id, comment_id, idempotency_key, state, payload)
+        select p.company_id, p.endpoint_id, p.conversation_id, p.issue_id, p.comment_id, replace(p.idempotency_key, ':queued:', ':not_started:'), 'published', p.payload
+        from chat_publications p where p.company_id = $1::uuid and p.provider_message_id like 'notice-%4'`);
+      await run(`insert into chat_actions (company_id, endpoint_id, kind, provider_action_id, status, payload, result)
+        select $1::uuid, $2::uuid, case when g % 5 = 0 then 'github_review_check' else 'github_webhook_ingress' end, 'busy-noise-' || g, 'processed',
+          jsonb_build_object('body', repeat('x', 200)), '{"final": true}'::jsonb from generate_series(1, ${BUSY.endpointActions}) g`);
+    });
+    await db.$client.unsafe(
+      "analyze chat_actions, agent_wakeup_requests, issues, chat_conversations, chat_deliveries, chat_endpoints, chat_publications, chat_message_links, issue_comments",
+    );
+    return { companyId, endpointId };
+  }
+
+  function candidateNotices() {
+    const refused = new Error("refused");
+    return createInboundWakeNotices(db, {
+      authorizeInboundWakeup: (async () => { throw refused; }) as never,
+      enqueueFailedChatRetryPublications: async () => 0,
+      authorizeRetainedChatSourcePublication: async () => false,
+      isExternalActionAuthorizationChange: (error) => error === refused,
+      isShuttingDown: () => false,
+    });
+  }
+
+  it("reads the settled wakes of a busy endpoint once, whatever the plan, and finds the same notices", async () => {
+    const { companyId } = await seedBusyEndpoint();
+    const notices = candidateNotices();
+    const statements: Record<string, Captured> = {};
+    const capture = async (name: string, run: () => Promise<unknown>) => {
+      statements[name] = (await captureChatActionSelects(run)).find((statement) => statement.sql.includes("chat_notice_owner"))!;
+      expect(statements[name], name).toBeDefined();
+    };
+    await capture("every company", () => notices.loadInboundWakeNoticeScopes());
+    await capture("one company", () => notices.loadInboundWakeNoticeScopes({ companyId }));
+    await capture("a page", () => notices.enqueueInboundWakeupPublications(200));
+
+    // An index by conversation changes which joins look cheap. The work may not depend on it, nor on the kind of plan.
+    for (const index of [false, true]) {
+      if (index) {
+        await db.$client.unsafe(`create index ${CONVERSATION_INDEX} on chat_actions using btree (conversation_id)
+          where kind = 'inbound_wakeup' and status in ('processed', 'failed')`);
+        await db.$client.unsafe("analyze chat_actions");
+      }
+      for (const mode of ["force_generic_plan", "force_custom_plan"]) {
+        for (const [name, statement] of Object.entries(statements)) {
+          const result = await genericPlanChatActions(statement, mode);
+          const label = `${name}, ${mode}, index by conversation ${index}: ${result.scans.join(", ")}`;
+          expect.soft(result.rows, `rows: ${label}`).toBeLessThan(BUSY_ROW_BOUND);
+          expect.soft(result.totalBlocks, `blocks: ${label}`).toBeLessThan(BUSY_BLOCK_BOUND);
+        }
+      }
+    }
+
+    // Reading the wakes first is only an order of work: the same statement on the table itself returns the same rows.
+    for (const [name, statement] of Object.entries(statements)) {
+      const direct = statement.sql.replace(/\(\s*with settled_wakes as materialized [\s\S]*? from settled_wakes\) "chat_actions"/, '"chat_actions"');
+      expect.soft(direct, name).not.toContain("settled_wakes");
+      const rows = async (text: string) => db.$client.begin(async (tx) => {
+        await tx.unsafe("set local enable_nestloop = off");
+        // The narrower inner read repeats the company, so its parameters are written out.
+        const written = text.replace(/\$(\d+)/g, (_match, position) => literal(statement.params[Number(position) - 1]));
+        return (await tx.unsafe(written)).map((row) => JSON.stringify(row)).sort();
+      });
+      const found = await rows(statement.sql);
+      expect(found.length, name).toBeGreaterThan(20);
+      expect(found, name).toEqual(await rows(direct));
+    }
+  }, 120_000);
 });
