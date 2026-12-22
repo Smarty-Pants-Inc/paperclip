@@ -1733,7 +1733,12 @@ function giveUpWarmOwner(entry: WarmNativeSession, over: () => void): void {
   const { companyId, environmentId, providerLeaseId, runId, normalizedSessionId, sandboxLeaseDb } = entry;
   const owner: GivenUpWarmOwner = { companyId, environmentId, providerLeaseId, runId, normalizedSessionId, sandboxLeaseDb };
   keepByConversation(givenUpWarmOwners, owner, owner);
-  nativeSessionDiagnostics(entry.session)?.whenSessionOver(() => { rememberProvenWarmOwnerClose(owner); over(); });
+  nativeSessionDiagnostics(entry.session)?.whenSessionOver(() => {
+    // The word can come late. Once a later session of this conversation was opened here, it says nothing about that one.
+    if (!sandboxLeaseDb || givenUpWarmOwners.get(databaseWorkScopeKey(sandboxLeaseDb))?.get(warmConversationKey(owner)) !== owner) return;
+    rememberProvenWarmOwnerClose(owner);
+    over();
+  });
 }
 
 /** Fork: answers a waiting run that names a session this process has already closed: the wait ends at its next re-check,
