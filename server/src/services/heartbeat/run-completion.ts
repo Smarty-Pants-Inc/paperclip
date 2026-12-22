@@ -830,6 +830,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           sessionDisplayId: nextSessionState.displayId,
           lastRunId: finalizedRun.id,
           lastError: runErrorMessage,
+          // Fork: the cut can only advance the chat pointer it actually resumed.
+          ...(finalizedRun.status === "cancelled" && finalizedRun.contextSnapshot?.conversationMode === true && taskSessionForRun
+            ? { expectedSession: { id: taskSessionForRun.id, lastRunId: taskSessionForRun.lastRunId } } : {}),
         });
       }
     }
