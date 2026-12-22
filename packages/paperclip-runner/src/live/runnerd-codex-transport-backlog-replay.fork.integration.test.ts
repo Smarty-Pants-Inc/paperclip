@@ -1,5 +1,5 @@
-// A Runner that reattaches after a long absence sends every event it committed meanwhile. The transport hands them to the
-// driver in slices that wait for the driver to read, so the notification queue's bound never ends the session.
+// A Runner that reattaches after a long absence sends every event it committed meanwhile. The transport takes them as fast as
+// the driver reads and the transcript keeps them, so the notification queue's bound never ends the session.
 import { describe, expect, it, vi } from "vitest";
 import { makeDriver } from "../drivers/codex/codex-app-server-driver.test-support.js";
 import { backlog, identity, output, range, readThrough, session, type Bundle } from "../../test/support/runner-backlog-session.js";
@@ -180,7 +180,9 @@ describe("a reattach with a committed backlog", () => {
     const driver = makeDriver([], { transportFactory: () => second.transport });
     const recovery = await driver.recoverSession({ runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, driverSessionId: runner.threadId,
       providerSessionId: runner.providerSessionId, activeTurnId: turnId, lastSourceSequence: 0, workingDirectory: root } as never);
-    expect(recovery).toMatchObject({ recovered: true });
+    if (!recovery.recovered || recovery.session === undefined) throw new Error(recovery.reason);
+    // The transcript's writer: the Runner may forget what it has taken.
+    for await (const event of recovery.session.events()) if (event.eventType === "turn.completed") break;
     await vi.waitFor(() => expect(runner.ackedSourceSeq).toBe(last), { timeout: 10_000 });
     expect(second.evidence().diagnostics.filter(message => /bound exceeded|too many events|window advanced/.test(message))).toEqual([]);
   }, 60_000);

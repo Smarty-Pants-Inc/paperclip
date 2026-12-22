@@ -113,6 +113,8 @@ class CommandJournalLimitError extends Error {
 // polling turn regains the event loop. Match the transport's explicit deferred
 // event bound so a valid burst is not compacted before it can be observed.
 const maxCommittedEventWindow = 4_096;
+/** Fork: how many Runner events the journal holds before it gives one up for the next. */
+export const COMMITTED_EVENT_WINDOW = maxCommittedEventWindow;
 const EVENT_DELIVERY_STALL_FAILURES = 20;
 const EVENT_DELIVERY_STALL_MS = 45_000;
 const maxStateBytes = 256 * 1024 * 1024;
@@ -406,11 +408,13 @@ export interface DurablePrpControlPlaneOptions {
   /** Persist the canonical event before the runner receives its cumulative ACK. */
   onCommittedEvent?: (event: PrpEvent) => Promise<void>;
   /**
-   * Fork: asked before the full event window gives up its event at `sourceSeq` for the next one. While the reader still needs
-   * it, return a promise that settles when it is worth asking again: the next event is neither committed nor acknowledged
-   * until then, so the Runner keeps it. Null gives the event up.
+   * Fork: asked before the full event window gives up its event at `sourceSeq` for the next one. While that event is still
+   * needed, return a promise that settles when it is worth asking again: the next event is neither committed nor acknowledged
+   * until then, so the Runner keeps it. The results of commands pass a held event. Null gives the event up.
    */
   holdEventEviction?: (sourceSeq: number) => Promise<void> | null;
+  /** Fork: called right before the journal of one run is replaced by the next run's: the last look at its events. */
+  beforeRunRotation?: () => void;
   /**
    * Resolve a saved input that has no durable result. Return null to keep it
    * pending. `admission` says whether this controller instance dispatched the
@@ -3424,8 +3428,13 @@ class AuthorityConnection {
   readonly deliveredAtAttach = new Set<string>();
   queuedInboundFrames = 0;
   unacknowledgedEvents = 0;
-  /** Fork: it closed while an event waited for the reader. That event and every later one stay with the Runner. */
+  /** Fork: it closed while an event was held (holdEventEviction). That event and every later one stay with the Runner. */
   eventsLeftWithRunner = false;
+  /** Fork: an event is held, and every frame that arrived behind it waits as well. */
+  eventHeld = false;
+  /** Fork: events and command results that have arrived and wait for their turn, in order. */
+  readonly arrivedEvents = new Set<Record<string, unknown>>();
+  readonly arrivedResults = new Set<Record<string, unknown>>();
   activationReceipt: DurableWarmRunTransition | null = null;
   readonly wire: PrpWireConnection;
   readonly whenAuthenticated: Promise<void>;
@@ -3530,6 +3539,7 @@ export class DurablePrpControlPlane {
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
   readonly #holdEventEviction?: DurablePrpControlPlaneOptions["holdEventEviction"];
+  readonly #beforeRunRotation?: DurablePrpControlPlaneOptions["beforeRunRotation"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
   #beforeAuthenticatedConnection?: DurablePrpControlPlaneOptions["beforeAuthenticatedConnection"];
   #onCommandJournalFull?: DurablePrpControlPlaneOptions["onCommandJournalFull"];
@@ -3612,6 +3622,7 @@ export class DurablePrpControlPlane {
     this.#onSemanticToolInput = options.onSemanticToolInput;
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#holdEventEviction = options.holdEventEviction;
+    this.#beforeRunRotation = options.beforeRunRotation;
     this.#recoverSemanticToolInput = options.recoverSemanticToolInput;
     this.#beforeAuthenticatedConnection = options.beforeAuthenticatedConnection;
     this.#onCommandJournalFull = options.onCommandJournalFull;
@@ -4621,6 +4632,7 @@ export class DurablePrpControlPlane {
       this.#semanticInputSourceRunId ??= this.#identity.runId;
     }
     this.disconnectActiveRunner();
+    this.#beforeRunRotation?.();
     const leases = Object.fromEntries(
       Object.entries(this.#store.state.leases).map(([key, lease]) => [
         key,
@@ -4653,9 +4665,23 @@ export class DurablePrpControlPlane {
     return queued === undefined ? null : Math.max(queued.queuedAt, this.#inboundFrameSettledAt);
   }
 
-  /** Fork: a command result that keeps its place in the Runner's order has arrived and waits behind that Runner's events. */
-  commandResultWaitsBehindEvents(): boolean {
-    return this.#queuedCommandResults.size > 0;
+  /**
+   * Fork: the connected Runner's events of these types that have arrived and are not committed yet, in order. They wait behind
+   * a held event: this controller knows them, the Runner still keeps them.
+   */
+  arrivedEvents(eventTypes: ReadonlySet<string>): Pick<DurableRecoveryCommittedEvent, "sourceSeq" | "sourceEventId" | "eventType" | "priority" | "envelope">[] {
+    const connection = this.#eventOwner;
+    if (connection === null || connection.isClosed) return [];
+    const arrived: ReturnType<DurablePrpControlPlane["arrivedEvents"]> = [];
+    for (const envelope of connection.arrivedEvents) {
+      const payload = envelope.payload;
+      if (!isRecord(payload) || !eventTypes.has(String(payload.eventType)) || envelope.runId !== this.#identity.runId) continue;
+      const validated = validatePrpEvent(payload);
+      if (!validated.ok || validated.event.sourceSeq <= this.#store.state.ackedSourceSeq) continue;
+      const { sourceSeq, sourceEventId, eventType, priority } = validated.event;
+      arrived.push({ sourceSeq, sourceEventId, eventType, priority, envelope });
+    }
+    return arrived;
   }
 
   committedEventProgressAt(): number | null {
@@ -5245,6 +5271,11 @@ export class DurablePrpControlPlane {
           }
           this.#noteCommandFrame(decrypted);
           if (decrypted.kind === "command_result" && this.#answerOnArrival(connection, decrypted)) return;
+          // Fork: what waits behind a held event stays in sight.
+          if (decrypted.kind === "command_result") {
+            if (this.#answerPastHeldEvent(connection, decrypted)) return;
+            connection.arrivedResults.add(decrypted);
+          } else if (decrypted.kind === "event") connection.arrivedEvents.add(decrypted);
           frame = { decrypted };
         } else {
           undecryptedFrames += 1;
@@ -5261,7 +5292,7 @@ export class DurablePrpControlPlane {
         processing = processing
           .then(() => "raw" in frame
             ? this.#handleJson(connection, frame.raw).finally(() => { undecryptedFrames -= 1; })
-            : this.#handleDecryptedFrame(connection, frame.decrypted))
+            : this.#handleArrivedFrame(connection, frame.decrypted))
           .then(() => connection.queuedInboundFrames === 1 ? this.#acknowledgeDeferredEvents(connection) : undefined)
           .catch(() => connection.close())
           .finally(() => {
@@ -5352,6 +5383,30 @@ export class DurablePrpControlPlane {
     if (envelope.kind === "lease_renew") this.#renewLease(connection, envelope);
   }
 
+  /** Fork: a frame that was decrypted on arrival has its turn, unless it was a result answered past a held event. */
+  async #handleArrivedFrame(connection: AuthorityConnection, envelope: Record<string, unknown>): Promise<void> {
+    if (envelope.kind === "command_result" && !connection.arrivedResults.delete(envelope)) return;
+    try {
+      await this.#handleDecryptedFrame(connection, envelope);
+    } finally {
+      connection.arrivedEvents.delete(envelope);
+    }
+  }
+
+  /**
+   * Fork: while an event is held, a command's result does not wait with it: the one who sent the command may be the one the
+   * event waits for. The events ahead of the result stay unacknowledged. Only the result that moves the Runner to its next run
+   * keeps its place: it says that the Runner's outbox is acknowledged.
+   */
+  #answerPastHeldEvent(connection: AuthorityConnection, envelope: Record<string, unknown>): boolean {
+    if (!connection.eventHeld || connection.replayOnly || this.#store.state.warmTransition !== undefined) return false;
+    const commandId = isRecord(envelope.payload) ? envelope.payload.commandId : undefined;
+    const command = this.#store.state.commands.find(candidate => candidate.commandId === commandId);
+    if (command === undefined || (command.type === "run.attach" && command.payload.paperclipNextAuthority !== undefined)) return false;
+    this.#answerNow(connection, envelope);
+    return true;
+  }
+
   #answerOnArrival(
     connection: AuthorityConnection,
     envelope: Record<string, unknown>,
@@ -5364,17 +5419,24 @@ export class DurablePrpControlPlane {
       this.#store.state.warmTransition !== undefined ||
       !answersAheadOfEvents(this.#store.state.commands.find(command => command.commandId === commandId), result)
     ) return false;
+    this.#answerNow(connection, envelope);
+    return true;
+  }
+
+  // Fork: the end of #answerOnArrival, shared with #answerPastHeldEvent.
+  #answerNow(connection: AuthorityConnection, envelope: Record<string, unknown>): void {
+    let deferredCheckpoint = false;
     try {
       this.#store.assertWritable();
       if (!this.#admitEnvelopeVersion(connection, envelope) || !this.#admitAuthenticatedFrame(connection)
-        || connection.lease === null) return true;
-      this.#commandResult(connection, envelope);
+        || connection.lease === null) return;
+      ({ deferredCheckpoint } = this.#commandResult(connection, envelope));
     } catch {
       connection.close();
-      return true;
+      return;
     }
-    void this.flushCheckpoint().catch(() => connection.close());
-    return true;
+    if (deferredCheckpoint) this.#readableStateChanged();
+    else void this.flushCheckpoint().catch(() => connection.close());
   }
 
   #admitEnvelopeVersion(
@@ -6063,6 +6125,7 @@ export class DurablePrpControlPlane {
         return;
       }
       if (transition.phase === "prepared") {
+        this.#beforeRunRotation?.();
         const candidate = initialCoreState(transition.receipt.newIdentity);
         candidate.bootstrapHistory = this.#store.state.bootstrapHistory
           ? { ...structuredClone(this.#store.state.bootstrapHistory), adopted: true } : undefined;
@@ -6715,7 +6778,7 @@ export class DurablePrpControlPlane {
     // Keep every unpaired semantic input as a durable close/restart fence.
     // Decide capacity before the business callback: exhaustion cannot commit
     // a new external effect whose local evidence would then be discarded.
-    // Fork: a loop, because a reader that has not taken the event yet makes the next one wait (holdEventEviction).
+    // Fork: a loop, because the next event waits for as long as the oldest one is still needed (holdEventEviction).
     for (;;) {
       const eventToEvict =
         existing === undefined &&
@@ -6729,7 +6792,12 @@ export class DurablePrpControlPlane {
       const held = eventToEvict === null ? null
         : this.#holdEventEviction?.(this.#store.state.committedEvents[eventToEvict]!.sourceSeq) ?? null;
       if (held === null) break;
+      connection.eventHeld = true;
+      for (const result of connection.arrivedResults) {
+        if (this.#answerPastHeldEvent(connection, result)) connection.arrivedResults.delete(result);
+      }
       await Promise.race([held, connection.whenClosed]);
+      connection.eventHeld = false;
       if (connection.isClosed) {
         connection.eventsLeftWithRunner = true;
         return;

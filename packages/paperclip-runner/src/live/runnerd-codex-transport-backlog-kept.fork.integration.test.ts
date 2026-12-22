@@ -5,7 +5,7 @@ import type { PrpEvent } from "../protocol/replay-contract.js";
 import { runnerDeliveryOf } from "../drivers/codex/app-server-transport.js";
 import { makeDriver } from "../drivers/codex/codex-app-server-driver.test-support.js";
 import type { SyntheticEvent } from "../../test/support/synthetic-runner-peer.js";
-import { identity, range, readThrough, session, type Bundle, type Notifications } from "../../test/support/runner-backlog-session.js";
+import { backlog, identity, range, readThrough, session, type Bundle, type Notifications } from "../../test/support/runner-backlog-session.js";
 
 /** Finished items: every one is in the journal's checkpoint and becomes one event of the run's transcript. */
 const items = (count: number, bytes = 40): SyntheticEvent[] => Array.from({ length: count }, (_, index) => ({ eventType: "item.completed",
@@ -37,7 +37,7 @@ async function recover(second: Bundle, input: { root: string; turnId: string; ru
   const driver = makeDriver([], { transportFactory: () => second.transport });
   const recovery = await driver.recoverSession({ runId: identity.runId, normalizedSessionId: identity.normalizedSessionId, driverSessionId: input.runner.threadId,
     providerSessionId: input.runner.providerSessionId, activeTurnId: input.turnId, lastSourceSequence: 0, workingDirectory: input.root } as never);
-  if (!recovery.recovered) throw new Error(`not recovered: ${recovery.reason}`);
+  if (!recovery.recovered || recovery.session === undefined) throw new Error(`not recovered: ${recovery.reason}`);
   return recovery.session;
 }
 
@@ -132,6 +132,23 @@ describe("the next turn starts before the driver has read the last one's backlog
     expect(seen.map(event => event.sourceSeq)).toEqual(range(acked, last + 1));
     expect(seen.filter(event => event.turnId !== turnId).map(event => event.sourceSeq)).toEqual([last + 1]);
   }, 40_000);
+
+  it("starts no turn while the Runner still keeps a part of the last one's backlog, and then under the right turns", async () => {
+    const { runner, second, turnId, acked, last, notifications } = await absence(items(9_000), true, { turnStartTimeoutMs: 1_500 });
+    // The end of the turn is behind more than the journal holds: the driver is told that the turn is still running.
+    const read = await second.transport.request("thread/read", {}) as { thread: { turns: unknown[] } };
+    expect(read.thread.turns).toEqual([{ id: turnId, status: "inProgress" }]);
+    const start = () => second.transport.request("turn/start", { input: [{ type: "text", text: "Go on." }] }) as Promise<{ turn: { id: string } }>;
+    await expect(start()).rejects.toThrow("native_turn_start_backlog_unread");
+    // Only the turn before: the Runner was not asked for another.
+    expect(runner.executed.filter(type => type === "turn.start")).toHaveLength(1);
+    expect(runner.ackedSourceSeq).toBeLessThan(last);
+    const starting = start();
+    const seen = await readTurns(notifications, last + 1);
+    await starting;
+    expect(seen.map(event => event.sourceSeq)).toEqual(range(acked, last + 1));
+    expect(seen.filter(event => event.turnId !== turnId).map(event => event.sourceSeq)).toEqual([last + 1]);
+  }, 40_000);
 });
 
 describe("a turn that ended while no controller was attached", () => {
@@ -160,6 +177,8 @@ describe("a second controller is lost during the replay", () => {
     const before = await readThrough(notifications, reached);
     await second.transport.request(method, method === "turn/steer" ? { input: [{ type: "text", text: "One more thing." }] } : {});
     await cursorAtRest(runner);
+    // It was answered; what nobody has read stays with the Runner.
+    expect(runner.ackedSourceSeq).toBeLessThan(reached + 4_096);
     await second.detachControllerForRestart();
     await restore();
     // One more event ends the read whether or not those before it are all there.
@@ -191,5 +210,25 @@ describe("a second controller is lost during the replay", () => {
     const after = await readThrough(third.transport.notifications()[Symbol.asyncIterator](), runner.lastSourceSeq);
     expect(gaps([frontier.sourceSeq, ...after.slice(1)])).toEqual([]);
     expect(after).toEqual(range(frontier.sourceSeq, runner.lastSourceSeq));
+  }, 60_000);
+
+  it.each([1_500, 9_000])("leaves the next one every item of %i events when the transcript's last event was a streamed one", async (count) => {
+    // A streamed event is in no checkpoint, so the journal that the next controller restores does not hold the transcript's last.
+    const { runner, second, acked, notifications, attach, applied, restore } = await absence(backlog(count), false);
+    await second.transport.request("thread/read", {});
+    const streamed = acked + 1 + 7 + 8 * 100;
+    const before = await readThrough(notifications, streamed);
+    await cursorAtRest(runner);
+    await second.detachControllerForRestart();
+    await restore();
+    runner.emit(...items(1));
+    const third = attach(applied(streamed));
+    await third.transport.request("thread/read", {});
+    const after = await readThrough(third.transport.notifications()[Symbol.asyncIterator](), runner.lastSourceSeq);
+    const seen = new Set([...before, ...after]);
+    const isStreamed = (sourceSeq: number) => (sourceSeq - acked - 1) % 8 === 7;
+    expect(range(acked, runner.lastSourceSeq).filter(sourceSeq => !seen.has(sourceSeq) && !isStreamed(sourceSeq))).toEqual([]);
+    expect(after).toEqual([...after].sort((a, b) => a - b));
+    expect(after[0]).toBe(streamed + 1);
   }, 60_000);
 });
