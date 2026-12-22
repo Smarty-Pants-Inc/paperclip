@@ -151,3 +151,89 @@ it.each([0, 1_000])("denies what was asked while idle, although the next run sta
     await rm(directory, { recursive: true, force: true });
   }
 }, 45_000);
+
+/** A warm session between two runs, on a box whose bridge commands can be made slow or left hanging. */
+async function idleSession() {
+  const directory = await mkdtemp(join(tmpdir(), "paperclip-fork-github-bridge-boundary-"));
+  const scope = { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID() };
+  const hostRuns: string[] = [];
+  const box = { slowMs: 0, hang: (_script: string) => false };
+  let free = () => {};
+  const freed = new Promise<void>((resolve) => { free = resolve; });
+  const execute: CommandManagedRuntimeRunner["execute"] = async (command) => {
+    const startedAt = new Date().toISOString();
+    if (box.hang(command.args?.[1] ?? "")) await freed;
+    else if (box.slowMs) await new Promise((resolve) => setTimeout(resolve, box.slowMs));
+    const child = promisify(execFile)(command.command, command.args ?? [], {
+      cwd: command.cwd ?? directory, env: { ...process.env, ...command.env }, timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    child.child.stdin?.on("error", () => undefined);
+    child.child.stdin?.end(command.stdin ?? "");
+    return { ...await child, startedAt, exitCode: 0, signal: null, timedOut: false, pid: null };
+  };
+  await promisify(execFile)("/usr/bin/git", ["init", "-q", directory]);
+  const broker = await createNativeGitHubAccess({
+    scope, cwd: directory, env: { PATH: process.env.PATH },
+    target: { kind: "remote", transport: "sandbox", providerKey: "fake-boat", remoteCwd: directory, runner: { execute }, streamRunLogs: false },
+    resolveCredentials: async ({ runId }) => { hostRuns.push(runId); return { status: "unavailable", runId }; },
+  });
+  const queue = join(broker.env.PAPERCLIP_GITHUB_LAUNCHER_DIR, "paperclip-bridge", "queue"), marker = join(queue, "inactive");
+  const request = async () => {
+    const response = await fetch(`${broker.env.PAPERCLIP_GITHUB_BROKER_URL}/runtime-tools/github/credentials`, { method: "POST", body: "{}",
+      headers: { authorization: `Bearer ${broker.env.PAPERCLIP_GITHUB_BRIDGE_TOKEN}`, "content-type": "application/json" } });
+    return [response.status, await response.json()];
+  };
+  const queued = async () => (await readdir(join(queue, "requests"))).filter((name) => name.endsWith(".json")).length;
+  return { broker, scope, box, hostRuns, marker, request, queued,
+    end: async () => { free(); await broker.stop(); await rm(directory, { recursive: true, force: true }); } };
+}
+
+// The turn of the next run waits for `runBoundary()`: only then can its first command ask.
+it.each([0, 50, 3_000])("answers the first request of the next run, on a box whose commands take %i ms", async (slowMs) => {
+  const f = await idleSession(), runB = randomUUID();
+  try {
+    f.broker.activate({ ...f.scope, runId: randomUUID() })();
+    await vi.waitFor(() => expect(existsSync(f.marker)).toBe(true));
+    const old = f.request();
+    await vi.waitFor(async () => expect(await f.queued()).toBe(1));
+    f.box.slowMs = slowMs;
+    const release = f.broker.activate({ ...f.scope, runId: runB });
+    await f.broker.runBoundary?.();
+    const first = f.request();
+    expect(await first).toEqual([200, { status: "unavailable", runId: runB }]);
+    expect(await old, "what stood in the queue before").toEqual([403, { error: "No active GitHub run" }]);
+    expect(f.hostRuns).toEqual([runB]);
+    f.box.slowMs = 0;
+    release();
+  } finally { await f.end(); }
+}, 45_000);
+
+it("a box that answers nothing holds the next run's turn for some seconds only", async () => {
+  const f = await idleSession();
+  try {
+    expect(await Promise.race([Promise.resolve(f.broker.runBoundary?.()).then(() => "at once"), new Promise((resolve) => setTimeout(resolve, 500, "waits"))]),
+      "nothing to wait for while the bridge polls").toBe("at once");
+    f.broker.activate({ ...f.scope, runId: randomUUID() })();
+    await vi.waitFor(() => expect(existsSync(f.marker)).toBe(true));
+    f.box.hang = () => true;
+    const release = f.broker.activate({ ...f.scope, runId: randomUUID() }), since = performance.now();
+    await f.broker.runBoundary!();
+    expect(performance.now() - since).toBeGreaterThan(1_000);
+    expect(performance.now() - since).toBeLessThan(10_000);
+    release();
+  } finally { await f.end(); }
+}, 45_000);
+
+it("the end of a session does not wait for a marker that the box never finishes writing", async () => {
+  const f = await idleSession();
+  try {
+    let writing = false;
+    const release = f.broker.activate({ ...f.scope, runId: randomUUID() });
+    f.box.hang = (script) => script.includes(`response_path='${f.marker}'`) && (writing = true);
+    release();
+    await vi.waitFor(() => expect(writing).toBe(true));
+    const since = performance.now();
+    await f.broker.stop();
+    expect(performance.now() - since).toBeLessThan(6_000);
+  } finally { await f.end(); }
+}, 45_000);
