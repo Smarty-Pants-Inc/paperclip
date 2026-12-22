@@ -1,4 +1,4 @@
-import { attentionReceiptText, type AttentionItem, type AttentionFeedView, type AttentionPersonalView, type DecisionHistoryItem, type DecisionHistoryOutcomeFilter, type DecisionHistoryScope } from "@paperclipai/shared";
+import { attentionReceiptText, STUCK_TASK_CARD_REASON, type AttentionItem, type AttentionFeedView, type AttentionPersonalView, type DecisionHistoryItem, type DecisionHistoryOutcomeFilter, type DecisionHistoryScope } from "@paperclipai/shared";
 import { queryKeys } from "./queryKeys";
 import { isInlineResolvable } from "./attention";
 
@@ -49,12 +49,33 @@ function coordinatorCardAsk(item: AttentionItem, taskTitle: string | null): stri
 
 /** The context under a card's heading: what happened and what you can do about it. */
 export function coordinatorCardDetail(item: AttentionItem, detailLine: string | null): string | null {
+  // Fork: when somebody said what a stuck task needs of the person, that is the line; when agents tried and nobody could
+  // say it, the card says so instead of handing over advice.
+  if (item.sourceKind === "blocker_attention" && item.detail?.kind === "blocker") {
+    if (item.detail.needs) return `What it needs from you: ${item.detail.needs}`;
+    if (item.detail.triedBy?.length) return "Nobody could say what it needs. Open the task to see what was tried.";
+  }
+  if (item.whyNow === STUCK_TASK_CARD_REASON) {
+    const count = item.detail?.kind === "blocker" ? item.detail.blockedTaskCount ?? 0 : 0;
+    return count > 0 ? `It's holding up ${count} ${count === 1 ? "task" : "tasks"}. ${STUCK_TASK_CARD_REASON}` : STUCK_TASK_CARD_REASON;
+  }
   if (item.sourceKind === "blocker_attention" && item.detail?.kind === "blocker" && !item.detail.blockingIssue) {
     const count = item.detail.blockedTaskCount ?? 0;
     const holding = count > 0 ? `It's holding up ${count} ${count === 1 ? "task" : "tasks"}, and no` : "No";
     return `${holding} one is working on it. Unblock it, reassign it, or nudge its owner.`;
   }
   return detailLine ?? item.whyNow;
+}
+/** Fork: "Stuck since 3:04 AM. Shipping Code and Merge Lead tried." */
+export function coordinatorStuckNote(item: AttentionItem, now = new Date()): string | null {
+  const detail = item.detail?.kind === "blocker" ? item.detail : null;
+  if (!detail?.stuckSince) return null;
+  const since = new Date(detail.stuckSince);
+  const time = since.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const when = since.toDateString() === now.toDateString() ? time : `${since.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
+  const names = detail.triedBy ?? [];
+  const tried = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
+  return `Stuck since ${when}.${tried ? ` ${tried} tried.` : ""}`;
 }
 export const coordinatorAttentionSummaryQueryKey = (companyId: string, userId: string | null) => [...queryKeys.attention(companyId), userId, "coordinator", "summary"] as const;
 export const coordinatorAttentionTasksQueryKey = (companyId: string, userId: string | null) => [...queryKeys.attention(companyId), userId, "coordinator", "tasks"] as const;

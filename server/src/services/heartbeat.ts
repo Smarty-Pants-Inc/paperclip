@@ -603,6 +603,7 @@ import {
 } from "../modules/wake-queue/index.js";
 
 import { taskWatchdogService } from "./task-watchdogs.js";
+import { stuckTaskAgentsFirst } from "./recovery/stuck-task-agents-first.js";
 
 import {
   evaluateAgentInvokabilityFromDb,
@@ -1890,6 +1891,13 @@ export function heartbeatService(
   }
 
   const taskWatchdogs = taskWatchdogService(db, { enqueueWakeup });
+  const stuckTasks = stuckTaskAgentsFirst(db, {
+    settings: async () => {
+      // Uncached: the signal that starts a pass can arrive before the settings cache is dropped.
+      const flags = await instanceSettings.getExperimentalReadOnly();
+      return { enabled: flags.enableStuckTaskQuietPeriod, askAgents: flags.enableAgentsFirstStuckTasks };
+    },
+  });
   async function getAgentInvokability(
     agent: typeof agents.$inferSelect | null | undefined,
   ) {
@@ -5959,6 +5967,7 @@ export function heartbeatService(
         dependencies: reconcileResolvedDependencyWakes,
         locks: sweepStaleIssueLocks,
         watchdogs: reconcileTaskWatchdogs,
+        stuckTasks: stuckTasks.runDue,
         assignedWork: {
           listSuspects: async (scope, cursor, limit) => recovery.assignedWork.listSuspects(
             { ...scope, createdAfter: await getWorktreeExecutionCutoff() }, cursor, limit),

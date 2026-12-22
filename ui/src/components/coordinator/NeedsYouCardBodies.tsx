@@ -2,6 +2,7 @@ import { uiStyle } from "@/lib/ui-refresh";
 import type { ReactNode } from "react";
 import { FileText, TriangleAlert } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
+import { coordinatorStuckNote } from "@/lib/coordinator-attention";
 import { readIssueReviewPolicyMetadata } from "@/lib/review-policy";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { StalledReviewActions } from "@/components/StalledReviewActions";
@@ -104,11 +105,13 @@ export function BlockedTaskCardBody({ item, companyId, agentMap, userLabelMap, l
     : blocked ? `Blocks ${taskLine(blocked)}${blockedCount > 1 ? ` and ${blockedCount - 1} more` : ""}`
       : blockedCount > 0 ? `Blocks ${blockedCount} ${blockedCount === 1 ? "task" : "tasks"}`
         : null;
+  const stuckNote = coordinatorStuckNote(item);
   const panel = <NeedsYouPanel>
     {/* Without a separate blocker the task is the footer's, so the row only says its state (IA4). */}
     {blocking ? <NeedsYouPanelRow icon={<FileText />} title={taskLine(blocking)} meta={meta}
       href={href ?? undefined} onOpen={href && onOpen ? () => onOpen(href) : undefined} /> : <NeedsYouPanelRow icon={<FileText />} title={meta ?? "Blocked"} />}
     {note ? <NeedsYouPanelNote>{note}</NeedsYouPanelNote> : null}
+    {stuckNote ? <NeedsYouPanelNote>{stuckNote}</NeedsYouPanelNote> : null}
   </NeedsYouPanel>;
   if (stalledReview) {
     return <>

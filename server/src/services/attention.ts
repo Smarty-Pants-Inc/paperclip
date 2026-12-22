@@ -1,3 +1,4 @@
+import { STUCK_TASK_CARD_REASON } from "@paperclipai/shared";
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
@@ -139,6 +140,7 @@ import {
   type BlockedAttentionIssue,
   type InteractionLaneRow,
 } from "./attention-source-lanes.js";
+import type { StuckTaskFacts } from "./recovery/stuck-task-agents-first.js";
 import {
   ATTENTION_STALE_AFTER_DAYS,
   ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS,
@@ -768,6 +770,9 @@ export function stripMarkdown(value: string) {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+/** Fork: the one sentence that says what a person must do stays whole, unless it is no sentence. */
+const STUCK_NEEDS_LENGTH = 300;
 
 function excerpt(value: unknown, maxLength = DETAIL_EXCERPT_LENGTH) {
   if (typeof value !== "string") return null;
@@ -1711,6 +1716,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         bundleRows,
         pendingJoins,
         blockedIssues,
+        stuckGate,
         blockedRowById,
         usedFastBlockedOrder,
         blockerAttentionOf,
@@ -2002,7 +2008,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             exitRule: "Recovery action resolves, is cancelled, or moves back to an agent/system owner.",
             dedupKey,
             severity: recovery.status === "escalated" ? "high" : "medium",
-            activityAt: toIso(recovery.updatedAt),
+            activityAt: toIso(stuckGate.stuckSince(recovery.sourceIssueId) ?? recovery.updatedAt),
             createdAt: toIso(recovery.createdAt),
             updatedAt: toIso(recovery.updatedAt),
             relatedIssue: sourceIssue ? issueSubject(prefix, sourceIssue) : null,
@@ -2013,7 +2019,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               return {
                 issueId: recovery.sourceIssueId,
                 ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
-                companyScoped: recovery.ownerType === "board" && !providerLimit,
+                // Once its agents could not move the task, its hold is a person's card, not only the company's.
+                companyScoped: recovery.ownerType === "board" && !providerLimit && !stuckGate.handedToPerson(recovery.sourceIssueId),
               };
             }
             if (recovery.ownerType === "board") {
@@ -2056,12 +2063,16 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           state: "stalled" | "needs_attention";
         }>>();
 
+        const ownerCardIssueIds = new Set<string>();
+        // Fork: a stuck task's card says since when, who tried and what it needs of a person (stuck-task-agents-first.ts).
+        const stuckFacts = countsOnly ? new Map<string, StuckTaskFacts>() : await stuckGate.facts();
         for (const issue of blockedIssues) {
           const descriptor = issue.unblockDescriptor;
           const humanOwnerMatches = descriptor?.owner === "board"
             || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
-          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
+          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue) && stuckGate.ownerCardDue(issue.id)) {
             const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
+            ownerCardIssueIds.add(issue.id);
             const ownerDedupKey = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;
             if (!summaryOnly) {
               if (issueSummary) contextIssueIdByDedupKey.set(ownerDedupKey, issueSummary.id);
@@ -2082,7 +2093,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               exitRule: "Issue leaves blocked status.",
               dedupKey: ownerDedupKey,
               severity: "high",
-              activityAt: toIso(issue.blockedTransitionAt),
+              activityAt: toIso(stuckGate.stuckSince(issue.id) ?? issue.blockedTransitionAt),
               createdAt: toIso(issue.createdAt),
               updatedAt: toIso(issue.updatedAt),
               relatedIssue: null,
@@ -2091,6 +2102,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 kind: "blocker",
                 blockingIssue: null,
                 images: [],
+                ...stuckFacts.get(issue.id),
+                needs: excerpt(stuckFacts.get(issue.id)?.needs ?? descriptor.action, STUCK_NEEDS_LENGTH),
               },
             }), {
               issueId: issue.id,
@@ -2105,7 +2118,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             }, { key: `blocked:${issue.id}`, anchor: true });
           }
           const blockerAttention = blockerAttentionOf(issue);
-          if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
+          if (!terminalBlockerRequiresAttention(blockerAttention)
+            || !stuckGate.personDue(issue.id, blockerAttention.terminalBlockerIssueId)) continue;
           const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
           const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
           const terminalSummary = (countsOnly && terminalIssueId === issue.id
@@ -2149,7 +2163,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
 
         for (const [terminalIssueId, candidate] of terminalCandidates) {
+          // The person already has the card that names the step for this task.
+          if (stuckGate.on && ownerCardIssueIds.has(terminalIssueId)) continue;
           const dedupKey = `blocker:${terminalIssueId}`;
+          const stuckSince = stuckGate.stuckSince(candidate.issue.id, terminalIssueId);
+          const stuckCard = stuckFacts.get(candidate.issue.id) ?? stuckFacts.get(terminalIssueId);
           if (!summaryOnly) {
             contextIssueIdByDedupKey.set(dedupKey, terminalIssueId);
             imageIssueIdByDedupKey.set(dedupKey, terminalIssueId);
@@ -2159,7 +2177,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             companyId,
             sourceKind: "blocker_attention",
             subject: issueSubject(prefix, candidate.terminalSummary),
-            whyNow: candidate.state === "needs_attention"
+            whyNow: stuckSince ? STUCK_TASK_CARD_REASON : candidate.state === "needs_attention"
               ? "Needs human attention."
               : "Choose the next owner or action.",
             decisionVerbs: decisionVerbs(
@@ -2172,7 +2190,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             exitRule: "The blocking tree becomes live or no open work remains blocked.",
             dedupKey,
             severity: "high",
-            activityAt: toIso(candidate.terminalSummary.updatedAt),
+            activityAt: toIso(stuckSince ?? candidate.terminalSummary.updatedAt),
             createdAt: toIso(candidate.terminalSummary.createdAt),
             updatedAt: toIso(candidate.terminalSummary.updatedAt),
             relatedIssue: candidate.issueSummary ? issueSubject(prefix, candidate.issueSummary) : null,
@@ -2182,6 +2200,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               blockingIssue: null,
               blockedTaskCount: 0,
               images: [],
+              ...stuckCard,
+              needs: excerpt(stuckCard?.needs, STUCK_NEEDS_LENGTH),
             },
           }), { issueId: terminalIssueId }, {
             content: { state: candidate.state },
@@ -2198,6 +2218,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const stalled = reviewAttention?.state === "stalled";
           if (!requiresReviewAttention({ hasHumanParticipant, hasUserAssignee: Boolean(review.assigneeUserId),
             hasPendingApproval: Boolean(pendingApprovalId), stalled })) continue;
+          // A review that only lost its way forward goes to its agents first. A person's own review shows at once.
+          if (stalled && !stuckGate.personDue(review.id)
+            && !requiresReviewAttention({ hasHumanParticipant, hasUserAssignee: Boolean(review.assigneeUserId),
+              hasPendingApproval: Boolean(pendingApprovalId), stalled: false })) continue;
           const issue = summaryOnly ? review : getExecutionIssue(review.id);
           if (!issue) continue;
           const dedupKey = `review:${review.id}`;
@@ -2239,7 +2263,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             exitRule: "Issue leaves in_review or the human review path resolves.",
             dedupKey,
             severity: stalled ? "high" : "medium",
-            activityAt: toIso(review.updatedAt),
+            activityAt: toIso((stalled ? stuckGate.stuckSince(review.id) : null) ?? review.updatedAt),
             createdAt: toIso(review.createdAt),
             updatedAt: toIso(review.updatedAt),
             relatedIssue: null,
@@ -2750,7 +2774,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           if (!state || item.sourceKind !== "blocker_attention") continue;
           const blockedTaskCount = blockedWorkCounts.get(item.subject.id) ?? 0;
           const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
-          if (blockedTaskCount > 0) {
+          if (blockedTaskCount > 0 && item.whyNow !== STUCK_TASK_CARD_REASON) {
             item.whyNow = state === "needs_attention"
               ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
               : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
