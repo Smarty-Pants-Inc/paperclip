@@ -34,6 +34,8 @@ const SHORTENED = "You saw this one shortened.";
 const SHORTENED_BEFORE_LATER = "You saw this one shortened; it was written before later messages you already have; what was said later still holds.";
 /** What a turn says of messages that a cut turn carried. */
 const IN_CUT_TURN = "These messages may already stand in the turn that was cut. Check what was done before you do it again.";
+/** And of those whose turn a person stopped. */
+const IN_STOPPED_TURN = "A person stopped the turn that carried these messages. They are not new work: check what was done, and go on with them only if a later message or this wake asks for it.";
 
 // Fork suite. A task with a long history keeps one provider conversation over many wakes. Real heartbeat, queue admission,
 // runnerd, PRP and run completion on a real database; the provider command is a proxy around the fake app server that
@@ -48,7 +50,7 @@ describeEmbeddedPostgres("a long task's kept conversation is told only what is n
     const agentId = randomUUID(), helper = randomUUID(), issueId = randomUUID(), avery = randomUUID(), blake = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "provider-proxy"), report = join(root, "reply.json");
     const turnLog = join(root, "turns"), refuseResume = join(root, "refuse-resume");
-    const crashOnResume = join(root, "crash-on-resume"), failTurns = join(root, "fail-turns");
+    const crashOnResume = join(root, "crash-on-resume"), failTurns = join(root, "fail-turns"), holdTurn = join(root, "hold-turn");
     await mkdir(root);
     await writeFile(turnLog, "");
     await writeFile(proxy, `#!${process.execPath}
@@ -64,6 +66,16 @@ const count = ${JSON.stringify(join(root, "threads"))};
 const threads = () => existsSync(count) ? Number(readFileSync(count, 'utf8')) : 0;
 // The provider dies: the Runner sees its process end.
 const die = flag => { rmSync(flag); child.kill('SIGKILL'); process.exit(1); };
+// A held turn works on until it is interrupted: what comes after its start is kept back.
+let held, stopping = false;
+// The end of a stopped turn: Pi answers a person's Stop with 'Stopped.' and completes the turn, the others end it as interrupted.
+const stopped = end => {
+  const { threadId, turn } = end.params, itemId = turn.id+':stopped';
+  turn.status = pi ? 'completed' : 'interrupted';
+  return [...(pi ? [{ method: 'item/completed', params: { threadId, turnId: turn.id, itemId,
+    item: { id: itemId, type: 'agentMessage', text: 'Stopped.', channel: 'final', phase: 'final_answer' } } }] : []), end];
+};
+const write = frames => { for (const frame of frames) process.stdout.write(JSON.stringify(frame)+'\\n'); };
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line.split('codex-thread-1').join('kept-thread-'+threads()));
   const request = requests.get(frame.id);
@@ -78,7 +90,9 @@ createInterface({input:child.stdout}).on('line', line => {
     if (method === 'turn/start') frame.result = { turn: { id: frame.result.turn.id, status: 'inProgress' } };
   }
   if (frame.method === 'turn/completed' && existsSync(${JSON.stringify(failTurns)})) frame.params.turn.status = 'failed';
-  process.stdout.write(JSON.stringify(frame)+'\\n');
+  if (held && frame.method && frame.method !== 'turn/started') held.push(frame);
+  else if (stopping && frame.method === 'turn/completed') { stopping = false; write(stopped(frame)); }
+  else write([frame]);
 });
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
@@ -91,6 +105,18 @@ createInterface({input:process.stdin}).on('line', line => {
     requests.delete(id);
     process.stdout.write(JSON.stringify({ id, error: { code: -32600, message: 'no rollout found for thread id ' + params.threadId } })+'\\n');
     return;
+  }
+  if (method === 'turn/start' && existsSync(${JSON.stringify(holdTurn)})) { rmSync(${JSON.stringify(holdTurn)}); held = []; }
+  if (method === 'turn/interrupt' && held) {
+    const end = held.find(frame => frame.method === 'turn/completed');
+    held = undefined;
+    if (end) {
+      requests.delete(id);
+      write([{ id, result: {} }, ...stopped(end)]);
+      return;
+    }
+    // The fixture still works on the turn: it ends it itself.
+    stopping = true;
   }
   if (method === 'turn/start') appendFileSync(${JSON.stringify(turnLog)}, JSON.stringify({ thread: params.threadId,
     text: (params.input ?? []).map(item => item.text ?? '').join('\\n') })+'\\n');
@@ -254,6 +280,7 @@ child.on('exit', code => process.exit(code ?? 0));
       runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'nativeOpeningHistory'` }).where(eq(heartbeatRuns.id, runId));
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, helper, old, gates, stop, runs, turns, drain, say, wake, send, ids, asOlderServer, readAsTold,
       refuseNextResume: () => writeFile(refuseResume, ""), crashNextResume: () => writeFile(crashOnResume, ""),
+      holdNextTurn: () => writeFile(holdTurn, ""),
       failTurns: (on: boolean) => on ? writeFile(failTurns, "") : rm(failTurns), keepDirectory };
   }
 
@@ -826,6 +853,57 @@ child.on('exit', code => process.exit(code ?? 0));
     const last = await t.send("And June.");
     expect(t.ids(last.turn)).toEqual([last.comment.id]);
     expect(last.turn.text).not.toContain(IN_CUT_TURN);
+  }, 300_000);
+
+  /** This message starts a turn, and the person presses Stop while the agent works on it. Returns the turn and how its run ended. */
+  async function stopInTurn(t: Awaited<ReturnType<typeof task>>, commentId: string) {
+    const before = (await t.turns()).length;
+    await t.holdNextTurn();
+    // The wake can work on the turn before it returns: the Stop comes beside it.
+    const working = t.wake(commentId).then(() => t.drain());
+    let runId = "";
+    await waitForCondition("the turn that will be stopped", async () => {
+      runId = (await t.runs()).at(-1)!.id;
+      return (await t.turns()).length > before && (await t.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+        .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started")))).length > 0;
+    }, 60_000);
+    expect(await t.stop(runId)).toBe(200);
+    await working;
+    return { turn: (await t.turns())[before]!, status: (await t.runs()).find(({ id }) => id === runId)!.status };
+  }
+  /** What a turn says of messages that an earlier one carried: the ids, by the sentence beside them. */
+  const saysOfEarlierTurn = (turn: Turn, sentence: string): string[] => {
+    if (!turn.compact) return new RegExp(`Messages ([0-9a-f, -]+): ${sentence}`).exec(turn.text)?.[1]?.split(", ") ?? [];
+    const { sentInCutTurn, sentInStoppedTurn } = json(JSON.parse(String(json(JSON.parse(turn.text.split("\n")[0]!)).events).split("\n")[0]!));
+    return [sentInCutTurn, sentInStoppedTurn].find(entry => entry?.note === sentence)?.messageIds ?? [];
+  };
+
+  // Several long messages, more than one turn holds. The turn that brings them is stopped: they come again in the same
+  // conversation, and must not read as new work.
+  realProcessIt.each(["codex", "pi_rpc"] as const)("says of messages that come again after a person's Stop that the person stopped their turn (%s)", async provider => {
+    const t = await task({ provider, history: 6 });
+    await t.keepDirectory();
+    const first = await t.send("Please check April.");
+    const big: Array<typeof issueComments.$inferSelect> = [];
+    for (let index = 0; index < 4; index += 1) big.push(await t.say(`Table ${index}: ${"t".repeat(100_000)} END OF TABLE ${index}`));
+    const print = await t.say("Print all four tables.");
+    const { turn: stopped, status } = await stopInTurn(t, print.id);
+    // Pi's run closes in the ordinary way; its shortened messages still follow whole.
+    expect(status).toBe(provider === "pi_rpc" ? "succeeded" : "cancelled");
+    expect(stopped.thread).toBe(first.turn.thread);
+    const carried = new Set(stopped.messages.map(({ id }) => id));
+    expect([...big, print].every(({ id }) => carried.has(id))).toBe(true);
+    const told = (await t.turns()).findIndex(({ text }) => text === stopped.text) + 1;
+    for (const body of ["Which month is that?", "And June.", "And July."]) await t.send(body);
+    const later = (await t.turns()).slice(told);
+    expect(later.map(({ thread }) => thread), "one kept conversation").toEqual(later.map(() => first.turn.thread));
+    const again = later.map(({ text }) => [...big, print].flatMap(({ id }) => text.includes(id) ? [id] : []));
+    process.stderr.write(`[stopped ${provider}] come again in the later turns: ${again.map(({ length }) => length).join(", ")}\n`);
+    expect(again.flat().length, "messages that come again").toBeGreaterThan(0);
+    expect(later.map(turn => saysOfEarlierTurn(turn, IN_STOPPED_TURN)), "said of each that comes again, and of no new one").toEqual(again);
+    for (const { text } of later) expect(text).not.toContain(IN_CUT_TURN);
+    const last = await t.send("And August.");
+    expect(t.ids(last.turn)).toEqual([last.comment.id]);
   }, 300_000);
 
   // The provider died when the Runner resumed it, before any turn. The recovery keeps the conversation.

@@ -1,6 +1,6 @@
 import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePayload, PAPERCLIP_EARLIER_READ_COMMENT_NOTE, parseObject } from "@paperclipai/adapter-utils/server-utils";
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
-import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, CUT_TURN_MESSAGES_NOTE, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
+import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, cutTurnNotes, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { isPersonMessage, leftOutUnanswered, messagesOwedWhole } from "./opening-history-receipt.js";
 
@@ -230,9 +230,8 @@ export function buildNativeContinuationPrompt(input: {
   const earlierRead = wake.comments.filter((comment) => comment.readByEarlierTurn && comment.id
     && events.messages.some((message) => message.id === comment.id)).map((comment) => comment.id!);
   if (earlierRead.length > 0) Object.assign(events, { readByEarlierTurn: { messageIds: earlierRead, note: PAPERCLIP_EARLIER_READ_COMMENT_NOTE } });
-  // Fork: messages that a cut turn of this conversation already carried.
-  const inCutTurn = events.messages.filter((message) => !message.deleted && delta.cutTurnMessageIds?.includes(message.id)).map((message) => message.id);
-  if (inCutTurn.length > 0) Object.assign(events, { sentInCutTurn: { messageIds: inCutTurn, note: CUT_TURN_MESSAGES_NOTE } });
+  // Fork: messages that a cut or stopped turn of this conversation already carried.
+  Object.assign(events, cutTurnNotes(delta, events.messages));
   // Wake comments this turn does not carry (cut from the wake's batch, or no longer found): the session reads them.
   const carried = new Set(events.messages.map((message) => message.id));
   const notCarried = [...new Set([...wake.cutCommentIds, ...wake.commentIds])].filter((id) => !carried.has(id));

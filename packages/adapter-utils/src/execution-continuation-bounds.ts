@@ -284,6 +284,16 @@ export function shownCutNote(delta: ExecutionContinuationEnvelope["resumeDelta"]
 
 /** Fork: for messages sent again because the turn that carried them was cut. */
 export const CUT_TURN_MESSAGES_NOTE = "These messages may already stand in the turn that was cut. Check what was done before you do it again.";
+/** Fork: for those whose turn a person stopped. */
+export const STOPPED_TURN_MESSAGES_NOTE = "A person stopped the turn that carried these messages. They are not new work: check what was done, and go on with them only if a later message or this wake asks for it.";
+
+/** Fork: these messages of a turn that an earlier turn carried without ending well, each group with what the turn says of it. */
+export function cutTurnNotes(delta: ExecutionContinuationEnvelope["resumeDelta"], messages: ReadonlyArray<Pick<Message, "id" | "deleted">>) {
+  const again = messages.filter((message) => !message.deleted && delta?.cutTurnMessageIds?.includes(message.id)).map((message) => message.id);
+  const stopped = again.filter((id) => delta?.stoppedTurnMessageIds?.includes(id)), cut = again.filter((id) => !stopped.includes(id));
+  return { ...(cut.length ? { sentInCutTurn: { messageIds: cut, note: CUT_TURN_MESSAGES_NOTE } } : {}),
+    ...(stopped.length ? { sentInStoppedTurn: { messageIds: stopped, note: STOPPED_TURN_MESSAGES_NOTE } } : {}) };
+}
 
 /**
  * Revisions of the continuation messages a runner turn delivered whole: a

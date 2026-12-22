@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   agentWakeupRequests,
@@ -21,6 +21,8 @@ import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js"
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { isContextCompactionRun } from "./context-compaction.js";
+import { personStopOutcome } from "./person-stop-result.js";
+import { recordedUserStop } from "./run-cancellation.js";
 import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
@@ -322,6 +324,13 @@ async function requeuedWakeReason(db: Db, input: {
   return null;
 }
 
+/** What a run's result keeps of a Stop. */
+const stopEvidence = sql<Record<string, unknown> | null>`jsonb_strip_nulls(jsonb_build_object('cancellation', ${heartbeatRuns.resultJson}->'cancellation',
+  'personStop', ${heartbeatRuns.resultJson}->'personStop', 'pauseStop', ${heartbeatRuns.resultJson}->'pauseStop', 'pauseTurnStop', ${heartbeatRuns.resultJson}->'pauseTurnStop'))`;
+/** A person pressed Stop on this run. A Pause, and a queued message that interrupts, are no Stop: their work goes on. */
+const stoppedByPerson = (run: { status: string; stop: Record<string, unknown> | null }) => !run.stop?.pauseStop && !run.stop?.pauseTurnStop
+  && (recordedUserStop({ status: run.status, resultJson: run.stop })?.source === "operator" || personStopOutcome(run.stop) === "confirmed");
+
 export async function buildExecutionContinuation(input: {
   db: Db;
   companyId: string;
@@ -478,7 +487,7 @@ export async function buildExecutionContinuation(input: {
     ? (
         await db
           .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt,
-            status: heartbeatRuns.status })
+            status: heartbeatRuns.status, stop: stopEvidence })
           .from(heartbeatRuns)
           .where(
             and(
@@ -643,8 +652,8 @@ export async function buildExecutionContinuation(input: {
   // run instead. Under the read-state witness its carried-forward revisions (above) are what it delivered.
   let readEnvelope = sameGeneration && accepted && (taskOpening || readStateWitness) ? priorEnvelope : null;
   // The run whose accepted turn delivered `readEnvelope`, with its context (its first-turn receipt).
-  let readRun: { id: string; context: unknown; status?: string } | null = readEnvelope && taskOpening && input.previousContextRunId
-    ? { id: input.previousContextRunId, context: previousRun?.context, status: previousRun?.status } : null;
+  let readRun: { id: string; context: unknown; status: string; stop: Record<string, unknown> | null } | null = readEnvelope && taskOpening && previousRun && input.previousContextRunId
+    ? { id: input.previousContextRunId, context: previousRun.context, status: previousRun.status, stop: previousRun.stop } : null;
   let foundByReceipt = false;
   if (!readEnvelope && previousRun && input.nativeSessionId && input.nativeProviderSessionId
     && (!savingSessionId || savingSessionId === input.nativeSessionId)) {
@@ -659,7 +668,7 @@ export async function buildExecutionContinuation(input: {
     // Never look beyond the predecessor.
     const [lastAccepted] = await db.select({ id: heartbeatRuns.id, envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`,
       firstTurnQueuedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'`,
-      profile: heartbeatRuns.runnerProfileJson, status: heartbeatRuns.status,
+      profile: heartbeatRuns.runnerProfileJson, status: heartbeatRuns.status, stop: stopEvidence,
       eventOrCoverage: sql<boolean>`coalesce((select generation.payload->'prpEvent'->'payload'->>'providerSessionId'
           from ${heartbeatRunEvents} generation
           where generation.company_id = ${companyId} and generation.run_id = "heartbeat_runs"."id"
@@ -697,7 +706,7 @@ export async function buildExecutionContinuation(input: {
             then ${heartbeatRuns.contextSnapshot}->'nativeContinuationReadState'->>'providerSessionId' end) = ${input.nativeProviderSessionId}`,
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
-    readRun = lastAccepted ? { id: lastAccepted.id, status: lastAccepted.status, context: { [FIRST_TURN_QUEUED_INPUT_KEY]: lastAccepted.firstTurnQueuedInput } } : null;
+    readRun = lastAccepted ? { id: lastAccepted.id, status: lastAccepted.status, stop: lastAccepted.stop, context: { [FIRST_TURN_QUEUED_INPUT_KEY]: lastAccepted.firstTurnQueuedInput } } : null;
     readRunCut = !!lastAccepted && await cutInTurn(lastAccepted);
     // The run found delivered what its own receipt proves, as on the direct path: under its read state always, under an
     // event or its coverage when it recorded one.
@@ -794,17 +803,46 @@ export async function buildExecutionContinuation(input: {
     };
     const toldWhole = (message: ExecutionContinuationEnvelope["messages"][number]) => !readRunCut
       && (joinedFirstTurn(message) || lastTurn.whole[message.id] === message.updatedAt);
-    const shownCut: Record<string, boolean> = {}, cutTurnMessageIds: string[] = [];
+    const shownCut: Record<string, boolean> = {}, cutTurnMessageIds: string[] = [], stoppedTurnMessageIds: string[] = [];
+    const newIn = (envelope: Record<string, unknown>) => new Set<unknown>([...(Array.isArray(envelope.originCommentIds) ? envelope.originCommentIds : []),
+      ...(Array.isArray(object(envelope.resumeDelta).messages) ? (object(envelope.resumeDelta).messages as unknown[]).map(message => object(message).id) : [])]);
+    // Fork: a turn that a person stopped can have ended its run well: the messages it showed cut still follow whole.
+    const lastTurnStopped = !!readRun && stoppedByPerson(readRun), earlierStopped = lastTurn.delta.stoppedTurnMessageIds;
+    // Fork: turns of this session that ended without becoming the task session's last run, as a stopped one can.
+    const sinceBase = previousRun && input.nativeSessionId ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, stop: stopEvidence,
+      profile: heartbeatRuns.runnerProfileJson, envelope: sql<Record<string, unknown>>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`,
+      firstTurnQueuedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput'` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId),
+        eq(heartbeatRuns.nativeSessionId, input.nativeSessionId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+        gt(heartbeatRuns.createdAt, previousRun.createdAt), input.runId ? sql`${heartbeatRuns.id} <> ${input.runId}` : undefined,
+        sql`exists (select 1 from ${heartbeatRunEvents} any_accepted where any_accepted.company_id = ${companyId}
+          and any_accepted.run_id = "heartbeat_runs"."id" and any_accepted.event_type in ('turn.accepted', 'turn.started'))`,
+      )).orderBy(desc(heartbeatRuns.createdAt)).limit(5) : [];
+    const carriedSince = new Map<string, "cut" | "stopped">();
+    for (const run of sinceBase) {
+      const submitted = await submittedOpening(run.id), envelope = object(run.envelope);
+      if (submitted.generationEvent === "session.started" || !await cutInTurn(run)) continue;
+      const { carried } = wholeDelivery({ profile: object(run.profile), envelope, opening: true, cut: true, ...submitted });
+      const joined = readFirstTurnQueuedInputReceipt({ id: run.id, contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: run.firstTurnQueuedInput } });
+      const newThere = newIn(envelope);
+      for (const message of resumeDelta.messages) {
+        if (carriedSince.has(message.id) || !((joined?.commentIds.includes(message.id) && Date.parse(message.updatedAt) <= Date.parse(joined.claimedAt)) || (newThere.has(message.id)
+          && (carried.whole[message.id] === message.updatedAt || carried.cut[message.id] === message.updatedAt)))) continue;
+        carriedSince.set(message.id, stoppedByPerson(run) ? "stopped" : "cut");
+      }
+    }
     const earlierCut = object(lastTurn.delta.shownCut), earlierCutTurn = lastTurn.delta.cutTurnMessageIds;
     // Of all that a cut turn carried, only what was new in it can have been acted on there.
-    const newInLastTurn = new Set<unknown>([...(Array.isArray(readEnvelope?.originCommentIds) ? readEnvelope.originCommentIds : []),
-      ...(Array.isArray(object(readEnvelope?.resumeDelta).messages) ? (object(readEnvelope?.resumeDelta).messages as unknown[]).map(message => object(message).id) : [])]);
+    const newInLastTurn = newIn(object(readEnvelope));
     for (const message of resumeDelta.messages) {
       if (message.deleted || !unchanged(message) || toldWhole(message)) continue;
       const inLastTurn = lastTurn.whole[message.id] === message.updatedAt || lastTurn.cut[message.id] === message.updatedAt
         || (inFirstTurn(message) && !!firstTurnReceipt?.wholeCommentIds);
-      if ((readRunCut && inLastTurn && byOthers(message) && (newInLastTurn.has(message.id) || inFirstTurn(message)))
-        || (Array.isArray(earlierCutTurn) && earlierCutTurn.includes(message.id))) cutTurnMessageIds.push(message.id);
+      const newThere = inLastTurn && byOthers(message) && (newInLastTurn.has(message.id) || inFirstTurn(message));
+      const since = byOthers(message) ? carriedSince.get(message.id) : undefined;
+      const stopped = since ? since === "stopped" : (lastTurnStopped && newThere) || (Array.isArray(earlierStopped) && earlierStopped.includes(message.id));
+      if (since || stopped || (readRunCut && newThere) || (Array.isArray(earlierCutTurn) && earlierCutTurn.includes(message.id))) cutTurnMessageIds.push(message.id);
+      if (stopped) stoppedTurnMessageIds.push(message.id);
       if (Object.hasOwn(earlierCut, message.id) || (!readRunCut && inLastTurn)) {
         shownCut[message.id] = earlierCut[message.id] === true
           || messages.slice(messages.findIndex(({ id }) => id === message.id) + 1).some(later => toldWhole(later) && !later.deleted && byOthers(later));
@@ -812,6 +850,7 @@ export async function buildExecutionContinuation(input: {
     }
     if (Object.keys(shownCut).length) resumeDelta.shownCut = shownCut;
     if (cutTurnMessageIds.length) resumeDelta.cutTurnMessageIds = cutTurnMessageIds;
+    if (stoppedTurnMessageIds.length) resumeDelta.stoppedTurnMessageIds = stoppedTurnMessageIds;
   }
   // Fork: what a new conversation of this agent counts as answered (opening-history-receipt.ts): the last answer that a
   // turn of its own that ended well wrote, and what that turn had shown the agent by then. Another agent's note is no

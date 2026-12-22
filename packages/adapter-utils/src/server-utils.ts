@@ -14,7 +14,7 @@ import {
 } from "./local-process-sandbox.js";
 import { buildSshSpawnTarget, type SshRemoteExecutionSpec } from "./ssh.js";
 import { redactCommandText } from "./command-redaction.js";
-import { boundExecutionContinuationForPrompt, continuationPromptOmissionNote, CUT_TURN_MESSAGES_NOTE, shownCutNote } from "./execution-continuation-bounds.js";
+import { boundExecutionContinuationForPrompt, continuationPromptOmissionNote, cutTurnNotes, shownCutNote } from "./execution-continuation-bounds.js";
 export { boundInteractionResponsesForRunnerTurn, continuationMessageRevisions, runnerCommandBytes } from "./execution-continuation-bounds.js";
 
 export type RunnerTurnContinuationBound = {
@@ -2819,8 +2819,7 @@ function renderPaperclipWakePromptBody(
     }
     // Fork: what the kept conversation saw of these messages before.
     const seenBefore = typeof runnerBound === "object" && runnerBound.keptConversation ? resumeDelta : undefined;
-    const inCutTurn = continuation.messages?.filter((message) => !message.deleted && seenBefore?.cutTurnMessageIds?.includes(message.id)) ?? [];
-    if (inCutTurn.length > 0) lines.push(`Messages ${inCutTurn.map((message) => message.id).join(", ")}: ${CUT_TURN_MESSAGES_NOTE}`);
+    for (const { messageIds, note } of Object.values(cutTurnNotes(seenBefore, continuation.messages ?? []))) lines.push(`Messages ${messageIds.join(", ")}: ${note}`);
     const { interactionOutcomes, completedActions, completedWork, recoveryOutcomes, objective, objectiveSource, ...requestContextBase } = continuation;
     const objectiveOwnedByDisplayedSource = continuation.objectiveSource?.kind === "comment" &&
       continuation.issueId === normalized.issue?.id &&

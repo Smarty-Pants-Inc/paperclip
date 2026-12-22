@@ -63,6 +63,8 @@ export interface ExecutionContinuationEnvelope {
     /** Ours: messages of this delta that a turn of this session carried and that was cut: the session may hold them, and
      * may have acted on them. */
     cutTurnMessageIds?: string[];
+    /** Ours: those of them whose turn a person stopped. They are not new work. */
+    stoppedTurnMessageIds?: string[];
   };
   /** Ours: this agent, its last answer on the task from a turn that ended well (none while it has answered nothing), and the
    * others' messages before it that no turn showed the agent. Never part of a prompt. */
