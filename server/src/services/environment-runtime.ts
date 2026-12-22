@@ -1318,7 +1318,7 @@ export async function listReusableSandboxLeaseCandidates(db: Db, input: {
     agentId: input.agentId,
     excludeKeptAfterReplacement: true,
   });
-  return leases.filter(
+  const eligible = leases.filter(
     (lease) =>
       lease.leasePolicy === "reuse_by_environment" &&
       !reusableSandboxKeptAfterReplacement(lease) &&
@@ -1327,6 +1327,18 @@ export async function listReusableSandboxLeaseCandidates(db: Db, input: {
       (input.executionWorkspaceId !== null || lease.issueId === input.issueId) &&
       lease.metadata?.agentId === input.agentId,
   );
+  // Fork: cleanup on older servers can make a retired box look newest. Rank
+  // the run's own active lease first, then the workspace's location, retaining
+  // recency order for ties. This grants no exemption from the reuse checks.
+  if (eligible.length < 2) return eligible;
+  const [workspace] = input.executionWorkspaceId ? await db.select({
+    box: sql<string | null>`${executionWorkspaces.metadata}#>>'{remoteWorkspace,location,providerLeaseId}'`,
+  }).from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId),
+    eq(executionWorkspaces.id, input.executionWorkspaceId),
+    sql`${executionWorkspaces.metadata}#>>'{remoteWorkspace,location,environmentId}' = ${input.environmentId}`)) : [];
+  const rank = (lease: EnvironmentLease) => lease.status === "active" ? 0
+    : workspace?.box && lease.providerLeaseId === workspace.box ? 1 : 2;
+  return eligible.sort((a, b) => rank(a) - rank(b));
 }
 
 function reusableLeaseCanBeResumed(input: {
@@ -2717,6 +2729,11 @@ function createSandboxEnvironmentDriver(
             acquiredLease.expiresAt ? new Date(acquiredLease.expiresAt) : undefined,
           ),
           metadata: pluginLeaseMetadata,
+          markReplacedSandbox: replacementReason === "resume_failed" && reusableLease && input.heartbeatRunId
+            ? (tx, replacementLeaseId) => (replacementPlan === "keep" ? keepReplacedReusableSandboxLease : retireReplacedReusableSandboxLease)({
+                db: tx, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId!, replacementLeaseId,
+              })
+            : undefined,
           reusesReusableLeaseId:
             providerLease &&
             reusableLease?.heartbeatRunId === input.heartbeatRunId
@@ -2732,21 +2749,6 @@ function createSandboxEnvironmentDriver(
         // expired with no release RPC, so nothing else drops the old entry.
         if (providerLease && reusableLease && recordedLease.id !== reusableLease.id) {
           runExecParentByLeaseId.delete(reusableLease.id);
-        }
-        // Retire the unresumable sandbox only once its replacement, which
-        // carries the harness backup, is recorded. A failed creation or a
-        // restart before this point leaves it eligible for the next attempt.
-        if (replacementReason === "resume_failed" && reusableLease && input.heartbeatRunId) {
-          if (replacementPlan === "keep") {
-            await keepReplacedReusableSandboxLease({
-              db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
-              replacementLeaseId: recordedLease.id,
-            });
-          } else {
-            await retireReplacedReusableSandboxLease({
-              db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
-            });
-          }
         }
         return recordedLease;
       }
@@ -3639,6 +3641,7 @@ function createSandboxEnvironmentDriver(
         environment: input.environment,
         lease: input.lease,
         failureReason: input.failureReason ?? "lease_destroyed",
+        ownedCleanupAttemptId: input.ownedCleanupAttemptId,
       });
     },
   };
@@ -3839,8 +3842,26 @@ function createSandboxEnvironmentDriver(
     environment: Environment;
     lease: EnvironmentLease;
     failureReason: string;
+    ownedCleanupAttemptId?: string;
   }): Promise<EnvironmentLease | null> {
-    if (reusableSandboxKeptAfterReplacement(input.lease)) return null;
+    if (reusableSandboxKeptAfterReplacement(input.lease)) {
+      // Fork: only a retired predecessor's own outstanding cleanup may finish.
+      // A kept box, a completed stop or a stale claim never authorizes a destroy.
+      const attempt = input.ownedCleanupAttemptId;
+      if (!attempt || input.lease.status !== "pending_cleanup" || input.lease.metadata?.pendingCleanupAttemptId !== attempt) return null;
+      const [owned] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, input.lease.companyId), eq(environmentLeases.id, input.lease.id),
+        eq(environmentLeases.status, "pending_cleanup"), eq(environmentLeases.environmentId, input.environment.id),
+        sql`${environmentLeases.provider} = ${input.lease.provider} and ${environmentLeases.providerLeaseId} = ${input.lease.providerLeaseId}`,
+        sql`${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'disposition' = 'retire'`,
+        sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+          then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric > extract(epoch from clock_timestamp()) * 1000
+          else false end`,
+        sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${attempt}`,
+        sql`${environmentLeases.metadata}->>'pendingCleanupInFlight' = 'true'`,
+        sql`not (${environmentLeases.metadata} ? 'sandboxStopAndRetain')`));
+      if (!owned) return null;
+    }
     if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
     if (await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
