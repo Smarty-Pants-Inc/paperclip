@@ -5,9 +5,10 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
   companies,
   createDb,
@@ -267,6 +268,55 @@ const support = await getEmbeddedPostgresTestSupport();
       });
     const readNotice = async (id: string) =>
       (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)))[0]!;
+    /** The hold that a retirement records when the run's files need recovery. */
+    const readWorkspaceHold = async (issueId: string, runId: string) => {
+      const holds = await db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.cause, "native_continuation_requires_reconciliation"),
+      ));
+      expect(holds).toMatchObject([{ status: "resolved", evidence: { runId, automaticRecovery: { replay: "blocked" } } }]);
+      return holds[0]!;
+    };
+    const readSettledActivity = (noticeId: string) =>
+      db.select().from(activityLog).where(and(
+        eq(activityLog.action, "issue.execution_recovery_settled"),
+        sql`${activityLog.details}->>'recoveryActionId' = ${noticeId}`,
+      ));
+
+    /** Another company whose rows name this company's task and retired run. The schema allows both. */
+    async function seedOtherCompany(f: { issueId: string; runId: string }) {
+      const otherCompanyId = randomUUID();
+      const otherAgentId = randomUUID();
+      const otherRunId = randomUUID();
+      await db.insert(companies).values({ id: otherCompanyId, name: "Other", issuePrefix: otherCompanyId.slice(0, 8) });
+      await db.insert(agents).values({
+        id: otherAgentId,
+        companyId: otherCompanyId,
+        name: "Other",
+        adapterType: "paperclip_runner",
+      });
+      await db.insert(heartbeatRuns).values({
+        id: otherRunId,
+        companyId: otherCompanyId,
+        agentId: otherAgentId,
+        issueId: f.issueId,
+        nativeIssueId: f.issueId,
+        runtimeMode: "native",
+        status: "queued",
+        createdAt: new Date(),
+        contextSnapshot: { issueId: f.issueId },
+      });
+      const notice = await openResumeNotice(f.issueId, f.runId, {
+        companyId: otherCompanyId,
+        ownerAgentId: otherAgentId,
+        returnOwnerAgentId: otherAgentId,
+      });
+      const read = async () => ({
+        run: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, otherRunId)))[0],
+        notice: await readNotice(notice.id),
+      });
+      return { otherRunId, read };
+    }
 
     it("keeps the original error code and records the superseded reason beside it", async () => {
       const f = await seedSupersededFailedRemoteRun();
@@ -521,14 +571,21 @@ const support = await getEmbeddedPostgresTestSupport();
       },
     );
 
-    it.each(["the newer run's own resume", "a person's", "a board hold on the same run"] as const)(
+    it.each([
+      "the newer run's own resume",
+      "a person's",
+      "a board hold on the same run",
+      "one whose evidence names another run",
+    ] as const)(
       "leaves a notice alone that is not the retired run's own resume: %s",
       async (owner) => {
         const f = await seedSupersededFailedRemoteRun();
         const notice = owner === "the newer run's own resume" ? await openResumeNotice(f.issueId, f.newerRunId)
           : owner === "a person's"
             ? await openResumeNotice(f.issueId, f.runId, { ownerType: "user", ownerAgentId: null, ownerUserId: "person" })
-            : await openResumeNotice(f.issueId, f.runId, { ownerType: "board", ownerAgentId: null, wakePolicy: null });
+            : owner === "a board hold on the same run"
+              ? await openResumeNotice(f.issueId, f.runId, { ownerType: "board", ownerAgentId: null, wakePolicy: null })
+              : await openResumeNotice(f.issueId, f.runId, { evidence: { runId: f.newerRunId, coordinatorAttempt: 1 } });
         const before = await readNotice(notice.id);
         expect(before.status).toBe("active");
 
@@ -553,18 +610,45 @@ const support = await getEmbeddedPostgresTestSupport();
       });
     });
 
-    it("settles the resume notice of a stopped retry that a newer run follows", async () => {
-      const f = await seedSupersededFailedRemoteRun("stoppedFollowed", true);
+    it.each(["superseded", "lockLost"] as const)(
+      "loses no workspace recovery link when it settles a superseded retry's notice (%s)",
+      async (kind) => {
+        const f = await seedSupersededFailedRemoteRun(kind);
+        const notice = await openResumeNotice(f.issueId, f.runId);
+
+        await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] });
+        const hold = await readWorkspaceHold(f.issueId, f.runId);
+        await settleUnrecoverableExecutions(db);
+
+        // The later pass skips a run with a recorded successor: it links and logs nothing for this notice.
+        expect(await readSettledActivity(notice.id)).toEqual([]);
+        expect((await readNotice(notice.id)).evidence).not.toHaveProperty("supersedingRecoveryActionId");
+        expect(await readWorkspaceHold(f.issueId, f.runId)).toEqual(hold);
+        // So only the retirement can close it.
+        expect(await readNotice(notice.id)).toMatchObject({ status: "cancelled", outcome: "cancelled" });
+      },
+    );
+
+    it("leaves a stopped retry's notice to the pass that links its workspace recovery", async () => {
+      const f = await seedSupersededFailedRemoteRun("stoppedFollowed");
       const notice = await openResumeNotice(f.issueId, f.runId);
 
       expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] })).toEqual([
         { kind: "blocked", runId: f.runId, reason: "native_retry_cancelled" },
       ]);
-      // The later pass sees the newer run and never settles the notice itself.
+      const hold = await readWorkspaceHold(f.issueId, f.runId);
       await settleUnrecoverableExecutions(db);
 
-      expect(await readNotice(notice.id)).toMatchObject({ status: "cancelled", outcome: "cancelled" });
-      expect(await issueRecoveryActionService(db).getActiveForIssue(companyId, f.issueId)).toBeNull();
+      expect(await readNotice(notice.id)).toMatchObject({
+        status: "cancelled",
+        outcome: "cancelled",
+        wakePolicy: null,
+        monitorPolicy: null,
+        evidence: { runId: f.runId, supersedingRecoveryActionId: hold.id },
+      });
+      expect(await readSettledActivity(notice.id)).toMatchObject([
+        { runId: f.runId, details: { outcome: "cancelled", supersedingRecoveryActionId: hold.id } },
+      ]);
     });
 
     it("leaves the notice of a stopped retry to the pass that continues the task from it", async () => {
@@ -581,6 +665,46 @@ const support = await getEmbeddedPostgresTestSupport();
         outcome: "restored",
         evidence: { freshContinuation: { sourceRunId: f.runId } },
       });
+    });
+
+    it("does not take another company's run that names the task as the successor", async () => {
+      const f = await seedSupersededFailedRemoteRun();
+      const other = await seedOtherCompany(f);
+      const before = await other.read();
+      // Only the other company's run is newer now, so nothing supersedes this retry.
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, f.newerRunId));
+
+      const dispositions = await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] });
+
+      expect(dispositions).toHaveLength(1);
+      expect(dispositions[0]).not.toMatchObject({ reason: "native_retry_source_superseded" });
+      const [coordinator] = await db
+        .select()
+        .from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(coordinator.failureCode).not.toBe("native_retry_superseded");
+      expect(coordinator.failureDetail).not.toHaveProperty("successorRunId");
+      expect(await other.read()).toEqual(before);
+    });
+
+    it("retires a superseded retry without a change to another company's rows that name it", async () => {
+      const f = await seedSupersededFailedRemoteRun();
+      const other = await seedOtherCompany(f);
+      const before = await other.read();
+      expect(before.notice).toMatchObject({ status: "active", wakePolicy: { runId: f.runId } });
+      const notice = await openResumeNotice(f.issueId, f.runId);
+
+      expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] })).toEqual([
+        { kind: "blocked", runId: f.runId, reason: "native_retry_source_superseded" },
+      ]);
+
+      expect(await other.read()).toEqual(before);
+      const [coordinator] = await db
+        .select()
+        .from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(coordinator.failureDetail).toMatchObject({ successorRunId: f.newerRunId });
+      expect(await readNotice(notice.id)).toMatchObject({ status: "cancelled" });
     });
   },
 );
