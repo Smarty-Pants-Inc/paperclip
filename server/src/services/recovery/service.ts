@@ -1,3 +1,4 @@
+import { notStuckTaskReview } from "../issue-blocker-attention-probe.js";
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
@@ -3617,6 +3618,8 @@ export function recoveryService(
           eq(issues.parentId, issue.id),
           visibleIssueCondition(),
           notInArray(issues.status, ["done", "cancelled"]),
+          // An agent asked to get this task moving is not work on it.
+          notStuckTaskReview(),
         ),
       );
   }
@@ -3636,6 +3639,8 @@ export function recoveryService(
           ...(sameWorkspaceOnly ? [eq(issues.projectWorkspaceId, issue.projectWorkspaceId!)] : []),
           visibleIssueCondition(),
           notInArray(issues.status, ["done", "cancelled"]),
+          // An agent asked to get this task moving is not work on it.
+          notStuckTaskReview(),
         ),
       );
     const openChildren = [] as Array<{ id: string; identifier: string | null }>;
