@@ -764,7 +764,7 @@ export async function createApp(
   // the one endpoint it authorizes (see the middleware for the contract).
   app.use(cloudControlMiddleware());
   // What the actor is (a signed-in person, an instance admin) for the writers deep in a service: a primary agent
-  // is made only on a signed-in person's hire, and only an instance admin renames one.
+  // is made only on a signed-in person's hire, and only an import or the local board may rename one.
   app.use(requestAttribution());
   app.use(authorizationReadScope);
   app.use(supportSessionAnswers(db));

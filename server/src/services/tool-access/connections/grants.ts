@@ -7,6 +7,7 @@ import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnectionGrant } from "./projection.js";
+import { retireConnectionIntentGrants } from "../connection-intent-policies.js"; // Fork: retire access with the grant.
 import { actorBinding } from "../actor.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
 import type { ActorInfo } from "../types.js";
@@ -438,6 +439,8 @@ replaceConnectionGrantMembers: async (
         const [target] = await tx.select({ agentId: connectionGrantDelegations.agentId }).from(connectionGrantDelegations)
           .where(and(eq(connectionGrantDelegations.id, delegationId), eq(connectionGrantDelegations.companyId, connection.companyId), eq(connectionGrantDelegations.grantId, grantId)));
         if (!target) return undefined;
+        // Fork: the delegation still identifies the agent here, inside the grant lock.
+        await retireConnectionIntentGrants(tx, connection.companyId, [grantId], [target.agentId]);
         await tx.select({ id: agents.id }).from(agents)
           .where(and(eq(agents.companyId, connection.companyId), eq(agents.id, target.agentId))).for("no key update");
         const [removed] = await tx
@@ -591,6 +594,10 @@ replaceConnectionGrantMembers: async (
           .where(and(eq(connectionGrants.id, grantId), eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
           .for("update");
         if (!lockedGrant) throw notFound("Connection grant not found");
+        // Fork: resolve the affected agents before the grant loses its delegation rows.
+        if (lockedGrant.status !== "revoked") {
+          await retireConnectionIntentGrants(tx, connection.companyId, [grantId]);
+        }
         await lockAgentRuntimeEvents(tx, connection.companyId, { allActive: true });
         const removedDelegations = lockedGrant.kind === "agent" ? [] : await tx
           .delete(connectionGrantDelegations)
