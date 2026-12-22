@@ -26,19 +26,22 @@ async function watchPlaces(page: Page, texts: string[]) {
   return () => page.evaluate(() => (window as any).__places as Record<string, string[]>);
 }
 
-/** Every line that matched, in any frame since the page was opened. */
+/** Every line that matched, in any frame since the page was opened, also before a reload. */
 async function watchFor(page: Page, words: RegExp) {
+  const said = new Set<string>();
+  await page.exposeFunction("__say", (line: string) => { said.add(line); });
   await page.addInitScript(source => {
-    const seen = new Set<string>();
-    (window as any).__said = seen;
     const look = () => {
-      for (const line of document.body?.innerText.split("\n") ?? []) if (new RegExp(source, "i").test(line)) seen.add(line);
+      for (const line of document.body?.innerText.split("\n") ?? []) if (new RegExp(source, "i").test(line)) (window as any).__say(line);
       requestAnimationFrame(look);
     };
     requestAnimationFrame(look);
   }, words.source);
-  return () => page.evaluate(() => [...(window as any).__said as Set<string>]);
+  return () => [...said];
 }
+
+/** These texts as the chat shows them now, from the top. One that is missing is not in the list, one drawn twice is in it twice. */
+const drawnTexts = async (page: Page, texts: string[]) => (await log(page).innerText()).split("\n").filter(line => texts.includes(line));
 
 // The agent's reply is running and cannot take another message, so each message waits for the next run. The person sees
 // ordinary messages in the chat, in the order sent, from the moment they are sent, and no second place for them.
@@ -60,8 +63,7 @@ test("messages sent while a reply is running stand in the chat at once, in order
     await expect(tray(page)).toHaveCount(0);
     await expect(page.getByText(/queued/i)).toHaveCount(0);
     expect(await places()).toEqual(Object.fromEntries(texts.map(text => [text, ["log"]])));
-    const drawn = await log(page).innerText();
-    expect(texts.map(text => drawn.indexOf(text))).toEqual([...texts.map(text => drawn.indexOf(text))].sort((a, b) => a - b));
+    expect(await drawnTexts(page, texts)).toEqual(texts);
 
     // Another look at the same chat shows the same: a reload while they still wait.
     await page.reload();
@@ -123,12 +125,7 @@ test("a waiting message can be edited and deleted where it stands, and a file st
   }
 });
 
-const inOrder = async (page: Page, texts: string[]) => {
-  const drawn = await log(page).innerText();
-  const at = texts.map(text => drawn.indexOf(text));
-  expect(at, drawn).toEqual([...at].sort((a, b) => a - b));
-  expect(Math.min(...at), drawn).toBeGreaterThanOrEqual(0);
-};
+const inOrder = async (page: Page, texts: string[]) => expect(await drawnTexts(page, texts)).toEqual(texts);
 
 for (const width of [393, 1280]) {
   test(`waiting messages are delivered in the order sent and keep their place at ${width}px`, async ({ page, request }, info) => {
@@ -169,7 +166,7 @@ test("no line speaks of a recovery while three messages wait for their turn", as
     await expect(log(page).getByText("Turn started before feature disable.")).toBeVisible({ timeout: 60_000 });
     for (const text of ["First, the invoice.", "Second, the total.", "Third, the date."]) await send(page, text);
     await expect(log(page).getByText(/Reply generation \d+: Third, the date\./)).toBeVisible({ timeout: 90_000 });
-    expect(await said()).toEqual([]);
+    expect(said()).toEqual([]);
   } finally {
     await f.restore();
   }
@@ -201,7 +198,7 @@ test("a card answered during a reply stands as the answer, not as the text for t
     await expect(log(page).getByText(/Reply generation \d+: Clarification received\./)).toBeVisible({ timeout: 90_000 });
     await expect.poll(async () => (await queue()).length).toBe(0);
     await expect(log(page).getByText("Answered questions")).toHaveCount(1);
-    expect(await said()).toEqual([]);
+    expect(said()).toEqual([]);
   } finally {
     await f.restore();
   }
@@ -223,10 +220,7 @@ for (const width of [393, 1280]) test(`a waiting message can be moved before the
     const chat = await json(await request.get(f.chatPath));
     const stored = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries
       .map((entry: { comment: { body: string } }) => entry.comment.body);
-    const drawn = async () => {
-      const text = await log(page).innerText();
-      return [first, second, third].sort((a, b) => text.indexOf(a) - text.indexOf(b));
-    };
+    const drawn = () => drawnTexts(page, [first, second, third]);
     // The page shows the new place at once, before the server has answered.
     const order = /\/api\/issues\/[^/]+\/queued-comments\/order$/;
     let answer = () => {};
@@ -276,10 +270,7 @@ test("a waiting message moves at once also while messages wait behind a new sess
     await expect.poll(async () => (await queue()).waitingCommentIds?.length ?? 0, { timeout: 20_000 }).toBeGreaterThanOrEqual(4);
     const bodies = new Map<string, string>((await json(await request.get(`/api/issues/${chat.id}/comments`))).map((c: { id: string; body: string }) => [c.id, c.body]));
     const stored = async () => ((await queue()).waitingCommentIds as string[]).map(id => bodies.get(id)!).filter(body => body !== "/new");
-    const drawn = async () => {
-      const text = await log(page).innerText();
-      return [first, second, third, after].sort((a, b) => text.indexOf(a) - text.indexOf(b));
-    };
+    const drawn = () => drawnTexts(page, [first, second, third, after]);
     const up = page.getByRole("button", { name: "Move message up" });
     await expect(up).toHaveCount(2, { timeout: 20_000 });
     const order = /\/api\/issues\/[^/]+\/queued-comments\/order$/;
