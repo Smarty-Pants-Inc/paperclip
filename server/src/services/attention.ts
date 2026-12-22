@@ -1,3 +1,4 @@
+import { STUCK_TASK_CARD_REASON } from "@paperclipai/shared";
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
@@ -1711,6 +1712,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         bundleRows,
         pendingJoins,
         blockedIssues,
+        stuckGate,
         blockedRowById,
         usedFastBlockedOrder,
         blockerAttentionOf,
@@ -2013,7 +2015,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               return {
                 issueId: recovery.sourceIssueId,
                 ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
-                companyScoped: recovery.ownerType === "board" && !providerLimit,
+                // Once its agents could not move the task, its hold is a person's card, not only the company's.
+                companyScoped: recovery.ownerType === "board" && !providerLimit && !stuckGate.handedToPerson(recovery.sourceIssueId),
               };
             }
             if (recovery.ownerType === "board") {
@@ -2060,7 +2063,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const descriptor = issue.unblockDescriptor;
           const humanOwnerMatches = descriptor?.owner === "board"
             || (descriptor?.owner && "userId" in descriptor.owner && descriptor.owner.userId === options.userId);
-          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue)) {
+          if (descriptor && humanOwnerMatches && isProspectiveBlockedTransition(issue) && stuckGate.ownerCardDue(issue.id)) {
             const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
             const ownerDedupKey = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;
             if (!summaryOnly) {
@@ -2105,7 +2108,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             }, { key: `blocked:${issue.id}`, anchor: true });
           }
           const blockerAttention = blockerAttentionOf(issue);
-          if (!terminalBlockerRequiresAttention(blockerAttention)) continue;
+          if (!terminalBlockerRequiresAttention(blockerAttention)
+            || !stuckGate.personDue(issue.id, blockerAttention.terminalBlockerIssueId)) continue;
           const issueSummary = countsOnly ? null : getExecutionIssue(issue.id);
           const terminalIssueId = blockerAttention.terminalBlockerIssueId ?? issue.id;
           const terminalSummary = (countsOnly && terminalIssueId === issue.id
@@ -2159,7 +2163,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             companyId,
             sourceKind: "blocker_attention",
             subject: issueSubject(prefix, candidate.terminalSummary),
-            whyNow: candidate.state === "needs_attention"
+            whyNow: stuckGate.on ? STUCK_TASK_CARD_REASON : candidate.state === "needs_attention"
               ? "Needs human attention."
               : "Choose the next owner or action.",
             decisionVerbs: decisionVerbs(
@@ -2198,6 +2202,10 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           const stalled = reviewAttention?.state === "stalled";
           if (!requiresReviewAttention({ hasHumanParticipant, hasUserAssignee: Boolean(review.assigneeUserId),
             hasPendingApproval: Boolean(pendingApprovalId), stalled })) continue;
+          // A review that only lost its way forward goes to its agents first. A person's own review shows at once.
+          if (stalled && !stuckGate.personDue(review.id)
+            && !requiresReviewAttention({ hasHumanParticipant, hasUserAssignee: Boolean(review.assigneeUserId),
+              hasPendingApproval: Boolean(pendingApprovalId), stalled: false })) continue;
           const issue = summaryOnly ? review : getExecutionIssue(review.id);
           if (!issue) continue;
           const dedupKey = `review:${review.id}`;
@@ -2750,7 +2758,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           if (!state || item.sourceKind !== "blocker_attention") continue;
           const blockedTaskCount = blockedWorkCounts.get(item.subject.id) ?? 0;
           const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
-          if (blockedTaskCount > 0) {
+          if (blockedTaskCount > 0 && item.whyNow !== STUCK_TASK_CARD_REASON) {
             item.whyNow = state === "needs_attention"
               ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
               : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;

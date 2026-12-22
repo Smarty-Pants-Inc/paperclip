@@ -298,6 +298,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableFastResponses: parsed.data.enableFastResponses ?? false,
       enableDecisionPrioritization: parsed.data.enableDecisionPrioritization ?? false,
       enableGoalsSidebarLink: parsed.data.enableGoalsSidebarLink ?? false,
+      enableStuckTaskQuietPeriod: parsed.data.enableStuckTaskQuietPeriod ?? false,
+      enableAgentsFirstStuckTasks: parsed.data.enableAgentsFirstStuckTasks ?? false,
       enableServerInfoDebugView: parsed.data.enableServerInfoDebugView ?? false,
       enablePaperclipDeveloperMode: parsed.data.enablePaperclipDeveloperMode ?? false,
       enableSimplifiedEnglishInteractions: parsed.data.enableSimplifiedEnglishInteractions ?? false,

@@ -466,6 +466,9 @@ export type IssueWatchdogDiscoveryKind = (typeof ISSUE_WATCHDOG_DISCOVERY_KINDS)
 export const ISSUE_SURFACE_VISIBILITIES = ["default", "plugin_operation"] as const;
 export type IssueSurfaceVisibility = (typeof ISSUE_SURFACE_VISIBILITIES)[number];
 
+/** Why a stuck task is on a person's card once its agents were asked first (enableAgentsFirstStuckTasks). */
+export const STUCK_TASK_CARD_REASON = "No agent got this task moving. Unblock it, reassign it, or nudge its owner.";
+
 export const ISSUE_RECOVERY_ACTION_KINDS = [
   "missing_disposition",
   "deliberate_wait_without_target",
