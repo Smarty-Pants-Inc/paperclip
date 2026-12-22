@@ -13,6 +13,9 @@ import { readTranscriptRequest } from "./read-transcript-request";
 
 const EVENT_PAGE_SIZE = 1_000;
 const EVENT_POLL_INTERVAL_MS = 2_000;
+// A chat's live line becomes ready within a second or two of the chat opening. A history read this young goes on through that;
+// an older one may hang on a connection that died with the socket, or in sleep, and starts again.
+const YOUNG_READ_MS = 5_000;
 
 interface SavedNativeHistory {
   events: HeartbeatRunEvent[];
@@ -101,6 +104,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   // full read may land after the startup step it answers. Either source tells the page the computer was reused.
   const [liveEnvironmentByRun, setLiveEnvironmentByRun] = useState<ReadonlyMap<string, "reused" | "fresh">>(new Map());
   const historyReadsRef = useRef(new Map<string, AbortSignal>());
+  const readStartedAtRef = useRef(new WeakMap<AbortSignal, number>());
   const interruptedReadsRef = useRef(new Set<string>());
   // Runs whose terminal status the socket delivered before the run list caught up.
   const endedRunsRef = useRef(new Set<string>());
@@ -194,15 +198,25 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     // run. Every other run is disposed here and re-read below, as on Retry.
     const settled = (run: NativeRunTranscriptSource) => !isLive(run.status) && hydratedStatusByRun.get(run.id)?.status === run.status
       && !errorsByRun.has(run.id) && !historyReadsRef.current.has(run.id) && !sequence(run.id).needsCatchup;
+    // Started again from the first row, a read under way would only fetch the same history twice.
+    const readingNow = (id: string) => {
+      const read = historyReadsRef.current.get(id);
+      return read !== undefined && Date.now() - (readStartedAtRef.current.get(read) ?? 0) < YOUNG_READ_MS;
+    };
     // Reconcile each run's reader, not the whole effect's shared lifetime.
     // Adding/removing a sibling or changing its status must not abort this run.
     for (const [id, lifetime] of readLifetimesRef.current) {
       const run = runsById.get(id);
-      if (options.enabled === false || refreshExisting || !run || (streamChanged && !settled(run))
-        || lifetime.status !== run.status || lifetime.conversationOnly !== Boolean(run.conversationOnly)) {
-        lifetime.dispose();
-        readLifetimesRef.current.delete(id);
+      const keep = options.enabled !== false && !refreshExisting && run !== undefined
+        && lifetime.status === run.status && lifetime.conversationOnly === Boolean(run.conversationOnly);
+      if (keep && (!streamChanged || settled(run))) continue;
+      if (keep && readingNow(id)) {
+        // A running reply may have stored rows the line did not carry: read on from the last row once this read is in.
+        if (isLive(run.status)) refreshByRunRef.current.get(id)?.(true);
+        continue;
       }
+      lifetime.dispose();
+      readLifetimesRef.current.delete(id);
     }
     if (options.enabled === false) return;
     const changedModes = new Set<string>();
@@ -267,6 +281,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
         window.clearTimeout(timer);
         timer = undefined;
         historyReadsRef.current.set(run.id, controller.signal);
+        readStartedAtRef.current.set(controller.signal, Date.now());
         let failed = false;
         try {
           const saved = savedHistory.get(run.id);
@@ -317,7 +332,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
           }
           // Commit this run's cursor with its rows. A slow sibling must neither
           // hold its readiness hostage nor stall live polling for this run.
-          readThroughRef.current.delete(run.id);
+          if (!pendingRefresh) readThroughRef.current.delete(run.id);
           const historyCursor = run.conversationOnly ? Math.max(cursor, observedBeforeRead) : cursor;
           cursorByRunRef.current.set(run.id, historyCursor);
           tracked.confirm(historyCursor);
