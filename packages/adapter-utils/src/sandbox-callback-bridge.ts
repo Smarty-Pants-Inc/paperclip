@@ -34,6 +34,9 @@ const DEFAULT_BRIDGE_POLL_INTERVAL_MS = 100;
 // locally, so an inactive bridge needs no polling commands.
 const SANDBOX_CALLBACK_BRIDGE_INACTIVE_MARKER = "inactive";
 const INACTIVE_BRIDGE_RESPONSE_TIMEOUT_MS = 2_000;
+const IDLE_GITHUB_CREDENTIALS_PATH = "/runtime-tools/github/credentials";
+const IDLE_GITHUB_DENIAL = { status: 403, body: JSON.stringify({ error: "No active GitHub run" }) };
+const IDLE_GITHUB_UNKNOWN = { status: 404, body: JSON.stringify({ error: "Unknown GitHub session operation" }) };
 // How long one `expectRequest()` hold keeps the short poll. Each poll is a
 // sandbox listing, so a caller whose check hangs must not keep the short poll
 // for its whole timeout.
@@ -964,6 +967,9 @@ export async function startSandboxCallbackBridgeWorker(input: {
   let stopping = false;
   let pollingPaused = false;
   let resumePoll: (() => void) | undefined;
+  // Fork: true from a resume until a poll that started after it has been read. What such a poll finds was asked while no
+  // run was active, so it gets the idle answer from here: the host would answer it for the run that has just started.
+  let queuedWhilePaused = false;
   let inFlight = 0;
   let settled = false;
   let stopDeadline = Number.POSITIVE_INFINITY;
@@ -1005,6 +1011,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
     markerChange = new AbortController();
     const { signal } = markerChange;
     if (!pause) {
+      if (pollingPaused) queuedWhilePaused = true;
       pollingPaused = false;
       lastSuccessfulIterationAt = Date.now();
       resumePoll?.();
@@ -1106,7 +1113,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
   };
   const inFlightRequestGuards = new Map<string, RequestFinalizeGuard>();
 
-  const processRequestFile = async (fileName: string) => {
+  const processRequestFile = async (fileName: string, askedWhilePaused = false) => {
     // Skip a request that already has an active attempt. The guard map holds only
     // in-flight attempts; the attempt's finally removes its guard when it ends. A
     // file that still has a guard is in flight, or it waits for its aborted-handler
@@ -1259,6 +1266,15 @@ export async function startSandboxCallbackBridgeWorker(input: {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ error: "Bridge host body capacity is busy. Retry later." }),
           completedAt: new Date().toISOString() });
+        return;
+      }
+      if (askedWhilePaused) { // Fork: the gateway's own answer to a request that waited out the grace.
+        await finalize({
+          id: request.id,
+          ...(request.method === "POST" && request.path === IDLE_GITHUB_CREDENTIALS_PATH ? IDLE_GITHUB_DENIAL : IDLE_GITHUB_UNKNOWN),
+          headers: { "content-type": "application/json" },
+          completedAt: new Date().toISOString(),
+        });
         return;
       }
       const denialReason = await authorizeRequest(request);
@@ -1676,6 +1692,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
           continue;
         }
         let fileNames: string[];
+        const startedAfterResume = queuedWhilePaused; // Fork
         try {
           fileNames = await withTimeout(
             input.client.listJsonFiles(directories.requestsDir),
@@ -1703,6 +1720,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
           await new Promise((resolve) => setTimeout(resolve, backoffMs));
           continue;
         }
+        const askedWhilePaused = queuedWhilePaused; // Fork: also for a poll that was under way when the run started.
+        if (startedAfterResume) queuedWhilePaused = false;
         // A file whose attempt is still in flight (or waiting on its 504
         // backstop) is not actionable: `processRequestFile` would skip it via
         // the guard map. Treat an all-guarded listing like an empty one and
@@ -1748,10 +1767,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
             await withTimeout(
               input.runtimeSpan
                 ? input.runtimeSpan(CALLBACK_BRIDGE_RELAY_REQUEST_SPAN, () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, askedWhilePaused),
                   )
                 : runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, askedWhilePaused),
                   ),
               iterationTimeoutMs,
               `Sandbox callback bridge process request ${fileName}`,

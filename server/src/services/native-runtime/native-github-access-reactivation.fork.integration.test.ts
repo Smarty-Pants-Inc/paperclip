@@ -103,3 +103,51 @@ it.each([false, true])("serves the next GitHub run from the host (one failed mar
     await rm(directory, { recursive: true, force: true });
   }
 }, 45_000);
+
+// A command that an ended run left behind asks while no run is active. The next run starts before the gateway's grace is over.
+// That run can belong to another person, so the old command must get the refusal it would have had, never the new run's answer.
+it.each([0, 1_000])("denies what was asked while idle, although the next run starts %i ms later", async (waitMs) => {
+  const directory = await mkdtemp(join(tmpdir(), "paperclip-fork-github-bridge-handoff-"));
+  const scope = { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID() };
+  const runB = randomUUID(), hostRuns: string[] = [];
+  const execute: CommandManagedRuntimeRunner["execute"] = async (command) => {
+    const startedAt = new Date().toISOString();
+    const child = promisify(execFile)(command.command, command.args ?? [], {
+      cwd: command.cwd ?? directory, env: { ...process.env, ...command.env }, timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    child.child.stdin?.on("error", () => undefined);
+    child.child.stdin?.end(command.stdin ?? "");
+    return { ...await child, startedAt, exitCode: 0, signal: null, timedOut: false, pid: null };
+  };
+  let broker: Awaited<ReturnType<typeof createNativeGitHubAccess>> | undefined;
+  try {
+    await promisify(execFile)("/usr/bin/git", ["init", "-q", directory]);
+    broker = await createNativeGitHubAccess({
+      scope, cwd: directory, env: { PATH: process.env.PATH },
+      target: { kind: "remote", transport: "sandbox", providerKey: "fake-boat", remoteCwd: directory,
+        runner: { execute }, streamRunLogs: false },
+      resolveCredentials: async ({ runId }) => { hostRuns.push(runId); return { status: "unavailable", runId }; },
+    });
+    const { env } = broker;
+    const queue = join(env.PAPERCLIP_GITHUB_LAUNCHER_DIR, "paperclip-bridge", "queue"), marker = join(queue, "inactive");
+    const request = async () => {
+      const response = await fetch(`${env.PAPERCLIP_GITHUB_BROKER_URL}/runtime-tools/github/credentials`, { method: "POST", body: "{}",
+        headers: { authorization: `Bearer ${env.PAPERCLIP_GITHUB_BRIDGE_TOKEN}`, "content-type": "application/json" } });
+      return [response.status, await response.json()];
+    };
+    broker.activate({ ...scope, runId: randomUUID() })();
+    await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
+    const old = request();
+    await vi.waitFor(async () => expect((await readdir(join(queue, "requests"))).filter((name) => name.endsWith(".json"))).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const releaseB = broker.activate({ ...scope, runId: runB });
+    expect(await old).toEqual([403, { error: "No active GitHub run" }]);
+    expect(hostRuns, "the host never saw it").toEqual([]);
+    expect(await request()).toEqual([200, { status: "unavailable", runId: runB }]);
+    expect(hostRuns).toEqual([runB]);
+    releaseB();
+  } finally {
+    await broker?.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 45_000);
