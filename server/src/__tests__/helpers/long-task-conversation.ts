@@ -6,7 +6,9 @@ import { expect } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { syncAgentAdapterEnvBindings } from "../../services/agent-secret-bindings.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { secretService } from "../../services/secrets.js";
 import { fakeCodexAppServer, type nativeRestartFixture } from "./native-restart.js";
 
 const object = (value: unknown) => (value ?? {}) as Record<string, any>;
@@ -17,7 +19,9 @@ const object = (value: unknown) => (value ?? {}) as Record<string, any>;
  * around the fake app server that writes down the text of every turn the Runner starts.
  */
 export async function longTaskConversation(fixture: ReturnType<typeof nativeRestartFixture>, options: {
-  history: number; bytes: number; runs: number; actionsPerRun: number }) {
+  history: number; bytes: number; runs: number; actionsPerRun: number;
+  /** The value of the agent's own secret, which only its environment resolves for a run. */
+  agentSecret?: string }) {
   const { companyId, runtimeRoot, temporary } = fixture.current;
   const db = createDb(temporary.connectionString);
   const agentId = randomUUID(), issueId = randomUUID(), person = randomUUID();
@@ -54,6 +58,12 @@ child.on('exit', code => process.exit(code ?? 0));
   await db.update(companies).set({ defaultResponsibleUserId: person }).where(eq(companies.id, companyId));
   await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
     adapterConfig: { provider: "codex", model: "test-model", lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
+  if (options.agentSecret) {
+    const secretsSvc = secretService(db), secret = await secretsSvc.create(companyId, { name: `Token ${agentId}`, provider: "local_encrypted", value: options.agentSecret });
+    const adapterConfig = { provider: "codex", model: "test-model", lifecycleMode: "per_turn", env: { LEDGER_TOKEN: { type: "secret_ref", secretId: secret.id } } };
+    await db.update(agents).set({ adapterConfig }).where(eq(agents.id, agentId));
+    await syncAgentAdapterEnvBindings({ secretsSvc, companyId, agentId, adapterConfig });
+  }
   await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
     assigneeAgentId: agentId, responsibleUserId: person, createdByUserId: person });
   const start = Date.now() - (options.history + 24 * 60) * 60_000, old: string[] = [], earlierRuns: string[] = [];
