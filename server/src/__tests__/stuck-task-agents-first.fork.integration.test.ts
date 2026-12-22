@@ -38,8 +38,8 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
     const start = Date.now();
     let at = start;
     const rule = stuckTaskAgentsFirst(h.db, { now: () => new Date(at),
-      settings: async () => {
-        const flags = await instanceSettingsService(h.db).getExperimental();
+      settings: async reader => {
+        const flags = await instanceSettingsService(h.db).getExperimentalReadOnly(reader);
         return { enabled: flags.enableStuckTaskQuietPeriod, askAgents: flags.enableAgentsFirstStuckTasks };
       } });
     const watchdogs = taskWatchdogService(h.db);
@@ -47,6 +47,18 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
       /** One server pass at this many minutes after the task got stuck. */
       async pass(minutes: number) {
         at = start + minutes * MINUTE;
+        await rule.reconcile({ companyId });
+        await watchdogs.reconcileTaskWatchdogs({ companyId });
+      },
+      /** Real time passes: everything this rule reads gets older, and then one server pass runs. */
+      async later(minutes: number) {
+        const age = sql.raw(`interval '${minutes} minutes'`);
+        await h.db.execute(sql`update activity_log set created_at = created_at - ${age} where company_id = ${companyId}`);
+        await h.db.execute(sql`update issue_watchdogs set created_at = created_at - ${age}, updated_at = updated_at - ${age} where company_id = ${companyId}`);
+        await h.db.execute(sql`update issues set updated_at = updated_at - ${age}, completed_at = completed_at - ${age} where company_id = ${companyId}`);
+        await h.db.execute(sql`update heartbeat_runs set started_at = started_at - ${age}, finished_at = finished_at - ${age} where company_id = ${companyId}`);
+        await h.db.execute(sql`update issue_recovery_full_passes set started_at = started_at - ${age} where company_id = ${companyId}`);
+        at = Date.now();
         await rule.reconcile({ companyId });
         await watchdogs.reconcileTaskWatchdogs({ companyId });
       },
@@ -200,7 +212,8 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
     await s.pass(12);
     await s.finishReview(end);
     await s.pass(31);
-    expect([...await s.steps(first), ...await s.steps(middle)]).toEqual([]);
+    // The waiting tasks have a clock and nothing more: no agent is asked about them, and no card is made for them.
+    for (const id of [first, middle]) expect((await s.steps(id)).map(step => step.action)).toEqual(["issue.stuck_started"]);
     const [start] = await h.db.select({ at: issueWatchdogs.createdAt }).from(issueWatchdogs).where(eq(issueWatchdogs.issueId, end));
     await h.db.update(issues).set({ updatedAt: new Date(Date.now() + 40 * MINUTE) }).where(eq(issues.id, end));
     expect(await s.cards()).toMatchObject([{ subject: { id: end }, activityAt: start!.at.toISOString() }]);
@@ -387,18 +400,152 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
     await s.pass(0);
     await s.pass(11);
     expect(await s.finishReview(parked)).toMatchObject({ watchdogAgentId: s.managerId, watchdogIssueId: expect.any(String) });
-    expect(await s.steps(waiting)).toEqual([]);
     expect(await s.cards()).toEqual([]);
     await s.pass(31);
+    expect((await s.steps(waiting)).map(step => step.action)).toEqual(["issue.stuck_started"]);
     expect(await s.cards()).toMatchObject([{ subject: { id: parked }, whyNow: STUCK_TASK_CARD_REASON }]);
+  }, 60_000);
+
+  it.each(["someone else", "the task's own agent", "someone else while no agent has the task"])("reaches a person when the parked blocker is replaced every ten minutes by %s", async who => {
+    const s = await setup(true, false);
+    const waiting = await stuckTask(s.companyId, s.workerId, { identifier: "WTG-7", ...(who.endsWith("has the task") ? { assigneeAgentId: null } : {}) });
+    let end = "";
+    const replace = async (round: number) => {
+      const own = who !== "the task's own agent" ? null : (await h.db.insert(heartbeatRuns).values({ companyId: s.companyId, agentId: s.workerId, issueId: waiting,
+        scopeKind: "issue", status: "running", contextSnapshot: { issueId: waiting }, startedAt: new Date() }).returning())[0]!;
+      // A pass sees the task while its agent works on it.
+      if (own) await s.later(0);
+      const old = end;
+      end = await stuckTask(s.companyId, s.managerId, { identifier: `BLG-${round + 2}`, status: "backlog" });
+      await issueService(h.db).update(waiting, { blockedByIssueIds: [end] });
+      if (old) await issueService(h.db).update(old, { status: "cancelled" });
+      if (own) await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, own.id));
+    };
+    await replace(0);
+    await s.later(0);
+    for (const round of [1, 2]) {
+      await s.later(9);
+      await replace(round);
+      await s.later(1);
+      expect(await s.cards()).toEqual([]);
+    }
+    await s.later(9);
+    expect(await s.cards()).toEqual([]);
+    await s.later(2);
+    // One card, for the blocker of this moment, dated from when the waiting task got stuck.
+    const [card, ...more] = await s.cards();
+    expect(more).toEqual([]);
+    expect(card).toMatchObject({ subject: { id: end }, whyNow: STUCK_TASK_CARD_REASON });
+    expect(Date.now() - Date.parse(card!.activityAt)).toBeGreaterThan(30 * MINUTE);
+    await replace(3);
+    await s.later(1);
+    expect((await s.cards()).map(item => item.subject.id)).toEqual([end]);
+  }, 60_000);
+
+  it("asks only about the blocker of the moment, and reaches a person after two hours when none lasts long enough", async () => {
+    const s = await setup();
+    // Asked about itself first. Then it waits for another task.
+    const waiting = await stuckTask(s.companyId, s.workerId, { identifier: "WTG-9" });
+    await s.later(0);
+    await s.later(11);
+    const [asked] = await h.db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, waiting));
+    expect(asked).toMatchObject({ status: "active", watchdogIssueId: expect.any(String) });
+    const ends: string[] = [];
+    const replace = async () => {
+      const old = ends.at(-1);
+      ends.push(await stuckTask(s.companyId, s.managerId, { identifier: `BLH-${ends.length + 2}`, status: "backlog" }));
+      await issueService(h.db).update(waiting, { blockedByIssueIds: [ends.at(-1)!] });
+      if (old) await issueService(h.db).update(old, { status: "cancelled" });
+    };
+    // The asked agent's answer: this waits for that.
+    await issueService(h.db).update(asked!.watchdogIssueId!, { status: "done" });
+    for (let round = 0; round < 12; round += 1) {
+      await replace();
+      await s.later(0);
+      expect(await s.cards()).toEqual([]);
+      await s.later(9);
+    }
+    await s.later(2);
+    expect((await s.cards()).map(card => card.subject.id)).toEqual([ends.at(-1)]);
+    expect((await s.steps(waiting)).map(step => step.action)).toEqual(["issue.stuck_started", "issue.stuck_agent_asked", "issue.stuck_person_asked"]);
+    for (const id of ends) expect((await s.steps(id)).map(step => step.action)).not.toContain("issue.stuck_person_asked");
+  }, 60_000);
+
+  it("starts a new count for a task that fails after the blocker it waited on was finished", async () => {
+    const s = await setup(true, false);
+    const waiting = await stuckTask(s.companyId, s.workerId, { identifier: "WTG-8" });
+    const parked = await stuckTask(s.companyId, s.managerId, { identifier: "BLG-9", status: "backlog" });
+    await issueService(h.db).update(waiting, { blockedByIssueIds: [parked] });
+    await s.later(0);
+    await s.later(25);
+    await issueService(h.db).update(parked, { status: "in_progress" });
+    const [run] = await h.db.insert(heartbeatRuns).values({ companyId: s.companyId, agentId: s.managerId, issueId: parked, scopeKind: "issue",
+      status: "running", contextSnapshot: { issueId: parked }, startedAt: new Date() }).returning();
+    await s.later(1);
+    await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
+    await issueService(h.db).update(parked, { status: "done" });
+    await issueService(h.db).update(waiting, { status: "in_progress" });
+    await s.later(5);
+    await issueService(h.db).update(waiting, { status: "blocked" });
+    for (const minutes of [1, 28]) {
+      await s.later(minutes);
+      expect(await s.cards()).toEqual([]);
+    }
+    await s.later(3);
+    expect((await s.cards()).map(card => card.subject.id)).toEqual([waiting]);
+  }, 60_000);
+
+  it("shows a request that an agent wrote over Paperclip's own block at once", async () => {
+    const s = await setup(true, false);
+    await s.pass(0);
+    const action = "Check the failed run, then Retry the task.";
+    const id = await stuckTask(s.companyId, s.workerId, { blockedTransitionAt: new Date(), unblockDescriptor: { owner: "board", action } });
+    const decision = await platformDecision(s.companyId, id, s.workerId, randomUUID(), "native_run_failed_continuation_exhausted", action);
+    await h.db.update(issues).set({ lastStatusDecisionId: decision }).where(eq(issues.id, id));
+    await s.pass(1);
+    expect(await s.cards()).toEqual([]);
+    await issueService(h.db).update(id, { status: "blocked", unblockDescriptor: { owner: "board", action: "Sign in to the bank." } });
+    expect(await s.cards()).toMatchObject([{ subject: { id }, whyNow: "Sign in to the bank." }]);
+    await s.pass(2);
+    expect(await s.cards()).toMatchObject([{ subject: { id }, whyNow: "Sign in to the bank." }]);
+  }, 60_000);
+
+  it("shows every card again when it is switched off while a pass is under way", async () => {
+    const s = await setup(true, false);
+    const id = await stuckTask(s.companyId, s.workerId);
+    const settings = instanceSettingsService(h.db);
+    const server = () => stuckTaskAgentsFirst(h.db, { settings: async reader => {
+      const flags = await settings.getExperimentalReadOnly(reader);
+      return { enabled: flags.enableStuckTaskQuietPeriod, askAgents: flags.enableAgentsFirstStuckTasks };
+    } });
+    // Hold the pass at its first step, switch off, let another server clean up, then let the pass go on.
+    let pass: Promise<void>;
+    await h.db.transaction(async tx => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`stuck-task:${id}`}))`);
+      pass = server().reconcile({ companyId: s.companyId });
+      for (let waiting = 0; !waiting;) {
+        [waiting] = (await h.db.execute<{ n: number }>(sql`select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted`)).map(row => row.n) as [number];
+      }
+      await settings.updateExperimental({ enableStuckTaskQuietPeriod: false });
+      expect(await server().runDue()).toBeNull();
+    });
+    await pass!;
+    expect((await s.cards()).map(card => card.subject.id)).toEqual([id]);
+    expect(await h.db.select().from(issueWatchdogs).where(and(eq(issueWatchdogs.issueId, id), eq(issueWatchdogs.status, "waiting")))).toEqual([]);
+    // Switched on again: a server that still read "off" does not undo the new pass.
+    await settings.updateExperimental({ enableStuckTaskQuietPeriod: true });
+    await server().reconcile({ companyId: s.companyId });
+    await stuckTaskAgentsFirst(h.db, { settings: async reader => ({ enabled: Boolean(reader) && (await settings.getExperimentalReadOnly(reader)).enableStuckTaskQuietPeriod,
+      askAgents: false }) }).runDue();
+    expect(await s.cards()).toEqual([]);
   }, 60_000);
 
   it("runs one pass for all servers, and leaves the database alone while it is off", async () => {
     const s = await setup();
     const id = await stuckTask(s.companyId, s.workerId);
     const settings = instanceSettingsService(h.db);
-    const server = () => stuckTaskAgentsFirst(h.db, { settings: async () => {
-      const flags = await settings.getExperimentalReadOnly();
+    const server = () => stuckTaskAgentsFirst(h.db, { settings: async reader => {
+      const flags = await settings.getExperimentalReadOnly(reader);
       return { enabled: flags.enableStuckTaskQuietPeriod, askAgents: flags.enableAgentsFirstStuckTasks };
     } });
     const due = await Promise.all([server().runDue(), server().runDue(), server().runDue()]);
@@ -471,15 +618,16 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
     "holds back the block Paperclip wrote after a failed run (%s), and never names a finished blocker", async (reasonCode) => {
     const s = await setup();
     await s.pass(0);
+    const action = "Check the failed run, then Retry the task.";
     const id = await stuckTask(s.companyId, s.workerId, { blockedTransitionAt: new Date(),
-      unblockDescriptor: { owner: "board", action: "Check the failed run, then Retry the task." } });
+      unblockDescriptor: { owner: "board", action } });
     const done = await stuckTask(s.companyId, s.managerId, { identifier: "FIN-1", status: "done" });
     await h.db.insert(issueRelations).values({ companyId: s.companyId, issueId: done, relatedIssueId: id, type: "blocks" });
     // Declared by an agent: at once, and without the finished blocker.
     const [declared] = await s.cards();
     expect(declared).toMatchObject({ subject: { id }, detail: { blockingIssue: null } });
     const decisionId = randomUUID();
-    const inserted = await platformDecision(s.companyId, id, s.workerId, decisionId, reasonCode);
+    const inserted = await platformDecision(s.companyId, id, s.workerId, decisionId, reasonCode, action);
     await h.db.update(issues).set({ lastStatusDecisionId: inserted }).where(eq(issues.id, id));
     expect(await s.cards()).toEqual([]);
     await s.pass(0);
@@ -493,7 +641,7 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
   }
 
   /** The saved decision of a run that failed twice: the block is Paperclip's, not an agent's. */
-  async function platformDecision(companyId: string, issueId: string, agentId: string, id: string, reasonCode: string) {
+  async function platformDecision(companyId: string, issueId: string, agentId: string, id: string, reasonCode: string, action: string) {
     const contractId = randomUUID(), runId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID();
     await h.db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
       schemaVersion: "paperclip.completion-contract.v1", policyVersion: "fixture", risk: "standard", completionAuthority: "server_arbiter",
@@ -507,7 +655,7 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
       triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: 0, policyVersion: "fixture", assessmentJson: {},
       inputDigest: assessmentId });
     await h.db.insert(statusDecisions).values({ id, companyId, issueId, runId, assessmentId, decisionVersion: 1, policyVersion: "fixture",
-      fromStatus: "in_progress", toStatus: "blocked", reasonCode, decisionJson: {},
+      fromStatus: "in_progress", toStatus: "blocked", reasonCode, decisionJson: { unblockDescriptor: { owner: "board", action } },
       decisionDigest: id, applicationState: "applied", appliedAt: new Date() });
     return id;
   }

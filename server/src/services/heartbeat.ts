@@ -1892,9 +1892,9 @@ export function heartbeatService(
 
   const taskWatchdogs = taskWatchdogService(db, { enqueueWakeup });
   const stuckTasks = stuckTaskAgentsFirst(db, {
-    settings: async () => {
+    settings: async reader => {
       // Uncached: the signal that starts a pass can arrive before the settings cache is dropped.
-      const flags = await instanceSettings.getExperimentalReadOnly();
+      const flags = await instanceSettings.getExperimentalReadOnly(reader);
       return { enabled: flags.enableStuckTaskQuietPeriod, askAgents: flags.enableAgentsFirstStuckTasks };
     },
   });
