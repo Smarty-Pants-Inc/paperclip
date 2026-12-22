@@ -2269,7 +2269,10 @@ function currentHandoverCapture(scope: string) {
   return capture;
 }
 
-function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession): void {
+/** Fork: the pauses before an idle session's refused save is tried again; the last one repeats. A test can shorten them. */
+export const warmCheckpointRepeat = { delaysMs: [5_000, 15_000, 45_000, 120_000, 300_000] };
+
+function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession, repeat = 0): void {
   const checkpoint = entry.checkpointWarm;
   if (!checkpoint) return;
   const runId = entry.runId;
@@ -2280,9 +2283,18 @@ function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession): voi
   // Release runs inside execution; its existing settlement event marks the
   // first safe capture opportunity, without a poll or an admission wait.
   const saving = Promise.resolve(warmNativeCheckpoints.get(scope)).then(() => settled).then(async () => {
-    if (isIdle()) await checkpoint(runId, isIdle);
+    return !isIdle() || await checkpoint(runId, isIdle);
   }).catch(error => {
     logger.warn({ err: error, runId }, "warm runner checkpoint skipped");
+    return false;
+  }).then(saved => {
+    // Fork: until the next message this box holds the only copy of the turn. Try again in the box as it is, without stopping its
+    // Runner. The pause is not part of this save: a close waits for the save, and nothing waits for the pause. A message, a
+    // close or another owner ends the repeats, because the session is not idle for this run any more.
+    if (saved || !isIdle()) return;
+    const { delaysMs } = warmCheckpointRepeat;
+    setTimeout(() => { if (isIdle()) startWarmNativeCheckpoint(scope, entry, repeat + 1); },
+      delaysMs[Math.min(repeat, delaysMs.length - 1)]).unref();
   }).finally(() => {
     if (warmNativeCheckpoints.get(scope) === saving) warmNativeCheckpoints.delete(scope);
     if (entry.checkpointInFlight === saving) delete entry.checkpointInFlight;
