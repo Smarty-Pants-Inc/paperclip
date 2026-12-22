@@ -119,7 +119,7 @@ import {
 import { Buffer } from "node:buffer";
 import { isDeepStrictEqual } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
-import { isExplicitContinuationRetryClaim } from "./explicit-continuation-retry-claim.js";
+import { explicitContinuationClaimRunColumns, isExplicitContinuationRetryClaim } from "./explicit-continuation-retry-claim.js";
 import { nativeManualAdmissionHoldsExecution } from "./native-runtime/native-runner-ownership.js";
 import { markdownToPlainText, parseMarkdown } from "chat";
 import { createExternalReviewWaitReader, type ExternalReviewWaitReader } from "./native-runtime/external-review-wait.js";
@@ -9354,7 +9354,7 @@ export function issueService(db: Db) {
       ]);
       const [existingRun, actorRun] = await Promise.all([
         tx
-          .select()
+          .select(explicitContinuationClaimRunColumns)
           .from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, input.expectedCheckoutRunId))
           .then((rows) => rows[0] ?? null),
@@ -9371,7 +9371,7 @@ export function issueService(db: Db) {
         return { adopted: null, latest: lockedIssue };
       }
       if (lockedIssue.executionRunId && lockedIssue.executionRunId !== input.expectedCheckoutRunId) {
-        const executionRun = await tx.select().from(heartbeatRuns)
+        const executionRun = await tx.select(explicitContinuationClaimRunColumns).from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("no key update")
           .then(rows => rows[0] ?? null);
         if (isExplicitContinuationRetryClaim(lockedIssue, executionRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
@@ -9511,7 +9511,7 @@ export function issueService(db: Db) {
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
       );
       const run = await tx
-        .select()
+        .select(explicitContinuationClaimRunColumns)
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, issue.executionRunId))
         .then((rows) => rows[0] ?? null);
@@ -9572,7 +9572,7 @@ export function issueService(db: Db) {
         sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.checkoutRunId} for no key update`,
       );
       const run = await tx
-        .select()
+        .select(explicitContinuationClaimRunColumns)
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, issue.checkoutRunId))
         .then((rows) => rows[0] ?? null);
@@ -9587,7 +9587,7 @@ export function issueService(db: Db) {
           sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${issue.executionRunId} for no key update`,
         );
         const executionRun = await tx
-          .select()
+          .select(explicitContinuationClaimRunColumns)
           .from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, issue.executionRunId))
           .then((rows) => rows[0] ?? null);
@@ -15120,7 +15120,7 @@ export function issueService(db: Db) {
         current.executionRunId !== checkoutRunId &&
         (current.assigneeAgentId === agentId || current.assigneeAgentId == null)
       ) {
-        const executionRun = await db.select().from(heartbeatRuns)
+        const executionRun = await db.select(explicitContinuationClaimRunColumns).from(heartbeatRuns)
           .where(eq(heartbeatRuns.id, current.executionRunId)).then(rows => rows[0] ?? null);
         const stale = !executionRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(executionRun.status);
         if (stale && !isExplicitContinuationRetryClaim({ ...current, companyId }, executionRun)) {
