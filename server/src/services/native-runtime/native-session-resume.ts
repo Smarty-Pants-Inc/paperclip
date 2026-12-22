@@ -25,7 +25,7 @@ import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
-import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
+import { freshContinuationSupersededSql } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
@@ -728,7 +728,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       runtimeMode: heartbeatRuns.runtimeMode,
       status: heartbeatRuns.status,
       errorCode: heartbeatRuns.errorCode,
-      supersededByFreshContinuation: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
+      supersededByFreshContinuation: freshContinuationSupersededSql(),
       createdAt: heartbeatRuns.createdAt,
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
@@ -1365,7 +1365,9 @@ export function rebindNativeSessionCheckpoint(input: {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
     if (!crash || !input.requireSameSession || input.previousRun.supersededByFreshContinuation !== true
-      || input.previousRun.errorCode !== NATIVE_PROVIDER_PROCESS_CRASHED || input.previousRun.id !== crash.sourceRunId
+      // Fork: only the exact delivered run-only cancellation may substitute for an attach crash.
+      || input.previousRun.errorCode !== (crash.cancelledTurn ? "cancelled" : NATIVE_PROVIDER_PROCESS_CRASHED)
+      || input.previousRun.id !== crash.sourceRunId
       || binding.companyId !== crash.companyId || binding.issueId !== crash.issueId || binding.agentId !== crash.agentId
       || binding.runId !== crash.runId || provider.kind !== "pi_rpc" || session.normalizedSessionId !== crash.nativeSessionId
       || saved.sessionId !== crash.sessionId || saved.providerSessionId !== crash.providerSessionId) return null;

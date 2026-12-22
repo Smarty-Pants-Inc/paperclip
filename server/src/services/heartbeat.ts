@@ -2623,7 +2623,8 @@ export function heartbeatService(
       const selectedAdapter = claimedAdapterType(run);
       // A direct adapter never enters native selection. Reject a changed provider
       // before either path can prepare work or publish a different session.
-      if (dispatchIssueId && run.contextSnapshot?.requireSameSession === true && run.runtimeMode !== "native" &&
+      // Fork: even a cut with no checkpoint was authorized only for the Pi provider.
+      if (dispatchIssueId && (run.contextSnapshot?.requireSameSession === true || run.contextSnapshot?.piCutDecisionId) && run.runtimeMode !== "native" &&
         (agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc" ||
           (selectedAdapter && selectedAdapter !== agent.adapterType) || run.runtimeModeResolvedAt)) {
         throw new StaleExecutionContinuationError("continuation_provider_changed");
@@ -3936,7 +3937,8 @@ export function heartbeatService(
       const admitReplacementRunnerLaunch = async () => {
         const admission = await runDispatch.admitReplacementRunnerLaunch({
           runId: run.id, companyId: run.companyId, expectedStatus: "running",
-          enforceContinuationOwnership: automaticCrash || Boolean(saved),
+          // Fork: an owner's Send may have taken over the cut before its worker.
+          enforceContinuationOwnership: automaticCrash || Boolean(saved || context.piCutDecisionId),
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
@@ -4468,7 +4470,7 @@ export function heartbeatService(
           workspaceId: persistedExecutionWorkspace?.id ?? null,
         });
         // Routing may also replace the configured provider during preparation.
-        if (context.requireSameSession === true && (nativeRuntimeResolution.kind !== "native" ||
+        if ((context.requireSameSession === true || context.piCutDecisionId) && (nativeRuntimeResolution.kind !== "native" ||
             nativeRuntimeResolution.profile.backend !== "pi_rpc")) {
           throw new StaleExecutionContinuationError("continuation_provider_changed");
         }
