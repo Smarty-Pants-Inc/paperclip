@@ -102,11 +102,15 @@ export async function runtimeSecretManifestVerdict(db: Db, companyId: string, ma
     // Fresh resolutions must carry metadata; absence cannot certify a launch.
     if (!revision) return { current: false, reason: "missing_revision" };
     const secretQuery = db.select({ latestVersion: companySecrets.latestVersion, status: companySecrets.status,
+      scope: companySecrets.scope, providerMetadata: companySecrets.providerMetadata, // Fork: recheck word-list classification.
       deletedAt: companySecrets.deletedAt }).from(companySecrets)
       .where(and(eq(companySecrets.id, entry.secretId), eq(companySecrets.companyId, companyId)));
     const [secret] = await (lock ? secretQuery.for("share") : secretQuery);
     if (!secret) return { current: false, reason: "secret_deleted" };
     if (secret.deletedAt || secret.status !== "active") return { current: false, reason: "secret_inactive" };
+    // Fork: a metadata edit need not rotate the value. Never reuse a stale output exemption.
+    const wordList = secret.scope === "company" && secret.providerMetadata?.wordList === true;
+    if (wordList !== (revision.wordList === true)) return { current: false, reason: "binding_changed" };
     const versionQuery = db.select({ id: companySecretVersions.id, status: companySecretVersions.status,
       revokedAt: companySecretVersions.revokedAt }).from(companySecretVersions)
       .where(and(eq(companySecretVersions.secretId, entry.secretId), eq(companySecretVersions.version, entry.version)));

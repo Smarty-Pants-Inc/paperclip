@@ -95,6 +95,18 @@ export function bindHeartbeatRunnerHomeMode(config: Record<string, unknown>, per
   return { ...config, homeMode };
 }
 
+// Fork: apply env precedence (environment, agent, project, routine) before deduplicating
+// values. Keep secretKeys intact for projection, invocation logs and failure diagnostics.
+function outputSecretKeys(keys: Set<string>, manifest: Awaited<ReturnType<typeof resolveExecutionRunAdapterConfig>>["secretManifest"]) {
+  const lists = new Set<string>();
+  for (const { envKey, dispatchRevision } of manifest) {
+    if (!envKey) continue;
+    if (dispatchRevision?.wordList) lists.add(envKey);
+    else lists.delete(envKey);
+  }
+  return [...keys].filter(key => !lists.has(key));
+}
+
 export interface HeartbeatExecutionConfigurationInput {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
@@ -457,7 +469,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
       const secretKeys = new Set<string>(cached.secretKeys);
       // The cache restores `.values` only; rebuild the environment secret masks
       // (secretSources) as cold preparation does, with or without a managed AI binding.
-      identityRedactor.addSecretValues(secretEnvironmentValues(cached.resolvedConfig.env, secretKeys));
+      const outputKeys = outputSecretKeys(secretKeys, cached.secretManifest); // Fork: warm turn.
+      identityRedactor.addSecretValues(secretEnvironmentValues(cached.resolvedConfig.env, outputKeys)); // Fork: skip word lists.
       onIdentityRedactorPrepared(identityRedactor);
       onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
@@ -521,7 +534,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           ...(preservedSkillSync !== undefined ? { paperclipSkillSync: preservedSkillSync } : {}),
         };
         for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
-        identityRedactor.addSecretValues(secretEnvironmentValues(cached.resolvedConfig.env, secretKeys));
+        identityRedactor.addSecretValues(secretEnvironmentValues(cached.resolvedConfig.env, [...outputKeys, ...AI_AUTH_ENV_KEYS])); // Fork: always mask injected credentials.
         context.aiConnection = {
           ...managedAiRuntime.attribution,
           accountName: managedAiRuntime.accountName,
@@ -689,7 +702,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const assertConfigurationCurrent = configurationFence(secretManifest);
   const assertReplacementLaunchCurrent = configurationFence(secretManifest, undefined, true);
   onFailureSecretsResolved(() => collectRunFailureSecretValues(resolvedConfig.env, secretKeys));
-  identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
+  const outputKeys = outputSecretKeys(secretKeys, secretManifest); // Fork: cold turn.
+  identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, outputKeys)); // Fork: skip word lists.
   if (secretManifest.length > 0) {
     context.paperclipSecrets = {
       manifest: secretManifest,
@@ -918,7 +932,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       }
       Object.assign(resolvedConfig, managedAiRuntime.config);
     for (const key of AI_AUTH_ENV_KEYS) secretKeys.add(key);
-    identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
+    identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, [...outputKeys, ...AI_AUTH_ENV_KEYS])); // Fork: always mask injected credentials.
     context.aiConnection = { ...managedAiRuntime.attribution, accountName: managedAiRuntime.accountName, identity: managedAiRuntime.identity, sessionIdentity: managedAiRuntime.sessionIdentity };
     aiConnectionSnapshotPatch = {
       aiConnection: context.aiConnection,
