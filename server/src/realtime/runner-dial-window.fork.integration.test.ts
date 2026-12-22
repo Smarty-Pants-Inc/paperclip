@@ -1,0 +1,336 @@
+// Fork: a sandbox provider's edge can shut out every new connection from this server for about 65 s at a time. These
+// cases put a made-up sandbox address in front of a real local Runner: a TLS edge that turns dials away for a whole
+// shut-out and then forwards them. The real transport launches the Runner, and the real ingress loop dials it, on the
+// real clock. The start must reach that same Runner on its first attempt, without hammering the edge.
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import https from "node:https";
+import { connect, createServer, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { Duplex } from "node:stream";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { createCapabilityRunnerdCodexTransport } from "@paperclipai/paperclip-runner/live";
+import { createPluginRunnerTaskOwner } from "../services/native-runtime/plugin-runner-task.js";
+import { connectRunnerPrpIngress, type RunnerPrpOutboundHandle } from "./runner-prp-outbound.js";
+
+const debugDir = resolve(import.meta.dirname, "../../../packages/paperclip-runner/runner/target/debug");
+const runnerBinary = join(debugDir, "paperclip-runnerd"), fakeCodex = join(debugDir, "fake-codex-app-server");
+const SHUT_OUT_MS = 65_000;
+
+type Edge = "rate_limited" | "retry_after" | "retry_late" | "retry_soon" | "retry_too_late" | "held" | "starting";
+const RETRY_AFTER_S: Partial<Record<Edge, number>> = { retry_after: 7, retry_soon: 2, retry_late: 13, retry_too_late: 600 };
+type Dial = { at: number; outcome: "refused" | "held" | "forwarded" | "not_listening" };
+
+describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dial through a provider shut-out", () => {
+  let scratch: string, key: Buffer, cert: Buffer, oldCAs: string[] = [], oldAgent = https.globalAgent;
+  beforeAll(async () => {
+    scratch = await mkdtemp(join(tmpdir(), "dial-window-"));
+    const keyPath = join(scratch, "tls.key"), certPath = join(scratch, "tls.crt");
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath, "-out", certPath,
+      "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], { stdio: "ignore" });
+    [key, cert] = await Promise.all([readFile(keyPath), readFile(certPath)]);
+    oldCAs = getCACertificates("default"); oldAgent = https.globalAgent;
+    const certificates = [...oldCAs, cert.toString("utf8")];
+    setDefaultCACertificates(certificates); https.globalAgent = new https.Agent({ ca: certificates });
+  });
+  afterAll(async () => {
+    https.globalAgent.destroy(); https.globalAgent = oldAgent; setDefaultCACertificates(oldCAs);
+    await rm(scratch, { recursive: true, force: true });
+  });
+
+  async function freePort(): Promise<number> {
+    const probe = createServer();
+    await new Promise<void>(done => probe.listen(0, "127.0.0.1", done));
+    const { port } = probe.address() as AddressInfo;
+    await new Promise<void>(done => probe.close(() => done()));
+    return port;
+  }
+
+  /** The sandbox's public address: it shuts out for `shutOutMs` from the first dial (or from `shut()`), then forwards to
+   * the Runner's port, and answers 502 while nothing listens there yet. */
+  async function sandboxAddress(edge: Edge, runnerPort: number, shutOutMs: number) {
+    const dials: Dial[] = [], sockets = new Set<Duplex>();
+    let openedAt: number | null = null;
+    const server = https.createServer({ key, cert });
+    server.on("connection", socket => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); });
+    server.on("upgrade", (request, socket, head) => {
+      const at = Date.now();
+      openedAt ??= at + shutOutMs;
+      socket.on("error", () => undefined);
+      if (at < openedAt) {
+        dials.push({ at, outcome: edge === "held" ? "held" : "refused" });
+        if (edge === "held") return;
+        const status = edge === "starting" ? "502 Bad Gateway" : "429 Too Many Requests";
+        socket.end(`HTTP/1.1 ${status}\r\n${RETRY_AFTER_S[edge] ? `Retry-After: ${RETRY_AFTER_S[edge]}\r\n` : ""}Connection: close\r\nContent-Length: 0\r\n\r\n`);
+        return;
+      }
+      let connected = false;
+      const upstream = connect(runnerPort, "127.0.0.1", () => {
+        connected = true;
+        dials.push({ at, outcome: "forwarded" });
+        const headers = Object.entries(request.headers).map(([name, value]) => `${name}: ${String(value)}`);
+        upstream.write(`GET ${request.url} HTTP/1.1\r\n${headers.join("\r\n")}\r\n\r\n`);
+        if (head.length) upstream.write(head);
+        socket.pipe(upstream).pipe(socket);
+      });
+      upstream.on("error", () => {
+        if (connected) return void socket.destroy();
+        dials.push({ at, outcome: "not_listening" });
+        socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      });
+      upstream.on("close", () => { if (connected) socket.destroy(); });
+      socket.on("close", () => upstream.destroy());
+    });
+    await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    const { port } = server.address() as AddressInfo;
+    return { dials, url: (path: string) => `wss://127.0.0.1:${port}${path}`,
+      /** Drops every connection and shuts out again, from now. */
+      openAt: (at: number) => { openedAt = at; },
+      shut: () => { dials.length = 0; openedAt = Date.now() + shutOutMs; for (const socket of sockets) socket.destroy(); },
+      close: async () => {
+        for (const socket of sockets) socket.destroy();
+        await new Promise<void>(done => server.close(() => done()));
+      } };
+  }
+
+  function alive(pid: number): boolean {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  }
+
+  type Tune = { stopAfterMs?: number; startupDeadlineMs?: number; recoveryGraceMs?: number; dropOnceLive?: boolean; listensAfterMs?: number };
+  async function start(edge: Edge, shutOutMs: number, { stopAfterMs, dropOnceLive, listensAfterMs, ...waits }: Tune = {}) {
+    const stateDirectory = await mkdtemp(join(scratch, "runner-"));
+    const runnerPort = await freePort();
+    const address = await sandboxAddress(edge, runnerPort, shutOutMs);
+    const refusals: Array<{ httpStatus: number | null; refusals: number; redialInMs: number | null }> = [];
+    const states: string[] = [];
+    if (dropOnceLive) address.openAt(0);
+    let outbound: RunnerPrpOutboundHandle | null = null, launches = 0, activatedAt = 0;
+    // The Runner listens only on its own run's path, as the product's endpoint names it.
+    const runId = randomUUID(), listenPath = `/api/runner/v1/connect/${runId}`;
+    const endpoint = { kind: "authenticated_websocket" as const, websocketUrl: address.url(listenPath), secretHeaders: [],
+      generation: "generation-1", refresh: async () => endpoint, close: async () => undefined };
+    const { transport, evidence } = createCapabilityRunnerdCodexTransport({
+      runnerBinary, codexCommand: fakeCodex, codexArgs: ["--state-file", join(stateDirectory, "fake-codex-state.json")],
+      stateDirectory, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 600_000 },
+      prpIdentity: { runnerInstanceId: `runner-${randomUUID()}`, environmentLeaseId: "lease-1", runId,
+        normalizedSessionId: `session-${randomUUID()}`, turnId: "turn-1", itemId: "item-1" },
+      controlPlaneRegistration: async authority => {
+        launches += 1;
+        return {
+          connection: { mode: "listen" as const, listenAddress: "127.0.0.1" as const, listenPort: runnerPort, listenPath },
+          activate: () => {
+            outbound = connectRunnerPrpIngress({ authority, endpoint, ...waits, runnerJustLaunched: true,
+              onStateChange: state => { states.push(state); }, onDialRefused: refusal => { refusals.push(refusal); } });
+            activatedAt = Date.now();
+            if (listensAfterMs !== undefined) address.openAt(activatedAt + listensAfterMs);
+          },
+          ready: async () => { await outbound!.ready; },
+          get failure() { return outbound?.failure; },
+          startupFailureCode: "runner_ingress_unavailable" as const,
+          release: async () => { await outbound?.close(); },
+        };
+      },
+    });
+    const startedAt = Date.now();
+    let stopMs: number | null = null, dialsAtStop = 0;
+    const stopped = stopAfterMs === undefined ? Promise.resolve() : (async () => {
+      while (address.dials.length === 0 || Date.now() - address.dials[0]!.at < stopAfterMs) await new Promise(done => setTimeout(done, 25));
+      const from = Date.now();
+      // A Runner that never signed in has no suspend receipt, so its close reports that; the stop still has to end.
+      await transport.close().catch(() => undefined);
+      stopMs = Date.now() - from; dialsAtStop = address.dials.length;
+    })();
+    const outcome = await transport.request("thread/start", { cwd: tmpdir() }).then(
+      value => ({ thread: (value.thread as { id?: string }).id ?? null, error: null as string | null }),
+      (error: unknown) => ({ thread: null, error: String((error as Error).message).split("\n")[0]! }));
+    const elapsedMs = Date.now() - startedAt;
+    let live: { thread: string | null; error: string | null; ms: number } | null = null;
+    if (dropOnceLive) {
+      const from = Date.now(), connected = states.filter(state => state === "authenticated").length;
+      address.shut();
+      while (states.filter(state => state === "authenticated").length === connected && !states.includes("failed")
+        && Date.now() - from < 40_000) await new Promise(done => setTimeout(done, 25));
+      const ms = Date.now() - from;
+      live = await transport.request("thread/read", {}).then(
+        value => ({ thread: (value.thread as { id?: string }).id ?? null, error: null as string | null, ms }),
+        (error: unknown) => ({ thread: null, error: String((error as Error).message).split("\n")[0]!, ms }));
+    }
+    await stopped;
+    const runnerPid = evidence().runnerPid;
+    // After a stop, one whole longest redial step must pass without another dial.
+    if (stopAfterMs !== undefined) await new Promise(done => setTimeout(done, 10_500));
+    const dialsAfterStop = address.dials.length - dialsAtStop, runnerAlive = runnerPid !== null && alive(runnerPid);
+    await transport.close().catch(() => undefined);
+    await address.close();
+    if (runnerPid) try { process.kill(runnerPid, "SIGKILL"); } catch { /* It already exited. */ }
+    const first = address.dials[0]?.at ?? startedAt;
+    return { ...outcome, elapsedMs, stopMs, dialsAfterStop, runnerAlive, live, states, launches, refusals,
+      firstDialMs: first - activatedAt, reachedMs: (address.dials.find(dial => dial.outcome === "forwarded")?.at ?? NaN) - activatedAt, dials: address.dials.map(dial => ({ ...dial, at: dial.at - first })) };
+  }
+
+  it("reaches the same Runner on the first attempt after a 65 s shut-out answered 429, with few dials", async () => {
+    const o = await start("rate_limited", SHUT_OUT_MS);
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1 });
+    expect(o.elapsedMs).toBeGreaterThanOrEqual(SHUT_OUT_MS);
+    // It is back within one redial step of the end, and never dials faster than its steps.
+    expect(o.elapsedMs).toBeLessThan(SHUT_OUT_MS + 20_000);
+    expect(o.dials.filter(dial => dial.at < 5_000).length).toBeLessThanOrEqual(4);
+    expect(o.dials.length).toBeLessThanOrEqual(15);
+    expect(o.dials.filter(dial => dial.outcome === "forwarded")).toHaveLength(1);
+    // Every refusal is reported with its status, for the run log. (The Runner reopens its port now and then, so a dial
+    // after the shut-out can meet a 502 first; that is no refusal.)
+    expect(o.refusals.map(refusal => refusal.httpStatus)).toEqual(o.dials.filter(dial => dial.outcome === "refused").map(() => 429));
+  }, 150_000);
+
+  it("reaches the same Runner on the first attempt after a 65 s shut-out that holds every dial", async () => {
+    const o = await start("held", SHUT_OUT_MS);
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1 });
+    expect(o.dials.length).toBeLessThanOrEqual(12);
+    expect(o.refusals.every(refusal => refusal.httpStatus === null)).toBe(true);
+  }, 150_000);
+
+  it("waits at least the Retry-After the edge asks for", async () => {
+    const o = await start("retry_after", 10_000);
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1 });
+    const waits = o.dials.slice(1).flatMap((dial, index) => o.dials[index]!.outcome === "refused" ? [dial.at - o.dials[index]!.at] : []);
+    expect(waits.length).toBeGreaterThanOrEqual(2);
+    expect(Math.min(...waits)).toBeGreaterThanOrEqual(7_000);
+  }, 60_000);
+
+  it.each(["rate_limited", "held"] as const)("ends the start when it is stopped inside a shut-out, with no dial and no Runner left (%s)", async edge => {
+    // 9 s in, the loop is inside a long redial step, or inside a dial that the edge holds.
+    const o = await start(edge, SHUT_OUT_MS, { stopAfterMs: 9_000 });
+    expect(o.thread).toBeNull();
+    expect(o.error).not.toBeNull();
+    // The transport waits up to 10 s for a suspend receipt, as before; the shut-out must not add to that.
+    expect(o.stopMs!).toBeLessThan(13_000);
+    expect(o).toMatchObject({ launches: 1, dialsAfterStop: 0, runnerAlive: false });
+  }, 60_000);
+
+  // A Retry-After longer than the wait: one dial, on purpose early enough to sign in, then the end.
+  it("makes one last dial with time left to sign in when the Retry-After outlasts the wait", async () => {
+    const o = await start("retry_too_late", 5_000, { startupDeadlineMs: 16_000 });
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1 });
+    expect(o.dials.map(dial => dial.outcome).filter(outcome => outcome !== "not_listening")).toEqual(["refused", "forwarded"]);
+  }, 60_000);
+
+  it("obeys a Retry-After that ends inside the wait's last part", async () => {
+    // Asked for 13 s of a 16 s wait, whose last dial would otherwise start at 12 s, still inside the shut-out.
+    const o = await start("retry_late", 12_800, { startupDeadlineMs: 16_000 });
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1 });
+    expect(o.dials.filter(dial => dial.outcome === "refused")).toHaveLength(1);
+    expect(o.dials[1]!.at).toBeGreaterThanOrEqual(12_950);
+  }, 60_000);
+
+  it("ends with the shut-out's own error when the last dial is refused too", async () => {
+    // The edge opens a second before the deadline: too late for a sign-in.
+    const o = await start("retry_too_late", 14_500, { startupDeadlineMs: 16_000 });
+    expect(o.thread).toBeNull();
+    expect(o.error).toContain("runner_ingress_unavailable");
+    expect(o.dials.map(dial => dial.outcome)).toEqual(["refused", "refused"]);
+    // Both are in the run log's report, the one that ended the wait too.
+    expect(o.refusals).toEqual([{ httpStatus: 429, refusals: 1, redialInMs: expect.any(Number) }, { httpStatus: 429, refusals: 2, redialInMs: null }]);
+  }, 60_000);
+
+  it.each([
+    ["the edge asks for a short wait, twice", "retry_soon", 3_500],
+    ["the edge asks for longer than the wait", "retry_too_late", 5_000],
+  ] as const)("brings a live run back to the same Runner when %s", async (_name, edge, shutOutMs) => {
+    const o = await start(edge, shutOutMs, { recoveryGraceMs: 16_000, dropOnceLive: true });
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1, live: { error: null, thread: "codex-thread-1" } });
+    expect(o.dials.filter(dial => dial.outcome === "refused").length).toBeGreaterThanOrEqual(1);
+  }, 90_000);
+
+  it("reports a refused dial as reconnecting, so an owner checks whether the Runner is still there", async () => {
+    const address = await sandboxAddress("rate_limited", await freePort(), 60_000);
+    let exited = false;
+    const identity = { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "run", normalizedSessionId: "session",
+      turnId: "turn", itemId: "item" };
+    // The provider's own answers for one made-up task: its Runner was launched, then exits after the first refused dial.
+    const task = async (operation: { kind: string; provider?: string; configurationId?: string }): Promise<unknown> => {
+      if (operation.kind === "check_project_auth") return { kind: "project_auth", taskId: "task", allowed: true,
+        provider: operation.provider, configurationId: operation.configurationId };
+      if (operation.kind === "prepare") return { kind: "prepared", taskId: "task", launch: { configurationId: "configuration",
+        requirementsDigest: `sha256:${"a".repeat(64)}`, provider: { kind: "codex" } } };
+      if (operation.kind === "connection") return { kind: "connection", taskId: "task", endpoint: { kind: "authenticated_websocket",
+        websocketUrl: address.url("/connect"), generation: "fixture", secretHeaders: [] } };
+      if (operation.kind === "status") return exited
+        ? { kind: "status", taskId: "task", phase: "failed", exitCode: 137, executionStopped: true, sessionStateAvailable: false }
+        : { kind: "status", taskId: "task", phase: "running", executionStopped: false, sessionStateAvailable: false };
+      return { kind: "accepted", taskId: "task" };
+    };
+    const refused: Array<number | null> = [];
+    const input = { taskId: "task", projectAuthCheckVersion: 1 as const, task: task as never, projectIds: [], harness: "codex", pollMs: 1 };
+    const owner = createPluginRunnerTaskOwner({ ...input,
+      onDialRefused: refusal => { refused.push(refusal.httpStatus); exited = true; } });
+    await owner.driver.prepareLaunch!({ schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex", model: "fixture",
+      instructions: "Core policy", runtimeContext: null, settings: {}, approvalPolicy: "never", readOnly: false,
+      preparedConversation: false, includeCollaborationModeInstructions: false } as never);
+    const registration = await owner.registration({} as never, "run");
+    void registration.failure.catch(() => undefined);
+    try {
+      const handle = owner.launcher({ command: "unused", args: [], cwd: "/unused", environment: {}, nativeRunner: { identity,
+        ticket: "synthetic-ticket", diagnosticsDirectory: "/controller/private/diagnostics", stateDirectory: "/state",
+        runnerVersion: "fixture", runnerDigest: `sha256:${"a".repeat(64)}`, maxOutboxBytes: 262_144, p0ReserveBytes: 65_536,
+        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } } as never);
+      const from = Date.now();
+      registration.activate();
+      const seen = await Promise.race([handle.completion, new Promise<null>(done => setTimeout(() => done(null), 12_000))]);
+      expect(seen).toMatchObject({ code: 137 });
+      expect(Date.now() - from).toBeLessThan(12_000);
+      expect(refused[0]).toBe(429);
+    } finally {
+      await registration.release().catch(() => undefined);
+      await address.close();
+    }
+  }, 60_000);
+
+  it("reports a kept plug-in Runner's refused dial to the run that holds it now", async () => {
+    const address = await sandboxAddress("rate_limited", await freePort(), 60_000);
+    const identity = { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "first", normalizedSessionId: "session",
+      turnId: "turn", itemId: "item" };
+    const task = async (operation: { kind: string }): Promise<unknown> => operation.kind === "connection"
+      ? { kind: "connection", taskId: "task", endpoint: { kind: "authenticated_websocket", websocketUrl: address.url("/connect"),
+        generation: "fixture", secretHeaders: [] } }
+      : operation.kind === "status" ? { kind: "status", taskId: "task", phase: "running", executionStopped: false, sessionStateAvailable: false }
+        : operation.kind === "read_state" ? { kind: "state", taskId: "task", state: { schema: "paperclip.runner.durable.state.v1", ...identity, lifecycle: "running" } }
+          : { kind: "accepted", taskId: "task" };
+    const input = { taskId: "task", task: task as never, projectIds: [], harness: "codex", pollMs: 1, adoptIdentity: identity };
+    const heard: string[] = [];
+    const owner = createPluginRunnerTaskOwner({ ...input, onDialRefused: () => { heard.push("first run"); } });
+    const registration = await owner.registration({ identity } as never, "first");
+    void registration.failure.catch(() => undefined);
+    try {
+      registration.activate();
+      owner.rebind({ ...input, onDialRefused: () => { heard.push("second run"); } });
+      const refused = (async () => { while (heard.length === 0) await new Promise(done => setTimeout(done, 25)); })();
+      await Promise.race([refused, registration.ready()]);
+      expect(heard[0]).toBe("second run");
+    } finally {
+      await registration.release().catch(() => undefined);
+      await address.close();
+    }
+  }, 60_000);
+
+  it("reaches a Runner that listens 300 ms after its launch with at most one wasted dial", async () => {
+    const o = await start("starting", 0, { listensAfterMs: 300 });
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1, refusals: [] });
+    expect(o.firstDialMs).toBeGreaterThanOrEqual(290);
+    expect(o.dials.length).toBeLessThanOrEqual(2);
+    expect(o.reachedMs).toBeLessThan(900);
+  }, 60_000);
+
+  it("still redials fast while the Runner behind an open edge is only starting", async () => {
+    const o = await start("starting", 1_000);
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1, refusals: [] });
+    // Never more than one fast step behind the Runner: a 502 says it is starting, not that the edge turned us away.
+    const gaps = o.dials.slice(1).map((dial, index) => dial.at - o.dials[index]!.at);
+    expect(o.dials.length).toBeGreaterThanOrEqual(3);
+    expect(gaps.sort((a, b) => a - b)[Math.floor(gaps.length / 2)]!).toBeLessThan(600);
+  }, 60_000);
+});
