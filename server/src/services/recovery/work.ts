@@ -1,6 +1,6 @@
 import { registerTaskWatchdogWork } from "../task-watchdog-work.js";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
-import { issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { companies, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notifications.js";
 import { decodeIssueRecoveryHint, ISSUE_RECOVERY_BACKSTOP_MS, ISSUE_RECOVERY_FULL_BACKSTOP_MS, ISSUE_RECOVERY_RELOAD_HINT, issueRecoveryBackstopHint,
@@ -45,6 +45,8 @@ export function registerIssueRecoveryWork(
     locks(scope: Scope): Promise<unknown>;
     watchdogs(scope: { companyId: string; watchdogId: string; onDeferredDeadline: (at: number) => void }): Promise<{ incomplete: number; failed?: number }>;
     schedulingSuppressed(): Promise<boolean>;
+    /** Agents first for stuck tasks (stuck-task-agents-first.ts). Returns when its next step is due. */
+    stuckTasks?(scope: { companyId: string }): Promise<number | null>;
     /** The assigned-work invariant (assigned-work-sweep.ts). */
     assignedWork?: {
       listSuspects(scope: { companyId?: string; issueId?: string; issueIds?: string[]; changed?: SQL }, cursor: string | null, limit: number):
@@ -561,10 +563,27 @@ export function registerIssueRecoveryWork(
   // rows find, so it rebuilds company by company instead of re-checking all.
   for (const queue of [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks,
     ...(assignedWork ? [DELIVERY_QUEUES.assignedWorkInvariant] : [])]) setDatabaseWorkReconnectHint(db, queue, ISSUE_RECOVERY_RELOAD_HINT);
+  const stuckTasks = owner.stuckTasks ? registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
+    queue: DELIVERY_QUEUES.stuckTasks,
+    reconstructionIntervalMs: 30_000,
+    decodeScope: decodeIssueRecoveryHint,
+    matches: (entry, scope) => !scope || entry.companyId === scope.companyId,
+    // Every active company, also with nothing blocked: the feed trusts this rule only while its passes keep coming.
+    load: async scope => {
+      const rows = await db.select({ id: companies.id, companyId: companies.id }).from(companies)
+        .where(and(eq(companies.status, "active"), scope ? eq(companies.id, scope.companyId) : undefined));
+      return { rows: rows.map(row => ({ ...row, dueAt: Date.now() })), complete: true };
+    },
+    check: async entry => {
+      if (await owner.schedulingSuppressed()) return null;
+      const next = await owner.stuckTasks!({ companyId: entry.companyId });
+      return next === null ? null : { ...entry, dueAt: next };
+    },
+  }, canRun) : null;
   const watchdogs = registerTaskWatchdogWork(db, coordinator, {
     reconcile: owner.watchdogs, enabled: async () => !(await owner.schedulingSuppressed()),
   }, canRun);
-  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs,
+  const workers = [assignments, orphanBlockers, recoveryActions, dependencies, locks, watchdogs, ...(stuckTasks ? [stuckTasks] : []),
     ...(assignedWork ? [assignedWork] : [])];
   const queues: string[] = [DELIVERY_QUEUES.strandedAssignments, DELIVERY_QUEUES.orphanBlockers, DELIVERY_QUEUES.activeRecoveryActions,
     DELIVERY_QUEUES.resolvedDependencies, DELIVERY_QUEUES.staleIssueLocks, DELIVERY_QUEUES.taskWatchdogs,
