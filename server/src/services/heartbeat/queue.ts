@@ -4440,6 +4440,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       readNonEmptyString(enrichedContextSnapshot.issueId) ?? issueIdFromPayload;
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
+    // A blockers-resolved wake is the system's act whoever closed the blocker.
+    // The closing person's identity stays on the receipt for audit, but it is
+    // not input on the held task and carries no authority over its continuation.
+    const dependencyResolvedWake = reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON
+      && source === "automation" && triggerDetail === "system"
+      && !opts.manualUserWake && !opts.taskRetryRequestId && !wakeCommentId && !durableRequest
+      && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !opts.failedRunId
+      && !executionReconciliationWake;
+    const authorityActorType = dependencyResolvedWake ? "system" : opts.requestedByActorType;
     let taskRetryActorId: string | null = null;
     let taskRetryKeepsSession = false;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
@@ -4476,7 +4485,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     let agent = await getAgent(agentId);
     if (!agent) throw notFound("Agent not found");
-    if (!personRetryQuestionSource && issueId && opts.requestedByActorType === "user" && opts.requestedByActorId) {
+    if (!personRetryQuestionSource && !dependencyResolvedWake && issueId && opts.requestedByActorType === "user" && opts.requestedByActorId) {
       const sourceRunId = await savedInputContinuationSource(db, { companyId: agent.companyId, issueId, context: enrichedContextSnapshot });
       if (sourceRunId) personRetryQuestionSource = { sourceRunId, userId: opts.requestedByActorId, unstopped: true };
     }
@@ -4889,7 +4898,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         admission.onCompanyPaused();
         return null;
       }
-      if (opts.requestedByActorType === "user") {
+      if (opts.requestedByActorType === "user" && !dependencyResolvedWake) {
         // A paused company is a temporary hold; an archived one is not.
         if (companyStatus === "paused" && (await canSaveDeferredMessage()))
           throw await saveDeferredMessage("company.inactive", "Company is not active", { status: companyStatus });
@@ -5046,8 +5055,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           issueContext,
           loadRoutineEnvContext: () =>
             getRoutineEnvForExecutionIssue(agent.companyId, issueContext, reader),
-          requestedByActorType: opts.requestedByActorType ?? null,
-          requestedByActorId: opts.requestedByActorId ?? null,
+          requestedByActorType: authorityActorType ?? null,
+          requestedByActorId: dependencyResolvedWake ? null : opts.requestedByActorId ?? null,
           source,
           triggerDetail,
           reader,
@@ -5109,7 +5118,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           { status: agent.status, reason: invokability.reason });
       let waitSaved = false;
       let refusalRequestId: string | undefined;
-      if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
+      if (opts.requestedByActorType !== "user" || dependencyResolvedWake || executionWaitRequestId) {
         const wait = await writeSkippedRequest("agent.not_invokable", {
           error: invokability.message,
         }, { status: agent.status, reason: invokability.reason });
@@ -5215,7 +5224,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const recheckUsageWaitOnReply = async <Run extends { id: string; status: string; scheduledRetryReason: string | null }>(run: Run | null) => {
       if (run?.status === "scheduled_retry" &&
         (run.scheduledRetryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON || run.scheduledRetryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) &&
-        opts.requestedByActorType === "user") {
+        opts.requestedByActorType === "user" && !dependencyResolvedWake) {
         await releaseProviderLimitWaits(db, {
           companyId: agent.companyId, runId: run.id, reason: "user_reply",
           ...(opts.requestedByActorId ? { actor: { actorType: "user" as const, actorId: opts.requestedByActorId } } : {}),
@@ -5913,15 +5922,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             // The hourly back-off paces only Paperclip's own attempts: once the
             // person's own message or Retry is saved, its backed-off task continues now.
-            if (opts.requestedByActorType === "user") {
+            if (opts.requestedByActorType === "user" && !dependencyResolvedWake) {
               await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
             }
             return deferred;
           };
           const explicitContinuationRunId = randomUUID();
           const recovery = await prepareRecovery({
-            agentId, actorType: taskRetryActorId ? "user" : opts.requestedByActorType, actorId: taskRetryActorId ?? opts.requestedByActorId,
-            requestedByActorType: opts.requestedByActorType, requestedByActorId: opts.requestedByActorId,
+            agentId, actorType: taskRetryActorId ? "user" : authorityActorType,
+            actorId: taskRetryActorId ?? (dependencyResolvedWake ? null : opts.requestedByActorId),
+            requestedByActorType: authorityActorType,
+            requestedByActorId: dependencyResolvedWake ? null : opts.requestedByActorId,
             reason: taskRetryActorId ? "task_retry" : durableRequest && !failedChatRetry ? "issue_commented" : reason,
             commentId: wakeCommentId ?? null, failedRunId: opts.failedRunId, successorRunId: explicitContinuationRunId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
@@ -5942,11 +5953,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // queued send keeps its own exact admission; the disposition worker
           // settles the hold through the same fallback, and the saved input
           // then continues the task.
-          const systemWake = opts.requestedByActorType !== "user" && !taskRetryActorId && !wakeCommentId
-            && !durableRequest && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !opts.failedRunId
-            && !executionReconciliationWake;
+          const systemWake = (opts.requestedByActorType !== "user" || dependencyResolvedWake)
+            && !taskRetryActorId && !wakeCommentId && !durableRequest && !opts.queuedCommentInterruptId
+            && !opts.queuedCommentRequestId && !opts.failedRunId && !executionReconciliationWake;
           const shouldRearmFreshContinuation = Boolean(
-            opts.requestedByActorType === "user" || taskRetryActorId || wakeCommentId,
+            (opts.requestedByActorType === "user" && !dependencyResolvedWake) || taskRetryActorId || wakeCommentId,
           );
           // A maintenance run cannot deliver task work. Check its recovery owner
           // before locking a pending continuation for delivery.
@@ -6935,7 +6946,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const recheckDeferredQuota = async () => {
               if (holder.status !== "scheduled_retry" || holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON ||
                   holder.resultJson?.quotaInputHeld !== true || holder.agentId !== agentId || issue.assigneeAgentId !== agentId ||
-                  opts.requestedByActorType !== "user" || !opts.requestedByActorId) return;
+                  opts.requestedByActorType !== "user" || !opts.requestedByActorId || dependencyResolvedWake) return;
               await releaseProviderLimitWaits(tx as unknown as Db, {
                 companyId: issue.companyId, agentId, runId: holder.id, reason: "user_reply",
                 actor: { actorType: "user", actorId: opts.requestedByActorId }, publications: issueActivityPublications,
