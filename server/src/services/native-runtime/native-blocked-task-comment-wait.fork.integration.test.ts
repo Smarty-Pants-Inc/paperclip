@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { heartbeatRuns, issueComments, issueRelations, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueComments, issueRelations, issues, issueTreeHolds, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -77,7 +77,7 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     if (dependency) expect((await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!).toMatchObject({ status: "blocked", checkoutRunId: null });
   }, 200_000);
 
-  boxIt("keeps its run let in when a preparation fails, and is refused as before when the comment is gone", async () => {
+  boxIt("keeps its run let in when a preparation fails, is refused as before when the comment is gone, and ends its wait when paused", async () => {
     const { comment, second, claim } = await commentWaits("blocked", true);
     const due = (db: Db) => claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here",
       now: new Date(Date.now() + 60_000), deferIneligible: false, onError: error => { throw error; } });
@@ -99,6 +99,24 @@ describeEmbeddedPostgres("a comment on a blocked task whose conversation another
     await branch(async db => {
       await db.update(heartbeatRuns).set({ contextSnapshot: { ...second.contextSnapshot, wakeReason: "issue_assigned" } }).where(eq(heartbeatRuns.id, second.id));
       expect(await due(db), "no comment started it").toEqual([]);
+    });
+    // Let in and yet refused, because the agent or the task is paused: it waits, and it ends at the bound of its wait, with
+    // the task's lock given back and the comment handed back to the task.
+    const paused: Record<string, (db: Db) => Promise<unknown>> = {
+      agent: db => db.update(agents).set({ status: "paused" }).where(eq(agents.id, t.agentId)),
+      task: db => db.insert(issueTreeHolds).values({ companyId: t.companyId, rootIssueId: t.issueId, mode: "pause", status: "active", reason: "a person paused it" }),
+    };
+    for (const [what, pause] of Object.entries(paused)) await branch(async db => {
+      await pause(db);
+      const look = async (minutes: number) => {
+        expect(await claimNativeSessionResumptions({ db, runIds: [second.id], runnerInstanceId: "here", now: new Date(Date.now() + minutes * 60_000),
+          deferIneligible: false, onError: error => { throw error; } })).toEqual([]);
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, second.id));
+        const [issue] = await db.select().from(issues).where(eq(issues.id, t.issueId));
+        return { status: run!.status, errorCode: run!.errorCode, heldByRun: issue!.executionRunId, task: issue!.status };
+      };
+      expect(await look(5), what).toEqual({ status: "running", errorCode: null, heldByRun: second.id, task: "blocked" });
+      expect(await look(11), what).toEqual({ status: "failed", errorCode: "native_warm_owner_handover_timeout", heldByRun: null, task: "blocked" });
     });
     const [taken] = await due(t.db);
     expect(taken).toMatchObject({ runId: second.id });

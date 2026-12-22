@@ -305,7 +305,8 @@ export async function claimNativeSessionResumptions(input: {
         // A recorded Stop settles the run its own way. A blocked task's waiter re-checked as a stall notification is
         // refused for its task status only when it is not one (readStallWaiter found none); a real stall notification
         // keeps its own revalidation and its own end when obsolete.
-        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status")
+        // Fork: a comment's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
+        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersCommentOnBlockedTask(run))
           && await endRefusedWaiterAtBound()) return false;
         waiterRefused = recheckStall || isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
