@@ -26,13 +26,13 @@ test("an agent's tool calls do not make the person's open page read its chat lis
 
   await page.goto(`/${company.issuePrefix}/chats/${agent.id}`);
   await expect(page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]')).toBeVisible({ timeout: 45_000 });
-  await json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body: "Use tools for 12 s", clientRequestId: randomUUID() } }));
+  await json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body: "Use tools for 30 s", clientRequestId: randomUUID() } }));
   await expect.poll(auditRows, { timeout: 45_000 }).toBeGreaterThan(3);
 
   // The person goes to the inbox while the agent keeps working, and stays there.
   await page.goto(`/${company.issuePrefix}/decisions`);
   await expect(page.getByRole("heading", { name: "Inbox" }).first()).toBeVisible({ timeout: 30_000 });
-  await page.waitForLoadState("networkidle").catch(() => {});
+  await page.waitForTimeout(3_000); // The page's own first reads are over; its live connection is up.
   const lists: number[] = [];
   page.on("request", sent => { if (new URL(sent.url()).pathname === `/api/companies/${company.id}/chats`) lists.push(Date.now()); });
   const before = await auditRows();
