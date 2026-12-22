@@ -318,6 +318,50 @@ describe("idle file bridge: the listing waits in the sandbox", () => {
     expect([slowRequest, slowRequestAfterWake, slowListingAfterWake].map((each) => each.failures)).toEqual([[], [], []]);
   }, 60_000);
 
+  it.each([
+    ["ends", false],
+    ["is expected and wakes", true],
+  ] as const)("brings the text on the next poll when a request %s a wait", async (_how, wake) => {
+    const { getBridgeBodyReservedBytesForTest } = await import("./http2-bridge-server.js");
+    let wait: QueuePoll | undefined;
+    let answered: (() => void) | undefined;
+    let wokeWhileOpen = false;
+    const replies = new Map<QueuePoll, string>();
+    const { bridge, polls, openWaits, waiting, request, failures } = await startBridge({
+      onPoll: async (poll, reply) => {
+        const result = await reply;
+        replies.set(poll, result.stdout);
+        if (poll === wait && wake) {
+          // The file is there. Keep the wait's reply in transit so only the
+          // expected request can start the next poll, not the names coming back.
+          answered = bridge.expectRequest!();
+          wokeWhileOpen = await until(() => polls.at(-1) !== wait, 5_000);
+        }
+        return result;
+      },
+    });
+    expect(await until(() => waiting(1_000), 5_000)).toBe(true);
+    wait = openWaits()[0]!;
+    expect(getBridgeBodyReservedBytesForTest()).toBe(0);
+    try {
+      await request();
+    } finally {
+      answered?.();
+    }
+    expect(failures).toEqual([]);
+    expect(await until(() => wait!.endedAt !== null, 5_000)).toBe(true);
+    expect(wokeWhileOpen).toBe(wake);
+    const name = replies.get(wait)!.trim();
+    expect(name).toMatch(/^[\w-]+\.json$/);
+    const next = polls[polls.indexOf(wait) + 1]!;
+    const [listed, copy] = (replies.get(next) ?? "").split("\n");
+    expect(listed).toBe(name);
+    expect(next.waits).toBe(false);
+    expect(copy).toMatch(/^\t\d+ /);
+    const text = Buffer.from(copy!.split(" ")[1]!, "base64").toString("utf8");
+    expect(JSON.parse(text).path).toBe("/api/agents/me");
+  }, 20_000);
+
   it("gives an expected request its answer in under a second while a wait is open", async () => {
     const { bridge, request, waiting } = await startBridge();
     expect(await until(waiting, 5_000)).toBe(true);
