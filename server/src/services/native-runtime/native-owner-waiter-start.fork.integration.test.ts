@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFile, readFile } from "node:fs/promises";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments,
@@ -6,11 +7,14 @@ import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, 
   nativeRunFinalizations } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { listReusableSandboxLeaseCandidates } from "../environment-runtime.js";
 import { heartbeatService } from "../heartbeat.js";
 import { describeReattachPreparationFailure } from "../heartbeat/reattach-preparation-failure.js";
+import { registerProviderTraceRetentionWork } from "../provider-trace-retention-work.js";
+import { providerTraceStore } from "../provider-trace-store.js";
 import { handBackFailedResumePreparation } from "./native-execution-lease.js";
-import { deferNativeControllerRecovery, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
+import { deferNativeControllerRecovery, deferNativeRunForBusyAgentDirectory, WARM_OWNER_HANDOVER_TIMEOUT_MS } from "./native-controller-recovery.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { recordWarmSessionOwnerClosed } from "./native-restart-recovery.js";
 import { NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
@@ -262,6 +266,164 @@ describe("a run that only waited for another controller's warm session", () => {
     }, 30_000);
   });
 
+  // A claim the start rule admitted can come back before any provider work: its preparation failed, or the agent's files
+  // were busy. It still only waited, so the deadline of the wait it first named still ends it, whatever refuses it then.
+  const returned = ["resume_preparation_failed", "agent_directory_operation_busy"] as const;
+  const giveBackClaim = async (t: Task, runId: string, code: typeof returned[number]) => {
+    const [claim] = await due(runId);
+    expect(claim?.runId).toBe(runId);
+    if (code === "agent_directory_operation_busy") {
+      expect(await deferNativeRunForBusyAgentDirectory(db, { companyId: t.companyId, runId, leaseOwner: claim!.leaseOwner, maxDeferrals: 3,
+        retryAt: new Date(0) })).toBe("deferred");
+    } else {
+      expect(await handBackFailedResumePreparation({ db, companyId: t.companyId, ...claim!, nextAttemptAt: new Date(0),
+        failure: describeReattachPreparationFailure(new Error("agent_files_copy_insert_failed"), "instructions") })).toMatchObject({ outcome: "handed_back" });
+    }
+    expect((await read(t, runId)).owner).toMatchObject({ phase: "retryable_failure", failureCode: code, attempt: 0 });
+  };
+  const pause = async (t: Task) => (await db.insert(issueTreeHolds).values({ companyId: t.companyId, rootIssueId: t.issueId, mode: "pause",
+    status: "active" }).returning())[0]!.id;
+  const at = (seconds: number) => new Date(Date.now() + seconds * 1_000);
+
+  describe.each(returned)("a start-rule claim that came back (%s)", code => {
+    it("ends at the first named deadline although the task is paused, once, its message back in line", async () => {
+      const t = await task({ status: "blocked", blocker: true });
+      const id = await say(t);
+      const w = await waiter(t, { wake: "issue_commented", comments: [id] });
+      await giveBackClaim(t, w.runId, code);
+      await pause(t);
+      // Before the deadline the pause only holds it.
+      expect(await due(w.runId, at(300))).toEqual([]);
+      expect((await read(t, w.runId)).run.status).toBe("running");
+      expect(await handBacks(t)).toEqual([]);
+      for (const seconds of [601, 661]) {
+        expect(await due(w.runId, at(seconds))).toEqual([]);
+        const after = await read(t, w.runId);
+        expect(after.run).toMatchObject({ status: "failed", errorCode: "native_warm_owner_handover_timeout" });
+        expect(after.run.error).not.toContain("did not hand it over");
+        expect(after.owner).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null, leaseOwner: null });
+        expect(after.issue).toMatchObject({ status: "blocked", executionRunId: null });
+        expect(after.holds).toEqual([]);
+        expect(await handBacks(t)).toHaveLength(1);
+        expect(await inLine(t, [id])).toHaveLength(1);
+      }
+    }, 30_000);
+
+    it.each(["Stop", "provider work"])("is left alone past the deadline by: %s", async reason => {
+      const t = await task({ status: "blocked" });
+      const w = await waiter(t, { wake: "issue_commented", comments: [await say(t)] });
+      await giveBackClaim(t, w.runId, code);
+      if (reason === "Stop") await db.update(heartbeatRuns).set({ resultJson: { cancelledByActorType: "user", cancelledByUserId: person,
+        executionCancellation: { state: "requested", requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, w.runId));
+      else await db.insert(heartbeatRunEvents).values({ companyId: t.companyId, agentId: t.agentId, runId: w.runId, seq: 999, eventType: "turn.started" });
+      expect(await due(w.runId, at(601))).toEqual([]);
+      expect((await read(t, w.runId)).run.status).toBe("running");
+      expect(await handBacks(t)).toEqual([]);
+    }, 30_000);
+  });
+
+  // The task was given to another agent while its run waited. The start rule refuses the wake, but a pause and another
+  // run of the task are asked first, as for every other refusal.
+  it.each(["pause", "competing run"])("ends a waiter of a reassigned task only after this no longer holds it: %s", async held => {
+    const t = await task({ status: "in_progress" });
+    const id = await say(t);
+    const w = await waiter(t, { wake: "issue_assigned", comments: [id] });
+    const [other] = await db.insert(agents).values({ companyId: t.companyId, name: "Other agent", status: "idle", role: "engineer",
+      adapterType: "process", adapterConfig: { command: "true" } }).returning();
+    await db.update(issues).set({ assigneeAgentId: other!.id }).where(eq(issues.id, t.issueId));
+    const holdId = held === "pause" ? await pause(t) : null;
+    const [competing] = held === "pause" ? [] : await db.insert(heartbeatRuns).values({ companyId: t.companyId, agentId: t.agentId, issueId: t.issueId,
+      invocationSource: "automation", status: "scheduled_retry", scheduledRetryReason: "transient_failure", scheduledRetryAt: at(3_600) }).returning();
+    expect(await due(w.runId)).toEqual([]);
+    expect((await read(t, w.runId)).run.status).toBe("running");
+    expect(await handBacks(t)).toEqual([]);
+    if (holdId) await db.update(issueTreeHolds).set({ status: "released", releasedAt: new Date() }).where(eq(issueTreeHolds.id, holdId));
+    else await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, competing!.id));
+    expect(await due(w.runId, at(31))).toEqual([]);
+    expect((await read(t, w.runId)).run).toMatchObject({ status: "cancelled", errorCode: "issue_assignee_changed" });
+    expect(await handBacks(t)).toHaveLength(1);
+  }, 30_000);
+
+  // A claimed waiter can also reach the bound inside its attempt: the owner wait itself, or busy agent files. Each end
+  // says whether the holder had released, counts only a holder that had not, and hands the message back once.
+  it.each([
+    { exit: "owner wait", released: true }, { exit: "owner wait", released: false },
+    { exit: "busy agent files", released: true }, { exit: "busy agent files", released: false },
+  ])("tells the truth when a claimed attempt ends at the bound ($exit, released: $released)", async ({ exit, released }) => {
+    const t = await task({ status: "blocked", blocker: true });
+    const id = await say(t);
+    const w = await waiter(t, { wake: "issue_commented", comments: [id], released });
+    // Two earlier ends in the last hour: a third by a holder that had not released names it as wedged.
+    await db.insert(heartbeatRunEvents).values([1, 2].map(seq => ({ companyId: t.companyId, agentId: t.agentId, runId: w.owner.runId, seq: 900 + seq,
+      eventType: "lifecycle", payload: { code: "native_warm_owner_handover_timeout" } })));
+    const [claim] = await due(w.runId);
+    await db.update(nativeRunFinalizations).set({ recoveryHistory: sql`jsonb_set(${nativeRunFinalizations.recoveryHistory},
+      array[(jsonb_array_length(${nativeRunFinalizations.recoveryHistory}) - 1)::text, 'evidence', 'waitingForOwner', 'since'],
+      to_jsonb(${at(-660).toISOString()}::text))` }).where(eq(nativeRunFinalizations.runId, w.runId));
+    const scope = { companyId: t.companyId, runId: w.runId, leaseOwner: claim!.leaseOwner, retryAt: at(5) };
+    const ended = await (exit === "owner wait"
+      ? deferNativeControllerRecovery(db, { ...scope, issueId: t.issueId, agentId: t.agentId, waitingForOwner: w.owner })
+      : deferNativeRunForBusyAgentDirectory(db, { ...scope, maxDeferrals: 3 })).then(() => null, (error: Error) => error);
+    expect(ended?.name).toBe("NativeWarmOwnerHandoverTimeoutError");
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, w.runId));
+    const said = [ended!.message, ...events.map(event => event.message)].join("\n");
+    expect.soft(said.includes("did not hand it over"), said).toBe(!released);
+    expect.soft(events.filter(event => event.payload?.code === "native_warm_owner_wedged")).toHaveLength(released ? 0 : 1);
+    expect.soft(events.find(event => event.payload?.code === "native_warm_owner_handover_timeout")?.payload?.ownerReleased ?? false).toBe(released);
+    expect.soft(await handBacks(t), "the message goes back in line once").toHaveLength(1);
+    expect.soft(await inLine(t, [id])).toHaveLength(1);
+  }, 30_000);
+
+  // A waiter that ends in the database has no executor to close its debug trace. The seal worker closes it, for any reason
+  // the start rule gives, and the stored bytes stay as they were written.
+  it("seals the debug trace of a waiter that ended at once, without changing its bytes", async () => {
+    const t = await task({ status: "in_progress" });
+    const w = await waiter(t, { wake: "issue_assigned" });
+    const [other] = await db.insert(agents).values({ companyId: t.companyId, name: "Other agent", status: "idle", role: "engineer",
+      adapterType: "process", adapterConfig: { command: "true" } }).returning();
+    const traces = providerTraceStore(db);
+    const capture = await traces.prepare({ companyId: t.companyId, runId: w.runId, provider: "codex", requestedBy: person,
+      assertWriterAuthority: async () => {} });
+    const bytes = Buffer.from('{"kind":"metadata","phase":"preparation"}\n');
+    await appendFile(capture.path, bytes);
+    await db.update(issues).set({ assigneeAgentId: other!.id }).where(eq(issues.id, t.issueId));
+    expect(await due(w.runId)).toEqual([]);
+    expect((await read(t, w.runId)).run).toMatchObject({ status: "cancelled", errorCode: "issue_assignee_changed" });
+    expect(await traces.getByRun(w.runId, t.companyId)).toMatchObject({ status: "capturing" });
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+    const work = registerProviderTraceRetentionWork(db, coordinator, () => true);
+    try {
+      await work.ready;
+      await expect.poll(() => traces.getByRun(w.runId, t.companyId)).toMatchObject({ status: "incomplete",
+        digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` });
+      expect(await readFile(capture.path)).toEqual(bytes);
+    } finally { await work.stop(); }
+  }, 30_000);
+
+  // Only the session's own box, which the waiter resumed, is kept. A box the waiter made holds no session, and a box that
+  // cannot be reused is no use to the next run: both are left to the ordinary cleanup, which ends them.
+  it("asks to keep only the session's box, and leaves a release that is already owed as it is", async () => {
+    const t = await task({ status: "in_progress" });
+    const w = await waiter(t, { wake: "issue_assigned" });
+    await block(t);
+    const [environment] = await db.insert(environments).values({ name: `Boxes ${w.runId}`, driver: "sandbox", config: { provider: "daytona" } }).returning();
+    const owed = { reason: "workspace_retention_busy", attempts: 2, retryAt: at(60).toISOString(), failingSince: at(-60).toISOString(), providerResourceDisposition: "destroy" };
+    const box = async (name: string, leasePolicy: string, metadata: Record<string, unknown>) => (await db.insert(environmentLeases).values({
+      companyId: t.companyId, environmentId: environment!.id, issueId: t.issueId, heartbeatRunId: w.runId, status: "active", leasePolicy,
+      provider: "daytona", providerLeaseId: `${name}-${randomUUID()}`, metadata: { agentId: t.agentId, ...metadata } }).returning())[0]!.id;
+    const ids = { session: await box("session", "reuse_by_environment", { sandboxLeaseAcquisition: { outcome: "resumed" } }),
+      made: await box("made", "reuse_by_environment", { sandboxLeaseAcquisition: { outcome: "created" } }),
+      ephemeral: await box("ephemeral", "ephemeral", { sandboxLeaseAcquisition: { outcome: "resumed" } }),
+      owed: await box("owed", "reuse_by_environment", { sandboxLeaseAcquisition: { outcome: "resumed" }, releaseDeferral: owed }) };
+    expect(await due(w.runId)).toEqual([]);
+    expect((await read(t, w.runId)).run.status).toBe("cancelled");
+    const deferral = async (id: string) => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]!.metadata?.releaseDeferral;
+    expect.soft(await deferral(ids.session)).toMatchObject({ reason: "refused_owner_waiter", providerResourceDisposition: "stop_and_retain" });
+    expect.soft(await deferral(ids.made)).toBeUndefined();
+    expect.soft(await deferral(ids.ephemeral)).toBeUndefined();
+    expect.soft(await deferral(ids.owed)).toEqual(owed);
+  }, 30_000);
+
   // The words "did not hand it over" blame a controller. They are for an owner that really still holds the session.
   it.each([{ released: true }, { released: false }])("blames the holder at the bound only when it has not released (released: $released)", async ({ released }) => {
     const t = await task({ status: "blocked" });
@@ -288,7 +450,7 @@ describe("a run that only waited for another controller's warm session", () => {
     const [environment] = await db.insert(environments).values({ name: `Sandbox ${w.runId}`, driver: "sandbox", config: { provider: "daytona" } }).returning();
     const [box] = await db.insert(environmentLeases).values({ companyId: t.companyId, environmentId: environment!.id, issueId: t.issueId,
       heartbeatRunId: w.runId, status: "active", leasePolicy: "reuse_by_environment", provider: "daytona", providerLeaseId: randomUUID(),
-      metadata: { agentId: t.agentId } }).returning();
+      metadata: { agentId: t.agentId, sandboxLeaseAcquisition: { outcome: "resumed" } } }).returning();
     await due(w.runId, pastBound());
     expect((await read(t, w.runId)).run.status).toBe("failed");
     const [owed] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, box!.id));
@@ -325,7 +487,7 @@ describe("a run that only waited for another controller's warm session", () => {
     const [environment] = await db.insert(environments).values({ name: `Fake ${w.runId}`, driver: "sandbox", config }).returning();
     const [box] = await db.insert(environmentLeases).values({ companyId: t.companyId, environmentId: environment!.id, issueId: t.issueId,
       heartbeatRunId: w.runId, status: "active", leasePolicy: "reuse_by_environment", provider: "fake", providerLeaseId: `sandbox://fake/${w.runId}/${randomUUID()}`,
-      metadata: { ...config, driver: "sandbox", agentId: t.agentId } }).returning();
+      metadata: { ...config, driver: "sandbox", agentId: t.agentId, sandboxLeaseAcquisition: { outcome: "resumed" } } }).returning();
     const { refusedWaiterHoldingBox } = await import("./native-owner-waiter-start.fork.js");
     const holding = () => refusedWaiterHoldingBox(db, { companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, runId: randomUUID() });
     expect(await due(w.runId)).toEqual([]);
