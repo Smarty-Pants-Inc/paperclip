@@ -257,6 +257,19 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     }
   }, 120_000);
 
+  it("starts no continuation after a person's Stop on a run that also reached the cap", async () => {
+    for (const report of [{ plainReply: true }, { blocker: capBlocker }]) {
+      const { decision, retries, issue } = await capRun({ ...report, beforeFinalize: async (_issueId, runId) => {
+        // The Stop route's mark on a live turn (heartbeat/run-control.ts).
+        await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+          || ${JSON.stringify({ personStop: { requestedAt: new Date().toISOString(), userId } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+      } });
+      expect.soft(retries).toEqual([]);
+      expect.soft(decision).toMatchObject({ reasonCode: "response_wake_waiting_for_input", toStatus: "in_progress" });
+      expect.soft(issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+    }
+  }, 120_000);
+
   it("still binds a blocker that only a person can resolve, and lets a finished task finish", async () => {
     const person = await capRun({ blocker: personBlocker });
     expect(person.decision.reasonCode).not.toBe(CAP);

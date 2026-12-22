@@ -17660,6 +17660,8 @@ export function issueRoutes(
       // visible with the block so a later board decision can retire it.
       const persistTransitionActivityTransactionally =
         enteringReviewRequested || Boolean(reviewInteractionId) ||
+        // Fork: the run that is ending reads who blocked its task (person-block.fork.ts).
+        (enteringBlocked && actor.actorType === "user") ||
         (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
