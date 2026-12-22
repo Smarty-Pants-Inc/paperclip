@@ -17,6 +17,14 @@ import type { ToolAccessMutationDb } from "./types.js";
  */
 export const CONNECTION_INTENT_POLICY_TYPES = ["require_approval", "allow"] as const;
 
+/**
+ * Fork: what a grant loses when it is ended in a way that can be undone (archived, disabled, unbound,
+ * its account no longer shared, a tool excluded): the named allow only. The approval rule stays. It has no
+ * effect while the grant is off, and without it a grant given back would run an ask-first tool unasked.
+ */
+export const REVERSIBLE_INTENT_POLICY_TYPES = ["allow"] as const;
+type IntentPolicyTypes = ReadonlyArray<(typeof CONNECTION_INTENT_POLICY_TYPES)[number]>;
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -128,11 +136,12 @@ export async function deleteConnectionIntentPolicies(
     connectionId: string;
     agentId?: string;
     catalogEntryIds?: readonly string[];
+    policyTypes?: IntentPolicyTypes; // Fork: a reversible end removes the allow only.
   },
 ) {
   const conditions = [
     eq(toolPolicies.companyId, input.companyId),
-    inArray(toolPolicies.policyType, CONNECTION_INTENT_POLICY_TYPES),
+    inArray(toolPolicies.policyType, input.policyTypes ?? CONNECTION_INTENT_POLICY_TYPES), // Fork: see policyTypes.
     sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
     sql`${toolPolicies.config}->>'connectionId' = ${input.connectionId}`,
   ];
@@ -149,7 +158,7 @@ export async function deleteConnectionIntentPolicies(
 }
 
 // Fork: the policy records the connection and agent, not a credential id. Before dropping
-// delegations, retire policies for agents losing their last grant on that connection.
+// delegations, retire the named allows of agents losing their last grant on that connection.
 // An account can also stop sharing with just some agents while its owner retains access.
 export async function retireConnectionIntentGrants(
   client: Pick<ToolAccessMutationDb, "delete">,
@@ -167,7 +176,7 @@ export async function retireConnectionIntentGrants(
   const ending = sql`g.id = any(${sql.param(grantIds)}::uuid[])`;
   await client.delete(toolPolicies).where(and(
     eq(toolPolicies.companyId, companyId),
-    inArray(toolPolicies.policyType, CONNECTION_INTENT_POLICY_TYPES),
+    inArray(toolPolicies.policyType, REVERSIBLE_INTENT_POLICY_TYPES),
     sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
     Array.isArray(delegates) ? sql`${toolPolicies.config}->>'agentId' = any(${sql.param(delegates)}::text[])` : undefined,
     sql`exists (${matches} and ${ending} and ${delegates ? delegated : served})`,
@@ -213,6 +222,7 @@ export async function syncConnectionIntentPoliciesForProfile(
   companyId: string,
   profile: { id: string; profileKey: string; metadata: unknown; defaultAction: string },
   entries?: readonly ProfileEntryLike[],
+  policyTypes: IntentPolicyTypes = CONNECTION_INTENT_POLICY_TYPES, // Fork: a reversible end removes the allow only.
 ) {
   const intentScope = connectionIntentProfileScope(profile);
   if (!intentScope) return;
@@ -221,7 +231,7 @@ export async function syncConnectionIntentPoliciesForProfile(
     .from(toolPolicies)
     .where(and(
       eq(toolPolicies.companyId, companyId),
-      inArray(toolPolicies.policyType, CONNECTION_INTENT_POLICY_TYPES),
+      inArray(toolPolicies.policyType, policyTypes), // Fork: see policyTypes.
       sql`${toolPolicies.config}->>'source' = 'connection_intent'`,
       sql`${toolPolicies.config}->>'connectionId' = ${intentScope.connectionId}`,
       sql`${toolPolicies.config}->>'agentId' = ${intentScope.agentId}`,

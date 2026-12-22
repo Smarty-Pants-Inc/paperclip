@@ -58,7 +58,7 @@ describe("connection-intent tool grants on a company-wide install", () => {
   async function fixture(kind: "organization" | "user" = "organization") {
     const { db } = server;
     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), issueId = randomUUID();
-    const connectionId = randomUUID(), applicationId = randomUUID(), catalogEntryId = randomUUID();
+    const connectionId = randomUUID(), applicationId = randomUUID(), catalogEntryId = randomUUID(), askFirstEntryId = randomUUID();
     const responsibleUserId = "local-board";
     await db.insert(companies).values({ id: companyId, name: "Notes", issuePrefix: "N" + companyId.slice(0, 7) });
     await db.insert(companyMemberships).values({
@@ -85,7 +85,7 @@ describe("connection-intent tool grants on a company-wide install", () => {
     });
     await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "company", targetId: companyId });
     await db.insert(toolCatalogEntries).values([read, write].map(toolName => ({
-      companyId, applicationId, connectionId, id: toolName === read ? catalogEntryId : randomUUID(),
+      companyId, applicationId, connectionId, id: toolName === read ? catalogEntryId : askFirstEntryId,
       entryKind: "tool" as const, name: toolName, toolName, title: toolName, status: "active" as const,
       riskLevel: toolName === read ? "read" as const : "write" as const, isReadOnly: toolName === read,
       versionHash: randomUUID(), schemaHash: randomUUID(),
@@ -115,6 +115,10 @@ describe("connection-intent tool grants on a company-wide install", () => {
     const tool = (listed.body.tools ?? listed.body).find((entry: { catalogEntryId: string }) => entry.catalogEntryId === catalogEntryId);
     expect(tool).toBeDefined();
     const call = () => request("/api/tool-gateway/tools/call", { tool: tool.name, parameters: {} }, headers);
+    const askFirst = (listed.body.tools ?? listed.body).find((entry: { catalogEntryId: string }) =>
+      entry.catalogEntryId === askFirstEntryId);
+    expect(askFirst).toBeDefined();
+    const callAskFirst = () => request("/api/tool-gateway/tools/call", { tool: askFirst.name, parameters: {} }, headers);
     expect(await call()).toMatchObject({ status: 200, body: { status: "completed" } });
     const fresh = async () => {
       const opened = await request("/api/tool-gateway/sessions", { ...scope, issueId });
@@ -130,17 +134,43 @@ describe("connection-intent tool grants on a company-wide install", () => {
     const unbind = () => request(`/api/companies/${companyId}/tools/profiles/${profileId}/unbind`, { targetType: "agent", targetId: agentId });
     const remove = () => request(`/api/tool-profiles/${profileId}`, { force: true }, {}, "DELETE");
     const revoke = () => request(`/api/tool-connections/${connectionId}/grants/${grantId}`, undefined, {}, "DELETE");
-    return { companyId, connectionId, agentId, catalogEntryId, profileId, grantId, policies, granted, call, fresh, archive, disable, unbind, remove, revoke };
+    return { companyId, connectionId, agentId, catalogEntryId, profileId, grantId, policies, granted, call, askFirstEntryId, callAskFirst, fresh, archive, disable, unbind, remove, revoke };
   }
 
   for (const action of ["archive", "disable", "unbind", "remove"] as const) {
-    it(`denies the next call and removes both policies after ${action}`, async () => {
+    it(`denies the next call and removes the allow after ${action}`, async () => {
       const f = await fixture();
       expect(await f[action]()).toMatchObject({ status: 200 });
       const before = reads;
       expect(await f.call()).toMatchObject({ status: 403, body: { reasonCode: "low_trust_default_deny" } });
       expect(reads).toBe(before);
-      expect(await f.policies()).toHaveLength(0);
+      expect(await f.policies()).toEqual(action === "remove" ? [] : f.granted.filter(row => row.policyType === "require_approval"));
+    });
+  }
+
+  // Ending a grant must not cost the question it had: given back, the ask-first tool still asks.
+  for (const way of ["archive", "disable", "unbind", "exclude"] as const) {
+    it(`still asks for the ask-first tool, and needs a new approval for the other, once ${way} is undone`, async () => {
+      const f = await fixture();
+      expect(await f.callAskFirst()).toMatchObject({ status: 409, body: { reasonCode: "approval_required" } });
+      if (way === "exclude") {
+        for (const effect of ["exclude", "include"]) for (const id of [f.catalogEntryId, f.askFirstEntryId]) {
+          const [entry] = await server.db.select().from(toolProfileEntries).where(and(
+            eq(toolProfileEntries.profileId, f.profileId), eq(toolProfileEntries.catalogEntryId, id),
+          ));
+          expect(await request(`/api/tool-profile-entries/${entry!.id}`, { effect }, {}, "PATCH")).toMatchObject({ status: 200 });
+        }
+      } else {
+        expect(await f[way]()).toMatchObject({ status: 200 });
+        if (way === "unbind") {
+          expect(await request(`/api/companies/${f.companyId}/tools/profiles/${f.profileId}/bind`, { targetType: "agent", targetId: f.agentId }))
+            .toMatchObject({ status: 201 });
+        } else expect(await request(`/api/tool-profiles/${f.profileId}`, { status: "active" }, {}, "PATCH")).toMatchObject({ status: 200 });
+      }
+      const before = reads;
+      expect.soft(await f.callAskFirst()).toMatchObject({ status: 409, body: { reasonCode: "approval_required" } });
+      expect.soft(await f.call()).toMatchObject({ status: 403, body: { reasonCode: "low_trust_default_deny" } });
+      expect(reads).toBe(before);
     });
   }
 
@@ -179,18 +209,18 @@ describe("connection-intent tool grants on a company-wide install", () => {
     expect(await f.call()).toMatchObject({ status: 200, body: { status: "completed" } });
   });
 
-  it("retires the policies when the underlying organization grant is revoked", async () => {
+  it("retires the allow, and keeps the approval rule, when the underlying organization grant is revoked", async () => {
     const f = await fixture();
     expect(await f.revoke()).toMatchObject({ status: 200, body: { status: "revoked" } });
-    expect(await f.policies()).toHaveLength(0);
+    expect(await f.policies()).toEqual(f.granted.filter(row => row.policyType === "require_approval"));
   });
 
-  it("retires the policies when the grant owner removes the agent delegation", async () => {
+  it("retires the allow, and keeps the approval rule, when the grant owner removes the agent delegation", async () => {
     const f = await fixture("user");
     const [delegation] = await server.db.select().from(connectionGrantDelegations).where(eq(connectionGrantDelegations.grantId, f.grantId));
     const path = `/api/tool-connections/${f.connectionId}/grants/${f.grantId}/delegations/${delegation!.id}`;
     expect(await request(path, undefined, {}, "DELETE")).toMatchObject({ status: 200 });
-    expect(await f.policies()).toHaveLength(0);
+    expect(await f.policies()).toEqual(f.granted.filter(row => row.policyType === "require_approval"));
   });
 
   it("rolls back connection removal if Postgres refuses to delete a grant policy", async () => {
@@ -233,7 +263,7 @@ describe("connection-intent tool grants on a company-wide install", () => {
     }).returning();
     expect(await f.archive()).toMatchObject({ status: 200 });
     expect(await f.call()).toMatchObject({ status: 409, body: { reasonCode: "approval_required" } });
-    expect(await f.policies()).toEqual([later]);
+    expect((await f.policies()).filter(row => row.config?.source !== "connection_intent")).toEqual([later]);
   });
 
   it("does not let a company binding stand in for a lost agent binding on an old grant", async () => {

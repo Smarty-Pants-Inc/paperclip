@@ -16,6 +16,7 @@ import {
   cleanupConnectionIntentPolicyAfterEntryDelete,
   connectionIntentProfileScope,
   deleteConnectionIntentPolicies,
+  REVERSIBLE_INTENT_POLICY_TYPES, // Fork: a reversible end keeps the approval rules.
   lockConnectionIntentPolicies,
   syncConnectionIntentPoliciesForProfile,
 } from "../connection-intent-policies.js";
@@ -552,8 +553,9 @@ export function createToolProfileService(db: Db, now: () => Date) {
               || (input.profileKey ?? current.profileKey) !== current.profileKey
               || !connectionIntentProfileScope({ profileKey: current.profileKey, metadata: input.metadata ?? current.metadata })
             )) {
-              await deleteConnectionIntentPolicies(tx, { companyId: current.companyId, ...scope });
-            } else if (input.entries || input.defaultAction !== undefined) { // Fork: only sync surviving grants.
+              await deleteConnectionIntentPolicies(tx, { companyId: current.companyId, ...scope, policyTypes: REVERSIBLE_INTENT_POLICY_TYPES });
+            } // Fork: the approval rules stay, so that a profile switched on again still asks.
+            if (input.entries || input.defaultAction !== undefined) {
               await syncConnectionIntentPoliciesForProfile(
                 tx,
                 existing.companyId,
@@ -786,7 +788,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
           conditions: input.conditions ?? null,
         })
         .returning();
-      if (row.effect === "exclude") await syncConnectionIntentPoliciesForProfile(tx, row.companyId, locked); // Fork: an exclusion can revoke a tool.
+      if (row.effect === "exclude") await syncConnectionIntentPoliciesForProfile(tx, row.companyId, locked, undefined, REVERSIBLE_INTENT_POLICY_TYPES); // Fork: an exclusion ends a tool's named allow.
       await db
         .update(toolProfiles)
         .set({ updatedAt: new Date() })
@@ -842,7 +844,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         })
         .where(eq(toolProfileEntries.id, entryId))
         .returning();
-      await syncConnectionIntentPoliciesForProfile(tx, existing.companyId, profile); // Fork: changing a selector or effect can revoke a tool.
+      await syncConnectionIntentPoliciesForProfile(tx, existing.companyId, profile, undefined, REVERSIBLE_INTENT_POLICY_TYPES); // Fork: a changed selector or effect can end a tool's named allow.
       await db
         .update(toolProfiles)
         .set({ updatedAt: new Date() })
@@ -951,7 +953,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         )
         .returning({ id: toolProfileBindings.id });
       if (rows.length > 0) {
-        if (revoking) await deleteConnectionIntentPolicies(tx, { companyId: profile.companyId, ...scope }); // Fork: atomic with unbind.
+        if (revoking) await deleteConnectionIntentPolicies(tx, { companyId: profile.companyId, ...scope, policyTypes: REVERSIBLE_INTENT_POLICY_TYPES }); // Fork: atomic with unbind.
         await db
           .update(toolProfiles)
           .set({ updatedAt: new Date() })
