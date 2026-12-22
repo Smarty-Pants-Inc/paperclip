@@ -47,7 +47,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
   realProcessIt.each([
     ["resume", "task Retry"], ["replaced", "handed-back task Retry"], ["replaced", "task message"],
     ["resume", "task message"], ["replaced", "task reassigned"], ["replaced", "task unowned"],
-    ["replaced", "HTTP owner"], ["replaced", "HTTP reassigned"],
+    ["replaced", "HTTP owner"], ["replaced", "HTTP owner after Done"], ["replaced", "HTTP reassigned"],
     ["replaced", "HTTP owner in progress"], ["replaced", "HTTP reassigned in progress"],
     ["replaced", "HTTP discard latest"], ["replaced", "HTTP discard both"], ["replaced", "HTTP non-member"],
     ["replaced", "HTTP suspended before resume"],
@@ -219,9 +219,12 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
           if (carrier === "task unowned") return;
         } else if (carrier === "HTTP owner in progress") {
           await moveStatus(t.owner, "in_progress");
+        } else if (carrier === "HTTP owner after Done") {
+          await moveStatus(t.owner, "done");
+          expect(await t.drain()).toHaveLength(2);
         }
         const released = http ? await post(person, "Continue on a new thread.",
-          carrier === "HTTP owner" ? "issue_reopened_via_comment" : "issue_commented") : await send(person, "Continue on a new thread.");
+          carrier === "HTTP owner" || carrier === "HTTP owner after Done" ? "issue_reopened_via_comment" : "issue_commented") : await send(person, "Continue on a new thread.");
         expect(released[2]?.status).toBe("succeeded");
         expect(released[2]?.nativeSessionId).not.toBe(t.first.nativeSessionId);
         expect((await t.opens())[1]).toBe("thread/start:-");
