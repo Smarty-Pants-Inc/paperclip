@@ -14,6 +14,7 @@ import { queuedCommentIdsFromWakePayload } from "../../services/issue-queued-com
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { continueHeldExecutions, resetBacklogContinuationPacingForTests } from "../../services/fresh-continuation-fallback.js";
+import { recordDeferredChatWakeDecline } from "../../services/durable-chat-wakeup.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../../services/legacy-execution-recovery.js";
 import { taskInterruptionPresentation } from "../../services/task-interruption-presentation.js";
@@ -641,5 +642,35 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect(await startedIds(f)).toEqual([f.newestId]);
     expect(await openHolds(f)).toEqual([]);
     expect(await deliveredComments(f)).toEqual(f.commentIds.toSorted());
+  }, 60_000);
+
+  // Longer than the attempts that a request has for starting. The wait for the comments is no failed start.
+  it.each([7, 8, 9, 10])("still starts the newest review, once, after the separation of its comments failed %i times", async separationFails => {
+    const f = await supersededInLine({ form: FORMS[1], pushes: 1, files: false, people: 2, separationFails });
+    await f.environmentStops();
+    const review = async () => (await f.wakes()).find(wake => wake.id === f.newestId)!;
+    const tries = async () => Number((await f.db.execute<{ last_value: string }>(sql`select last_value from separation_tries`))[0]!.last_value);
+    for (let sweep = 0; sweep < 12 && !(await startedIds(f)).length; sweep += 1) {
+      const waiting = await review();
+      expect(waiting).toMatchObject({ status: "deferred_issue_execution", error: "review_comments_not_separated" });
+      expect(queuedCommentIdsFromWakePayload(waiting.payload)).toEqual(expect.arrayContaining(f.commentIds));
+      await f.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload},
+        '{chatResume,nextAttemptAt}', to_jsonb(${minute(-1).toISOString()}::text))` }).where(eq(agentWakeupRequests.id, f.newestId!));
+      await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    }
+    expect(await tries()).toBeGreaterThan(separationFails);
+    expect(await startedIds(f)).toEqual([f.newestId]);
+    expect(await deliveredComments(f)).toEqual(f.commentIds.toSorted());
+  }, 90_000);
+
+  it("gives a request its full attempts to start after it waited for its comments", async () => {
+    const f = await supersededInLine({ form: FORMS[1], ...SAVED.review });
+    const scope = { companyId: f.companyId, issueId: f.issueId, requestId: f.newestId! };
+    await f.db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ chatResume: { attempts: 7,
+      reason: "review_comments_not_separated", nextAttemptAt: minute(-1).toISOString() } })}::jsonb` }).where(eq(agentWakeupRequests.id, f.newestId!));
+    for (let attempts = 1; attempts <= 5; attempts += 1)
+      expect(await recordDeferredChatWakeDecline(f.db, scope, { retry: "resume_failed" })).toMatchObject({ outcome: "retry", reason: "resume_failed", attempts });
+    expect(await recordDeferredChatWakeDecline(f.db, scope, { retry: "resume_failed" }))
+      .toMatchObject({ outcome: "settled", reason: "retry_exhausted:resume_failed" });
   }, 60_000);
 });

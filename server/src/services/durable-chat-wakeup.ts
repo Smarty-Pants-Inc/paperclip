@@ -248,6 +248,8 @@ export const SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS = 24 * 60 * 60_000;
 export const DEFERRED_CHAT_WAKE_RETRY_KEY = "chatResume";
 export const SILENT_CHAT_WAKE_SETTLEMENT_KEY = "silentSettlement";
 export const DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS = [60_000, 10 * 60_000, 60 * 60_000, 6 * 60 * 60_000, 24 * 60 * 60_000];
+/** Fork: a comment still depends on a newer review's saved request (superseded-review-stop.ts). */
+export const REVIEW_COMMENTS_NOT_SEPARATED = "review_comments_not_separated";
 const SETTLED_AUTHORITY_REASONS = new Set<string>(["source_shape", "delivery_binding", "conversation_binding",
   "destination_binding", "source_comment"]);
 const DECLINED_CHAT_INPUT_NOTICE =
@@ -285,18 +287,22 @@ export async function recordDeferredChatWakeDecline(db: Db,
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId))).for("update");
     if (!receipt) return null;
     const previous = receipt.payload?.[DEFERRED_CHAT_WAKE_RETRY_KEY];
-    const attempts = (previous && typeof previous === "object" && !Array.isArray(previous)
-      ? Number((previous as Record<string, unknown>).attempts) || 0 : 0) + 1;
+    const earlier = previous && typeof previous === "object" && !Array.isArray(previous) ? previous as Record<string, unknown> : {};
+    // Fork: waiting for joined comments has a count of its own. It is no failed start, so it neither uses up the attempts
+    // of the request nor ends it.
+    const attempt = (reason: string | null) => 1 + (((earlier.reason === REVIEW_COMMENTS_NOT_SEPARATED)
+      === (reason === REVIEW_COMMENTS_NOT_SEPARATED) && Number(earlier.attempts)) || 0);
     const now = new Date();
+    let retry = "retry" in decline ? decline.retry : null;
+    if (retry !== null && retry !== REVIEW_COMMENTS_NOT_SEPARATED && attempt(retry) > DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) retry = null;
     // Fork: a review's request is closed only when the comments that joined it have their own requests back. Until then
     // it stays, however often that takes: closing it would lose what a person wrote.
-    let commentsJoined = false;
-    if (!taskMissing && ("settle" in decline || attempts > DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length)) {
+    if (retry === null && !taskMissing) {
       const { keepReviewCommentsOnClose } = await import("./superseded-review-stop.js");
-      commentsJoined = !await keepReviewCommentsOnClose(tx as unknown as Db, { ...scope, agentId: receipt.agentId });
+      if (!await keepReviewCommentsOnClose(tx as unknown as Db, { ...scope, agentId: receipt.agentId })) retry = REVIEW_COMMENTS_NOT_SEPARATED;
     }
-    const retry = commentsJoined ? "review_comments_not_separated" : "retry" in decline ? decline.retry : null;
-    if (retry !== null && (commentsJoined || attempts <= DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length)) {
+    const attempts = attempt(retry);
+    if (retry !== null) {
       const nextAttemptAt = now.getTime() + DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS[Math.min(attempts, DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) - 1]!;
       // A company notification reloads the deadline. A request notification
       // would force an immediate attempt and bypass the backoff.

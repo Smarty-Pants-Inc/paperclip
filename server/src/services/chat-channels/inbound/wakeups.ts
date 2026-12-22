@@ -9,7 +9,7 @@ import { enqueueFastResponse } from "../../fast-responses.js";
 import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { retryChatControlAdmission } from "../../chat-control-admission-retry.js";
 import type { Db } from "@paperclipai/db";
-import { createDurableChatWakeupRequest, assertDurableChatWakeupReceipt, registerDeferredChatWakeOwner, CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS, type DeferredChatWakeDecline } from "../../durable-chat-wakeup.js";
+import { createDurableChatWakeupRequest, assertDurableChatWakeupReceipt, registerDeferredChatWakeOwner, CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS, REVIEW_COMMENTS_NOT_SEPARATED, type DeferredChatWakeDecline } from "../../durable-chat-wakeup.js";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, heartbeatRuns, issues } from "@paperclipai/db";
 import { issueService } from "../../issues.js";
 import { queuedCommentIdsFromWakePayload } from "../../issue-queued-comment-queue.js";
@@ -546,7 +546,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     }
     // Fork: a person's comment that joined a newer review's request gets its own back before that review starts.
     if (queuedCommentIdsFromWakePayload(receipt.payload).some(id => id !== receipt.payload?.wakeCommentId)
-      && !await separateCommentsBeforeReview(db, scope)) return { retry: "review_comments_not_separated" };
+      && !await separateCommentsBeforeReview(db, scope)) return { retry: REVIEW_COMMENTS_NOT_SEPARATED };
     const candidates: Awaited<ReturnType<typeof recentClosedTaskChatWakes>> = [];
     // Nor does it take others into its own batch: it would carry their requests under its own (the batch's latest).
     if (closed && typeof releasedFrom !== "string") {
