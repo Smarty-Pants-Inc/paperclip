@@ -1,6 +1,7 @@
 import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
-import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, nativeWorkspaceDiffers, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import { FOLDER_RESET_REASON } from "./conversation-keep-rule.fork.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
@@ -240,6 +241,10 @@ export interface HeartbeatRuntimeSelectionInput {
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
     /** The fingerprint kept the saved session across an instructions edit. */
     instructionsReplayed?: boolean;
+    /** Fork: the keep rule kept the saved session, whatever its settings (conversation-keep-rule.fork.ts). */
+    settingsKept?: boolean;
+    /** Fork: the one line that tells the kept conversation what changed, when something did. */
+    settingsNotice?: string | null;
     /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
     connectionNoticeReplayed?: ReadonlyArray<{ id: string; name: string; reason: string }>;
     /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
@@ -307,6 +312,10 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   allowPiSkillVersionChange?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
+  /** Fork: the checkpoint selection's authorization for any change of settings. */
+  allowPiSettingsChange?: boolean;
+  /** Fork, memory only: every value registered for the task's runs, as read to mask the provider's input. */
+  registeredTaskValues?: readonly string[];
 };
 
 export interface NativeSandboxLifecycle {
@@ -580,6 +589,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   let allowPiConnectionNotice: ReadonlyArray<ConnectionReplay> | undefined;
   let allowPiInstructionRecovery: boolean | undefined;
   let allowPiSkillRecovery: boolean | undefined;
+  let allowPiSettingsRecovery: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -1350,6 +1360,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         && requestedNativeSessionId === taskResumeSessionId
         ? await readAgentInstructionsUpdateNotice(db, agent, runtimeConfig, nativeRuntimeContext.instructions.workingCopy?.rootPath ?? null)
         : null;
+      // Fork: one authority for every change of settings, for exactly the saved session that the keep rule kept. The turn
+      // tells the conversation what changed; the changed text itself comes with the new launch.
+      const allowPiSettingsChange = input.session.settingsKept === true && taskResumeSessionId !== null
+        && requestedNativeSessionId === taskResumeSessionId;
+      allowPiSettingsRecovery = allowPiSettingsChange ? true : undefined;
+      const updateNotice = [allowPiSettingsChange ? input.session.settingsNotice : null, instructionsUpdateNotice].filter(Boolean).join("\n\n");
       const allowPiInstructionChange = instructionsUpdateNotice !== null;
       allowPiInstructionRecovery = allowPiInstructionChange ? true : undefined;
       // The same authority for a session saved while this run's availability notice was in its connection instructions.
@@ -1379,6 +1395,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         piLegacyMcpDigest, vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
+        allowPiSettingsChange,
         allowPiConnectionNotice,
         previousRun: previousNativeRun,
         normalizedSessionId: nativeSessionId,
@@ -1402,15 +1419,16 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       }
       // Deliver the changed instructions once, in this turn: the session's saved
       // fingerprint takes the new instructions when this run settles.
-      if (instructionsUpdateNotice !== null && nativeResumeCheckpoint
+      if (updateNotice && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
-        context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: instructionsUpdateNotice };
+        context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: updateNotice };
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
           piLegacyMcpDigest, vetoPiPromptComposition,
           allowPiSkillVersionChange,
           allowPiInstructionChange,
+          allowPiSettingsChange,
           allowPiConnectionNotice,
           previousRun: previousNativeRun,
           normalizedSessionId: nativeSessionId,
@@ -1427,6 +1445,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // Fork (pi_rpc): a kept session that takes a changed runtime prompt from this launch (a release) is recorded on the run, once its
       // checkpoint was selected: the run it came from and the two prompt revisions, never the text.
       if (!nativeResumeCheckpoint) piLegacyMcpDigest = undefined;
+      // Fork: the keep rule leaves the folder to the native check; when the folder is what differs, the person reads that.
+      if (!nativeResumeCheckpoint && allowPiSettingsChange && previousNativeRun && nativeWorkspaceDiffers(previousNativeRun, nativeExecution,
+        executionTarget?.kind === "remote" ? executionTarget.remoteCwd ?? null : null)) {
+        parseObject(input.session.configFreshness?.session).refusedReason = FOLDER_RESET_REASON;
+      }
       if (nativeResumeCheckpoint && previousNativeRun && "runtimeContext" in savedExecution && "runtimeContext" in nativeExecution
         && piRuntimePromptRefreshMatches(piLiveAppComparison(savedExecution, nativeExecution, { toolRefreshOnResume, piLegacyMcpDigest }),
           nativeExecution, { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange })) {
@@ -1785,7 +1808,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       .where(eq(heartbeatRuns.id, run.id)));
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, piLegacyMcpDigest, allowPiConnectionNotice,
-    allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+    allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync,
+    allowPiSettingsChange: allowPiSettingsRecovery, registeredTaskValues: maskForProvider.values };
 }
 
 /**
@@ -1797,12 +1821,14 @@ export function resumeAuthorizationsFor(selection: {
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  allowPiSettingsChange?: boolean;
 }) {
   return {
     piLegacyMcpDigest: selection.piLegacyMcpDigest,
     allowPiConnectionNotice: selection.allowPiConnectionNotice,
     allowPiInstructionChange: selection.allowPiInstructionChange,
     allowPiSkillVersionChange: selection.allowPiSkillVersionChange,
+    allowPiSettingsChange: selection.allowPiSettingsChange,
   };
 }
 

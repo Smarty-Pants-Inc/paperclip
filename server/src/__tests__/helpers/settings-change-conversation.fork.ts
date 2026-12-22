@@ -1,0 +1,260 @@
+// Fork test support: one task and its agent on a real PostgreSQL, run through the real heartbeat (queue, session preparation,
+// native admission, native session executor). The provider is a small child process started with the environment the Runner is
+// launched with, so a turn reports the value its program really holds, the settings it was launched with and the text it got.
+import { once } from "node:events";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { and, asc, eq } from "drizzle-orm";
+import { afterEach, expect } from "vitest";
+import { agents, agentTaskSessions, authUsers, companies, companyMemberships, companySecretBindings,
+  companySkillTestRuns, companySkillVersions, createDb,
+  heartbeatRuns, issues, principalPermissionGrants, projects, toolApplications, toolCatalogEntries, toolConnections } from "@paperclipai/db";
+import type { NativeRunIdentity, NativeSession, PrpEvent } from "@paperclipai/paperclip-runner";
+import { agentInstructionRevisionService } from "../../services/agent-instruction-revisions.js";
+import { agentInstructionsService } from "../../services/agent-instructions.js";
+import { agentService } from "../../services/agents.js";
+import { companySkillService } from "../../services/company-skills.js";
+import { heartbeatService, type HeartbeatServiceOptions } from "../../services/heartbeat.js";
+import { instanceSettingsService } from "../../services/instance-settings.js";
+import { closeIdleWarmNativeSessionsForRestart, noteFailedProviderStateSave } from "../../services/native-runtime/native-session-executor.js";
+import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
+import { liveAppsForExecution } from "../../services/native-runtime/live-assigned-mcp-tools.js";
+import { toolAccessService } from "../../services/tool-access.js";
+import { createRemoteMcpToolFixture, createTestToolGatewayService } from "./tool-gateway-service-harness.js";
+import { secretService } from "../../services/secrets.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import { nativeRestartFixture } from "./native-restart-fixture.js";
+import { getRecoveryPostgresSupport } from "./recovery-postgres-fixture.js";
+
+export const support = await getRecoveryPostgresSupport({});
+
+type Execution = Parameters<NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]>>[0];
+type Program = { child: ChildProcess; closed: boolean; launch: Execution };
+type Turn = { runId: string; how: "opened" | "recovered" | "held"; program: Program; value: string | null; message: string };
+export const ENV_KEY = "DEPLOY_TOKEN";
+
+export function settingsChangeFixture() {
+  const fixture = nativeRestartFixture({});
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+  /** One provider program per open or recover; a turn on a held session runs in the program that is still up. */
+  function provider(db: ReturnType<typeof createDb>, envKey: string) {
+    const turns: Turn[] = [], programs: Program[] = [];
+    const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number } = {};
+    let execution!: Execution;
+    const factory: NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = (current, context) => {
+      execution = current;
+      const capabilities = { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+      const start = (identity: NativeRunIdentity, opened: "opened" | "recovered"): NativeSession => {
+        const child = spawn(process.execPath, ["-e", "process.on('message',k=>process.send({value:process.env[k]??null}))"],
+          { env: { ...context?.runnerEnvironment?.() }, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+        const program: Program = { child, closed: false, launch: structuredClone(current) };
+        programs.push(program);
+        let how: Turn["how"] = opened;
+        let turn = Promise.withResolvers<string>();
+        let turnId = "";
+        let fresh = opened === "opened";
+        return {
+          identity: () => identity,
+          capabilities: async () => capabilities,
+          attachRun: async input => { identity = input.identity; },
+          startTurn: async input => {
+            const answer = once(child, "message");
+            child.send(envKey);
+            const [message] = await answer as [{ value: string | null }];
+            turns.push({ runId: identity.runId, how, program, value: message.value, message: input.message.text });
+            how = "held";
+            turnId = randomUUID();
+            turn.resolve(turnId);
+            return { turnId };
+          },
+          async *events() {
+            const id = await turn.promise;
+            const [run] = await db.select({ runner: heartbeatRuns.runnerInstanceId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, identity.runId));
+            const event = (sourceSeq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({
+              schema: "paperclip.prp.event.v1", sourceKind: "runner", sourceInstanceId: run!.runner!,
+              sourceEventId: `${run!.runner}:${identity.runId}:${sourceSeq}`, sourceSeq, runId: identity.runId,
+              normalizedSessionId: identity.sessionId, turnId: id, schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
+            if (fresh) yield event(1, "session.started", { providerSessionId: "provider-thread" });
+            fresh = false;
+            yield event(2, "turn.started", {});
+            await gate.duringTurn?.();
+            yield event(3, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
+            turn = Promise.withResolvers<string>();
+            yield event(4, "turn.completed", { status: "completed" });
+          },
+          result: async () => {
+            const contract = execution.completionContract.contract;
+            return { terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId, result: { ...CONTROL_PLANE_CONFORMANCE_RESULT,
+              completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: contract.revision,
+                criteria: contract.criteria.map(item => ({ criterionId: item.id, status: "satisfied" as const, evidenceRefs: ["event:3"] })) } } };
+          },
+          snapshot: async () => ({ backendKind: "mock", sessionId: "provider-thread", identity, providerSessionId: "provider-thread",
+            cursor: null, activeTurnId: null, pendingRuntimeRequests: [], lineage: [] }),
+          close: async () => {
+            if (program.closed) return;
+            if (gate.failedSaves) {
+              gate.failedSaves--;
+              const error = new Error("Download failed with status 522");
+              noteFailedProviderStateSave(error); // as the real save does
+              throw error;
+            }
+            program.closed = true;
+            const exited = once(child, "exit"); child.kill(); await exited;
+          },
+        };
+      };
+      return {
+        descriptor: async () => ({ kind: "mock", name: "secret-version-keeps-session", version: "1", capabilities,
+          runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }),
+        openSession: async input => start(input.identity, "opened"),
+        recoverSession: async snapshot => ({ recovered: true, session: start(snapshot.identity, "recovered") }),
+      };
+    };
+    return { factory, turns, programs, gate };
+  }
+
+  async function seed(options: { warm?: boolean; envKey?: string; bindAgent?: boolean; version?: number; skill?: boolean; instructions?: boolean; model?: string } = {}) {
+    const { companyId, temporary } = fixture.current;
+    const db = createDb(temporary.connectionString, { maxConnections: 6 });
+    const envKey = options.envKey ?? ENV_KEY;
+    const agentId = randomUUID(), issueId = randomUUID(), projectId = randomUUID(), owner = randomUUID();
+    const fake = provider(db, envKey);
+    registerAssignedMcpGateway(db, createTestToolGatewayService(db));
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: fake.factory });
+    cleanups.push(async () => {
+      await heartbeat.drainActiveRunExecutions();
+      await closeIdleWarmNativeSessionsForRestart();
+      for (const program of fake.programs) program.child.kill();
+      await db.$client.end();
+    });
+    await instanceSettingsService(db).updateExperimental({ enableAgentChat: true, enableNativeRunner: true });
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `owner-${randomUUID().slice(0, 8)}@example.test`, emailVerified: true,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
+    const secrets = secretService(db);
+    const createSecret = (value: string) => secrets.create(companyId, { name: `S_${randomUUID().slice(0, 8)}`, provider: "local_encrypted", value });
+    const first = `first-value-${randomUUID()}`;
+    const secret = await createSecret(first);
+    const skills = companySkillService(db);
+    const skill = options.skill || options.warm ? await skills.createLocalSkill(companyId, { name: `Release ${randomUUID().slice(0, 6)}`, markdown: "# Release\nVersion one.\n" }) : null;
+    await db.insert(projects).values({ id: projectId, companyId, name: `Project ${projectId.slice(0, 6)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: `Worker ${agentId.slice(0, 6)}`, role: "engineer", status: "idle",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "example/model" }, runtimeConfig: {}, permissions: {} });
+    const readAgent = async () => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!;
+    if (options.instructions) {
+      const bundle = await agentInstructionsService(db).materializeManagedBundle(await readAgent(), { "AGENTS.md": "# Instructions\nVersion one.\n" },
+        { entryFile: "AGENTS.md", replaceExisting: true });
+      await db.update(agents).set({ adapterConfig: { ...bundle.adapterConfig, provider: "pi_rpc", model: "example/model" } }).where(eq(agents.id, agentId));
+      await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: owner, permissionKey: "agents:configure",
+        scope: { agentIds: [agentId] } });
+    }
+    /** The product's own save of an agent's settings. */
+    const saveSettings = async (patch: Record<string, unknown> = {}) =>
+      agentService(db).update(agentId, { adapterConfig: { ...(await readAgent()).adapterConfig, ...patch } });
+    const ref = (secretId: string, version?: number) => ({ type: "secret_ref" as const, secretId, ...(version ? { version } : {}) });
+    await saveSettings({ ...(options.model ? { model: options.model } : {}), lifecycleMode: options.warm ? "warm" : "per_turn", ...(options.warm ? { idleTimeoutMs: 300_000 } : {}),
+      ...(options.skill && skill ? { paperclipSkillSync: { desiredSkills: [skill.key] } } : {}),
+      ...(options.bindAgent === false ? {} : { env: { [envKey]: ref(secret.id, options.version) } }) });
+    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Deploy", status: "in_progress", priority: "medium",
+      // A held program of a task with connected-app tools is replaced at every turn here (this provider reserves no app
+      // definitions), so a warm test uses a skill test's task, which has none: then only the environment's value decides.
+      ...(options.warm ? { workMode: "skill_test" as const } : {}),
+      assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+    if (options.warm) {
+      const [version] = await db.select().from(companySkillVersions).where(eq(companySkillVersions.companySkillId, skill!.id));
+      await db.insert(companySkillTestRuns).values({ companyId, skillId: skill!.id, skillVersionId: version!.id, agentId, issueId, inputSnapshot: "Deploy" });
+    }
+    const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
+      .orderBy(asc(heartbeatRuns.createdAt));
+    /** One wake of the task, through the real queue, to its end. */
+    const run = async (wake: Record<string, unknown> = {}) => {
+      const before = (await runs()).length;
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+      await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
+        contextSnapshot: { issueId, taskId: issueId, ...wake } });
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      const row = (await runs())[before]!;
+      const session = (row.resultJson?.configFreshness as { session?: Record<string, unknown> } | undefined)?.session;
+      return { row, session, turn: fake.turns.find(turn => turn.runId === row.id) ?? null };
+    };
+    const rotate = async (secretId = secret.id) => { const value = `next-value-${randomUUID()}`; await secrets.rotate(secretId, { value }); return value; };
+    const bindings = () => db.select().from(companySecretBindings).where(eq(companySecretBindings.targetId, agentId));
+    const pointer = async () => (await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId)))[0]!;
+    const editInstructions = async () => {
+      const service = agentInstructionRevisionService(db);
+      const actor = { type: "board" as const, userId: owner, source: "session" as const, isInstanceAdmin: false, companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "owner", status: "active" }] } as unknown as Parameters<typeof service.commit>[1];
+      const target = { companyId, agentId };
+      const current = await service.readCurrent(target, actor);
+      await service.commit({ ...target, entryFile: "AGENTS.md", content: `# Instructions\nVersion ${randomUUID()}.\n`,
+        baseRevisionId: current?.revision.id ?? null, source: "board" }, actor);
+    };
+    /** An app newly connected for this agent, with or without its own guidance. */
+    const connectApp = async (name: string, guidance: string | null) => {
+      const { application, connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
+      await db.update(toolConnections).set({ name }).where(eq(toolConnections.id, connection.id));
+      await db.update(toolApplications).set({ name: `${name} ${randomUUID()}` }).where(eq(toolApplications.id, application.id));
+      const access = toolAccessService(db);
+      const guide = (text: string | null) => access.updateConnection(connection.id, { agentInstructions: { enabled: text !== null, text: text ?? "" } });
+      if (guidance !== null) await guide(guidance);
+      await access.finishGalleryAppConnection(companyId, connection.id, { enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [],
+        access: { agentIds: [agentId] } });
+      /** The app's own list of tools as it is now, and all of them allowed for this agent. */
+      const tools = [catalogEntry];
+      const allow = () => access.finishGalleryAppConnection(companyId, connection.id, { enabledCatalogEntryIds: tools.map(tool => tool.id), askFirstCatalogEntryIds: [],
+        access: { agentIds: [agentId] } });
+      const addTool = async (toolName: string) => {
+        const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...entry } = catalogEntry;
+        tools.push((await db.insert(toolCatalogEntries).values({ ...entry, name: toolName, toolName, title: toolName, versionHash: randomUUID(), schemaHash: randomUUID() }).returning())[0]!);
+        await allow();
+      };
+      const dropTool = async (toolName: string) => {
+        const [gone] = tools.splice(tools.findIndex(tool => tool.toolName === toolName), 1);
+        await db.update(toolCatalogEntries).set({ status: "removed" }).where(eq(toolCatalogEntries.id, gone!.id));
+        await allow();
+      };
+      const changeSchema = (toolName: string, inputSchema: Record<string, unknown>) => db.update(toolCatalogEntries)
+        .set({ inputSchema, versionHash: randomUUID(), schemaHash: randomUUID() }).where(eq(toolCatalogEntries.id, tools.find(tool => tool.toolName === toolName)!.id));
+      const disconnect = () => access.archiveConnection(connection.id, companyId);
+      return { connection, guide, addTool, dropTool, changeSchema, disconnect };
+    };
+    return { db, companyId, agentId, issueId, projectId, secrets, secret, first, createSecret, skills, skill, saveSettings, ref, run, runs, rotate,
+      bindings, pointer, editInstructions, connectApp, heartbeat, owner, envKey, turns: fake.turns, programs: fake.programs, gate: fake.gate };
+  }
+  /** The connected apps' actions this run's program is offered, by the driver's own listing, with each one's schema. */
+  async function offeredActions(t: Seeded, launch: Execution) {
+    const apps = await liveAppsForExecution(t.db, launch);
+    try {
+      await apps?.prepareDirectTools?.([]);
+      const names = new Set(apps?.directToolNames ?? []);
+      return Object.fromEntries((apps?.definitions() ?? []).filter(tool => names.has(String(tool.name))).map(tool => [String(tool.name), JSON.stringify(tool.inputSchema)]));
+    } finally { apps?.close?.(); }
+  }
+  function expectStarted(ran: Ran, value: string | null) {
+    expect(ran.row, JSON.stringify([ran.row.error, ran.row.errorCode])).toMatchObject({ status: "succeeded", runtimeMode: "native" });
+    expect(ran.turn).toMatchObject({ how: "opened", value });
+  }
+  /** The same conversation, resumed by a program of its own launch, which holds this value. */
+  function expectSameConversation(previous: Ran, next: Ran, value: string | null) {
+    expect(next.row, JSON.stringify([next.row.error, next.row.errorCode])).toMatchObject({ status: "succeeded" });
+    expect(next.session?.resetReasons).toEqual([]);
+    expect(next.session).toMatchObject({ reset: false, taskSessionReused: true });
+    expect(next.row.nativeSessionId).toBe(previous.row.nativeSessionId);
+    expect(next.turn).toMatchObject({ how: "recovered", value });
+    expect(next.turn!.program).not.toBe(previous.turn!.program);
+  }
+  function expectNewConversation(previous: Ran, next: Ran, value: string | null) {
+    expect(next.row, JSON.stringify([next.row.error, next.row.errorCode])).toMatchObject({ status: "succeeded" });
+    expect(next.row.nativeSessionId).not.toBe(previous.row.nativeSessionId);
+    expect(next.turn).toMatchObject({ how: "opened", value });
+  }
+  return { fixture, seed, cleanups, offeredActions, expectStarted, expectSameConversation, expectNewConversation };
+}
+export type Seeded = Awaited<ReturnType<ReturnType<typeof settingsChangeFixture>["seed"]>>;
+export type Ran = Awaited<ReturnType<Seeded["run"]>>;
+/** What the conversation was told about its settings in this turn; null when nothing was. */
+export const toldAbout = (ran: Ran) => /Changed since your last turn, and in effect now: ([^\n]*)\.(?:\n|$)/.exec(JSON.parse(ran.turn!.message).task.prompt)?.[1] ?? null;

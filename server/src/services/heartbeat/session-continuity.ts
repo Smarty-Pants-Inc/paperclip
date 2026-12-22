@@ -76,7 +76,7 @@ export async function describeFreshSessionSelection(db: Db, input: {
     ? reasons.find((reason): reason is string => typeof reason === "string" && (
         reason === WORKSPACE_SELECTION_RESET_REASON || reason === DELETED_RUN_CONTENT_RESET_REASON ||
         admission.taskSessionAvailable === false
-      ))
+      )) ?? (typeof admission.personResetReason === "string" ? admission.personResetReason : undefined)
     : undefined;
   const recorded = [admission, parseObject(parseObject(result.configFreshness).session)];
   // A credential reset names its own reason. A record without one (an older run) stays unnamed.
@@ -180,7 +180,9 @@ export async function describeFreshSessionSelection(db: Db, input: {
   } else if (!input.previousNativeRunFound) reason = "resume_source_unavailable";
   else reason = "checkpoint_rejected";
 
-  return { freshWithPriorConversation: true, reason: reportedResetReason ?? credentialResetReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  // Fork: what the native check refused, where runtime selection could name it.
+  const refusedReason = reason === "checkpoint_rejected" && typeof admission.refusedReason === "string" ? admission.refusedReason : undefined;
+  return { freshWithPriorConversation: true, reason: reportedResetReason ?? credentialResetReason ?? refusedReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 
