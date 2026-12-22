@@ -4769,9 +4769,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (durableRequest) await notifyChatInboundWakeNotices(tx, {
             companyId: durableRequest.companyId, issueId: durableRequest.issueId,
           });
-          return recordExecutionWait(tx as unknown as Db, {
+          const wait = await recordExecutionWait(tx as unknown as Db, {
             issueId: waitIssueId, request, condition: waitCondition, coalesce: coalesceExecutionWait,
           });
+          // A new or coalesced skipped receipt is still a saved wait: the caller
+          // can report the committed mutation as deferred instead of failed.
+          return { ...wait, waitSaved: true };
         });
       }
       if (durableRequest) {

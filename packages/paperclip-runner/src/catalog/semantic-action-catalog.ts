@@ -108,6 +108,28 @@ const operationReceipt = object(
   ],
 );
 
+const deferredWakeSchema: PaperclipJsonSchema = {
+  type: "object",
+  properties: {
+    status: { enum: ["deferred", "needs_intervention"] },
+    reason: { type: "string", minLength: 1 },
+    message: { type: "string" },
+  },
+  required: ["status", "reason", "message"],
+  additionalProperties: false,
+};
+const createTaskReceipt = object(
+  {
+    commandId: text("Stable command identifier.", 200),
+    disposition: { enum: ["applied", "duplicate"] },
+    stateRevision: { type: "integer", minimum: 0 },
+    entityRefs: stringArray("Entities affected by the operation."),
+    scheduledWakeIds: stringArray("Wake identifiers scheduled by the operation."),
+    wake: deferredWakeSchema,
+  },
+  ["commandId", "disposition", "stateRevision", "entityRefs", "scheduledWakeIds"],
+);
+
 interface DescriptorInput {
   readonly operationId: PaperclipSemanticActionId;
   readonly title: string;
@@ -660,7 +682,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
       },
       ["idempotencyKey", "title"],
     ),
-    outputSchema: operationReceipt,
+    outputSchema: createTaskReceipt,
   }),
   descriptor({
     operationId: "request_approval",
