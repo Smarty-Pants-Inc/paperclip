@@ -642,6 +642,22 @@ describe("search_traces honors the company deny list and fails closed", () => {
     expect(await found()).toEqual([`${runs.listed}#1`, `${runs.unlisted}#2`, `${runs.secondUnlisted}#3`].sort());
   });
 
+  it("reads the list in the very form the ingest job writes it", async () => {
+    await seed([listedPassage(), unlistedPassage(), passage(runs.secondUnlisted, 3,
+      "[seq 3 · assistant · 2026-12-21T12:00:02.000Z]\nharbor compass notes third passage")]);
+    // The job's own output for made-up runs, byte for byte except the ids: two runs of two conversations, one it cannot settle.
+    const written = (settled: string, other: string, unknown: string) => `{"company_id": "${companyId}", "format": "trace-search-deny/v2", "runs": {`
+      + `"${settled}": {"conversation": "00000000-0000-4000-8000-0000000000c1", "minute": "2026-12-22T07:12Z", "pass": "hot-20261222T071200Z", "reason": "client"}, `
+      + `"${other}": {"conversation": "00000000-0000-4000-8000-0000000000c2", "minute": "2026-12-22T07:12Z", "pass": "hot-20261222T071200Z", "reason": "client_project"}}, `
+      + `"unknown": {${unknown}}}`;
+    const elsewhere = randomUUID();
+
+    await writeDenyObject(written(runs.listed, elsewhere, `"${runs.unlisted}": "2026-12-22T07:12Z"`));
+    expect((await search({ limit: 10 })).results?.map(hit => hit.entry_id)).toEqual([`${runs.secondUnlisted}#3`]);
+    await writeDenyObject(written(runs.listed, elsewhere, ""));
+    expect((await search({ limit: 10 })).results?.map(hit => hit.entry_id).sort()).toEqual([`${runs.unlisted}#2`, `${runs.secondUnlisted}#3`].sort());
+  });
+
   it("serves results as today when the deny list is valid and empty", async () => {
     await seed([listedPassage(), unlistedPassage()]);
     await writeDenyObject(denyList([]));
