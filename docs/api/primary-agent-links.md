@@ -279,12 +279,14 @@ that person, with a standard credential.
 | GET | `/oidc/companies/{companyId}/primary-agent-links/jwks.json` | the company's link key set; `404` while the guard is off |
 | POST | `/api/primary-agent-link-exchange` | `200 { ok, state, generation }` for `hello` and `stop` |
 
-Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 stopped`,
-`paused`, `stale_generation` or `statement_replayed`, `413 body_too_large`,
-`400` or `422 envelope_invalid`, `429 statement_limit`; for a person's code also
-`403` or `404 claim_invalid`, `409 claim_replayed`, `claim_expired`, `peer_conflict` or
-`link_limit`, and the `422` codes of a make; for a message also `409 message_id_conflict` or
-`link_limit` and `429 link_rate_limited`; and `503 server_error` while the
+Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 stopped` or `paused`,
+`413 body_too_large` and `400` or `422 envelope_invalid`; for `hello` and `stop` also
+`409 stale_generation` or `statement_replayed` and `429 statement_limit`; for a person's
+code also `403` or `404 claim_invalid`, `409 claim_replayed`, `claim_expired`,
+`peer_conflict` or `link_limit`, `429 link_change_limit` when the ended half it would open
+again has had its 60 changes of the hour, and the `422` codes of a make; for a message
+also `409 stale_generation`, `message_id_conflict` or `link_limit` and
+`429 link_rate_limited`; and `503 server_error` while the
 sender's key set cannot be read: a set older than five minutes is not trusted until
 it is read again. The sender tries again later, and nothing is marked for re-issue. No company name is ever sent. The person's label for the
 other company comes only from the admin's make call.
