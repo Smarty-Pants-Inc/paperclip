@@ -77,7 +77,7 @@ async function heldHistories(page: Page) {
     await told;
     if (response) await route.fulfill({ response }).catch(() => {});
   });
-  return { reads, answer };
+  return { reads, answer, age: (read: { ms: number }) => Date.now() - started - read.ms };
 }
 
 // Longer than the page trusts a read once its line is lost, and well inside the 15 s it gives one request.
@@ -121,18 +121,19 @@ test("a history read under way starts again when the live line is lost", async (
   try {
     const chat = await json(await request.post(`/api/companies/${f.company.id}/chats/${f.agent.id}`, { data: {} }));
     const finished = await seedRuns(f.company.id, f.agent.id, chat.id, chat.conversationSessionGeneration, chat.conversationUserId);
-    const line = await heldLine(page), { reads, answer } = await heldHistories(page);
+    const line = await heldLine(page), { reads, answer, age } = await heldHistories(page);
     line.connect();
     await page.goto(`/${f.company.issuePrefix}/chats/${f.agent.id}`);
     await expect(page.getByText(`Answer ${FINISHED - 1}`, { exact: true })).toBeVisible({ timeout: 45_000 });
     const read = () => reads.filter(entry => entry.run === finished.at(-1));
     await expect.poll(() => read().length, { timeout: 20_000 }).toBe(1);
     await expect.poll(line.ready, { message: "the live line is ready", timeout: 20_000 }).toBeGreaterThan(0);
-    await page.waitForTimeout(OLD);
+    await page.waitForTimeout(Math.max(0, OLD - age(read()[0]!)));
     expect(read().length, "reads before the line is lost").toBe(1);
     await line.lose();
-    // Sooner than the 15 s after which a request gives up by itself.
     await expect.poll(() => read().length, { message: "reads after the line is lost", timeout: 5_000 }).toBe(2);
+    // The loss started it, not the 15 s after which a request gives up and is tried again.
+    expect(read()[1]!.ms - read()[0]!.ms, "ms between the two reads").toBeLessThan(14_000);
     answer();
     console.log("chat-history-read-again", JSON.stringify({ utc: new Date().toISOString(), reads: read().map(entry => `${entry.ms}${entry.query}`) }));
   } finally {
