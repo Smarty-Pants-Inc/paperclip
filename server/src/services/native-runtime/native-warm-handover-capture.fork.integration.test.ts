@@ -29,6 +29,7 @@ import { buildNativeHarnessBackupManifestStreamed, closeWarmNativeSessionsForEnv
 import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "./off-loop-file-work.js";
+import { finalizeNativeRun } from "./native-run-finalizer.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import { materializeAsset } from "./runtime-context.js";
@@ -37,7 +38,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 // The Runner speaks the app-server protocol to the Pi facade. Only that external process is a fixture.
-async function installProvider(pack: string, workspace: string, history: string, mapped: boolean) {
+async function installProvider(pack: string, workspace: string, history: string, mapped: boolean, failTurn: boolean) {
   const nodePath = "node_modules/node/bin/node", lock = "pnpm-lock.yaml";
   await mkdir(join(pack, "dist/cli"), { recursive: true });
   await mkdir(dirname(join(pack, nodePath)), { recursive: true });
@@ -47,7 +48,7 @@ async function installProvider(pack: string, workspace: string, history: string,
     `#!/bin/sh\nset -eu\nmkdir -p '${dirname(history)}'\nprintf '%s\\n' '{"turn":1}' > '${history}'\n` +
     `cd '${dirname(history)}'\nmkdir -p empty\nchmod 600 session.jsonl\nln -sf session.jsonl latest\ncd - >/dev/null\n` +
     (mapped ? `chmod 755 '${dirname(history)}/empty'\nprintf 'fixture' > '${dirname(history)}/notes'\nchmod 644 '${dirname(history)}/notes'\n` : "") +
-    `exec '${fakeCodexAppServer}' --state-file '${workspace}/provider.json' --terminal-result-file '${workspace}/result.json' --durable-turn-ids\n`, { mode: 0o755 });
+    `exec '${fakeCodexAppServer}' --state-file '${workspace}/provider.json' --terminal-result-file '${workspace}/result.json' --durable-turn-ids${failTurn ? " --fail-turn-immediately" : ""}\n`, { mode: 0o755 });
   const artifact = async (path: string) => ({ path, sha256: await sha256FileStreamed(join(pack, path)) });
   const distDigest = await sha256DirectoryTreeStreamed(join(pack, "dist"), path => new Error(path));
   const dist = { path: "dist", sha256: distDigest };
@@ -138,9 +139,11 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["overlap", "changed journal", "changed history", "changed mode", "changed link", "new empty directory",
     "checksum unavailable", "new owner", "after", "mapped overlap", "mapped changed mode", "mapped after",
-    "one transfer capacity", "slow cleanup"])(
+    "one transfer capacity", "slow cleanup", "turn failed", "agent files unsaved", "Runner lost at the turn's end"])(
     "hands over the exact suspended tree: %s", async variant => {
     const mapped = variant.startsWith("mapped "), scenario = variant.replace(/^mapped /, "");
+    // These sessions close at the end of their own turn, before the run is settled, and are never idle.
+    const closesWithTurn = ["turn failed", "agent files unsaved", "Runner lost at the turn's end"].includes(scenario);
     const providerKey = mapped ? "boat" : "test-container";
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
@@ -150,7 +153,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
     const remoteState = join(runtime, "sessions", hash(native.normalizedSessionId), "runner");
     const environmentId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
     const history = join("pi-sessions", hash(native.normalizedSessionId), "session.jsonl");
-    await installProvider(pack, workspace, join(remoteState, history), mapped);
+    await installProvider(pack, workspace, join(remoteState, history), mapped, scenario === "turn failed");
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
     const runtimeContext = nativeRuntimeContextFixture();
@@ -209,7 +212,16 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       const run = (turn: typeof execution, runnerInstanceId: string) => executePaperclipNativeSession({ db, execution: turn, useRunnerd: true, runnerInstanceId,
         runnerIngressAuthorized: true, runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: pack,
         runnerEnvironment: { PATH: process.env.PATH! }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
-        instructionWorkingCopy: scenario !== "slow cleanup" ? undefined : {
+        instructionWorkingCopy: closesWithTurn && scenario !== "turn failed" ? {
+          hasChanges: async () => true, collectStopped: async () => {},
+          checkpointWarm: async () => {
+            if (scenario === "Runner lost at the turn's end") {
+              const [, runnerPid] = (await readFile(join(remoteState, "runner-process.identity"), "utf8")).split("\n");
+              process.kill(Number(runnerPid), "SIGKILL");
+            }
+            return false;
+          },
+        } : scenario !== "slow cleanup" ? undefined : {
           hasChanges: async () => false, collectStopped: async () => {},
           retirementFailed: async () => {
             // The first suspended save failed before it could consume the transfer. Repair
@@ -227,6 +239,35 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         onLog: async (stream, line) => {
           if (stream === "stderr" && line.includes("remote checkpoint failed")) failures.push(line.trim());
         } });
+      // The owner listens on this database for a committed company/run/boot hint.
+      const requestHandover = (ownerRunId: string) => db.transaction(tx => notifyDeliveryWork(tx,
+        DELIVERY_QUEUES.nativeWarmOwnerHandover,
+        warmOwnerHandoverHint({ companyId, runId: ownerRunId, controllerBootId: currentControllerBootId() })));
+      if (closesWithTurn) {
+        const lost = scenario === "Runner lost at the turn's end";
+        await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+        const turn = run(execution, native.runnerInstanceId);
+        if (lost) await expect(turn).rejects.toThrow("runner did not durably suspend before checkpoint");
+        else {
+          expect(await turn).toMatchObject({ exitCode: scenario === "turn failed" ? 1 : 0, timedOut: false });
+          // Settlement clears what the coordinator row said of the close, and only then does a waiting run ask for it.
+          await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+          expect(readNativeSessionIdleWork()).toBe("none");
+        }
+        const recorded = async () => (await db.select().from(nativeRunFinalizations)
+          .where(eq(nativeRunFinalizations.runId, runId)))[0]!.failureDetail?.warmSessionClosed != null;
+        expect(await recorded()).toBe(false);
+        await requestHandover(runId);
+        const answer = waitForCondition("a recorded close", recorded, lost ? 2_000 : 5_000);
+        if (lost) return void await expect(answer).rejects.toThrow("Timed out waiting for a recorded close");
+        await answer;
+        const saved = await verifyNativeHarnessBackupStreamed({ db, root, execution, runnerInstanceId: native.runnerInstanceId });
+        for (const file of ["runner-state.json", history]) {
+          expect(await readFile(join(saved!.root, "runner", file), "utf8")).toBe(await readFile(join(remoteState, file), "utf8"));
+        }
+        expect(JSON.parse(await readFile(join(saved!.root, "runner", "runner-state.json"), "utf8")).lifecycle).toBe("suspended");
+        return;
+      }
       expect(await run(execution, native.runnerInstanceId)).toMatchObject({ exitCode: 0, timedOut: false });
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       const binding = { companyId, issueId, runId };
@@ -238,10 +279,6 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         expect((await stat(staged!)).mode & 0o777).toBe(0o700);
         expect((await stat(join(staged!, history))).mode & 0o777).toBe(0o600);
       }
-      // The owner listens on this database for a committed company/run/boot hint.
-      const requestHandover = (ownerRunId: string) => db.transaction(tx => notifyDeliveryWork(tx,
-        DELIVERY_QUEUES.nativeWarmOwnerHandover,
-        warmOwnerHandoverHint({ companyId, runId: ownerRunId, controllerBootId: currentControllerBootId() })));
       let closingRun = runId;
       if (scenario === "new owner") {
         // A local continuation can take the owner token before the timer fires. The old
