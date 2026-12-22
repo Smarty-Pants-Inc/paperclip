@@ -82,8 +82,9 @@ export function boundedLinkField(value: string) {
  * Count under the half lock (all affected halves for a switch), in the mutation's own transaction.
  * Limit opening, never closing. After 60 changes, each of the person's stop, the admin stop, an end and
  * an untrusted key can be recorded at most once: clearing any one requires another admitted change.
- * Likewise the three switches can each cut contact once more. Acts have their own admission per direction;
- * neither an exhausted control budget nor a burst of acts can deny the other its durable record.
+ * Each of the three switches has 60 changes of its own in a company, and can cut contact once more: a company's own switch
+ * cannot use up the changes of the kill switch or the guard, which are the whole server's. Acts have their own admission per
+ * direction; neither an exhausted control budget nor a burst of acts can deny the other its durable record.
  */
 export async function admitLinkAudit(tx: Db, row: {
   companyId: string; linkId: string | null; event: string; reason?: string | null;
@@ -98,7 +99,7 @@ export async function admitLinkAudit(tx: Db, row: {
 
   const [full] = await tx.select({ id: audit.id }).from(audit).where(and(
     eq(audit.companyId, row.companyId),
-    row.linkId === null ? isNull(audit.linkId) : eq(audit.linkId, row.linkId),
+    row.linkId === null ? and(isNull(audit.linkId), eq(audit.event, row.event)) : eq(audit.linkId, row.linkId),
     gt(audit.createdAt, sql`statement_timestamp() - interval '1 hour'`),
     notInArray(audit.event, ["act_sent", "act_received"]),
   )).offset(CHANGES_PER_HOUR - 1).limit(1);

@@ -513,8 +513,9 @@ each of their links and can stop it.
   send again an act it already recorded: none of these adds an audit row.
   The limits do not apply to controls. At 8 KiB per insert the company limit
   represents about 1.6 GB of act audit payloads, excluding database overhead.
-- The last hour's 60 control changes on a half and 60 switch changes in a
-  company count separately. At either limit, changes that restore contact or
+- The last hour's 60 control changes on a half, and 60 changes of each switch
+  (the company's own, the kill switch and the guard) in a company, count
+  separately. At any of these limits, changes that restore contact or
   re-issue a link wait (`429 link_change_limit`). Stops, recorded ends and
   switches cutting contact still work. Acts use their own limits. An audit
   entry over 8 KiB at insertion fails the change (`422 link_audit_too_large`);

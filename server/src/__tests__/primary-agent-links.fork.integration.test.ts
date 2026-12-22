@@ -1159,6 +1159,26 @@ type Answer = { status: number; body: any };
       .toEqual([[200, 429], 200, "stopped", 61]);
   }, 120_000);
 
+  it("storage: a company that uses up its own switch's changes does not hold back the server's kill switch or guard", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Sage", company, "Birch");
+    await halfOf(one, ids.admin1, company, user.one);
+    const owner = randomUUID();
+    await person(one.db, owner);
+    await member(one.db, company, owner, "owner");
+    const own = (on: boolean) => call(one, "PUT", `/api/companies/${company}/primary-agents-cross-company`, asSession(owner), { enabled: on });
+    // The owner uses up the company's own switch: 60 changes, the last one back on.
+    const used = new Set<number>();
+    for (let change = 1; change <= 60; change += 1) used.add((await own(change % 2 === 0)).status);
+    // The instance admin cuts contact for the whole server and allows it again, with the kill switch and with the guard.
+    const admin = [await setGeneral(one, ids.admin1, { primaryAgentLinksStopped: true }), await setGeneral(one, ids.admin1, { primaryAgentLinksStopped: false }),
+      await setGuard(one, ids.admin1, false), await setGuard(one, ids.admin1, true)].map((res) => res.status);
+    const off = await own(false);
+    const on = await own(true);
+    expect({ used, admin, off: off.status, on: [on.status, on.body.code] })
+      .toEqual({ used: new Set([200]), admin: [200, 200, 200, 200], off: 200, on: [429, "link_change_limit"] });
+  }, 120_000);
+
   it("storage: the company shares one bounded signing ring and keeps the active key and recent retirements", async () => {
     const company = await storageCompany();
     await linkedPerson("Remy", company, "Birch");
