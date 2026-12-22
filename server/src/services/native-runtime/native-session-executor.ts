@@ -407,7 +407,7 @@ import {
 import { usesLiveApps } from "./app-tool-contract.js";
 import { liveAppsForExecution, warmAppCatalog } from "./live-assigned-mcp-tools.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
-import { prepareHindsightPagesTurnInput } from "./hindsight-pages-controller.js";
+import { prepareHindsightPagesTurnInput, type OpenPagesGateway } from "./hindsight-pages-controller.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
@@ -14258,6 +14258,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
   piLegacyMcpDigest?: string;
+  /** Fork: a run with live apps has no gateway of its own; the Pages step opens this one for itself. Never sent to the Runner. */
+  openHindsightPagesGateway?: OpenPagesGateway;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -14535,6 +14537,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
         target: target?.kind === "remote" && target.transport === "sandbox" && remoteRunner ? { ...target, runner: remoteRunner } : null,
         binding: input.execution.binding, onEvent: input.onEvent, log: logger,
         assignedMcp: { url: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_URL, token: input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN },
+        openGateway: input.openHindsightPagesGateway,
         afterFirstInput, newTurn,
       })).catch(error => { logger.warn({ err: error, runId }, "hindsight_pages.controller_failed"); return null; });
       const prepareAttachmentPrompt = async () => [await prepareWakeAttachmentPrompt(), await pagesLine].filter(Boolean).join("\n\n");

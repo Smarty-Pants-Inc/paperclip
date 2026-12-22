@@ -448,12 +448,26 @@ function withGatewayDeadline<T>(call: Promise<T>, what: string): Promise<T> {
 const TREE_TOOLS = ["get_knowledge_base_tree", "get_page_tree"] as const;
 const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 
+/** Of an agent's assigned catalog tools, the ones this step reads with: the tree and page tools of each connection that has both. */
+export function selectHindsightPagesTools<T extends { connectionId: string; toolName: string }>(tools: T[]): T[] {
+  const has = (connectionId: string, names: readonly string[]) => tools.some(tool => tool.connectionId === connectionId && names.includes(tool.toolName));
+  return tools.filter(tool => ([...TREE_TOOLS, ...PAGE_TOOLS] as string[]).includes(tool.toolName)
+    && has(tool.connectionId, TREE_TOOLS) && has(tool.connectionId, PAGE_TOOLS));
+}
+
+/** Opens a gateway of the run with those tools only, for this step; null when the agent has none. `close` ends its key.
+ * `tools` are the ones it was opened for: a company policy that allows more shows more in a gateway's list, and this step reads none of it. */
+export type OpenPagesGateway = () => Promise<{ url: string; token: string; tools: Array<{ connectionId: string; toolName: string }>;
+  close: () => Promise<void> } | null>;
+
 /** The page tools this agent's assigned gateway offers; their names are the entitlement scope. */
-export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string }) {
+export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string },
+  only?: Array<{ connectionId: string; toolName: string }>) {
   // Match by connection + upstream name: a gateway name "<namespace>:<slug>" turns "_" into "-" and may carry a suffix.
   const byConnection = new Map<string, { tree?: string; page?: string }>(), pageLike: string[] = [];
   for (const tool of await withGatewayDeadline(gateway.listToolsForNamedGateway(binding), "tools_list")) {
     const upstream = tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1).replace(/-/g, "_"); // exact when known
+    if (only && !only.some(one => one.connectionId === tool.connectionId && one.toolName === upstream)) continue;
     if (/page|base_tree/i.test(upstream)) pageLike.push(tool.name);
     const kind = (TREE_TOOLS as readonly string[]).includes(upstream) ? "tree" : (PAGE_TOOLS as readonly string[]).includes(upstream) ? "page" : null;
     const key = tool.connectionId ?? tool.name.slice(0, Math.max(0, tool.name.lastIndexOf(":")));
@@ -569,8 +583,40 @@ async function withDerivationSlot<T>(work: () => Promise<T>): Promise<T> {
   try { return await work(); } finally { release(); }
 }
 
+/** How long a run with live apps lets its first input wait for the step's own gateway and its list of tools. Past it the turn
+ * begins without HINDSIGHT_PAGES_LINE: only the guard stands before it, and the publication goes on behind the turn. */
+export const HINDSIGHT_PAGES_FIRST_INPUT_MS = 2_500;
+
+type PagesBinding = { gatewayPublicId: string; bearerToken: string };
+type PagesEntitlement = { tools: Awaited<ReturnType<typeof hindsightPagesTools>> | null; binding: PagesBinding | null; close: () => Promise<void> };
+
+/** The agent's page tools and the gateway they are read through: the run's assigned one, or for live apps one this step opens.
+ * `tools` is null when it could not be opened or listed, which is not the same as an agent without page tools. Never rejects.
+ * The step's own gateway is closed here when nothing will be published through it; `close` is for when the publication has
+ * settled. One that opens after its deadline is closed as it comes. The run's end revokes the key as well. */
+async function entitledPagesTools(input: Pick<Parameters<typeof prepareHindsightPagesTurnInput>[0], "openGateway" | "assignedMcp" | "providerKind" | "binding" | "log">,
+  gateway: GatewayLike | null): Promise<PagesEntitlement> {
+  const runId = input.binding.runId;
+  const end = async (opened: Awaited<ReturnType<OpenPagesGateway>>) => opened?.close().catch(error =>
+    input.log.warn({ hindsightPages: { runId }, err: error }, "hindsight_pages.gateway_close_failed"));
+  const opening = input.openGateway?.();
+  let own: Awaited<ReturnType<OpenPagesGateway>> = null;
+  try { if (opening) own = await withGatewayDeadline(opening, "open"); } catch (error) {
+    input.log.warn({ hindsightPages: { runId, reason: reason(error) } }, "hindsight_pages.gateway_not_opened");
+    void opening?.then(end, () => undefined);
+    return { tools: null, binding: null, close: async () => {} };
+  }
+  const { url, token } = opening ? own ?? {} : input.assignedMcp;
+  const gatewayPublicId = url ? new URL(url).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1] : undefined;
+  const binding = gatewayPublicId && token ? { gatewayPublicId, bearerToken: token } : null;
+  const tools = binding && gateway ? await hindsightPagesTools(gateway, binding, own?.tools).catch(() => null) : { toolSets: [], pageLike: [], scope: "none" };
+  const reads = Boolean(tools?.toolSets.length) && input.providerKind === "pi_rpc";
+  if (!reads) void end(own);
+  return { tools, binding, close: async () => { if (reads) await end(own); } };
+}
+
 /** Native executor entry, started at run start. Resolves, before the first input, to HINDSIGHT_PAGES_LINE (or null when Pages do
- * not apply): only after the guard has wiped a box that held another owner's or entitlement's pages. Publication then runs in
+ * not apply, or are not known in time): only after the guard has wiped a box that held another owner's or entitlement's pages. Publication then runs in
  * the background, one per box (until its staging settles); its receipt (a log line and a run event, no page bytes) goes out
  * once `afterFirstInput` settles, so it is never written while the first input is being admitted. */
 export async function prepareHindsightPagesTurnInput(input: {
@@ -579,6 +625,8 @@ export async function prepareHindsightPagesTurnInput(input: {
     sandboxLeaseAcquisition?: { providerLeaseId?: string | null } | null; runner?: PagesGuestRunner } | null | undefined;
   binding: { companyId: string; agentId: string; runId: string };
   assignedMcp: { url?: string; token?: string };
+  /** Given for a run whose apps are connected live, which has no assigned gateway: used instead of assignedMcp. */
+  openGateway?: OpenPagesGateway;
   onEvent?: (event: { eventType: string; level?: "info" | "warn" | "error"; message?: string; payload?: Record<string, unknown> }) => Promise<void>;
   log: { info(obj: object, msg: string): void; warn(obj: object, msg: string): void };
   providers?: Set<string>;
@@ -597,12 +645,14 @@ export async function prepareHindsightPagesTurnInput(input: {
   const providers = input.providers ?? new Set((process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS ?? "").split(",").map(key => key.trim()));
   if (!target.providerKey || !providers.has(target.providerKey)) return skip("provider_not_enabled", { providerKey: target.providerKey ?? null });
   const box = target.sandboxLeaseAcquisition?.providerLeaseId, leaseId = target.leaseId, environmentId = target.environmentId;
-  const gatewayPublicId = input.assignedMcp.url ? new URL(input.assignedMcp.url).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1] : undefined;
   if (!box || !leaseId || !environmentId) return skip("binding", { box: Boolean(box), leaseId: Boolean(leaseId), environmentId: Boolean(environmentId) });
   // No assigned gateway at all (the agent's last connection removed) is no page tools: the box is still guarded below.
-  const binding = gatewayPublicId && input.assignedMcp.token ? { gatewayPublicId, bearerToken: input.assignedMcp.token } : null;
-  const gateway = binding ? input.gateway() : null, runner = target.runner, agentId = input.binding.agentId;
-  const tools = binding && gateway ? await hindsightPagesTools(gateway, binding).catch(() => null) : { toolSets: [], pageLike: [], scope: "none" };
+  const gateway = input.openGateway || input.assignedMcp.url ? input.gateway() : null, runner = target.runner, agentId = input.binding.agentId;
+  const reading = entitledPagesTools(input, gateway);
+  let waited: ReturnType<typeof setTimeout> | undefined;
+  const known = !input.openGateway ? await reading : await Promise.race([reading,
+    new Promise<null>(resolve => { waited = setTimeout(() => resolve(null), HINDSIGHT_PAGES_FIRST_INPUT_MS); })]).finally(() => clearTimeout(waited));
+  const tools = known?.tools ?? null; // not known in time counts here as unreadable: the guard wipes what the box holds
   const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
   // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped
@@ -621,20 +671,26 @@ export async function prepareHindsightPagesTurnInput(input: {
   }).catch(error => `guard:${reason(error)}`);
   pagesGuardsByBox.set(boxKey, guarded);
   void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
-  if (tools && tools.toolSets.length === 0) return (await guarded, skip(binding ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike }));
+  if (tools && tools.toolSets.length === 0) return (await guarded, skip(known?.binding || input.openGateway ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike }));
   // Another harness on this box (an agent moved off Pi) is guarded the same way, but gets no line and publishes nothing.
   if (input.providerKind !== "pi_rpc") return (await guarded, skip("provider_kind", { providerKind: input.providerKind }));
-  const refused = !tools ? (await guarded, "gateway_unavailable") : await guarded, guardMs = Date.now() - guardStarted;
+  const refused = known && !tools ? (await guarded, "gateway_unavailable") : await guarded, guardMs = Date.now() - guardStarted;
   // Publication: one per box at a time, held until its staging settles, so a recover never prunes a stage in flight.
   const previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve();
-  const published = previous.then(() => input.newTurn ?? true).then(newTurn => refused || !tools || typeof program === "string"
-    ? unavailableStart(box, refused ?? "unavailable") : !newTurn ? unavailableStart(box, "no_new_turn") : startHindsightPagesRun({ runner, program, store, box, leaseId, agentId, scope: tools.scope, runId: input.binding.runId,
-      deriveSource: () => deriveHindsightPagesSource(gateway!, binding!, tools.toolSets) })).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
+  const published = previous.then(() => input.newTurn ?? true).then(async newTurn => {
+    if (refused || typeof program === "string") return unavailableStart(box, refused ?? "unavailable");
+    if (!newTurn) return unavailableStart(box, "no_new_turn");
+    const { tools, binding } = known ?? await reading; // behind the turn when it began without them
+    if (!tools || !binding || tools.toolSets.length === 0) return unavailableStart(box, tools ? "no_page_tool_pair" : "gateway_unavailable");
+    return startHindsightPagesRun({ runner, program, store, box, leaseId, agentId, scope: tools.scope, runId: input.binding.runId,
+      deriveSource: () => deriveHindsightPagesSource(gateway!, binding, tools.toolSets) });
+  }).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
   const settled = published.then(start => start.background).then(() => undefined, () => undefined);
   pagesStartsByBox.set(boxKey, settled);
   void settled.then(() => { if (pagesStartsByBox.get(boxKey) === settled) pagesStartsByBox.delete(boxKey); });
+  void Promise.all([reading, settled]).then(([entitlement]) => entitlement.close());
   const report = async (receipt: PagesReceipt) => {
-    const fields = { runId: input.binding.runId, agentId, leaseId, ...receipt };
+    const fields = { runId: input.binding.runId, agentId, leaseId, ...receipt, ...(known ? {} : { without_line: true }) };
     input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
     const recorded = await Promise.resolve().then(() => input.onEvent?.({ eventType: "hindsight_pages.receipt", level: receipt.published ? "info" : "warn",
       message: receipt.published ? `Hindsight Pages published: ${receipt.published}` : `Hindsight Pages not published (${receipt.unavailable})`,
@@ -653,5 +709,6 @@ export async function prepareHindsightPagesTurnInput(input: {
     await (input.afterFirstInput ?? Promise.resolve()).catch(() => undefined);
     await report({ ...start.receipt, guard_ms: guardMs, guard_wait_ms: timing.wait_ms, guard_read_ms: timing.read_ms, guard_box_ms: timing.box_ms });
   }).catch(error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.report_failed"));
-  return refused ? (input.log.warn({ hindsightPages: { runId: input.binding.runId, box, refused } }, "hindsight_pages.guard_refused"), null) : HINDSIGHT_PAGES_LINE;
+  if (refused) return (input.log.warn({ hindsightPages: { runId: input.binding.runId, box, refused } }, "hindsight_pages.guard_refused"), null);
+  return known ? HINDSIGHT_PAGES_LINE : null;
 }

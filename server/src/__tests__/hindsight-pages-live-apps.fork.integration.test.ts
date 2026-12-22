@@ -1,0 +1,509 @@
+// Fork: the read-only memory pages on a box, over whole heartbeats of a Pi conversation whose apps are discovered live.
+// Real database, tool gateway, heartbeat, native executor and Pages controller; the box and the provider are in memory.
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { and, eq, like, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, environmentLeases, environments,
+  heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections,
+  toolMcpGateways, toolMcpGatewayTokens, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import type { NativeSession } from "@paperclipai/paperclip-runner";
+import { logger } from "../middleware/logger.js";
+import * as executionTargets from "../services/environment-execution-target.js";
+import { classifyEnvironmentCapabilities, environmentRuntimeService } from "../services/environment-runtime.js";
+import { environmentService } from "../services/environments.js";
+import * as githubLaunchers from "../services/heartbeat-github-launchers.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { LIVE_APP_CONTRACT } from "../services/native-runtime/app-tool-contract.js";
+import { getAssignedMcpGateway, registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { HINDSIGHT_PAGES_FIRST_INPUT_MS, HINDSIGHT_PAGES_GATEWAY_CALL_MS, HINDSIGHT_PAGES_LINE, prepareHindsightPagesTurnInput } from "../services/native-runtime/hindsight-pages-controller.js";
+import * as controllerRecovery from "../services/native-runtime/native-controller-recovery.js";
+import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
+import { removeNativeHarnessBackup } from "../services/native-runtime/native-harness-backup-cleanup.js";
+import * as workspaceSync from "../services/native-runtime/native-workspace-sync.js";
+import * as runtimeContext from "../services/native-runtime/runtime-context.js";
+import { completingBackend } from "./helpers/completing-native-backend.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { hindsightPagesBox } from "./helpers/hindsight-pages-box.fork.js";
+import { createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const PROGRAM = "# in-memory publisher\n";
+const TOKEN = /pcgw_[0-9a-f-]{36}\.[A-Za-z0-9_-]+/;
+
+describe.skipIf(!support.supported)("memory pages for an agent whose apps are connected live (fork)", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let home: string;
+  let pageText = "", calls: string[] = [], pageHeld: Promise<void> | undefined;
+  // The memory app: the two page tools, and one more tool the pages step has no business with.
+  const memory = createServer(async (req, res) => {
+    if (req.method !== "POST") return void res.writeHead(405).end();
+    const mcp = new McpServer({ name: "memory", version: "1" });
+    const text = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
+    mcp.registerTool("get_knowledge_base_tree", { annotations: { readOnlyHint: true } }, () => {
+      calls.push("get_knowledge_base_tree");
+      return text({ roots: [{ kind: "folder", id: "kf-1", name: "Team", children: [
+        { kind: "page", id: "kp-1", name: "Ways of working", timestamp: createHash("sha256").update(pageText).digest("hex") }] }] });
+    });
+    mcp.registerTool("get_knowledge_page", { annotations: { readOnlyHint: true }, inputSchema: { page_id: z.string() } }, async () => {
+      calls.push("get_knowledge_page");
+      await pageHeld;
+      return text({ markdown: pageText });
+    });
+    mcp.registerTool("retain", {}, () => (calls.push("retain"), text({ ok: true })));
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.on("close", () => void mcp.close());
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res);
+  });
+  const PAGE_TOOLS = ["get_knowledge_base_tree", "get_knowledge_page"];
+
+  beforeAll(async () => {
+    home = await mkdtemp(join(tmpdir(), "pages-live-apps-"));
+    const file = join(home, "publisher.py");
+    await writeFile(file, PROGRAM);
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
+    vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS", "pages-box");
+    vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_FILE", file);
+    vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROGRAM_SHA256", createHash("sha256").update(PROGRAM).digest("hex"));
+    temporary = await startEmbeddedPostgresTestDatabase("pages-live-apps-");
+    db = createDb(temporary.connectionString);
+    await new Promise<void>(resolve => memory.listen(0, "127.0.0.1", resolve));
+  }, 120_000);
+  afterAll(async () => {
+    await new Promise<void>(resolve => memory.close(() => resolve()));
+    await db?.$client.end();
+    await temporary?.cleanup();
+    vi.unstubAllEnvs();
+    if (home) await removeNativeHarnessBackup(home); // it holds immutable instruction bundles
+  });
+  beforeEach(() => { pageText = "We write short."; calls = []; pageHeld = undefined; });
+  const cleanups: Array<() => unknown> = [];
+  afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+  async function conversation() {
+    const userId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Pages", issuePrefix: `P${companyId.slice(0, 7)}`, requireBoardApprovalForNewAgents: false });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
+    const [environmentRow] = await db.insert(environments).values({ name: `Box ${companyId}`, driver: "sandbox", config: { provider: "pages-box" } }).returning();
+    const environment = (await environmentService(db).getById(environmentRow!.id))!;
+    await db.insert(agents).values({ id: agentId, companyId, name: "Reader", role: "engineer", status: "idle", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model: "fixture/model" }, defaultEnvironmentId: environment.id });
+    await instanceSettingsService(db).updateExperimental({ enableAgentChat: true, enableNativeRunner: true });
+    const [issue] = await db.insert(issues).values({ companyId, title: "Talk", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: userId,
+      conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" }).returning();
+
+    // One connection with the page tools and one more tool; one other connection without any.
+    const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: "memory", name: "Memory", type: "mcp_http", status: "active" }).returning();
+    const connect = async (name: string, toolNames: string[]) => {
+      const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name, uid: `test/${randomUUID()}`,
+        transport: "mcp_remote", authKind: "none", credentialPolicy: "shared", status: "active", enabled: true, healthStatus: "ok",
+        config: { url: "https://8.8.8.8/mcp" } }).returning();
+      await db.insert(connectionGrants).values({ companyId, connectionId: connection!.id, kind: "organization", credentialSecretRefs: [], status: "active", isDefault: true });
+      await db.insert(toolCatalogEntries).values(toolNames.map(toolName => ({ companyId, applicationId: application!.id, connectionId: connection!.id,
+        entryKind: "tool" as const, name: toolName, toolName, title: toolName, status: "active" as const, riskLevel: "read" as const, isReadOnly: true,
+        versionHash: randomUUID(), schemaHash: randomUUID() })));
+      const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: `app:${connection!.id}`, name, defaultAction: "deny", status: "active" }).returning();
+      await db.insert(toolProfileEntries).values({ companyId, profileId: profile!.id, selectorType: "connection", effect: "include",
+        applicationId: application!.id, connectionId: connection!.id });
+      const scope = { companyId, connectionId: connection!.id, targetType: "agent" as const, targetId: agentId };
+      return {
+        async give() {
+          await db.insert(toolProfileBindings).values({ companyId, profileId: profile!.id, targetType: "agent", targetId: agentId });
+          await db.insert(toolConnectionInstalls).values(scope);
+        },
+        async take() {
+          await db.delete(toolProfileBindings).where(eq(toolProfileBindings.profileId, profile!.id));
+          await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection!.id));
+        },
+      };
+    };
+    const pages = await connect("Memory", [...PAGE_TOOLS, "retain"]), other = await connect("Notes", ["read_notes"]);
+    await connect("Another agent's memory", PAGE_TOOLS); // never given to this agent
+
+    // The Pages step's own gateway calls carry the key it was given: keep it, to look for it everywhere else.
+    const gateway = createTestToolGatewayService(db, { remoteHttpRequest: (_url, init) =>
+      fetch(`http://127.0.0.1:${(memory.address() as AddressInfo).port}/mcp`, init as RequestInit) });
+    const keys = new Set<string>(), offered: string[][] = [];
+    const listing = { held: undefined as Promise<void> | undefined, askedAt: 0 };
+    const list = gateway.listToolsForNamedGateway;
+    gateway.listToolsForNamedGateway = async input => {
+      keys.add(input.bearerToken);
+      listing.askedAt = performance.now();
+      await listing.held;
+      const tools = await list(input);
+      offered.push(tools.map(tool => tool.upstreamToolName ?? tool.name).sort());
+      return tools;
+    };
+    registerAssignedMcpGateway(db, gateway);
+
+    const box = hindsightPagesBox(PROGRAM);
+    // A resumed box is also asked for its Git context: it has none.
+    const runner = { execute: async (input: Parameters<typeof box.runner.execute>[0]) => input.args?.some(arg => arg.includes("PAPERCLIP_GIT_CONTEXT_V1"))
+      ? { exitCode: 0, stderr: "", timedOut: false, stdout: "\0PAPERCLIP_GIT_CONTEXT_V1\0\0PAPERCLIP_GIT_CONTEXT_END\0" } : box.runner.execute(input) };
+    const providerLeaseId = `box-${companyId}`;
+    let acquired = 0;
+    const spies = [
+      // The provider in memory keeps no Runner state that a kept session could be restored from.
+      vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" }),
+      vi.spyOn(githubLaunchers, "prepareHeartbeatGitHubLaunchers").mockResolvedValue({ env: {}, cleanupLocation: null } as never),
+      vi.spyOn(executionTargets, "resolveEnvironmentExecutionTransport").mockResolvedValue(null as never),
+      vi.spyOn(executionTargets, "resolveEnvironmentExecutionTarget").mockImplementation(async input => ({
+        kind: "remote", transport: "sandbox", providerKey: "pages-box", remoteCwd: "/workspace", environmentId: environment.id, leaseId: input.leaseId,
+        sandboxLeaseAcquisition: { outcome: acquired > 1 ? "resumed" : "created", providerLeaseId }, runner }) as never),
+      vi.spyOn(workspaceSync, "readNativeWorkspaceSyncLocalCwd").mockResolvedValue(home),
+      vi.spyOn(workspaceSync, "prepareNativeWorkspaceSync").mockResolvedValue(null as never),
+    ];
+    const runtime = environmentRuntimeService(db, { drivers: [{ driver: "sandbox",
+      acquireRunLease: async input => {
+        acquired += 1;
+        return environmentService(db).acquireLease({ companyId, environmentId: environment.id, heartbeatRunId: input.heartbeatRunId!, issueId: issue!.id,
+          leasePolicy: "ephemeral", provider: "pages-box", providerLeaseId, metadata: { driver: "sandbox", remoteCwd: "/workspace", agentId } });
+      },
+      releaseRunLease: async input => environmentService(db).releaseLease(input.lease.id, input.status),
+      resolveCapabilities: async () => classifyEnvironmentCapabilities({}),
+      realizeWorkspace: async () => ({ cwd: "/workspace" }) }] });
+    const logged: unknown[][] = [];
+    for (const level of ["debug", "info", "warn", "error"] as const) {
+      const spy = vi.spyOn(logger, level).mockImplementation((...args: unknown[]) => void logged.push(args));
+      cleanups.push(() => spy.mockRestore());
+    }
+    const said = (runId: string, message: string) => logged.map(([fields, text]) => text === message
+      ? (fields as { hindsightPages: { runId: string } & Record<string, unknown> }).hindsightPages : null).find(fields => fields?.runId === runId);
+
+    let turn: { runId: string; prompt: string; environment: string; begunAt: number; heldAtStart: string[] } | null = null;
+    const complete = completingBackend(db);
+    const heartbeat = heartbeatService(db, { environmentRuntime: runtime, nativeSessionBackendFactory: (execution, context) => {
+      const backend = complete(execution, context), runId = execution.binding.runId;
+      const closed = Promise.withResolvers<never>();
+      closed.promise.catch(() => {});
+      const during = (session: NativeSession): NativeSession => ({ ...session, close: async options => {
+        closed.reject(new Error("provider closed"));
+        await session.close(options);
+      }, interrupt: async () => closed.reject(new Error("provider stopped")), startTurn: async input => {
+        turn = { runId, prompt: JSON.stringify(input), environment: JSON.stringify(context?.runnerEnvironment?.() ?? {}),
+          begunAt: performance.now(), heldAtStart: box.held() };
+        await onFirstInput();
+        // The turn lasts until the Pages step has said what it did, its background part included, or until it is stopped.
+        await Promise.race([closed.promise, vi.waitFor(() =>
+          expect(said(runId, "hindsight_pages.skipped") ?? said(runId, "hindsight_pages.background")).toBeTruthy(), { timeout: 20_000 })]);
+        await onTurn(runId).catch(error => { failed = error; }); // the test fails with it, not the run
+        return session.startTurn(input);
+      } });
+      return { ...backend, openSession: async input => during(await backend.openSession(input)),
+        recoverSession: async (...args) => { const recovered = await backend.recoverSession!(...args); return { ...recovered, session: during(recovered.session!) } as never; } };
+    } });
+    let onTurn: (runId: string) => Promise<void> = async () => {}, failed: unknown;
+    let onFirstInput: () => void | Promise<void> = () => {};
+    cleanups.push(async () => {
+      await heartbeat.drainActiveRunExecutions();
+      await closeIdleWarmNativeSessionsForRestart();
+      for (const spy of spies) spy.mockRestore();
+    });
+
+    /** One message of the conversation starts a run; `say` follows it to its end. */
+    const send = async () => {
+      const [message] = await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "Go on." }).returning();
+      const run = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented", requestedByActorType: "user",
+        requestedByActorId: userId, manualUserWake: true, payload: { issueId: issue!.id, commentId: message!.id },
+        contextSnapshot: { issueId: issue!.id, taskKey: issue!.id, wakeCommentId: message!.id } });
+      return run!.id;
+    };
+    const say = async (check: (runId: string) => Promise<void> = async () => {}, firstInput: typeof onFirstInput = () => {}) => {
+      onTurn = check;
+      onFirstInput = firstInput;
+      failed = undefined;
+      const runId = await send();
+      await vi.waitFor(() => expect(heartbeat.getTaskDrainStatus().quiescent).toBe(true), { timeout: 30_000 });
+      const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      if (failed) throw failed;
+      expect({ status: settled!.status, error: settled!.error }).toEqual({ status: "succeeded", error: null });
+      expect(turn?.runId).toBe(runId);
+      const { nativeExecutionInput } = settled!.runnerProfileJson as { nativeExecutionInput: { runtimeContext: { mcp: { assignmentSetId: string } } } };
+      const { configFreshness } = (settled!.resultJson ?? {}) as { configFreshness?: { session?: unknown } };
+      return { run: settled!, freshness: configFreshness?.session, contract: nativeExecutionInput.runtimeContext.mcp.assignmentSetId, ...turn!, receipt: said(runId, "hindsight_pages.receipt"), skipped: said(runId, "hindsight_pages.skipped") };
+    };
+    return { companyId, agentId, issueId: issue!.id, box, listing, pages, other, keys, offered, logged, heartbeat, send, say };
+  }
+
+  /** The run's keys for a tool gateway, as the database holds them (hashed). */
+  const keysOf = (runId: string) => db.select().from(toolMcpGatewayTokens).where(eq(toolMcpGatewayTokens.subjectId, runId));
+  const gatewaysOf = (companyId: string) => db.select().from(toolMcpGateways).where(eq(toolMcpGateways.companyId, companyId));
+  /** While the turn still runs, every gateway key of the run is already revoked. */
+  const keysEnded = async (runId: string) => {
+    await vi.waitFor(async () => {
+      const held = await keysOf(runId);
+      expect(held.length).toBeGreaterThan(0);
+      expect(held.filter(key => key.revokedAt === null)).toEqual([]);
+    }, { timeout: 5_000 });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.status).toBe("running");
+  };
+  /** Conversations saved before live discovery still run with the assigned gateway. */
+  const assignedGatewayForm = () => {
+    const build = runtimeContext.buildNativeRuntimeContext;
+    const spy = vi.spyOn(runtimeContext, "buildNativeRuntimeContext").mockImplementation(input => build({ ...input, appTools: undefined }));
+    cleanups.push(() => spy.mockRestore());
+    return () => spy.mockRestore();
+  };
+  const text = (value: unknown) => JSON.stringify(value, (_key, entry) => entry instanceof Error ? `${entry.stack} ${entry.message}` : entry);
+
+  it("publishes the pages of an agent whose live apps hold the page tools", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    await f.other.give();
+    const turn = await f.say();
+    expect(turn.contract).toBe(LIVE_APP_CONTRACT);
+    expect(turn.skipped).toBeUndefined();
+    expect(Object.values(f.box.readable() ?? {})).toEqual(["We write short."]);
+    expect(turn.receipt).toMatchObject({ unavailable: null, counts_as_7b_success: true });
+    expect(turn.prompt).toContain(HINDSIGHT_PAGES_LINE);
+  });
+
+  it("gives the step a key for the page tools only, keeps it on the server and ends it with the step", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    await f.other.give();
+    const turn = await f.say(keysEnded);
+    expect(turn.contract).toBe(LIVE_APP_CONTRACT);
+    expect(await keysOf(turn.runId)).toHaveLength(1);
+    // Two tools of one connection, each by name: not the connection's other tool, not the other connection.
+    expect(f.offered).toEqual([[...PAGE_TOOLS].sort()]);
+    const [gateway] = await gatewaysOf(f.companyId);
+    const entries = await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, gateway!.profileId));
+    expect(entries.map(entry => [entry.selectorType, entry.effect])).toEqual([["catalog_entry", "include"], ["catalog_entry", "include"]]);
+    expect(new Set(calls)).toEqual(new Set(PAGE_TOOLS));
+
+    const [key] = [...f.keys];
+    expect(key).toMatch(TOKEN);
+    const recorded = {
+      box: f.box.commands, opening: turn.prompt, runner: turn.environment, log: f.logged,
+      run: await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, turn.runId)),
+      events: await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, turn.runId)),
+      activity: await db.select().from(activityLog).where(eq(activityLog.companyId, f.companyId)),
+      lease: await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.companyId)),
+      keys: await keysOf(turn.runId), gateway,
+    };
+    for (const [place, value] of Object.entries(recorded)) {
+      expect(text(value).length, place).toBeGreaterThan(2);
+      expect(text(value), place).not.toContain(key!.split(".")[1]);
+      expect(text(value), place).not.toMatch(TOKEN);
+    }
+    expect(turn.environment).not.toContain("PAPERCLIP_NATIVE_MCP");
+    expect(turn.prompt).not.toContain(gateway!.gatewayPublicId);
+    expect(text(f.box.commands)).not.toContain(gateway!.gatewayPublicId);
+  });
+
+  it("publishes nothing, and makes no gateway, for live apps without the page tools", async () => {
+    const f = await conversation();
+    await f.other.give();
+    const turn = await f.say();
+    expect(turn.contract).toBe(LIVE_APP_CONTRACT);
+    expect(turn.skipped).toMatchObject({ skipped: "no_page_tool_pair" });
+    expect(turn.receipt).toBeUndefined();
+    expect(f.box.held()).toEqual([]);
+    expect(turn.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+    expect(await gatewaysOf(f.companyId)).toEqual([]);
+    expect(await keysOf(turn.runId)).toEqual([]);
+  });
+
+  it("reads only the agent's own pages where a company policy allows every tool", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    await db.insert(toolPolicies).values({ companyId: f.companyId, name: "Allow all", policyType: "allow", priority: 50, selectors: {} });
+    const turn = await f.say(keysEnded);
+    expect(turn.receipt).toMatchObject({ unavailable: null });
+    expect(Object.values(f.box.readable() ?? {})).toEqual(["We write short."]);
+    // One tree before the page and one after it: one memory was read, not the other agent's as well.
+    expect(calls).toEqual(["get_knowledge_base_tree", "get_knowledge_page", "get_knowledge_base_tree"]);
+  });
+
+  it("wipes the pages when the agent lost them between two live runs", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    await f.other.give();
+    await f.say();
+    expect(f.box.held()).toEqual(["We write short."]);
+    await f.pages.take();
+    const after = await f.say();
+    expect(after.contract).toBe(LIVE_APP_CONTRACT);
+    expect(f.box.readable()).toBeNull();
+    expect(f.box.held()).toEqual([]);
+    expect(after.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+    expect(await keysOf(after.runId)).toEqual([]);
+  });
+
+  it("replaces the pages a kept box holds from before live discovery, and follows the source from there", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    const restore = assignedGatewayForm();
+    const before = await f.say();
+    expect(before.contract).toMatch(/^sha256:/);
+    expect(Object.values(f.box.readable() ?? {})).toEqual(["We write short."]);
+    restore();
+
+    pageText = "We write shorter.";
+    const live = await f.say();
+    expect(live.contract).toBe(LIVE_APP_CONTRACT);
+    expect(f.box.held()).toEqual(["We write shorter."]);
+    expect(live.prompt).toContain(HINDSIGHT_PAGES_LINE);
+
+    // A valid generation never waits on the source: a run reads the newest one staged beside the run before it.
+    pageText = "We hardly write.";
+    const kept = await f.say(keysEnded), next = await f.say(keysEnded);
+    expect([kept.run.nativeSessionId, next.run.nativeSessionId]).toEqual([live.run.nativeSessionId, live.run.nativeSessionId]);
+    expect(Object.values(f.box.readable() ?? {})).toEqual(["We hardly write."]);
+    expect(await gatewaysOf(f.companyId)).toHaveLength(2); // the assigned one from before, and one kept for the step
+  });
+
+  it("leaves the assigned gateway's form as it was", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    assignedGatewayForm();
+    const turn = await f.say();
+    expect(turn.contract).toMatch(/^sha256:/);
+    expect(Object.values(f.box.readable() ?? {})).toEqual(["We write short."]);
+    expect(turn.prompt).toContain(HINDSIGHT_PAGES_LINE);
+    // One gateway and one key: the agent's own, with every assigned tool.
+    expect(turn.environment).toContain("PAPERCLIP_NATIVE_MCP_TOKEN");
+    expect(f.offered[0]).toEqual(expect.arrayContaining([...PAGE_TOOLS, "retain"]));
+    expect(await gatewaysOf(f.companyId)).toHaveLength(1);
+    expect(await keysOf(turn.runId)).toHaveLength(1);
+  });
+
+  it("says so, and keeps no old pages, when the step's gateway cannot be opened", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    const restore = assignedGatewayForm();
+    await f.say();
+    expect(f.box.held()).toEqual(["We write short."]);
+    restore();
+    await db.execute(sql`alter table tool_profile_entries add constraint fixture_reject_new_profile_entries check (false) not valid`);
+    cleanups.push(() => db.execute(sql`alter table tool_profile_entries drop constraint if exists fixture_reject_new_profile_entries`));
+    const turn = await f.say();
+    expect(turn.receipt).toMatchObject({ published: null, unavailable: "gateway_unavailable" });
+    expect(turn.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+    expect(f.box.held()).toEqual([]);
+  });
+
+  it("lets the first input go within 3 seconds when the listing hangs, behind the guard alone", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    await f.say();
+    expect(f.box.held()).toEqual(["We write short."]);
+    const answer = Promise.withResolvers<void>();
+    cleanups.push(() => answer.resolve());
+    f.listing.held = answer.promise;
+    pageText = "We write shorter.";
+    // The listing answers only once the turn has begun.
+    const turn = await f.say(keysEnded, () => answer.resolve());
+    expect(turn.begunAt - f.listing.askedAt).toBeLessThan(3_000);
+    expect(turn.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+    expect(turn.heldAtStart).toEqual([]); // whose pages the box held was not known in time
+    // The publication went on behind the turn, and the next run points at the pages again.
+    expect(turn.receipt).toMatchObject({ unavailable: null, without_line: true });
+    expect(Object.values(f.box.readable() ?? {})).toEqual(["We write shorter."]);
+    f.listing.held = undefined;
+    expect((await f.say()).prompt).toContain(HINDSIGHT_PAGES_LINE);
+  });
+
+  it("keeps the conversation when the grant of the page tools changes between its runs", async () => {
+    const f = await conversation();
+    await f.other.give();
+    await f.pages.give();
+    const settings = async () => ({
+      agent: await db.select({ config: agents.adapterConfig, runtime: agents.runtimeConfig }).from(agents).where(eq(agents.id, f.agentId)),
+      revisions: await db.select().from(agentConfigRevisions).where(eq(agentConfigRevisions.agentId, f.agentId)),
+    });
+    const notices = () => db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), like(issueComments.body, "%New session%")));
+    const first = await f.say(), before = await settings(), noticesBefore = await notices();
+    await f.pages.take();
+    const without = await f.say();
+    await f.pages.give();
+    const again = await f.say();
+    expect(first.run.nativeSessionId).toBeTruthy();
+    expect([without.run.nativeSessionId, again.run.nativeSessionId]).toEqual([first.run.nativeSessionId, first.run.nativeSessionId]);
+    expect([first, without, again].map(turn => Object.values(turn.receipt ?? {}).length > 0)).toEqual([true, false, true]); // published, nothing, published
+    expect(await notices()).toEqual(noticesBefore);
+    for (const turn of [without, again]) expect(turn.freshness).toMatchObject({ reset: false, changedCategories: [] });
+    // The step's profile and gateway were made in the first run; they are no setting of the agent.
+    expect(await gatewaysOf(f.companyId)).toHaveLength(1);
+    expect(await settings()).toEqual(before);
+  });
+
+  it("ends the step's key when the step fails", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    pageText = ""; // an empty page is never published
+    const turn = await f.say(keysEnded);
+    expect(turn.receipt).toMatchObject({ published: null, unavailable: "source:page_unreadable" });
+    expect(f.box.readable()).toBeNull();
+    expect(await keysOf(turn.runId)).toHaveLength(1);
+  });
+
+  it("ends the step's key when the run is stopped in the middle of the step", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    const answer = Promise.withResolvers<void>();
+    pageHeld = answer.promise;
+    cleanups.push(() => answer.resolve());
+    const runId = await f.send();
+    await vi.waitFor(() => expect(calls).toContain("get_knowledge_page"), { timeout: 20_000 });
+    expect((await keysOf(runId)).map(key => key.revokedAt)).toEqual([null]);
+    await f.heartbeat.cancelRun(runId);
+    // The page read is still in flight: the key does not wait for it.
+    await vi.waitFor(async () => expect((await keysOf(runId)).map(key => key.revokedAt)).toEqual([expect.any(Date)]), { timeout: 20_000 });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.status).toBe("cancelled");
+    const [key] = [...f.keys], [gateway] = await gatewaysOf(f.companyId);
+    await expect(getAssignedMcpGateway(db).listToolsForNamedGateway({ gatewayPublicId: gateway!.gatewayPublicId, bearerToken: key! })).rejects.toThrow();
+    answer.resolve();
+    await vi.waitFor(() => expect(f.heartbeat.getTaskDrainStatus().quiescent).toBe(true), { timeout: 30_000 });
+    expect(f.box.readable()).toBeNull();
+  });
+
+  describe("the step's own gateway", () => {
+    type StepInput = Parameters<typeof prepareHindsightPagesTurnInput>[0];
+    const step = (openGateway: StepInput["openGateway"], overrides: Partial<StepInput> = {}) => prepareHindsightPagesTurnInput({
+      db, providerKind: "pi_rpc", assignedMcp: {}, openGateway, providers: new Set(["pages-box"]), loadProgram: () => ({ text: PROGRAM, sha256: "" }),
+      gateway: () => ({ listToolsForNamedGateway: async () => PAGE_TOOLS.map(name => ({ name, connectionId: "memory", upstreamToolName: name })),
+        executeTool: async () => { throw new Error("nothing is read"); } }),
+      target: { kind: "remote", transport: "sandbox", providerKey: "pages-box", environmentId: randomUUID(), leaseId: randomUUID(),
+        sandboxLeaseAcquisition: { providerLeaseId: "box" }, runner: hindsightPagesBox(PROGRAM).runner },
+      binding: { companyId: randomUUID(), agentId: randomUUID(), runId: randomUUID() }, log: { info() {}, warn() {} }, ...overrides,
+    });
+    const opened = () => ({ url: "https://paperclip.example.test/mcp/gateways/gw_1", token: "key", close: vi.fn(async () => {}),
+      tools: PAGE_TOOLS.map(toolName => ({ connectionId: "memory", toolName })) });
+
+    it("is closed as it comes when it opens after the step gave up on it", async () => {
+      const late = Promise.withResolvers<ReturnType<typeof opened>>(), gateway = opened();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      cleanups.push(() => vi.useRealTimers());
+      const line = step(() => late.promise);
+      await vi.advanceTimersByTimeAsync(HINDSIGHT_PAGES_FIRST_INPUT_MS);
+      expect(await line).toBeNull();
+      await vi.advanceTimersByTimeAsync(HINDSIGHT_PAGES_GATEWAY_CALL_MS - HINDSIGHT_PAGES_FIRST_INPUT_MS);
+      vi.useRealTimers();
+      expect(gateway.close).not.toHaveBeenCalled();
+      late.resolve(gateway);
+      await vi.waitFor(() => expect(gateway.close).toHaveBeenCalledOnce());
+    });
+
+    it("is closed after the listing for a harness that gets no pages, and never opened on a box without them", async () => {
+      const gateway = opened(), open = vi.fn(async () => gateway);
+      expect(await step(open, { providerKind: "codex" })).toBeNull();
+      expect(gateway.close).toHaveBeenCalledOnce();
+      expect(await step(open, { providers: new Set() })).toBeNull();
+      expect(open).toHaveBeenCalledOnce();
+    });
+  });
+});
