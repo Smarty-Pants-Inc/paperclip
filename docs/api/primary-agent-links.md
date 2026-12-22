@@ -226,7 +226,7 @@ that person, with a standard credential.
   going: what a run reads stands in its record, which every reader of the run's task may
   open. In any other run, the person's chat included, without a run, and on the live event
   stream, the thread is not there for it: not in a list, not in a search over tasks or
-  traces. A run's token proves its run; an agent's own key only names one, so agents that
+  traces, and what the thread's run asked of an app not in a log of calls. A run's token proves its run; an agent's own key only names one, so agents that
   work with a key are trusted to name the run they are in. For the same reason a message sent from an open task or
   from the chat can be read there; a private one is sent from the thread. No grant names it, and no feed row holds its title or
   text; the rows about a run's box carry its bare id, as for every private task.

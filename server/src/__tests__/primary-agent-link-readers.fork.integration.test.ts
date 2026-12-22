@@ -10,8 +10,10 @@ import {
   agentApiKeys,
   activityLog, agentRuntimeState, agents, agentTaskSessions, assets, authUsers, boardApiKeys, companies, companyLogos, companyMemberships, heartbeatRuns,
   instanceUserRoles, issueComments, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, primaryAgentLinks, principalPermissionGrants, projects, userCompanyPreferences,
+  connectionGrants, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { createRuntimeToolsToken } from "../runtime-tools-token.js";
 import { __clearIssueListResponseCacheForTests } from "../routes/issues.js";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { canActorReadIssuePrivacy } from "../services/authorization.js";
@@ -89,6 +91,9 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
       invocationSource: "assignment", contextSnapshot: { issueId }, ...(status === "running" ? {} : { finishedAt: new Date() }), ...values });
     return id;
   }
+  /** Ada's one chat with her agent. */
+  const adasChat = async () => (await server.db.select({ id: issues.id }).from(issues).where(and(eq(issues.conversationAgentId, w.adasAgent), eq(issues.conversationUserId, w.ada))))[0]?.id
+    ?? task({ title: "Chat with Ada's agent", originKind: "agent_conversation", conversationAgentId: w.adasAgent, conversationUserId: w.ada, conversationState: "active", visibility: "open", privacyRootIssueId: null });
   type Reader = Record<string, string>;
   const signedIn = async (userId: string): Promise<Reader> => ({ cookie: await server.humanSession(userId), origin: server.apiUrl });
   const asAgent = (agentId: string, runId: string, userId: string): Reader =>
@@ -336,7 +341,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
       await db.insert(agentApiKeys).values({ companyId, agentId, name: "Made-up key", keyHash: sha256(token), responsibleUserId: userId });
       return { authorization: `Bearer ${token}` };
     };
-    const chat = await task({ title: "Chat with Ada's agent", originKind: "agent_conversation", conversationAgentId: w.adasAgent, conversationUserId: w.ada, conversationState: "active", visibility: "open", privacyRootIssueId: null });
+    const chat = await adasChat();
     const here = await run(w.thread, "running"), elsewhere = await run(w.ordinary, "running"), inChat = await run(chat, "running");
     const theirs = await run(w.thread, "running", { agentId: w.worker });
     const reads = async (reader: Reader) => {
@@ -363,6 +368,60 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     expect.soft((await call(asAgent(w.adasAgent, inChat, w.ada), `/api/issues/${w.ordinary}`)).status).toBe(200);
     expect.soft(holds((await call(await signedIn(w.ada), `/api/issues/${w.thread}/comments`)).text)).toBe(true);
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(inArray(heartbeatRuns.id, [here, elsewhere, inChat, theirs]));
+  }, 60_000);
+
+  it("a call to an app made in the thread's run is in no list outside that run, and a connection can still be asked for there", async () => {
+    const { db } = server, { companyId, adasAgent } = w;
+    const chat = await adasChat();
+    const here = await run(w.thread, "running"), inChat = await run(chat, "running");
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: adasAgent, membershipRole: "member", status: "active" }).onConflictDoNothing();
+    // Both may read the lists of calls: a new agent gets these rights with its others.
+    await db.insert(principalPermissionGrants).values(([["agent", adasAgent], ["user", w.ada]] as const).flatMap(([principalType, principalId]) =>
+      (["tools:view_audit", "tools:manage_connections"] as const).map((permissionKey) => ({ companyId, principalType, principalId, permissionKey }))));
+    const [application] = await db.insert(toolApplications).values({ companyId, applicationKey: "notes", name: "Notes", type: "mcp_http", status: "active" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application!.id, name: "Notes", uid: `notes/${randomUUID()}`, transport: "mcp_remote", authKind: "none",
+      credentialPolicy: "shared", status: "active", enabled: true, healthStatus: "ok", config: { url: "http://127.0.0.1:9/mcp" } }).returning();
+    const connectionId = connection!.id, toolName = "write_note";
+    await db.insert(connectionGrants).values({ companyId, connectionId, kind: "organization", status: "active", isDefault: true });
+    await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "company", targetId: companyId });
+    await db.insert(toolCatalogEntries).values({ companyId, applicationId: application!.id, connectionId, entryKind: "tool", name: toolName, toolName, title: toolName, status: "active", riskLevel: "write",
+      isReadOnly: false, versionHash: randomUUID(), schemaHash: randomUUID() });
+    // Ada answers before each call: the calls below are logged and wait for her, and none leaves the server.
+    await db.insert(toolPolicies).values({ companyId, name: "Ask first", policyType: "require_approval", enabled: true, selectors: { connectionId } });
+    const words = { [here]: `${w.secret} for an app`, [inChat]: `Lunch notes ${randomUUID()}` };
+    for (const [runId, issueId] of [[here, w.thread], [inChat, chat]] as const) {
+      const session = await call(asAgent(adasAgent, runId, w.ada), "/api/tool-gateway/sessions", { companyId, agentId: adasAgent, runId, issueId });
+      expect(session.status, session.text).toBe(201);
+      const gateway = { "x-paperclip-tool-gateway-token": session.json.token };
+      const listed = await call(gateway, "/api/tool-gateway/tools");
+      const tool = (listed.json.tools ?? listed.json).find((entry: { connectionId?: string }) => entry.connectionId === connectionId);
+      expect(tool, listed.text).toBeDefined();
+      const made = await call(gateway, "/api/tool-gateway/tools/call", { tool: tool.name, parameters: { text: words[runId] } });
+      expect(made.text).toContain("actionRequestId");
+    }
+    const lists = (runId: string) => ({ "a run's calls": `/api/companies/${companyId}/tools/runs/${runId}/decisions`, "a connection's calls": `/api/tool-connections/${connectionId}/activity?limit=100`,
+      "all calls": `/api/tool-gateway/audit?companyId=${companyId}`, "calls that wait": `/api/companies/${companyId}/tools/action-requests` });
+    const shown = async (reader: Reader, runId: string) => Object.fromEntries(await Promise.all(Object.entries(lists(runId)).map(async ([name, path]) => {
+      const answer = await call(reader, path);
+      return [name, answer.text.includes(words[runId]!) || (runId === here && holds(answer.text)) || (runId === inChat && answer.text.includes(chat))];
+    })));
+    const all = { "a run's calls": true, "a connection's calls": true, "all calls": true, "calls that wait": true };
+    const none = { "a run's calls": false, "a connection's calls": false, "all calls": false, "calls that wait": false };
+    const fromThread = asAgent(adasAgent, here, w.ada), fromChat = asAgent(adasAgent, inChat, w.ada);
+    expect.soft({ of: "the thread's call, in the thread", ...await shown(fromThread, here) }).toEqual({ of: "the thread's call, in the thread", ...all });
+    expect.soft({ of: "the thread's call, from the chat", ...await shown(fromChat, here) }).toEqual({ of: "the thread's call, from the chat", ...none });
+    expect.soft({ of: "the chat's call, from the chat", ...await shown(fromChat, inChat) }).toEqual({ of: "the chat's call, from the chat", ...all });
+    expect.soft({ of: "the thread's call, for Ada", ...await shown(await signedIn(w.ada), here) }).toMatchObject({ of: "the thread's call, for Ada", "a run's calls": true });
+
+    // The mail of a task is asked for by the same rule: a finished run of the thread is no run on it.
+    const mail = async (reader: Reader) => (await call(reader, `/api/companies/${companyId}/email/tasks/${w.thread}`)).status;
+    expect.soft({ thread: await mail(fromThread), chat: await mail(fromChat), finished: await mail(asAgent(adasAgent, w.threadRun, w.ada)) }).toEqual({ thread: 200, chat: 403, finished: 403 });
+
+    // The agent asks for a connection in the thread as in any other task.
+    const runtime = createRuntimeToolsToken({ companyId, agentId: adasAgent, runId: here, responsibleUserId: w.ada })!;
+    const asked = await call({ authorization: `Bearer ${runtime.token}` }, "/runtime-tools/connections/request", { service: `connection:${connectionId}`, connectionId, toolNames: [toolName] });
+    expect.soft({ status: asked.status, asked: typeof asked.json?.interactionId }, asked.text).toEqual({ status: 200, asked: "string" });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(inArray(heartbeatRuns.id, [here, inChat]));
   }, 60_000);
 
   it("an agent that listens to the company's live events with its key hears its ordinary private runs, and nothing of a run on the thread", async () => {
