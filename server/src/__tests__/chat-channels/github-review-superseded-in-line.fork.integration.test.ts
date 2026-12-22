@@ -18,6 +18,7 @@ import { taskInterruptionPresentation } from "../../services/task-interruption-p
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../../services/native-runtime/completion-contracts.js";
 import { remoteTerminationReceipt } from "../../services/remote-execution-termination.js";
 import { createSystemRecovery } from "../../services/system-recovery-state.js";
+import { requestTaskRetry } from "../../services/task-retry.js";
 import { boardActor, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -103,7 +104,8 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     board.use((req, _res, next) => { req.actor = boardActor(companyId); next(); });
     board.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: f.service }));
     board.use(errorHandler);
-    const retry = () => request(board).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: runId });
+    const retry = (idempotencyKey: string = randomUUID()) =>
+      request(board).post(`/api/issues/${issueId}/retry`).send({ idempotencyKey, observedRunId: runId });
     if (options.comment) {
       const posted = await request(board).post(`/api/issues/${issueId}/comments`).send({ body: "Please also check the migration." });
       expect(posted.status).toBe(201);
@@ -453,5 +455,69 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     const [run, ...others] = await f.started();
     expect(others).toEqual([]);
     expect(run).toMatchObject({ status: "queued" });
+  }, 60_000);
+
+  // A click before the block, then the block, then perhaps another click. Only a click made after it is a newer request.
+  it.each(FORMS.flatMap(form => [
+    { form, again: "nothing" }, { form, again: "the same key" }, { form, again: "a new key" },
+    { form, again: "a new key, after the proof" }, { form, again: "two new keys" }, { form, again: "the system's own Retry" },
+  ] as const))("a Retry from before the block waits behind it, and only a new click lets the newest review go, once ($form, then: $again)", async ({ form, again }) => {
+    const f = await supersededInLine({ form, ...SAVED.review });
+    const key = randomUUID();
+    const first = await f.retry(key);
+    expect([first.status, first.body.accepted], first.text).toEqual([202, true]);
+    await setStatus(f, "blocked");
+    const click = async (idempotencyKey?: string) => {
+      const clicked = await f.retry(idempotencyKey);
+      expect([clicked.status, clicked.body.accepted, clicked.body.requestId], clicked.text).toEqual([202, true, first.body.requestId]);
+    };
+    if (again === "the same key") await click(key);
+    if (again === "a new key") await click();
+    if (again === "the system's own Retry") {
+      const { requestedByActorId } = (await f.wakes()).find(wake => wake.id === first.body.requestId)!;
+      expect(await requestTaskRetry({ db: f.db, companyId: f.companyId, issueId: f.issueId, actorId: requestedByActorId!, actorSource: "session",
+        initiatedBy: "restart_recovery", observedRunId: f.runId, idempotencyKey: randomUUID() }))
+        .toMatchObject({ accepted: true, requestId: first.body.requestId });
+    }
+    if (again === "two new keys") await Promise.all([click(), click()]);
+    expect(await startedIds(f)).toEqual([]);
+    await stopIsProven(f);
+    if (again === "a new key, after the proof") {
+      expect(await startedIds(f)).toEqual([]);
+      await click();
+      for (let i = 0; i < 3; i += 1) await f.pass();
+    }
+    const goes = again.includes("new key");
+    expect(await startedIds(f)).toEqual(goes ? [f.newestId] : []);
+    expect((await f.wakes()).find(wake => wake.id === first.body.requestId)).toMatchObject(goes
+      ? { status: "coalesced", runId: (await f.started())[0]!.id } : { status: "deferred_issue_execution", runId: null });
+    if (!goes) return expect((await f.task()).status).toBe("blocked");
+    // That run is the answer to every click: nothing starts after it.
+    await f.heartbeat.cancelRun((await f.started())[0]!.id);
+    await f.pass();
+    expect(await startedIds(f)).toEqual([f.newestId]);
+  }, 60_000);
+
+  it("two clicks from before the block both wait behind it", async () => {
+    const f = await supersededInLine({ form: FORMS[1], ...SAVED.review });
+    expect((await f.retry()).status).toBe(202);
+    expect((await f.retry()).status).toBe(202);
+    await setStatus(f, "blocked");
+    const asSet = await statusOf(f);
+    await stopIsProven(f);
+    expect(await statusOf(f)).toEqual(asSet);
+    expect(await startedIds(f)).toEqual([]);
+  }, 60_000);
+
+  it("a second comment after the block is a new request also when it joins the saved one from before it", async () => {
+    const f = await supersededInLine({ form: FORMS[1], ...SAVED.comment });
+    await setStatus(f, "blocked");
+    const posted = await request(f.board).post(`/api/issues/${f.issueId}/comments`).send({ body: "Go on, please." });
+    expect(posted.status, posted.text).toBe(201);
+    expect(await startedIds(f)).toEqual([]);
+    await stopIsProven(f);
+    const runs = await f.started();
+    expect(runs).toHaveLength(1);
+    expect((runs[0]!.contextSnapshot?.wakeCommentIds as string[]).toSorted()).toEqual([f.commentId!, posted.body.id].toSorted());
   }, 60_000);
 });

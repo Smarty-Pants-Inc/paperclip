@@ -95,9 +95,19 @@ export async function laterStatusHoldsReviewRequests(db: Db, scope: { companyId:
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (!latest || !isSupersededReviewStop(latest)) return false;
   const [newer] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-    eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    eq(agentWakeupRequests.companyId, scope.companyId), or(eq(agentWakeupRequests.status, "deferred_issue_execution"), laterRetryClick()),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`, gt(agentWakeupRequests.requestedAt, decidedAt))).limit(1);
   return !newer;
+}
+
+/** A person's new click on Retry joins the Retry that still waits, so its own record is closed at once. It says when they
+ * asked again. A replay of the same click writes no record, and a Retry that the system adds is nobody's new request. */
+function laterRetryClick() {
+  return and(eq(agentWakeupRequests.status, "coalesced"), eq(agentWakeupRequests.reason, "task_retry"), isNull(agentWakeupRequests.runId),
+    sql`coalesce(${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}', 'person_comment') = 'person_comment'`,
+    sql`exists (select 1 from agent_wakeup_requests waiting where waiting.company_id = ${agentWakeupRequests.companyId}
+      and waiting.id::text = ${agentWakeupRequests.payload}#>>'{taskRetry,canonicalIntentId}'
+      and waiting.status = 'deferred_issue_execution' and waiting.run_id is null)`);
 }
 
 /** A person's comment can have joined a newer review's saved request. That review starts with its own message only, so
