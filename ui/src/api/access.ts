@@ -3,6 +3,14 @@ import { api, type RequestOptions } from "./client";
 
 export type HumanCompanyRole = "owner" | "admin" | "operator" | "viewer";
 
+export type InviteAgentDecision = {
+  bound: boolean;
+  agentId: string | null;
+  code: string | null;
+  message: string | null;
+  replayed?: boolean;
+};
+
 type InviteSummary = {
   id: string;
   companyId: string | null;
@@ -25,10 +33,12 @@ type InviteSummary = {
   /** The agent that accepting makes this person's primary agent, when the invite names one. */
   primaryAgent?: { id: string; name: string } | null;
   canFinishPrimaryAgent?: boolean;
+  activeInviteMember?: boolean;
+  primaryAgentDecision?: InviteAgentDecision;
 };
 
 type HumanJoinRequestAccepted = JoinRequest & {
-  primaryAgent?: { bound: boolean; agentId: string | null; code: string | null; message: string | null };
+  primaryAgent?: InviteAgentDecision;
 };
 
 type AcceptInviteInput =
