@@ -11,6 +11,9 @@ import { approvals, heartbeatRuns, issueApprovals, issueRecoveryActions, issueTh
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 
+/** The log code of a decision that was saved but whose held check stays on its hourly time. */
+export const HELD_CHECK_NOT_EXPEDITED = "held_check_not_expedited";
+
 export type FreshContinuationPendingDecisionReason = "question_pending" | "approval_pending";
 
 export async function expediteFreshContinuationPendingDecisionCheck(tx: Db, input: {
@@ -52,7 +55,8 @@ export async function expediteFreshContinuationPendingDecisionCheck(tx: Db, inpu
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     source,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'`,
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${input.reason}`,
+    // No decision of either kind is open now, so the one that the check last read is closed too, whichever closed last.
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' in ('question_pending', 'approval_pending')`,
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`))
     .returning({ id: issueRecoveryActions.id });
   if (!updated.length) return false;

@@ -11,7 +11,7 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
 import { notifyChatConfirmationResolution } from "./chat-confirmation-notifications.js";
 import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
-import { expediteFreshContinuationPendingDecisionCheck } from "./fresh-continuation-decision-expedite.js";
+import { expediteFreshContinuationPendingDecisionCheck, HELD_CHECK_NOT_EXPEDITED } from "./fresh-continuation-decision-expedite.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
@@ -7861,8 +7861,9 @@ export function issueThreadInteractionService(
 
       if (expediteDecision) {
         // The answer is saved: a failure here is only logged, and the hourly check still runs.
+        // The error itself is left out: a database error quotes its statement and values.
         await db.transaction(tx => expediteFreshContinuationPendingDecisionCheck(tx as unknown as Db, expediteDecision!))
-          .catch((err: unknown) => logger.warn({ err, issueId: issue.id, interactionId },
+          .catch(() => logger.warn({ code: HELD_CHECK_NOT_EXPEDITED, issueId: issue.id, interactionId },
             "Saved an answer but could not bring its held check forward"));
       }
       for (const publication of postCommitActivityPublications) {

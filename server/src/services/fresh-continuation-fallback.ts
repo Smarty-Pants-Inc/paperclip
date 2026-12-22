@@ -56,7 +56,7 @@ import {
   consecutiveFreshContinuationCount,
   sharedContinuationAttempts,
 } from "./recovery/continuation-ledger.js";
-import { QUEUED_ANSWER_RECHECK_MS, isQueuedAnswerRunOfBlockedTask } from "./answer-cancelled-while-blocked.js";
+import { QUEUED_ANSWER_RECHECK_MS, isQueuedAnswerRunOfBlockedTask, recordReleasedTask } from "./answer-cancelled-while-blocked.js";
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql,
   failureOwnsBlock, freshContinuationCheckDue, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
@@ -1278,6 +1278,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
       details: { status: "todo", previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
         _previous: { status: "blocked" } } });
+    await recordReleasedTask(tx, { companyId, issueId: issue.id, recoveryActionId: primaryId });
   }
   await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR,
     action: "issue.continued_from_saved_work", entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
@@ -1345,6 +1346,7 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
       details: { status: "todo", previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: prior.id,
         _previous: { status: "blocked" } } });
+    await recordReleasedTask(tx, { companyId, issueId: issue.id, recoveryActionId: prior.id });
   }
 }
 

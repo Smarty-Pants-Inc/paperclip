@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations,
@@ -19,6 +19,7 @@ import { approvalService } from "./approvals.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { heartbeatService } from "./heartbeat.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import { logger } from "../middleware/logger.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { issueRoutes } from "../routes/issues.js";
 
@@ -193,10 +194,10 @@ suite("fresh-continuation fallback in the production shape", () => {
     expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
   }, 60_000);
 
-  it("does not expedite an approval_pending check while a question is still pending", async () => {
+  it("does not expedite an approval_pending check until the question that is still pending is answered", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
-    await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
-      status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert);
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
     const [approval] = await db.insert(approvals).values({ companyId, type: "approve_ceo_strategy", status: "pending",
       payload: {} } as typeof approvals.$inferInsert).returning();
     await db.insert(issueApprovals).values({ companyId, issueId: f.issueId, approvalId: approval!.id } as typeof issueApprovals.$inferInsert);
@@ -207,9 +208,14 @@ suite("fresh-continuation fallback in the production shape", () => {
     const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
     expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
     expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
+    // The answer closes the last decision, although the check last read the approval.
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, question!.id,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    expect(await nextCheckAt(f.actionId!)).toBeLessThanOrEqual(Date.now());
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
   }, 60_000);
 
-  it("does not expedite a question_pending check while an approval is still pending", async () => {
+  it("does not expedite a question_pending check until the approval that is still pending is granted", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
     const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
       status: "pending", sourceRunId: f.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
@@ -224,6 +230,10 @@ suite("fresh-continuation fallback in the production shape", () => {
     const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
     expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
     expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
+    // The approval closes the last decision, although the check last read the question.
+    await approvalService(db).approve(approval!.id, userId);
+    expect(await nextCheckAt(f.actionId!)).toBeLessThanOrEqual(Date.now());
+    expect(await continueHeldExecutions(db)).toMatchObject({ continued: 1 });
   }, 60_000);
 
   it("does not expedite a held task's question_pending check when a board question with no source run is answered", async () => {
@@ -365,13 +375,20 @@ suite("fresh-continuation fallback in the production shape", () => {
   }, 60_000);
 
   /** The database itself refuses to move a check's next time: the 'check sooner' write fails, nothing else does. */
-  async function withFailingExpedite(work: () => Promise<void>) {
+  async function withFailingExpedite(ids: Record<string, string>, work: () => Promise<void>) {
     await db.execute(sql.raw(`create function refuse_check_move() returns trigger language plpgsql as
       $$ begin raise exception 'check move refused'; end $$`));
     await db.execute(sql.raw(`create trigger refuse_check_move before update on issue_recovery_actions for each row
       when (old.evidence#>>'{freshContinuationCheck,nextCheckAt}' is distinct from new.evidence#>>'{freshContinuationCheck,nextCheckAt}')
       execute function refuse_check_move()`));
-    try { await work(); } finally {
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      await work();
+      // The log names the decision by its id. The database's message, statement and values stay out of it.
+      const logged = warn.mock.calls.filter(([, message]) => String(message).includes("could not bring its held check forward"));
+      expect(logged.map(([fields]) => fields)).toEqual([{ code: "held_check_not_expedited", ...ids }]);
+    } finally {
+      warn.mockRestore();
       await db.execute(sql.raw("drop trigger refuse_check_move on issue_recovery_actions"));
       await db.execute(sql.raw("drop function refuse_check_move()"));
     }
@@ -410,7 +427,7 @@ suite("fresh-continuation fallback in the production shape", () => {
       return approval!.id;
     });
     const hourly = await nextCheckAt(f.actionId!);
-    await withFailingExpedite(async () => {
+    await withFailingExpedite({ approvalId: f.decisionId }, async () => {
       const response = await request(boardApp()).post(`/api/approvals/${f.decisionId}/approve`).send({});
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(response.body).toMatchObject({ status: "approved" });
@@ -431,7 +448,7 @@ suite("fresh-continuation fallback in the production shape", () => {
       await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval!.id } as typeof issueApprovals.$inferInsert);
       return approval!.id;
     });
-    await withFailingExpedite(async () => {
+    await withFailingExpedite({ approvalId: f.decisionId }, async () => {
       await expect(approvalService(db).approve(f.decisionId, userId)).resolves.toMatchObject({ applied: true });
     });
     // Activation is the follow-up: the agent leaves pending_approval and its setup starts.
@@ -447,7 +464,7 @@ suite("fresh-continuation fallback in the production shape", () => {
       return question!.id;
     });
     const hourly = await nextCheckAt(f.actionId!);
-    await withFailingExpedite(async () => {
+    await withFailingExpedite({ issueId: f.issueId, interactionId: f.decisionId }, async () => {
       const response = await request(boardApp()).post(`/api/issues/${f.issueId}/interactions/${f.decisionId}/respond`)
         .send({ answers: [{ questionId: "q", optionIds: ["yes"] }] });
       expect(response.status, JSON.stringify(response.body)).toBe(200);

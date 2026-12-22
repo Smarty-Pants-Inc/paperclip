@@ -86,7 +86,8 @@ suite("an answered question continues the task a failed run holds", () => {
   const later = async (issueId: string, runId: string) => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, issueId),
     sql`${heartbeatRuns.createdAt} > (select created_at from heartbeat_runs where id = ${runId})`)).orderBy(heartbeatRuns.createdAt);
 
-  async function answerOnRoute(issueId: string, questionId: string) {
+  /** The real routes, as the signed-in person. */
+  function asPerson() {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -95,7 +96,10 @@ suite("an answered question continues the task a failed run holds", () => {
     });
     app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
     app.use(errorHandler);
-    const response = await request(app).post(`/api/issues/${issueId}/interactions/${questionId}/respond`).send(ANSWER);
+    return request(app);
+  }
+  async function answerOnRoute(issueId: string, questionId: string) {
+    const response = await asPerson().post(`/api/issues/${issueId}/interactions/${questionId}/respond`).send(ANSWER);
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     await heartbeatService(db).drainActiveRunExecutions();
   }
@@ -170,6 +174,47 @@ suite("an answered question continues the task a failed run holds", () => {
     expect(more).toEqual([]);
     expect(follower!.startedAt).not.toBeNull();
     expect(follower!.errorCode).not.toBe("issue_not_in_progress");
+  }, 60_000);
+
+  /** The answer's run is the task's recorded continuation and waits for the agent's one place. */
+  async function continuationWaitsInQueue() {
+    const f = await heldWithOpenQuestion("earlier_run");
+    const other = await occupyAgent();
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, f.questionId, ANSWER, { userId });
+    await settleUnrecoverableExecutions(db);
+    await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(f.questionId);
+    await deliver();
+    await expectContinuedOnce(f);
+    return { ...f, other };
+  }
+  const task = async (id: string) => (await db.select({ status: issues.status, statusVersion: issues.statusVersion,
+    startedAt: issues.startedAt }).from(issues).where(eq(issues.id, id)))[0]!;
+
+  it("leaves a task that a person parked while its continuation waited in the queue", async () => {
+    const f = await continuationWaitsInQueue();
+    for (const status of ["in_progress", "todo"]) {
+      const response = await asPerson().patch(`/api/issues/${f.issueId}`).send({ status });
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+    }
+    const parked = await task(f.issueId);
+    await freeAgent(f.other);
+    expect(await later(f.issueId, f.runId)).toMatchObject([{ status: "cancelled", errorCode: "issue_not_in_progress", startedAt: null }]);
+    expect(await task(f.issueId)).toEqual(parked);
+  }, 60_000);
+
+  it("leaves a task that a person parked after the gate admitted its continuation and before the checkout", async () => {
+    const f = await continuationWaitsInQueue();
+    // The same two decisions, made by the database at the moment the run is claimed.
+    await db.execute(sql.raw(`create function park_task() returns trigger language plpgsql as $$ begin
+      update issues set status = 'in_progress' where id = '${f.issueId}'; update issues set status = 'todo' where id = '${f.issueId}'; return null; end $$`));
+    await db.execute(sql.raw(`create trigger park_task after update of status on heartbeat_runs for each row
+      when (old.status = 'queued' and new.status = 'running') execute function park_task()`));
+    try { await freeAgent(f.other); } finally {
+      await db.execute(sql.raw("drop trigger park_task on heartbeat_runs"));
+      await db.execute(sql.raw("drop function park_task()"));
+    }
+    expect(await later(f.issueId, f.runId)).toMatchObject([{ status: "cancelled", errorCode: "issue_not_in_progress" }]);
+    expect(await task(f.issueId)).toMatchObject({ status: "todo" });
   }, 60_000);
 
   it("keeps the task held while another question is open", async () => {

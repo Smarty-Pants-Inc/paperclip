@@ -14928,6 +14928,8 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        /** Fork: a `todo` task may start only while it still stands as recovery released it. */
+        releasedTask?: { lastStatusDecisionId: string | null; statusVersion: number };
         continuationState?: { lastStatusDecisionId: string | null; statusVersion: number; status?: string };
         savedRun?: typeof heartbeatRuns.$inferSelect;
         removal?: typeof agentWakeupRequests.$inferSelect;
@@ -15117,6 +15119,11 @@ export function issueService(db: Db) {
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
                   eq(issues.statusVersion, options.blockedState.statusVersion)),
+              ) : undefined,
+              options.releasedTask ? or(
+                ne(issues.status, "todo"),
+                and(sql`${issues.lastStatusDecisionId} is not distinct from ${options.releasedTask.lastStatusDecisionId}`,
+                  eq(issues.statusVersion, options.releasedTask.statusVersion)),
               ) : undefined,
               or(isNull(issues.assigneeAgentId), sameRunAssigneeCondition),
               executionLockCondition,

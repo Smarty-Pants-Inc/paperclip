@@ -3,12 +3,14 @@
 // answer is still owed to the agent, so it never followed the held run: the fresh continuation does, and it reads
 // the answer with the task's history.
 import { and, eq, isNotNull, sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { noRetainedExecutionPredicate, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
 
 /**
- * The run was made by a resolved card of its own task, and no run has opened with that answer or read it since.
+ * The run was made by an answered question of its own task, and no run has opened with that answer or read it since.
+ * Only questions: the continuation's history carries a person's answer, but not the outcome of every other card.
  * Recovery reads this often: each step is a lookup by key, and events are read only for the task's runs since the
  * answer. `offset 0` keeps the planner from turning either step into a scan of all runs or all events.
  */
@@ -17,6 +19,7 @@ const owesAnswer = (alias: HeartbeatRunSqlAlias): SQL => {
   return sql`exists (select 1 from issue_thread_interactions answer
     where answer.id = ${canonicalExecutionUuid(sql`${run}.context_snapshot->>'interactionId'`)}
       and answer.company_id = ${run}.company_id and answer.issue_id::text = ${run}.context_snapshot->>'issueId'
+      and answer.kind = 'ask_user_questions' and answer.status = 'answered'
       and answer.status = ${run}.context_snapshot->>'interactionStatus' and answer.resolved_at is not null
       and not exists (select 1 from (
           select since.id, since.context_snapshot->>'interactionId' as interaction_id from heartbeat_runs since
@@ -53,14 +56,37 @@ export async function isQueuedAnswerRunOfBlockedTask(db: Pick<Db, "select">, inp
   return Boolean(queued);
 }
 
+/** The task decision that recovery made when it released a held task to `todo` for its continuation. */
+export type ReleasedTask = { statusVersion: number; lastStatusDecisionId: string | null };
+
+/** Call after the release, in its transaction: any later status, assignee or outcome decision differs from this one. */
+export async function recordReleasedTask(tx: Pick<Db, "update">, input: { companyId: string; issueId: string; recoveryActionId: string }) {
+  await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuation,releasedTask}',
+    (select jsonb_build_object('statusVersion', released.status_version, 'lastStatusDecisionId', released.last_status_decision_id)
+      from issues released where released.company_id = ${input.companyId} and released.id = ${input.issueId}))` })
+    .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.recoveryActionId)));
+}
+
 /**
  * The answer's run was admitted as the task's recorded continuation (fresh-continuation-retry-fold.ts), which left the
- * task `todo`. That run is the only one that follows the held run, so the gate and the checkout let it start there.
+ * task `todo`. That run is the only one that follows the held run, so the gate and the checkout let it start there, but
+ * only while the task still stands as recovery released it. A person who parks the task after that wins. The checkout
+ * compares the returned decision again in its own write.
  */
-export async function answerRunIsContinuation(db: Pick<Db, "select">, input: { companyId: string; issueId: string; runId: string }) {
-  const [delivered] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
-    eq(issueRecoveryActions.status, "resolved"), sql`${issueRecoveryActions.evidence} @> ${JSON.stringify({
-      continuationDelivery: "delivered", continuationRunId: input.runId, continuationDeliveredByPersonRun: true })}::jsonb`)).limit(1);
-  return Boolean(delivered);
+export async function releasedTaskOfAnswerRun(db: Pick<Db, "select">, input: { companyId: string; issueId: string; runId: string;
+  interactionId: unknown }): Promise<ReleasedTask | null> {
+  if (typeof input.interactionId !== "string" || !isUuidLike(input.interactionId)) return null;
+  const [released] = await db.select({ statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId })
+    .from(issueRecoveryActions)
+    .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+    .innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.companyId, issues.companyId), eq(issueThreadInteractions.issueId, issues.id)))
+    .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      eq(issueRecoveryActions.status, "resolved"), eq(issues.status, "todo"),
+      eq(issueThreadInteractions.id, input.interactionId), eq(issueThreadInteractions.kind, "ask_user_questions"),
+      eq(issueThreadInteractions.status, "answered"),
+      sql`${issueRecoveryActions.evidence} @> ${JSON.stringify({ continuationDelivery: "delivered", continuationRunId: input.runId,
+        continuationDeliveredByPersonRun: true })}::jsonb`,
+      sql`${issueRecoveryActions.evidence}#>'{freshContinuation,releasedTask}' = jsonb_build_object(
+        'statusVersion', ${issues.statusVersion}, 'lastStatusDecisionId', ${issues.lastStatusDecisionId})`)).limit(1);
+  return released ?? null;
 }
