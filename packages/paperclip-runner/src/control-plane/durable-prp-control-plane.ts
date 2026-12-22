@@ -113,8 +113,6 @@ class CommandJournalLimitError extends Error {
 // polling turn regains the event loop. Match the transport's explicit deferred
 // event bound so a valid burst is not compacted before it can be observed.
 const maxCommittedEventWindow = 4_096;
-/** Fork: how many Runner events the journal holds before it gives one up for the next. */
-export const COMMITTED_EVENT_WINDOW = maxCommittedEventWindow;
 const EVENT_DELIVERY_STALL_FAILURES = 20;
 const EVENT_DELIVERY_STALL_MS = 45_000;
 const maxStateBytes = 256 * 1024 * 1024;

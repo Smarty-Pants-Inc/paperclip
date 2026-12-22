@@ -352,12 +352,17 @@ describe("a second controller is lost during the replay", () => {
     expect(after).toEqual(range(frontier.sourceSeq, runner.lastSourceSeq));
   }, 60_000);
 
-  it.each([1_500, 9_000])("leaves the next one every item of %i events when the transcript's last event was a streamed one", async (count) => {
+  it.each([
+    { count: 1_500, ahead: 0 }, { count: 9_000, ahead: 0 },
+    // The transcript's writer has this many streamed events on their way to the database when the server is lost.
+    { count: 9_000, ahead: 256 },
+  ])("leaves the next one every item of $count events when the transcript's last event was a streamed one, $ahead before the driver's", async ({ count, ahead }) => {
     // A streamed event is in no checkpoint, so the journal that the next controller restores does not hold the transcript's last.
     const { runner, second, acked, notifications, attach, applied, restore } = await absence(backlog(count), false);
     await second.transport.request("thread/read", {});
     const streamed = acked + 1 + 7 + 8 * 100;
     const before = await readThrough(notifications, streamed);
+    if (ahead > 0) await readThrough(notifications, streamed + ahead);
     await cursorAtRest(runner);
     await second.detachControllerForRestart();
     await restore();
@@ -370,5 +375,22 @@ describe("a second controller is lost during the replay", () => {
     expect(range(acked, runner.lastSourceSeq).filter(sourceSeq => !seen.has(sourceSeq) && !isStreamed(sourceSeq))).toEqual([]);
     expect(after).toEqual([...after].sort((a, b) => a - b));
     expect(after[0]).toBe(streamed + 1);
+  }, 60_000);
+
+  it("leaves the next one all that is unread when what was read last left nothing in the transcript", async () => {
+    const { runner, second, acked, notifications, attach, applied, restore } = await absence(items(12_000), false);
+    await second.transport.request("thread/read", {});
+    const named = acked + 100, reached = named + 5_000;
+    const before = await readThrough(notifications, reached);
+    await cursorAtRest(runner);
+    await second.detachControllerForRestart();
+    await restore();
+    // The event that the transcript names last has left the journal; nothing that nobody has read has.
+    const third = attach(applied(named));
+    await third.transport.request("thread/read", {});
+    const after = await readThrough(third.transport.notifications()[Symbol.asyncIterator](), runner.lastSourceSeq);
+    expect(after[0]).toBeLessThanOrEqual(reached + 1);
+    expect(gaps(after)).toEqual([]);
+    expect(before.at(-1)).toBe(reached);
   }, 60_000);
 });

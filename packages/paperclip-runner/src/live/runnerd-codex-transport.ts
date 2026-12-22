@@ -110,7 +110,6 @@ import {
   runAttachToolCatalogBytes,
   initialCatalogRejections,
   type InitialCatalogIdentity,
-  COMMITTED_EVENT_WINDOW,
 } from "../control-plane/durable-prp-control-plane.js";
 import {
   type QualifiedAcpxAgent,
@@ -146,9 +145,9 @@ const packageRoot = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const executableSuffix = process.platform === "win32" ? ".exe" : "";
 const MAX_NOTIFICATION_COUNT = 2_048;
 const MAX_NOTIFICATION_BYTES = 4 * 1024 * 1024;
-// Fork: how many events of a backlog stay in the journal although the transcript has kept them, so that a controller that
-// takes over finds the last of them there, or knows that nothing after it is gone (#resumeFromApplicationFrontier).
-const KEPT_EVENT_MARGIN = 256;
+// Fork: how many events of a backlog stay in the journal although the consumer of the run's events has asked for the next one:
+// it can have 256 streamed ones still on their way to the transcript.
+const KEPT_EVENT_MARGIN = 1_024;
 // Fork: how many events must have become free before a held one is woken, and how often it looks again on its own.
 const HELD_EVENT_WAKE_STEP = 256;
 const HELD_EVENT_RECHECK_MS = 250;
@@ -9823,8 +9822,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    * acknowledged event follows. A transcript frontier this journal does not
    * hold, or holds under another event, came from another journal or has left
    * the window: resume after the ACK.
-   * Fork: so that an event that is missing because no checkpoint keeps it (a streamed one) does not take those after it along,
-   * delivery resumes behind it when the window cannot have given up anything after it.
+   * Fork: one that is only missing here (no checkpoint keeps a streamed event, and one that was read and kept can have left the
+   * window) does not take those after it along. It is the newest the transcript names, so none after it is in there: delivery
+   * resumes with the first of them that the journal holds.
    */
   #resumeFromApplicationFrontier(
     committedEvents: readonly DurableRecoveryCommittedEvent[],
@@ -9840,8 +9840,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return;
     }
     const applied = committedEvents.find(event => event.sourceSeq === frontier.sourceSeq);
-    if (applied === undefined ? this.#eventSourceSeq - frontier.sourceSeq > COMMITTED_EVENT_WINDOW - KEPT_EVENT_MARGIN / 2
-      : applied.sourceEventId !== frontier.sourceEventId) return;
+    if (applied !== undefined && applied.sourceEventId !== frontier.sourceEventId) return;
     // The events delivered again belong to the provider turn the Runner last
     // started before them, which the transcript already holds. A checkpoint
     // saved before that start does not name it; bind it as its start did.
