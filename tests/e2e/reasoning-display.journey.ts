@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -42,12 +43,13 @@ const listening = (target: number) => new Promise<boolean>(resolve => {
   socket.once("error", () => resolve(false));
 });
 
-async function startServer() {
+/** `operator`: settings the operator gives the whole install in its environment. */
+async function startServer(operator: Record<string, string> = {}) {
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => !key.startsWith("PAPERCLIP_") && !["PORT", "HOST", "DATABASE_URL", "BETTER_AUTH_URL", "BETTER_AUTH_BASE_URL"].includes(key)));
   server = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "cli/src/index.ts", "run", "--data-dir", HOME], {
     cwd: ROOT, detached: true, stdio: ["ignore", "pipe", "pipe"],
-    env: { ...env, BETTER_AUTH_SECRET: AUTH_SECRET, PAPERCLIP_OPEN_ON_LISTEN: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_TELEMETRY_DISABLED: "1", DO_NOT_TRACK: "1" },
+    env: { ...env, BETTER_AUTH_SECRET: AUTH_SECRET, PAPERCLIP_OPEN_ON_LISTEN: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_TELEMETRY_DISABLED: "1", DO_NOT_TRACK: "1", ...operator },
   });
   for (const stream of [server.stdout, server.stderr]) stream?.setEncoding("utf8").on("data", (text: string) => { output += text; });
   await expect.poll(() => fetch(`http://127.0.0.1:${port}/api/health`).then(r => r.ok, () => false), { timeout: 180_000 }).toBe(true);
@@ -143,6 +145,60 @@ async function inviteToCompany(from: Page, to: Page, companyId: string, humanRol
     allowedJoinTypes: "human", humanRole,
   });
   await acceptInvitation(to, inviteUrl);
+}
+
+const THOUGHT = "The first list has eight names in it.";
+const WORKING = ["The second list is longer than the first.", "The third list is still to be read."];
+const ANSWER = "Eight of them came.";
+
+/** A finished reply with a thought before its answer and, after it, a running reply with two thoughts, written into the
+ * throwaway instance's own database: no provider is behind these agents. */
+async function seedReplies(companyId: string, agentId: string, chat: { id: string; conversationSessionGeneration: number; conversationUserId: string }) {
+  const sql = createRequire(path.join(ROOT, "packages/db/package.json"))("postgres")(`postgres://paperclip:paperclip@127.0.0.1:${databasePort}/paperclip`, { max: 1 });
+  try {
+    for (const [index, thoughts] of [[THOUGHT], WORKING].entries()) {
+      const live = index === 1, runId = randomUUID(), questionId = randomUUID();
+      // A page reads a reply whole, thoughts included, when the reply began after the page was opened. Nothing could tell an
+      // open page of these replies, so they begin a little later than now.
+      const at = new Date(Date.now() + (live ? 120_000 : 60_000)), asked = new Date(+at - 1_000);
+      await sql`insert into issue_comments (id, company_id, issue_id, author_type, author_user_id, body, created_at, updated_at)
+        values (${questionId}, ${companyId}, ${chat.id}, 'user', ${chat.conversationUserId}, ${live ? "And the others?" : "How many came?"}, ${asked}, ${asked})`;
+      await sql`insert into heartbeat_runs (id, company_id, agent_id, issue_id, native_issue_id, runtime_mode, status, created_at, started_at, finished_at, updated_at, context_snapshot)
+        values (${runId}, ${companyId}, ${agentId}, ${chat.id}, ${chat.id}, 'native', ${live ? "running" : "succeeded"}, ${at}, ${at}, ${live ? null : new Date(+at + 9_000)}, ${new Date()},
+          ${sql.json({ issueId: chat.id, conversationSessionGeneration: chat.conversationSessionGeneration, wakeCommentId: questionId })})`;
+      const items = [...thoughts.map(text => ({ kind: "reasoning", text })), ...(live ? [] : [{ kind: "agentMessage", text: ANSWER }])];
+      for (const [seq, payload] of items.entries()) await sql`insert into heartbeat_run_events (company_id, agent_id, run_id, seq, event_type, created_at, payload)
+        values (${companyId}, ${agentId}, ${runId}, ${seq + 1}, 'item.completed', ${at}, ${sql.json({ prpEvent: {
+          schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", runId, emittedAt: at.toISOString(), itemId: `item-${seq}`, payload } })})`;
+      if (!live) await sql`insert into issue_comments (company_id, issue_id, author_type, author_agent_id, created_by_run_id, body, created_at, updated_at)
+        values (${companyId}, ${chat.id}, 'agent', ${agentId}, ${runId}, ${ANSWER}, ${new Date(+at + 9_000)}, ${new Date(+at + 9_000)})`;
+    }
+  } finally { await sql.end(); }
+}
+
+/** Opens a chat in a new tab and says which of the thoughts were drawn, in any frame since the tab was opened and in the end. */
+async function drawnThoughts(context: BrowserContext, url: string) {
+  const tab = await context.newPage();
+  try {
+    await tab.addInitScript(thoughts => {
+      const drawn: string[] = (window as unknown as { __drawn: string[] }).__drawn = [];
+      const look = () => {
+        const text = document.body?.innerText ?? "";
+        for (const thought of thoughts) if (text.includes(thought) && !drawn.includes(thought)) drawn.push(thought);
+        requestAnimationFrame(look);
+      };
+      requestAnimationFrame(look);
+    }, [THOUGHT, ...WORKING]);
+    await tab.goto(url);
+    await expect(tab.getByText(ANSWER, { exact: true })).toBeVisible({ timeout: 45_000 });
+    await expect(tab.getByText(WORKING[1]!, { exact: true }).first()).toBeVisible({ timeout: 45_000 });
+    await tab.waitForTimeout(1_500); // What is drawn first and folded after would be seen in the frames before.
+    const settled = await tab.locator("body").innerText();
+    return {
+      everDrawn: (await tab.evaluate(() => (window as unknown as { __drawn: string[] }).__drawn)).sort(),
+      drawn: [THOUGHT, ...WORKING].filter(thought => settled.includes(thought)).sort(),
+    };
+  } finally { await tab.close(); }
 }
 
 /** Opens the composer's settings on the page already showing a chat. */
@@ -395,6 +451,22 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
 
     await test.step("the second agent stays Inline", async () => {
       await expect(await openChat(page, second.id)).toHaveValue("inline");
+    });
+
+    await test.step("an operator's default folds the thoughts of a person who has not chosen, from the first frame", async () => {
+      const newest = [WORKING[1]!], all = [THOUGHT, ...WORKING].sort();
+      const operator = { PAPERCLIP_SETTING_DEFAULTS: JSON.stringify({ reasoningDisplayDefault: "folded" }) };
+      await stopServer();
+      await startServer(operator);
+      for (const { id } of [second, racing]) await seedReplies(company.id, id, await api(page, `/api/companies/${company.id}/chats/${id}`, "POST", {}));
+      soft(await drawnThoughts(owner, chat(second.id)), "no choice, operator default Folded: only the newest thought of the running reply").toEqual({ everDrawn: newest, drawn: newest });
+      soft(await drawnThoughts(owner, chat(racing.id)), "Inline chosen, operator default Folded: every thought").toEqual({ everDrawn: all, drawn: all });
+      soft(await savedChoice(second.id), "the default is not saved as a choice").toBeUndefined();
+      await soft(await openChat(page, second.id), "the row of an agent without a choice, operator default Folded").toHaveValue("folded");
+      // The operator's value is never written down: without it the app's own default is back.
+      await stopServer();
+      await startServer();
+      await soft(await openChat(page, second.id), "the row of an agent without a choice, the operator's default taken away").toHaveValue("inline");
     });
 
     await test.step("the server's own default shows only where the person has not chosen", async () => {
