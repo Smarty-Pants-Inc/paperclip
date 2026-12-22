@@ -284,10 +284,18 @@ async function hasRunEvent(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, 
 
 export async function nativeRunNeverLaunched(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "runtimeMode" | "status" | "errorCode" | "processPid" | "processGroupId" |
-  "nativeSessionId" | "runnerInstanceId" | "nativeIssueId">): Promise<boolean> {
-  if (run.runtimeMode !== "native" || !SETTLED_RUN_STATUSES.includes(run.status) || run.processPid || run.processGroupId) return false;
+  "nativeSessionId" | "runnerInstanceId" | "nativeIssueId" | "agentId" | "createdAt" | "processStartedAt">): Promise<boolean> {
+  if (!SETTLED_RUN_STATUSES.includes(run.status)) return false;
+  // Fork: a follow-up of a warm session is given the process identity of the run before it when it is admitted, and a later pass
+  // takes it off again. A run that only waited for that run can still carry it. It counts as not its own when an earlier ended
+  // run of the same session recorded exactly the same process.
+  const onlyWaited = await hasRunEvent(db, run, PREDECESSOR_WAIT_ENDED);
+  // Fork: the wait can come while the run is prepared. It has not chosen its runtime then, and its row still says legacy.
+  if (run.runtimeMode !== "native" && !onlyWaited) return false;
+  if ((run.processPid || run.processGroupId) && !(onlyWaited
+    && await (await import("./native-runtime/native-inherited-runner-retry.js")).carriesInheritedRunnerIdentity(db, run))) return false;
   const refusedBeforeLaunch = run.status === "failed" && (run.errorCode === "native_session_cleanup_quarantined" ||
-    await hasRunEvent(db, run, PRIOR_OWNER_FENCE_REFUSED)) || await hasRunEvent(db, run, PREDECESSOR_WAIT_ENDED); // Fork: the last one
+    await hasRunEvent(db, run, PRIOR_OWNER_FENCE_REFUSED)) || onlyWaited; // Fork: the last one
   if (!refusedBeforeLaunch) {
     // A coordinator row requires the run's native issue (foreign key), so the
     // native issue also rules out a coordinator.
@@ -306,7 +314,8 @@ export async function nativeRunOnlyWaitedForPredecessor(db: Db, input: { company
   if (!await hasRunEvent(db, { id: input.runId, companyId: input.companyId }, PREDECESSOR_WAIT_ENDED)) return false;
   const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
     errorCode: heartbeatRuns.errorCode, processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId, nativeSessionId: heartbeatRuns.nativeSessionId,
-    runnerInstanceId: heartbeatRuns.runnerInstanceId, nativeIssueId: heartbeatRuns.nativeIssueId,
+    runnerInstanceId: heartbeatRuns.runnerInstanceId, nativeIssueId: heartbeatRuns.nativeIssueId, agentId: heartbeatRuns.agentId,
+    createdAt: heartbeatRuns.createdAt, processStartedAt: heartbeatRuns.processStartedAt,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
   return run !== undefined && await nativeRunNeverLaunched(db, run);
 }
