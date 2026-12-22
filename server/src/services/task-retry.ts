@@ -71,6 +71,7 @@ const taskRetryIntentSchema = z.object({
   queuedChatRequestId: z.string().uuid().optional(),
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
+  restartWithoutSavedInput: z.literal(true).optional(),
   wakeCommentIds: z.array(z.string().uuid()).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
@@ -349,6 +350,16 @@ export async function requestTaskRetry(input: TaskRetryRequest) {
   }
 }
 
+// Fork: check under the issue lock at request and again at admission. The
+// automatic Retry receipt itself is not independently saved user input.
+export async function restartHasSavedInput(db: Pick<Db, "select">, companyId: string, issueId: string, key: string | null) {
+  const [saved] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    key ? sql`${agentWakeupRequests.idempotencyKey} is distinct from ${key}` : undefined)).limit(1);
+  return Boolean(saved);
+}
+
 function admitTaskRetry(input: TaskRetryRequest) {
   return writeExecutionControl(input.db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
     const db = tx as unknown as Db;
@@ -560,6 +571,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
+      ...(input.initiatedBy === "restart_recovery" && !input.restartCommentIds?.length && !await restartHasSavedInput(db, issue.companyId, issue.id, key)
+        ? { restartWithoutSavedInput: true } : {}),
       ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
     if (intent.initiatedBy === "restart_recovery" && input.restartCommentIds?.length) {
       intent.wakeCommentIds = input.restartCommentIds;
