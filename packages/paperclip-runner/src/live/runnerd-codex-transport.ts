@@ -161,6 +161,9 @@ const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 /** Fork: how long a replaced Runner without a provider process may stay quiet before its open turn is ended. */
 const REPLACED_RUNNER_TURN_QUIET_MS = 30_000;
+/** Fork: how long a connected Runner may take to answer the stop of such a turn, and the bound with every disconnection. */
+const OPEN_TURN_STOP_CONNECTED_MS = 30_000;
+const OPEN_TURN_STOP_TOTAL_MS = 600_000;
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
 // Bounds the one in-place restart after a runner settles an earlier attempt's suspend.
 const CARRIED_SUSPEND_RESTART_GRACE_MS = 30_000;
@@ -4815,7 +4818,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #turnId = "";
   readonly #settledStoppedTurns = new Set<string>();
   /** Fork: the stop sent for a turn a replaced Runner left open, until its end is delivered. */
-  #openTurnStop: { turnId: string; commandId: string } | null = null;
+  #openTurnStop: { turnId: string; commandId: string; interrupted?: true } | null = null;
   readonly #deliveredProviderTurnStarts = new Set<string>();
   #turnStartResponsePending = false;
   #turnStartResponseSettled: Promise<void> = Promise.resolve();
@@ -5180,7 +5183,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return {};
     }
     if (method === "turn/interrupt") {
-      await this.#command("turn.interrupt", params);
+      try {
+        await this.#command("turn.interrupt", params);
+      } catch (error) {
+        // Fork: a Runner without a provider refuses to interrupt the turn it still names as active.
+        if (!await this.#interruptTurnWithoutProvider(String(params.turnId ?? this.#turnId))) throw error;
+      }
       return {};
     }
     if (method === "thread/turns/list" || method === "thread/items/list") {
@@ -10351,33 +10359,79 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       }
       const turnId = this.#turnId;
       if (this.#core === null || runnerdTurnOutcome(this.#core.store.state, turnId) !== null) return;
-      let snapshot: Record<string, unknown> | null = null;
+      let gone: boolean | null = null;
       try {
-        snapshot = await this.#commandResult("session.snapshot", {}, undefined, true);
+        gone = await this.#openTurnHasNoProvider(turnId);
       } catch (error) {
         if (watching()) this.#diagnostic(`replaced runner did not report its open turn; asking again: ${error instanceof Error ? error.message : String(error)}`);
       }
-      if (!watching()) return;
-      if (snapshot !== null) {
-        const blockers = snapshot.warmAttachBlockers;
-        if (snapshot.activeProviderTurnId !== turnId || !Array.isArray(blockers) || !blockers.includes("provider_unavailable")) return;
+      // An interrupt can have stopped the turn meanwhile.
+      if (!watching() || gone === false) return;
+      if (gone) {
         if (withoutProvider === turnId) {
-          const commandId = `command_open_turn_stop_${randomUUID().replaceAll("-", "")}`;
-          this.#core.queueCommand("turn.stop", { reason: "the replaced runner left this turn open without a provider" }, commandId, true);
-          this.#openTurnStop = { turnId, commandId };
-          break;
+          await this.#stopOpenTurn(turnId);
+          return;
         }
         withoutProvider = turnId;
       }
       if (!await this.#runnerStaysQuiet(quietMs, watching)) return;
     }
+    await this.#stopOpenTurn(this.#openTurnStop.turnId);
+  }
+
+  /** Fork: whether the Runner names this turn as active and reports that no provider process holds it. */
+  async #openTurnHasNoProvider(turnId: string): Promise<boolean> {
+    const snapshot = await this.#commandResult("session.snapshot", {}, undefined, true);
+    return snapshot.activeProviderTurnId === turnId
+      && Array.isArray(snapshot.warmAttachBlockers) && snapshot.warmAttachBlockers.includes("provider_unavailable");
+  }
+
+  /** Fork: stop an open turn no provider holds, once, and deliver its end. Throws when the Runner does not confirm it. */
+  async #stopOpenTurn(turnId: string, interrupted = false): Promise<void> {
+    const core = this.#core;
+    if (core === null) throw new Error("PRP provider thread is not started");
+    if (this.#openTurnStop === null) {
+      const commandId = `command_open_turn_stop_${randomUUID().replaceAll("-", "")}`;
+      core.queueCommand("turn.stop", { reason: "the replaced runner left this turn open without a provider" }, commandId, true);
+      this.#openTurnStop = { turnId, commandId };
+    }
     const stop = this.#openTurnStop;
-    if (stop === null) return;
-    await this.#waitCommand("turn.stop", stop.commandId, undefined, true);
-    const command = this.#core?.getCommand(stop.commandId);
-    if (!command || confirmedStopTurnId(command) !== stop.turnId) throw new Error("the runner did not confirm the stop of the open turn");
-    this.#diagnostic(`ended provider turn ${stop.turnId}, which the replaced runner left open`);
+    if (interrupted) stop.interrupted = true;
+    await waitForAnswerWhileConnected({
+      answered: () => core.getCommand(stop.commandId)?.status !== "pending",
+      connected: () => core.activeRunnerConnectionCount() === 1,
+      assertWaiting: async () => {
+        this.#throwIfFailed();
+        if (this.#closed) throw new Error("runnerd transport closed while waiting for the stop of the open turn");
+        if (await this.#runnerProvenExited()) throw new Error("runnerd exited while waiting for the stop of the open turn");
+      },
+      connectedMs: OPEN_TURN_STOP_CONNECTED_MS,
+      totalMs: OPEN_TURN_STOP_TOTAL_MS,
+      waitStep: maxDelayMs => this.#waitForStateChange(maxDelayMs),
+    });
+    const command = core.getCommand(stop.commandId);
+    if (!command || confirmedStopTurnId(command) !== turnId) throw new Error(`the runner did not confirm the stop of the open turn (${command?.status ?? "no command"})`);
+    this.#diagnostic(`ended provider turn ${turnId}, which the replaced runner left open`);
     this.#pumpEventsSafely();
+  }
+
+  /**
+   * Fork: a Runner that lost its provider under an open turn cannot pass an
+   * interrupt on and refuses it. Nothing is left to interrupt, so stop the
+   * turn; it ends as interrupted in this run's event stream. False when the
+   * Runner still has a provider, or refuses the stop too: the caller then
+   * gets the refusal itself.
+   */
+  async #interruptTurnWithoutProvider(turnId: string): Promise<boolean> {
+    if (this.#closed || this.#failure !== null || this.#turnId !== turnId) return false;
+    try {
+      if (this.#openTurnStop === null && !await this.#openTurnHasNoProvider(turnId)) return false;
+      await this.#stopOpenTurn(turnId, true);
+      return true;
+    } catch (error) {
+      if (!this.#closed) this.#diagnostic(`the open turn could not be stopped after its interrupt was refused: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   }
 
   /** Fork: true once a connected Runner committed nothing for `quietMs`; false when the watch ended before. */
@@ -10407,7 +10461,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (outcome === null || outcome.recorded || this.#settledStoppedTurns.has(stop.turnId)) return;
     this.#settledStoppedTurns.add(stop.turnId);
     this.#queue.push({ method: "turn/completed", params: {
-      threadId: this.#threadId, turnId: stop.turnId, turn: { id: stop.turnId, items: [], ...outcome.terminal },
+      threadId: this.#threadId, turnId: stop.turnId, turn: { id: stop.turnId, items: [],
+        ...(stop.interrupted ? { status: "interrupted", error: null } : outcome.terminal) },
     } });
   }
 
@@ -11816,6 +11871,34 @@ export function rejectedInitialCatalogCommand(error: unknown, identity: InitialC
   if (initial.catalogDigest !== receipt.catalogDigest
       || runAttachToolCatalogBytes(initial) - runAttachToolCatalogBytes(authorizedToolSet(required)) < receipt.requiredReduction) return null;
   return receipt.commandId;
+}
+
+/**
+ * Fork: waits for the Runner's answer to one command. A Runner that is cut off
+ * cannot answer, so only time with a connection counts against `connectedMs`;
+ * `totalMs` bounds the whole wait.
+ */
+export async function waitForAnswerWhileConnected(input: {
+  answered: () => boolean;
+  connected: () => boolean;
+  /** Throws when no answer can come any more. */
+  assertWaiting: () => Promise<void>;
+  connectedMs: number;
+  totalMs: number;
+  waitStep: (maxDelayMs: number) => Promise<void>;
+  now?: () => number;
+}): Promise<void> {
+  const now = input.now ?? Date.now;
+  const endsAt = now() + input.totalMs;
+  let connectedLeft = input.connectedMs;
+  while (!input.answered()) {
+    await input.assertWaiting();
+    const at = now();
+    if (connectedLeft <= 0 || at >= endsAt) throw new Error("the runner did not answer in time");
+    const connected = input.connected();
+    await input.waitStep(Math.min(1_000, endsAt - at, connected ? connectedLeft : Infinity));
+    if (connected && input.connected()) connectedLeft -= now() - at;
+  }
 }
 
 export async function waitForRunnerCommand(input: {

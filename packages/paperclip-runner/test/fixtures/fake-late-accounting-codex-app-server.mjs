@@ -1,19 +1,21 @@
-// Credential-free, deterministic provider that keeps reporting usage after its
-// first turn completed, so the Runner's completed-turn accounting never gets
+// Credential-free, deterministic provider that keeps reporting usage after one
+// turn completed, so the Runner's completed-turn accounting never gets
 // quiet. No network, model, tool execution, or user files are used.
 // "working" instead keeps its first turn open until a second process resumes
 // it, stays quiet for a while and then finishes it.
-// Usage: node fake-late-accounting-codex-app-server.mjs <stateFile> <result|no-result|working> [resultFile]
+// Usage: node fake-late-accounting-codex-app-server.mjs <stateFile> <result|no-result|working> [resultFile] [turn]
+// [turn] is the number of the turn this happens to; every other turn is ordinary.
 import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const LATE_USAGE_INTERVAL_MS = 5;
 const LATE_USAGE_DURATION_MS = 300;
 const RESUMED_TURN_QUIET_MS = 1_500;
-const [statePath, firstTurn, resultPath] = process.argv.slice(2);
-if (!statePath || !["result", "no-result", "working"].includes(firstTurn)) {
+const [statePath, mode, resultPath, turnNumber = "1"] = process.argv.slice(2);
+if (!statePath || !["result", "no-result", "working"].includes(mode)) {
   throw new Error("late_accounting_fixture_invalid_arguments");
 }
+const LATE_TURN = `late-turn-${turnNumber}`;
 let state;
 try {
   state = JSON.parse(readFileSync(statePath, "utf8"));
@@ -46,7 +48,7 @@ function complete(turnId) {
   state.turns[turnId] = "completed";
   save();
   send({ method: "turn/completed", params: { threadId: state.threadId, turn: { id: turnId, status: "completed" } } });
-  if (turnId !== "late-turn-1" || firstTurn === "working") return;
+  if (turnId !== LATE_TURN || mode === "working") return;
   const until = Date.now() + LATE_USAGE_DURATION_MS;
   let outputTokens = 10;
   const timer = setInterval(() => {
@@ -88,7 +90,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     if (method === "thread/resume") {
       state.resumed.push(params.threadId);
       save();
-      if (state.turns["late-turn-1"] === "inProgress") setTimeout(() => finish("late-turn-1"), RESUMED_TURN_QUIET_MS);
+      if (mode === "working" && state.turns[LATE_TURN] === "inProgress") setTimeout(() => finish(LATE_TURN), RESUMED_TURN_QUIET_MS);
     }
     send({ id, result: {
       model, modelProvider: "fixture-no-provider",
@@ -111,11 +113,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     save();
     send({ id, result: { turn: { id: turnId, status: "inProgress" } } });
     send({ method: "turn/started", params: { threadId: state.threadId, turn: { id: turnId, status: "inProgress" } } });
-    if (turnId === "late-turn-1" && firstTurn === "no-result") {
+    if (turnId === LATE_TURN && mode === "no-result") {
       complete(turnId);
       return;
     }
-    if (firstTurn !== "working") finish(turnId);
+    if (turnId !== LATE_TURN || mode !== "working") finish(turnId);
   } else {
     send({ id, error: { code: -32601, message: "late_accounting_fixture_unsupported_method" } });
   }
