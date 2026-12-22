@@ -401,6 +401,26 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
       expect(response.status, response.text).toBe(200);
       expect(response.body).not.toHaveProperty("error");
       await checkAssignment(title);
+      // With the owner's choice at "start" the same tool call starts the work at once, for the person of the calling run.
+      const choice = (primaryAgentHandover: "start" | "wait") => db.update(userCompanyPreferences).set({ primaryAgentHandover })
+        .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, personQ)));
+      await choice("start");
+      try {
+        const started = `Plugin task ${randomUUID()}`;
+        const again = await request(app).post("/api/plugins/tools/execute")
+          .set("Authorization", `Bearer ${token}`).set("X-Paperclip-Run-Id", runId)
+          .send({ tool: "test.handover:assign", parameters: { title: started, assigneeAgentId: mainAgentM },
+            runContext: { companyId, agentId: ordinaryAgentH, runId } });
+        expect(again.status, again.text).toBe(200);
+        const [task] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, started)));
+        expect(task).toMatchObject({ status: "todo", assigneeAgentId: mainAgentM, responsibleUserId: personP,
+          handedOverByAgentId: ordinaryAgentH, handedOverByUserId: personP });
+        await expect.poll(async () => (await wakesFor(task!.id)).length, { timeout: 10_000 }).toBe(1);
+        const [wake] = await wakesFor(task!.id);
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.runId!)))[0]?.responsibleUserId).toBe(personP);
+      } finally {
+        await choice("wait");
+      }
     } finally {
       await workerManager.stopWorker(pluginId);
       services.dispose();
