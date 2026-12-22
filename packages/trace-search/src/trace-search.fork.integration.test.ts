@@ -442,6 +442,17 @@ describe("registered values check", () => {
     }
     expect([...seen].sort()).toEqual(["null", "registered_secret_value", "registered_secret_value_edge", "registered_secret_value_inside"]);
   }, 120_000);
+
+  it("never answers for one export from what it learned of another, even when they share a key object", () => {
+    const companyId = "11111111-1111-4111-8111-111111111111", runId = "22222222-2222-4222-8222-222222222222";
+    const oneTimeKeyHex = "ab".repeat(32), passage = { company_id: companyId, run_id: runId };
+    const read = (value: string) => parseRegisteredExport(
+      buildRegisteredExport({ companyId, runIds: [runId], forms: [value], oneTimeKeyHex }), oneTimeKeyHex, { companyId });
+    const first = read("ordinary-made-up-value"), second = { ...read("zebra-lantern-quartz"), formKey: first.formKey };
+    const fields = ["the note quotes zebra-lantern-quartz in full"];
+    expect(registeredValueRefusal(first, passage, fields)).toBeNull();
+    expect(registeredValueRefusal(second, passage, fields)).toBe("registered_secret_value");
+  });
 });
 
 /** The base registered-values check, kept here as the identity reference for the faster implementation. */

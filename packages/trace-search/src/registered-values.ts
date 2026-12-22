@@ -184,7 +184,7 @@ function keyedHash(formKey: Buffer): (s: string) => string {
 type Window = { lens?: number[]; end: boolean; any: boolean };
 const NO_MATCH: Window = { end: false, any: false };
 const WINDOWS_MAX = 1_000_000;
-const checkers = new WeakMap<Buffer, { hash: (s: string) => string; windows: Map<string, Window> }>();
+const checkers = new WeakMap<RegisteredExport, { hash: (s: string) => string; windows: Map<string, Window> }>();
 
 /**
  * Why a passage may not be stored, by name only (never the text or a digest), or null. Company-wide: a value
@@ -201,8 +201,8 @@ export function registeredValueRefusal(reg: RegisteredExport, passage: { company
   if (passage.company_id !== reg.companyId) return "registered_forms_company_mismatch";
   if (!reg.runs.has(passage.run_id)) return "registered_forms_missing_run";
   if (!reg.forms.size) return null;
-  let checker = checkers.get(reg.formKey);
-  if (!checker) checkers.set(reg.formKey, checker = { hash: keyedHash(reg.formKey), windows: new Map() });
+  let checker = checkers.get(reg);
+  if (!checker) checkers.set(reg, checker = { hash: keyedHash(reg.formKey), windows: new Map() });
   const { hash: h, windows: memo } = checker;
   const ends = reg.suffixes.get(MIN);  // the last 8 characters of every form longer than 8
   const window = (s: string): Window => {
