@@ -69,10 +69,17 @@ async function withBase(db: Pick<Db, "select">, ref: WorkspaceSnapshotRef): Prom
   const same = { companyId: ref.companyId, workspaceId: ref.workspaceId };
   const [row] = await db.select({ baseSnapshotId: executionWorkspaceSnapshots.baseSnapshotId }).from(executionWorkspaceSnapshots).where(scope({ ...same, snapshotId: ref.id }));
   const [base] = row?.baseSnapshotId ? await db.select().from(executionWorkspaceSnapshots).where(scope({ ...same, snapshotId: row.baseSnapshotId })) : [];
-  return usableBase(base) ? { ...ref, base: reference(base) } : ref;
+  if (!usableBase(base)) return ref;
+  // A missing or incomplete base must not prevent opening the delta's own files.
+  // A full restore will refuse it by name before writing anything.
+  try { return { ...ref, base: reference(base) }; }
+  catch (error) {
+    if (error instanceof Error && /^remote_workspace_snapshot_(not_uploaded|reference_invalid)$/.test(error.message)) return ref;
+    throw error;
+  }
 }
 const usableBase = (row: SnapshotRow | undefined): row is SnapshotRow => row !== undefined && ["committed", "superseded"].includes(row.status)
-  && !row.baseSnapshotId && row.format !== DELTA_WORKSPACE_ARCHIVE_FORMAT;
+  && !row.baseSnapshotId && (row.format === WORKSPACE_ARCHIVE_FORMAT || row.format === COMPRESSED_WORKSPACE_ARCHIVE_FORMAT);
 function validateReference(ref: WorkspaceSnapshotRef) {
   if (ref.schema !== SCHEMA || !Number.isSafeInteger(ref.generation) || ref.generation < 1
     || !ref.objectKey.startsWith(`${ref.companyId}/workspace-snapshots/${ref.workspaceId}/${ref.id}/`)
@@ -894,7 +901,7 @@ async function readWorkspaceSnapshotList(storage: StorageService, ref: Workspace
   try {
     const read = async (start: number, length: number) => Buffer.concat(await collect(await ranges.read(start, length, signal), length));
     const length = (await read(0, WORKSPACE_ARCHIVE_HEAD_BYTES)).readUInt32BE(WORKSPACE_ARCHIVE_HEAD_BYTES - 4);
-    if (WORKSPACE_ARCHIVE_HEAD_BYTES + length > ranges.plaintextBytes) failure("range_invalid");
+    if (length > 64 * 1024 * 1024 || WORKSPACE_ARCHIVE_HEAD_BYTES + length > ranges.plaintextBytes) failure("range_invalid");
     const list = await read(WORKSPACE_ARCHIVE_HEAD_BYTES, length);
     if (createHash("sha256").update(list).digest("hex") !== ref.manifestDigest) failure("object_hash_mismatch");
     if (ref.format !== DELTA_WORKSPACE_ARCHIVE_FORMAT) return { list, fromBase: new Set() };
@@ -933,7 +940,11 @@ export async function unlessDamaged<T>(name: string, reference: WorkspaceSnapsho
   for (let attempt = 1; ; attempt++) {
     try { return await read(); } catch (error) {
       const missing = (error as { status?: unknown } | null)?.status === 404;
-      const damaged = error instanceof Error && /^remote_workspace_snapshot_(?!base_|delta_)[a-z_]+$/.test(error.message);
+      // A stalled download, cancellation or capacity limit is not evidence of damaged data.
+      const damaged = error instanceof Error && (
+        /^remote_workspace_snapshot_(?:object_size_mismatch|object_hash_mismatch|ciphertext_header_invalid|plaintext_hash_mismatch|range_invalid|range_truncated|key_invalid)$/.test(error.message)
+        || /^remote_workspace_archive_(?:manifest_mismatch|manifest_too_large|size_mismatch|truncated|invalid_header|invalid_entry|invalid_parent|invalid_file|invalid_type)$/.test(error.message)
+      );
       if (missing || damaged && attempt > 1) throw new Error(name, { cause: error });
       if (!damaged) throw error;
     }

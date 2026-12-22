@@ -15,7 +15,7 @@ import { HttpError, notFound, unprocessable } from "../errors.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { OpenSavedWorkspaceArchive, SavedWorkspaceArchive } from "./saved-workspace-archive.js";
-import { BASE_INVALID } from "./remote-workspace-snapshot-storage.js";
+import { BASE_INVALID, isUnresolvableDelta } from "./remote-workspace-snapshot-storage.js";
 import { readRemoteWorkspaceWriterHold } from "./remote-workspace-writer-hold.js";
 
 const execFileAsync = promisify(execFile);
@@ -503,6 +503,8 @@ export function createRemoteWorkspaceFiles(db: Db, options: RemoteWorkspaceFileO
           saved = await options.loadSavedWorkspace({ companyId: input.companyId, workspaceId: input.workspaceId, snapshotId: authority.snapshotId,
             ...(input.signal ? { signal: input.signal } : {}) });
         } catch (error) {
+          // Changed needs the entire saved tree, even when the list and some individual files still open.
+          if (isUnresolvableDelta(error)) throw fileFailure("workspace_unavailable");
           if (error instanceof HttpError && error.status === 422) throw fileFailure("changed_unavailable");
           throw error;
         }

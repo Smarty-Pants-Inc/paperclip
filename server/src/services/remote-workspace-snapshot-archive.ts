@@ -1046,6 +1046,15 @@ export async function workspaceArchive(input: {
         if (!notes || !Array.isArray(notes.git) || notes.base !== null && (typeof notes.base?.snapshotId !== "string" || !/^[a-f0-9]{64}$/.test(notes.base.manifestDigest))
           || notes.git.some(repo => typeof repo?.path !== "string" || repo.path !== "" && !safeRelative(repo.path)
             || !Number.isSafeInteger(repo.count) || !/^[a-f0-9]{64}$/.test(repo.digest))) fail("invalid_notes");
+        // The inventory must cover exactly the repositories in this tree. Otherwise removing the
+        // inventory along with an unreachable object would silently disable its check in the box.
+        const repositories = new Set<string>();
+        for (const [name, kind] of kinds) if (name === ".git" || name.endsWith("/.git")) {
+          if (kind !== "directory") fail("invalid_notes");
+          repositories.add(name === ".git" ? "" : name.slice(0, -5));
+        }
+        for (const repo of notes.git) if (repo.count < 0 || !repositories.delete(repo.path)) fail("invalid_notes");
+        if (repositories.size) fail("invalid_notes");
         archiveSize += 4 + notesBytes.length;
       }
       const bodies = new Map<Entry, Stored | null>();
@@ -1096,10 +1105,13 @@ export async function workspaceArchive(input: {
       // Hands over one file's own bytes (or, to `tap`, its bytes as they are stored), and fails unless they are exactly the listed ones.
       const readBody = async (entry: Entry, consume?: (part: Buffer) => Promise<void>, tap?: (part: Buffer) => Promise<void>) => {
         const body = bodies.get(entry) ?? fail("base_not_applied"), digest = crypto.createHash("sha256");
+        let expanded = 0;
         try {
-          for await (const part of body.deflated ? inflated(entry, body, tap) : storedBytes(body, tap)) { await consume?.(part); digest.update(part); }
+          for await (const part of body.deflated ? inflated(entry, body, tap) : storedBytes(body, tap)) {
+            await consume?.(part); digest.update(part); expanded += part.length;
+          }
         } catch (error) { inflateFailed(error as { code?: unknown }); }
-        if (digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
+        if (digest.digest("hex") !== entry.sha256 || (delta || input.kind === "rebuild") && expanded !== entry.size) fail("file_hash_mismatch");
       };
       return { archive, compressed, delta, manifest, manifestBytes: bytes, table, notes, files, bodies, bodySize, archiveSize, readBody };
     } catch (error) { await archive.close(); throw error; }
@@ -1138,6 +1150,9 @@ export async function workspaceArchive(input: {
         const body = from!.bodies.get(entry)!; size += body.size;
         table.writeUInt8(body.deflated ? 1 : 0, totalBytes + rowBytes * index); table.writeUIntBE(body.size, totalBytes + rowBytes * index + 1, 6);
       }
+      // Every stored body comes from one input, at most once. Files reserves at most their combined
+      // size for this output. Do not let re-encoding noncanonical notes break that bound.
+      if (base && size > base.archiveSize + delta.archiveSize) throw new Error("remote_workspace_snapshot_delta_invalid");
       if (input.outputPath && !await roomFor(path.dirname(input.outputPath), size, 0.05)) fail("no_room_to_expand");
       if (input.outputPath) output = await fs.open(input.outputPath, "wx", 0o600);
       const digest = crypto.createHash("sha256"), held: Buffer[] = []; let heldBytes = 0, written = 0;

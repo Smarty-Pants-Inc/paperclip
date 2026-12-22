@@ -553,7 +553,10 @@ which isn't deleted still names. The base keeps its first deadline.
   and one digest of all names.
 - **Files** reads one file from the save or the base, and only one that the chosen
   save's own list names. If the base is lost, the save's own files can still be
-  opened.
+  opened. The Changed view needs the complete folder. It reports
+  `workspace_unavailable` if either part cannot be verified. Its scratch limit
+  counts the larger of rebuilding the archive and extracting it, not both at
+  once. The stored sizes include the notes, even for a very small folder.
 
 `remote_workspace_snapshot_base_invalid` says that the base is missing, damaged, or
 its key doesn't open. `remote_workspace_snapshot_delta_invalid` says that the save
