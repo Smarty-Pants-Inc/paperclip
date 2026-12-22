@@ -1533,6 +1533,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
     const diagnostics = nativeSessionDiagnostics(entry.session);
     const close = () => entry.session.close({ reason });
     const closeSession = () => diagnostics ? diagnostics.observeClose(origin, reason, close) : close();
+    // Fork: only this close may speak for the session. A transport given up while the session opened leaves its own timings here.
+    diagnostics?.takeCloseTimings();
     try {
       await measure("warm_session_close", async () =>
         options?.time ? options.time("warm_predecessor_close", async () => closeSession()) : closeSession());
@@ -1712,12 +1714,13 @@ function rememberProvenWarmOwnerClose(entry: WarmNativeSession): void {
 async function recordClosedWarmOwnersAsked(db: Db, owners: readonly { companyId: string; runId: string }[]): Promise<void> {
   if (provenWarmOwnerCloses.size === 0) return;
   for (const { companyId, runId } of owners) {
-    const [run] = await db.select({ normalizedSessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
+    const [run] = await db.select({ normalizedSessionId: heartbeatRuns.nativeSessionId, startedAt: heartbeatRuns.startedAt }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
     if (!run?.normalizedSessionId) continue;
     const key = provenWarmOwnerCloseKey({ companyId, normalizedSessionId: run.normalizedSessionId });
     const closed = provenWarmOwnerCloses.get(key);
-    if (!closed || closed.scope !== databaseWorkScopeKey(db)
+    // A close from before the named run started is an earlier session's.
+    if (!closed || closed.scope !== databaseWorkScopeKey(db) || !run.startedAt || closed.at < run.startedAt
       || Array.from(warmNativeSessions.values(), provenWarmOwnerCloseKey).includes(key)) continue;
     await recordWarmSessionOwnerClosed(db, { companyId, runId, controllerBootId: currentControllerBootId(), at: closed.at });
   }
@@ -18238,6 +18241,9 @@ async function executePaperclipNativeSessionAttempt(
                 if (existing && existing.ownerToken !== warmSessionOwnerToken) {
                   throw new Error("native_session_supervisor_busy");
                 }
+                // Fork: this conversation holds a session again, which can also leave without a warm close (onSession(null)).
+                provenWarmOwnerCloses.delete(provenWarmOwnerCloseKey({ companyId: input.execution.binding.companyId,
+                  normalizedSessionId: nativeSessionKey(input.execution) }));
                 const nextWarmAttachState = runnerdBackend?.warmAttachState;
                 if (nextWarmAttachState) {
                   nextWarmAttachState.claim();
