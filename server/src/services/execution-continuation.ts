@@ -9,6 +9,7 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
+  nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
@@ -476,7 +477,8 @@ export async function buildExecutionContinuation(input: {
   const previousRun = input.previousContextRunId
     ? (
         await db
-          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId, profile: heartbeatRuns.runnerProfileJson, createdAt: heartbeatRuns.createdAt })
+          .select({ context: heartbeatRuns.contextSnapshot, nativeSessionId: heartbeatRuns.nativeSessionId,
+            profile: heartbeatRuns.runnerProfileJson, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt })
           .from(heartbeatRuns)
           .where(
             and(
@@ -702,27 +704,47 @@ export async function buildExecutionContinuation(input: {
       && prior.deleted === message.deleted && prior.authorId === message.authorId
       && (prior.createdByRunId ?? null) === message.createdByRunId && JSON.stringify(prior.sourceTrust) === JSON.stringify(message.sourceTrust));
   };
+  const turnCommittedAndSucceeded = async (runId: string | null | undefined): Promise<boolean> => {
+    if (!runId) return false;
+    const [row] = await db.select({ status: heartbeatRuns.status, phase: nativeRunFinalizations.phase })
+      .from(heartbeatRuns)
+      .leftJoin(nativeRunFinalizations, and(
+        eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+      ))
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
+    return row?.status === "succeeded" && row.phase === "committed";
+  };
+  const previousRunCommittedAndSucceeded = await turnCommittedAndSucceeded(input.previousContextRunId);
+  const readRunCommittedAndSucceeded = readRun ? await turnCommittedAndSucceeded(readRun.id) : false;
   const resumeDelta =
     deliveredMessages && input.previousContextRunId
       ? {
           baseRunId: input.previousContextRunId,
-          messages: messages.filter(
-            (message) =>
-              originCommentIds.includes(message.id) ||
-              // A saved snapshot without provider evidence is not authority
-              // to hide a body from a selected native generation, either.
-              !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
-                (prior) =>
-                  prior.id === message.id &&
-                  prior.updatedAt === message.updatedAt &&
-                  sameStoredBody(priorEnvelope, prior, message) &&
-                  prior.deleted === message.deleted &&
-                  prior.authorId === message.authorId &&
-                  (prior.createdByRunId ?? null) === message.createdByRunId &&
-                  JSON.stringify(prior.sourceTrust) ===
-                    JSON.stringify(message.sourceTrust),
-              ))),
-          ),
+          messages: messages.filter((message) => {
+            // A wake comment may be left out only when the run that received it
+            // whole committed a successful turn. A failed, stopped or
+            // interrupted receiving turn still owes its comment.
+            if (originCommentIds.includes(message.id)) {
+              return !(
+                (readRunCommittedAndSucceeded && acceptedSnapshotRevision(message)) ||
+                (previousRunCommittedAndSucceeded && legacyReadRevision(message))
+              );
+            }
+            // A saved snapshot without provider evidence is not authority
+            // to hide a body from a selected native generation, either.
+            return !(omittedRevision(message) || legacyReadRevision(message) || acceptedSnapshotRevision(message) || (!input.nativeSessionId && deliveredMessages.some(
+              (prior) =>
+                prior.id === message.id &&
+                prior.updatedAt === message.updatedAt &&
+                sameStoredBody(priorEnvelope, prior, message) &&
+                prior.deleted === message.deleted &&
+                prior.authorId === message.authorId &&
+                (prior.createdByRunId ?? null) === message.createdByRunId &&
+                JSON.stringify(prior.sourceTrust) ===
+                  JSON.stringify(message.sourceTrust),
+            )));
+          }),
         }
       : undefined;
   const latestRequest = messages.findLast(
