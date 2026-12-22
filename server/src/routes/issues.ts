@@ -486,6 +486,7 @@ import { stalledReviewDecisionService } from "../services/stalled-review-decisio
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
+import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
 import { privateRequestActor } from "./private-request-actor.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -17655,7 +17656,9 @@ export function issueRoutes(
           ? existing.assigneeUserId
           : (updateFields.assigneeUserId as string | null);
       let expectedPersonalProjectResponsibleUserId: string | undefined;
-      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
+      // Fork: a personal conversation is private and stays unfiled, as when it was made.
+      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined
+        && !isPersonalDashboardConversation(existing.originKind ?? null)) {
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: existing.assigneeAgentId,
           previousAssigneeUserId: existing.assigneeUserId,

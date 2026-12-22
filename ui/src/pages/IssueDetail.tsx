@@ -7864,8 +7864,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const goToInboxShortcutTimeoutRef = useRef<number | null>(null);
   const canQuickArchiveFromInbox = !issue?.hiddenAt;
 
+  // Fork: a task held until the identity answer does not take this page's own keys (y archives it; g c and
+  // g f open its message box and files): its composer is not on screen, so a typed word would act on the task.
+  // The app-wide shortcuts are the layout's and stay on, as on every page.
   useEffect(() => {
-    if (!issue?.id || !canQuickArchiveFromInbox) return;
+    if (!issue?.id || !canQuickArchiveFromInbox || holdSavedPaint) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       const action = resolveInboxQuickArchiveKeyAction({
         armed: canQuickArchiveFromInbox,
@@ -7890,9 +7893,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [archiveFromInbox, canQuickArchiveFromInbox, issue?.id]);
+  }, [archiveFromInbox, canQuickArchiveFromInbox, holdSavedPaint, issue?.id]);
 
   useEffect(() => {
+    if (holdSavedPaint) return;
     const clearArmTimeout = () => {
       if (goToInboxShortcutTimeoutRef.current !== null) {
         window.clearTimeout(goToInboxShortcutTimeoutRef.current);
@@ -7981,6 +7985,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     };
   }, [
     fileViewerEnabled,
+    holdSavedPaint,
     navigate,
     sourceBreadcrumb.href,
   ]);
