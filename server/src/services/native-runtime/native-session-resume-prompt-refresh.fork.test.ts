@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeExecutionWithCheckpoint, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
-import { matchesRemoteWarmExecution } from "./native-session-executor.js";
+import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 // Fork-only (pi_rpc): a kept Pi conversation across a release that changes only the runtime-context prompt (its template revision).
@@ -152,6 +152,15 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     }
     const other = execution(currentRunId, sealed(parts));
     other.provider = { kind: "pi_rpc", model: "fixture/other-model" };
+    const pack = (from: typeof prior, authorized: boolean) => piPackPredecessorMatches(
+      from, other, previousRunId, true, undefined, false, true, { allowPiSkillVersionChange: authorized });
+    expect(pack(prior, false)).toBe(false);
+    const sameReleaseEdit = execution(previousRunId, sealed({ ...prior.runtimeContext,
+      prompt: { ...prior.runtimeContext.prompt, revision: current.prompt.revision } }));
+    expect(pack(sameReleaseEdit, true)).toBe(false);
+    // The same prompt with unchanged text already permits a version update.
+    expect(pack(execution(previousRunId, sealed({ ...prior.runtimeContext, prompt: current.prompt })), false)).toBe(true);
+    expect.soft(pack(prior, true)).toBe(true);
     expect(select(prior, other, allow).checkpoint?.sessionId).toBe(thread);
     expect(matchesRemoteWarmExecution(prior, other, warm)).toBe(true);
     const sameRun = execution(previousRunId, sealed(parts));

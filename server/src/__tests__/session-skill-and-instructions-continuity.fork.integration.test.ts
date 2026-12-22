@@ -312,11 +312,11 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     "keeps the Pi thread through real release selection: %s", async change => {
       const f = await seed();
       const { companyId, issueId, agentId } = f;
-      const service = agentService(db);
-      await db.update(agents).set({ status: "running" }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      const agentScope = and(eq(agents.companyId, companyId), eq(agents.id, agentId));
+      await db.update(agents).set({ status: "running" }).where(agentScope);
       const configure = async (model: string, piRpcThinkingLevel: string) => {
-        const current = await service.getById(agentId);
-        await service.update(agentId, { adapterConfig: { ...current!.adapterConfig, model, piRpcThinkingLevel } });
+        const [current] = await db.select().from(agents).where(agentScope);
+        await agentService(db).update(current!.id, { adapterConfig: { ...current!.adapterConfig, model, piRpcThinkingLevel } });
       };
       const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
       const scope = (id: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id));
@@ -363,7 +363,10 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       expect(current.provider).toMatchObject({ kind: "pi_rpc", model, piRpcThinkingLevel: level });
       expect(current.runtimeContext.prompt.revision).toBe("paperclip-execution.v9");
       expect(current.runtimeContext.mcp.assignmentSetId).toBe(LIVE_APP_CONTRACT);
-      if (change.includes("instructions")) expect(next.selected.allowPiInstructionChange).toBe(true);
+      if (change.includes("instructions")) {
+        expect(next.selected.allowPiInstructionChange).toBe(true);
+        expect(current.runtimeContext.instructions.bundle.digest).not.toBe(saved.runtimeContext.instructions.bundle.digest);
+      }
       expect.soft(current.session.normalizedSessionId).toBe(sessionId);
       expect((await read(next.runId)).runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerSessionId: "prior-thread" });
     });
@@ -986,6 +989,13 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(warm(noticeEdit, undefined, true)).toBe(false);
     const all = nativePair({ connection: legacy, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v2", instructions: "two" });
     expect(warm(all, omissions, true)).toBe(true);
+    // An authorized notice move is not permission to combine a connection-text
+    // change with both a prompt release and a model change.
+    const moved = nativePair({ connection: legacy, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "one" });
+    savedOnPreviousRelease(moved);
+    moved.current.provider = { kind: "pi_rpc", model: "fixture/new" } as typeof moved.current.provider;
+    expect(resumes(moved, { allowPiConnectionNotice: omissions })).toBeNull();
+    expect(warm(moved, omissions, true)).toBe(false);
     // Another change with the edit still refuses, authority or not.
     const otherText = { text: "## Connection instructions\n\nUse something else.", digest: createHash("sha256").update("x").digest("hex") };
     const differs = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: otherText, skill: "v1", instructions: "two" });

@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { agentTaskSessions, completionContracts, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
-import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+import type { NativeExecutionInputV1, NativeRuntimeContextSnapshot } from "@paperclipai/paperclip-runner";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { nativeProviderPackAdmissionPending, recordNativeProviderPackAdmission, rememberAdmittedNativeProviderPack } from "./native-provider-pack-admission.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
@@ -180,7 +180,7 @@ describeEmbeddedPostgres("cold resume of a kept Pi conversation onto a declared 
       [{ digest: x.digest, piRuntimeSha256: x.payload.pi_rpc!.runtime.sha256 }]);
     const execution = (id: string, model: string, context: typeof savedContext) => {
       const value = buildNativeExecutionInput({ companyId, agentId, runId: id, normalizedSessionId: native.normalizedSessionId,
-        provider: "pi_rpc", model, runtimeContext: context,
+        provider: "pi_rpc", model, runtimeContext: context as NativeRuntimeContextSnapshot,
         issue: { id: issueId, identifier: "PACK-1", title: "Continue", description: null, workMode: "standard" }, taskPrompt: "Continue",
         workspace: { id, cwd: root, repoUrl: null, repoRef: null, branchName: null },
         completionContract: { id: randomUUID(), sha256: sha("test"), schemaVersion: "paperclip.run-result.v1",
@@ -201,7 +201,7 @@ describeEmbeddedPostgres("cold resume of a kept Pi conversation onto a declared 
       binding: { ...binding, providerDigest: nativeSha256(current.provider) }, retainProviderPack: true, current: () => y,
       coldPi: { runId: nextId, sourceRunId: runId, receipt, candidate: y },
       matchesSavedProviderDigest: hash => hash === nativeSha256(old.provider) &&
-        piPackPredecessorMatches(old, current, writer, true, undefined, false, false, digest),
+        piPackPredecessorMatches(old, current, writer, true, undefined, false, false, { piLegacyMcpDigest: digest }),
     });
     expect(() => select(randomUUID(), savedContext.mcp.digest)).toThrow(/authority/);
     expect(() => select(runId, "0".repeat(64))).toThrow(/authority/);

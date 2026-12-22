@@ -76,7 +76,7 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
           .not.toBe(nativeControllerMigrationDescriptor(next, remoteV20).configDigest);
         if (old.provider.model !== next.provider.model) {
           // A changed model must also prove the retained pack's exact predecessor.
-          expect.soft(piPackPredecessorMatches(old, next, savedId, refresh, undefined, false, false, prior.mcp.digest)).toBe(true);
+          expect.soft(piPackPredecessorMatches(old, next, savedId, refresh, undefined, false, false, { piLegacyMcpDigest: prior.mcp.digest })).toBe(true);
           expect(piPackPredecessorMatches(old, next, savedId, refresh)).toBe(false);
         }
       }
@@ -165,7 +165,9 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       expect(frames[2].params.threadId).toBe(thread.id);
       if (change !== "declarations") {
         expect(second.evidence().runnerPid).not.toBe(first.evidence().runnerPid);
-        expect(frames[3].params).toMatchObject({ model, effort: level });
+        // Runner names the model on thread/resume, then the level on turn/start.
+        expect(frames[2].params.model).toBe(model);
+        expect(frames[3].params).toMatchObject({ threadId: thread.id, effort: level });
       }
       const names = (i: number) => frames[i].params.dynamicTools.map((t: { name: string }) => t.name);
       expect(names(0)).toContain("resolve_review");
