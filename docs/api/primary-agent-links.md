@@ -251,6 +251,11 @@ other company comes only from the admin's make call.
   needs an admitted change, at most one extra personal stop, admin stop and
   end per half and one extra cutoff per switch can follow: about 123 rows
   per half plus 183 per company per hour. What messages record is not counted here.
+- Each of these allowances also ends for good at 4,096 recorded changes: the
+  person's on a half, the admin's on a half, and each switch in a company. Then a
+  change that restores contact, or a re-issue, gets `409 link_limit`. Stops,
+  recorded ends and switches cutting contact still work. No row is deleted to
+  make room, so a half keeps at most about 8,200 rows.
 - Audit inserts are limited to 8 KiB of UTF-8 (`422 link_audit_too_large`).
   For an admin stop or company Off, a user id over 1,024 bytes or shaped
   like an activity reference is stored by reference to the same transaction's
