@@ -14,6 +14,9 @@ import { startServer, terminal, until, type Server } from "./helpers/real-server
 
 const block = { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the legal review of the report." } };
 
+// An open task with the same title would be answered instead of a new one.
+let taskNumber = 0;
+
 type Change = (issueId: string, server: Server) => Promise<unknown>;
 
 /** One task and its first run; `change` is what people do to the task while that run still works. */
@@ -22,7 +25,7 @@ async function changeDuringRun(server: Server, change: Change) {
   const gate = path.join(providerDir, "GATE");
   writeFileSync(gate, "");
   const logBefore = providerLog().length;
-  const issueId = (await avery("create task", "POST", `/api/companies/${companyId}/issues`, { title: "Check the March report",
+  const issueId = (await avery("create task", "POST", `/api/companies/${companyId}/issues`, { title: `Check the March report ${++taskNumber}`,
     description: "Read the made-up March report.", assigneeAgentId: agents.perTurn, status: "todo" })).id as string;
   const runs = () => avery<Array<{ runId: string; status: string }>>("list task runs", "GET", `/api/issues/${issueId}/runs`);
   const issue = () => avery("read task", "GET", `/api/issues/${issueId}`);
@@ -89,6 +92,41 @@ describe("a person's block during a run stays when the run ends, on the real ser
       expect(rows.filter(row => row.action === "issue.blocked_by_person")).toHaveLength(1);
     }
   }, 120_000);
+
+  realProcessIt("keeps the block when two people's changes overlap: block and block, and unblock and block", async () => {
+    // Hold the task's row, so that both requests read the task first and then wait for the row, in the order they were sent.
+    const overlap = async (issueId: string, db: Server["db"], ...sends: Array<() => Promise<unknown>>) => {
+      const sent: Array<Promise<unknown>> = [];
+      await db.transaction(async tx => {
+        await tx.execute(sql`select id from issues where id = ${issueId} for update`);
+        for (const send of sends) {
+          sent.push(send());
+          await until("the request to wait for the task's row", async () => {
+            const [waiting] = await db.execute<{ n: number }>(sql`select count(*)::int as n from pg_stat_activity
+              where datname = current_database() and wait_event in ('transactionid', 'tuple') and query like 'select "id", "company_id",%'`);
+            return waiting!.n >= sent.length;
+          }, 30_000, 20);
+        }
+      });
+      await Promise.all(sent);
+    };
+    const patch = (person: "avery" | "blake", issueId: string, body: unknown) => () =>
+      server![person]("change task", "PATCH", `/api/issues/${issueId}`, body);
+    const twoBlocks = await changeDuringRun(server!, (issueId, { db }) =>
+      overlap(issueId, db, patch("avery", issueId, block), patch("blake", issueId, block)));
+    const first = await twoBlocks.settled(1);
+    process.stdout.write(`OBS ${JSON.stringify({ overlap: "block and block", decisions: first, status: (await twoBlocks.issue()).status })}\n`);
+    const unblockAndBlock = await changeDuringRun(server!, async (issueId, { avery, db }) => {
+      await avery("block task", "PATCH", `/api/issues/${issueId}`, block);
+      await overlap(issueId, db, patch("blake", issueId, { status: "in_review" }), patch("avery", issueId, block));
+    });
+    const second = await unblockAndBlock.settled(1);
+    process.stdout.write(`OBS ${JSON.stringify({ overlap: "unblock and block", decisions: second, status: (await unblockAndBlock.issue()).status })}\n`);
+    for (const [task, decisions] of [[twoBlocks, first], [unblockAndBlock, second]] as const) {
+      expect(decisions).toEqual(["person_block_preserved>blocked"]);
+      expect(await task.issue()).toMatchObject(block);
+    }
+  }, 900_000);
 
   realProcessIt("control: a task nobody blocks, and one whose block a person takes back, still finish", async () => {
     const plain = await changeDuringRun(server!, async () => {});
