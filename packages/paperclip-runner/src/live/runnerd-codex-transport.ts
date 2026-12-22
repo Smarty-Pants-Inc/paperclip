@@ -161,9 +161,15 @@ const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 /** Fork: how long a replaced Runner without a provider process may stay quiet before its open turn is ended. */
 const REPLACED_RUNNER_TURN_QUIET_MS = 30_000;
-/** Fork: how long a connected Runner may take to answer the stop of such a turn, and the bound with every disconnection. */
-const OPEN_TURN_STOP_CONNECTED_MS = 30_000;
-const OPEN_TURN_STOP_TOTAL_MS = 600_000;
+/** Fork: the bounds of the waits that end such a turn. */
+const OPEN_TURN_BOUNDS = {
+  /** How long a connected Runner may take to answer the stop. */
+  stopConnectedMs: 30_000,
+  /** The same with every disconnection. */
+  stopTotalMs: 600_000,
+  /** How long the end waits for an answer the server still works on. An image alone may take three minutes. */
+  answerMs: 240_000,
+};
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
 // Bounds the one in-place restart after a runner settles an earlier attempt's suspend.
 const CARRIED_SUSPEND_RESTART_GRACE_MS = 30_000;
@@ -2197,6 +2203,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   snapshotTurnStartStallMs?: number;
   /** Fork: quiet time before a turn a replaced Runner left open is ended; defaults to 30 seconds. */
   replacedRunnerTurnQuietMs?: number;
+  /** Fork: other bounds for ending such a turn, for tests. */
+  openTurnBounds?: Partial<typeof OPEN_TURN_BOUNDS>;
   /** Controller-owned opt-in operation timing. No exporter lives in Runner. */
   measureOperation?<T>(phase: string, work: () => Promise<T>, attributes?: Record<string, number | boolean>): Promise<T>;
   recordTimingReceipt?(receipt: unknown): void;
@@ -4824,7 +4832,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #turnId = "";
   readonly #settledStoppedTurns = new Set<string>();
   /** Fork: the stop sent for a turn a replaced Runner left open, until its end is delivered. */
-  #openTurnStop: { turnId: string; commandId: string; interrupted?: true } | null = null;
+  #openTurnStop: { turnId: string; commandId: string; interrupted?: true; answersUntil?: number } | null = null;
+  /** Fork: Paperclip calls this controller is working on. */
+  #semanticCallsInProgress = 0;
+  /** Fork: the Runner has no provider for the open turn, and takes no answer to a call before that turn is stopped. */
+  #answersWaitForStop = false;
   readonly #deliveredProviderTurnStarts = new Set<string>();
   #turnStartResponsePending = false;
   #turnStartResponseSettled: Promise<void> = Promise.resolve();
@@ -7633,8 +7645,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
       semanticInputMode: this.#retainsSourceInputs() || this.options.recoveryPurpose === "stop_cleanup" ? "retain_only" : "dispatch",
-      onSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : (call) => this.#dispatchSemanticToolInput(call),
-      recoverSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : call => this.#recoverSemanticToolInput(call),
+      onSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : (call) => this.#whileSemanticCallInProgress(() => this.#dispatchSemanticToolInput(call)), // Fork
+      recoverSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : call => this.#whileSemanticCallInProgress(() => this.#recoverSemanticToolInput(call)), // Fork
       onCommittedEvent: async (event) => {
         const source = this.#sourceAccountingIdentity();
         if (source && event.runId === source.runId) {
@@ -8206,8 +8218,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
       semanticInputMode: this.#retainsSourceInputs() || this.options.recoveryPurpose === "stop_cleanup" ? "retain_only" : "dispatch",
-      onSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : (call) => this.#dispatchSemanticToolInput(call),
-      recoverSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : call => this.#recoverSemanticToolInput(call),
+      onSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : (call) => this.#whileSemanticCallInProgress(() => this.#dispatchSemanticToolInput(call)), // Fork
+      recoverSemanticToolInput: this.options.recoveryPurpose === "stop_cleanup" ? undefined : call => this.#whileSemanticCallInProgress(() => this.#recoverSemanticToolInput(call)), // Fork
       onCommittedEvent: async (event) => {
         const source = this.#sourceAccountingIdentity();
         if (source && event.runId === source.runId) {
@@ -8927,6 +8939,23 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#recoverPendingSemanticInputsWhenReady();
 
     }
+
+  /**
+   * Fork: counts a Paperclip call while it is worked on, and keeps its answer
+   * until the Runner can take it. The answer is queued for the Runner before
+   * the pump runs again.
+   */
+  async #whileSemanticCallInProgress<T>(work: () => Promise<T>): Promise<T> {
+    this.#semanticCallsInProgress += 1;
+    try {
+      const outcome = await work();
+      while (this.#answersWaitForStop && !this.#closed && this.#failure === null) await this.#waitForStateChange(1_000);
+      return outcome;
+    } finally {
+      this.#semanticCallsInProgress -= 1;
+      this.#wakePump();
+    }
+  }
 
   async #recoverSemanticToolInput(call: Parameters<NonNullable<DurablePrpControlPlaneOptions["recoverSemanticToolInput"]>>[0]) {
     if (this.#retainsSourceInputs() || (this.#authorityRunId() !== undefined && call.correlation.runId !== this.#authorityRunId())) return null;
@@ -9903,11 +9932,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         if (this.#deferredTurnStartEvents.length > 0) return "held";
-        this.#deliverStoppedOpenTurnEnd(core); // Fork: after every event of that turn.
+        // Fork: after every event of that turn, and after the answers to its calls.
+        if (this.#openTurnEndWaitsForAnswer(core)) return "held";
+        this.#deliverStoppedOpenTurnEnd(core);
         this.#settleRestoredStoppedTurn(core, null);
         return "none";
       }
-      if (this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs)) return "held";
+      // Fork: a stopped open turn does not wait for a finish without a limit.
+      if (this.#heldAfterSourceSeqs.size > 0 && event.sourceSeq > Math.min(...this.#heldAfterSourceSeqs) && !this.#openTurnAnswerOverdue(core)) return "held";
       const fromDeferredQueue = deferredEvent !== undefined;
       if (!fromDeferredQueue && event.sourceSeq > this.#eventSourceSeq + 1) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, Math.min(event.sourceSeq - 1, core.recoveredSourceSeq));
@@ -10347,7 +10379,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   /** Fork: end this run's open turn when the Runner, `handle` or an adopted one, has no provider for it. */
   #watchOpenTurn(handle: RunnerProcessHandle | null): void {
-    void this.#endTurnLeftOpenByReplacedRunner(handle).catch(async error => {
+    this.#answersWaitForStop = true;
+    void this.#endTurnLeftOpenByReplacedRunner(handle).finally(() => {
+      // A further replacement watches the turn itself.
+      if (this.#handle === handle) this.#releaseAnswers();
+    }).catch(async error => {
       // Losing this Runner too starts its own recovery, which sends the pending stop again.
       if (this.#handle !== handle || await this.#runnerProvenExited()) return;
       this.#failTransport(new Error(`provider_transport_failed: a replaced runner left its turn open and it could not be ended: ${error instanceof Error ? error.message : String(error)}`));
@@ -10382,6 +10418,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       try {
         gone = await this.#openTurnHasNoProvider(turnId);
       } catch (error) {
+        if (watching() && withoutProvider === "") this.#releaseAnswers(); // A provider may wait for them.
         if (watching()) this.#diagnostic(`replaced runner did not report its open turn; asking again: ${error instanceof Error ? error.message : String(error)}`);
       }
       // An interrupt can have stopped the turn meanwhile.
@@ -10392,10 +10429,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           return;
         }
         withoutProvider = turnId;
+        this.#answersWaitForStop = true;
       }
       if (!await this.#runnerStaysQuiet(quietMs, watching)) return;
     }
     await this.#stopOpenTurn(this.#openTurnStop.turnId);
+  }
+
+  #releaseAnswers(): void {
+    this.#answersWaitForStop = false;
+    this.#notifyStateChangeWaiters();
   }
 
   /** Fork: whether the Runner names this turn as active and reports that no provider process holds it. */
@@ -10422,12 +10465,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         if (this.#closed) throw new Error("runnerd transport closed while waiting for the stop of the open turn");
         if (await this.#runnerProvenExited()) throw new Error("runnerd exited while waiting for the stop of the open turn");
       },
-      connectedMs: OPEN_TURN_STOP_CONNECTED_MS,
-      totalMs: OPEN_TURN_STOP_TOTAL_MS,
+      connectedMs: this.options.openTurnBounds?.stopConnectedMs ?? OPEN_TURN_BOUNDS.stopConnectedMs,
+      totalMs: this.options.openTurnBounds?.stopTotalMs ?? OPEN_TURN_BOUNDS.stopTotalMs,
       waitStep: maxDelayMs => this.#waitForStateChange(maxDelayMs),
     });
     const command = core.getCommand(stop.commandId);
     if (!command || confirmedStopTurnId(command) !== turnId) throw new Error(`the runner did not confirm the stop of the open turn (${command?.status ?? "no command"})`);
+    this.#releaseAnswers();
     this.#diagnostic(`ended provider turn ${turnId}, which the replaced runner left open`);
     this.#pumpEventsSafely();
   }
@@ -10466,6 +10510,30 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await this.#waitForStateChange(remaining);
     }
     return false;
+  }
+
+  /**
+   * Fork: a provider ends its turn after the answers to its calls. Without a
+   * provider the end written here waits for them: an answer after the end is
+   * lost to the run, and the Runner starts no turn while a call is open. A Stop
+   * waits for a finish or block only, as with a provider.
+   */
+  #openTurnEndWaitsForAnswer(core: DurablePrpControlPlane): boolean {
+    const stop = this.#openTurnStop;
+    if (stop === null || core.getCommand(stop.commandId)?.status !== "completed") return false;
+    const working = this.#heldAfterSourceSeqs.size > 0 || (stop.interrupted !== true && this.#semanticCallsInProgress > 0);
+    if (!working) return false;
+    if (!this.#openTurnAnswerOverdue(core)) return true;
+    this.#diagnostic(`the end of provider turn ${stop.turnId} waited too long for the answer to a Paperclip call`);
+    return false;
+  }
+
+  /** Fork: whether a turn stopped above waited its whole time for an answer the server still works on. */
+  #openTurnAnswerOverdue(core: DurablePrpControlPlane): boolean {
+    const stop = this.#openTurnStop;
+    if (stop === null || core.getCommand(stop.commandId)?.status !== "completed") return false;
+    stop.answersUntil ??= Date.now() + (this.options.openTurnBounds?.answerMs ?? OPEN_TURN_BOUNDS.answerMs);
+    return Date.now() >= stop.answersUntil;
   }
 
   /** Fork: puts the end of a turn stopped above behind that turn's last Runner event. */
@@ -11891,7 +11959,7 @@ export function rejectedInitialCatalogCommand(error: unknown, identity: InitialC
  * cannot answer, so only time with a connection counts against `connectedMs`;
  * `totalMs` bounds the whole wait.
  */
-export async function waitForAnswerWhileConnected(input: {
+async function waitForAnswerWhileConnected(input: {
   answered: () => boolean;
   connected: () => boolean;
   /** Throws when no answer can come any more. */
@@ -11899,18 +11967,16 @@ export async function waitForAnswerWhileConnected(input: {
   connectedMs: number;
   totalMs: number;
   waitStep: (maxDelayMs: number) => Promise<void>;
-  now?: () => number;
 }): Promise<void> {
-  const now = input.now ?? Date.now;
-  const endsAt = now() + input.totalMs;
+  const endsAt = Date.now() + input.totalMs;
   let connectedLeft = input.connectedMs;
   while (!input.answered()) {
     await input.assertWaiting();
-    const at = now();
+    const at = Date.now();
     if (connectedLeft <= 0 || at >= endsAt) throw new Error("the runner did not answer in time");
     const connected = input.connected();
     await input.waitStep(Math.min(1_000, endsAt - at, connected ? connectedLeft : Infinity));
-    if (connected && input.connected()) connectedLeft -= now() - at;
+    if (connected && input.connected()) connectedLeft -= Date.now() - at;
   }
 }
 

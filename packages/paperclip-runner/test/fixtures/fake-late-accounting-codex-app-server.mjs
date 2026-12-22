@@ -3,8 +3,10 @@
 // quiet. No network, model, tool execution, or user files are used.
 // "working" instead keeps its first turn open until a second process resumes
 // it, stays quiet for a while and then finishes it.
-// Usage: node fake-late-accounting-codex-app-server.mjs <stateFile> <result|no-result|working|held|race> [resultFile] [turn]
+// Usage: node fake-late-accounting-codex-app-server.mjs <stateFile> <result|no-result|working|held|race|open-finish|open-step> [resultFile] [turn]
 // "held" keeps the turn open as long as its process lives. No mode knows turn/interrupt.
+// "open-finish" and "open-step" end their turn without waiting for the answer to its last call:
+// paperclip_finish, or a tool "record_step".
 // "race" holds its turn too, and ends it normally at the moment it refuses the second interrupt.
 // [turn] is the number of the turn this happens to; every other turn is ordinary.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -15,7 +17,7 @@ const LATE_USAGE_INTERVAL_MS = 5;
 const LATE_USAGE_DURATION_MS = 300;
 const RESUMED_TURN_QUIET_MS = 1_500;
 const [statePath, mode, resultPath, turnNumber = "1"] = process.argv.slice(2);
-if (!statePath || !["result", "no-result", "working", "held", "race"].includes(mode)) {
+if (!statePath || !["result", "no-result", "working", "held", "race", "open-finish", "open-step"].includes(mode)) {
   throw new Error("late_accounting_fixture_invalid_arguments");
 }
 const LATE_TURN = `late-turn-${turnNumber}`;
@@ -47,11 +49,15 @@ const usage = (turnId, outputTokens) => ({
   },
 });
 
-function complete(turnId) {
+function say(turnId) {
   send({
     method: "item/completed",
     params: { threadId: state.threadId, turnId, item: { id: `message-${turnId}`, type: "agentMessage", text: `Answer of ${turnId}.` } },
   });
+}
+
+function complete(turnId, said = false) {
+  if (!said) say(turnId);
   state.turns[turnId] = "completed";
   save();
   const completed = { method: "turn/completed", params: { threadId: state.threadId, turn: { id: turnId, status: "completed" } } };
@@ -131,6 +137,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     send({ method: "turn/started", params: { threadId: state.threadId, turn: { id: turnId, status: "inProgress" } } });
     if (turnId === LATE_TURN && mode === "no-result") {
       complete(turnId);
+      return;
+    }
+    if (turnId === LATE_TURN && ["open-finish", "open-step"].includes(mode)) {
+      say(turnId);
+      if (mode === "open-finish") finish(turnId);
+      else send({ id: `step-${turnId}`, method: "item/tool/call", params: {
+        threadId: state.threadId, turnId, callId: `step-${turnId}`, tool: "record_step", arguments: { step: "one" } } });
+      pending.clear();
+      complete(turnId, true);
       return;
     }
     if (turnId !== LATE_TURN || !["working", "held"].includes(mode)) finish(turnId);
