@@ -67,6 +67,9 @@ export type ActiveRunFact = {
   companyId: string;
   issueId: string | null;
   recoveryActionId?: string | null;
+  // Fork: identifies a live blocker-cancellation wake run.
+  cancelledBlockerKind?: string | null;
+  stalledIssueId?: string | null;
   agentId: string;
   status: string;
   createdAt: Date;
@@ -83,6 +86,9 @@ export type ActiveWakeFact = {
   reason: string | null;
   idempotencyKey: string | null;
   runId: string | null;
+  // Fork: identifies a live blocker-cancellation wake request.
+  cancelledBlockerKind?: string | null;
+  stalledIssueId?: string | null;
   createdAt: Date;
 };
 
@@ -568,6 +574,9 @@ export async function loadSharedAttentionLivenessFacts(
           ${heartbeatRuns.companyId} as "companyId",
           ${activeRunIssueIdExpr} as "issueId",
           rec."recoveryActionId" as "recoveryActionId",
+          -- Fork: expose a live cancelled-blocker wake run without a second query.
+          ${heartbeatRuns.contextSnapshot} #>> '{blockerStall,recoveryAction,kind}' as "cancelledBlockerKind",
+          ${heartbeatRuns.contextSnapshot} #>> '{blockerStall,stalledIssueId}' as "stalledIssueId",
           ${heartbeatRuns.agentId} as "agentId",
           ${heartbeatRuns.status} as "status",
           ${heartbeatRuns.createdAt} as "createdAt"
@@ -589,6 +598,15 @@ export async function loadSharedAttentionLivenessFacts(
           ) as "issueId",
           wake_payload."issueId" as "payloadIssueId",
           wake_payload."recoveryActionId" as "recoveryActionId",
+          -- Fork: expose a live cancelled-blocker wake request without a second query.
+          coalesce(
+            ${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,blockerStall,recoveryAction,kind}',
+            ${agentWakeupRequests.payload} #>> '{recoveryAction,kind}'
+          ) as "cancelledBlockerKind",
+          coalesce(
+            ${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,blockerStall,stalledIssueId}',
+            ${agentWakeupRequests.payload} ->> 'stalledIssueId'
+          ) as "stalledIssueId",
           ${agentWakeupRequests.agentId} as "agentId",
           ${agentWakeupRequests.status} as "status",
           ${agentWakeupRequests.reason} as "reason",
