@@ -53,6 +53,13 @@ export class RunnerIngressConnectionError extends Error {
   }
 }
 
+// Fork: distinguish an initial sign-in failure from losing an established
+// connection. Keep the authority local to the process; never serialize it.
+const failedSignIns = new WeakMap<RunnerIngressConnectionError, DurablePrpControlPlane>();
+export function failedRunnerSignIn(error: unknown) {
+  return error instanceof RunnerIngressConnectionError ? failedSignIns.get(error) : undefined;
+}
+
 export class WsJsonWireConnection implements PrpWireConnection {
   #onJson: ((value: unknown) => void) | null = null;
   #onClose = new Set<(reason: TransportCloseReason) => void>();
@@ -627,6 +634,8 @@ export function connectRunnerPrpIngress(input: {
                   { cause: failure, signInProgress },
                 );
           if (!readySettled) {
+            // Fork: the caller still checks the closed journal and the Runner's exit.
+            failedSignIns.set(terminal, input.authority);
             readySettled = true;
             readyReject(terminal);
           }
