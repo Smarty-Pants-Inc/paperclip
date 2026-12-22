@@ -73,11 +73,14 @@ test("the five conversations opened for one person stay private and add no proje
     await send(admin, "PATCH", "instance/settings/experimental", { enableResponsibilities: true, enableAgentChat: true });
     const company = await send(admin, "POST", "companies", { name: "Personal conversations" });
     const scope = `companies/${company.id}`;
-    const agent = await send(admin, "POST", `${scope}/agents`, {
-      name: "Guide", role: "ceo", adapterType: "process",
+    const createAgent = (name: string) => send(admin, "POST", `${scope}/agents`, {
+      name, adapterType: "process",
       adapterConfig: { command: process.execPath, args: ["-e", ""], graceSec: 1 },
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
     });
+    // The first agent becomes its creator's own; the members work with the second.
+    await createAgent("Owner primary");
+    const agent = await createAgent("Guide");
     await send(admin, "POST", `${scope}/projects`, { name: "Operations", status: "in_progress" });
 
     const member = async (name: string) => {
@@ -90,7 +93,7 @@ test("the five conversations opened for one person stay private and add no proje
     const person = personContext.request;
     const teammate = (await member("Teammate")).request;
 
-    const responsibility = await send(person, "POST", `${scope}/responsibilities`, { title: "Runway stays comfortable" });
+    const responsibility = await send(person, "POST", `${scope}/responsibilities`, { title: "Runway stays comfortable", runByAgentId: agent.id });
     const task = await send(person, "POST", `${scope}/issues`, { title: "Send the weekly update", status: "backlog" });
 
     const read = async (request: APIRequestContext, id: string) => {
@@ -105,9 +108,9 @@ test("the five conversations opened for one person stay private and add no proje
 
     const open: [string, () => Promise<string>][] = [
       ["responsibility_dashboard", async () =>
-        (await send(person, "POST", `${scope}/responsibility-dashboard/conversation`, { mode: "create" })).conversation.issueId],
+        (await send(person, "POST", `${scope}/responsibility-dashboard/conversation`, { mode: "create", agentId: agent.id })).conversation.issueId],
       ["responsibility_bar", async () =>
-        (await send(person, "POST", `responsibilities/${responsibility.id}/bar-conversation`, {})).conversation.issueId],
+        (await send(person, "POST", `responsibilities/${responsibility.id}/bar-conversation`, { agentId: agent.id })).conversation.issueId],
       ["responsibility_status_update", async () => {
         await send(person, "POST", `responsibilities/${responsibility.id}/status-report/request`, {});
         // The answer does not name the conversation; the person's own task list does.
@@ -116,7 +119,7 @@ test("the five conversations opened for one person stay private and add no proje
         return (await list.json())[0]?.id;
       }],
       ["automation_conversation", async () =>
-        (await send(person, "POST", `issues/${task.id}/automation-conversation`, {})).conversation.issueId],
+        (await send(person, "POST", `issues/${task.id}/automation-conversation`, { agentId: agent.id })).conversation.issueId],
       ["onboarding_chat", async () => (await send(person, "POST", `${scope}/chats/${agent.id}/onboarding`, {})).id],
     ];
     for (const [kind, start] of open) {
