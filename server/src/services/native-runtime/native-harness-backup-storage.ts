@@ -1,4 +1,5 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { assertNativeHarnessCoverage, currentHarnessDirectory, verifiedHarnessTree } from "./native-harness-backup-coverage.fork.js";
 import { createCipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -176,9 +177,93 @@ export async function assertNativeHarnessBackupOwner(db: Db, owner: NativeRunner
 type PersistNativeHarnessBackupInput = {
   db: Db; storage: StorageService; owner: NativeRunnerCheckpointFenceOwner | OfflineOwner | SettledControllerArchiveOwner | SettledNativeHarnessBackupOwner;
   scopeDigest: string; root: string; signal?: AbortSignal; maxArchiveBytes?: number;
+  publication?: { leaseId: string; providerLeaseId: string; token: string };
   inactiveSource?: { normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
   providerArtifacts?: NativeProviderArtifactSource;
 };
+
+// Read the exact referenced object, without the restore path's local cache or publication.
+async function unpackHarnessObject(input: { storage: StorageService; signal?: AbortSignal }, ref: Reference,
+  scratch: string, wrapped: ReturnType<typeof unwrapNativeHarnessObjectKey>, key: Buffer, lap: () => number) {
+  if (key.length !== 32) fail("key_invalid");
+  const encrypted = join(scratch, "encrypted"), archive = join(scratch, "archive");
+  await receive(input.storage, ref, encrypted, input.signal);
+  const downloadMs = lap();
+  const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key);
+  await pipeline(createReadStream(encrypted), decipher, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal: input.signal });
+  const actual = await digest(archive, input.signal);
+  assertNativeHarnessPlaintext(actual, wrapped);
+  const checkMs = lap();
+  const restored = join(scratch, "restored");
+  await restoreNativeHarnessArchive(archive, restored, input.signal);
+  const manifest = await readFile(join(restored, "manifest.json"));
+  if (`sha256:${createHash("sha256").update(manifest).digest("hex")}` !== ref.manifestSha256) fail("manifest_mismatch");
+  const restoredManifest = JSON.parse(manifest.toString("utf8"));
+  if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
+  return { restored, actual, downloadMs, checkMs, unpackMs: lap() };
+}
+
+async function readForCoverage(input: { storage: StorageService; signal?: AbortSignal }, ref: Reference, scratch: string) {
+  const wrapped = unwrapNativeHarnessObjectKey(ref, createLocalEncryptedCipher("read"));
+  const key = Buffer.from(wrapped.key, "base64");
+  try { return (await unpackHarnessObject(input, ref, scratch, wrapped, key, () => 0)).restored; }
+  finally { key.fill(0); }
+}
+
+async function currentBackup(db: Db, binding: Pick<Binding, "companyId" | "scopeDigest">) {
+  const [row] = await db.select().from(nativeHarnessBackups).where(and(scope(binding), eq(nativeHarnessBackups.status, "current")));
+  return row;
+}
+
+/** Destructive lease decisions need the selected, readable generation for this
+ * turn. A restorable predecessor or local cache hit is not that evidence. */
+export async function currentHarnessBackupCoversRun(db: Db, input: {
+  companyId: string; runId: string; providerLeaseId: string; stamp: unknown;
+}) {
+  const stamp = readNativeHarnessBackupStamp(input.stamp, input.providerLeaseId);
+  if (!stamp) return false;
+  const scopeDigest = stamp.sessionScopeSha256;
+  const check = async (root: string, signal: AbortSignal) => {
+    const { state, manifest } = await verifiedHarnessTree(root, scopeDigest, stamp.manifestSha256, signal);
+    return state.runId === input.runId && state.normalizedSessionId === stamp.normalizedSessionId
+      && state.runnerInstanceId === stamp.runnerInstanceId && manifest.sourceProviderLeaseId === stamp.sourceProviderLeaseId;
+  };
+  const storage = durableNativeHarnessStorage();
+  const signal = AbortSignal.timeout(NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS);
+  if (!storage) return check(currentHarnessDirectory(scopeDigest), signal);
+  const binding = { companyId: input.companyId, scopeDigest };
+  const selected = await currentBackup(db, binding);
+  if (!selected || selected.manifestSha256 !== stamp.manifestSha256) return false;
+  const scratch = await mkdtemp(join(os.tmpdir(), "pc-harness-verify-"));
+  try {
+    const root = await readForCoverage({ storage, signal }, reference(selected), scratch);
+    return await check(root, signal) && (await currentBackup(db, binding))?.id === selected.id;
+  } finally { await removeNativeHarnessBackup(scratch); }
+}
+
+// The locked comparison below must see this same predecessor. No object I/O under the publication lock.
+async function checkReplacement(input: PersistNativeHarnessBackupInput, ref: Reference, scratch: string) {
+  const previous = await currentBackup(input.db, ref);
+  const bound = AbortSignal.timeout(NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS);
+  const signal = input.signal ? AbortSignal.any([input.signal, bound]) : bound;
+  const reader = { storage: input.storage, signal };
+  const candidate = await readForCoverage(reader, ref, await mkdtemp(join(scratch, "candidate-")));
+  const next = await verifiedHarnessTree(candidate, ref.scopeDigest, ref.manifestSha256, signal);
+  if (!previous) return null;
+  const prior = reference(previous);
+  let before;
+  try { before = await verifiedHarnessTree(currentHarnessDirectory(prior.scopeDigest), prior.scopeDigest, prior.manifestSha256, signal); }
+  catch {
+    signal.throwIfAborted();
+    // An owner can move between controllers. Only a verified local match saves this one GET.
+    try {
+      const root = await readForCoverage(reader, prior, await mkdtemp(join(scratch, "prior-")));
+      before = await verifiedHarnessTree(root, prior.scopeDigest, prior.manifestSha256, signal);
+    } catch { signal.throwIfAborted(); fail("prior_unverified"); }
+  }
+  await assertNativeHarnessCoverage(before, next, signal);
+  return previous.id;
+}
 
 export function persistNativeHarnessBackup(input: PersistNativeHarnessBackupInput & {
   transferIdleTimeoutMs?: number; persistMaxMs?: number;
@@ -203,7 +288,8 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
   const source = input.inactiveSource ? await readNativeHarnessBackupSource(input.root) : undefined;
   if (source === null) fail("prestage_source_changed");
   const manifestBytes = source?.manifestBytes ?? await readFile(join(input.root, "manifest.json"));
-  const providerArtifacts = JSON.parse(manifestBytes.toString("utf8")).providerArtifacts as NativeProviderArtifactReceipt | undefined;
+  const manifest = JSON.parse(manifestBytes.toString("utf8"));
+  const providerArtifacts = manifest.providerArtifacts as NativeProviderArtifactReceipt | undefined;
   const manifestSha256 = `sha256:${createHash("sha256").update(manifestBytes).digest("hex")}`;
   if ("kind" in input.owner && input.owner.kind === "settled_native_harness_backup"
     && manifestSha256 !== input.owner.manifestSha256) fail("preservation_source_changed");
@@ -236,7 +322,9 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       // The file source lets a request-rate limit (503 SlowDown) or a dropped
       // connection resend the upload; a stream body can be sent only once.
       byteSize: ref.byteSize, sha256: ref.sha256, sourceFile: encrypted, signal: input.signal });
-    await receive(input.storage, ref, undefined, input.signal);
+    const checkCoverage = manifest.schema === "paperclip.native-harness-backup.v1" && typeof manifest.providerKind === "string";
+    const previousId = checkCoverage ? await checkReplacement(input, ref, scratch) : undefined;
+    if (!checkCoverage) await receive(input.storage, ref, undefined, input.signal);
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
@@ -247,6 +335,19 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
         .where(eq(nativeHarnessBackups.id, ref.id)).for("update"));
       if (pending?.status !== "pending") fail("publication_retired");
+      if (input.publication) {
+        const [lease] = await tx.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+          eq(environmentLeases.id, input.publication.leaseId), eq(environmentLeases.companyId, ref.companyId),
+          eq(environmentLeases.providerLeaseId, input.publication.providerLeaseId),
+          sql`${environmentLeases.metadata}->>'nativeHarnessBackupPending' = ${input.publication.token}`,
+        )).for("share");
+        if (!lease) fail("publication_changed");
+      }
+      if (previousId !== undefined) {
+        const [current] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
+          .where(and(scope(ref), eq(nativeHarnessBackups.status, "current"))).for("update");
+        if ((current?.id ?? null) !== previousId) fail("prior_changed");
+      }
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId)).where(and(scope(ref),
           eq(nativeHarnessBackups.status, "current"), sql`${nativeHarnessBackups.runId} <> ${input.owner.runId}::uuid`,
@@ -430,22 +531,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
     return elapsed;
   };
   try {
-    if (key.length !== 32) fail("key_invalid");
-    const encrypted = join(scratch, "encrypted"), archive = join(scratch, "archive");
-    await receive(input.storage, ref, encrypted, input.signal);
-    const downloadMs = lap();
-    const decipher = createNativeHarnessObjectDecipher(ref, wrapped, key);
-    await pipeline(createReadStream(encrypted), decipher, createWriteStream(archive, { flags: "wx", mode: 0o600 }), { signal: input.signal });
-    const actual = await digest(archive, input.signal);
-    assertNativeHarnessPlaintext(actual, wrapped);
-    const checkMs = lap();
-    const restored = join(scratch, "restored");
-    await restoreNativeHarnessArchive(archive, restored, input.signal);
-    const manifest = await readFile(join(restored, "manifest.json"));
-    if (`sha256:${createHash("sha256").update(manifest).digest("hex")}` !== ref.manifestSha256) fail("manifest_mismatch");
-    const restoredManifest = JSON.parse(manifest.toString("utf8"));
-    if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
-    const unpackMs = lap();
+    const { restored, actual, downloadMs, checkMs, unpackMs } = await unpackHarnessObject(input, ref, scratch, wrapped, key, lap);
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
       targetRoot: join(restored, "provider-artifacts") });
     const providerArtifactsMs = lap();

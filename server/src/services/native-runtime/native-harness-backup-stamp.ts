@@ -219,10 +219,17 @@ export async function verifyNativeHarnessBackupStampAsync(value: unknown, expect
     // A preservation publisher must authenticate the tree it actually copied;
     // an intact previous backup cannot authorize a changed current payload.
     if (exactRoot !== undefined && resolve(candidate) !== resolve(exactRoot)) continue;
+    if (await verifyNativeHarnessBackupDirectory(candidate, stamp, signal)) return true;
+  }
+  return false;
+}
+
+/** Also used on the private unpacked candidate, before it becomes a restore source. */
+export async function verifyNativeHarnessBackupDirectory(candidate: string, stamp: NativeHarnessBackupStamp, signal: AbortSignal): Promise<boolean> {
     signal.throwIfAborted();
     try {
       const directories = matchingBackupDirectories(candidate, stamp);
-      if (!directories || directories.reduce((total, entry) => total + entry.bytes, 0) > MAX_NATIVE_HARNESS_BYTES) continue;
+      if (!directories || directories.reduce((total, entry) => total + entry.bytes, 0) > MAX_NATIVE_HARNESS_BYTES) return false;
       let valid = true, count = 0;
       for (const directory of directories) {
         const hash = createHash("sha256"); let bytes = 0;
@@ -255,8 +262,7 @@ export async function verifyNativeHarnessBackupStampAsync(value: unknown, expect
         await visit(directory.path, "");
         if (`sha256:${hash.digest("hex")}` !== directory.sha256 || bytes !== directory.bytes) { valid = false; break; }
       }
-      if (valid) return true;
+      return valid;
     } catch { signal.throwIfAborted(); }
-  }
-  return false;
+    return false;
 }

@@ -1,5 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createStorageService } from "../../storage/service.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { warmSessionBackupOwed } from "../environment-runtime.js";
+import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { watch, type FSWatcher } from "node:fs";
 import { chmod, cp, mkdir, readFile, readdir, readlink, rename, stat, symlink, writeFile } from "node:fs/promises";
 import https from "node:https";
@@ -26,6 +30,7 @@ import { loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./nat
 import { buildNativeHarnessBackupManifestStreamed, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
   idleWarmNativeSessionOwners, readNativeSessionIdleWork, resolveNativeHarnessPersistenceProfile,
   scopedRunnerdStateRoot, syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed, WARM_IDLE_CLOSE_RETRY_MS } from "./native-session-executor.js";
+import { assertNativeHarnessCoverage, verifiedHarnessTree } from "./native-harness-backup-coverage.fork.js";
 import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "./off-loop-file-work.js";
@@ -138,9 +143,9 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["overlap", "changed journal", "changed history", "changed mode", "changed link", "new empty directory",
     "checksum unavailable", "new owner", "after", "mapped overlap", "mapped changed mode", "mapped after",
-    "one transfer capacity", "slow cleanup"])(
+    "one transfer capacity", "slow cleanup", "verify rotation"])(
     "hands over the exact suspended tree: %s", async variant => {
-    const mapped = variant.startsWith("mapped "), scenario = variant.replace(/^mapped /, "");
+    const mapped = variant.startsWith("mapped "), scenario = variant === "verify rotation" ? "after" : variant.replace(/^mapped /, "");
     const providerKey = mapped ? "boat" : "test-container";
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
@@ -227,6 +232,10 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         onLog: async (stream, line) => {
           if (stream === "stderr" && line.includes("remote checkpoint failed")) failures.push(line.trim());
         } });
+      if (variant === "verify rotation") {
+        await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+        vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+      }
       expect(await run(execution, native.runnerInstanceId)).toMatchObject({ exitCode: 0, timedOut: false });
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       const binding = { companyId, issueId, runId };
@@ -277,6 +286,59 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         if (scenario === "after") {
           release();
           await waitForCondition("idle save", async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId)))[0]?.metadata?.nativeHarnessBackup != null);
+        }
+        if (variant === "verify rotation") {
+          // Use the real settled capture. A readable previous, even with the same
+          // digest, cannot prove the current restore selection is readable.
+          const [held] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+          const warm = { ...held!, metadata: { ...held!.metadata, warmSandboxIdleTimeoutMs: 300_000 } };
+          const stamp = held!.metadata!.nativeHarnessBackup as { sessionScopeSha256: string };
+          const current = join(backups, "current"), previous = join(backups, "previous");
+          expect(await warmSessionBackupOwed(db, warm)).toBe(false);
+          await rename(current, previous);
+          try {
+            expect(await verifyNativeHarnessBackupStampAsync(stamp, providerLeaseId,
+              new AbortController().signal)).toBe(true);
+            expect.soft(await warmSessionBackupOwed(db, warm), "missing current").toBe(true);
+          } finally { await rename(previous, current); }
+
+          // Model heartbeat committing the actual accepted result before the idle save.
+          const [finalized] = await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null })
+            .where(eq(nativeRunFinalizations.runId, runId)).returning();
+          expect(finalized!.resultId).not.toBeNull();
+          const owner = await nativeHarnessBackupOwner(db, { ...binding, bootId: currentControllerBootId() });
+          const storage = createStorageService(createLocalDiskStorageProvider(join(workspace, "objects")));
+          const scopeDigest = stamp.sessionScopeSha256;
+          // Keep every byte the same and change just one identity field at a time.
+          const signal = new AbortController().signal;
+          const tree = await verifiedHarnessTree(current, scopeDigest, undefined, signal);
+          await assertNativeHarnessCoverage(tree, tree, signal);
+          for (const mismatch of [{ providerKind: "codex" }, { normalizedSessionId: randomUUID() }]) {
+            await expect(assertNativeHarnessCoverage(tree, { ...tree, manifest: { ...tree.manifest, ...mismatch } }, signal))
+              .rejects.toThrow("native_harness_backup_not_covered");
+          }
+          const { providerSessionIdentity } = tree.manifest;
+          const tail = join("runner", dirname(history), "turn-tail.jsonl");
+          const pending = join("runner", "tool-outputs-v1", hash(native.normalizedSessionId), runId, "pending", "body.json");
+          for (const step of ["original", "lost tail", "lost pending", "changed pending", "append"]) {
+            const copy = join(workspace, step);
+            await cp(current, copy, { recursive: true, verbatimSymlinks: true });
+            if (step !== "lost tail") await writeFile(join(copy, tail), step === "append" ? "1\n2\n" : "1\n");
+            if (step !== "lost pending") {
+              await mkdir(join(copy, dirname(pending)), { recursive: true });
+              await writeFile(join(copy, pending), step === "changed pending" ? "{}\n" : "{}");
+            }
+            const manifest = await buildNativeHarnessBackupManifestStreamed({ backupRoot: copy, execution,
+              runnerInstanceId: native.runnerInstanceId, providerSessionIdentity, sourceProviderLeaseId: providerLeaseId });
+            await writeFile(join(copy, "manifest.json"), JSON.stringify(manifest));
+            const save = persistNativeHarnessBackup({ db, storage, owner, scopeDigest, root: copy });
+            if (step === "original" || step === "append") await save;
+            else await expect.soft(save, step).rejects.toThrow("native_harness_backup_not_covered");
+            const backupRoot = join(workspace, `restore-${step}`);
+            expect(await restoreDurableNativeHarnessBackup({ db, storage, companyId, scopeDigest, backupRoot })).toBe(true);
+            expect.soft(await readFile(join(backupRoot, "current", tail), "utf8").catch(() => null), step).toBe(step === "append" ? "1\n2\n" : "1\n");
+            expect.soft(await readFile(join(backupRoot, "current", pending), "utf8").catch(() => null), step).toBe("{}");
+          }
         }
         await requestHandover(runId);
         await waitForCondition("hand-over claimed the idle owner", () => !idleWarmNativeSessionOwners().some(owner => owner.runId === runId));

@@ -25693,6 +25693,7 @@ async function createRunnerdBackendWithinSessionClaim(
     backup: VerifiedHarnessBackup,
     alsoTip = false,
     overrideLeaseId?: string,
+    publication?: { leaseId: string; providerLeaseId: string; token: string },
   ) => {
     const leaseId = overrideLeaseId ?? remoteTarget?.leaseId;
     if (remoteTarget?.transport !== "sandbox" || !leaseId) {
@@ -25744,17 +25745,22 @@ async function createRunnerdBackendWithinSessionClaim(
       runnerInstanceId: backup.manifest.runnerInstanceId,
       completedAt: backup.manifest.completedAt,
     });
+    if (publication && !await verifyNativeHarnessBackupStampAsync(stamp, leaseRow.providerLeaseId,
+      new AbortController().signal, backup.root)) throw new Error("native_harness_backup_readback_failed");
     const updated = await writeEnvironmentCleanup(input.db, tx => tx
       .update(environmentLeases)
-      // Smarty seam: merge the stamp into the CURRENT metadata; a whole-object write could erase a concurrent handoff.
+      // A restore stamp or a late callback cannot clear another publication's debt.
       .set({
-        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackup: stamp })}::jsonb`,
+        metadata: publication
+          ? sql`(${environmentLeases.metadata} - 'nativeHarnessBackupPending') || ${JSON.stringify({ nativeHarnessBackup: stamp })}::jsonb`
+          : sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackup: stamp })}::jsonb`,
         updatedAt: new Date(),
       })
-      .where(predecessor
-        ? and(eq(environmentLeases.id, stampedLeaseId), eq(environmentLeases.heartbeatRunId, predecessor.runId),
-          inArray(environmentLeases.status, ["released", "expired"]))
-        : eq(environmentLeases.id, stampedLeaseId))
+      .where(and(eq(environmentLeases.id, stampedLeaseId),
+        predecessor ? and(eq(environmentLeases.heartbeatRunId, predecessor.runId), inArray(environmentLeases.status, ["released", "expired"])) : undefined,
+        publication ? and(eq(environmentLeases.companyId, input.execution.binding.companyId),
+          eq(environmentLeases.id, publication.leaseId), eq(environmentLeases.providerLeaseId, publication.providerLeaseId),
+          sql`${environmentLeases.metadata}->>'nativeHarnessBackupPending' = ${publication.token}`) : undefined))
       .returning({ id: environmentLeases.id })
       .then((rows) => rows[0] ?? null), { companyId: leaseRow.companyId, runId: leaseRow.heartbeatRunId ?? undefined, leaseId: stampedLeaseId });
     if (!updated) throw new Error(predecessor ? "runner_harness_backup_predecessor_lease_mismatch" : "runner_harness_backup_lease_missing");
@@ -26629,8 +26635,34 @@ async function createRunnerdBackendWithinSessionClaim(
                   }
                   await savedPiHistory({ ...saved, root: custodyRoot ?? pendingRoot, signal: new AbortController().signal });
                 }
+                // Keep the previous stamp as restore evidence. Even when it names this very
+                // run, it cannot settle a newer, failed idle-close publication.
+                let publication: { leaseId: string; providerLeaseId: string; token: string } | undefined;
+                if ((!warm || warm.custody) && remoteTarget?.transport === "sandbox" && effectiveCheckpointLeaseId
+                  && runCtx.execution.session.lifecyclePolicy.mode === "warm"
+                  // A first local save with no current directory is already owed.
+                  && (durableStorage || warm?.custody || existsSync(resolve(harnessBackupRoot(root), "current")))) {
+                  const predecessor = runCtx.remoteLeaseId ? null : exitedIdlePredecessor;
+                  const leaseId = predecessor?.leaseId ?? effectiveCheckpointLeaseId;
+                  const { companyId, runId, agentId, issueId } = runCtx.execution.binding;
+                  // A retained Runner can keep its launching lease across turns. Only
+                  // that settled predecessor of the same session may stand for it.
+                  const launch = sql`exists (select 1 from heartbeat_runs h
+                    where h.id = ${environmentLeases.heartbeatRunId} and h.company_id = ${companyId}
+                    and h.native_issue_id = ${issueId} and h.agent_id = ${agentId}
+                    and h.native_session_id = ${manifest.normalizedSessionId} and h.finished_at is not null)`;
+                  publication = { leaseId, providerLeaseId: manifest.sourceProviderLeaseId, token: randomUUID() };
+                  const [marked] = await input.db.update(environmentLeases).set({
+                    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackupPending: publication.token })}::jsonb`,
+                    updatedAt: new Date(),
+                  }).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, leaseId),
+                    predecessor ? eq(environmentLeases.heartbeatRunId, predecessor.runId)
+                      : or(eq(environmentLeases.heartbeatRunId, runId), and(eq(environmentLeases.issueId, issueId), launch)),
+                    eq(environmentLeases.providerLeaseId, manifest.sourceProviderLeaseId))).returning({ id: environmentLeases.id });
+                  if (!marked) throw new Error("runner_harness_backup_lease_mismatch");
+                }
                 if (durableStorage && backupOwner) {
-                  await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner,
+                  await persistNativeHarnessBackup({ db: input.db, storage: durableStorage, owner: backupOwner, publication,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: pendingRoot,
                     transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
                 }
@@ -26641,10 +26673,11 @@ async function createRunnerdBackendWithinSessionClaim(
                 await publishNativeHarnessBackup({
                   db: input.db, companyId: runCtx.execution.binding.companyId,
                   scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), backupRoot, pendingRoot,
+                  verifyCoverage: !warm && !!publication,
                   stamp: !warm && remoteTarget?.transport === "sandbox" && effectiveCheckpointLeaseId ? async currentRoot => {
                     await recordHarnessBackupStampForCurrentLease({
                       root: currentRoot, manifest, bytes: backupSpanAttributes.bytesTransferred,
-                    }, true, runCtx.remoteLeaseId);
+                    }, true, runCtx.remoteLeaseId, publication);
                   } : undefined,
                 });
                 if (!warm) await removeNativeHarnessBackup(resolve(harnessBackupRoot(root), "warm"));
@@ -26657,18 +26690,18 @@ async function createRunnerdBackendWithinSessionClaim(
                   if (custodyStorage && !custodyOwner) throw new Error("native_harness_storage_owner_missing");
                   if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                   if (custodyStorage && custodyOwner) {
-                    await persistNativeHarnessBackup({ db: input.db, storage: custodyStorage, owner: custodyOwner,
+                    await persistNativeHarnessBackup({ db: input.db, storage: custodyStorage, owner: custodyOwner, publication,
                       scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"), root: savedRoot,
                       transferIdleTimeoutMs: NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS });
                   }
                   await publishNativeHarnessBackup({
                     db: input.db, companyId: input.execution.binding.companyId,
                     scopeDigest: createHash("sha256").update(sessionScopeId).digest("hex"),
-                    backupRoot: harnessBackupRoot(root), pendingRoot: savedRoot,
+                    backupRoot: harnessBackupRoot(root), pendingRoot: savedRoot, verifyCoverage: !!publication,
                     stamp: remoteTarget?.transport === "sandbox" && remoteTarget.leaseId ? async currentRoot => {
                       if (!warm.isIdle()) throw new Error("runner_warm_checkpoint_owner_changed");
                       await recordHarnessBackupStampForCurrentLease({ root: currentRoot, manifest: saved,
-                        bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true);
+                        bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true, undefined, publication);
                     } : undefined,
                   });
                 }

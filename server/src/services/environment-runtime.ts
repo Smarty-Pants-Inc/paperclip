@@ -124,7 +124,7 @@ import { isOutsideLiveRunScope } from "./execution-preparation-timing.js";
 import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
-import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
+import { verifyRecoverableNativeHarnessBackup, currentHarnessBackupCoversRun } from "./native-runtime/native-harness-backup-storage.js";
 import {
   collectEnvironmentSecretRefs,
   parseEnvironmentDriverConfig,
@@ -4036,6 +4036,7 @@ const INTERNAL_PLUGIN_SANDBOX_CONFIG_KEYS = new Set([
   "creationOperationId",
   "sandboxLeaseAcquisition",
   "nativeHarnessBackup",
+  "nativeHarnessBackupPending",
   "nativeWorkspaceSync",
   // The host process that holds the lease (ownership proof); never provider config.
   ENVIRONMENT_LEASE_CONTROLLER_KEY,
@@ -4737,27 +4738,37 @@ async function runStopRequested(db: Db, runId: string): Promise<boolean> {
 }
 
 /**
- * A warm runner's session is saved only when it closes. While the lease's run has
- * no backup stamp from after that run started, its sandbox holds the only copy of
- * the run's last turn: it is never destroyed. Stop-and-keep stays allowed, so the
- * destroy becomes a stop that keeps the disk; the lease keeps no backup stamp, so
- * a check for sessions without a newer backup still finds it.
+ * A warm release or close can save the session. Keep the sandbox until the
+ * current backup reads back for this run, including during a failed rotation.
+ * A previous turn's stamp is restore evidence, not permission to destroy.
  */
 export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environmentLeases.$inferSelect,
-  "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">): Promise<boolean> {
+  "id" | "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId" | "metadata">): Promise<boolean> {
   const window = lease.metadata?.[WARM_SANDBOX_IDLE_TIMEOUT_KEY];
   if (lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local" || typeof window !== "number" || window <= 0) return false;
-  const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode })
+  const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode,
+    session: heartbeatRuns.nativeSessionId, runner: heartbeatRuns.runnerInstanceId })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
   if (!run?.startedAt || run.runtimeMode !== "native") return false;
   // The provider confirmed the sandbox is gone: there is nothing left to keep.
   const termination = lease.metadata?.remoteExecutionTermination;
   if (isRecord(termination) && termination.state === "destroyed") return false;
   if (await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) return false;
+  if (Object.hasOwn(lease.metadata ?? {}, "nativeHarnessBackupPending")) return true;
   const stamp = lease.metadata?.nativeHarnessBackup;
-  const completedAt = isRecord(stamp) && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
-  return !(Number.isFinite(completedAt) && completedAt >= run.startedAt.getTime());
+  if (!isRecord(stamp) || stamp.normalizedSessionId !== run.session || stamp.runnerInstanceId !== run.runner) return true;
+  if (!await currentHarnessBackupCoversRun(db, {
+    companyId: lease.companyId, runId: lease.heartbeatRunId, providerLeaseId: lease.providerLeaseId, stamp,
+  }).catch(() => false)) return true;
+  // A capture may have started while the old object was being read.
+  const [unchanged] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.id, lease.id),
+    eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+    sql`not (${environmentLeases.metadata} ? 'nativeHarnessBackupPending')`,
+    sql`${environmentLeases.metadata}->'nativeHarnessBackup' = ${JSON.stringify(stamp)}::jsonb`,
+  ));
+  return !unchanged;
 }
 
 async function keepSandboxForUnsavedWarmSession(db: Db,
@@ -4774,7 +4785,7 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   const stopping = await prepareOwedWarmSandboxStop(db, row, {
     claimAttemptId: options.ownedClaimAttemptId, condition: and(options.condition, runNotLive) });
   logger.warn({ leaseId: row.id, runId: row.heartbeatRunId, providerLeaseId: row.providerLeaseId, failureReason,
-    stopAndKeep: Boolean(stopping) }, "refused to destroy a sandbox whose warm session has no backup newer than its run");
+    stopAndKeep: Boolean(stopping) }, "refused to destroy a sandbox without a verified current backup of its warm run");
   return true;
 }
 
