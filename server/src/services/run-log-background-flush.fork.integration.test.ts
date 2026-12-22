@@ -567,6 +567,31 @@ describe("the log of a run that nobody watches", () => {
     await controller.finish();
   }, 120_000);
 
+  it("stores no extra objects for a steady stream of small records during uploads", async () => {
+    async function play(backgroundMs?: number) {
+      const run = await startRun(), controller = await run.controller({ backgroundMs });
+      const clock = await startRun(), ticker = await clock.controller();
+      objects.slowDown(run.runId, 50);
+      // Start with a small batch that can skip a tick. Observe that tick on an ordinary writer.
+      await controller.emit(text("first"));
+      await ticker.tell({ do: "line", text: "tick\n" });
+      await objects.published(clock.runId, publication => publication.end > 0);
+      // Each PUT spans several arrivals. Count all the writes, including the last partial batch.
+      const piece = { eventType: "item.delta", payload: { kind: "agentMessage", text: "x".repeat(2_000) } };
+      await atRate(6_000, 10, () => controller.emit(piece));
+      const summary = await controller.finish();
+      await ticker.finish();
+      const counts = { writes: objects.writes(run.runId), requests: objects.requests(run.runId) };
+      const log = await readLog(run.runId);
+      expect(log.events.map(event => event.sourceSeq)).toEqual(Array.from({ length: 6_001 }, (_, i) => i + 1));
+      expect(log.sha256).toBe(summary.sha256);
+      return counts;
+    }
+    const off = await play(), on = await play(LONG_MS);
+    console.info("steady small records", JSON.stringify({ off, on }));
+    expect(on.writes).toBeLessThanOrEqual(off.writes);
+  }, 360_000);
+
   it("stores no extra objects for steady bursts across busy uploads", async () => {
     async function play(backgroundMs?: number) {
       const run = await startRun(), controller = await run.controller({ backgroundMs });
