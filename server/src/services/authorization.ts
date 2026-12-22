@@ -4177,7 +4177,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     // Fork: the owner rule ends here, except for the thread of a person's primary agent link, which goes on to the ordinary checks.
     if (intersectedDecision.allowed && readActor?.ownerPrimary === true) {
       const task = input.action === "issue:read" && input.resource.type === "issue" ? input.resource : null;
-      if (!task?.issueId || ownerRuleCoversTask(task.originKind !== undefined ? task : await loadIssue(task.issueId))) return intersectedDecision;
+      if (!task?.issueId || (task.originKind !== undefined && ownerRuleCoversTask(task))) return intersectedDecision;
+      // The caller named no kind: the stored task says it, and only a task of this company. Without one the ordinary checks decide.
+      const stored = task.originKind === undefined ? await loadIssue(task.issueId) : null;
+      if (stored?.companyId === task.companyId && ownerRuleCoversTask(stored)) return intersectedDecision;
     }
     if (
       input.action === "project:read"
