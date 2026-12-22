@@ -1,9 +1,11 @@
-import { and, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
+import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
   workspaceOperations, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
+import { isConversation } from "../lib/conversation-wake-policy.js";
 import { logger } from "../middleware/logger.js";
+import { persistActivity } from "./activity-log.js";
 import { hasAcknowledgedNativeRunStopRequest, hasRecordedUserStopRequest } from "./acknowledged-native-stop.js";
 import { getExecutionBlocker, stoppedBeforeProviderTurnCondition } from "./execution-blocker.js";
 import { isUserCommentContinuationReason } from "./explicit-native-continuation.js";
@@ -24,7 +26,7 @@ type Run = typeof heartbeatRuns.$inferSelect;
 const OPEN_STATUSES = new Set(["todo", "in_progress", "in_review"]);
 
 export type SavedStopMessage = { stoppedRunId: string; holdId: string } & (
-  | { start: true; decision: SavedDecision; lift: { task: Task; hold: Hold; stopped: Run } | null }
+  | { start: true; decision: SavedDecision; lift: { task: Task; hold: Hold; stopped: Run; reopens: boolean } | null }
   | { start: false; reason: "task_closed" | "newer_block" | "changed_since_hand_back" | "receipt_not_current" | "stopped_log_not_final" });
 
 /**
@@ -33,6 +35,8 @@ export type SavedStopMessage = { stoppedRunId: string; holdId: string } & (
  *
  * It may start a run while the task is open, or blocked only by that hold. Once a run for it was handed back because the
  * task changed, only new input from a person starts it again: a message that still waits and that run did not carry.
+ * Nobody reopens a chat for a new message, as the comment route reopens a task. So in a chat that is blocked or in the
+ * backlog, a message written after that step is the person's word to go on, and the oldest waiting one starts first.
  * Null means the message is not such a message, or that its save is not verified yet: the caller's ordinary rules
  * apply, and they keep it waiting.
  *
@@ -70,35 +74,48 @@ export async function savedStopMessageMayStart(tx: Db, input: { companyId: strin
   const { stopped } = save;
   const refuse = (reason: Extract<SavedStopMessage, { start: false }>["reason"]) =>
     ({ start: false as const, reason, stoppedRunId: stopped.id, holdId: hold.id });
-  const blocked = task.status === "blocked";
-  if (!blocked && !OPEN_STATUSES.has(task.status)) return refuse("task_closed");
-  if (blocked && !(holdOwnsBlockedStatus(hold, task, stopped) && await interruptionBlockMayLift(tx, task, [hold], [stopped]))) return refuse("newer_block");
+  const blocked = task.status === "blocked", owned = blocked && holdOwnsBlockedStatus(hold, task, stopped);
+  const lifts = owned && await interruptionBlockMayLift(tx, task, [hold], [stopped]);
+  const reopens = !lifts && (blocked || task.status === "backlog") && isConversation(task) && await askedSinceStatus(tx, task, wake.agentId, owned);
+  if (!lifts && !reopens && !OPEN_STATUSES.has(task.status)) return refuse(blocked ? "newer_block" : "task_closed");
   if (await changedSinceHandBack(tx, task, wake.agentId, message.id)) return refuse("changed_since_hand_back");
   const decision: SavedDecision = { wakeId: wake.id, sourceRunId: stopped.id, kind: "comment", originalReason: wake.reason,
     // What the request waits on if dispatch hands it back. A lifted Pause's own wait is over.
     wait: { ...(wait.trigger === "pause_lifted" ? heldWait : wait), ...waitForStart(hold.id) },
     ...await returnedPersonRetry(tx, issueId, wake),
-    status: blocked ? "todo" : task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
+    status: lifts || reopens ? "todo" : task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
   if (input.releasedBy) await applyReleasingRetry(tx, decision, input.releasedBy, issueId, wake.agentId);
-  // Everything but the hold's own block: the assignee, and any Stop since the message.
+  // Everything but the status that admission lifts: the assignee, and any Stop since the message.
   if (!await savedReceiptCurrent(tx, { ...task, status: decision.status }, wake.agentId, decision)) return refuse("receipt_not_current");
   // The stopped run's trace is kept first: no successor until its log is final.
   if (stopped.logStore && stopped.logBytes === null) return refuse("stopped_log_not_final");
-  return { start: true, stoppedRunId: stopped.id, holdId: hold.id, decision, lift: blocked ? { task, hold, stopped } : null };
+  return { start: true, stoppedRunId: stopped.id, holdId: hold.id, decision, lift: lifts || reopens ? { task, hold, stopped, reopens } : null };
 }
 
-/** Lift the block the hold still owns for a message that may start: the reopen the comment route left to the verified
- * save. Admission calls it last, right before it inserts the run, and rolls it back when no run is inserted. Returns the
+/** Lift the block the hold still owns for a message that may start, the reopen the comment route left to the verified
+ * save, or reopen the chat that the person wrote in again. Admission calls it last, right before it inserts the run, and rolls it back when no run is inserted. Returns the
  * decision at the lifted version. Null when the task is no longer as the lift left it; the message then stays saved. */
 export async function liftForSavedStopMessage(tx: Db, message: Extract<SavedStopMessage, { start: true }>): Promise<SavedDecision | null> {
   if (!message.lift) return message.decision;
-  const { task, hold, stopped } = message.lift;
-  const lifted = await liftInterruptionBlock(tx, task, [hold], [stopped], null,
-    { reason: "saved_message_after_workspace_save", requestId: message.decision.wakeId });
+  const { task, hold, stopped, reopens } = message.lift;
+  const lifted = reopens ? await reopenChat(tx, task, message.decision.wakeId)
+    : await liftInterruptionBlock(tx, task, [hold], [stopped], null,
+      { reason: "saved_message_after_workspace_save", requestId: message.decision.wakeId });
   if (!lifted) return null;
   const [current] = await tx.select({ status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId })
     .from(issues).where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id)));
   return current?.status === "todo" && current.statusVersion === lifted.statusVersion ? { ...message.decision, ...current } : null;
+}
+
+async function reopenChat(tx: Db, task: Task, requestId: string): Promise<{ statusVersion: number } | null> {
+  const [reopened] = await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null,
+    updatedAt: new Date() }).where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id), eq(issues.status, task.status),
+    eq(issues.statusVersion, task.statusVersion))).returning({ statusVersion: issues.statusVersion });
+  if (!reopened) return null;
+  await persistActivity(tx, { companyId: task.companyId, actorType: "system", actorId: "task-recovery", action: "issue.updated",
+    entityType: "issue", entityId: task.id, details: { status: "todo", previousStatus: task.status, reason: "chat_message_after_status_change",
+      requestId, _previous: { status: task.status } } });
+  return reopened;
 }
 
 /** What such a message waits on once its save is verified: a start. A gate that refuses it may write its own reason over
@@ -189,16 +206,40 @@ async function changedSinceHandBack(tx: Db, task: Task, agentId: string, message
  * it was written before or after the change, so it is the authority to start the older one first: a newer message never
  * overtakes it. */
 async function newerMessageWaits(tx: Db, task: Task, agentId: string, message: string, carried: string[]): Promise<boolean> {
+  const others = (await waitingMessages(tx, task, agentId)).filter(id => id !== message && !carried.includes(id));
+  if (!others.length) return false;
+  const [newer] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, task.companyId), inArray(issueComments.id, others),
+    sql`(${issueComments.createdAt}, ${issueComments.id}) > (select sent.created_at, sent.id from ${issueComments} sent where sent.id = ${message})`)).limit(1);
+  return Boolean(newer);
+}
+
+/** Whether a person's message that still waits was written after the step that set the chat's status. When the version is
+ * still that of the hold's own block, only a person's record of blocking it again is such a step. */
+async function askedSinceStatus(tx: Db, task: Task, agentId: string, owned: boolean): Promise<boolean> {
+  const preflight = eq(activityLog.action, "issue.workspace_preflight_blocked"), written = sql<string>`${activityLog.details}->>'status'`;
+  const status = sql<string>`case when ${preflight} then 'blocked' else ${written} end`;
+  const [step] = await tx.select({ actorType: activityLog.actorType, at: activityLog.createdAt,
+    status }).from(activityLog).where(and(
+    eq(activityLog.companyId, task.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id),
+    or(preflight, and(eq(activityLog.action, "issue.updated"), sql`${written} is not null`)),
+    // One transaction can record two steps at one time (a gate lifts a block and sets its own): the one that stands counts.
+  )).orderBy(desc(activityLog.createdAt), desc(sql`${status} = ${task.status}`), desc(activityLog.id)).limit(1);
+  const recorded = step?.status === task.status && (!owned || step.actorType === "user") ? step.at : null;
+  const at = [recorded, owned ? null : task.blockedTransitionAt].filter(date => date !== null).sort((a, b) => b.getTime() - a.getTime())[0];
+  const waiting = at ? await waitingMessages(tx, task, agentId) : [];
+  if (!at || !waiting.length) return false;
+  const [asked] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, task.companyId), inArray(issueComments.id, waiting), gt(issueComments.createdAt, at))).limit(1);
+  return Boolean(asked);
+}
+
+/** The messages of people that still wait for this agent on the task, delivered to no run. */
+async function waitingMessages(tx: Db, task: Task, agentId: string): Promise<string[]> {
   const requests = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, task.companyId), eq(agentWakeupRequests.agentId, agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
     eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`));
-  const others = requests.flatMap(request => queuedCommentIdsFromWakePayload(request.payload))
-    .filter(id => id !== message && !carried.includes(id));
-  const live = await undeliveredLegacyUserCommentIds(tx, task.companyId, task.id, agentId, others);
-  if (!live.length) return false;
-  const [newer] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, task.companyId), inArray(issueComments.id, live),
-    sql`(${issueComments.createdAt}, ${issueComments.id}) > (select sent.created_at, sent.id from ${issueComments} sent where sent.id = ${message})`)).limit(1);
-  return Boolean(newer);
+  return undeliveredLegacyUserCommentIds(tx, task.companyId, task.id, agentId,
+    requests.flatMap(request => queuedCommentIdsFromWakePayload(request.payload)));
 }

@@ -25,6 +25,7 @@ import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapte
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { persistActivity } from "../services/activity-log.js";
+import { prepareConversationTurn } from "../services/agent-conversations.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -635,13 +636,16 @@ describe("a person's message after a startup Stop starts a run once the task's r
     await passes(f);
   }
 
-  /** The message's run as the dispatcher claims it (no Runner here), then its own checkout through the product. */
-  async function claimAndCheckOut(f: Stopped, run: typeof heartbeatRuns.$inferSelect) {
+  /** The message's run as the dispatcher claims it (no Runner here), then the chat's own start and the run's checkout through
+   * the product. */
+  async function claimAndCheckOut(f: Stopped, run: typeof heartbeatRuns.$inferSelect, checkOut = true) {
     const now = new Date();
     await db.update(heartbeatRuns).set({ status: "running", startedAt: now }).where(eq(heartbeatRuns.id, run.id));
     await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: now }).where(eq(agentWakeupRequests.id, run.wakeupRequestId!));
     await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issueId));
-    const [claimed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    let [claimed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    if (f.chat) claimed = { ...claimed!, contextSnapshot: (await prepareConversationTurn(db, claimed!)).context };
+    if (!checkOut) return claimed!;
     const saved = claimed!.contextSnapshot!.savedPersonDecision as { status: string; statusVersion: number; lastStatusDecisionId: string | null };
     await issueService(db).checkout(f.issueId, f.agentId, [saved.status], run.id, { companyId: f.companyId, continuationState: saved, savedRun: claimed });
     expect(await taskOf(f)).toMatchObject({ status: "in_progress", checkoutRunId: run.id });
@@ -655,6 +659,18 @@ describe("a person's message after a startup Stop starts a run once the task's r
     const [run] = await commentRuns(f, saved.commentId);
     expect(run).toMatchObject({ status: "queued", wakeupRequestId: saved.wakeId });
     return { ...saved, run: run! };
+  }
+
+  /** The saved request waits on another hold of the task, which allowed its work to go on; this message is older than
+   * the verified save too, so its time alone would match the stopped run's hold. */
+  async function waitsOnAnotherHold(f: Stopped, wakeId: string) {
+    const holds = issueRecoveryActionService(db);
+    const other = await holds.upsertSourceScoped({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
+      cause: CAUSE, ownerType: "board", returnOwnerAgentId: f.agentId, fingerprint: randomUUID(), nextAction: "Review the stopped run.",
+      evidence: { runId: f.runId } });
+    await holds.resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId, actionId: other.id, status: "resolved", outcome: "restored" });
+    await db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait,recoveryActionId}', to_jsonb(${other.id}::text))` })
+      .where(eq(agentWakeupRequests.id, wakeId));
   }
 
   describe("the message may start while the task is open or blocked only by the stopped run's hold", () => {
@@ -899,8 +915,8 @@ describe("a person's message after a startup Stop starts a run once the task's r
       expect(await lifts(f)).toHaveLength(1);
     });
 
-    it("a gate that blocks the task itself (workspace settings that cannot run) says so once, and the passes do not try again", async () => {
-      const f = await stoppedPiStartup();
+    for (const chat of [false, true]) it(`a gate that blocks the ${chat ? "chat" : "task"} itself (workspace settings that cannot run) says so once, and the passes do not try again`, async () => {
+      const f = await stoppedPiStartup({ chat });
       const { commentId, wakeId } = await savedWhileRepairing(f);
       const settings = instanceSettingsService(db), { enableIsolatedWorkspaces } = await settings.getExperimental();
       await settings.updateExperimental({ enableIsolatedWorkspaces: true });
@@ -925,22 +941,25 @@ describe("a person's message after a startup Stop starts a run once the task's r
       expect(task.statusVersion).toBeGreaterThan(f.blockVersion);
       expect(await commentRuns(f, commentId)).toEqual([]);
       expect(await wakeOf(f, wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      if (!chat) return;
+      // The settings can run again, and the person writes in the chat: the first message starts.
+      await comment(f, PERSON, "Hello again?");
+      await waitForReal(async () => expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]), { timeout: 10_000 });
+    });
+
+    it("on a task, a person's block during the save, and then a second message: both wait until the task is reopened", async () => {
+      const f = await stoppedPiStartup();
+      await savedWhileRepairing(f);
+      await decide(f, BLOCK);
+      await comment(f, PERSON, "Hello again?");
+      await completeSave(f);
+      await passes(f);
+      expect(await laterRuns(f)).toEqual([]);
+      expect(await taskOf(f)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
     });
   });
 
   describe("only the hold the message waits on, and only a person's message, is authority", () => {
-    /** The saved request waits on another hold of the task, which allowed its work to go on; this message is older than
-     * the verified save too, so its time alone would match the stopped run's hold. */
-    async function waitsOnAnotherHold(f: Stopped, wakeId: string) {
-      const holds = issueRecoveryActionService(db);
-      const other = await holds.upsertSourceScoped({ companyId: f.companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",
-        cause: CAUSE, ownerType: "board", returnOwnerAgentId: f.agentId, fingerprint: randomUUID(), nextAction: "Review the stopped run.",
-        evidence: { runId: f.runId } });
-      await holds.resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId, actionId: other.id, status: "resolved", outcome: "restored" });
-      await db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait,recoveryActionId}', to_jsonb(${other.id}::text))` })
-        .where(eq(agentWakeupRequests.id, wakeId));
-    }
-
     for (const paused of [false, true]) {
       it(`a message whose wait names another hold${paused ? ", under a Pause," : ""} does not start on the stopped run's hold`, async () => {
         const f = await stoppedPiStartup();
@@ -1107,11 +1126,11 @@ describe("a person's message after a startup Stop starts a run once the task's r
       });
     }
 
-    for (const alone of [false, true]) for (const [name, change] of [["nobody changed the task", null], ["a person moved the task to in_review", { status: "in_review" }]] as const) {
-      it(`a checked-out run handed back because of a new hold: ${name}${alone ? ", and only the periodic passes run" : ""}`, async () => {
-        const f = await stoppedPiStartup();
+    for (const place of ["", "in a chat, ", "in a chat and before its checkout, "]) for (const alone of [false, true]) for (const [name, change] of [["nobody changed the task", null], ["a person moved the task to in_review", { status: "in_review" }]] as const) {
+      it(`${place}${place.includes("before") ? "a started" : "a checked-out"} run handed back because of a new hold: ${name}${alone ? ", and only the periodic passes run" : ""}`, async () => {
+        const f = await stoppedPiStartup({ chat: place !== "" });
         const { commentId, wakeId, run } = await queuedOnce(f);
-        await claimAndCheckOut(f, run);
+        await claimAndCheckOut(f, run, !place.includes("before"));
         const version = (await taskOf(f)).statusVersion;
         // The checked-out run is healthy: dispatch keeps it.
         expect(await dispatch(f, run.id, "running")).toMatchObject({ outcome: "not_stale" });
@@ -1140,6 +1159,195 @@ describe("a person's message after a startup Stop starts a run once the task's r
         expect(again[0]).toMatchObject({ wakeupRequestId: wakeId, contextSnapshot: { savedPersonDecision: { status: "in_progress", statusVersion: version } } });
         // The second run can take the task over from the dropped one.
         await claimAndCheckOut(f, again[0]!);
+      });
+    }
+  });
+
+  describe("the message's run really starts", () => {
+    /** The dispatcher claims and executes the queued run. There is no Runner here, so the agent is a local process, and the
+     * stopped run's remote workspace is not opened again. */
+    async function start(f: Stopped) {
+      await db.update(issues).set({ executionWorkspaceId: null }).where(eq(issues.id, f.issueId));
+      await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "console.log('started')"] } })
+        .where(eq(agents.id, f.agentId));
+      resetProcessRunAdmissionForTests();
+      try {
+        await heartbeatService(db).resumeQueuedRuns();
+        await waitForReal(async () => expect((await laterRuns(f)).filter(run => !run.finishedAt)).toEqual([]), { timeout: 30_000 });
+      } finally {
+        closeProcessRunAdmission();
+      }
+      await heartbeatService(db).drainActiveRunExecutions();
+    }
+
+    /** The only point between the claim and the chat's own step is the claim's write, so a trigger writes there what the route
+     * writes for a person's decision. */
+    async function whenClaimed(change: string, act: () => Promise<void>) {
+      const fn = `post_stop_claimed_${randomUUID().replaceAll("-", "")}`;
+      await db.execute(sql.raw(`create function ${fn}() returns trigger language plpgsql as $$ begin
+        if new.status = 'running' and old.status = 'queued' then
+          update issues set ${change} where id::text = new.context_snapshot->>'issueId';
+        end if;
+        return new; end $$`));
+      await db.execute(sql.raw(`create trigger ${fn} after update on heartbeat_runs for each row execute function ${fn}()`));
+      try {
+        await act();
+      } finally {
+        await db.execute(sql.raw(`drop trigger if exists ${fn} on heartbeat_runs`));
+        await db.execute(sql.raw(`drop function if exists ${fn}()`));
+      }
+    }
+
+    for (const chat of [true, false]) for (const move of [null, "todo", "in_progress", "in_review"] as const) {
+      it(`${chat ? "in a chat" : "on a task"}, ${move ? `moved to ${move} during the save` : "blocked until the save is verified"}: the run starts, and does not take its own start for a person's change`, async () => {
+        const f = await stoppedPiStartup({ chat });
+        const { commentId, wakeId } = await savedWhileRepairing(f);
+        if (move) await decide(f, { status: move });
+        await completeSave(f);
+        await passes(f);
+        expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]);
+        await start(f);
+        expect((await commentRuns(f, commentId)).map(run => [run.status, run.errorCode, run.wakeupRequestId])).toEqual([["succeeded", null, wakeId]]);
+        await expectRecordsKept(f, { [commentId]: "Only April, please." });
+      });
+    }
+
+    for (const [name, change] of [["block", "status = 'blocked', unblock_descriptor = '{\"owner\":\"board\",\"action\":\"Check the saved files first.\"}'::jsonb"],
+      ["move to in_progress", "status = 'in_progress'"], ["move to in_review", "status = 'in_review'"]] as const) {
+      it(`in a chat, a person's ${name} right after the claim: the run is dropped before the chat starts, and the decision stays`, async () => {
+        const f = await stoppedPiStartup({ chat: true });
+        const { commentId, wakeId } = await savedWhileRepairing(f);
+        await completeSave(f);
+        await passes(f);
+        const before = await taskOf(f);
+        await whenClaimed(change, () => start(f));
+        const [dropped, ...more] = await commentRuns(f, commentId);
+        expect(more).toEqual([]);
+        expect(dropped).toMatchObject({ status: "cancelled", resultJson: { savedReceiptReturned: true, savedReceiptStatusVersion: before.statusVersion } });
+        // The person's own status and version: the chat's start wrote nothing, and nothing was prepared for the run.
+        expect(await taskOf(f)).toMatchObject({ status: change.split("'")[1], statusVersion: before.statusVersion + 1 });
+        expect(dropped!.contextSnapshot).not.toHaveProperty("conversationMode");
+        expect(await db.select().from(workspaceOperations).where(eq(workspaceOperations.heartbeatRunId, dropped!.id))).toEqual([]);
+        expect(await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, dropped!.id))).toEqual([]);
+        expect(await wakeOf(f, wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+        await callback(f);
+        await passes(f);
+        expect(await commentRuns(f, commentId)).toHaveLength(1);
+      });
+    }
+
+    describe("in a chat, the person blocks it or moves it to the backlog, and writes again", () => {
+      // The route takes a block with no reason only while the chat is blocked already.
+      const steps = [["a block", BLOCK, "during"], ["a block", BLOCK, "after"], ["a block with no reason", { status: "blocked" }, "during"],
+        ["the backlog", { status: "backlog" }, "during"], ["the backlog", { status: "backlog" }, "after"]] as const;
+      const texts = { first: "Only April, please.", second: "Hello again?" };
+
+      /** The first message, the person's step during the save or once the run is queued, and nothing that starts by itself. */
+      async function silenced(change: Record<string, unknown>, when: "during" | "after", before = false) {
+        const f = await stoppedPiStartup({ chat: true });
+        const { commentId, wakeId } = await savedWhileRepairing(f);
+        const step = async () => { if (before) await comment(f, PERSON, texts.second); await decide(f, change); };
+        if (when === "during") await step();
+        await completeSave(f);
+        await passes(f);
+        if (when === "after") {
+          const [queued] = await commentRuns(f, commentId);
+          await step();
+          expect(await dispatch(f, queued!.id)).toMatchObject({ outcome: "cancelled" });
+        }
+        const task = await taskOf(f);
+        await callback(f);
+        await passes(f);
+        expect((await laterRuns(f)).filter(run => run.status !== "cancelled")).toEqual([]);
+        expect(await taskOf(f)).toMatchObject({ status: change.status, statusVersion: task.statusVersion, unblockDescriptor: task.unblockDescriptor });
+        expect(await wakeOf(f, wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+        return { f, commentId, wakeId, version: task.statusVersion };
+      }
+
+      for (const [name, change, when] of steps) {
+        it(`${name} ${when === "during" ? "during the save" : "after the run is queued"}: silence until the person writes again, then the first message runs, then the second`, async () => {
+          const { f, commentId, wakeId, version } = await silenced(change, when);
+          const next = await comment(f, PERSON, texts.second);
+          await waitForReal(async () => expect((await commentRuns(f, commentId)).some(run => run.status === "queued")).toBe(true), { timeout: 10_000 });
+          expect((await commentRuns(f, commentId)).at(-1)).toMatchObject({ status: "queued", wakeupRequestId: wakeId,
+            contextSnapshot: { wakeCommentIds: [commentId], savedPersonDecision: { status: "todo", statusVersion: version + 1 } } });
+          expect(await taskOf(f)).toMatchObject({ status: "todo", statusVersion: version + 1, unblockDescriptor: null });
+          for (let i = 0; i < 4 && !(await commentRuns(f, next)).some(run => run.finishedAt); i++) {
+            await start(f);
+            await passes(f);
+          }
+          const ran = (await laterRuns(f)).filter(run => run.status !== "cancelled");
+          expect(ran.map(run => [run.status, run.contextSnapshot?.wakeCommentIds])).toEqual([["succeeded", [commentId]], ["succeeded", [next]]]);
+          await expectRecordsKept(f, { [commentId]: texts.first, [next]: texts.second });
+        });
+
+        it(`${name} ${when === "during" ? "during the save" : "after the run is queued"}: a second message written before it does not count`, async () => {
+          await silenced(change, when, true);
+        });
+      }
+
+      for (const [name, change] of [["a block", BLOCK], ["the backlog", { status: "backlog" }]] as const) {
+        it(`${name} during the save, and only then a message: that message runs`, async () => {
+          const f = await stoppedPiStartup({ chat: true });
+          await decide(f, change);
+          const commentId = await comment(f, PERSON, texts.first);
+          await completeSave(f);
+          await passes(f);
+          await start(f);
+          expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["succeeded"]);
+        });
+
+        it(`${name} again, after the second message and before dispatch: the run is dropped, and both messages wait`, async () => {
+          const { f, commentId } = await silenced(change, "during");
+          const next = await comment(f, PERSON, texts.second);
+          await waitForReal(async () => expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]), { timeout: 10_000 });
+          await decide(f, change);
+          expect(await dispatch(f, (await commentRuns(f, commentId))[0]!.id)).toMatchObject({ outcome: "cancelled" });
+          const version = (await taskOf(f)).statusVersion;
+          await callback(f);
+          await passes(f);
+          expect((await laterRuns(f)).map(run => run.status)).toEqual(["cancelled"]);
+          expect(await commentRuns(f, next)).toEqual([]);
+          expect(await taskOf(f)).toMatchObject({ status: change.status, statusVersion: version });
+        });
+      }
+    });
+
+    for (const status of ["todo", "in_progress", "in_review"] as const) for (const moved of [false, true]) {
+      it(`control: an ordinary message in a chat in ${status}, with no Stop before it${moved ? ", and a person's move right after the claim" : ""}: its run starts`, async () => {
+        const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+        await db.insert(authUsers).values({ id: PERSON, name: "Task owner", email: `${PERSON}@example.test`, createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+        await db.insert(companies).values({ id: companyId, name: "Reports", issuePrefix: `P${companyId.replaceAll("-", "").slice(0, 7)}`,
+          defaultResponsibleUserId: PERSON, requireBoardApprovalForNewAgents: false });
+        await db.insert(companyMemberships).values({ companyId, principalId: PERSON, principalType: "user", status: "active", membershipRole: "owner" });
+        await db.insert(agents).values({ id: agentId, companyId, name: "Writer", adapterType: "paperclip_runner", status: "idle",
+          runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } } });
+        await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status, assigneeAgentId: agentId, responsibleUserId: PERSON,
+          conversationAgentId: agentId, conversationUserId: PERSON, conversationState: "active" });
+        const f = { companyId, agentId, issueId, runId: randomUUID(), chat: true } as Stopped;
+        const commentId = await comment(f, PERSON, "Which months are done?");
+        await waitForReal(async () => expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]), { timeout: 10_000 });
+        if (moved) await whenClaimed("status = case when status = 'in_review' then 'todo' else 'in_review' end", () => start(f));
+        else await start(f);
+        const [run, ...more] = await commentRuns(f, commentId);
+        expect(more).toEqual([]);
+        expect(run).toMatchObject({ status: "succeeded", contextSnapshot: { conversationMode: true } });
+        // It carries no saved decision, so the chat's start decides nothing about it.
+        expect(run!.contextSnapshot).not.toHaveProperty("savedPersonDecision");
+      });
+    }
+
+    for (const status of ["todo", "in_review"] as const) {
+      it(`in a chat, a message that waited on another hold, the chat in ${status}: its run starts too`, async () => {
+        const f = await stoppedPiStartup({ chat: true });
+        const { commentId, wakeId } = await savedWhileRepairing(f);
+        await waitsOnAnotherHold(f, wakeId);
+        await decide(f, { status });
+        await completeSave(f);
+        await passes(f);
+        expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]);
+        await start(f);
+        expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["succeeded"]);
       });
     }
   });

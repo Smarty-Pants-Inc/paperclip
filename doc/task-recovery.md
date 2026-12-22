@@ -155,6 +155,11 @@ task lock:
 - The message may start while the task is Todo, In progress or In review, or
   while it is blocked only by that hold. Any newer block, and Done, Cancelled or
   Backlog, keep the message saved.
+- Nobody reopens a chat for a new message, as the comment route reopens a task.
+  So when a person blocks a chat or moves it to Backlog, the saved messages wait,
+  and a message that the person writes after that step lets them go on: admission
+  reopens the chat with the run, and the oldest message starts first. A message
+  written before the step does not count.
 - The hold is the one the message's wait names, also under a Pause. It stays
   locked until the decision commits. A message is matched to a hold by time only
   when its wait names none.
@@ -174,6 +179,11 @@ task lock:
   itself only while the task is still at that version. After any other change it
   waits for new input from a person: their next message, a Retry, or a move that
   starts a run of its own, which takes the message along.
+- A chat's turn moves the chat to In progress itself, before any checkout. Under
+  the same task lock it first asks whether the saved decision still holds. If a
+  person changed the chat since the claim, it writes nothing, and dispatch hands
+  the message back. Otherwise the run's decision moves to the version that the
+  turn's own step made, so no later check takes that step for a person's change.
 - A newer message that already waits is such input, whether it was written before
   or after the change. The older message then starts first, so a newer one never
   overtakes it.
