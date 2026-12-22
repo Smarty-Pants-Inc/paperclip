@@ -136,6 +136,15 @@ describeEmbeddedPostgres("a declared successor to the pack of a kept Pi conversa
           nativeProviderPackAdmissionPredecessor: { runId, providerPackDigest: x.digest, successorDigest: y.digest } });
         expect(await onDisk()).toBe(y.digest);
         expect((await prior()).hash).toBe(original.hash);
+        // The driver record follows the launch: one without an attachment to read it from doesn't keep an earlier value.
+        const driver = { command: "/pack/dist/cli/pi-rpc-command.sh", packRoot: "/pack", insideAdmittedPack: true };
+        const recorded = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nextId)))[0]!.runnerProfileJson!.nativeProviderPackDriver;
+        rememberAdmittedNativeProviderPack(session, { ...selection, driver });
+        expect(await record()).toBe(true);
+        expect(await recorded()).toEqual(driver);
+        rememberAdmittedNativeProviderPack(session, selection);
+        expect(await record()).toBe(true);
+        expect(await recorded()).toBeNull();
       } finally { await session.close({ reason: "finished" }); }
     }, 30_000);
 });

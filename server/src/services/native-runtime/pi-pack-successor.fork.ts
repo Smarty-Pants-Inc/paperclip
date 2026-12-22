@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { canonicalProviderPackJson, providerPackProxy, type AdmittedProviderPackReceipt, type ProviderPackIdentity } from "./provider-pack-compatibility.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
@@ -16,6 +17,20 @@ export type PiPackDriver = { command: string; packRoot: string; insideAdmittedPa
 /** runnerd's build metadata says whether a fresh run.attach may name a new driver command for a stopped Pi session. */
 export function readPiDriverCommandCapability(metadata: Record<string, unknown>): boolean {
   return Array.isArray(metadata.piRunAttachCapabilities) && metadata.piRunAttachCapabilities.includes("driver_command");
+}
+
+// Prints two fields, never the file: a provider state can be large and can hold a provider's credentials.
+const SAVED_PI_DRIVER_SCRIPT = `const s=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));
+const c=s.schema==="paperclip.runner.codex-provider-state.v1"&&s.config&&s.config.provider==="pi_rpc"?s.config:{};
+process.stdout.write(JSON.stringify({command:c.command??null,model:c.model??null}))`;
+
+/** The driver command and the model in a stopped Runner's own provider state on its box: what a Runner accepted last. Null
+ * when the state can't be read or names no absolute path. */
+export async function readRemotePiDriver(runner: Pick<CommandManagedRuntimeRunner, "execute">, statePath: string): Promise<{ command: string; model: string | null } | null> {
+  const read = await runner.execute({ command: "node", args: ["-e", SAVED_PI_DRIVER_SCRIPT, statePath], bypassSession: true, timeoutMs: 10_000 });
+  if (read.exitCode !== 0 || read.timedOut) return null;
+  const { command, model } = JSON.parse(read.stdout) as { command: unknown; model: unknown };
+  return typeof command === "string" && posix.isAbsolute(command) ? { command, model: typeof model === "string" ? model : null } : null;
 }
 
 /** From the attachment runnerd accepted, and the root of the pack this run was admitted on. */

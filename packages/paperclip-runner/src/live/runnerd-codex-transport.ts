@@ -2171,6 +2171,13 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
    * this answer a kept session keeps its recorded command.
    */
   runnerTakesPiDriverCommand?: () => boolean;
+  /**
+   * Fork (pi_rpc): the driver command and the model in the Runner's own saved provider state, which is what a Runner
+   * accepted last. Null when that state can't be read or names no command.
+   */
+  readSavedPiDriver?: () => Promise<{ command: string; model: string | null } | null>;
+  /** Fork (pi_rpc): the queued run.attach, never sent, now names this launch's driver instead of `previousCommand`. */
+  onUnsentPiDriverRenamed?: (renamed: { commandId: string; payload: Record<string, unknown>; previousCommand: string }) => void;
   piRuntimeDirectory?: string;
   piResourcesDirectory?: string;
   environment?: NodeJS.ProcessEnv;
@@ -6605,6 +6612,29 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return operation;
   }
 
+  /**
+   * Fork (pi_rpc): the launcher calls this once the Runner program it is about to start is known. That program may be older
+   * than the one the queued run.attach was written for (the controller stopped before a Runner started, or this run's
+   * template comes from such a run). A program that can't take a new driver command gets the one its own saved state holds.
+   * Without that answer the attachment stays as it is, and the Runner compares it with its state and refuses a difference.
+   * So does a replayed attachment for another model: the Runner would take the model, and a driver that doesn't list it
+   * would end the conversation instead of refusing the attachment. A run's own, just written, chooses its model as always.
+   */
+  async #nameSavedPiDriver(core: DurablePrpControlPlane, replayed: boolean): Promise<void> {
+    if (this.options.provider !== "pi_rpc" || !this.options.readSavedPiDriver
+      || this.options.runnerTakesPiDriverCommand?.() === true) return;
+    const unsent = core.unsentPiDriver();
+    if (!unsent) return;
+    const saved = await this.options.readSavedPiDriver().catch(() => null);
+    this.#assertStartupOpen();
+    if (!saved || saved.command === unsent.command || (replayed && saved.model !== unsent.model)) return;
+    const renamed = core.renameUnsentPiDriver(saved.command);
+    if (!renamed) return;
+    if (this.#runAttachTemplate !== null) this.#runAttachTemplate = structuredClone(renamed.payload);
+    this.options.onUnsentPiDriverRenamed?.({ ...renamed, previousCommand: unsent.command });
+    this.#diagnostic("this Runner program can't take a new Pi driver; the queued attachment names the one its saved state holds");
+  }
+
   async #refreshBootstrapTicket(core: DurablePrpControlPlane): Promise<string> {
     this.#assertStartupOpen();
     const ticket = core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
@@ -8667,7 +8697,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           isRunnerConnected: () => core.activeRunnerConnectionCount() > 0,
           refreshBootstrapTicket: () => warmRecovery
             ? this.#refreshWarmTransitionBootstrapTicket(core, warmRecovery)
-            : this.#refreshBootstrapTicket(core),
+            : this.#nameSavedPiDriver(core, freshlyQueuedRunAttachId === null).then(() => this.#refreshBootstrapTicket(core)),
         });
     if (handle) {
       this.#handle = handle;

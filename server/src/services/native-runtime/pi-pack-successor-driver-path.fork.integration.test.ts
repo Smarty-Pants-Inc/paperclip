@@ -334,7 +334,7 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
         environmentId, leaseId, remoteCwd, runner: { ...runner, execute: async command =>
           // Only the new question about the saved driver: node on the box's own provider state.
           !savedStateReadable && command.command === "node" && command.args?.at(-1)?.endsWith("/codex-provider-state.json")
-            ? { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "unreadable" } : runner.execute(command) }, effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true,
+            ? { exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "unreadable", pid: null, startedAt: new Date().toISOString() } : runner.execute(command) }, effectiveCapabilities: { runnerWebSocketIngress: true, reusableLeases: true,
           nativeSyncIn: true, nativeSyncOut: true, persistentProcessSessions: false, independentControlCommands: true,
           incrementalSessionOutput: false, concurrentSyncOperations: false, duplexCommandStream: false },
         sandboxLeaseAcquisition: { outcome: acquisition, providerLeaseId }, ...(input.perTurn ? { reusableLeaseConfigured: false } : {}),

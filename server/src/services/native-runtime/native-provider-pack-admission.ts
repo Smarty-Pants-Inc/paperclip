@@ -268,12 +268,13 @@ async function recordNativeProviderPackAdmissionOnce(db: Db, input: AdmissionInp
       && receipt.inheritedFromRunId === undefined && run.profile?.nativeProviderArtifacts == null;
     const verified = receipt != null && (previous == null ? current.state === "pending" : unchanged || superseded);
     // Fork (pi_rpc): the receipt names the pack; this one field names the driver that ran, and whether it is that pack's own.
-    const driver = selection?.driver && canonicalProviderPackJson(run.profile?.nativeProviderPackDriver ?? null)
-      !== canonicalProviderPackJson(selection.driver) ? selection.driver : undefined;
-    if (verified && current.state === "verified" && !driver) return true;
+    // Without an attachment to read it from, an earlier value says nothing about this launch and goes.
+    const driver = selection?.driver ?? null;
+    const driverChanged = selection != null && canonicalProviderPackJson(run.profile?.nativeProviderPackDriver ?? null) !== canonicalProviderPackJson(driver);
+    if (verified && current.state === "verified" && !driverChanged) return true;
     const patch = { ...(verified && (previous == null || superseded) ? { nativeProviderPackAdmission: receipt } : {}),
       ...(verified && previous == null && link ? { nativeProviderPackAdmissionPredecessor: link } : {}),
-      ...(verified && driver ? { nativeProviderPackDriver: driver } : {}),
+      ...(verified && driverChanged ? { nativeProviderPackDriver: driver } : {}),
       ...(run.profile?.nativeProviderPackAdmissionRecovery != null ? { nativeProviderPackAdmissionRecovery: null } : {}),
       nativeProviderPackAdmissionState: { ...nativeProviderPackAdmissionPending(input.admissionEpoch), state: verified ? "verified" : "unknown" } };
     const saved = await tx.update(heartbeatRuns).set({

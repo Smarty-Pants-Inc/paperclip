@@ -78,7 +78,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 // Fork (pi_rpc): a declared successor pack, and the driver it runs.
-import { piPackDriver, readColdPiLaunch, readPiDriverCommandCapability } from "./pi-pack-successor.fork.js";
+import { piPackDriver, readColdPiLaunch, readPiDriverCommandCapability, readRemotePiDriver } from "./pi-pack-successor.fork.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
@@ -27310,6 +27310,17 @@ async function createRunnerdBackendWithinSessionClaim(
           piProxyPath: posix.join(activeRemoteProviderPackRoot, "dist/cli/pi-rpc-command.sh"),
           // Fork (pi_rpc): a conversation that moved to a successor pack starts that pack's driver, when this runnerd can.
           runnerTakesPiDriverCommand: () => remoteNativeArtifacts?.takesPiDriverCommand() === true,
+          // When it can't, the attachment names the driver in the box's own saved Runner state.
+          readSavedPiDriver: async () => remoteCommandRunner && remoteStateDirectory
+            ? readRemotePiDriver(remoteCommandRunner, posix.join(remoteStateDirectory, runnerProviderStateFilename(input.execution))) : null,
+          onUnsentPiDriverRenamed: renamed => {
+            // The retired-Runner receipt holds the queued attachment's digest. This one field is the only change it follows.
+            const receipt = input.unsentAttachAfterRetiredRunnerExit;
+            const proven = { ...renamed.payload, provider: { ...record(renamed.payload.provider), command: renamed.previousCommand } };
+            if (receipt?.attach.commandId === renamed.commandId && receipt.attach.payloadSha256 === nativeSha256(proven)) {
+              receipt.attach = { commandId: renamed.commandId, payloadSha256: nativeSha256(renamed.payload) };
+            }
+          },
           piResourcesDirectory: posix.join(activeRemoteProviderPackRoot, expectedProviderPackManifest.payload.pi_rpc.resources.path),
         } : {}),
         ...(openCodeLaunchArtifacts ? {
