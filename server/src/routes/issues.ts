@@ -36,6 +36,7 @@ import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-noti
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
 import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
+import { heartbeatRunJsonKeys } from "../services/heartbeat/run-json-keys.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
@@ -7620,7 +7621,21 @@ export function issueRoutes(
         id: heartbeatRuns.id,
         companyId: heartbeatRuns.companyId,
         agentId: heartbeatRuns.agentId,
-        contextSnapshot: heartbeatRuns.contextSnapshot,
+        // Every key isStatusOnlyRecoveryContext and
+        // deriveRecoveryCommentPresentation read.
+        contextSnapshot: heartbeatRunJsonKeys(
+          heartbeatRuns.contextSnapshot,
+          [
+            "recoveryIntent",
+            "allowDeliverableWork",
+            "allowDocumentUpdates",
+            "resumeRequiresNormalModel",
+            "wakeReason",
+            "recoveryCause",
+            "paperclipWake",
+          ],
+          { paperclipWake: ["reason", "recovery"] },
+        ),
       })
       .from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, runId))
