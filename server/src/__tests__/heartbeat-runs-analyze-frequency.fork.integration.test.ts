@@ -186,6 +186,17 @@ const privateCluster = !process.env.PAPERCLIP_TEST_DATABASE_URL && !process.env.
       return out;
     };
 
+    // The planner prices an index-only scan by the share of pages marked all-visible. VACUUM marks none while any other
+    // transaction holds an older snapshot, and that changes plans by itself. This case is about the age of the
+    // statistics, so both readings get the same share, and autovacuum leaves the two tables alone.
+    const plansAllVisible = async () => {
+      await run(`select pg_restore_relation_stats('schemaname', 'public', 'relname', relname::text, 'relallvisible', relpages)
+        from pg_class where oid in ('heartbeat_runs'::regclass, 'issues'::regclass)`);
+      return plans();
+    };
+    await run(`alter table heartbeat_runs set (autovacuum_enabled = false)`);
+    await run(`alter table issues set (autovacuum_enabled = false)`);
+
     // This file's earlier case made autovacuum visit every second; the changes below must not be analyzed meanwhile.
     if (privateCluster) {
       await run(`alter system reset autovacuum_naptime`);
@@ -204,9 +215,9 @@ const privateCluster = !process.env.PAPERCLIP_TEST_DATABASE_URL && !process.env.
       from generate_series(1, ${ROWS / 5}) g`);
     // As in production, autovacuum keeps vacuuming (it updates the table's row and page counts) while analyzing less often.
     await run(`vacuum heartbeat_runs`);
-    const older = await plans();
+    const older = await plansAllVisible();
     await run(`analyze heartbeat_runs`);
-    const fresh = await plans();
+    const fresh = await plansAllVisible();
     expect(older).toEqual(fresh);
   }, 180_000);
 });
