@@ -18,6 +18,7 @@ import { logActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import type { CancelRunOptions } from "./heartbeat/run-control.js";
+import { isHeartbeatRunTerminalStatus } from "./heartbeat/terminal-status.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { activeNativeExecutionRunIds } from "./native-runtime/native-active-runs.js";
 import { pinKeptRestart, RUN_STALLED_CODE } from "./native-runtime/kept-restart-source.fork.js";
@@ -26,6 +27,7 @@ import type { NativeTaskSessionPublicationContext } from "./native-runtime/nativ
 import { sharedAudienceSessionParams } from "./managed-ai-session-personal-use.js";
 import { readUnreadSteeredMessages } from "./native-runtime/unread-steered-messages.js";
 import type { NativeExecutionInput, PrpEvent, PrpStructuredRunResult } from "../vendor/paperclip-runner/index.js";
+import { requestedRunCancellation } from "./run-cancellation.js";
 import { processMayOwnRuns } from "./server-process-role.js";
 import { releaseSteer } from "./steered-wake-release.js";
 
@@ -153,7 +155,7 @@ async function isSecondStallInARow(tx: Tx, run: Run, issueId: string, turnId: st
   return !(accepted && Number.isFinite(cursor) && cursor > accepted.sourceSeq);
 }
 
-const mark = (stop: StallTurnStop) => sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ stallTurnStop: stop })}::jsonb`;
+const stoppedReason = (stop: StallTurnStop) => `Paperclip stopped this run: its turn made no progress for ${minutes(stop.limitMs)}.`;
 
 /**
  * Decide and record the next step under the task's and the run's row locks. Everything that can overtake the stop (an
@@ -164,6 +166,7 @@ async function claimStalledTurn(db: Db, companyId: string, runId: string, limits
   const [found] = await db.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(runScope(companyId, runId));
   const issueId = found?.issueId;
   if (!issueId) return { kind: "none" };
+  const { runCancellationFenceSql } = await import("./heartbeat/run-control.js");
   return db.transaction(async (tx): Promise<Claim> => {
     // The order of every Stop: the task, then the run.
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
@@ -189,7 +192,11 @@ async function claimStalledTurn(db: Db, companyId: string, runId: string, limits
     if (!progress) return { kind: "none" };
 
     const save = async (kind: "interrupt" | "cancel" | "unsettled", stop: StallTurnStop): Promise<Claim> => {
-      const [marked] = await tx.update(heartbeatRuns).set({ resultJson: mark(stop) }).where(and(runScope(companyId, runId),
+      // The cancellation's own fence is written with this decision, under the same locks. The cancellation only finishes
+      // it, so nothing that lands between the two finds a run whose stop is decided and not yet recorded.
+      const base = kind === "cancel" ? runCancellationFenceSql({ cancellation: requestedRunCancellation({}, stoppedReason(stop)),
+        errorCode: RUN_STALLED_CODE, preserveCancellation: true }) : sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)`;
+      const [marked] = await tx.update(heartbeatRuns).set({ resultJson: sql`${base} || ${JSON.stringify({ stallTurnStop: stop })}::jsonb` }).where(and(runScope(companyId, runId),
         eq(heartbeatRuns.status, "running"))).returning();
       if (!marked) return { kind: "none" };
       // The hold is there before the run is cancelled: from then on no other path starts a run for this task by itself.
@@ -292,7 +299,7 @@ export function createStalledTurnStop(db: Db, cancelRun: (runId: string, reason:
       await activity("heartbeat.stalled_turn_interrupted", { acknowledged: outcome !== null });
       return { stopped: outcome !== null, retryAt: Date.parse(stop.nextCheckAt) };
     }
-    const reason = `Paperclip stopped this run: its turn made no progress for ${minutes(stop.limitMs)}.`;
+    const reason = stoppedReason(stop);
     const cancelled = await cancelRun(runId, reason, { errorCode: RUN_STALLED_CODE, expectedStatus: "running", finishRecordedStop: true,
       suppressImmediateRecovery: true, eventMessage: reason, eventPayload: { reason: RUN_STALLED_CODE, turnId: stop.turnId },
       onSettlementError: error => logger.warn({ runId, errorName: error instanceof Error ? error.name : typeof error }, "stalled run: cleanup after its stop failed"),
@@ -353,13 +360,19 @@ export async function logInterruptedStall(db: Pick<Db, "select">, run: Pick<Run,
  * steered into the turn and never read wait again. Once the stop is proven and the run's executor is done, the hold pins
  * the conversation's saved point and says whose message goes on from it: an event that lands after the pin would undo
  * it. Without that proof the hold stays the board's, with no point and no promise. Every step is safe to repeat, and a
- * hold that a message has already settled is left alone.
+ * hold that a message has already settled is left alone. A run that ended in any other way before its stop was done keeps
+ * no hold.
  */
 export async function settleStalledHold(db: Db, input: { companyId: string; runId: string }): Promise<void> {
   const { companyId, runId } = input;
-  const [found] = await db.select({ issueId: heartbeatRuns.nativeIssueId, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(runScope(companyId, runId));
-  if (found?.errorCode !== RUN_STALLED_CODE || !found.issueId) return;
+  const [found] = await db.select({ issueId: heartbeatRuns.nativeIssueId, errorCode: heartbeatRuns.errorCode, status: heartbeatRuns.status })
+    .from(heartbeatRuns).where(runScope(companyId, runId));
+  if (!found?.issueId) return;
   const issueId = found.issueId;
+  if (found.errorCode !== RUN_STALLED_CODE) {
+    if (isHeartbeatRunTerminalStatus(found.status)) await withdrawStalledHold(db, { companyId, runId, issueId });
+    return;
+  }
   const unread = await readUnreadSteeredMessages(db, { companyId, runId, issueId });
   await db.transaction(async tx => {
     // The coordinator, the task, then the run: the order of the run's own finalization.
@@ -408,6 +421,20 @@ export async function settleStalledHold(db: Db, input: { companyId: string; runI
     }
     if (Object.keys(released).length) await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} ||
       ${JSON.stringify({ steeredWakeReleases: released })}::jsonb` }).where(runScope(companyId, runId));
+  });
+}
+
+/** The run ended by itself, or by someone else's Stop, before the stall's stop was done. The hold that this stop wrote
+ * says something untrue now, and it would keep back the task's next run: it goes, and the wakes behind it go on. */
+async function withdrawStalledHold(db: Db, { companyId, runId, issueId }: { companyId: string; runId: string; issueId: string }) {
+  const own = and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.status, "active"),
+    inArray(issueRecoveryActions.cause, [STALLED_CONVERSATION_KEPT, STALLED_STOP_UNSETTLED]), sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`);
+  const [held] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(own).limit(1);
+  if (held) await db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("no key update");
+    await issueRecoveryActionService(tx as unknown as Db).resolveActiveForIssue({ companyId, sourceIssueId: issueId, actionId: held.id, status: "resolved",
+      outcome: "restored", resolutionNote: "The run ended before its stop was done." }, tx);
+    await notifyDeferredWakesForIssue(tx, { companyId, issueId });
   });
 }
 

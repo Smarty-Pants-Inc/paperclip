@@ -5441,12 +5441,12 @@ export function heartbeatService(
         // Fork: the run that this stalled turn owes was saved with the run's end. Start it now that the run is over; a
         // server that starts later finds the same record (stalled-turn.fork.ts).
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status) && latestRun.resultJson?.stallTurnStop) {
-          await dispatchPendingNativeStatusWakeups({ companyId: latestRun.companyId })
-            .catch(error => logger.warn({ err: error, runId: run.id }, "Could not start the run that a stalled turn owes"));
           if (taskSessionPublication) await saveStalledFirstConversation(db, { companyId: latestRun.companyId, runId: latestRun.id, context: taskSessionPublication })
             .catch(error => logger.warn({ err: error, runId: run.id }, "Could not save a stalled run's conversation to its task"));
           await settleStalledHold(db, { companyId: latestRun.companyId, runId: latestRun.id })
             .catch(error => logger.warn({ err: error, runId: run.id }, "Could not pin a stalled run's conversation"));
+          await dispatchPendingNativeStatusWakeups({ companyId: latestRun.companyId })
+            .catch(error => logger.warn({ err: error, runId: run.id }, "Could not start the run that a stalled turn owes"));
           await logInterruptedStall(db, latestRun)
             .catch(error => logger.warn({ err: error, runId: run.id }, "Could not log how a stalled turn ended"));
         }

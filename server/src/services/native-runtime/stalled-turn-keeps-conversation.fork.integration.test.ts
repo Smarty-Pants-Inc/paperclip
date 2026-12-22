@@ -331,6 +331,11 @@ child.on('exit', code => process.exit(code ?? 0));
     /** A tool call of the open turn, as the provider reports it. */
     const tool = (state: "started" | "updated" | "completed", id: string) => say(`item/${state}`, { item: { id, type: "commandExecution",
       command: "wait-for-build", status: state === "completed" ? "completed" : "inProgress", ...(state === "completed" ? { exitCode: 0 } : {}) } });
+    /** The provider ends its open turn by itself, with its last reply. */
+    async function endTurn(turnId: string) {
+      await say("item/completed", { item: { id: "last", type: "agentMessage", text: "April checked.", phase: "final_answer" } });
+      await say("turn/completed", { turn: { id: turnId, status: "completed" } });
+    }
     const say = (method: string, params: Record<string, unknown>) => appendFile(say_, `${JSON.stringify({ method, params })}\n`);
     /** The runs that were started for this message, or that took it with them. */
     const delivered = async (commentId: string) => (await runs()).filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(commentId))
@@ -340,7 +345,7 @@ child.on('exit', code => process.exit(code ?? 0));
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, first: first!, drain, runs, read,
       /** The provider's own conversation, as the task's first run saved it. */
       thread: (first?.runnerProfileJson?.sessionCheckpoint as { sessionId: string } | undefined)?.sessionId, issue, eventsOf, comment, stop, hold, opened,
-      openTurn, quiet, workers, agentComment, stateDirectories, serverGoes, serverComes, setting, delivered, tool, toolEvents, say, newSessionLine, working, handBack: (ids: string[]) => writeFile(returned, JSON.stringify(ids)),
+      openTurn, quiet, workers, agentComment, stateDirectories, serverGoes, serverComes, setting, delivered, tool, toolEvents, say, endTurn, newSessionLine, working, handBack: (ids: string[]) => writeFile(returned, JSON.stringify(ids)),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
   type Task = Awaited<ReturnType<typeof task>>;
@@ -908,6 +913,45 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_stop_unsettled", ownerType: "board" }]);
       expect(await t.runs()).toHaveLength(2);
     } finally { await t.db.execute(sql`drop trigger no_end on heartbeat_runs`); }
+  });
+
+  scenario("a cancellation that failed, and a turn that then ends by itself: the hold goes, and the task goes on by itself", async () => {
+    const t = await task();
+    const run = await t.openTurn(t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
+    await t.quiet(run, 31);
+    await t.workers();
+    await t.quiet(run, 2);
+    // The stop is decided, and the cancellation after it cannot be saved.
+    await t.db.execute(sql`create or replace function no_cancellation() returns trigger as $$ begin raise exception 'the cancellation cannot be saved'; end $$ language plpgsql`);
+    await t.db.execute(sql.raw(`create trigger no_cancellation before update on heartbeat_runs for each row when (new.id = '${run}'
+      and old.result_json #> '{stallTurnStop,cancelAttempts}' is not null and new.result_json ? 'startupCancellation') execute function no_cancellation()`));
+    try { await t.workers(); } finally { await t.db.execute(sql`drop trigger no_cancellation on heartbeat_runs`); }
+    const stopped = await t.read(run);
+    expect(stopped.status).toBe("running");
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_stop_unsettled" }]);
+    await t.hold();
+    await t.endTurn((stopped.resultJson?.stallTurnStop as { turnId: string }).turnId);
+    await waitForCondition("the run ended by itself", async () => (await t.read(run)).status !== "running", 30_000);
+    t.working.push(t.workers(), t.workers());
+    await expectSameConversation(t, await t.opened("the next run's turn is open"));
+    expect(await activeHolds(t)).toEqual([]);
+    expect(await t.runs()).toHaveLength(3);
+  });
+
+  scenario("the decision to cancel a stalled run and the cancellation's fence are saved as one", async () => {
+    const t = await task();
+    const run = await t.openTurn(t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
+    await t.quiet(run, 31);
+    await t.workers();
+    await t.quiet(run, 2);
+    // Between the two, a result that lands would be cancelled by a stop that was decided without it.
+    await t.db.execute(sql`create or replace function no_gap() returns trigger as $$ begin raise exception 'decided, and not fenced'; end $$ language plpgsql`);
+    await t.db.execute(sql.raw(`create trigger no_gap before update on heartbeat_runs for each row when (new.id = '${run}' and new.status = 'running'
+      and new.result_json #> '{stallTurnStop,cancelAttempts}' is not null and not new.result_json ? 'startupCancellation') execute function no_gap()`));
+    try { await t.workers(); await Promise.all(t.working); } finally { await t.db.execute(sql`drop trigger no_gap on heartbeat_runs`); }
+    expect(await t.read(run)).toMatchObject({ status: "cancelled", errorCode: "run_stalled" });
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_conversation_kept" }]);
+    await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
   });
 
   scenario("what the provider still reports while the cancelled run closes does not cost the task its conversation", async () => {

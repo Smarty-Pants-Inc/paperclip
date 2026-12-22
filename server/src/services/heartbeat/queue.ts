@@ -198,7 +198,7 @@ import {
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { stalledConversationKeptFor } from "../native-runtime/kept-restart-source.fork.js";
-import { hasRunAfterStalledRun, heldAfterSecondStall, STALLED_CONVERSATION_KEPT, stalledTurnContinuationSource } from "../stalled-turn.fork.js";
+import { hasRunAfterStalledRun, heldAfterSecondStall, settleStalledHold, STALLED_CONVERSATION_KEPT, stalledTurnContinuationSource } from "../stalled-turn.fork.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
@@ -7887,6 +7887,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           deferred += 1;
           continue;
         }
+        // The run ended by itself while its stop was under way, and its server may be gone: that stop's hold is no reason to wait.
+        await settleStalledHold(db, { companyId: candidate.companyId, runId: stalledRunId });
       }
       const existingDispatch: NativeDispatchRow | null = usePrepared
         ? await nativeStatusWakeDispatchLookupStatement(db)
