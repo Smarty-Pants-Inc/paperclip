@@ -8880,6 +8880,10 @@ async function migrateRunnerdStateRoot(input: {
           scrubRunnerdQuarantineLaunchState(scoped);
           archiveRunnerdStateKeepingBackup(scoped);
           await restorePerTurnRunnerdController(input);
+          // The restored journal names the run before this one. Judge that owner as any start does: when it ended
+          // without a saved session, it is retired here and its older backup is not loaded.
+          const restored = readRunnerdDurableIdentity(scoped);
+          if (restored && restored.runId !== input.execution.binding.runId) return migrateRunnerdStateRoot(input);
         } else {
           quarantineRunnerdStateRoot(scoped, "identity_indeterminate");
         }
