@@ -116,12 +116,21 @@ describe("connection-intent tool grants on a company-wide install", () => {
     expect(tool).toBeDefined();
     const call = () => request("/api/tool-gateway/tools/call", { tool: tool.name, parameters: {} }, headers);
     expect(await call()).toMatchObject({ status: 200, body: { status: "completed" } });
+    const fresh = async () => {
+      const opened = await request("/api/tool-gateway/sessions", { ...scope, issueId });
+      expect(opened.status).toBe(201);
+      const own = { "x-paperclip-tool-gateway-token": opened.body.token };
+      const seen = await request("/api/tool-gateway/tools", undefined, own);
+      const names = (seen.body.tools ?? seen.body).map((entry: { catalogEntryId: string }) => entry.catalogEntryId);
+      const answer = await request("/api/tool-gateway/tools/call", { tool: tool.name, parameters: {} }, own);
+      return { listed: names.includes(catalogEntryId), answer };
+    };
     const archive = () => request(`/api/tool-profiles/${profileId}`, { status: "archived" }, {}, "PATCH");
     const disable = () => request(`/api/tool-profiles/${profileId}`, { status: "disabled" }, {}, "PATCH");
     const unbind = () => request(`/api/companies/${companyId}/tools/profiles/${profileId}/unbind`, { targetType: "agent", targetId: agentId });
     const remove = () => request(`/api/tool-profiles/${profileId}`, { force: true }, {}, "DELETE");
     const revoke = () => request(`/api/tool-connections/${connectionId}/grants/${grantId}`, undefined, {}, "DELETE");
-    return { companyId, connectionId, agentId, catalogEntryId, profileId, grantId, policies, granted, call, archive, disable, unbind, remove, revoke };
+    return { companyId, connectionId, agentId, catalogEntryId, profileId, grantId, policies, granted, call, fresh, archive, disable, unbind, remove, revoke };
   }
 
   for (const action of ["archive", "disable", "unbind", "remove"] as const) {
@@ -132,6 +141,31 @@ describe("connection-intent tool grants on a company-wide install", () => {
       expect(await f.call()).toMatchObject({ status: 403, body: { reasonCode: "low_trust_default_deny" } });
       expect(reads).toBe(before);
       expect(await f.policies()).toHaveLength(0);
+    });
+  }
+
+  it("lists and completes in a fresh session while the grant stands", async () => {
+    const f = await fixture();
+    const now = await f.fresh();
+    expect(now.listed).toBe(true);
+    expect(now.answer).toMatchObject({ status: 200, body: { status: "completed" } });
+  });
+
+  for (const way of ["unbind", "disabled", "archived", "exclude"] as const) {
+    it(`neither lists nor completes the tool in a fresh session after ${way}`, async () => {
+      const f = await fixture();
+      if (way === "unbind") expect(await f.unbind()).toMatchObject({ status: 200 });
+      else if (way === "exclude") {
+        const [entry] = await server.db.select().from(toolProfileEntries).where(and(
+          eq(toolProfileEntries.profileId, f.profileId), eq(toolProfileEntries.catalogEntryId, f.catalogEntryId),
+        ));
+        expect(await request(`/api/tool-profile-entries/${entry!.id}`, { effect: "exclude" }, {}, "PATCH")).toMatchObject({ status: 200 });
+      } else expect(await request(`/api/tool-profiles/${f.profileId}`, { status: way }, {}, "PATCH")).toMatchObject({ status: 200 });
+      const before = reads;
+      const after = await f.fresh();
+      expect.soft(after.listed).toBe(false);
+      expect.soft(after.answer.status).toBe(403);
+      expect.soft(reads).toBe(before);
     });
   }
 
