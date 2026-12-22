@@ -238,8 +238,8 @@ async function explicitlyRetired(tx: Tx, row: Snapshot) {
 class RestoreFirst extends Error {
   constructor(readonly save: Snapshot) { super("workspace_save_restore_first"); }
 }
-/** The proof is about these stored bytes and this list. Every later check reads the bytes again. */
-const restoreKey = (save: Snapshot) => `${save.id}:${save.sha256}:${save.manifestDigest}`;
+/** The proof is about this company's save, these stored bytes and this list. Every later check reads the bytes again. */
+const restoreKey = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
 
 async function passes(storage: StorageService, save: Snapshot, role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
   const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
@@ -293,6 +293,16 @@ async function restoreCommitted(tx: Tx, row: Snapshot) {
   if (row.status === "committed" && !row.deleteAfter && !row.lastError && !retentionPin && !retentionDueAt && !unpublishedClaim) return;
   await tx.update(snapshot).set({ status: "committed", deleteAfter: null, lastError: null, metadata })
     .where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
+}
+
+/** From when on this save may be deleted. The claim and the retry after an error must agree: a retry time that is
+ * written on a save before this moment would become its deadline, days too early. */
+function deletionDeadline(row: Snapshot, at: Date) {
+  if (row.deleteAfter) return row.deleteAfter;
+  if (row.status === "delete_requested") return at;
+  const unfinished = row.status === "pending" || row.status === "uploaded";
+  return (row.status === "superseded" ? date(row.metadata?.retentionDueAt) : null)
+    ?? new Date((unfinished ? row.createdAt : at).getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
 }
 
 /** Producers wake this owner; pinned history carries no speculative retry. */
@@ -424,16 +434,14 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             }
             return null;
           }
-          const deadline = row.deleteAfter ?? (row.status === "superseded" ? date(row.metadata?.retentionDueAt) : null)
-            ?? new Date((row.status === "pending" || row.status === "uploaded" ? row.createdAt.getTime() : at.getTime()) + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
-          if (row.status !== "delete_requested" && deadline > at) {
-            if (dryRun) return null;
+          const deadline = deletionDeadline(row, at);
+          if (deadline > at) {
+            if (dryRun || row.status === "delete_requested") return null;
             result.scheduled++;
-            await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: deadline, ...withoutPin(row.metadata),
+            await tx.update(executionWorkspaceSnapshots).set({ deleteAfter: deadline, lastError: null, ...withoutPin(row.metadata),
               ...(row.status === "committed" ? { status: "superseded" as const } : {}) }).where(scope);
             return null;
           }
-          if (row.status === "delete_requested" && row.deleteAfter && row.deleteAfter > at) return null;
           if (dryRun) {
             wouldClaim.push({ companyId: row.companyId, snapshotId: row.id });
             return null;
@@ -495,8 +503,14 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         result.failed++;
         const errorCode = cleanupErrorCode(error);
         failures.set(errorCode, (failures.get(errorCode) ?? 0) + 1);
-        if (!dryRun) await db.update(executionWorkspaceSnapshots).set({ lastError: "snapshot_cleanup_failed",
-          deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) }).where(scope);
+        // Read the row again: this pass can have claimed it, and a publication can have given it a new deadline.
+        // Without a retry time a save waits for a later scan. Its deadline, if any, lies ahead, so no pass follows at once.
+        if (!dryRun) await db.transaction(async tx => {
+          const [row] = await tx.select().from(snapshot).where(scope).for("update");
+          if (!row || row.status === "deleted") return;
+          await tx.update(snapshot).set({ lastError: "snapshot_cleanup_failed", ...(deletionDeadline(row, at) <= at
+            ? { deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) } : {}) }).where(scope);
+        });
       }
     }
     if (wouldClaim.length) logger.info({ mode, wouldClaim }, "remote workspace snapshot retention preview");
