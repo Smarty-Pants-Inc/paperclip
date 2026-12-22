@@ -416,6 +416,7 @@ import { conflict, HttpError, notFound } from "../errors.js";
 
 import { logger } from "../middleware/logger.js";
 import { publishLiveEvent } from "./live-events.js";
+import { activeRunExecutions, liveRunExecutions } from "./live-run-executions.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 
 import {
@@ -644,9 +645,6 @@ export { WORKSPACE_BUSY_RETRY_REASON };
 
 export { isNonAssigneeWorkspaceBusyRetry };
 
-// Routes and the scheduler construct separate heartbeatService instances, but
-// they must agree on in-process adapter executions when reaping stale runs.
-const activeRunExecutions = new Set<string>();
 // Covers executor entry/exit gaps too, after active execution teardown and
 // before a same-wake queue handoff. Recovery may clean only when all scopes end.
 const activeRunEntryScopes = new Map<string, number>();
@@ -1057,11 +1055,6 @@ export function heartbeatService(
     environmentRuntime,
   });
   const workspaceOperationsSvc = workspaceOperationService(db);
-  const liveRunExecutions = {
-    has(id: string) {
-      return runningProcesses.has(id) || activeRunExecutions.has(id);
-    },
-  };
   const budgetHooks = {
     cancelWorkForScope: cancelBudgetScopeWork,
   };
