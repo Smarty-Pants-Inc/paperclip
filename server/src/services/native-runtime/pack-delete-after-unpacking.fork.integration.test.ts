@@ -2,7 +2,7 @@
 // once. The run ends, but the next one has to start by itself and go on in the same conversation. Real queue, PostgreSQL,
 // executor, Runner, tar and rm; the provider is a stand-in at its plug-in's RPC edge.
 import { spawnSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync } from "node:fs";
 import { sql, eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import { nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
@@ -33,19 +33,18 @@ describeEmbeddedPostgres("a half unpacked pack that can't be deleted at once", (
       const done = spawnSync("nsenter", ["--preserve-credentials", "--user", "--mount", "--target", String([...t.boxes.values()][0]!.pid), "--", ...command], { encoding: "utf8" });
       expect(done.status, done.stderr).toBe(0);
     };
-    t.provider.refusePack = (phase, args, outside) => {
-      if (phase !== "extract") return false;
-      if (++unpackings > 1) return false;
-      const target = /test ! -L '([^']+provider-pack[^']*)'/.exec(args[1]!)?.[1] ?? /-C '([^']+)'/.exec(args[1]!)![1]!;
-      process.stdout.write(`TARGET ${target}\nCMD ${args[1]!.slice(0, 900)}\n`);
+    t.provider.refusePack = phase => {
+      if (phase !== "extract" || ++unpackings > 1) return false;
+      const { outside } = [...t.boxes.values()][0]!, folders = "/box/.paperclip-workspaces";
+      const [folder, ...others] = readdirSync(outside(folders));
+      expect(others).toEqual([]);
       // The exchange holds a folder of the half pack: rm says "Device or resource busy" and ends with 1.
-      locked = `${target}/of-the-exchanged-disk`; mkdirSync(outside(locked), { recursive: true }); inBox("mount", "-t", "tmpfs", "none", locked);
+      locked = `${folders}/${folder}/.paperclip-runtime/paperclip-runner/provider-pack/of-the-exchanged-disk`;
+      mkdirSync(outside(locked)); inBox("mount", "-t", "tmpfs", "none", locked); // Not recursive: the pack's folder has to be there.
       return true; // tar's own failure, code 2
     };
     await t.say(WORDS, {});
     const failed = (await t.drain()).at(-1)!;
-    const [f] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed.id));
-    process.stdout.write(`FIRST ${failed.status} ${failed.errorCode} ${failed.error} phase=${f?.phase} code=${f?.failureCode} unpackings=${unpackings}\n`);
     expect(failed.status).toBe("failed");
     expect(await t.heard(WORDS)).toBe(0);
     inBox("umount", locked!); // The exchange is over.
@@ -63,8 +62,6 @@ describeEmbeddedPostgres("a half unpacked pack that can't be deleted at once", (
       await t.heartbeat.promoteDueScheduledRetries(later);
       last = (await t.drain()).at(-1)!;
     }
-    const runs = await t.runs();
-    process.stdout.write(`RUNS ${runs.map(r => `${r.status}/${r.errorCode ?? "-"}/${r.nativeSessionId === first!.nativeSessionId ? "same" : "other"}`).join(" | ")} heard=${await t.heard(WORDS)}\n`);
     expect(last.status, "a run that nobody had to start").toBe("succeeded");
     expect(last.id).not.toBe(failed.id);
     expect(last.nativeSessionId).toBe(first!.nativeSessionId);
