@@ -51,7 +51,7 @@ export function encodeLiveEvent(entry: LiveEventEntry, onTooLarge?: (bytes: numb
   return { parts, bytes };
 }
 
-export function packLiveEventBatch(publisher: string, sequence: number, queue: readonly EncodedLiveEvent[]) {
+export function packLiveEventBatch(publisher: string, sequence: number, queue: Iterable<EncodedLiveEvent>) {
   const items: EncodedItem[][] = [];
   let length = 0;
   let bytes = 0;

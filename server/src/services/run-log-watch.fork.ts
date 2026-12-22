@@ -192,48 +192,6 @@ export function runLogBackground(companyId: string, runId: string, watchedForMs 
 /** How long a run counts as watched after its process took it over from another: one renewal, and time for it to arrive. */
 export const RUN_LOG_TAKEOVER_WATCH_MS = RENEW_MS + 5_000;
 
-/**
- * A background write commits many pieces of output at once, often for many runs together. All of them go to the live stream, as always, but
- * the queue between the server processes drops its backlog above 1 MiB. So pieces that waited go out in turn, this much at a time.
- */
-const TURN_MS = 100;
-const TURN_BYTES = 64 * 1024;
-const turns: Array<{ runId: string; bytes: number; go: () => void }> = [];
-/** How many pieces of a run are in the line. A later piece of that run, waited or not, stands behind them. */
-const inLine = new Map<string, number>();
-let lineBytes = 0, allowance = TURN_BYTES;
-let nextTurns: NodeJS.Timeout | undefined;
-
-/** When this piece may go to the live stream: `undefined` is now. */
-export function livePieceTurn(runId: string, bytes: number, waited: boolean): Promise<void> | undefined {
-  if (!waited && !inLine.has(runId)) return undefined;
-  planTurns();
-  if (!turns.length && allowance > 0) { allowance -= bytes; return undefined; }
-  inLine.set(runId, (inLine.get(runId) ?? 0) + 1);
-  lineBytes += bytes;
-  return new Promise(go => { turns.push({ runId, bytes, go }); });
-}
-function planTurns() {
-  if (nextTurns) return;
-  nextTurns = setTimeout(takeTurns, TURN_MS);
-  nextTurns.unref?.();
-}
-function takeTurns() {
-  // A long line moves faster, so it stays bounded whatever the runs write.
-  allowance = Math.max(TURN_BYTES, lineBytes / 32);
-  nextTurns = undefined;
-  if (turns.length) planTurns();
-  while (turns.length && allowance > 0) {
-    const { runId, bytes, go } = turns.shift()!;
-    allowance -= bytes;
-    lineBytes -= bytes;
-    const left = inLine.get(runId)! - 1;
-    if (left) inLine.set(runId, left);
-    else inLine.delete(runId);
-    go();
-  }
-}
-
 /** What may be logged of a database error: its code, never its text, which can hold a statement and its values. */
 function errorCode(error: unknown): string {
   for (let cause = error, depth = 0; depth < 4 && cause !== null && typeof cause === "object"; depth++) {

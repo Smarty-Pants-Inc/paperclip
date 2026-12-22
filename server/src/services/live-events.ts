@@ -4,7 +4,9 @@ import type { LiveEvent, LiveEventType } from "@paperclipai/shared";
 
 type LiveEventPayload = Record<string, unknown>;
 type LiveEventListener = (event: LiveEvent) => void;
-export type LiveEventSource = { activityId: string } | { runEventId: number };
+/** Publisher pressure belongs to one recorder, never to other runs using the same database. */
+export type BackgroundLogFlow = { ready?: Promise<void> };
+export type LiveEventSource = { activityId: string } | { runEventId: number } | { backgroundLog: BackgroundLogFlow };
 
 // Controller handoff skips these four streams. On cross-process overflow only logs, tool
 // progress, activity and plain assistant or item.delta rows are stream-only. A prpEvent

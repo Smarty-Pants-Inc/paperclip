@@ -7,12 +7,12 @@ import type { AdapterInvocationMeta, AdapterRuntimeEvent } from "../../adapters/
 import { redactCurrentUserText, type CurrentUserRedactionOptions } from "../../log-redaction.js";
 import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { touchHeartbeatRunRuntimeStatus } from "../heartbeat-run-runtime-status.js";
-import { publishLiveEvent } from "../live-events.js";
+import { publishLiveEvent, type BackgroundLogFlow } from "../live-events.js";
 import { logger } from "../../middleware/logger.js";
 import { isRunLogStoreType, type RunLogFinalizeSummary, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
 import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk, sanitizeStructuredRunEventContent } from "./run-log.js";
 import { publishRunSpanBatches, runSpanIndexForWriter } from "./run-span-index.js";
-import { livePieceTurn, runLogBackground, RUN_LOG_TAKEOVER_WATCH_MS } from "../run-log-watch.fork.js";
+import { runLogBackground, RUN_LOG_TAKEOVER_WATCH_MS } from "../run-log-watch.fork.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
 import { NATIVE_RUN_SPAN_EVENT_TYPE, NATIVE_RUN_SPAN_SCHEMA } from "../native-runtime/native-run-trace.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -312,6 +312,11 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     };
     const background = runLogBackground(run.companyId, runId,
       input.chat ? CHAT_RUN_LOG_WATCH_MS : isNewRunLog(run) ? 0 : RUN_LOG_TAKEOVER_WATCH_MS);
+    // A committed write resolves before its progress update and live handoff. Closing the
+    // writer must join both, not just the S3 append. No network drain on the run's path.
+    const pendingLive = new Set<Promise<void>>();
+    let hasWaited = false;
+    const flow: BackgroundLogFlow = {};
     let writer!: RunLogHandle;
     // Overlap current-user redaction lookup with log-store begin and run-row persistence,
     // settling both before propagating any error so cleanup never races an in-flight write.
@@ -327,6 +332,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           signal: input.signal,
           publishAdmittedBytesPastAbort: true,
           background,
+          drainLive: async () => { await Promise.allSettled(pendingLive); },
           ...(spanOptIn ? { onSpanBatchesPublished } : {}),
         }), input.signal));
         // Record handle immediately so failRun() can finalize/close the writer even if
@@ -451,9 +457,6 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
             ? sanitizedChunk.slice(sanitizedChunk.length - MAX_LIVE_LOG_CHUNK_BYTES)
             : sanitizedChunk;
 
-        // Fork: the pieces of one background write go out in turn, not all at once.
-        const turn = livePieceTurn(run.id, payloadChunk.length, waits);
-        if (turn) await turn;
         publishLiveEvent({
           companyId: run.companyId,
           type: "heartbeat.run.log",
@@ -469,8 +472,14 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
             logStore: handle?.store,
             truncated: payloadChunk.length !== sanitizedChunk.length,
           },
-        });
+        }, waits ? { backgroundLog: flow } : undefined);
       });
+      hasWaited ||= waits;
+      if (hasWaited) {
+        pendingLive.add(recorded);
+        const settled = () => pendingLive.delete(recorded);
+        void recorded.then(settled, settled);
+      }
       if (waitForCommit) await recorded;
       else void recorded.catch(reportRecordingFailure);
     };
@@ -513,13 +522,25 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         companyId: run.companyId,
         runId,
         afterCursor,
-        enqueue: (cursor, chunk) =>
-          appendIdentityRedactedLog(
-            "stdout",
-            chunk,
-            false,
-            { kind: "canonical_native", sourceCursor: cursor },
-          ),
+        enqueue: async (cursor, chunk) => {
+          // The row is already durable. Only slow new native input on this writer;
+          // Stop must not wait for a busy live publisher.
+          if (flow.ready && background.mayWait() && !input.signal?.aborted) {
+            let wake!: () => void;
+            const urgent = new Promise<void>(resolve => { wake = resolve; });
+            const unwatch = background.onWatched(wake);
+            input.signal?.addEventListener("abort", wake, { once: true });
+            // A failed notification publisher must not stall the durable log.
+            const deadline = setTimeout(wake, 1_000);
+            try { await Promise.race([flow.ready, urgent]); }
+            finally {
+              clearTimeout(deadline);
+              input.signal?.removeEventListener("abort", wake);
+              unwatch();
+            }
+          }
+          return appendIdentityRedactedLog("stdout", chunk, false, { kind: "canonical_native", sourceCursor: cursor });
+        },
         flush: () => runLogStore.flush!(handle!),
       });
     })();

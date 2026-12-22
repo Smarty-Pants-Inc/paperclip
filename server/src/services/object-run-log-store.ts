@@ -10,9 +10,7 @@ import { MAX_RUN_LOG_RECORD_BYTES } from "./run-log-record-limits.js";
 import { notFound } from "../errors.js";
 
 const MAX_SEGMENT_BYTES = 1024 * 1024;
-// Fork: a waiting record keeps its strings and its promise chain too, about 3 to 5 times its bytes in the log. So a batch that has reached
-// this size waits one short interval more, and no longer. It is not written at once: a burst goes on after the record that makes the batch
-// large, and the rest of it would be one write more.
+// A short timer may be skipped only for a small batch of committed rows.
 const MAX_WAITING_BYTES = 256 * 1024;
 const MAX_PENDING_BYTES = MAX_RUN_LOG_RECORD_BYTES;
 const MAX_READ_BYTES = 4 * MAX_SEGMENT_BYTES;
@@ -59,12 +57,16 @@ interface WriterState {
   timerDue: number;
   /** When the oldest pending record was admitted. */
   waitingSince?: number;
-  /** When a batch that waits is written because it has become large (MAX_WAITING_BYTES). */
-  largeDue?: number;
+  /** After the first missed short tick, segment cuts no longer line up with the regular writer's. */
+  coalescing?: "held" | "joined";
+  /** Switch clocks only from rest, never part-way through a busy upload. */
+  startedIdle?: boolean;
+  lastAdmission?: number;
   /** A pending record has no committed row of its own, so nothing could write it again. */
   unrecoverablePending: boolean;
   background?: RunLogBeginInput["background"];
   stopWatching?: () => void;
+  drainLive?: RunLogBeginInput["drainLive"];
   flushing?: Promise<void>;
   closed: boolean;
   admitting: Set<Promise<unknown>>;
@@ -118,10 +120,13 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     if (state.closed || state.failure || state.flushing || !state.pending.length)
       return;
     const now = Date.now();
-    if (state.pendingBytes >= MAX_WAITING_BYTES) state.largeDue ??= now + flushMs;
-    const due = unwatched(state) && state.pendingBytes - state.publishingSpanBytes >= segmentBytes ? now
-      : !mayWait(state) ? now + flushMs
-      : Math.max(now, Math.min(state.largeDue ?? Infinity, (state.waitingSince ?? now) + backgroundFlushMs!));
+    const delayed = state.coalescing && mayWait(state);
+    const deadline = (state.waitingSince ?? now) + (backgroundFlushMs ?? flushMs);
+    // After switching clocks keep a burst together until a short interval of silence.
+    // Neither new output nor a diagnostic can push back the oldest record's deadline.
+    const quiet = (state.lastAdmission ?? now) + flushMs;
+    const due = !delayed ? now + flushMs
+      : Math.min(deadline, state.pendingBytes >= MAX_WAITING_BYTES ? quiet : Infinity);
     if (state.timer) {
       if (state.timerDue <= due) return;
       clearTimeout(state.timer);
@@ -129,8 +134,17 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     state.timerDue = due;
     state.timer = setTimeout(() => {
       state.timer = undefined;
+      const at = Date.now();
+      if (mayWait(state) && at < deadline) {
+        const small = state.pendingBytes < MAX_WAITING_BYTES;
+        if (!state.coalescing && state.startedIdle && small) state.coalescing = "held";
+        if (state.coalescing && (small || (state.lastAdmission ?? 0) + flushMs > at)) {
+          schedule(state);
+          return;
+        }
+      }
       void flush(state).catch(() => undefined);
-    }, due - now);
+    }, Math.max(0, due - now));
   }
   function publishSpanBatches(state: WriterState, batch: PendingAppend[], offset: number): number {
     const publish = state.onSpanBatchesPublished;
@@ -177,7 +191,6 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     if (!state.pending.length) return;
     const batch = state.pending.splice(0);
     state.waitingSince = undefined;
-    state.largeDue = undefined;
     state.unrecoverablePending = false;
     const bytes = Buffer.concat(batch.map((p) => p.bytes));
     const offset = state.writer.head.end;
@@ -302,12 +315,28 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         state.coverageEligible = false;
       }
       state.admittedSourceCursor = Math.max(state.admittedSourceCursor, event.sourceCursor ?? 0);
+      const now = Date.now();
+      // A diagnostic starts a short deadline of its own. Don't let it, or the long
+      // deadline after a gap, force a cut through the next burst with a carried prefix.
+      const rowBacked = event.kind !== undefined && ROW_BACKED_LOG_KINDS.has(event.kind) && event.sourceCursor !== undefined;
+      if (state.coalescing && state.pending.length && !state.flushing && mayWait(state)) {
+        const freshBurst = now - state.lastAdmission! >= flushMs;
+        const nearDeadline = now + flushMs > state.waitingSince! + backgroundFlushMs!;
+        if (state.startedIdle && freshBurst && (!rowBacked || nearDeadline)) void flush(state).catch(() => undefined);
+      }
       state.pendingBytes += bytes.length;
       totalPendingBytes += bytes.length;
-      state.waitingSince ??= Date.now();
+      if (!state.pending.length) {
+        state.startedIdle = !state.flushing;
+        // If nothing joined the held batch, it had the same boundary as a regular
+        // write. Once it is complete, the two clocks agree again.
+        if (state.startedIdle && state.coalescing === "held") state.coalescing = undefined;
+      }
+      if (state.coalescing === "held") state.coalescing = "joined";
+      state.waitingSince ??= now;
+      state.lastAdmission = now;
       // Only a kind known to have its own committed row may wait. Any other, also one added later, keeps the short interval.
-      if (event.kind === undefined || !ROW_BACKED_LOG_KINDS.has(event.kind) || event.sourceCursor === undefined)
-        state.unrecoverablePending = true;
+      if (!rowBacked) state.unrecoverablePending = true;
       const waits = mayWait(state);
       const finishIdle = beginIdleTrackedWork();
       const committed = new Promise<number>((resolve, reject) =>
@@ -320,8 +349,11 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           reject,
         }),
       ).finally(finishIdle);
-      // The batches of an unwatched run are larger. While one is written it must not push the next ones out early: they are scheduled after it.
-      if (state.pendingBytes - state.publishingSpanBytes >= segmentBytes && !(state.flushing && unwatched(state))) void flush(state).catch(() => undefined);
+      // Before a short tick is skipped, use exactly the same cuts as the regular writer, uploads included.
+      // After that, crossing a segment can split a single burst into two writes, each with a partial segment.
+      // Use time instead: append the whole batch and let the journal split it. Admission still forces a flush at capacity.
+      if ((!state.coalescing || !unwatched(state)) && state.pendingBytes - state.publishingSpanBytes >= segmentBytes)
+        void flush(state).catch(() => undefined);
       else schedule(state);
       return { committed, waits };
     } finally {
@@ -373,6 +405,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       if (backgroundFlushMs !== undefined && input.background) {
         // Somebody starts to watch, or the run is stopped: what is waiting goes out now.
         const writeNow = () => { void flush(state).catch(() => undefined); };
+        state.drainLive = input.drainLive;
         const unsubscribe = input.background.onWatched(writeNow);
         input.signal?.addEventListener("abort", writeNow, { once: true });
         state.stopWatching = () => { unsubscribe(); input.signal?.removeEventListener("abort", writeNow); };
@@ -477,6 +510,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         state.stopWatching?.();
         writers.delete(handle);
         state.releaseUploadDemand();
+        if (state.drainLive) await state.drainLive();
       }
     },
     async read(handle, opts = {}) {
@@ -559,6 +593,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           await flush(state);
         } finally {
           await state.publishingSpanBatches;
+          if (state.drainLive) await state.drainLive();
         }
       }));
     },

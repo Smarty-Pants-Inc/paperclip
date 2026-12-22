@@ -211,8 +211,18 @@ sending both for 15 seconds without announcing departure, surviving servers
 request catch-up on their next five-second check, even if no event follows the
 loss.
 
+With background log writes enabled, a single write can release more than the ordinary
+queue holds. The publisher pulls those pieces directly into the same wire batches,
+alternating companies and runs with a FIFO per run inside each company. Later log pieces and run
+status stay behind that run's tail. Normally a batch takes about 64 KiB of encoded
+log traffic, subject to the packet limit. Above 1 MiB on one run, its next committed
+native input can pause for up to one second for the queue to fall below half that
+size. A watch, Stop or shutdown releases this pause. On shutdown the publisher
+paces the remaining batches within its existing five-second deadline. Network
+failure, an expired deadline and receiver or socket congestion can still cause loss.
+
 PostgreSQL notifications are not a durable replay log. A publisher discards its
-backlog at 4,000 events or 1 MiB. Log chunks, tool progress, last-output times
+ordinary backlog at 4,000 events or 1 MiB. Log chunks, tool progress, last-output times
 and plain `assistant` or `item.delta` rows alone do not require a workspace
 refresh. As before, no recovery path restores a lost transcript chunk to an
 open live view. Zero gaps does not mean nothing was lost. A later history
