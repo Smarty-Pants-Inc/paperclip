@@ -117,13 +117,14 @@ describe("connection-intent tool grants on a company-wide install", () => {
     const call = () => request("/api/tool-gateway/tools/call", { tool: tool.name, parameters: {} }, headers);
     expect(await call()).toMatchObject({ status: 200, body: { status: "completed" } });
     const archive = () => request(`/api/tool-profiles/${profileId}`, { status: "archived" }, {}, "PATCH");
+    const disable = () => request(`/api/tool-profiles/${profileId}`, { status: "disabled" }, {}, "PATCH");
     const unbind = () => request(`/api/companies/${companyId}/tools/profiles/${profileId}/unbind`, { targetType: "agent", targetId: agentId });
     const remove = () => request(`/api/tool-profiles/${profileId}`, { force: true }, {}, "DELETE");
     const revoke = () => request(`/api/tool-connections/${connectionId}/grants/${grantId}`, undefined, {}, "DELETE");
-    return { companyId, connectionId, agentId, catalogEntryId, profileId, grantId, policies, granted, call, archive, unbind, remove, revoke };
+    return { companyId, connectionId, agentId, catalogEntryId, profileId, grantId, policies, granted, call, archive, disable, unbind, remove, revoke };
   }
 
-  for (const action of ["archive", "unbind", "remove"] as const) {
+  for (const action of ["archive", "disable", "unbind", "remove"] as const) {
     it(`denies the next call and removes both policies after ${action}`, async () => {
       const f = await fixture();
       expect(await f[action]()).toMatchObject({ status: 200 });
