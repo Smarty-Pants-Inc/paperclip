@@ -511,12 +511,16 @@ export function resolveInteractionPolicy(args: {
   governance: InteractionResolverGovernance;
   hasToolAction: boolean;
   hasSecretProposal?: boolean;
+  /** An agent raised an ask_user_questions card on a task owned by a person. */
+  agentQuestionOnPersonTask?: boolean;
 }) {
   const kindGovernance = args.governance[args.kind];
   const requestedPolicyInput =
     args.requested ??
-    kindGovernance?.defaultPolicy ??
-    DEFAULT_RESOLVER_POLICY_BY_KIND[args.kind];
+    (args.agentQuestionOnPersonTask
+      ? "human_only"
+      : kindGovernance?.defaultPolicy ??
+        DEFAULT_RESOLVER_POLICY_BY_KIND[args.kind]);
   const requestedResolverPolicy =
     normalizeIssueThreadInteractionResolverPolicy(requestedPolicyInput);
   const resolverPolicyProvenance: IssueThreadInteractionResolverPolicyProvenance =
@@ -5554,13 +5558,19 @@ export function issueThreadInteractionService(
       // Chat ownership is server-owned and immutable. Ordinary human questions
       // must not depend on a model copying an opaque user identity correctly.
       let defaultAddresseeUserId: string | null = null;
-      if (data.kind === "ask_user_questions" && !data.addresseeAgentId) {
-        const [conversation] = await db
-          .select({ agentId: issues.conversationAgentId, userId: issues.conversationUserId })
+      let agentQuestionOnPersonTask = false;
+      if (data.kind === "ask_user_questions") {
+        const [questionIssue] = await db
+          .select({
+            agentId: issues.conversationAgentId,
+            userId: issues.conversationUserId,
+            createdByUserId: issues.createdByUserId,
+            assigneeUserId: issues.assigneeUserId,
+          })
           .from(issues)
           .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
-        if (conversation?.agentId && conversation.userId) {
-          defaultAddresseeUserId = conversation.userId;
+        if (!data.addresseeAgentId && questionIssue?.agentId && questionIssue.userId) {
+          defaultAddresseeUserId = questionIssue.userId;
           if (data.addresseeUserId && data.addresseeUserId !== defaultAddresseeUserId) {
             throw unprocessable("Chat questions must address the conversation owner; omit addresseeUserId", {
               code: "interaction_chat_addressee_mismatch",
@@ -5568,6 +5578,12 @@ export function issueThreadInteractionService(
           }
           data.addresseeUserId = defaultAddresseeUserId;
         }
+        // Fork: an agent's question to nobody in particular, or to a person. One it puts to another agent stays that agent's.
+        agentQuestionOnPersonTask =
+          Boolean(actor.agentId) &&
+          !actor.userId &&
+          !data.addresseeAgentId &&
+          Boolean(questionIssue?.createdByUserId || questionIssue?.assigneeUserId);
       }
       const usedDeprecatedResolverPolicyAlias =
         data.resolverPolicy === "board_or_agents" ||
@@ -5590,6 +5606,7 @@ export function issueThreadInteractionService(
         hasSecretProposal:
           data.kind === "request_confirmation" &&
           data.payload.secretProposal !== undefined,
+        agentQuestionOnPersonTask,
       });
       const normalizedData = {
         ...data,
