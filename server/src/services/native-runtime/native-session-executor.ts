@@ -8729,6 +8729,7 @@ async function migrateRunnerdStateRoot(input: {
   pluginTaskDescribed?: boolean;
   onPluginTaskDescribed?: (description: PluginTaskDescription) => void;
   onPriorOwnerRetired?: () => void;
+  onDurableHarnessDeferred?: (deferred: boolean) => void;
   /** The retired Runner whose recorded exit turned this run's reattach claim into a dead-Runner resume. */
   convertedRetiredRunner?: NativeRetiredRunner;
   onUnsentAttachProven?: (proof: UnsentAttachProof) => void;
@@ -10751,23 +10752,29 @@ function hasRetiredSessionContinuityBreak(
 
 /** True when `continuity-breaks/` archives a retired prior run of this session. */
 function hasRetiredPriorRunArchive(root: string, execution: NativeExecutionInput): boolean {
+  return retiredPriorRunIdentities(root, execution).length > 0;
+}
+
+/** Fork: the archived identities themselves, so that a backup is matched to the Runner that was retired. */
+function retiredPriorRunIdentities(root: string, execution: NativeExecutionInput): RunnerdDurableIdentity[] {
   const archiveRoot = resolve(root, "continuity-breaks");
-  if (!isSafeNativeStateDirectory(archiveRoot)) return false;
+  if (!isSafeNativeStateDirectory(archiveRoot)) return [];
   let archiveEntries: string[];
   try {
     archiveEntries = readdirSync(archiveRoot);
   } catch {
-    return false;
+    return [];
   }
+  const retired: RunnerdDurableIdentity[] = [];
   for (const entry of archiveEntries) {
     const archiveDir = resolve(archiveRoot, entry);
     if (!isSafeNativeStateDirectory(archiveDir)) continue;
     const identity = readRunnerdDurableIdentity(archiveDir) ?? readRunnerdDurableIdentity(archiveDir, true);
     if (identity && durableIdentityMatchesSession(identity, execution) && identity.runId !== execution.binding.runId) {
-      return true;
+      retired.push(identity);
     }
   }
-  return false;
+  return retired;
 }
 
 /**
@@ -10775,14 +10782,18 @@ function hasRetiredPriorRunArchive(root: string, execution: NativeExecutionInput
  * session made by another runner instance belongs to that retired lineage: no
  * restore path accepts it (each verifies the current runner instance), so it
  * must not hold the fresh runner's untouched session either.
+ * Fork: only a Runner that an archive names is retired. A backup of any other Runner still holds the session.
  */
-export type RetiredRunnerLineage = { normalizedSessionId: string; currentRunnerInstanceIds: readonly string[] };
+export type RetiredRunnerLineage = { normalizedSessionId: string; currentRunnerInstanceIds: readonly string[];
+  retiredRunnerInstanceIds: readonly string[] };
 
 function retiredRunnerLineage(input: {
   root: string; execution: NativeExecutionInput; currentRunnerInstanceIds: readonly string[];
 }): RetiredRunnerLineage | undefined {
-  return hasRetiredPriorRunArchive(input.root, input.execution)
-    ? { normalizedSessionId: nativeSessionKey(input.execution), currentRunnerInstanceIds: input.currentRunnerInstanceIds }
+  const retired = retiredPriorRunIdentities(input.root, input.execution);
+  return retired.length > 0
+    ? { normalizedSessionId: nativeSessionKey(input.execution), currentRunnerInstanceIds: input.currentRunnerInstanceIds,
+        retiredRunnerInstanceIds: retired.map(identity => identity.runnerInstanceId) }
     : undefined;
 }
 
@@ -10797,7 +10808,8 @@ function harnessBackupHoldsSession(root: string, retiredLineage: RetiredRunnerLi
       const retired = manifest.schema === "paperclip.native-harness-backup.v1"
         && manifest.normalizedSessionId === retiredLineage.normalizedSessionId
         && typeof runnerInstanceId === "string" && runnerInstanceId.length > 0
-        && !retiredLineage.currentRunnerInstanceIds.includes(runnerInstanceId);
+        && !retiredLineage.currentRunnerInstanceIds.includes(runnerInstanceId)
+        && retiredLineage.retiredRunnerInstanceIds.includes(runnerInstanceId);
       return !retired;
     } catch {
       return true;
@@ -10851,13 +10863,11 @@ export function shouldFastPathWarmControllerRestore(input: {
   existingIdentity: Record<string, unknown> | null;
 }): boolean {
   if (input.retiredContinuityBreak || !input.retainedRunId) return false;
-  if (input.runnerExecutionTarget?.kind !== "remote") return false;
-  // Require explicit proven sandbox lease reuse for sandbox targets; created,
-  // replacement, or unproven leases still prefetch durable failover backups.
-  if (input.runnerExecutionTarget.transport === "sandbox"
-    && input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome !== "resumed") {
-    return false;
-  }
+  // Fork: sandbox only. An SSH start has no late load to make up for the skipped one.
+  if (input.runnerExecutionTarget?.kind !== "remote" || input.runnerExecutionTarget.transport !== "sandbox") return false;
+  // Require explicit proven sandbox lease reuse; created, replacement, or
+  // unproven leases still prefetch durable failover backups.
+  if (input.runnerExecutionTarget.sandboxLeaseAcquisition?.outcome !== "resumed") return false;
   return durableIdentityMatchesSession(input.existingIdentity, input.execution)
     && input.existingIdentity.runId === input.retainedRunId;
 }
@@ -10870,6 +10880,8 @@ async function restoreWarmRunnerdController(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   restartRecovery?: NativeRestartRecoveryClaim;
   ignoreWarmOwner?: boolean;
+  /** Fork: whether this call left the durable backup for a late load. */
+  onDurableHarnessDeferred?: (deferred: boolean) => void;
 }): Promise<void> {
   const allowBootstrapWarmRestore =
     input.restartRecovery?.kind === "bootstrap_incomplete"
@@ -10895,8 +10907,10 @@ async function restoreWarmRunnerdController(input: {
     retainedRunId: idleWarmNativeSessionOwnerRunId(input),
     existingIdentity: readRunnerdDurableIdentity(root),
   })) {
+    input.onDurableHarnessDeferred?.(true);
     return;
   }
+  input.onDurableHarnessDeferred?.(false);
   if (!retiredContinuityBreak) {
     await restoreDurableHarnessForExecution(input.db, input.execution, root);
   }
@@ -15286,11 +15300,13 @@ async function executePaperclipNativeSessionAttempt(
       });
     }
   }
+  let durableHarnessDeferred = false;
+  const onDurableHarnessDeferred = (deferred: boolean) => { durableHarnessDeferred = deferred; };
   if (input.useRunnerd) {
     await timeController("warm_restore", () => restoreWarmRunnerdController(
       replayPortablePreparation
-        ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
-        : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
+        ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded, onDurableHarnessDeferred }
+        : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded, onDurableHarnessDeferred }));
   }
   // Snapshots and warm checkpoints use the identity redactor; it masks protected text too.
   const identityRedactor = attachRunOutputRedactor(input.execution.binding.runId,
@@ -16093,6 +16109,7 @@ async function executePaperclipNativeSessionAttempt(
       pluginCheckpointUnavailableConfirmed,
       convertedRetiredRunner,
       onUnsentAttachProven,
+      onDurableHarnessDeferred,
     }));
     retainedTransition = migration.binding;
     priorOwnerRetired = priorOwnerRetired || migration.priorOwnerRetired;
@@ -17167,6 +17184,8 @@ async function executePaperclipNativeSessionAttempt(
     };
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
+      // A predecessor retired after the skip took its backup with it; there is nothing left to load late.
+      durableHarnessDeferred: durableHarnessDeferred && !priorOwnerRetired,
       toolCatalogStartup,
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
@@ -17713,7 +17732,7 @@ async function executePaperclipNativeSessionAttempt(
         remoteWarmRecoveryPending = false;
         if (executionContext) await finishStartupContextForFallback();
         await migrateRunnerdStateRootForExecution({ ...input, allowVerifiedBackup: true,
-          allowLocalRecovery: false, bootstrapRetryLeaseOwner: leaseOwner });
+          allowLocalRecovery: false, bootstrapRetryLeaseOwner: leaseOwner, onDurableHarnessDeferred });
         persistedWarmSession = loadWarmNativeCheckpoint(input.execution, previousConfigDigest, {
           executionTargetKind: "remote",
           codeModeEnabled: input.codeModeEnabled === true,
@@ -17846,7 +17865,7 @@ async function executePaperclipNativeSessionAttempt(
       githubAccess = undefined;
       pluginTaskDescription = undefined;
       await finishStartupContextForFallback();
-      await restoreWarmRunnerdController(input);
+      await restoreWarmRunnerdController({ ...input, onDurableHarnessDeferred });
       persistedWarmSession = loadWarmNativeCheckpoint(input.execution, warmConfigDigest, {
         executionTargetKind: "remote",
         codeModeEnabled: input.codeModeEnabled === true,
@@ -23457,6 +23476,8 @@ export async function createRunnerdBackend(input: {
   beginRetainedRunAttachment?: () => void;
   /** This run attaches a retained warm session; it opens no session unless that attachment is replaced. */
   retainedWarmAttachment?: boolean;
+  /** Fork: the warm restore skipped the durable backup, so an incomplete resumed sandbox loads it late. */
+  durableHarnessDeferred?: boolean;
   pluginTaskDescription?: PluginTaskDescription;
   onSpawn?: (meta: {
     pid: number;
@@ -23560,6 +23581,7 @@ export async function createRunnerdBackend(input: {
         onLog: input.onLog,
         restartRecovery: input.restartRecovery,
         runnerExecutionTarget: input.runnerExecutionTarget,
+        onDurableHarnessDeferred: deferred => { input = { ...input, durableHarnessDeferred: deferred }; },
       })).binding;
     }
     input.executionContext?.signal.throwIfAborted();
@@ -23742,6 +23764,7 @@ async function createRunnerdBackendWithinSessionClaim(
 ): Promise<ManagedRunnerdBackend> {
   const timeController = input.timeController ?? createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   let recoveryPending = retainedTransition !== undefined;
+  let durableHarnessDeferred = input.durableHarnessDeferred === true;
   const target = input.runnerExecutionTarget ?? { kind: "local" as const };
   const remoteTarget = target.kind === "remote" ? target : null;
   const cloudArtifactRoot = input.execution.provider.kind === "cursor_cloud" ? join(runnerdStateRoot(input.execution), "cursor-cloud", "artifacts") : undefined;
@@ -26258,8 +26281,14 @@ async function createRunnerdBackendWithinSessionClaim(
                         incompleteReason: state.incompleteReason,
                         reusableLeaseConfigured: remoteTarget.reusableLeaseConfigured,
                         restartableBootstrap: restartableBootstrapState(state),
-                        restoreDurableBackup: () => input.restartRecovery && startsInOwnSandbox(remoteTarget)
-                          ? restoreInterruptedStartHarness(input, root) : restoreDurableHarnessForExecution(input.db, input.execution, root),
+                        // Fork: only when this run skipped the early load, and only for a state that a backup can decide.
+                        restoreDurableBackup: async () => {
+                          if (!durableHarnessDeferred
+                            || (state.incompleteReason !== "unavailable" && !restartableBootstrapState(state))) return;
+                          durableHarnessDeferred = false;
+                          await (input.restartRecovery && startsInOwnSandbox(remoteTarget)
+                            ? restoreInterruptedStartHarness(input, root) : restoreDurableHarnessForExecution(input.db, input.execution, root));
+                        },
                         takeProvenBootstrapRestart: async () =>
                           await moveInterruptedBootstrapSessionAside()
                           && takeRemoteBootstrapRestartProof(input.execution.binding.runId),
@@ -27029,6 +27058,8 @@ async function createRunnerdBackendWithinSessionClaim(
     }
     noteNativeRunnerEvidence(archivedAt);
     moveNativeContinuityState(root, archiveRoot);
+    // The stored backup belongs to the session just retired; never load it for the replacement.
+    durableHarnessDeferred = false;
     remotePrepared = false;
     retainProviderPack = false;
     legacyProviderContinuity = false;
@@ -27978,6 +28009,7 @@ async function createRunnerdBackendWithinSessionClaim(
           runnerEnvironment,
           prepareRunnerEnvironment: undefined,
           remoteWarmRecovery: undefined,
+          durableHarnessDeferred: false,
           restartRecovery: { ...claim, kind: "bootstrap_incomplete" },
         }, sessionScopeId, undefined, sessionInput.signal, replacementStartupDiscoverySignal);
         replacementBackend = fresh;
