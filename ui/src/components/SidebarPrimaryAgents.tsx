@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { ChevronDown, ChevronRight, Eye } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
@@ -154,6 +155,8 @@ export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds
   const open = openProp ?? openState;
   const setOpen = onOpenChange ?? setOpenState;
   const [expanded, setExpanded] = useState(false);
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-primary-agents");
   const primary = usePrimaryAgentPresentation(companyId);
   const others = useOtherPrimaryAgents(companyId, userId);
   const rows = useMemo(() => {
@@ -169,6 +172,14 @@ export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds
   if (!own && rows.length === 0 && !loading && !others.isError) return null;
   const shown = expanded ? rows : rows.slice(0, OTHER_PRIMARY_AGENTS_VISIBLE);
   const hidden = rows.length - shown.length;
+  // Fork: while restored names are held, the section keeps one loading row for each row it is about to
+  // show, so nothing below it moves when they arrive. Only the number of rows is used, never a name.
+  if (holdSavedPaint) return <SidebarSection label="Smarties" collapsible={{ open, onOpenChange: setOpen }}>
+    <div role="status" aria-label="Loading Smarties">
+      {Array.from({ length: Math.max(1, (own ? 1 : 0) + shown.length + (rows.length > OTHER_PRIMARY_AGENTS_VISIBLE ? 1 : 0)) }, (_, index) =>
+        <div key={index} className="mx-4 flex h-8 items-center gap-2.5" aria-hidden><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-24" /></div>)}
+    </div>
+  </SidebarSection>;
   return <SidebarSection label="Smarties" collapsible={{ open, onOpenChange: setOpen }}>
     {own ? <SidebarNavItem className="design-sidebar-item font-semibold !text-foreground" to={`/chats/${encodeURIComponent(agentRouteRef(own))}`}
       label={own.name} iconNode={<AgentAvatar agent={own} size={16} />}
