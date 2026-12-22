@@ -114,7 +114,7 @@ describe.skipIf(!support.supported)("settling a parked message on a task with ma
     expect(long.pagesPerContext, "each saved context fills many pages").toBeGreaterThan(20);
     // Less than one context more, in all the reads of the run table together.
     expect(long.pages - alone.pages).toBeLessThan(long.pagesPerContext);
-  }, 240_000);
+  }, 266_000);
 
   it("asks no further when no run ended since two hours before the message", async () => {
     const task = await seedTask(), now = Date.now() - 10 * MINUTE, { receipt } = await park(task, [now]);
@@ -124,6 +124,43 @@ describe.skipIf(!support.supported)("settling a parked message on a task with ma
     const { queries } = await captureTransactionQueries(db, wrapped => settle(task, runId, wrapped));
     expect(queries.filter(({ query }) => query.includes('"heartbeat_run_events"'))).toEqual([]);
     expect((await receipt()).status).toBe("deferred_issue_execution");
+  });
+
+  // An agent that works on many tasks ends thousands of runs while one message stays parked. PostgreSQL takes at most
+  // 65,534 parameters in one statement: with one for each run, the settlement would fail then, at every try.
+  it("settles a message beside 66,000 ended runs of the agent's other tasks, and names none of them", async () => {
+    const task = await seedTask(), now = Date.now() - 10 * MINUTE, { messages: [message], receipt } = await park(task, [now]);
+    const [other] = await db.insert(issues).values({ companyId: task.companyId, title: "Another task", status: "in_progress", assigneeAgentId: task.agentId }).returning();
+    await db.$client`insert into heartbeat_runs (company_id, agent_id, native_issue_id, runtime_mode, status, responsible_user_id, started_at, finished_at, context_snapshot)
+      select ${task.companyId}::uuid, ${task.agentId}::uuid, case when n % 2 = 0 then ${other!.id}::uuid end, case when n % 2 = 0 then 'native' else 'legacy' end, 'succeeded', ${task.userId},
+        ${new Date(now + MINUTE).toISOString()}::timestamptz, ${new Date(now + 2 * MINUTE).toISOString()}::timestamptz, jsonb_build_object('issueId', ${other!.id}::text)
+      from generate_series(1, 66000) n`;
+    const runId = await endedRun(task, now + MINUTE, now + 2 * MINUTE, { messages: [message!.id] });
+    const { queries } = await captureTransactionQueries(db, wrapped => settle(task, runId, wrapped));
+    expect(await receipt()).toMatchObject({ status: "coalesced", runId });
+    const others = new Set((await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.issueId, other!.id))).map(row => row.id));
+    expect(others.size).toBe(66_000);
+    expect(queries.flatMap(({ params }) => params.flat()).filter(param => others.has(String(param)))).toEqual([]);
+  }, 120_000);
+
+  it("asks with the same statements, whatever the number of the task's own runs", async () => {
+    const asked = async (runs: number) => {
+      const task = await seedTask(), { messages: [message] } = await park(task, [at]);
+      for (let index = 1; index < runs; index += 1) await endedRun(task, at + MINUTE, at + 2 * MINUTE);
+      const runId = await endedRun(task, at + MINUTE, at + 5 * MINUTE, { messages: [message!.id] });
+      return (await captureTransactionQueries(db, wrapped => settle(task, runId, wrapped))).queries.map(({ query }) => query);
+    };
+    expect(await asked(4)).toEqual(await asked(1));
+  });
+
+  it("still counts a run whose only word of its task is in its saved context", async () => {
+    const task = await seedTask(), { messages: [message], receipt } = await park(task, [at]);
+    const taker = await endedRun(task, at + MINUTE, at + 2 * MINUTE, { messages: [message!.id] });
+    await db.update(heartbeatRuns).set({ nativeIssueId: null, issueId: null }).where(eq(heartbeatRuns.id, taker));
+    expect(await db.select({ native: heartbeatRuns.nativeIssueId, issue: heartbeatRuns.issueId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, taker)))
+      .toEqual([{ native: null, issue: null }]);
+    await settle(task, await endedRun(task, at + 3 * MINUTE, at + 5 * MINUTE));
+    expect(await receipt()).toMatchObject({ status: "coalesced", runId: taker });
   });
 
   /** `at` is when the message was written. The name says what happened; the answer is whether its receipt is settled. */

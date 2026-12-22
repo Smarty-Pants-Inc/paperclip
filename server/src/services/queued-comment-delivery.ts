@@ -218,7 +218,7 @@ export async function steeredInputDeliveryRecords(tx: Pick<Db, "select">, input:
       isNull(issueComments.conversationSessionGeneration), sql`btrim(${issueComments.body}) <> '/new'`, input.commentCondition,
     )).where(and(
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
-      input.runIds ? inArray(heartbeatRuns.id, input.runIds) : undefined, // Fork
+      input.runIds ? sql`${heartbeatRuns.id} = any(${sql.param(input.runIds)}::uuid[])` : undefined, // Fork
       sql`((${heartbeatRuns.nativeIssueId} = ${input.issueId}) or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId})`,
       eq(heartbeatRuns.status, "succeeded"), canDeliverOutsideOpeningSql(sql`${heartbeatRuns.contextSnapshot}`),
       // A message the run's end released back to its wake was not delivered by this run.
