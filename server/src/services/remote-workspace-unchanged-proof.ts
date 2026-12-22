@@ -34,7 +34,8 @@ const ENDED_WITHOUT_RESULT = ["failed", "cancelled", "interrupted", "timed_out"]
 export type UnchangedProofRefusal =
   | "baseline_missing" | "authority_mismatch" | "writer_not_ended" | "writer_owner_live" | "workspace_recovery_required"
   | "process_recorded" | "reference_mismatch" | "provider_session_started" | "execution_recorded" | "result_recorded"
-  | "runner_commanded" | "workspace_operation_recorded" | "repository_unsaved" | "predecessor_save_unsettled";
+  | "runner_commanded" | "workspace_operation_recorded" | "repository_unsaved" | "predecessor_save_unsettled"
+  | "fresh_clone_unverified";
 
 /**
  * The executor's own durable record that this run's controller never acquired
@@ -66,6 +67,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   callerOwnsWriter?: boolean;
   /** The caller is the recovery/save path itself and will settle any restore hold. */
   allowWithRequiredWorkspaceRecovery?: boolean;
+  /** A running fresh clone at finalize, whose tree the caller verified unchanged. */
+  freshClone?: boolean;
   isSavedRepository: (repository: Repository) => boolean;
 }): Promise<{ proven: true; baseline: UnchangedBaseline } | { proven: false; reason: UnchangedProofRefusal }> {
   const { workspace, authority } = input;
@@ -83,7 +86,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     runnerProfileJson: heartbeatRuns.runnerProfileJson,
     ownerFenceHeld: runOwnerFenceHeldSql() }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId)));
-  if (!run || !ENDED_WITHOUT_RESULT.includes(run.status)) return { proven: false, reason: "writer_not_ended" };
+  const freshClone = Boolean(run) && input.freshClone === true && run!.status === "running" && authority.source.kind === "git";
+  if (!run || (!ENDED_WITHOUT_RESULT.includes(run.status) && !freshClone)) return { proven: false, reason: "writer_not_ended" };
   if (!input.callerOwnsWriter && run.ownerFenceHeld) return { proven: false, reason: "writer_owner_live" };
   // Never steal an epoch out from under an existing workspace restore hold:
   // advancing the workspace to a newer epoch breaks the hold's source binding
@@ -99,6 +103,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     && await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
   const beforeProviderTurn = failedBeforeTurn !== null || stoppedFollower
     || await runnerEndpointNeverAcquired(tx, run);
+  if (freshClone && beforeProviderTurn) return { proven: false, reason: "fresh_clone_unverified" };
   // A recorded provider session is the run's own, except the session a warm follow-up inherited: when the
   // controller refused its turn before sending it (refused-turn-follower.ts), or when a Stop ended it before any
   // provider work and its rebound checkpoint had already recorded that inherited session (stopped-follower.ts).
@@ -132,6 +137,18 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   const [commanded] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
     eq(nativeRunnerCheckpoints.companyId, workspace.companyId), eq(nativeRunnerCheckpoints.runId, runId))).limit(1);
   if (commanded && !beforeProviderTurn) return { proven: false, reason: "runner_commanded" };
+  if (freshClone) {
+    // The fresh clone's initial save produced the baseline version. A missing
+    // initial save is not a fresh clone proof.
+    const [initialSave] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
+      eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
+      sql`(${workspaceOperations.executionWorkspaceId} is null or ${workspaceOperations.executionWorkspaceId} = ${workspace.id})`,
+      eq(workspaceOperations.phase, "remote_workspace_snapshot"), eq(workspaceOperations.status, "succeeded"),
+      sql`${workspaceOperations.metadata}->>'boundary' = 'initial'`,
+      sql`${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}`,
+      sql`${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)}`)).limit(1);
+    if (!initialSave) return { proven: false, reason: "fresh_clone_unverified" };
+  }
   // Provisioning and saves record their operation before they touch files.
   const [operation] = await tx.select({ id: workspaceOperations.id }).from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.heartbeatRunId, runId),
@@ -139,7 +156,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
     sql`${workspaceOperations.phase} not in (${sql.join(FILE_NEUTRAL_OPERATION_PHASES.map(phase => sql`${phase}`), sql`, `)})`,
     // A writer whose provider refused its session before any turn changed no file after its own first save,
     // which produced the baseline version by capturing the folder. Every other writer keeps that save counted.
-    ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
+    ...(failedBeforeTurn?.technicalCause === STARTUP_REFUSED_SESSION_CAUSE || freshClone ? [sql`not (${workspaceOperations.phase} = 'remote_workspace_snapshot'
       and ${workspaceOperations.status} = 'succeeded' and ${workspaceOperations.metadata}->>'boundary' = 'initial'
       and ${workspaceOperations.metadata}->>'snapshotId' = ${baseline.snapshotId}
       and ${workspaceOperations.metadata}->>'epoch' = ${String(baseline.epoch)})`] : []))).limit(1);

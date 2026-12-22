@@ -1116,6 +1116,38 @@ export async function committedRemoteWorkspaceFinalSave(db: Db, input: { company
     savedAt: row.snapshot.updatedAt.toISOString() };
 }
 
+/** A running fresh Git clone is unchanged only while its tree and HEAD still match its clone. */
+async function freshCloneTreeUnchanged(target: ReturnType<typeof requireRemoteWorkspaceTarget>, remoteCwd: string) {
+  if (!target.runner) return false;
+  const script = String.raw`
+const { execFile } = require('node:child_process');
+const { promisify } = require('node:util');
+const exec = promisify(execFile);
+(async () => {
+  const root = process.argv[1];
+  const git = (args) => exec('git', ['-C', root, '-c', 'core.hooksPath=/dev/null', ...args], {
+    timeout: 30000, maxBuffer: 4194304,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+  });
+  const status = await git(['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignored=matching']);
+  const entries = status.stdout.split('\0').filter(Boolean);
+  const changed = entries.some((entry) => {
+    const file = entry.slice(3);
+    return !(file === '.paperclip-runtime' || file.startsWith('.paperclip-runtime/')
+      || file === '.paperclip-repositories' || file.startsWith('.paperclip-repositories/'));
+  });
+  if (changed) { process.stdout.write('changed'); return; }
+  const head = (await git(['rev-parse', '--verify', 'HEAD^{commit}'])).stdout.trim();
+  const origin = (await git(['for-each-ref', '--format=%(objectname)', 'refs/remotes/origin/'])).stdout.trim().split(/\s+/).filter(Boolean);
+  process.stdout.write(/^[a-f0-9]{40,64}$/.test(head) && origin.includes(head) ? 'unchanged' : 'changed');
+})().catch(() => process.stdout.write('changed'));`;
+  try {
+    const result = await target.runner.execute({ command: "node", args: ["-e", script, remoteCwd], cwd: remoteCwd,
+      env: { NODE_OPTIONS: "", NODE_PATH: "", NODE_NO_WARNINGS: "1" }, timeoutMs: 60_000, bypassSession: true });
+    return !result.timedOut && result.exitCode === 0 && result.stdout.trim() === "unchanged";
+  } catch { return false; }
+}
+
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
@@ -1142,6 +1174,14 @@ export async function saveRemoteWorkspace(input: {
     }
   }
   await input.assertOwned();
+  let freshClone = false;
+  if (boundary === "final" && expected.source.kind === "git" && expected.snapshotId) {
+    const baseline = readUnchangedBaseline(input.workspace.metadata);
+    if (baseline && baseline.runId === input.runId && baseline.epoch === expected.epoch
+      && baseline.snapshotId === expected.snapshotId) {
+      freshClone = await freshCloneTreeUnchanged(target, expected.location.remoteCwd);
+    }
+  }
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
@@ -1158,7 +1198,7 @@ export async function saveRemoteWorkspace(input: {
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
       const released = replayed ? { authority: current } : current.writerRunId === input.runId
-        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true, allowWithRequiredWorkspaceRecovery: true }) : null;
+        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true, allowWithRequiredWorkspaceRecovery: true, freshClone }) : null;
       if (released?.authority.snapshotId) {
         const [snapshot] = await tx.select().from(executionWorkspaceSnapshots).where(and(
           eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),

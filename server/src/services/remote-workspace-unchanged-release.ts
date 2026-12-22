@@ -101,7 +101,7 @@ export function isSavedWorkspaceRepository(
  */
 export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, input: {
   workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority;
-  callerOwnsWriter?: boolean; allowWithRequiredWorkspaceRecovery?: boolean; wakeWaiters?: boolean;
+  callerOwnsWriter?: boolean; allowWithRequiredWorkspaceRecovery?: boolean; freshClone?: boolean; wakeWaiters?: boolean;
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
@@ -113,6 +113,7 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
   const proof = await proveRemoteWorkspaceUnchanged(tx as unknown as Db, { workspace, authority,
     callerOwnsWriter: input.callerOwnsWriter,
     allowWithRequiredWorkspaceRecovery: input.allowWithRequiredWorkspaceRecovery,
+    freshClone: input.freshClone,
     isSavedRepository: repository => isSavedWorkspaceRepository(workspace, authority, repository) });
   if (!proof.proven) {
     logger.info({ runId, workspaceId: workspace.id, reason: proof.reason }, "Remote workspace keeps its full save");

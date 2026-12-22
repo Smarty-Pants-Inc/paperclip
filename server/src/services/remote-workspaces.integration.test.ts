@@ -2389,6 +2389,48 @@ require('node:module').syncBuiltinESMExports();`);
     }, 60_000,
   );
 
+  it("does not write a final save for an unchanged fresh blobless clone", async () => {
+    const origin = path.join(root, "unchanged-origin"); await fs.mkdir(origin);
+    const git = (cwd: string, ...args: string[]) => exec("git", ["-C", cwd,
+      "-c", "user.name=Unchanged fixture", "-c", "user.email=unchanged@example.invalid", ...args]);
+    await git(origin, "init", "--initial-branch=main");
+    await fs.writeFile(path.join(origin, "README.md"), "fresh clone\n");
+    await git(origin, "add", "."); await git(origin, "commit", "-m", "Source");
+    const port = await new Promise<number>((resolve, reject) => {
+      const listener = net.createServer(); listener.on("error", reject);
+      listener.listen(0, "127.0.0.1", () => {
+        const port = (listener.address() as net.AddressInfo).port;
+        listener.close(error => error ? reject(error) : resolve(port));
+      });
+    });
+    const daemon = spawn("git", ["-c", "uploadpack.allowFilter=true", "daemon", "--reuseaddr", "--export-all",
+      `--base-path=${root}`, "--listen=127.0.0.1", `--port=${port}`, "--verbose", origin], { stdio: ["ignore", "ignore", "pipe"] });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        daemon.once("error", reject); daemon.once("exit", code => reject(new Error(`Git source exited: ${code}`)));
+        daemon.stderr.on("data", bytes => { if (String(bytes).includes("Ready to rumble")) resolve(); });
+      });
+      const reserved = await reserve({ kind: "git", repoUrl: `git://127.0.0.1:${port}/unchanged-origin`, ref: "main" });
+      const box = await target("unchanged-blobless-clone");
+      const prepared = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run, lease: await lease(), target: box });
+      expect(readRemoteWorkspaceAuthority(prepared.workspace.metadata)?.snapshotId).toEqual(expect.any(String));
+      expect((await exec("git", ["-C", prepared.remoteRoot, "config", "--get", "remote.origin.promisor"])).stdout.trim()).toBe("true");
+      const saved = await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: ids.run,
+        lease: prepared.lease, target: box, assertOwned: async () => undefined });
+      expect(saved.snapshotId).toBe(readRemoteWorkspaceAuthority(prepared.workspace.metadata)?.snapshotId);
+      const finalSaves = await db.select().from(workspaceOperations).where(and(
+        eq(workspaceOperations.companyId, ids.company), eq(workspaceOperations.executionWorkspaceId, reserved.id),
+        eq(workspaceOperations.phase, "remote_workspace_snapshot"),
+        sql`${workspaceOperations.metadata}->>'boundary' = 'final'`));
+      expect(finalSaves).toHaveLength(0);
+    } finally {
+      if (daemon.exitCode === null && daemon.signalCode === null) {
+        const stopped = new Promise<void>(resolve => daemon.once("exit", () => resolve()));
+        daemon.kill(); await stopped;
+      }
+    }
+  }, 180_000);
+
   it("releases an unchanged failed legacy preparation instead of recording a restore hold", async () => {
     const reserved = await reserve({ kind: "empty" }), first = await target("unchanged-prep-first");
     const prepared1 = await prepareRemoteWorkspace({ db, storage, workspace: reserved, runId: ids.run,
