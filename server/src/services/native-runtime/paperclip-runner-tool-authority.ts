@@ -5062,7 +5062,9 @@ export class PaperclipRunnerToolAuthority {
         // Only this tool reads the saved execution input, so the lock leaves it out.
         const [saved] = await tx.select({
           profile: heartbeatRunJsonKeys(heartbeatRuns.runnerProfileJson, ["nativeExecutionInput"]),
-        }).from(heartbeatRuns).where(eq(heartbeatRuns.id, this.binding.runId));
+        }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId),
+        ));
         try {
           const execution = parseNativeExecutionInput(record(saved?.profile).nativeExecutionInput);
           if (execution.binding.companyId === this.binding.companyId
