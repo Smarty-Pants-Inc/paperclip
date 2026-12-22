@@ -186,9 +186,13 @@ async function readLastRun(db: Db, input: { companyId: string; agentId: string; 
   const [row] = await db.select({
     person: heartbeatRuns.responsibleUserId,
     launchedFor: sql<{ responsibleUserId?: string | null } | null>`${heartbeatRuns.contextSnapshot} -> 'paperclipSecretIdentity'`,
-    actedFor: sql<(string | null)[]>`array(select ${runIdentityContexts.responsibleUserId} from ${runIdentityContexts}
-      where ${runIdentityContexts.companyId} = ${input.companyId}::uuid and ${runIdentityContexts.runId} = ${input.runId}::uuid
-        and ${runIdentityContexts.status} = 'accepted')`,
+    // Read as nativeSessionLineage reads them (managed-ai-session-personal-use.ts): the identity the run opened with is the latest one
+    // that is no steering. A run that follows another person's begins with theirs, a moment before its own instruction replaces it.
+    actedFor: sql<(string | null)[]>`array(select context.responsible_user_id from ${runIdentityContexts} context
+      where context.company_id = ${input.companyId}::uuid and context.run_id = ${input.runId}::uuid
+        and ((context.cause = 'steering' and context.status = 'accepted') or context.id = ${heartbeatRuns.activeIdentityContextId}
+          or context.revision = (select max(opening.revision) from ${runIdentityContexts} opening where opening.company_id = context.company_id
+            and opening.run_id = context.run_id and opening.cause <> 'steering')))`,
     executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot} -> 'executionPolicy'`,
     manifest: sql<unknown>`${heartbeatRuns.contextSnapshot} #> '{paperclipSecrets,manifest}'`,
     agentEnvFingerprint: sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{paperclipHeldConfiguration,agentEnvFingerprint}'`,
