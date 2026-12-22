@@ -114,9 +114,10 @@ export const AGENT_NAME_FIXED_REASON = "This Smarty's name is fixed.";
 
 /**
  * A signed-in viewer cannot rename a main agent, even as an instance admin. The implicit local board
- * may rename its own. The agent detail's `nameFixed` is the server's own answer that a person holds the agent,
- * and covers a main agent its person took off the SMARTIES list; an agent record without it (one written from a
- * list or an update) falls back to the listed ones. The server also checks every rename.
+ * may rename its own only while nobody else holds it. The agent detail's `nameFixed` is the server's own answer
+ * that the viewer's rename would be refused, and covers a main agent its person took off the SMARTIES list; an
+ * agent record without it (one written from a list or an update) falls back to the listed ones. The server also
+ * checks every rename.
  */
 export function useAgentNameFixed(
   agent: (Pick<Agent, "id" | "companyId"> & { nameFixed?: boolean }) | null | undefined,
@@ -139,8 +140,9 @@ export function useAgentNameFixed(
     enabled: active && isOwn,
   });
   if (!active || !agent) return false;
-  if (isOwn) return !access.isSuccess || access.data?.source !== "local_implicit";
-  return agent.nameFixed === true || (others.data ?? []).some(entry => entry.agentId === agent.id);
+  const fixedByAnother = agent.nameFixed === true || (others.data ?? []).some(entry => entry.agentId === agent.id);
+  if (!isOwn) return fixedByAnother;
+  return fixedByAnother || !access.isSuccess || access.data?.source !== "local_implicit";
 }
 
 /**
