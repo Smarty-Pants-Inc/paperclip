@@ -5,6 +5,8 @@ import { evaluatePrimaryAgentLink, mayHavePrimaryAgentLinks } from "./primary-ag
 
 const SEND = "POST /api/agents/me/primary-agent-links";
 
+const NO_SECRETS = "Never send a key, a password or any other secret over a link.";
+
 /** The name an admin or the person gave the other company, as data in a sentence. */
 const named = (label: string | null) => label ? `their other company ${JSON.stringify(label.slice(0, 120))}` : "their other company";
 
@@ -12,7 +14,7 @@ const IN_THE_CHAT = [
   "When your person wants something from their own agent in another company: "
     + "`GET /api/agents/me/primary-agent-links` lists the links they have, often none. Look only when they ask for it.",
   `Write over an open one with \`${SEND}/{linkId}/messages\` and \`{"body": "...", "idempotencyKey": "<new for each message>"}\`. `
-    + "Tell your person that you have asked, and link the task the call names as `threadIssueId`: the answer comes there, in a private task that only the two of you read.",
+    + `Tell your person that you have asked, and link the task the call names as \`threadIssueId\`: the answer comes there, in a private task that only the two of you read. ${NO_SECRETS}`,
 ].join("\n");
 
 /**
@@ -43,6 +45,7 @@ export async function loadPrimaryAgentLinkGuidance(db: Db, input: {
     `This private task holds the messages between you and your person's primary agent in ${named(half.label)}. Your person and you read it here; the other agent does not: a comment or a final answer in this task stays in this company.`,
     `- To answer or ask it something: \`${SEND}/${half.id}/messages\` with \`{"body": "...", "idempotencyKey": "<new for each message>"${newest ? `, "inReplyToMessageId": "${newest.messageId}"` : ""}}\`.${newest ? " That id is its newest message." : ""}`,
     "- When its message asks for something, send the answer that way before you finish. Send nothing for thanks or a mere confirmation.",
+    `- ${NO_SECRETS}`,
     "- When it brings what your person asked for, say it here in one clear comment: they read this task. Do not copy it to your chat or another task; others in this company may read those.",
   ].join("\n");
 }
