@@ -63,4 +63,8 @@ describe.skipIf(!support.supported)("the company-wide search for news in open ch
   it("does not walk all runs of an agent for each of its open chats", async () => {
     expect(looked(await plan(), node => node["Relation Name"] === "heartbeat_runs")).toBeLessThan(3 * (reviewerRuns + otherRuns));
   });
+
+  it("does not compare each chat with each run whose news is not published", async () => {
+    expect(looked(await plan(), node => node["CTE Name"] === "active_conversations")).toBeLessThan(3 * chats);
+  });
 });
