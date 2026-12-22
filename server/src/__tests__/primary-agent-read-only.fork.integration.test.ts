@@ -368,7 +368,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     expect(await status(member, "POST", `/companies/${companyId}/approvals`, { ...approval, issueIds: [] }), "control: the member's unlinked approval").toBe(201);
   });
 
-  it("(2i) refuses plugin writes to the owner's chat, or wakes or work for its agent, as another member; the owner's may", async () => {
+  it("(2i) refuses plugin writes to the owner's chat or wakes for its agent as another member, while one-time work is allowed; the owner's may", async () => {
     const agentId = await mainAgent(owner);
     const chatId = await chatWith(owner, agentId);
     const helper = await agent(admin);
@@ -400,12 +400,14 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
           interaction: { kind: "request_confirmation", payload: { version: 1, prompt: "Really?" } } as never }))],
         ["write a document from the member's run", () => asRun(memberRun, () => services.issueDocuments.upsert({ companyId, issueId: chatId, key: "notes", body: "From a run" }))],
         ["wake its agent from the member's run", () => asRun(memberRun, () => services.issues.requestWakeup({ companyId, issueId: chatId }))],
-        ["give it a task from the member's run", () => asRun(memberRun, () => services.issues.create({ companyId, title: "For the owner's agent", assigneeAgentId: agentId }))],
       ];
       for (const [label, write] of refused) await expect.soft(write(), label).rejects.toMatchObject({ status: 403 });
       expect(await commentCount(), "no message in the owner's chat").toBe(comments);
       expect(await wakeRequests(agentId), "no wake request").toBe(wakes);
       expect((await server.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, question!.id)))[0]?.status).toBe("pending");
+      // one-time work from the member's run is allowed
+      const handed = await asRun(memberRun, () => services.issues.create({ companyId, title: "For the owner's agent", assigneeAgentId: agentId }));
+      expect.soft(handed, "one-time work from the member's run").toMatchObject({ assigneeAgentId: agentId, title: "For the owner's agent" });
       // controls: the owner, the owner's run, and a plugin acting on its own
       await services.issues.createComment({ companyId, issueId: chatId, body: "As the owner", actorUserId: owner });
       await services.issues.createComment({ companyId, issueId: chatId, body: "From the plugin" });
@@ -1132,20 +1134,24 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(issueComments.issueId, chatId), eq(issueComments.body, message)))).toHaveLength(0);
   });
 
-  it("(2c) holds for an agent acting for another person, also in responsible-user shadow mode", async () => {
+  it("(2c) allows one-time work from an agent acting for another person in responsible-user shadow mode, while control stays owner-only", async () => {
     const agentId = await mainAgent(owner);
     const helper = await agent(admin);
-    // A real decision on the real database: a shared agent, acting for a member, assigns work to the owner's agent.
+    // A real decision on the real database: a shared agent, acting for a member, hands one-time work to the owner's agent.
     const decide = (onBehalfOfUserId: string) => authorizationService(server.db).decide({
       actor: { type: "agent", agentId: helper, companyId, onBehalfOfUserId, source: "agent_jwt" },
       action: "tasks:assign", resource: { type: "issue", companyId, assigneeAgentId: agentId },
+    });
+    const decideConfig = (onBehalfOfUserId: string) => authorizationService(server.db).decidePrimaryAgentControl({
+      actor: { type: "agent", agentId: helper, companyId, onBehalfOfUserId, source: "agent_jwt" },
+      action: "agent_config:update", companyId, agentId,
     });
     const previous = process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_SHADOW;
     process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_SHADOW = "1";
     try {
       const forMember = await decide(member);
-      expect.soft(forMember.allowed, "acting for another member, shadow mode on").toBe(false);
-      expect.soft(forMember.reason).toBe("deny_primary_agent_owner");
+      expect.soft(forMember.allowed, "one-time work from an agent acting for a member, shadow mode on").toBe(true);
+      expect.soft((await decideConfig(member))?.reason, "config stays owner-only, shadow mode on").toBe("deny_primary_agent_owner");
       expect((await decide(owner)).allowed, "control: acting for the owner").toBe(true);
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_SHADOW;
