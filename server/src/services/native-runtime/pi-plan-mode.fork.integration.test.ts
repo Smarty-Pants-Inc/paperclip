@@ -2,10 +2,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, ne } from "drizzle-orm";
 import { expect } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, documentRevisions, heartbeatRuns, issueDocuments, issues,
-  issueThreadInteractions } from "@paperclipai/db";
+  issueThreadInteractions, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
@@ -22,14 +22,24 @@ const MODEL = "example/model";
 describeEmbeddedPostgres("a Plan-mode task on a native Pi agent", () => {
   const fixture = nativeRestartFixture();
 
-  type Report = { artifacts?: { kind: string; ref: string }[]; reportedWorkDisposition: string };
+  type Report = { artifacts?: { kind: string; ref: string }[]; reportedWorkDisposition: string;
+    continuation?: { kind: string; summary: string; idempotencyKey: string } };
+  type Task = { title: string; report: Report; provider?: "pi_rpc" | "codex"; workMode?: "standard" | "planning";
+    /** The turn in which the agent saves the plan with its document tool, before it reports. */
+    savedInTurn?: number;
+    /** The agent ends its turn without a call of the report tool. */
+    unreported?: boolean;
+    /** A person sets the task to Plan while the agent works. */
+    planChosenMeanwhile?: boolean };
 
-  /** One Plan task run to its end. `saved`: the agent saves the plan with its document tool, then reports. */
-  async function planRun(input: { title: string; report: Report; saved?: boolean }) {
+  /** One task, run until nothing more is queued. */
+  async function runTask(input: Task) {
+    const { provider = "pi_rpc", workMode = "planning" } = input, codex = provider === "codex";
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "reply.json"), turns = join(root, "turns");
+    let turn = 0;
     await mkdir(root);
     await writeFile(turns, "");
     await writeFile(proxy, `#!${process.execPath}
@@ -42,9 +52,9 @@ const requests = new Map();
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line), request = requests.get(frame.id);
   requests.delete(frame.id);
-  if (frame.result && request) {
+  if (frame.result && request && ${JSON.stringify(!codex)}) {
     if (request.method === 'initialize') frame.result = { user: { sessionId: 'pi' }, serverInfo: { name: 'pi', version: 'fixture' } };
-    if (request.method === 'thread/start') {
+    if (request.method === 'thread/start' || request.method === 'thread/resume') {
       const id = frame.result.thread.id;
       frame.result = { thread: { id, sessionId: id, cwd: request.params.cwd }, model: request.params.model };
     }
@@ -55,7 +65,7 @@ createInterface({input:child.stdout}).on('line', line => {
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   if (id !== undefined) requests.set(id, {method, params});
-  if (method === 'turn/start') appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
+  if (method === 'turn/start') appendFileSync(${JSON.stringify(turns)}, JSON.stringify(params.input)+'\\n');
   child.stdin.write(line+'\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
@@ -66,9 +76,9 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-      adapterConfig: { provider: "pi_rpc", model: MODEL, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
+      adapterConfig: { provider, model: codex ? "gpt-5.5" : MODEL, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
     await db.insert(issues).values({ id: issueId, companyId, title: input.title, status: "in_progress", priority: "medium",
-      workMode: "planning", assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+      workMode, assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
 
     const answers: string[] = [];
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
@@ -80,15 +90,17 @@ child.on('exit', code => process.exit(code ?? 0));
           summary: "The plan is ready.", completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
             criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
           evidence: [], verification: [], attentionRequests: [], artifacts: [], ...input.report };
-        if (input.saved) {
+        turn += 1;
+        if (input.planChosenMeanwhile) await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, issueId));
+        if (input.savedInTurn === turn) {
           await documentService(db).upsertIssueDocument({ issueId, key: "plan", title: "Plan", format: "markdown", body: PLAN,
             baseRevisionId: undefined, createdByAgentId: agentId, createdByRunId: runId });
-          answers.push(await nativeCompletionFeedback(db, runId, result as unknown as PrpStructuredRunResult));
+          if (!input.unreported) answers.push(await nativeCompletionFeedback(db, runId, result as unknown as PrpStructuredRunResult));
         }
         await writeFile(report, JSON.stringify(result));
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
-          const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: MODEL,
-            runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [],
+          const bundle = createRunnerdCodexTransport({ ...(codex ? { provider } : { provider, piProxyPath: proxy, piRpcModel: MODEL }),
+            runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: codex ? proxy : fakeCodexAppServer, codexArgs: [],
             stateDirectory: join(root, execution.session.normalizedSessionId!), lifecyclePolicy: execution.session.lifecyclePolicy,
             resumeProviderSession: recovery?.persistedSession, providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
             prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: execution.binding.executionWorkspaceId!, runId,
@@ -108,19 +120,35 @@ child.on('exit', code => process.exit(code ?? 0));
       await heartbeat.drainActiveRunExecutions();
     } finally { for (const bundle of transports) await bundle.transport.close(); }
 
-    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
-    expect(runs.map(run => ({ status: run.status, error: run.error }))).toEqual([{ status: "succeeded", error: null }]);
-    expect(runs[0]!.runnerProfileJson).toMatchObject({ nativeExecutionInput: { executionMode: "plan", provider: { kind: "pi_rpc" } } });
-    expect(await readFile(turns, "utf8")).toBe("turn\n");
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt));
+    const decisions = await db.select({ reason: statusDecisions.reasonCode, effect: statusDecisionEffects.effectKind }).from(statusDecisions)
+      .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.decisionId, statusDecisions.id),
+        ne(statusDecisionEffects.effectKind, "issue_status_projection")))
+      .where(eq(statusDecisions.issueId, issueId)).orderBy(asc(statusDecisions.createdAt));
     const plans = await db.select({ body: documentRevisions.body }).from(issueDocuments)
       .innerJoin(documentRevisions, eq(documentRevisions.documentId, issueDocuments.documentId))
       .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, "plan")));
-    expect(plans).toEqual([{ body: PLAN }]);
     const cards = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
-    expect(cards.map(card => ({ kind: card.kind, status: card.status, label: (card.payload as { acceptLabel?: string }).acceptLabel })))
-      .toEqual([{ kind: "request_confirmation", status: "pending", label: "Approve plan" }]);
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-    return { answers, status: task!.status };
+    return { answers, status: task!.status, plans, runs, decisions,
+      ends: runs.map(run => ({ status: run.status, error: run.error })),
+      modes: runs.map(run => (run.runnerProfileJson as { nativeExecutionInput?: { executionMode?: string } }).nativeExecutionInput?.executionMode),
+      turns: (await readFile(turns, "utf8")).split("\n").filter(Boolean),
+      cards: cards.map(card => ({ kind: card.kind, status: card.status, label: (card.payload as { acceptLabel?: string }).acceptLabel })) };
+  }
+
+  const SUCCEEDED = { status: "succeeded", error: null };
+  const REVIEW = { kind: "request_confirmation", status: "pending", label: "Approve plan" };
+
+  /** One Plan turn that ends with the plan saved and its review open. */
+  async function planRun(input: Task) {
+    const task = await runTask(input);
+    expect(task.ends).toEqual([SUCCEEDED]);
+    expect(task.runs[0]!.runnerProfileJson).toMatchObject({ nativeExecutionInput: { executionMode: "plan", provider: { kind: "pi_rpc" } } });
+    expect(task.turns).toHaveLength(1);
+    expect(task.plans).toEqual([{ body: PLAN }]);
+    expect(task.cards).toEqual([REVIEW]);
+    return task;
   }
 
   realProcessIt("runs its turn, saves the plan and asks for its review", async () => {
@@ -131,9 +159,49 @@ child.on('exit', code => process.exit(code ?? 0));
 
   for (const reportedWorkDisposition of ["done", "needs_review"]) {
     realProcessIt(`accepts ${reportedWorkDisposition} for a plan it saved with its document tool, though the file it plans isn't there yet`, async () => {
-      const { answers, status } = await planRun({ title: "Create the file welcome.txt with one friendly line", saved: true, report: { reportedWorkDisposition } });
+      const { answers, status } = await planRun({ title: "Create the file welcome.txt with one friendly line", savedInTurn: 1, report: { reportedWorkDisposition } });
       expect(answers).toEqual([expect.stringContaining("Paperclip asks the user to approve it")]);
       expect(status).toBe("in_review");
+    }, 120_000);
+  }
+
+  const DONE = { reportedWorkDisposition: "done" };
+  const WAITS = { reportedWorkDisposition: "yielded", continuation: { kind: "response_wake", summary: "Waiting for the review", idempotencyKey: "review" } };
+
+  // The report of the first row was always answered like this. The others were taken as the task's completion.
+  for (const [name, provider, report] of [["waits for a review", "pi_rpc", WAITS], ["says it's done", "pi_rpc", DONE],
+    ["says it's done (Codex)", "codex", DONE]] as const) {
+    realProcessIt(`stays open when the agent saved no plan and ${name}: it runs once more, then a person decides`, async () => {
+      const task = await runTask({ title: "Think about April", provider, report });
+      expect(task.status).toBe("in_progress");
+      expect(task.modes).toEqual(["plan", "plan"]);
+      expect(task.ends).toEqual([SUCCEEDED, SUCCEEDED]);
+      expect(task.turns).toHaveLength(2);
+      expect(task.decisions).toEqual([{ reason: "plan_mode_plan_not_produced", effect: "enqueue_continuation" },
+        { reason: "plan_mode_plan_not_produced", effect: "record_finalization_error" }]);
+      expect([task.plans, task.cards]).toEqual([[], []]);
+    }, 120_000);
+  }
+
+  realProcessIt("opens the review of the plan that the agent saves in that second run", async () => {
+    const task = await runTask({ title: "Think about April", savedInTurn: 2, report: DONE });
+    expect(task.status).toBe("in_review");
+    expect(task.ends).toEqual([SUCCEEDED, SUCCEEDED]);
+    expect(task.plans).toEqual([{ body: PLAN }]);
+    expect(task.cards).toEqual([REVIEW]);
+  }, 120_000);
+
+  realProcessIt("opens the review of a saved plan also when the agent ended without its report tool", async () => {
+    const { status } = await planRun({ title: "Think about April", savedInTurn: 1, unreported: true, report: DONE });
+    expect(status).toBe("in_review");
+  }, 120_000);
+
+  for (const planChosenMeanwhile of [false, true]) {
+    realProcessIt(`control: an ordinary run that is done closes its task${planChosenMeanwhile ? ", also when a person chose Plan while it worked" : ""}`, async () => {
+      const task = await runTask({ title: "Think about April", workMode: "standard", planChosenMeanwhile, report: DONE });
+      expect(task.status).toBe("done");
+      expect(task.modes).toEqual(["default"]);
+      expect(task.cards).toEqual([]);
     }, 120_000);
   }
 });
