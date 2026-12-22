@@ -397,6 +397,16 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       await expect(await openChat(page, second.id)).toHaveValue("inline");
     });
 
+    await test.step("the server's own default shows only where the person has not chosen", async () => {
+      const general = "/api/instance/settings/general";
+      await api(page, general, "PATCH", { reasoningDisplayDefault: "folded" });
+      await soft(await openChat(page, second.id), "an agent without a choice, server default Folded").toHaveValue("folded");
+      soft(await savedChoice(second.id), "the default is not saved as a choice").toBeUndefined();
+      await soft(await openChat(page, racing.id), "an agent with Inline chosen, server default Folded").toHaveValue("inline");
+      await api(page, general, "PATCH", { reasoningDisplayDefault: "inline" });
+      await soft(await openChat(page, second.id), "an agent without a choice, server default Inline").toHaveValue("inline");
+    });
+
     await test.step("an agent's id in upper case changes that agent's one entry", async () => {
       const [edited, imported] = [await agent("Edited"), await agent("Imported")];
       const save = (agentId: string, display: string, onlyIfUnset?: true) =>
