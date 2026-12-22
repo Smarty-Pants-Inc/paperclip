@@ -21,8 +21,10 @@ import { models } from "@paperclipai/adapter-codex-local";
 // startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 type DuringCrash = "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
+type ExternalRunner = (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
+  Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>;
 
-export function piConversationFixture() {
+export function piConversationFixture(externalRunner?: ExternalRunner) {
   const fixture = nativeRestartFixture();
   async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
@@ -134,6 +136,7 @@ child.on('exit', code => process.exit(code ?? 0));
         evidence: [], verification: [], artifacts: [], attentionRequests: review
           ? [{ kind: "review", ownerClass: "human", summary: "Owner: approve the March report for publication." }] : [] }));
       const stateDirectory = join(root, execution.session.normalizedSessionId!);
+      const external = await externalRunner?.({ execution, db, root });
       return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
         // A restarted controller for the same run adopts the live Runner its
         // detached predecessor left on the shared state root. Launching a
@@ -153,6 +156,7 @@ child.on('exit', code => process.exit(code ?? 0));
           prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId, runId,
             normalizedSessionId: execution.session.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
           controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
+          ...external,
         });
         transports.push(bundle);
         runnersByStateRoot.set(stateDirectory, { runId, bundle });
@@ -258,8 +262,8 @@ child.on('exit', code => process.exit(code ?? 0));
   return task;
 }
 
-export function piCrashFixture() {
-  const open = piConversationFixture();
+export function piCrashFixture(externalRunner?: ExternalRunner) {
+  const open = piConversationFixture(externalRunner);
   return async (firstFault: "exit" | "timeout" | "policy" = "exit", duringCrash?: DuringCrash) => {
     const t = await open(duringCrash);
     const { db, heartbeat, companyId, agentId, issueId, owner, first, holds, drain, mode, wake } = t;

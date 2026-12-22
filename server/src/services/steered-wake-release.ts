@@ -114,7 +114,7 @@ async function releaseOpening(tx: Tx, input: { companyId: string; agentId: strin
 }
 
 /** Give a steered message back to its own (ACK-cancelled) wake; null when that wake or the message is gone. */
-async function releaseSteer(tx: Tx, input: { companyId: string; runId: string; queueId: string; commentId: string; now: Date; extra?: Record<string, unknown> }) {
+export async function releaseSteer(tx: Tx, input: { companyId: string; runId: string; queueId: string; commentId: string; now: Date; extra?: Record<string, unknown> }) {
   const [wake] = await tx.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.id, input.queueId), eq(agentWakeupRequests.companyId, input.companyId))).for("update");
   if (!wake || (wake.status !== "cancelled" && wake.status !== "deferred_issue_execution")) return null;

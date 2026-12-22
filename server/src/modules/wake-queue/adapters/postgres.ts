@@ -54,6 +54,7 @@ import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancel
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
+import { pendingHeldReview } from "../../../services/held-github-review.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -395,6 +396,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // Fork: a refused assignment can be newer than the stopped review.
+        // The reservation belongs to the task, not the run releasing its queue.
+        if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.
@@ -1568,6 +1572,9 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             eq(agentWakeupRequests.agentId, agentId),
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+            // Fork: don't merge later input into the chosen review during release.
+            sql`(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,savedInputFreshContinuation}' is null
+              or coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%')`,
             // A run-detail Retry cannot absorb other requests or change sources.
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
             // A passive handback cannot absorb a newly authorized request:
@@ -1583,6 +1590,11 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // wake instead of starting another one behind the receipt.
             sql`${agentWakeupRequests.payload} ->> 'interactionId' is null`,
             sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'interactionId' is null`,
+            // A chat receipt a run gave back (a person's Stop, or a run's end: steered-wake-release.ts) never absorbs
+            // another request: the chat's own owner admits it again with only its own message, so a request merged into
+            // it would be left behind.
+            sql`(${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'
+              and ${agentWakeupRequests.payload} ->> 'steeredWakeReleasedFromRun' is not null) is not true`,
             ...(chatConversationId
               ? [
                   sql`coalesce(${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> ${CHAT_CONVERSATION_ID_KEY}::text, ${chatConversationId}) = ${chatConversationId}`,

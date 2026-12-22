@@ -54,6 +54,7 @@ import {
   FRESH_CONTINUATION_SCHEMA,
   FRESH_CONTINUATION_LIMIT_REACHED_REASON,
   requiresCrashResume,
+  restartOwnsKeep,
   continueFreshInTransaction,
   continueHeldExecutions,
   freshContinuationKeepsSession,
@@ -701,7 +702,7 @@ export async function deliverReconciledExecutions(
         // A previous release recorded a keep without the writer. Bind it once
         // under the task lock, or hand it back instead of silently dropping it.
         const legacyKeep = pluginRpcBackoff.kind !== "stop" && freshContinuationKeepsSession(action.evidence)
-          && !requiresCrashResume(action.evidence) && !Object.hasOwn(parseObject(fresh), "preTurnWriter");
+          && !requiresCrashResume(action.evidence) && !restartOwnsKeep(action.evidence) && !Object.hasOwn(parseObject(fresh), "preTurnWriter");
         if (pluginRpcBackoff.kind === "stop" || legacyKeep) {
           const stopNote = pluginRpcBackoff.kind !== "stop"
             ? "The saved conversation could not be verified after the update. Check the task and send a new message to continue."

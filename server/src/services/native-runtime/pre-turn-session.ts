@@ -5,6 +5,7 @@ import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-s
 import { agentTaskSessions, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
+import { failedAtRunnerStageUpload } from "./kept-restart-source.fork.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
@@ -13,16 +14,6 @@ const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 type Reader = Pick<Db, "select">;
 type Source = { companyId: string; runId: string; issueId?: string; agentId?: string };
-
-// Fork: the sandbox provider's refusal of the Runner stage upload, recorded whole as the run's error under
-// 'native_session_interrupted'. It ends the run before the Runner starts, so before any turn of the task's session.
-// The add-on's later wordings (a refused transfer, a deadline) name the same stage failure.
-const RUNNER_STAGE_UPLOAD_REFUSED = /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/;
-
-/** Fork: a native run that ended at the Runner stage upload, before the Runner started. */
-export function failedAtRunnerStageUpload(run: { errorCode: string | null; error?: string | null }): boolean {
-  return run.errorCode === "native_session_interrupted" && RUNNER_STAGE_UPLOAD_REFUSED.test(run.error ?? "");
-}
 
 /** A failure of this run, not just its last attempt. Missing usage/acceptance is not a proof:
  * require a before-turn receipt or a controller that never acquired this run's authority. */
@@ -68,7 +59,7 @@ export async function preTurnFailure(db: Reader, input: Source) {
   const checkpoint = record(row.checkpoint);
   if (checkpoint.activeTurnId != null || checkpoint.terminal != null || checkpoint.semanticResult != null
     || [checkpoint.terminalTurns, checkpoint.pendingRuntimeRequests].some(value => value != null && (!Array.isArray(value) || value.length))) return null;
-  if (await readProviderAttemptOutcome(db, { runId: row.id, sinceSeq: 0 }) !== "provider_not_started") return null;
+  if (await readProviderAttemptOutcome(db, { companyId: row.companyId, runId: row.id, sinceSeq: 0 }) !== "provider_not_started") return null;
   // Before selection even a Runner has runtimeMode=legacy. Trust the adapter at claim,
   // not the agent's mutable settings. A bootstrap alone is not a session reference.
   if (row.mode === "legacy") {
