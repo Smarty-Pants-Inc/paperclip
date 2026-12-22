@@ -39,6 +39,7 @@ import {
   primaryAgentLinkIssuer,
   primaryAgentLinkOrigin,
   primaryAgentLinkOwnOrigin,
+  primaryAgentLinkServerApproved,
   registerPrimaryAgentAccountLinkExchangeHandler,
   registerPrimaryAgentLinkExchangeKind,
   sendPrimaryAgentLinkEnvelope,
@@ -968,6 +969,9 @@ export function primaryAgentLinkService(db: Db) {
     const peerServer = primaryAgentLinkOrigin(value);
     if (!peerServer) {
       throw unprocessable("The other server must be an https origin on a public name.", { code: CODES.invalidPeerServer });
+    }
+    if (!primaryAgentLinkServerApproved(db, peerServer)) {
+      throw unprocessable("This server does not link with that one. Whoever runs it names the servers it may link with.", { code: CODES.peerServerNotApproved });
     }
     return boundedLinkField(peerServer);
   }

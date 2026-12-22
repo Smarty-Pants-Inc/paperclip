@@ -379,6 +379,48 @@ type Answer = { status: number; body: any };
     expect([await one.db.select().from(primaryAgentLinks), await one.db.select().from(primaryAgentAccountLinks)].map((rows) => rows.length)).toEqual(before);
   }, 60_000);
 
+  it("links only with servers its operator listed, and with none beside itself by default", async () => {
+    const birch = "https://birch.example.invalid", birchCompany = randomUUID();
+    const tries = async () => [
+      await call("POST", links(ids.acorn), asSession(ids.admin), { userId: ids.lena, peer: { server: birch, companyId: birchCompany, userId: "lena-there" }, checkedAt: checked }),
+      await linkOwn(ids.acorn, ids.lena, { peer: { server: birch, companyId: birchCompany, userId: "lena-there" }, claimToken: "made-up" }),
+      await call("POST", `${accountLinks(ids.acorn)}/claims`, asSession(ids.lena), { peer: { server: birch, companyId: birchCompany, userId: "lena-there" } }),
+    ];
+    const half = async () => (await one.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.peerServer, birch)))[0];
+    // A statement in Birch's name, unsigned: enough to see whether this server would look for its keys.
+    const calledByBirch = async () => {
+      const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+      const now = Math.floor(Date.now() / 1000), body = JSON.stringify({ kind: "hello", generation: 1 });
+      const statement = [part({ typ: "paperclip-primary-agent-link+jwt", alg: "ES256", kid: "k" }), part({
+        iss: `${birch}/oidc/companies/${birchCompany}/primary-agent-links`, sub: "primary-agent-link-user:lena-there",
+        aud: `${one.base}/api/primary-agent-link-exchange`, to_company: ids.acorn, to_user: ids.lena, kind: "hello",
+        body_sha256: createHash("sha256").update(body).digest("hex"), iat: now, nbf: now, exp: now + 60, jti: randomUUID() }), "AA"].join(".");
+      const res = await fetch(`${one.base}/api/primary-agent-link-exchange`, { method: "POST",
+        headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": statement }, body });
+      return [res.status, (await res.json() as { code?: string }).code];
+    };
+    for (const list of [undefined, "", "https://birch.example", "http://birch.example.invalid", "https://birch.example.invalid.evil.example"]) {
+      if (list !== undefined) vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", list);
+      expect((await tries()).map((res) => [res.status, res.body?.code]), String(list)).toEqual(Array(3).fill([422, "peer_server_not_approved"]));
+      expect(await half()).toBeUndefined();
+    }
+    vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "https://cedar.example.invalid, https://BIRCH.example.invalid/");
+    try {
+      expect((await tries()).map((res) => res.body?.code)).not.toContain("peer_server_not_approved");
+      const made = await half();
+      expect(made?.peerCompanyId).toBe(birchCompany);
+      expect((await calledByBirch())[1]).not.toBe("no_link");
+      // Taken off the list: not answered, not called, and the half can still be stopped.
+      vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "https://cedar.example.invalid");
+      expect(await calledByBirch()).toEqual([404, "no_link"]);
+      expect((await call("POST", `${links(ids.acorn)}/me/${made!.id}/stop`, asSession(ids.lena), {})).status).toBe(200);
+    } finally {
+      await one.db.delete(primaryAgentLinks).where(eq(primaryAgentLinks.peerServer, birch));
+      await one.db.delete(primaryAgentAccountLinks).where(eq(primaryAgentAccountLinks.peerServer, birch));
+      vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "");
+    }
+  }, 60_000);
+
   it("refuses the person route's bad callers, inactive members, missing primary agents, switches, other people and other servers — and leaves no half", async () => {
     const lenaBody = peerOf(ids.aspen, ids.lena, "Aspen");
     // Agents and API keys cannot use the person route.
@@ -420,7 +462,9 @@ type Answer = { status: number; body: any };
     // Another person's account on the same server, linking a company to itself, and a different server.
     const otherPerson = await linkOwn(ids.acorn, ids.lena, peerOf(ids.aspen, ids.ada, "Aspen"));
     const self = await linkOwn(ids.acorn, ids.lena, { peer: { companyId: ids.acorn, userId: ids.lena } });
+    vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "https://other.example.test");
     const otherServer = await linkOwn(ids.acorn, ids.lena, { peer: { server: "https://other.example.test", companyId: ids.aspen, userId: ids.lena } });
+    vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS", "");
     expect([otherPerson.status, otherPerson.body?.code, self.status, self.body?.code, otherServer.status, otherServer.body?.code])
       .toEqual([403, "not_link_person", 422, "self_link", 422, "claim_required"]);
     for (const userId of [ids.lena, ids.ben, ids.cara, ids.dina, ids.finn]) {

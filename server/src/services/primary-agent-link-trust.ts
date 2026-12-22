@@ -102,6 +102,19 @@ export function primaryAgentLinkOwnOrigin(db: Db): string | null {
   return primaryAgentLinkOrigin(raw ?? null);
 }
 
+/** The servers this one may link with, as comma-separated origins. Named by whoever runs the server; unset, links stay inside it. */
+export const PRIMARY_AGENT_LINK_SERVERS_ENV = "PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS";
+
+/**
+ * Whether links may name this server: this one itself, or one its operator listed. A person and an admin choose among these and
+ * never add one. On an isolated TEST box with the insecure flag, loopback addresses count as listed.
+ */
+export function primaryAgentLinkServerApproved(db: Db, peerServer: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (peerServer === primaryAgentLinkOwnOrigin(db)) return true;
+  if (primaryAgentLinksAllowInsecureLoopback(env) && isLoopbackHost(new URL(peerServer).hostname)) return true;
+  return (env[PRIMARY_AGENT_LINK_SERVERS_ENV] ?? "").split(",").some((entry) => primaryAgentLinkOrigin(entry, env) === peerServer);
+}
+
 /** A company's link issuer: its own path, apart from the connection-token issuer. */
 export function primaryAgentLinkIssuer(origin: string, companyId: string) {
   return `${origin}${primaryAgentLinkIssuerPath(companyId)}`;
@@ -307,7 +320,8 @@ function readStatement(db: Db, assertion: string): UnverifiedStatement {
   const own = primaryAgentLinkOwnOrigin(db);
   if (!own || claims.aud !== `${own}${PRIMARY_AGENT_LINK_EXCHANGE_PATH}`) throw invalid("The statement is for another server.");
   if (!claims.sub.startsWith(PRIMARY_AGENT_LINK_SUBJECT_PREFIX)) throw invalid("The statement does not name a person.");
-  if (!UUID.test(claims.to_company)) throw new PrimaryAgentLinkTrustError("no_link", "No link matches.");
+  // Before anything is looked up or fetched, and with the answer an unknown link gets.
+  if (!UUID.test(claims.to_company) || !primaryAgentLinkServerApproved(db, peerServer)) throw new PrimaryAgentLinkTrustError("no_link", "No link matches.");
   return {
     parts: parts as [string, string, string],
     kid: header.kid,
@@ -658,6 +672,8 @@ export async function sendPrimaryAgentLinkEnvelope(
   if (rawBody.byteLength > PRIMARY_AGENT_LINK_EXCHANGE_MAX_BODY_BYTES) {
     return refusal(413, "body_too_large", "The request body is too large.");
   }
+  // Taken off the list, a server is not called any more; what waits for it is tried again later, or runs out.
+  if (!primaryAgentLinkServerApproved(db, link.peerServer)) return { status: 0, json: { code: "peer_server_not_approved" } };
   const { assertion } = await signPrimaryAgentLinkAssertion(db, { link, kind: envelope.kind, bodySha256: sha256Hex(rawBody) });
   if (link.peerServer === primaryAgentLinkOwnOrigin(db)) {
     return handlePrimaryAgentLinkExchange(db, { assertion, rawBody });
