@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
 import {
@@ -2063,6 +2063,67 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     await session.event(sp.runId, "turn.started");
     await then(w, session, sp.runId);
     expect(await answersNow(w, sp.http)).toEqual(GOAL);
+  }, 60_000);
+
+  /** A new chat and run for each case. Only the evidence under test is added to that turn. */
+  async function freshTurn() {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const session = { companyId: w.companyId, agentId: w.SP, taskKey: w.pChat, adapterType: "paperclip_runner" };
+    await ctx.db.update(agents).set({ adapterType: session.adapterType, adapterConfig: { provider: "codex" } }).where(eq(agents.id, w.SP));
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    return { w, sp, session };
+  }
+
+  it.each([
+    ["session", "no time"], ["session", "a time inside the turn"],
+    ["snapshot", "no time"], ["snapshot", "a time inside the turn"],
+  ])("A33g: a complete goal on the %s alone with %s does not prove it ended before the turn", async (place, time) => {
+    const { w, sp, session } = await freshTurn();
+    const complete = goal("complete", time === "no time" ? null : new Date().toISOString());
+    if (place === "session") {
+      await ctx.db.insert(agentTaskSessions).values({ ...session, goalJson: { ...complete.goal, workingNow: false }, goalStatus: "complete" });
+    } else {
+      await sessionEvent(w, w.SP, sp.runId, "session.goal.snapshot", complete);
+    }
+    expect(await answersNow(w, sp.http)).toEqual(GOAL);
+  }, 60_000);
+
+  it("A33h: an empty goal update during a turn is not an empty startup snapshot", async () => {
+    const { w, sp } = await freshTurn();
+    await sessionEvent(w, w.SP, sp.runId, "turn.started", {});
+    await sessionEvent(w, w.SP, sp.runId, "session.goal.updated", { goal: null });
+    expect(await answersNow(w, sp.http)).toEqual(GOAL);
+  }, 60_000);
+
+  it.each(["failed", "completed"])("A33i: an earlier goal action that %s in this turn still counts", async (status) => {
+    const { w, sp, session } = await freshTurn();
+    const createdAt = new Date(Date.now() - 3_600_000);
+    const [row] = await ctx.db.insert(agentTaskSessions).values({ ...session, createdAt }).returning();
+    await ctx.db.insert(agentSessionGoalActions).values({ companyId: w.companyId, sessionId: row!.id,
+      requestId: randomUUID(), action: "create", payloadJson: {}, status, createdAt, updatedAt: new Date() });
+    expect(await answersNow(w, sp.http)).toEqual(GOAL);
+  }, 60_000);
+
+  const REFUSED_STEERING = { card: [403, "origin_steered"], approval: [403, "origin_steered"] };
+
+  it("A33j: a steering record counts even without a message id", async () => {
+    const { w, sp } = await freshTurn();
+    await ctx.db.insert(runIdentityContexts).values({ companyId: w.companyId, runId: sp.runId, revision: 2,
+      responsibleUserId: w.P, messageId: null, cause: "steering", correlationId: randomUUID(), status: "accepted", acceptedAt: new Date() });
+    expect(await answersNow(w, sp.http)).toEqual(REFUSED_STEERING);
+  }, 60_000);
+
+  it("A33k: a steering receipt counts even without a steering identity record", async () => {
+    const { w, sp } = await freshTurn();
+    const run = and(eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.id, sp.runId));
+    const [before] = await ctx.db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(run);
+    expect(before?.result).toBeNull();
+    const receipt = { status: "acknowledged", queueId: randomUUID(), turnId: "turn-1", acknowledgedAt: new Date().toISOString() };
+    const added = await ctx.db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [randomUUID()]: receipt } } })
+      .where(and(run, isNull(heartbeatRuns.resultJson))).returning({ id: heartbeatRuns.id });
+    expect(added).toEqual([{ id: sp.runId }]);
+    expect(await answersNow(w, sp.http)).toEqual(REFUSED_STEERING);
   }, 60_000);
 
   it("A34: a goal in P's chat takes nobody else's message into the live turn: another person's agent's waits for a run of its own", async () => {

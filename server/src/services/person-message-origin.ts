@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNotNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import {
   agents,
   agentSessionGoalActions,
@@ -130,7 +130,11 @@ async function sessionHadGoal(
       eq(agentTaskSessions.taskKey, run.issueId),
     ))
     .limit(1);
-  if (session?.goal && session.goal.status !== "complete") return true;
+  // Providers may give whole seconds. Only a recorded earlier time rules out a goal during this turn.
+  const since = Math.floor(run.since.getTime() / 1000) * 1000;
+  const endedBefore = (status: unknown, completedAt: unknown) =>
+    status === "complete" && typeof completedAt === "string" && Date.parse(completedAt) < since;
+  if (session?.goal && !endedBefore(session.goal.status, session.goal.completedAt)) return true;
   if (session) {
     const [action] = await db
       .select({ id: agentSessionGoalActions.id })
@@ -141,6 +145,7 @@ async function sessionHadGoal(
         or(
           notInArray(agentSessionGoalActions.status, ["completed", "failed"]),
           gte(agentSessionGoalActions.createdAt, run.since),
+          gte(agentSessionGoalActions.updatedAt, run.since),
         ),
       ))
       .limit(1);
@@ -174,10 +179,9 @@ async function sessionHadGoal(
       eq(heartbeatRunEvents.runId, run.id),
       inArray(heartbeatRunEvents.eventType, ["session.goal.updated", "session.goal.snapshot", "session.goal.cleared"]),
     ));
-  // A provider may give the time in whole seconds, and a goal with no time counts as one that ended in this run.
-  const since = Math.floor(run.since.getTime() / 1000) * 1000;
   return events.some(({ type, present, status, completedAt }) => type === "session.goal.cleared"
-    || (present && (status !== "complete" || (type === "session.goal.updated" && !(Date.parse(completedAt ?? "") < since)))));
+    || (type === "session.goal.updated" && !present)
+    || (present && !endedBefore(status, completedAt)));
 }
 
 export async function evaluatePersonMessageOrigin(
@@ -202,6 +206,7 @@ export async function evaluatePersonMessageOrigin(
       createdAt: heartbeatRuns.createdAt,
       startedAt: heartbeatRuns.startedAt,
       contextSnapshot: heartbeatRuns.contextSnapshot,
+      steeringReceipts: sql<unknown>`${heartbeatRuns.resultJson} -> 'queuedSteeringAcknowledgements'`,
     })
     .from(heartbeatRuns)
     .where(and(
@@ -301,15 +306,14 @@ export async function evaluatePersonMessageOrigin(
   const first = await directHumanComment(originCommentId);
   if (first !== "person") return refuseMessage(first, "origin_not_person");
 
-  // Every message the run took is the person's. A message steered into its live turn is on none of the run's requests and
-  // not in its context; only the run's identity records name it. After one, the person's too, the turn answers nothing.
+  // Every message the run took must be the person's. Either a steering identity record (even without a message id)
+  // or a receipt on the run shows that more input reached the live turn, even if the other record is missing.
   const taken = await db
     .select({ messageId: runIdentityContexts.messageId, cause: runIdentityContexts.cause })
     .from(runIdentityContexts)
     .where(and(
       eq(runIdentityContexts.companyId, input.companyId),
       eq(runIdentityContexts.runId, run.id),
-      isNotNull(runIdentityContexts.messageId),
       ne(runIdentityContexts.status, "rejected"),
     ));
   const verified = new Set([originCommentId]);
@@ -320,6 +324,7 @@ export async function evaluatePersonMessageOrigin(
     verified.add(messageId);
   }
   if (taken.some(({ cause }) => cause === "steering")) return refuse("origin_steered");
+  if (Object.keys(readObject(run.steeringReceipts)).length) return refuse("origin_steered");
   if (await sessionHadGoal(db, { id: run.id, companyId: input.companyId, agentId: input.agentId, issueId,
     nativeSessionId: run.nativeSessionId, createdAt: run.createdAt, since: run.startedAt ?? run.createdAt })) {
     return refuse("origin_goal");
