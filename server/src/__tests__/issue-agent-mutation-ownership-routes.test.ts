@@ -2186,6 +2186,7 @@ describe("agent issue mutation checkout ownership", () => {
         status: "blocked",
         unblockDescriptor: { owner: "board", action: "Review the blocker" },
       }),
+      expect.anything(),
     );
   });
 
@@ -2275,7 +2276,7 @@ describe("agent issue mutation checkout ownership", () => {
         expect(res.body).toMatchObject({ status: "blocked", unblockDescriptor: {
           owner: { userId: actor.userId }, action: "Review the QA inbox task before continuing.",
         } });
-        expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining(payload));
+        expect(mockIssueService.update).toHaveBeenCalledWith(issueId, expect.objectContaining(payload), expect.anything());
       }
       expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
     },
