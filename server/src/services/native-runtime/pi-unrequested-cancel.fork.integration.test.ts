@@ -305,7 +305,7 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     const t = await task("cut", undefined, async ({ db, companyId, issueId, owner }) => {
       await db.insert(issues).values(dependents.map(id => ({ id, companyId, title: "Wait for March",
         status: "blocked", responsibleUserId: owner })));
-      await db.insert(issueRelations).values(dependents.map(relatedIssueId => ({ companyId, issueId, relatedIssueId, type: "blocks" })));
+      await db.insert(issueRelations).values(dependents.map(relatedIssueId => ({ companyId, issueId, relatedIssueId, type: "blocks" as const })));
     });
     const service = issueService(t.db);
     const checkCovered = async () => {
