@@ -337,6 +337,23 @@ export function isUnusedNativeSessionBootstrap(
   );
 }
 
+/** Only a run that never started may adopt a checkpoint from a later-created run of its task session. */
+function currentRunNeverStartedForSelection<T extends NativeSessionBootstrapState & {
+  id: string;
+  status: string;
+  runnerProfileJson: unknown;
+}>(run: T, providerEvidenceRunIds: ReadonlySet<string>): boolean {
+  const profile = record(run.runnerProfileJson);
+  return (
+    ["queued", "running"].includes(run.status) &&
+    (run as { sessionIdAfter?: unknown }).sessionIdAfter == null &&
+    (run as { nativePhase?: unknown }).nativePhase == null &&
+    profile.nativeExecutionInput === undefined &&
+    profile.nativeControllerRecovery == null &&
+    isUnusedNativeSessionBootstrap(run, providerEvidenceRunIds.has(run.id))
+  );
+}
+
 /** Newest-first rows for one exact task/session; never skip provider progress. */
 export function selectNativeSessionResumeRun<
   T extends NativeSessionBootstrapState & {
@@ -359,6 +376,9 @@ export function selectNativeSessionResumeRun<
   beforeCreatedAt: Date;
   providerEvidenceRunIds: ReadonlySet<string>;
 }): T | null {
+  const current = input.runs.find(run => run.id === input.currentRunId);
+  const allowNewerOwnCheckpoint = current
+    ? currentRunNeverStartedForSelection(current, input.providerEvidenceRunIds) : false;
   for (const run of input.runs) {
     if (
       run.id === input.currentRunId ||
@@ -382,15 +402,24 @@ export function selectNativeSessionResumeRun<
     }
     // Even an incompatible checkpoint is a progress barrier. The caller must
     // reject it or start a fresh session, not fall back to an older checkpoint.
-    if (record(run.runnerProfileJson).sessionCheckpoint != null) {
-      // TEST build only (smarty-dev#4605).
-      try {
-        if (run.createdAt > input.beforeCreatedAt) {
+    const checkpoint = record(run.runnerProfileJson).sessionCheckpoint;
+    if (checkpoint != null) {
+      // A terminal checkpoint this run wrote for this same task session is the
+      // newest accepted writer even when the run was created after the waiting
+      // run. A later run carrying someone else's checkpoint stays behind the
+      // creation cutoff. Later checks still reject an incompatible checkpoint
+      // instead of falling back.
+      const identity = record(record(checkpoint).identity);
+      const ownsCheckpoint = identity.runId === run.id && identity.sessionId === input.normalizedSessionId;
+      if (run.createdAt > input.beforeCreatedAt && !(ownsCheckpoint && allowNewerOwnCheckpoint)) {
+        // TEST build only.
+        try {
           warnNativeCheckpointNotAccepted("resume_barrier_creation_cutoff", input.currentRunId, input.normalizedSessionId,
             input.beforeCreatedAt.getTime(), run.createdAt.getTime());
-        }
-      } catch { /* measuring only */ }
-      return run.createdAt > input.beforeCreatedAt ? null : run;
+        } catch { /* measuring only */ }
+        return null;
+      }
+      return run;
     }
     if (
       !isUnusedNativeSessionBootstrap(
@@ -459,7 +488,9 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     } catch { /* measuring only */ }
     return null;
   }
-  const barrier = await selectNativeSessionResumeBarrier(db, input, []);
+  const allowNewerOwnCheckpoint = input.includeProgressBarrier
+    ? false : await currentRunMayUseNewerOwnCheckpoint(db, input);
+  const barrier = await selectNativeSessionResumeBarrier(db, input, [], allowNewerOwnCheckpoint);
   // Fork: only this decision's successor may use the pin. An upload
   // failure is never a source; require the exact writer immediately behind it.
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
@@ -486,7 +517,7 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
     if (await isUntouchedControllerLeaseFailure(db, input, selected)) untouched.add(selected.id);
     else if (!await isUnstartedInheritedFollowUp(db, input, selected)) break;
     skipped.push(selected);
-    selected = await selectNativeSessionResumeBarrier(db, input, skipped.map(run => run.id));
+    selected = await selectNativeSessionResumeBarrier(db, input, skipped.map(run => run.id), allowNewerOwnCheckpoint);
   }
   if (!skipped.length) return selected;
   const source = record(selected?.runnerProfileJson.sessionCheckpoint);
@@ -668,7 +699,45 @@ export async function nativeRunHasNoProviderWork(db: Db,
   return !(await nativeSessionProviderEvidence(db, [runId], input.companyId)).has(runId);
 }
 
-async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[]) {
+async function currentRunMayUseNewerOwnCheckpoint(
+  db: Db,
+  input: NativeSessionResumeSelection,
+): Promise<boolean> {
+  if (!input.currentRunId) return false;
+  const [current] = await db.select({
+    id: heartbeatRuns.id,
+    companyId: heartbeatRuns.companyId,
+    status: heartbeatRuns.status,
+    processPid: heartbeatRuns.processPid,
+    processGroupId: heartbeatRuns.processGroupId,
+    processStartedAt: heartbeatRuns.processStartedAt,
+    sessionIdAfter: heartbeatRuns.sessionIdAfter,
+    nativePhase: heartbeatRuns.nativePhase,
+    runnerProfileJson: heartbeatRuns.runnerProfileJson,
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, input.currentRunId),
+    eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId),
+  )).limit(1);
+  if (!current) return false;
+  const hasProviderEvents = (await nativeSessionProviderEvidence(db, [current.id], input.companyId)).has(current.id);
+  if (!currentRunNeverStartedForSelection(current, hasProviderEvents ? new Set([current.id]) : new Set())) return false;
+  if (await hasNativeExecutionStartEvidence(db, current)) return false;
+  const [extra] = await db.select({
+    result: sql<boolean>`exists (select 1 from ${nativeRunResults}
+      where ${nativeRunResults.companyId} = ${input.companyId} and ${nativeRunResults.runId} = ${current.id})`,
+    checkpoint: sql<boolean>`exists (select 1 from ${nativeRunnerCheckpoints}
+      where ${nativeRunnerCheckpoints.companyId} = ${input.companyId} and ${nativeRunnerCheckpoints.runId} = ${current.id})`,
+    claimed: sql<boolean>`exists (select 1 from ${nativeRunFinalizations}
+      where ${nativeRunFinalizations.companyId} = ${input.companyId} and ${nativeRunFinalizations.runId} = ${current.id}
+        and (${nativeRunFinalizations.attempt} > 0 or ${nativeRunFinalizations.controllerBootId} is not null
+          or ${nativeRunFinalizations.leaseOwner} is not null))`,
+  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, current.id)).limit(1);
+  return !extra?.result && !extra?.checkpoint && !extra?.claimed;
+}
+
+async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[],
+  allowNewerOwnCheckpoint = false) {
   const candidates = db.$with("native_resume_candidates").as(db
     .select({
       id: heartbeatRuns.id,
@@ -775,7 +844,13 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         eq(barrier.runtimeMode, "native"),
         inArray(barrier.status, terminalStatuses),
         eq(barrier.hasCheckpoint, true),
-        sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
+        or(
+          sql`date_trunc('milliseconds', ${barrier.createdAt}) <= ${input.beforeCreatedAt.toISOString()}::timestamptz`,
+          allowNewerOwnCheckpoint
+            ? sql`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->'identity'->>'runId' = ${heartbeatRuns.id}::text
+              and ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->'identity'->>'sessionId' = ${input.normalizedSessionId}`
+            : undefined,
+        ),
       ]),
       sql`${heartbeatRuns.companyId}::text = ${input.companyId}`,
       sql`${heartbeatRuns.agentId}::text = ${input.agentId}`,
