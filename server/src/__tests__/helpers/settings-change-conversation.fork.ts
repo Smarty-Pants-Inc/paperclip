@@ -43,7 +43,9 @@ export function settingsChangeFixture() {
   /** One provider program per open or recover; a turn on a held session runs in the program that is still up. */
   function provider(db: ReturnType<typeof createDb>, envKey: string) {
     const turns: Turn[] = [], programs: Program[] = [];
-    const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void> } = { closes: 0 };
+    const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void>;
+      /** The provider confirms each turn, as the real ones do: only then may the next turn carry the news alone. */
+      accepts?: boolean } = { closes: 0 };
     let execution!: Execution;
     const factory: NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = (current, context) => {
       execution = current;
@@ -80,7 +82,7 @@ export function settingsChangeFixture() {
               normalizedSessionId: identity.sessionId, turnId: id, schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
             if (fresh) yield event(1, "session.started", { providerSessionId: "provider-thread" });
             fresh = false;
-            yield event(2, "turn.started", {});
+            yield event(2, gate.accepts ? "turn.accepted" : "turn.started", {});
             await gate.duringTurn?.();
             yield event(3, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
             turn = Promise.withResolvers<string>();
@@ -284,4 +286,9 @@ export function settingsChangeFixture() {
 export type Seeded = Awaited<ReturnType<ReturnType<typeof settingsChangeFixture>["seed"]>>;
 export type Ran = Awaited<ReturnType<Seeded["run"]>>;
 /** What the conversation was told about its settings in this turn; null when nothing was. */
-export const toldAbout = (ran: Ran) => /Changed since your last turn, and in effect now: ([^\n]*)\.(?:\n|$)/.exec(JSON.parse(ran.turn!.message).task.prompt)?.[1] ?? null;
+export const toldAbout = (ran: Ran) => {
+  const opening = JSON.parse(ran.turn!.message);
+  // A full opening says it in its text, a compact turn among its events.
+  const text = opening.task ? opening.task.prompt : JSON.parse(opening.events).settingsChangeNotice ?? "";
+  return /Changed since your last turn, and in effect now: ([^\n]*)\.(?:\n|$)/.exec(text)?.[1] ?? null;
+};
