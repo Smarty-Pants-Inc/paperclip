@@ -103,4 +103,10 @@ export function createRunDispatch(db: Db, deps: RunDispatchDeps = {}) {
   };
 }
 
+/** Fork: the start decision of a queued run, read for a claimed run that has only waited (native-owner-waiter-start.fork.ts).
+ * It reads on the caller's own transaction, under the caller's locks. */
+export function readRunStartDecision(db: Db, input: { companyId: string; runId: string; now: Date }) {
+  return createPostgresRunDispatchAdapter(db).readRunStartDecision(input);
+}
+
 export type RunDispatch = ReturnType<typeof createRunDispatch>;

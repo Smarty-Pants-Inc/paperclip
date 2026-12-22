@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { agentWakeupRequests, type Db, type heartbeatRuns } from "@paperclipai/db";
-import { allowsDependencyBlockedWake } from "../../modules/run-dispatch/domain/wake-context.js";
+import { allowsDependencyBlockedWake } from "../../modules/run-dispatch/index.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS } from "../issue-tree-control.js";
 import { removalForRun } from "../last-blocker-removal.fork.js";

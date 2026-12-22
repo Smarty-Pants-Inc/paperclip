@@ -2,7 +2,7 @@ import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
   nativeRunResults, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON } from "@paperclipai/shared";
-import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
+import { readRunStartDecision } from "../../modules/run-dispatch/index.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
@@ -76,7 +76,7 @@ export async function readOwnerWaiterStart(tx: Db, task: Task, run: Run, owner: 
     return { starts: false, again, code: "issue_dependencies_blocked",
       reason: "Not started: the task's dependencies are still blocked, and this wake does not run past them" };
   }
-  const decision = await createPostgresRunDispatchAdapter(tx).readRunStartDecision({ companyId: run.companyId, runId: run.id, now });
+  const decision = await readRunStartDecision(tx, { companyId: run.companyId, runId: run.id, now });
   if (!decision) return null;
   return decision.stale ? { starts: false, again, code: decision.errorCode, reason: decision.reason } : { starts: true };
 }
