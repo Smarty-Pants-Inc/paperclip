@@ -120,6 +120,8 @@ export const instanceExperimentalSettingsSchema = z.object({
   // Not a flag: the agents that are principals' agents, set by the instance operator (no product UI).
   // Unset (absent or null) keeps every member's main agent in the sidebar list.
   principalAgentIds: z.array(z.string().uuid()).max(100).nullable().optional(),
+  // Fork: instance operator only. Older controllers cannot honor a queued Codex resume.
+  enableCodexResumeTimeoutRecovery: z.boolean().optional(),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),
 }).strict();

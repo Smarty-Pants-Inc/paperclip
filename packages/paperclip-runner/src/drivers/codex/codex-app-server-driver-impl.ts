@@ -942,7 +942,8 @@ export class CodexAppServerDriver implements HarnessDriver {
       // the runtime replaced the conversation at once.
       // Fork: other drivers share this facade. Only Codex can attest a Codex resume timeout.
       const startFailure = classified || resumeStateUnavailable ? null
-        : providerStartFailure(providerFailure, error, this.#options.driverIdentity?.kind ?? DRIVER_KIND);
+        : providerStartFailure(providerFailure, error, transport.codexResumeTimeoutRecovery
+          ? this.#options.driverIdentity?.kind ?? DRIVER_KIND : undefined);
       const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE
         : startFailure ? PROVIDER_PROCESS_CRASHED : undefined);
       const providerFailedStage = (providerFailure ? providerStartupFailedStage(error) : null) ?? startFailure?.failedStage ?? null;

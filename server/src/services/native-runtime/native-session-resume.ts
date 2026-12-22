@@ -27,6 +27,7 @@ import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.
 import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { codexResumeTimedOut, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
+import { codexResumeTimeoutEnabled } from "./codex-resume-decision.fork.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
@@ -534,6 +535,9 @@ async function untouchedStartupFailure(db: Db, input: NativeSessionResumeSelecti
   // the inherited thread. Pass over it only to the same accepted checkpoint,
   // never use the failed writer as the source of a new run.
   if (codexResumeTimedOut(evidence)) {
+    // Fork: like the ordinary path, never skip a controller handoff or its journal.
+    if (evidence.controllerCheckpoint || record(evidence.profile?.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1"
+        || !await codexResumeTimeoutEnabled(db)) return false;
     const identity = record(checkpoint.identity);
     if (checkpoint.driverKind !== "codex_app_server" || identity.sessionId !== input.normalizedSessionId ||
         typeof checkpoint.sessionId !== "string" || !checkpoint.sessionId ||

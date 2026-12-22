@@ -1,8 +1,18 @@
 // Fork: one automatic successor of an unanswered Codex resume. The failed
 // follower did not write the conversation. Only the task's live writer can.
 import { and, eq, sql } from "drizzle-orm";
-import { agents, agentTaskSessions, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents, agentTaskSessions, heartbeatRuns, instanceSettings, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
+
+/** No process-local cache: an operator can withdraw permission between the
+ * failed attach, settlement, delivery and claim. Within a transaction the
+ * share lock serializes that decision with the operator's settings write. */
+export async function codexResumeTimeoutEnabled(db: Pick<Db, "select">) {
+  const [row] = await db.select({
+    enabled: sql<boolean>`${instanceSettings.experimental}->'enableCodexResumeTimeoutRecovery' = 'true'::jsonb`,
+  }).from(instanceSettings).where(eq(instanceSettings.singletonKey, "default")).for("share");
+  return row?.enabled === true;
+}
 
 export type CodexRelease = {
   status: string; statusVersion: number; lastStatusDecisionId: string | null;
@@ -65,5 +75,5 @@ export async function codexResumeRefusal(tx: Db, scope: Scope, release: CodexRel
   const row = await currentWriter(tx, scope);
   if (!release.writerRunId || !release.nativeSessionId || !release.sessionId || !release.providerSessionId ||
       row?.writer !== release.writerRunId || row.session !== release.nativeSessionId) return "session_changed";
-  return null;
+  return await codexResumeTimeoutEnabled(tx) ? null : "automatic_resume_disabled";
 }

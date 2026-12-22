@@ -10,6 +10,7 @@ import { settleStartupStop } from "../person-stop-before-turn.js";
 import { applyNativeAcceptedOutcome, nativeRetainsWarmSession, readNativeAcceptedOutcome, type NativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { settleReattachRun } from "../heartbeat/run-admission.js";
 import { persistFreshSessionSelection } from "../heartbeat/session-continuity.js";
+import { codexResumeTimeoutEnabled } from "./codex-resume-decision.fork.js";
 import { codexResumeTimedOut, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
@@ -18152,18 +18153,6 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onContinuityBreak: async (continuity) => {
-              // Fork: preparation selected a checkpoint. Only runtime knows it
-              // was replaced. Never copy provider diagnostics into the thread.
-              const nativeSessionId = nativeSessionKey(input.execution);
-              await persistFreshSessionSelection(input.db, { ...input.execution.binding, nativeSessionId, continuity: {
-                freshWithPriorConversation: true, previousNativeSessionId: nativeSessionId,
-                previousProviderSessionId: continuity.previousProviderSessionId,
-                reason: continuity.replacementCause === "repeated_codex_timeout"
-                  ? "Codex did not answer two consecutive attempts to resume the saved conversation."
-                  : continuity.replacementCause === "state_unavailable"
-                    ? "The saved provider state was unavailable when the conversation resumed."
-                    : "The provider could not resume the saved conversation.",
-              } });
               const atMs = Date.now();
               await trace.record({
                 name: "provider.session.continuity_break",
@@ -18187,6 +18176,24 @@ async function executePaperclipNativeSessionAttempt(
                 "stderr",
                 `[paperclip-runner] provider session continuity break: exact resume failed (${continuity.reason})${nativeProviderRefusalEvidence(continuity)?.text ?? ""}; old driver session=${continuity.previousDriverSessionId}, old provider session=${continuity.previousProviderSessionId ?? "unavailable"}, replacement driver session=${continuity.replacementDriverSessionId}, replacement provider session=${continuity.replacementProviderSessionId ?? "unavailable"}\n`,
               );
+              // Fork: the optional conversation notice must never suppress the
+              // continuity trace above or fail an already opened replacement.
+              if (input.execution.provider.kind !== "codex") return;
+              try {
+                if (!await codexResumeTimeoutEnabled(input.db)) return;
+                const nativeSessionId = nativeSessionKey(input.execution);
+                await persistFreshSessionSelection(input.db, { ...input.execution.binding, nativeSessionId, continuity: {
+                  freshWithPriorConversation: true, previousNativeSessionId: nativeSessionId,
+                  previousProviderSessionId: continuity.previousProviderSessionId,
+                  reason: continuity.replacementCause === "repeated_codex_timeout"
+                    ? "Codex did not answer two consecutive attempts to resume the saved conversation."
+                    : continuity.replacementCause === "state_unavailable"
+                      ? "The saved provider state was unavailable when the conversation resumed."
+                      : "The provider could not resume the saved conversation.",
+                } });
+              } catch {
+                logger.warn({ runId: input.execution.binding.runId }, "Could not name the replacement Codex conversation");
+              }
             },
             onSession: async (session) => {
               if (session && requireSameSession) crashResumeOpened = true;
@@ -24070,6 +24077,8 @@ async function createRunnerdBackendWithinSessionClaim(
       })
     : undefined;
   const accountingTransportOptions = {
+    // Fork: both local and remote attachments consult this controller's live database.
+    codexResumeTimeoutEnabled: () => codexResumeTimeoutEnabled(input.db),
     onAccountingEvent: input.onAccountingEvent ? async (event: PrpEvent) => {
       const current = sessionToolAuthorityEpochs.get(sessionScopeId);
       if (!current) throw new Error("native_session_authority_unavailable");

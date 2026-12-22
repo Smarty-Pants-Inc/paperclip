@@ -6,6 +6,7 @@ import { expect } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
   issueComments, issueRecoveryActions, issues, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { instanceSettingsService } from "../instance-settings.js";
+import { codexResumeTimeoutEnabled } from "./codex-resume-decision.fork.js";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
@@ -16,6 +17,7 @@ import express from "express";
 import request from "supertest";
 import { errorHandler } from "../../middleware/index.js";
 import { agentRoutes } from "../../routes/agents.js";
+import { instanceSettingsRoutes } from "../../routes/instance-settings.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
@@ -41,6 +43,7 @@ describeEmbeddedPostgres("Codex conversation recovery", () => {
     const off = fault.startsWith("default off") || fault === "off name refused";
     const missingState = fault === "state unavailable" || fault.endsWith("name refused");
     if (!off) await toggle(true);
+    expect(await codexResumeTimeoutEnabled(db)).toBe(!off);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), command = join(root, "codex"), report = join(root, "result.json"), calls = join(root, "calls");
     await mkdir(root);
@@ -78,7 +81,6 @@ child.on('exit', code => process.exit(code ?? 0));
       const { runId, executionWorkspaceId } = execution.binding;
       firstRun ??= runId;
       const { runnerInstanceId } = await run(runId);
-      const codexResumeTimeoutRecovery = (await settings.getExperimentalReadOnly()).enableCodexResumeTimeoutRecovery === true;
       const { revision, criteria } = execution.completionContract.contract;
       await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Checked.",
         completionClaim: { contractRevision: revision, objectiveSatisfied: true,
@@ -88,7 +90,8 @@ child.on('exit', code => process.exit(code ?? 0));
         // Reopen the original durable root, or a new empty allocation when no state survived.
         // A fresh open always has its own directory; never overwrite the old one.
         const directory = recovery?.persistedSession && !missingState ? firstRun! : runId;
-        const bundle = createRunnerdCodexTransport({ codexResumeTimeoutRecovery, runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: command,
+        const bundle = createRunnerdCodexTransport({ codexResumeTimeoutEnabled: () => codexResumeTimeoutEnabled(db),
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: command,
           codexArgs: [], stateDirectory: join(root, directory), lifecyclePolicy: execution.session.lifecyclePolicy,
           resumeProviderSession: recovery?.persistedSession, providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
           prpIdentity: { runnerInstanceId: runnerInstanceId!, environmentLeaseId: executionWorkspaceId!, runId,
@@ -98,6 +101,18 @@ child.on('exit', code => process.exit(code ?? 0));
         transports.push(bundle);
         return bundle.transport;
       } });
+    }
+    function boardApp() {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, done) => {
+        req.actor = { type: "board", source: "local_implicit", userId: owner, companyIds: [companyId] };
+        done();
+      });
+      app.use("/api", agentRoutes(db));
+      app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
+      app.use(errorHandler);
+      return app;
     }
     let holdClaim = false;
     let beforeSelection: (() => Promise<void>) | undefined, beforeCheckout: (() => Promise<void>) | undefined,
@@ -186,15 +201,7 @@ child.on('exit', code => process.exit(code ?? 0));
       holdClaim = true;
       await settleUnrecoverableExecutions(db);
       await deliverReconciledExecutions(db, heartbeat.wakeup);
-      const app = express();
-      app.use(express.json());
-      app.use((req, _res, done) => {
-        req.actor = { type: "board", source: "local_implicit", userId: owner, companyIds: [companyId] };
-        done();
-      });
-      app.use("/api", agentRoutes(db));
-      app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
-      app.use(errorHandler);
+      const app = boardApp();
       const reset = fault === "default off reset";
       const response = reset
         ? await request(app).post(`/api/agents/${agentId}/runtime-state/reset-session`).send({ taskKey: issueId })
@@ -281,15 +288,7 @@ child.on('exit', code => process.exit(code ?? 0));
       const successorsOfTimeout = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.retryOfRunId, next.id)));
       if (fault !== "no answer" && fault !== "repeat") {
-        const app = express();
-        app.use(express.json());
-        app.use((req, _res, done) => {
-          req.actor = { type: "board", source: "local_implicit", userId: owner, companyIds: [companyId] };
-          done();
-        });
-        app.use("/api", agentRoutes(db));
-        app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
-        app.use(errorHandler);
+        const app = boardApp();
         if (fault === "person comments first") {
           let commentId: string;
           const replies = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
@@ -401,4 +400,30 @@ child.on('exit', code => process.exit(code ?? 0));
       }
     }
   }, 180_000);
+
+  realProcessIt("only the instance operator can change the live switch", async () => {
+    const { companyId, temporary } = fixture.current;
+    const db = createDb(temporary.connectionString);
+    const app = express();
+    const userId = randomUUID();
+    let operator = false;
+    app.use(express.json());
+    app.use((req, _res, done) => {
+      req.actor = { type: "board", source: "cloud_tenant", userId, companyIds: [companyId],
+        canManageExperimentalSettings: true, isInstanceAdmin: operator };
+      done();
+    });
+    app.use("/api", instanceSettingsRoutes(db));
+    app.use(errorHandler);
+    const patch = (enabled: boolean) => request(app).patch("/api/instance/settings/experimental")
+      .send({ enableCodexResumeTimeoutRecovery: enabled });
+    expect((await patch(true)).status).toBe(403);
+    operator = true;
+    expect((await patch(true)).status).toBe(200);
+    await instanceSettingsService(db).updateExperimental({ enableBetaSkills: true });
+    expect(await codexResumeTimeoutEnabled(db)).toBe(true);
+    expect((await patch(false)).status).toBe(200);
+    expect(await codexResumeTimeoutEnabled(db)).toBe(false);
+    expect((await instanceSettingsService(db).getExperimentalReadOnly()).enableBetaSkills).toBe(true);
+  });
 });

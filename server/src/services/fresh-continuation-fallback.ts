@@ -38,7 +38,7 @@ import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { codexResumeTimedOut, readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
-import { codexRelease } from "./native-runtime/codex-resume-decision.fork.js";
+import { codexRelease, codexResumeTimeoutEnabled } from "./native-runtime/codex-resume-decision.fork.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -851,6 +851,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (!ownsBlock) return { kind: "person_owned", reason: "blocked_by_another_decision" };
     const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
+  }
+
+  // Fork: the switch can be withdrawn after the attachment failed. Never
+  // convert such a timeout to a fresh run or publish a new automatic release.
+  if (codexResumeTimedOut(run) && !await codexResumeTimeoutEnabled(tx)) {
+    const action = ownedHolds.find(hold => hold.kind === "active_run_watchdog" && hold.cause === "native_session_interrupted"
+      && hold.ownerType === "system" && hold.status === "active" && hold.evidence.runId === run.id);
+    if (action && (ownsBlock || issue.status === "in_progress" || issue.status === "todo")) {
+      const { blockForProviderCrash } = await import("./native-interruption-continuation.js");
+      await blockForProviderCrash(tx, issue, action, run.id, "automatic_resume_disabled", now);
+    }
+    return { kind: "person_owned", reason: "automatic_resume_disabled" };
   }
 
   // Saved user input (a message or a Retry the person pressed) continues the

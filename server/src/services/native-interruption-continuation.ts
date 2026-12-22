@@ -91,9 +91,11 @@ export async function blockForProviderCrash(tx: Db, task: Pick<typeof issues.$in
   const codex = action.cause === "native_session_interrupted";
   await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
     ...(codex ? { cause: NATIVE_CHECKPOINT_RESUME_REFUSED } : {}),
-    ...(reason === "provider_changed" || reason === "session_changed" ? {
+    ...(reason === "provider_changed" || reason === "session_changed" || reason === "automatic_resume_disabled" ? {
       status: "active", outcome: null, resolvedAt: null, resolutionNote: null,
-      nextAction: reason === "session_changed"
+      nextAction: reason === "automatic_resume_disabled"
+        ? "Automatic resume was turned off before this task continued. Retry may start a new conversation."
+        : reason === "session_changed"
         ? "The saved conversation changed or was reset. Review the task before retrying."
         : codex ? "The provider or saved Codex conversation changed. Review the task before retrying."
         : "The agent's provider changed. Restore the Pi provider before retrying the saved conversation." } : {}),

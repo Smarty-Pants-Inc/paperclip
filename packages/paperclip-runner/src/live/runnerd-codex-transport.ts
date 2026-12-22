@@ -2071,6 +2071,8 @@ export interface CapabilityRunnerdProcessEvidence {
 }
 
 export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionDriver {
+  /** Fork: controller-local switch; never a Runner command or a persisted option. */
+  codexResumeTimeoutEnabled?: () => Promise<boolean>;
   observability?: import("../drivers/agent-observability.js").ProviderObservabilityLaunch;
   homeMode?: "isolated" | "preconfigured";
   provider?: "cursor_cloud" | "codex" | "opencode" | "pi_rpc" | "claude_managed" | "aws_agentcore" | "acpx";
@@ -4625,6 +4627,8 @@ export function parseAcpxTurnControlCapabilities(
 }
 
 class DurablePrpCodexTransport implements CodexAppServerTransport {
+  // Fork: the deadline and the driver's classification must agree for this attach.
+  codexResumeTimeoutRecovery = false;
   readonly #root: string;
   readonly #ownsRoot: boolean;
   readonly #queue = new NotificationQueue();
@@ -8766,13 +8770,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         newTransitionRegistration?.ready ?? registration?.ready,
       ));
     }
-    // Fork: a cold Codex attachment with a saved identity shares the cold
-    // deadline across every recovery barrier. Live adoption stays at 30 s.
-    // Compute after registration readiness so remote runtime staging does not
-    // spend the cold recovery admission budget.
+    // Fork: opt in at attachment, not from saved run input. Without the switch,
+    // keep the ordinary deadline and leave the timeout unclassified.
+    this.codexResumeTimeoutRecovery = Boolean(runAttachment && (this.options.provider ?? "codex") === "codex" &&
+      this.options.resumeProviderSession?.driverSessionId.trim() && this.options.resumeProviderSession.providerSessionId?.trim() &&
+      await this.options.codexResumeTimeoutEnabled?.());
     const admissionDeadline = this.#sourceAttachmentDeadline === null
-      ? this.#coldAdmissionDeadline(adoptedRunner === undefined, Boolean(runAttachment &&
-          this.options.resumeProviderSession?.driverSessionId.trim() && this.options.resumeProviderSession.providerSessionId?.trim()))
+      ? this.#coldAdmissionDeadline(adoptedRunner === undefined, this.codexResumeTimeoutRecovery)
       : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     if (runAttachment) {
       await measureResumeStep("runner.resume.attach_command", async () => {
