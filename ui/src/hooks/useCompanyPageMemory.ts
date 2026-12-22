@@ -32,18 +32,8 @@ export function useCompanyPageMemory() {
     [companies, location.pathname],
   );
 
-  // Save current path for current company on every location change.
-  // Uses prevCompanyId ref so we save under the correct company even
-  // during the render where selectedCompanyId has already changed.
-  const fullPath = location.pathname + location.search;
-  useEffect(() => {
-    const companyId = rememberedPathOwnerCompanyId;
-    const relativePath = toCompanyRelativePath(fullPath);
-    if (companyId && isRememberableCompanyPath(relativePath)) {
-      rememberCompanyPath(companyId, relativePath);
-    }
-  }, [fullPath, rememberedPathOwnerCompanyId]);
-
+  // Fork: this comes before the save below. A switch chooses the company and opens its home in one click, and both are now
+  // drawn together, so the saved page must be read before the home is saved over it.
   // Navigate to saved path when company changes
   useEffect(() => {
     if (!selectedCompanyId) return;
@@ -64,4 +54,16 @@ export function useCompanyPageMemory() {
     }
     prevCompanyId.current = selectedCompanyId;
   }, [selectedCompany, selectedCompanyId, selectionSource, navigate, homePath]);
+
+  const fullPath = location.pathname + location.search;
+  // Save current path for current company on every location change.
+  // Uses prevCompanyId ref so we save under the correct company even
+  // during the render where selectedCompanyId has already changed.
+  useEffect(() => {
+    const companyId = rememberedPathOwnerCompanyId;
+    const relativePath = toCompanyRelativePath(fullPath);
+    if (companyId && isRememberableCompanyPath(relativePath)) {
+      rememberCompanyPath(companyId, relativePath);
+    }
+  }, [fullPath, rememberedPathOwnerCompanyId]);
 }
