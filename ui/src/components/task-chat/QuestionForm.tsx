@@ -800,7 +800,7 @@ function QuestionFormForRequest({
       </div>
       <DecisionCardFooter leading={footerSlot} className="mt-3">
         <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
-          {cancelAction && !acknowledgement ? (
+          {cancelAction && (!acknowledgement || takeoverActions) ? (
             <Button
               type="button"
               size="sm"
