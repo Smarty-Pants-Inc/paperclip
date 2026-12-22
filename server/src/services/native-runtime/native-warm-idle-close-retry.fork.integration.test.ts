@@ -6,7 +6,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { completionContracts, environmentLeases, environments, heartbeatRuns, issues } from "@paperclipai/db";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { afterAll, expect, vi } from "vitest";
-import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport, DurablePrpControlPlane }
+import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport, DurablePrpControlPlane, NativeSessionCloseUnrecoverableError }
   from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
@@ -16,6 +16,7 @@ import {
   idleWarmNativeSessionOwners, scopedRunnerdStateRoot,
   WARM_IDLE_CLOSE_MAX_RETRIES, warmIdleCloseRetryTiming, warmNativeSessionHeldOnSandbox,
 } from "./native-session-executor.js";
+import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { readStoredTaskRecords, warmCloseFailureEvents, withoutWarmCloseFailureRecords } from "./native-warm-stored-records.fork.test-support.js";
@@ -213,6 +214,13 @@ describeEmbeddedPostgres("a warm owner whose idle close failed", () => {
       if (intercept) {
         const [writes] = await db.execute(sql`select last_value from warm_close_event_attempts`);
         expect(Number(writes?.last_value)).toBe(refuse ? 2 : 1);
+      }
+      if (retained) {
+        // The stuck Runner's refusal names its missing proof, here and in the error of a run that finds it.
+        expect((await failureEvents())[0]?.payload).toMatchObject({ closeMissingProof: "suspended" });
+        expect(new NativePredecessorRetirementUnprovenError(fixture.runId, providerLeaseId,
+          new NativeSessionCloseUnrecoverableError({}, false, "suspended")).message).toBe("The previous run's session on this sandbox could not be retired "
+          + "(provider_transport_failed: runner did not durably suspend before checkpoint; missing proof: suspended).");
       }
       expect(owned()).toBe(!retained);
       // No failed close deletes or rewrites a stored record of the run; it only records its failure.
