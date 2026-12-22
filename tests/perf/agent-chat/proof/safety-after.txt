@@ -1,0 +1,38 @@
+Commit: d4b1d955e24ec1d338ac4ccbe88c62d4b1e3e2ae
+Merge base: 063f7903f6169e9dbc42fc38b255f2201dad0cb2
+Test: 460bd8ecd9eeeb7c6ccc3c272861eb0069a04fab1b433b147f7b74ceb25434a5  tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+Support: 9318094962eb1732c62d6b0804eabd95c67b1d3c636dfa7cbc5287ecfd1051eb  tests/perf/agent-chat/test-support.mjs
+Linux; Playwright 1.62.1; Chromium 151.0.7922.34
+Run as a non-root user. Absolute checkout prefixes and trailing spaces omitted.
+Network: new network namespace; interfaces: lo dummy0
+Default route: dummy0 (dummy interface, no peer)
+Routes: 2
+Node: v24.22.1
+UI: 92b850bb33c38627a33d50f97d210661e33339d106d33d5907078d3d077137ec  ui/dist/index.html
+Command: node --test --test-reporter=spec tests/perf/agent-chat/agent-chat-startup.integration.test.mjs
+Started: 2026-12-22T23:14:47Z
+TCP listeners before the run: 0
+▶ agent chat startup browser spec
+  ✔ the browser spec refuses ?host= before any write (2947.573804ms)
+  ✔ without a saved chat the browser spec needs a database before any write (1180.594906ms)
+  ✔ the browser spec refuses a name that does not end in _test before any write (1157.934745ms)
+  ✔ the browser spec refuses another host before any write (1151.727875ms)
+  ✔ the browser spec refuses a malformed address before any write (1150.804178ms)
+  ✔ the browser spec seeds without printing a database notice (8407.762213ms)
+  ✔ even with a saved chat the browser spec refuses ?host= before any write (1230.709623ms)
+  ✔ a full-history read with an empty query fails "cold long chat" (3421.559858ms)
+  ✔ a full-history read with an empty query fails "older comment link" (2826.229031ms)
+  ✔ a dropped reply prints no agent key, and the key is revoked (2441.015152ms)
+  ✔ a lost 201 response from key creation still leaves the new key revoked (2667.317124ms)
+✔ agent chat startup browser spec (49952.968345ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 50012.488488
+Ended: 2026-12-22T23:15:37Z
+Exit: 0
+TCP listeners after the run: 0
