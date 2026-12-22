@@ -51,7 +51,7 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
-import { readFreshWorkspaceReadiness, retiredOpeningLostCopy, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -3317,6 +3317,11 @@ export function heartbeatService(
             agent.adapterType === "paperclip_runner" && pluginWorkerManager
               ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
         if (retained.mode === "reuse_issue_workspace") {
+          // Fork: the same stopped-start limit governs an owner's reply or Retry.
+          if (retained.spentSignIn && !context.requireSameSession && !run.nativeSessionId) {
+            delete context.preTurnRetrySession;
+            context.forceFreshSession = true;
+          }
           freshWorkspace = retained;
           if (verifyManagedWorkspace)
             retryWorkspaceCandidate = retained;
@@ -3801,13 +3806,16 @@ export function heartbeatService(
       // Fork: re-prepare only after acquisition proved the bounded handoff
       // or a stopped opening has neither its box nor its writer's copy.
       const acquired = preparedWorkspace.activeEnvironmentLease?.lease;
-      if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired &&
-          (await replacedUnsavedWriter(db, acquired, agent.id, parseObject(context.preTurnRetrySession)) ||
-           await retiredOpeningLostCopy(db, run, acquired, parseObject(context.preTurnRetrySession), context.previousRunId))) {
-        delete context.preTurnRetrySession;
-        context.forceFreshSession = true;
-        context.unsavedOwnerHandoffRunId = run.id;
-        preparedSession = await prepareSession();
+      if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
+        const pin = parseObject(context.preTurnRetrySession);
+        const reset = await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
+          : await retiredOpeningReset(db, run, acquired, pin, context.previousRunId);
+        if (reset) {
+          delete context.preTurnRetrySession;
+          context.forceFreshSession = true;
+          if (reset === "missing") context.unsavedOwnerHandoffRunId = run.id;
+          preparedSession = await prepareSession();
+        }
       }
       const { sessionConfigMetadata, configuredModel, resetTaskSession, sessionResetReason, taskSessionForRun, getFreshSessionHandoff, previousSessionParams } = preparedSession;
       const {

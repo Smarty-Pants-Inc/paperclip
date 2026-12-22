@@ -205,7 +205,7 @@ createServer(outer => {
   } };
 }
 type Box = Awaited<ReturnType<typeof startBox>>;
-type Transfer = { direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
+type Transfer = { providerLeaseId: string; direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
 
 /** Boat's own words, as its plug-in reports a transfer its storage answered with 429. It keeps no HTTP status. */
 export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
@@ -257,7 +257,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
-    answers: () => boolean;
+    answers: (providerLeaseId: string) => boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     refusePack?: (phase: "extract" | "reuse") => boolean;
     retryAfterMs?: number;
@@ -267,13 +267,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
     return box;
   };
-  async function sync(box: Box, direction: "in" | "out", operations: { operationId: string; files: { sourcePath: string; targetPath: string;
+  async function sync(providerLeaseId: string, direction: "in" | "out", operations: { operationId: string; files: { sourcePath: string; targetPath: string;
     kind: string; mode?: number; exclude?: string[] }[]; postUploadCommands?: { command: string; cwd?: string; timeoutMs?: number }[] }[]) {
+    const box = boxOf(providerLeaseId);
     const done = [];
     for (const { operationId, files, postUploadCommands } of operations) {
       let bytesTransferred = 0;
       for (const file of files) {
-        const transfer = { direction, from: file.sourcePath, to: file.targetPath };
+        const transfer = { providerLeaseId, direction, from: file.sourcePath, to: file.targetPath };
         const refused = await provider.refuse(transfer);
         transfers.push({ ...transfer, at: Date.now(), refused });
         if (refused) throw refusal(direction, provider.retryAfterMs);
@@ -336,7 +337,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
-      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers()));
+      boxes.set(providerLeaseId, await startBox(join(root, `b${made++}`), tls, () => provider.answers(providerLeaseId)));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
@@ -361,8 +362,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentRealizeWorkspace") return { cwd: HOME };
     if (method === "environmentExecute") return execute(boxOf(id), params);
-    if (method === "environmentSyncIn") return sync(boxOf(id), "in", params.operations);
-    if (method === "environmentSyncOut") return sync(boxOf(id), "out", params.operations);
+    if (method === "environmentSyncIn") return sync(id, "in", params.operations);
+    if (method === "environmentSyncOut") return sync(id, "out", params.operations);
     if (method === "environmentRunnerIngressEndpoint") return { kind: "authenticated_websocket", websocketUrl: `${boxOf(id).url}${params.path}`,
       secretHeaders: [], generation: id };
     throw new Error(`Unexpected provider call: ${method}`);

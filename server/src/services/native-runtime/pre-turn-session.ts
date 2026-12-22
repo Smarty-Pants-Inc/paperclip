@@ -349,6 +349,18 @@ async function firstFailedStart(db: AttemptReader, binding: Task, pin: Record<st
   return attempts[end - 1]!.id;
 }
 
+// Fork: one stopped opening can be a brief outage. A second run that
+// could not connect to this very conversation must not return that box
+// to service. A person's message is not progress; a new writer is.
+export async function repeatedSignInMiss(db: AttemptReader, binding: Required<Source>,
+  writer: NonNullable<Awaited<ReturnType<typeof preTurnRetrySession>>>, receiverId?: string) {
+  const first = await firstFailedStart(db, binding, { ...writer, failedStartId: binding.runId }, receiverId);
+  if (!first || first === binding.runId) return false;
+  const previous = await preTurnFailure(db, { ...binding, runId: first });
+  return previous?.sessionId === writer.sessionId && previous?.detail?.piSignInWait === "await_remote_stop" &&
+    "retiredLeases" in previous;
+}
+
 // Fork: a scheduled directory wait copies the old receiver's context; a setup
 // replacement need not copy it at all. Only its actual parent can pass on the
 // restriction. A failed setup adds a start to prove; a cancelled wait does not.

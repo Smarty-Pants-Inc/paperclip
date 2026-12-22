@@ -616,7 +616,7 @@ async function retainedOpening(db: Db, run: Pick<typeof heartbeatRuns.$inferSele
       eq(agentWakeupRequests.id, readiness.retryIntentId), eq(agentWakeupRequests.requestedByActorType, "user"),
       eq(agentWakeupRequests.requestedByActorId, person)));
     if (!wake) return null;
-    const { preTurnFailure, preTurnRetrySession, samePreTurnWriter } = await import("./native-runtime/pre-turn-session.js");
+    const { preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } = await import("./native-runtime/pre-turn-session.js");
     const binding = { companyId, issueId, agentId, runId };
     const source = await preTurnFailure(tx, binding);
     if (!source || source.person !== person || !("retiredLeases" in source) || source.retiredLeases.length !== 1 ||
@@ -631,20 +631,21 @@ async function retainedOpening(db: Db, run: Pick<typeof heartbeatRuns.$inferSele
     const released = await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId, runId,
       workspaceId: task.executionWorkspaceId, retiredAttachmentOnly: true });
     if (!released?.authority.location || !released.authority.snapshotId) return null;
-    if (source.detail?.piSignInWait === "await_remote_stop") {
+    const spentSignIn = source.detail?.piSignInWait === "await_remote_stop" && await repeatedSignInMiss(tx, binding, writer, run.id);
+    if (!spentSignIn && source.detail?.piSignInWait === "await_remote_stop") {
       const { settleRecoveredWorkspaceRestoreHolds } = await import("./workspace-restore-hold-settlement.js");
       await settleRecoveredWorkspaceRestoreHolds(tx as unknown as Db, { ...binding, actionId: action.id },
         { ...released.authority.location, snapshotId: released.authority.snapshotId });
     }
     return { mode: "reuse_issue_workspace" as const, retryIntentId: wake.id, sourceRunId: runId,
-      workspaceId: released.workspace.id, cwd: released.workspace.cwd };
+      workspaceId: released.workspace.id, cwd: released.workspace.cwd, spentSignIn };
   });
 }
 
 // Fork: the explicit and automatic paths can both acquire another box after
 // the unchanged release. An older copy is not the saved writer's thread.
-export async function retiredOpeningLostCopy(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId">,
-  lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "heartbeatRunId" | "issueId" | "providerLeaseId">,
+export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId">,
+  lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "heartbeatRunId" | "issueId" | "providerLeaseId" | "executionWorkspaceId">,
   pin: Record<string, unknown>, previous: unknown) {
   const { companyId, agentId } = run;
   const { issueId } = lease;
@@ -654,19 +655,25 @@ export async function retiredOpeningLostCopy(db: Db, run: Pick<typeof heartbeatR
     const binding = { companyId, issueId, agentId, runId: previous };
     const { preTurnFailure, preTurnRetrySession, samePreTurnWriter } = await import("./native-runtime/pre-turn-session.js");
     const source = await preTurnFailure(tx, binding);
-    if (!source || source.person !== run.responsibleUserId || !("retiredLeases" in source) || source.retiredLeases.length !== 1 ||
-        source.retiredLeases[0]!.providerLeaseId === lease.providerLeaseId) return false;
+    if (!source || !("retiredLeases" in source) || source.retiredLeases.length !== 1) return false;
+    const writer = await preTurnRetrySession(tx, binding, true);
+    if (!writer?.lastRunId || !samePreTurnWriter(pin, writer)) return false;
+    // Fork: an isolated replacement cannot open the writer's old managed
+    // folder. Do not turn that deliberate isolation into an impossible pin.
+    const [prior] = await tx.select({ folder: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,binding,executionWorkspaceId}'` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+        eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, writer.lastRunId)));
+    if (prior?.folder && prior.folder !== writer.lastRunId && lease.executionWorkspaceId && prior.folder !== lease.executionWorkspaceId) return "moved";
+    if (source.person !== run.responsibleUserId || source.retiredLeases[0]!.providerLeaseId === lease.providerLeaseId) return false;
     const [saved] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, previous),
       sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' = 'saved'
         and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}' = ${source.retiredLeases[0]!.id}`));
     if (!saved) return false;
-    const writer = await preTurnRetrySession(tx, binding, true);
-    if (!writer?.lastRunId || !samePreTurnWriter(pin, writer)) return false;
     const [copy] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
       eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId),
       eq(nativeHarnessBackups.runId, source.inherited ?? writer.lastRunId), eq(nativeHarnessBackups.status, "current")));
-    return !copy;
+    return !copy && "missing";
   });
 }
 
@@ -681,7 +688,7 @@ export async function verifyRetryWorkspace(
   options?: {
     selectCandidate?: (workspace: typeof executionWorkspaces.$inferSelect) => Promise<boolean>;
   },
-): Promise<ContinuationReadiness> {
+): Promise<ContinuationReadiness & { spentSignIn?: boolean }> {
   if (readiness.mode !== "fresh_isolated_workspace") return readiness;
   const resumed = await retainedOpening(db, run, issueId, responsibleUserId, readiness);
   if (resumed) return resumed;

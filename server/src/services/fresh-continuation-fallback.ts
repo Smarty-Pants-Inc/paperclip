@@ -40,7 +40,7 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
+import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, repeatedSignInMiss, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -1356,7 +1356,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const lostRetry = !providerCrash && await lostRetryOnly(tx, run);
   const untouched = lostRetry || (!providerCrash && (stage || handover) && run.runtimeMode === "native" && run.contextSnapshot?.forceFreshSession !== true
     && await readProviderAttemptOutcome(tx, { companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started");
-  const preTurnWriter = providerCrash || stage || handover || lostRetry ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
+  // Fork: leave the stopped box retained after a second unanswered opening.
+  const spent = signIn === "await_remote_stop" && signInWriter && await repeatedSignInMiss(tx,
+    { companyId, issueId: issue.id, agentId: run.agentId, runId: run.id }, signInWriter);
+  const preTurnWriter = providerCrash || stage || handover || lostRetry || spent ? null : signInWriter ?? await preTurnRetrySession(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, runId: run.id }, true);
   const restart = !providerCrash && !untouched && !preTurnWriter && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
   const keepAtSettlement = providerCrash || untouched || preTurnWriter !== null || restart || !!acceptedPin;
@@ -1394,7 +1397,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage && untouched, savedWake) : undefined);
   // Fork: this task settled before the new worker. No older keep decision
   // exists for an intervening loss, so require the same proof as a Retry.
-  const held = !originalPin && !preTurnWriter && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
+  const held = !spent && !originalPin && !preTurnWriter && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
     !savedWakes.length && holds.some(hold => hold.status === "resolved" && hold.outcome === "blocked" &&
       hold.evidence.runId === run.id && readSystemRecovery(hold.evidence)?.state === "complete")
     ? await (await import("./native-runtime/person-retry-checkpoint.fork.js")).untouchedWriter(tx, {
@@ -1500,7 +1503,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   }
   // Fork: only the successfully released, unchanged writer can return its
   // stopped box. Do not promote a fenced, replaced or unrecovered source.
-  if (signInWriter && retired && retired.authority.location && retired.authority.snapshotId) {
+  if (!spent && signInWriter && retired && retired.authority.location && retired.authority.snapshotId) {
     const { settleRecoveredWorkspaceRestoreHolds } = await import("./workspace-restore-hold-settlement.js");
     await settleRecoveredWorkspaceRestoreHolds(tx, { companyId, issueId: issue.id, runId: run.id, actionId: primaryId },
       { ...retired.authority.location, snapshotId: retired.authority.snapshotId });
@@ -1540,11 +1543,25 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     await issueService(tx).addComment(issue.id, GIT_STATE_RESTORED_TEXT, {}, { authorType: "system",
       presentation: systemNoticePresentation({ tone: "info", title: "Last saved files restored" }) });
   } else if (issue.status === "blocked") {
-    await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
+    // Fork: an answered card resumes work already in progress. The dispatch
+    // gate would cancel it on todo. Verify the saved receipt and its answer
+    // under this task lock, without changing ordinary comment admission.
+    const [answer] = delivery === "saved_input" && savedInput && (preTurnWriter || signInWriter) && run.responsibleUserId
+      ? await tx.select({ id: issueThreadInteractions.id }).from(agentWakeupRequests)
+        .innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.companyId, companyId),
+          eq(issueThreadInteractions.issueId, issue.id), eq(issueThreadInteractions.kind, "ask_user_questions"),
+          eq(issueThreadInteractions.status, "answered"), eq(issueThreadInteractions.resolvedByUserId, run.responsibleUserId),
+          or(isNull(issueThreadInteractions.addresseeUserId), eq(issueThreadInteractions.addresseeUserId, run.responsibleUserId)),
+          sql`${issueThreadInteractions.id}::text = ${agentWakeupRequests.payload}->>'interactionId'`))
+        .where(and(waitingPersonReceipt(companyId, issue.id), eq(agentWakeupRequests.id, savedInput.id),
+          eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.requestedByActorId, run.responsibleUserId),
+          sql`${agentWakeupRequests.payload}->>'interactionStatus' = 'answered'`)) : [];
+    const status = answer ? "in_progress" : "todo";
+    await tx.update(issues).set({ status, unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
-      details: { status: "todo", previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
+      details: { status, previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
         _previous: { status: "blocked" } } });
   }
   await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR,

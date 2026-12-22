@@ -203,6 +203,10 @@ export async function reusableSandboxReplacementPlan(input: {
   if (input.adapterType !== "paperclip_runner" && scope?.adapterType !== "paperclip_runner") return "retire";
   const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId);
   if (backup === "unsaved_owner") {
+    // Fork: a spent export is not a warm close still paying. The result
+    // exists but this box could not return it. Never send the next turn
+    // there again. Keep the disk; restore only the committed workspace.
+    if (input.unretiredOwnerRunId && await spentExport(db, lease, input.unretiredOwnerRunId)) return "keep";
     // Fork: give this writer two close windows, not a new window per
     // attempt. With committed files, leave its disk intact for collection.
     const deadline = warmSaveDeadline(lease);
@@ -222,6 +226,22 @@ export async function reusableSandboxReplacementPlan(input: {
   }
 
   return "retire";
+}
+
+async function spentExport(db: Db, lease: EnvironmentLease, owner: string) {
+  const marker = readReplaceBeforeReuseMarker(lease.metadata);
+  if (!lease.issueId || !lease.provider || !lease.providerLeaseId || !hasRemoteTerminationReceipt(lease) ||
+      marker?.runId !== lease.heartbeatRunId || marker?.predecessorRunId !== owner) return false;
+  const exhausted = "native_workspace_sync_out_retry_exhausted";
+  const [writer] = await db.select({ lease: environmentLeases }).from(environmentLeases)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, lease.companyId),
+      eq(nativeRunFinalizations.issueId, lease.issueId), eq(nativeRunFinalizations.runId, environmentLeases.heartbeatRunId),
+      eq(nativeRunFinalizations.phase, "terminal_failure"), eq(nativeRunFinalizations.failureCode, exhausted),
+      sql`${nativeRunFinalizations.resultId} is not null and ${nativeRunFinalizations.leaseOwner} is null`))
+    .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.issueId, lease.issueId),
+      eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+      eq(environmentLeases.heartbeatRunId, owner)));
+  return !!writer && hasRemoteTerminationReceipt(writer.lease);
 }
 
 export function warmSaveDeadline(lease: EnvironmentLease) {

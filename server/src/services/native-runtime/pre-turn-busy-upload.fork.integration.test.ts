@@ -13,7 +13,7 @@ import { errorHandler } from "../../middleware/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentWakeupRequests, companies, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
+import { agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
   issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
@@ -231,10 +231,21 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   }, 180_000);
 
   boxIt.each(["upload without input", "upload and comment", "upload and Retry", "upload without a copy and comment",
-    "upload without a copy and without input", "sign-in and comment", "sign-in and Retry"] as const)(
+    "upload without a copy and without input", "sign-in and comment", "sign-in and Retry", "upload and card", "sign-in and card",
+    "upload and other person"] as const)(
     "file recovery runs first during the wait: %s", async shape => {
     const first = await firstTurn();
     const box = [...t.boxes.keys()][0];
+    const [card] = shape.endsWith("card") ? await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId,
+      issueId: t.issueId, kind: "ask_user_questions", status: "pending", sourceRunId: first.id, createdByAgentId: t.agentId,
+      continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "ledger", prompt: "Which ledger?",
+        selectionMode: "single", required: true, options: [{ id: "plum", label: "Plum ledger" }, { id: "teal", label: "Teal ledger" }] }] } }).returning() : [];
+    const other = shape.endsWith("other person");
+    const actor = other ? randomUUID() : t.owner;
+    if (other) {
+      await t.db.insert(authUsers).values({ id: actor, name: "Second", email: `${actor}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+      await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: actor, principalType: "user", status: "active", membershipRole: "owner" });
+    }
     let refused = false;
     if (shape.startsWith("upload")) t.provider.refuse = ({ direction, to }) =>
       direction === "in" && to.includes("/sessions/") && !refused && (refused = true);
@@ -251,14 +262,18 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [t.companyId] };
+      req.actor = { type: "board", source: "session", userId: actor, companyIds: [t.companyId] };
       next();
     });
     const storage = createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "test-http")));
     app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
     const retry = shape.endsWith("Retry");
-    if (!shape.endsWith("without input")) {
+    if (card) {
+      const response = await request(app).post(`/api/issues/${t.issueId}/interactions/${card.id}/respond`)
+        .send({ answers: [{ questionId: "ledger", optionIds: ["plum"] }] });
+      expect(response.status, response.body.error).toBe(200);
+    } else if (!shape.endsWith("without input")) {
       const res = await request(app).post(`/api/issues/${t.issueId}/${retry ? "retry" : "comments"}`)
         .send(retry ? { observedRunId: failed.id, idempotencyKey: randomUUID() } : { body: more });
       expect(res.status, res.body.error).toBeLessThan(300);
@@ -270,7 +285,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
     const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
     // Let the file worker run on each side of the interruption's hand-off.
-    for (const minute of [2, 5, 12, 32]) {
+    for (const minute of [2, 5, 12, 18, 32]) {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
         .where(sql`${nativeRunFinalizations.runId} = ${failed.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
@@ -283,11 +298,22 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       await t.db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 120_000) })
         .where(sql`${agentWakeupRequests.agentId} = ${t.agentId} and ${agentWakeupRequests.status} = 'deferred_issue_execution'`);
       await t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId });
+      if (card) await (await import("../question-response-delivery.js")).questionResponseDeliveryService(t.db, { heartbeat: t.heartbeat }).sweepPending();
       await t.heartbeat.reconcileStrandedAssignedIssues();
       await t.heartbeat.checkAssignedWorkInvariant({ companyId: t.companyId, issueId: t.issueId });
       await t.heartbeat.promoteDueScheduledRetries(now);
       const runs = await t.drain();
-      if (runs.length > 2) break;
+      if (runs.at(-1)?.status === "succeeded") break;
+    }
+    if (card) expect(await t.heard("Plum ledger")).toBe(1);
+    if (other) {
+      const follow = (await t.runs()).at(-1)!;
+      expect(follow.status).toBe("succeeded");
+      expect(follow.nativeSessionId).not.toBe(first.nativeSessionId);
+      expect(follow.contextSnapshot?.forceFreshSession).toBe(true);
+      expect(await t.heard(more)).toBe(1);
+      expect(await t.heard(WORDS)).toBe(1);
+      return;
     }
     if (unavailable) {
       const last = (await t.runs()).at(-1)!;
@@ -335,7 +361,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const noBackup = failure === "expired without a backup";
     const mode = noBackup ? "expired" : failure;
     const word = `May-${randomUUID()}`;
-    const { box, second } = await unsavedWarmTurn(word, noBackup);
+    const { box, first, second } = await unsavedWarmTurn(word, noBackup);
     expect(await readFile(wordPath(second), "utf8")).toBe(word);
     expect(second.runnerProfileJson?.remoteWorkspace).toMatchObject({ state: "saved" });
     await t.say(WORDS, { refreshTools: true });
@@ -370,6 +396,24 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       recordedAt = new Date(Date.now() - 2 * WARM_CLOSE_HOLD_MS - 1).toISOString();
       await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
         '{replaceBeforeReuse,recordedAt}', to_jsonb(${recordedAt}::text))` }).where(eq(environmentLeases.id, marked!.id));
+      if (mode === "refused") {
+        // Replaying the failure under another writer must not renew a box's clock.
+        // A later published save on this very box does start a separate interval.
+        const nextWriter = randomUUID();
+        const markAgain = async () => {
+          await preparePredecessorRetirementFallback(t.db, refused,
+            new NativePredecessorRetirementUnprovenError(nextWriter, box!, new Error("failed close")));
+          const [row] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.id, marked!.id));
+          return (row!.metadata!.replaceBeforeReuse as { recordedAt: string }).recordedAt;
+        };
+        expect.soft(await markAgain()).toBe(recordedAt);
+        const [publication] = await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, first.id));
+        await t.db.update(nativeHarnessBackups).set({ createdAt: new Date() }).where(eq(nativeHarnessBackups.id, publication!.id));
+        expect.soft(await markAgain()).not.toBe(recordedAt);
+        await t.db.update(nativeHarnessBackups).set({ createdAt: publication!.createdAt }).where(eq(nativeHarnessBackups.id, publication!.id));
+        await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
+          '{replaceBeforeReuse,recordedAt}', to_jsonb(${recordedAt}::text))` }).where(eq(environmentLeases.id, marked!.id));
+      }
       const repeated = await preparePredecessorRetirementFallback(t.db, refused,
         new NativePredecessorRetirementUnprovenError(second.id, box!, new Error("failed close")));
       expect(repeated?.predecessorRunId).toBe(second.id);
@@ -469,6 +513,54 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(late).toBeGreaterThan(0);
     await expectSameConversation(first);
   }, 120_000);
+
+  boxIt("leaves the box that cannot export a completed turn before asking for another answer", async () => {
+    const first = await firstTurn();
+    const [box] = t.boxes.keys();
+    t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
+    await t.say("The second turn, never saved.");
+    await t.drain();
+    await t.say(WORDS, { refreshTools: true });
+    await t.drain();
+    for (let i = 0; i < 3; i++) await pass();
+    const second = (await t.runs())[1]!;
+    expect(second.errorCode).toBe("native_workspace_sync_out_retry_exhausted");
+    const extra = "Once more, please.";
+    await t.say(extra);
+    let last = (await t.drain()).at(-1)!;
+    for (let i = 0; i < 8 && last.status !== "succeeded"; i++) last = await pass();
+    expect(t.boxes.has(box!)).toBe(true);
+    expect(t.boxes.size).toBe(2);
+    expect(last.status, last.error ?? "replacement").toBe("succeeded");
+    expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.heard(extra)).toBe(1);
+    expect(await t.answerCount()).toBe(3);
+  }, 200_000);
+
+  boxIt("leaves a silent box after two stopped openings and answers once in a new conversation", async () => {
+    const first = await firstTurn();
+    const [box] = t.boxes.keys();
+    t.provider.answers = id => id !== box;
+    await t.say(WORDS, { refreshTools: true });
+    await t.drain();
+    for (let i = 0; i < 8 && (await t.runs()).length < 4; i++) await pass();
+    const [, miss, again, resumed] = await t.runs();
+    expect(again?.nativeSessionId).toBe(first.nativeSessionId);
+    expect(again?.runnerProfileJson?.remoteWorkspace).toMatchObject({ providerLeaseId: box });
+    expect([miss?.errorCode, again?.errorCode]).toEqual(["runner_ingress_startup_failed", "runner_ingress_startup_failed"]);
+    expect(miss?.id).not.toBe(again?.id);
+    expect(t.boxes.has(box!)).toBe(true);
+    expect(t.boxes.size).toBe(2);
+    expect(resumed?.status, resumed?.error ?? "third start").toBe("succeeded");
+    expect(resumed?.contextSnapshot?.forceFreshSession).toBe(true);
+    expect(resumed?.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.answerCount()).toBe(2);
+    expect((await t.turns()).map(turn => turn.before)).toEqual([0, 0]);
+    expect((await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
+      and ${issueComments.metadata}->>'sourceRunId' = ${resumed!.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`))).toHaveLength(1);
+  }, 560_000);
 
   boxIt("keeps the conversation when the next start's Runner never signs in", async () => {
     const first = await firstTurn();

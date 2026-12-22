@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeRunResults, type Db } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, nativeHarnessBackups, nativeRunResults, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { persistActivity } from "../activity-log.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
@@ -57,15 +57,21 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
       .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
     const now = new Date().toISOString();
     for (const lease of leases) {
-      // Fork: handoff creates another lease row, not another wait on the
-      // same owner's save. Keep the first mark on this task and physical box.
+      // Fork: another failed owner on the same physical box does not buy
+      // more time. A successful publication there since the marked lease
+      // began ends the old wait; a stamp carried from an older turn does not.
       const mark = sql`${environmentLeases.metadata}->${REPLACE_BEFORE_REUSE_KEY}`;
       const [first] = failure.predecessorRunId && lease.issueId && lease.provider && lease.providerLeaseId
         ? await tx.select({ at: sql<string>`${mark}->>'recordedAt'` }).from(environmentLeases).where(and(
           eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.issueId, lease.issueId),
           eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
           sql`${mark}->>'schema' = ${REPLACE_BEFORE_REUSE_SCHEMA} and ${mark}->>'runId' = ${environmentLeases.heartbeatRunId}::text
-            and ${mark}->>'predecessorRunId' = ${failure.predecessorRunId}`))
+            and ${mark}->>'predecessorRunId' is not null
+            and not exists (select 1 from ${nativeHarnessBackups} paid join ${environmentLeases} writer
+              on writer.company_id = paid.company_id and writer.heartbeat_run_id = paid.run_id
+              where paid.company_id = ${run.companyId} and paid.issue_id = ${lease.issueId}
+                and writer.provider = ${lease.provider} and writer.provider_lease_id = ${lease.providerLeaseId}
+                and paid.status in ('current', 'superseded') and paid.created_at > ${environmentLeases.createdAt})`))
           .orderBy(sql`${mark}->>'recordedAt'`).limit(1) : [];
       const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: run.id,
         predecessorRunId: failure.predecessorRunId, recordedAt: first && Date.parse(first.at) < Date.parse(now) ? first.at : now };
