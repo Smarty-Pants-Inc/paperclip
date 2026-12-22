@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, ne, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints,
   chatExternalPrincipals, chatMessageLinks, companies, completionContracts,
@@ -165,7 +165,9 @@ describe("release after a native channel run ends", () => {
     return { companyId, agentId, issueId, runId, wakeId, commentId, decision, task, holds, cards, successors };
   }
 
+  afterEach(() => { vi.unstubAllEnvs(); });
   it.each(["detached", "no checkpoint"] as const)("a finalizer with no saved Pi checkpoint: %s", async end => {
+    vi.stubEnv("PAPERCLIP_PI_CUT_CONTINUATION", "on");
     const f = await complete("automation", end);
     expect(f.decision?.reasonCode).toBe("cancellation_run_only");
     const [source] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));

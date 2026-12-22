@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
-import { expect, vi } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRuns, issueComments, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
@@ -13,6 +13,8 @@ import { wakeWaitersOfStalledIssues } from "../recovery/blocker-stall-wakeups.js
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
+  beforeEach(() => { vi.stubEnv("PAPERCLIP_PI_CUT_CONTINUATION", "on"); });
+  afterEach(() => { vi.unstubAllEnvs(); });
   const task = piCrashFixture();
   type Task = Awaited<ReturnType<typeof task>>;
   const pass = async (t: Task) => {
@@ -37,6 +39,16 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     await pass(t);
     expect(await t.runs()).toHaveLength(3);
   };
+  realProcessIt("the default during a rolling update remains the original board wait", async () => {
+    vi.stubEnv("PAPERCLIP_PI_CUT_CONTINUATION", undefined);
+    const t = await task("cut");
+    await decision(t);
+    await pass(t);
+    expect(await board(t)).toEqual(["native_continuation_requires_reconciliation"]);
+    expect(await t.status()).toBe("blocked");
+    expect(await t.runs()).toHaveLength(2);
+  }, 120_000);
+
   realProcessIt("a committed run-only decision leaves the system one continuation on the same thread", async () => {
     const t = await task("cut");
     const committed = await decision(t);
@@ -181,6 +193,24 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     else t.edits.afterResume = link;
     await t.recover("ok");
     expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
+  }, 120_000);
+
+  realProcessIt("a reset between release and settlement goes to the board, not a new thread", async () => {
+    const t = await task("cut");
+    expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
+    await pass(t);
+    expect(await t.runs()).toHaveLength(2);
+    expect(await board(t)).toEqual(["native_continuation_requires_reconciliation"]);
+  }, 120_000);
+
+  realProcessIt("a new provider cannot inherit the automatic turn", async () => {
+    const t = await task("cut");
+    await t.settle();
+    await t.db.update(agents).set({ adapterConfig: { provider: "codex", model: "example/model" } })
+      .where(and(eq(agents.companyId, t.companyId), eq(agents.id, t.agentId)));
+    await t.recover("ok");
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(await board(t)).toEqual(["native_continuation_requires_reconciliation"]);
   }, 120_000);
 
   realProcessIt.each(["blocked", "backlog", "reset"] as const)("a later %s wins before delivery", async change => {
