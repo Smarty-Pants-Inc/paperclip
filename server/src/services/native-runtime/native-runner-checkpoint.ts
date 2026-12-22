@@ -1,5 +1,6 @@
 import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
+import { hasDatabaseRequestFence } from "@paperclipai/db/request-fence";
 import { DATABASE_WORK_CHANNEL, withDatabaseWorkStatement } from "@paperclipai/db/work-signals";
 import { liveRunRecoveryHints, notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { createHash } from "node:crypto";
@@ -468,11 +469,11 @@ export async function assertNativeRunnerCheckpointOwner(tx: CheckpointTransactio
 // Fork: a routine save changes neither the boot nor the generation, so it locks the coordinator
 // FOR NO KEY UPDATE. That still waits for a takeover or renewal and keeps saves in order, but
 // not for an owned event append of the same run, which only pins the row FOR KEY SHARE.
-const ROUTINE_CHECKPOINT_SAVE_SQL = `
+const checkpointSaveSql = (delivery: boolean) => `
   with locked_owner as (
     select lease_expires_at from native_run_finalizations
     where company_id = $1::uuid and issue_id = $2::uuid and run_id = $3::uuid and controller_boot_id = $4::text
-      and controller_generation = $5::integer and lease_owner = $6::text
+      and controller_generation = $5::integer and lease_owner = $6::text${delivery ? " and pg_backend_pid()::text = $9::text" : ""}
     for no key update
   ), owner as (
     select 1 from locked_owner where lease_expires_at > clock_timestamp()
@@ -485,12 +486,15 @@ const ROUTINE_CHECKPOINT_SAVE_SQL = `
   )
   select (select count(*)::int from owner) as owned, (select count(*)::int from written) as written`;
 
+const ROUTINE_CHECKPOINT_SAVE_SQL = checkpointSaveSql(false);
 // Only delivery changes moved off the header path. Keep their scoped recovery
 // hints in the same commit, and never notify for a rejected owner or an event save.
-const DELIVERY_CHECKPOINT_SAVE_SQL = ROUTINE_CHECKPOINT_SAVE_SQL + `,
+const DELIVERY_CHECKPOINT_SAVE_SQL = checkpointSaveSql(true) + `,
+    pg_backend_pid()::text <> $9::text as backend_mismatch`;
+const NOTIFY_DELIVERY_CHECKPOINT_SAVE_SQL = DELIVERY_CHECKPOINT_SAVE_SQL + `,
     (select count(*) from (
-      select pg_notify($9::text, payload)
-      from jsonb_array_elements_text($10::jsonb) as notification(payload)
+      select pg_notify($10::text, payload)
+      from jsonb_array_elements_text($11::jsonb) as notification(payload)
       where exists (select from written)
     ) sent) as notified`;
 
@@ -498,27 +502,38 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
   let leaseExpiredOrSettled = false;
+  let deliveryNeedsTransaction = false;
   return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
     if (checkpoint.runId !== owner.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
     const changed = await encryptParts(owner, checkpoint.changedRecords);
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
-    if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
+    // A request fence wraps standalone queries in a transaction. Use the
+    // normal XID-bearing writer there, not the autocommit delivery fence.
+    if (!leaseExpiredOrSettled && (!checkpoint.deliveryChanged || (!deliveryNeedsTransaction && !hasDatabaseRequestFence()))
+      && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
       && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
       const args = [owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation),
         owner.leaseOwner, owner.runId, JSON.stringify(changed.map(part => ({ part: part.part, material: part.material })))];
-      const save = async (payloads?: string[]) => persistenceDb.$client.unsafe<{ owned: number; written: number }[]>(
-        payloads?.length ? DELIVERY_CHECKPOINT_SAVE_SQL : ROUTINE_CHECKPOINT_SAVE_SQL,
-        payloads?.length ? [...args, DATABASE_WORK_CHANNEL, JSON.stringify(payloads)] : args);
+      type Saved = { owned: number; written: number; backend_mismatch?: boolean }[];
+      // Bind against the original physical backend. A prepared-statement
+      // retry could move the write to another query with a different PID.
+      const save = (payloads: string[], backendPid: { toString(): string }) => persistenceDb.$client.unsafe<Saved>(
+        payloads.length ? NOTIFY_DELIVERY_CHECKPOINT_SAVE_SQL : DELIVERY_CHECKPOINT_SAVE_SQL,
+        payloads.length ? [...args, backendPid, DATABASE_WORK_CHANNEL, JSON.stringify(payloads)] : [...args, backendPid],
+        { prepare: false });
       const [saved] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_run_finalizations", operation: "routine_checkpoint_save",
       }, () => checkpoint.deliveryChanged
         ? withDatabaseWorkStatement(persistenceDb, liveRunRecoveryHints({ companyId: owner.companyId, runId: owner.runId }), save)
-        : save());
+        : persistenceDb.$client.unsafe<Saved>(ROUTINE_CHECKPOINT_SAVE_SQL, args));
       if (saved?.owned === 1 && saved.written === changed.length) {
         previousWork = new Set(checkpoint.workCommandIds);
         return;
       }
-      leaseExpiredOrSettled = true;
+      // A pooler can mask the backend PID without changing ownership.
+      // Only delivery needs that identity. Recheck the lease under lock below.
+      if (checkpoint.deliveryChanged && saved?.backend_mismatch) deliveryNeedsTransaction = true;
+      else leaseExpiredOrSettled = true;
     }
     await persistenceDb.transaction(async tx => {
       if (owner.runId !== owner.authorityRunId) {

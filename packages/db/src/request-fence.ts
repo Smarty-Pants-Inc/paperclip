@@ -14,6 +14,12 @@ function requestFence() {
   const fence = current.getStore();
   return fence?.active() ? fence : undefined;
 }
+
+/** Fenced standalone queries actually run inside a request transaction. */
+export function hasDatabaseRequestFence(): boolean {
+  return requestFence() !== undefined;
+}
+
 type Control = () => postgres.Sql;
 
 // Fork: work that serves no single request (a shared publisher's timer, and every retry it schedules) must start outside

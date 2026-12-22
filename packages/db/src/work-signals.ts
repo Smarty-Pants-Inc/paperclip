@@ -1,4 +1,5 @@
 import { sql } from "drizzle-orm";
+import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { workSignalDebug } from "./work-signal-debug.js";
 
@@ -6,7 +7,10 @@ import { workSignalDebug } from "./work-signal-debug.js";
 // commit-bound PostgreSQL notifications during controller replacement. No SQL
 // triggers, tables, timers, or query replay. Only registered work fetches an XID.
 type Listener = (event: "intent" | "settled", hints?: ReadonlySet<string>) => void;
-type Transaction = { topics: Set<string>; hints: Map<string, Set<string>>; unscoped: Set<string>; xid?: Promise<string>; uncertain: boolean };
+type Transaction = {
+  topics: Set<string>; hints: Map<string, Set<string>>; unscoped: Set<string>;
+  xid?: Promise<string>; statementPid?: number; uncertain: boolean;
+};
 type Scope = { key: object; listeners: Map<string, Set<Listener>>; transactions: Set<Transaction>; root: Connection; notificationOrigin: string; notify: boolean;
   reconnectHints?: Map<string, string>; topics?: Map<string, RegisteredTopic>; receiver?: () => string; commitBoundProducer?: boolean;
   notificationDefaults?: NotificationDefaults };
@@ -113,14 +117,16 @@ function registerIntent(scope: Scope, state: Transaction, topic: string, hint?: 
 }
 
 /** For hints about existing work, not queue inserts. The caller must include the
- * payloads in the guarded write itself. One implicit transaction has no prior
- * XID to reconcile; even an uncertain reply invalidates local readers. */
-export async function withDatabaseWorkStatement<T>(
+ * payloads in the guarded write itself. Return the driver's pending query
+ * directly, without an async wrapper or a prepared retry. Bind backendPid
+ * as text and require a matching pg_backend_pid() before writing. A pooler
+ * may give the driver a synthetic PID; that must take the XID path instead. */
+export async function withDatabaseWorkStatement<T extends postgres.Row[]>(
   owner: object, hints: readonly (readonly [string, string])[],
-  execute: (payloads: string[]) => Promise<T>,
-): Promise<T> {
+  execute: (payloads: string[], backendPid: { toString(): string }) => postgres.PendingQuery<T>,
+): Promise<postgres.RowList<T>> {
   const context = contexts.get(owner);
-  if (!context) return execute([]);
+  if (!context) return execute([], { toString: () => "0" });
   if (context.transaction) throw new Error("Expected an autocommit work statement");
   const { scope } = context;
   const state: Transaction = { topics: new Set(), hints: new Map(), unscoped: new Set(), uncertain: false };
@@ -130,9 +136,36 @@ export async function withDatabaseWorkStatement<T>(
       if (!scope.commitBoundProducer) registerIntent(scope, state, topic, hint);
       if (notifies(scope, topic)) notifyAtCommit({ scope, pending }, topic, hint);
     }
-    return await execute(notificationPayloads(scope, pending));
+    // In postgres.js 3.4.9 Connection.execute sets Query.state before Bind
+    // serializes text parameters. Capture just that PID, never the query or
+    // the rest of the connection state. Missing identity fails closed in SQL.
+    let query: postgres.PendingQuery<T>;
+    const pidOfQuery = () => {
+      const pid = (query as { state?: { pid: number } | null })?.state?.pid;
+      return pid && Number.isSafeInteger(pid) && pid > 0 && pid <= 0x7fffffff ? pid : undefined;
+    };
+    let boundPid: number | undefined;
+    query = execute(notificationPayloads(scope, pending), {
+      toString() {
+        boundPid ??= pidOfQuery();
+        return String(boundPid ?? 0);
+      },
+    });
+    try {
+      return await query;
+    } catch (error) {
+      // A server error aborts the statement. Losing the socket does not.
+      const pid = boundPid ?? pidOfQuery();
+      if (pid && !(error instanceof postgres.PostgresError)) {
+        state.statementPid = pid;
+        state.uncertain = true;
+      }
+      throw error;
+    }
   } finally {
-    scope.transactions.delete(state);
+    // As with an explicit transaction, wake now so consumers reconcile.
+    // Pending remains true across that wake until the final invalidation.
+    if (!state.uncertain) scope.transactions.delete(state);
     for (const [topic, hint] of hints) publish(scope, topic, "settled", new Set([hint]));
   }
 }
@@ -414,16 +447,31 @@ export async function reconcileDatabaseWork(owner: object, topic: string): Promi
   const scope = contexts.get(owner)?.scope;
   if (!scope) return;
   for (const state of [...scope.transactions]) {
-    if (!state.uncertain || !state.topics.has(topic) || !state.xid) continue;
-    const xid = await state.xid;
-    const rows = await scope.root.execute(sql`select pg_xact_status(${xid}::xid8) as status`);
-    if (rows[0]?.status === "in progress") continue;
-    if (!rows.length || ![null, "committed", "aborted"].includes(rows[0].status)) {
-      throw new Error("Unexpected database transaction status");
+    if (!state.uncertain || !state.topics.has(topic)) continue;
+    let status: string | null;
+    if (state.statementPid !== undefined) {
+      // A direct PostgreSQL backend can commit after its client has gone.
+      // Wait for exit, not an idle sample: a queued write may not yet have
+      // reached the lock. PID reuse can only delay this check.
+      const [row] = await scope.root.execute(sql`select exists (
+        select from pg_catalog.pg_stat_activity where pid = ${state.statementPid}::int
+      ) as present`);
+      if (row?.present !== false) continue;
+      status = "backend exited";
+    } else {
+      if (!state.xid) continue;
+      const xid = await state.xid;
+      const rows = await scope.root.execute(sql`select pg_xact_status(${xid}::xid8) as status`);
+      if (rows[0]?.status === "in progress") continue;
+      if (!rows.length || ![null, "committed", "aborted"].includes(rows[0].status)) {
+        throw new Error("Unexpected database transaction status");
+      }
+      status = rows[0].status;
     }
-    scope.transactions.delete(state);
+    // Several topics can race to reconcile the same write.
+    if (!scope.transactions.delete(state)) continue;
     for (const affected of state.topics) {
-      if (workSignalDebug.enabled) workSignalDebug.event(affected, "uncertain_settled", { status: rows[0]?.status ?? null });
+      if (workSignalDebug.enabled) workSignalDebug.event(affected, "uncertain_settled", { status });
       publish(scope, affected, "settled", state.hints.get(affected));
     }
   }
