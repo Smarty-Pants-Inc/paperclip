@@ -19,7 +19,7 @@ test.beforeEach(async ({ page }) => {
   realtime.set(page, control);
   // Intercept before navigation, including the first connection while its
   // server handshake is still pending. Reloads use the same outage deadline.
-  await page.routeWebSocket("**/api/companies/*/events/ws*", async client => {
+  await page.routeWebSocket("**/api/companies/*/events/ws", async client => {
     if (Date.now() < control.until) { await client.close(outageClose); return; }
     const server = client.connectToServer();
     const pair = { client, server };

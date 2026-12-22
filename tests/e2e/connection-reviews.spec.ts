@@ -130,7 +130,7 @@ for (const journey of [
           } else await route.fulfill({ json: [] });
         } else await route.continue();
       });
-      await page.routeWebSocket("**/api/companies/*/events/ws*", (socket) => {
+      await page.routeWebSocket("**/api/companies/*/events/ws", (socket) => {
         const server = socket.connectToServer();
         server.onMessage((message) => {
           if (suppressReviewEvents && String(message).includes("issue.thread_interaction_")) return;

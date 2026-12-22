@@ -37,8 +37,8 @@ export function createLiveEventDelivery(input: {
   authorize(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null>;
   decorate(event: LiveEvent): Promise<LiveEvent>;
   onError(error: unknown): void;
-  /** Fork: the runs this connection shows now. */
-  onInterests?(runIds: ReadonlySet<string>): void;
+  /** Fork: the runs this connection shows now. `null` first, when the client says that it will name them. */
+  onInterests?(runIds: ReadonlySet<string> | null): void;
 }) {
   const { socket } = input;
   let negotiated = false;
@@ -178,7 +178,10 @@ export function createLiveEventDelivery(input: {
       try { value = JSON.parse(raw); } catch { return; }
       if (!value || typeof value !== "object") return;
       if ((value as { type?: unknown }).type === "live.hello") {
-        if ((value as { version?: unknown }).version === 1) control({ type: "live.capabilities", version: 1, capabilities: ["run-interests"] });
+        if ((value as { version?: unknown }).version === 1) {
+          input.onInterests?.(null);
+          control({ type: "live.capabilities", version: 1, capabilities: ["run-interests"] });
+        }
         return;
       }
       if ((value as { type?: unknown }).type !== "live.interests") return;

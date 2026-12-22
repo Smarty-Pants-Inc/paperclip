@@ -310,6 +310,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
         await reportRecordingFailure(err);
       }
     };
+    const background = runLogBackground(run.companyId, runId,
+      input.chat ? CHAT_RUN_LOG_WATCH_MS : isNewRunLog(run) ? 0 : RUN_LOG_TAKEOVER_WATCH_MS);
     let writer!: RunLogHandle;
     // Overlap current-user redaction lookup with log-store begin and run-row persistence,
     // settling both before propagating any error so cleanup never races an in-flight write.
@@ -324,8 +326,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
           previousStore,
           signal: input.signal,
           publishAdmittedBytesPastAbort: true,
-          background: runLogBackground(run.companyId, runId,
-            input.chat ? CHAT_RUN_LOG_WATCH_MS : isNewRunLog(run) ? 0 : RUN_LOG_TAKEOVER_WATCH_MS),
+          background,
           ...(spanOptIn ? { onSpanBatchesPublished } : {}),
         }), input.signal));
         // Record handle immediately so failRun() can finalize/close the writer even if
@@ -374,9 +375,10 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     if (redactionResult.status === "rejected") throw redactionResult.reason;
     const currentUserRedactionOptions = redactionResult.value;
     const spanJournalEnabled = spanOptIn && writer.store === "s3_segments";
-    // Fork: nobody watches these pieces, and one background write commits many of them at once. Sent one by one they could fill the
-    // queue between the server processes, which then drops other events. So a write sends its last piece: the run still reads as
-    // active, and a page that has just opened sees the gap before it and reads the log.
+    // Fork: nobody watched when these pieces came, and one background write commits many of them at once. Sent one by one they could
+    // fill the queue between the server processes, which then drops other events. So a write sends its youngest pieces, for a client
+    // that connected while they came, and of the older ones at most the last: the run still reads as active, and a page that has just
+    // opened sees the gap before it and reads the log.
     let lastUnwatched: (() => void) | null = null;
     const publishLastUnwatched = () => { const publish = lastUnwatched; lastUnwatched = null; publish?.(); };
     const appendIdentityRedactedLog = async (
@@ -471,7 +473,7 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
             truncated: payloadChunk.length !== sanitizedChunk.length,
           },
         });
-        if (waits) {
+        if (waits && !background.mayHaveBeenWatched(logActivityAt.getTime())) {
           if (!lastUnwatched) setImmediate(publishLastUnwatched);
           lastUnwatched = publish;
         } else {
