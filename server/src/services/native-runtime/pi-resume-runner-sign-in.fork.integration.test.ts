@@ -1,8 +1,9 @@
 // Fork: a retained Pi conversation is not a failed provider just because a new Runner never signed in.
-import { cp, readFile } from "node:fs/promises";
+import { cp, readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { requestTaskRetry } from "../task-retry.js";
+import { issueService } from "../issues.js";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import { WebSocketServer } from "ws";
@@ -20,7 +21,7 @@ import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 
 describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
-  let starts = 0, failures = 0, stop = false;
+  let starts = 0, failures = 0, stop = false, changed = false, lostEndpoint = false;
   let stopped: Promise<unknown> | undefined;
   const failedLaunches: Array<{ connections: number; commands: string[] }> = [];
   const task = piCrashFixture(async ({ execution, db, root }) => {
@@ -39,7 +40,12 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
     }
     return { ...(starts === 3 && failures === 2 ? { stateDirectory: copy } : {}), controlPlaneRegistration: async authority => {
       await registerNativeRunnerCheckpoint({ db, binding: execution.binding, bootId: (await currentNativeControllerIdentity()).bootId, authority });
-      if (++starts === 1 || starts > failures + 1) return registerRunnerPrpAuthority({ companyId, runId, authority });
+      starts++;
+      if (lostEndpoint && starts === 3) {
+        // Fail the second endpoint acquisition before another Runner can start.
+        await readFile(join(root, "missing-ingress-endpoint"));
+      }
+      if (starts === 1 || starts > failures + 1) return registerRunnerPrpAuthority({ companyId, runId, authority });
       // A real Runner listens on one port. The advertised endpoint accepts
       // the WebSocket elsewhere but never sends a PRP greeting.
       const port = createServer().listen(0, "127.0.0.1");
@@ -72,6 +78,7 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
         startupFailureCode: "runner_ingress_unavailable",
         release: async () => {
           await outbound?.close();
+          if (changed) await rename(authority.store.path, `${authority.store.path}.previous`);
           const { connectionCount, commands } = authority.store.state;
           failedLaunches.push({ connections: connectionCount, commands: commands.map(c => `${c.type}:${c.status}`) });
           for (const socket of stalled.clients) socket.terminate();
@@ -80,11 +87,13 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
       };
     } };
   });
-  realProcessIt.each(["one failure", "two failures", "person stops"])("the original session survives: %s", async fault => {
+  realProcessIt.each(["one failure", "two failures", "next message", "person stops", "marker gone", "second endpoint unavailable"])("the original session survives: %s", async fault => {
     starts = 0;
     failedLaunches.length = 0;
-    failures = fault === "two failures" ? 2 : 1;
+    failures = fault === "two failures" || fault === "next message" ? 2 : 1;
     stop = fault === "person stops";
+    changed = fault === "marker gone";
+    lostEndpoint = fault === "second endpoint unavailable";
     stopped = undefined;
     const t = await task("ingress");
     await stopped;
@@ -94,7 +103,7 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
     expect.soft(failedLaunches).toEqual(Array(failures).fill({ connections: 0, commands: ["run.attach:pending"] }));
     expect.soft(events.some(e => e.eventType === "session.started")).toBe(false);
     expect.soft(events.some(e => e.payload?.span === "provider.session.continuity_break")).toBe(false);
-    if (stop || failures === 2) {
+    if (stop || failures === 2 || changed || lostEndpoint) {
       expect.soft(calls).toEqual(["thread/start:-"]);
       if (stop) {
         expect(stopped).toBeDefined();
@@ -110,11 +119,24 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
       expect(await t.status()).toBe("blocked");
       const [pointer] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, t.agentId));
       expect(pointer?.sessionParamsJson?.sessionId).toBe(t.first.nativeSessionId);
+      if (changed || lostEndpoint) {
+        expect(starts).toBe(changed ? 2 : 3);
+        return;
+      }
       expect(starts).toBe(3);
-      const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
-        actorSource: "local_implicit", observedRunId: t.crashed.id, idempotencyKey: randomUUID() });
-      expect(retry.accepted).toBe(true);
-      await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
+      if (fault === "next message") {
+        const comment = await issueService(t.db).addComment(t.issueId, "Continue checking.", { userId: t.owner });
+        await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: t.owner,
+          payload: { issueId: t.issueId, commentId: comment.id, mutation: "comment" },
+          contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment.id, source: "issue.comment",
+            wakeReason: "issue_commented" } });
+      } else {
+        const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
+          actorSource: "local_implicit", observedRunId: t.crashed.id, idempotencyKey: randomUUID() });
+        expect(retry.accepted).toBe(true);
+        await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId!);
+      }
       const runs = await t.drain();
       expect(starts).toBe(4);
       expect(runs).toHaveLength(3);
@@ -133,7 +155,7 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
 
   realProcessIt("missing provider state still takes the ordinary replacement path", async () => {
     starts = failures = 0;
-    stop = false;
+    stop = changed = lostEndpoint = false;
     const t = await task("missing");
     expect(t.crashed.status).toBe("succeeded");
     expect(await readFile(t.calls, "utf8")).toBe("thread/start:-\nthread/start:-\n");
