@@ -43,7 +43,8 @@ import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-r
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-runtime/native-recovery-wait-codes.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
-import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { unrequestedPiCut, piCheckpointSession, piCutStatusAuthor, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { hasNewerIssueRun } from "../../../services/native-runtime/native-run-ownership.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -1395,8 +1396,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
   if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;
-  // A committed task decision stands. A cancellation receipt alone still needs explicit new input.
-  const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx) }).from(nativeRunFinalizations)
+  // A committed task decision stands. A run-only cancellation did not decide the task.
+  const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx), decisionId: nativeRunFinalizations.decisionId }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),
       eq(nativeRunFinalizations.phase, "committed")));
   if (committed && !committed.runOnly) return false;
@@ -1443,6 +1444,46 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       ),
     )
     .limit(1);
+  // Fork: a cancelled Pi turn that nobody asked to stop leaves its own continuation,
+  // not a board block. A control's mark wins even if its terminal also says unknown.
+  const binding = { companyId: issue.companyId, issueId: issue.id, agentId: run.agentId, runId: run.id };
+  const cut = committed?.decisionId && await unrequestedPiCut(tx, run, issue.id, committed.decisionId);
+  const after = run.resultJson?.statusVersionAfter, dispatched = run.resultJson?.piDispatchStatusVersion;
+  // Only positive evidence that another decision won can retire the request silently.
+  // An unchanged parked task or a missing version still needs the visible hold below.
+  if (cut && (existing.length || issue.assigneeUserId || await hasNewerIssueRun(tx, binding))) return true;
+  let canContinue = issue.status === "in_progress" && issue.statusVersion === after;
+  if (cut && typeof after === "number") {
+    if (issue.statusVersion > after) return true;
+    if (typeof dispatched === "number" && issue.statusVersion > dispatched) {
+      const author = await piCutStatusAuthor(tx, binding, issue, dispatched);
+      if (author === "other" || (author === "self" && ["in_review", "blocked"].includes(issue.status))) return true;
+      if (author === "unknown") canContinue = false;
+    } else if (issue.status === "blocked" && issue.blockedTransitionAt && run.startedAt && issue.blockedTransitionAt > run.startedAt) {
+      // Already blocked while this run was opening, before the turn reservation.
+      return true;
+    }
+  }
+  let repeatedCut = false;
+  if (cut && canContinue) {
+    const [prior] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), piCutWatchdog(),
+      sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${run.id}`)).limit(1);
+    repeatedCut = Boolean(prior);
+    const session = repeatedCut ? null : await piCheckpointSession(tx, binding);
+    // A present but unusable checkpoint needs the visible hold below, not forceFreshSession.
+    if (session !== null) {
+      await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: issue.companyId, sourceIssueId: issue.id,
+        kind: "active_run_watchdog", ownerType: "system", returnOwnerAgentId: run.agentId,
+        cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${run.id}`,
+        evidence: { runId: run.id, originalFailureCode: run.errorCode, piCutDecisionId: committed.decisionId,
+          crashStatusVersion: issue.statusVersion, crashStatusDecisionId: issue.lastStatusDecisionId,
+          ...(session ? { crashSession: session } : { piCutNoCheckpoint: true }) },
+        nextAction: "The turn was interrupted. Paperclip will continue the task.", maxAttempts: 1, wakePolicy: null, createOnly: true });
+      return true;
+    }
+  }
   // A Retry can be refused on todo, before executor checkout. Give that
   // exact refusal the same board action as the checked-out run, not a
   // system recovery which would attempt to replay the lost turn.
@@ -1496,13 +1537,14 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       companyId: issue.companyId,
       sourceIssueId: issue.id,
       kind: "active_run_watchdog",
-      // Only the uncommitted turn is still eligible for the system's fresh continuation.
       ownerType,
       returnOwnerAgentId: run.agentId,
       cause,
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}) },
-      nextAction: refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION : "The run stopped before it finished.",
+      nextAction: refused ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+        : repeatedCut ? "The turn and its automatic follow-up were both interrupted. Review the task before retrying."
+        : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,
