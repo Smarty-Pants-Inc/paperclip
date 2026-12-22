@@ -29,6 +29,7 @@ import {
   isCloudTrialExhaustedError,
   isCloudTrialWorkRequiresModelError,
 } from "../cloud-trial-inference.js";
+import { piModelRefusedBeforeTurn } from "../native-runtime/failed-before-provider-turn.js";
 import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-task-session-publication.js";
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
@@ -2364,7 +2365,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             && livenessRun.contextSnapshot?.source === "execution.reconciled" && livenessRun.contextSnapshot.forceFreshSession === true
             && livenessRun.runtimeMode === "legacy" && !livenessRun.nativeSessionId && !livenessRun.sessionIdAfter
             && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
-          const sessionUntouched = unpublishedReplacement || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
+          // Fork: a rejected model never wrote the inherited thread or its settings.
+          const sessionUntouched = unpublishedReplacement || piModelRefusedBeforeTurn(livenessRun) || ((livenessRun.contextSnapshot?.requireSameSession === true || livenessRun.contextSnapshot?.preTurnRetrySession != null) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, livenessRun).catch(() => false));
