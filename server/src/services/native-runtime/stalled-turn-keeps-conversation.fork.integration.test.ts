@@ -244,26 +244,28 @@ child.on('exit', code => process.exit(code ?? 0));
           wakeReason: "issue_commented" } });
       return written!;
     }
-    /** The same message through the comment route itself, on a server that only serves pages: another process runs the
-     * agents. The route saves the message, moves the task and admits its run; it starts none. */
-    async function commentOnPage(userId: string, body: string) {
+    /** What a server that only serves pages does: another process runs the agents, so nothing it saves starts a run here. */
+    async function onPage<T>(work: () => Promise<T>): Promise<T> {
       const role = { PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: "api" };
       const before = Object.fromEntries(Object.keys(role).map(key => [key, process.env[key]]));
       Object.assign(process.env, role);
       closeProcessRunAdmission(); // As such a server does when it starts (index.ts).
       try {
-        const response = await request(app).post(`/api/issues/${issueId}/comments`).set("x-person", userId).send({ body });
-        expect(response.status, JSON.stringify(response.body)).toBe(201);
-        await waitForCondition("the message's wake is saved", async () => (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-          .where(and(eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}::text like ${`%${response.body.id}%`}`))).length > 0, 20_000);
-        // After it saved the wake, the route's own service looks once for a run to start. It must still be the page's then.
-        await new Promise(done => setTimeout(done, 1_500));
-        return response.body as { id: string };
+        return await work();
       } finally {
         resetProcessRunAdmissionForTests();
         for (const [key, value] of Object.entries(before)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
       }
     }
+    /** The same message through the comment route itself, on such a server. The route saves the message, moves the task and
+     * admits its run; it starts none. */
+    const commentOnPage = (userId: string, body: string) => onPage(async () => {
+      const response = await request(app).post(`/api/issues/${issueId}/comments`).set("x-person", userId).send({ body });
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+      await waitForCondition("the message's wake is saved", async () => (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}::text like ${`%${response.body.id}%`}`))).length > 0, 20_000);
+      return response.body as { id: string };
+    });
     /** Another agent's comment on the task, with the wake that the comment route gives the assignee. */
     async function agentComment(body: string) {
       const authorId = randomUUID();
@@ -273,6 +275,17 @@ child.on('exit', code => process.exit(code ?? 0));
       await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "agent",
         requestedByActorId: authorId, payload: { issueId, commentId: written!.id, mutation: "comment" },
         contextSnapshot: { issueId, taskId: issueId, commentId: written!.id, wakeCommentId: written!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      return written!;
+    }
+    /** A system wake carrying a channel comment. Direct user wakes are separated by person at admission;
+     * seed an already mixed batch here to exercise the independent receiver check. */
+    async function channelComment(body: string, userId: string | null) {
+      const [written] = await db.insert(issueComments).values({ companyId, issueId, body,
+        authorType: userId ? "user" : "system", authorUserId: userId }).returning();
+      await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "system", payload: { issueId, commentId: written!.id, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, commentId: written!.id, wakeCommentId: written!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+      return written!;
     }
     /** The "New session" line the thread shows for a run that started a new conversation. */
     const newSessionLine = async (runId: string) => (await db.select({ id: issueComments.id }).from(issueComments).where(and(
@@ -395,8 +408,8 @@ child.on('exit', code => process.exit(code ?? 0));
     tasks.push({ close });
     return { db, heartbeat, companyId, agentId, issueId, avery, blake, first: first!, drain, runs, read,
       /** The provider's own conversation, as the task's first run saved it. */
-      thread: (first?.runnerProfileJson?.sessionCheckpoint as { sessionId: string } | undefined)?.sessionId, issue, eventsOf, comment, commentOnPage, move, stop, hold, opened,
-      openTurn, quiet, workers, agentComment, stateDirectories, serverGoes, serverComes, setting, delivered, tool, toolEvents, say, endTurn, newSessionLine, working, handBack: (ids: string[]) => writeFile(returned, JSON.stringify(ids)),
+      thread: (first?.runnerProfileJson?.sessionCheckpoint as { sessionId: string } | undefined)?.sessionId, issue, eventsOf, comment, commentOnPage, onPage, move, stop, hold, opened,
+      openTurn, quiet, workers, agentComment, channelComment, stateDirectories, serverGoes, serverComes, setting, delivered, tool, toolEvents, say, endTurn, newSessionLine, working, handBack: (ids: string[]) => writeFile(returned, JSON.stringify(ids)),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
   type Task = Awaited<ReturnType<typeof task>>;
@@ -916,6 +929,39 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(await t.runs()).toHaveLength(before);
       expect((await t.issue()).status).toBe("blocked");
       await expectSameConversation(t, await t.openTurn(t.avery, "Please go on."));
+    });
+
+  for (const sender of ["agent", "same person", "different person", "unlinked sender", "deleted agent comment"] as const)
+    scenario(`a second comment joins the held message after admission and before dispatch: ${sender}`, async () => {
+      const t = await task();
+      await heldTask(t);
+      const message = await t.commentOnPage(t.avery, "Please go on.");
+      // The admitted run still waits for a controller and takes this comment with it.
+      const extra = await t.onPage(() => sender === "agent" || sender === "deleted agent comment" ? t.agentComment("I have the numbers for March.")
+        : sender === "same person" ? t.comment(t.avery, "Check May.")
+        : t.channelComment("Check May.", sender === "different person" ? t.blake : null));
+      // A deletion before claim is filtered by the queue. Race it after claim instead,
+      // while both ids still travel in the receipt that the controller will check.
+      if (sender === "deleted agent comment") await t.db.execute(sql.raw(`
+        create function remove_late_comment() returns trigger language plpgsql as $$ begin
+          update issue_comments set deleted_at = now() where company_id = '${t.companyId}' and issue_id = '${t.issueId}' and id = '${extra.id}';
+          return new;
+        end $$;
+        create trigger remove_late_comment after update of status on heartbeat_runs for each row
+          when (new.company_id = '${t.companyId}' and old.status = 'queued' and new.status = 'running') execute function remove_late_comment();
+      `));
+      await t.hold();
+      t.working.push(t.drain());
+      const next = await t.opened("the message's run has an open turn").finally(async () => {
+        if (sender === "deleted agent comment") await t.db.execute(sql.raw("drop trigger remove_late_comment on heartbeat_runs; drop function remove_late_comment()"));
+      });
+      expect(await t.delivered(message.id)).toEqual([next]);
+      expect(queuedCommentIdsFromRunContext((await t.read(next)).contextSnapshot)).toEqual([message.id, extra.id]);
+      if (sender === "agent" || sender === "same person") await expectSameConversation(t, next);
+      else {
+        expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
+        expect((await t.opens()).filter(call => call.startsWith("thread/")).at(-1)).toBe("thread/start:-");
+      }
     });
 
   scenario("a changed delivery receipt cannot give a held conversation to a different batch of messages", async () => {
