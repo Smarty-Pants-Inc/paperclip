@@ -843,6 +843,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
             }));
+      // Fork: the stock selector must independently find the pinned writer.
+      // A late turn on the failed follower cannot promote its staged copy.
+      const retry = parseObject(persistedRunnerProfile.personRetryCheckpoint);
+      if (retry.digest && previousNativeRun && previousNativeRun.id !== retry.writerId) {
+        return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId: null, previousNativeRun: null };
+      }
       return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun };
     };
     const executionMode =

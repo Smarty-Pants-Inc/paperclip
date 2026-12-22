@@ -7386,6 +7386,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          // Fork: bind only this newly admitted person's Retry to a verified
+          // predecessor. Leave the reset in place on disk for older workers.
+          if ((opts.taskRetryRequestId || opts.failedRunId) && personRetryQuestionSource && !personRetryQuestionSource.automatic &&
+            !failedChatRetry && !continuationToDeliver && !modelCorrection && agent.adapterType === "paperclip_runner" &&
+            opts.contextSnapshot?.forceFreshSession !== true && enrichedContextSnapshot.forceFreshSession === true) {
+            const { personRetryCheckpoint } = await import("../native-runtime/person-retry-checkpoint.fork.js");
+            const proof = await personRetryCheckpoint(tx as unknown as Db, { companyId: issue.companyId, agentId, issueId: issue.id,
+              runId: newRun.id, sourceId: personRetryQuestionSource.sourceRunId, actor: personRetryQuestionSource.userId });
+            if (proof) await tx.update(heartbeatRuns).set({
+              runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ personRetryCheckpoint: proof })}::jsonb`,
+            }).where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, newRun.id), eq(heartbeatRuns.agentId, agentId)));
+          }
           // The new run is now the latest attempt under this issue lock. Leave
           // one visible record for the person, not a wake or a task-wide hold.
           if (heldRunId && liveRestartIds.length) {

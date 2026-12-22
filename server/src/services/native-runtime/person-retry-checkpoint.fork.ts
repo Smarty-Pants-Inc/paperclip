@@ -1,0 +1,98 @@
+// Fork: only the person-requested Retry may withdraw its own forced reset.
+// This never makes an ineligible writer selectable or authorizes another run.
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { agentWakeupRequests, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
+  nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
+import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
+import { failedOnlyOnControllerLease } from "../continuation-cause.js";
+import { createHeartbeatRunState } from "../heartbeat/run-state.js";
+import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
+import { nativeSha256 } from "./canonical.js";
+import { failedAtRunnerStageUpload, NATIVE_RESUME_CANDIDATE_WINDOW } from "./kept-restart-source.fork.js";
+import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
+
+const object = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+type Binding = { companyId: string; agentId: string; issueId: string; sourceId: string; actor: string; runId: string };
+
+/** Called first under the issue lock, after the queue has bound the receipt,
+ * then again on the worker. A supersession is never a person's permission. */
+export async function personRetryCheckpoint(db: Db, binding: Binding) {
+  const { companyId, agentId, issueId, sourceId, actor, runId } = binding;
+  const [receipt] = await db.select({ id: agentWakeupRequests.id, reason: agentWakeupRequests.reason,
+    taskRetry: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'`, retryOf: heartbeatRuns.retryOfRunId,
+  }).from(heartbeatRuns).innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, companyId),
+    eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
+    eq(agentWakeupRequests.runId, runId), eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, actor),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.responsibleUserId, actor), inArray(heartbeatRuns.status, ["queued", "running"]),
+      sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${sourceId}`,
+      sql`not exists (select 1 from ${chatConversations} where ${chatConversations.companyId} = ${companyId} and ${chatConversations.issueId} = ${issueId})`));
+  if (!receipt) return;
+  if (receipt.reason === "task_retry" && receipt.taskRetry) {
+    const [intent] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.runId, runId),
+      eq(agentWakeupRequests.id, receipt.taskRetry), eq(agentWakeupRequests.requestedByActorType, "user"),
+      eq(agentWakeupRequests.requestedByActorId, actor), eq(agentWakeupRequests.reason, "task_retry"),
+      sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${sourceId}`,
+      sql`${agentWakeupRequests.payload}#>>'{taskRetry,initiatedBy}' is null`));
+    if (!intent) return;
+  } else if (receipt.reason !== "retry_failed_run" || receipt.retryOf !== sourceId) return;
+
+  const pointer = await createHeartbeatRunState(db).getTaskSession(companyId, agentId, "paperclip_runner", issueId);
+  const session = pointer?.sessionParamsJson?.sessionId;
+  if (!pointer?.lastRunId || typeof session !== "string" || !session || pointer.lastRunId === sourceId) return;
+  // Inspect all intervening attempts, not just the last one. The task may have
+  // lost several uploads without the automatic-recovery path ever running.
+  const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, mode: heartbeatRuns.runtimeMode,
+    session: heartbeatRuns.nativeSessionId, before: heartbeatRuns.sessionIdBefore, after: heartbeatRuns.sessionIdAfter,
+    error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson,
+    checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
+    recovery: sql<boolean>`${heartbeatRuns.runnerProfileJson}->>'nativeControllerRecovery' is not null`,
+    phase: nativeRunFinalizations.phase, result: nativeRunFinalizations.resultId, lease: nativeRunFinalizations.leaseOwner,
+  }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId),
+    eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.issueId, issueId)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), ne(heartbeatRuns.id, runId),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueId}`))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(NATIVE_RESUME_CANDIDATE_WINDOW);
+  const writerIndex = rows.findIndex(row => row.id === pointer.lastRunId);
+  const writer = rows[writerIndex];
+  if (rows[0]?.id !== sourceId || !writer || writer.mode !== "native" || writer.session !== session ||
+    writer.phase !== "committed" || !writer.result || writer.resultJson?.[FRESH_CONTINUATION_SUPERSEDED_KEY] != null) return;
+  const saved = object(writer.checkpoint);
+  const identity = object(saved.identity);
+  if (!saved.providerSessionId || !saved.sessionId || identity.sessionId !== session || identity.runId !== writer.id ||
+    identity.agentId !== agentId || identity.issueId !== issueId || identity.companyId !== companyId) return;
+  const failures = rows.slice(0, writerIndex);
+  for (const row of failures) {
+    const result = row.resultJson ?? {};
+    if (row.mode !== "native" || row.status !== "failed" || row.phase !== "terminal_failure" || row.lease || row.result || row.after ||
+      row.recovery || result.personStop || result.cancelledByActorType === "user" || result.nativeExactResumeRefusal ||
+      result[FRESH_CONTINUATION_SUPERSEDED_KEY] != null || result.firstTurnDispatchCommitted === true ||
+      object(result.executionRecovery).providerWorkStarted === true) return;
+    const missingIdentity = row.errorCode === "native_session_interrupted" && row.error === "runner_remote_process_identity_unavailable";
+    if (missingIdentity ? !await remoteExecutionHasStopped(db, companyId, row.id)
+      : !failedAtRunnerStageUpload(row) && !failedOnlyOnControllerLease(row)) return;
+    if (row.checkpoint != null) {
+      const copy = object(row.checkpoint), id = object(copy.identity);
+      if (row.session !== session || id.sessionId !== session || id.runId !== row.id || id.companyId !== companyId ||
+        id.agentId !== agentId || id.issueId !== issueId || copy.cursor != null || copy.terminal != null || copy.activeTurnId != null ||
+        copy.semanticResult != null || (Array.isArray(copy.pendingRuntimeRequests) && copy.pendingRuntimeRequests.length) ||
+        ["backendKind", "driverKind", "sessionId", "providerSessionId"].some(key => copy[key] !== saved[key])) return;
+    } else if (!row.before || row.before !== pointer.sessionDisplayId) return;
+    if (await readProviderAttemptOutcome(db, { runId: row.id, sinceSeq: 0 }) !== "provider_not_started") return;
+  }
+  const ids = failures.map(row => row.id);
+  const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), inArray(heartbeatRunEvents.runId, ids),
+    sql`${heartbeatRunEvents.eventType} ~ '^(harness|session|provider|turn|item|tool)\\.'`)).limit(1);
+  const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, companyId), inArray(nativeRunResults.runId, ids))).limit(1);
+  const [journal] = await db.select({ id: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints).where(and(
+    eq(nativeRunnerCheckpoints.companyId, companyId), inArray(nativeRunnerCheckpoints.runId, ids))).limit(1);
+  if (event || result || journal) return;
+  return { writerId: writer.id, digest: nativeSha256({ binding, receipt, session, pointer: pointer.id, saved,
+    attempts: failures.map(row => [row.id, row.errorCode, row.checkpoint]) }) };
+}

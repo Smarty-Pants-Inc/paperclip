@@ -29,6 +29,7 @@ import { deliverReconciledExecutions } from "../execution-recovery-resolution.js
 import { ensureFreshContinuation, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { heartbeatService } from "../heartbeat.js";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { createSystemRecovery } from "../system-recovery-state.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { issueService } from "../issues.js";
@@ -465,7 +466,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
         : { status: "resolved", outcome: "blocked", resolvedAt: new Date(), ownerType: "system",
           cause: "native_continuation_requires_reconciliation", evidence: { runId, originalFailureCode: "native_session_interrupted",
             automaticRecovery: { runId, policy: "preserve_without_replay_v1", replay: "blocked", actionOutcome: "unknown" },
-            systemRecovery: { state: "complete" }, workspaceRecovery: { status: "recovered" } } })
+            systemRecovery: { ...createSystemRecovery(runId), state: "complete", phase: "reconcile_effects" }, workspaceRecovery: { status: "recovered" } } })
         .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
           sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`)).returning();
       expect(holds).toHaveLength(1);

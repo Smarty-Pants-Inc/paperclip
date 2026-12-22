@@ -41,7 +41,7 @@ type TaskSession = typeof agentTaskSessions.$inferSelect | null;
 type SessionCodec = ReturnType<typeof getAdapterSessionCodec>;
 
 export interface HeartbeatSessionPreparationInput {
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt"> & Partial<Pick<typeof heartbeatRuns.$inferSelect, "runnerProfileJson">>;
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
@@ -158,10 +158,21 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const canRefresh = typeof capability === "function" ? capability(runtimeConfig) : capability === true;
     return !canRefresh;
   })();
+  // Fork: never clear the persisted reset. Only this exact receipt can
+  // disregard its own default in a local freshness comparison.
+  let resetContext = context;
+  const retry = parseObjectValue(run.runnerProfileJson?.personRetryCheckpoint);
+  if (retry.digest && retry.writerId === taskSession?.lastRunId && context.forceFreshSession === true &&
+    typeof context.previousRunId === "string" && issueRef && !explicitResume && !acceptedPlanWakeRoutingDecision && input.config.responsibleUserId) {
+    const { personRetryCheckpoint } = await import("../native-runtime/person-retry-checkpoint.fork.js");
+    const current = await personRetryCheckpoint(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
+      sourceId: context.previousRunId, actor: input.config.responsibleUserId, runId: run.id });
+    if (current?.digest === retry.digest) resetContext = { ...context, forceFreshSession: false };
+  }
   const earlyResetTaskSession =
     context.workspaceSelectionChanged === true ||
     willForceFreshForToolRefresh ||
-    shouldResetTaskSessionForWake(context);
+    shouldResetTaskSessionForWake(resetContext);
   const runContentDeletedPromise =
     !earlyResetTaskSession && taskSession?.lastRunId
       ? runContentDeleted(db, agent.companyId, taskSession.lastRunId)
@@ -411,7 +422,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (willForceFreshForToolRefresh) {
     context.forceFreshSession = true;
   }
-  const wakeSessionResetReason = describeSessionResetReason(context);
+  const wakeSessionResetReason = describeSessionResetReason(resetContext);
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
     && canSwitchPiSessionModel(runtimeConfig, issueAssigneeOverrides);
@@ -444,7 +455,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const keptByPriorConnectionComposition = keptByExactPriorConnectionComposition
     || (omissions.length > 0 && keptCandidate !== null && instructionsDigest(keptCandidate) !== instructionsDigest(sessionConfigMetadataInput));
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
-  const resetForWake = shouldResetTaskSessionForWake(context);
+  const resetForWake = shouldResetTaskSessionForWake(resetContext);
   let resetTaskSession = workspaceSelectionChanged || resetForWake || sessionConfigFreshness.reset;
   const sessionResetReasons = [...sessionConfigFreshness.reasons];
   if (workspaceSelectionChanged) sessionResetReasons.push(WORKSPACE_SELECTION_RESET_REASON);
