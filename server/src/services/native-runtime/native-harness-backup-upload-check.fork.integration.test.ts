@@ -34,6 +34,8 @@ class ObjectStore {
   /** What the store answers to a HEAD, when it is not the truth. */
   head: ((headers: Record<string, string | number>) => Record<string, string | number> | null) | null = null;
   versioned = true;
+  /** A store that does not know the SHA-256 header. */
+  refusesDigest = false;
   private readonly sha256 = new Map<string, string>();
   private readonly versions = new Map<string, string>();
   private readonly parts: Buffer[] = [];
@@ -47,6 +49,11 @@ class ObjectStore {
       this.requests.push([request.method, ...(request.method === "PUT" && sha256 ? ["sha256"] : []),
         ...(request.method === "HEAD" ? [asked === this.versions.get(key) ? "version" : "latest"] : [])].join(" "));
       if (request.method === "PUT") {
+        if (sha256 && this.refusesDigest) {
+          response.writeHead(501, { "Content-Type": "application/xml" })
+            .end("<Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented.</Message></Error>");
+          return;
+        }
         const sent = Buffer.concat(chunks), body = this.damage ? this.damage(sent) : sent;
         if (digestOf("md5", body) !== request.headers["content-md5"] || sha256 && digestOf("sha256", body) !== sha256) {
           response.writeHead(400, { "Content-Type": "application/xml" })
@@ -212,6 +219,44 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
     store.head = null; store.versioned = false;
     await f.save(storage, randomBytes(1000));
     expect(sent()).toEqual(["PUT sha256", "GET"]);
+    expect(await f.trusted()).toEqual(["pi_rpc"]);
+  });
+
+  it("does not let a save that began before the switch-off rely on the store after it", async () => {
+    const f = await fixture(["pi_rpc"]), g = await fixture(["pi_rpc"]), { store, storage, sent } = await objectStore(), other = await objectStore();
+    const kept = randomBytes(200_000);
+    // Spend the first or sampled download, so that the next save would be settled on the store's word.
+    do await f.save(storage, kept); while (sent().includes("GET"));
+    const mismatchElsewhere = async () => {
+      other.store.head = () => null; other.store.damageStored = flipped;
+      await expect(g.save(other.storage, randomBytes(1000))).rejects.toThrow("native_harness_storage_hash_mismatch");
+      expect(await g.trusted()).toEqual([]);
+    };
+    const saveAcross = (bytes: Buffer) => f.save({ ...storage, async headObject(...input) {
+      const head = await storage.headObject(...input);
+      await mismatchElsewhere();
+      return head;
+    } }, bytes);
+    store.damageStored = flipped;
+    await expect(saveAcross(randomBytes(200_000))).rejects.toThrow("native_harness_storage_hash_mismatch");
+    expect(sent()).toEqual(DOWNLOADED);
+    expect(await f.statuses()).toEqual(["current", "pending"]);
+    expect((await f.restored(storage)).equals(kept)).toBe(true); sent();
+    // A good backup in the same position is downloaded once and becomes current.
+    store.damageStored = null;
+    await f.trust(["pi_rpc"]);
+    const next = randomBytes(200_000);
+    await saveAcross(next);
+    expect(sent()).toEqual(DOWNLOADED);
+    expect((await f.restored(storage)).equals(next)).toBe(true);
+  });
+
+  it("uploads again without the digest to a store that does not know it, and downloads", async () => {
+    const f = await fixture(["pi_rpc"]), { store, storage, sent } = await objectStore(), bytes = randomBytes(1000);
+    store.refusesDigest = true;
+    await f.save(storage, bytes);
+    expect(sent().filter(request => request !== "DELETE")).toEqual(["PUT sha256", "PUT", "HEAD version", "GET"]);
+    expect((await f.restored(storage)).equals(bytes)).toBe(true);
     expect(await f.trusted()).toEqual(["pi_rpc"]);
   });
 

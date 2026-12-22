@@ -18,7 +18,8 @@ import { getStorageService } from "../../storage/index.js";
 import { storageOutageWaitFor, waitOutStorageOutages } from "../../storage/storage-unavailable.js";
 import { observeStorageProgress } from "../../storage/request-stats.js";
 import { encryptFileOffThread } from "../../storage/file-crypto-pool.js";
-import { checkStoredHarnessBackup, storeCheckEnabled } from "./native-harness-backup-store-check.js";
+import { assertStoreCheckHeld, checkStoredHarnessBackup, downloadStoredHarnessBackup, storeCheckEnabled, StoreCheckWithdrawn,
+  storeRefusesDigest } from "./native-harness-backup-store-check.js";
 import { readNativeHarnessBackupStamp, verifyNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { captureNativeHarnessArchive, restoreNativeHarnessArchive, MAX_NATIVE_HARNESS_OBJECT_BYTES } from "./native-harness-backup-archive.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -241,15 +242,19 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
         runId: input.owner.runId, backupId: binding.id, receipt: providerArtifacts });
     });
     const storeCheck = !input.readBack && await storeCheckEnabled(input.db, providerKind);
-    const stored = await input.storage.putFile({ companyId: ref.companyId, namespace: "native-harness-backups", objectKey: ref.objectKey,
+    const upload = (storeSha256: boolean) => input.storage.putFile({ companyId: ref.companyId, namespace: "native-harness-backups", objectKey: ref.objectKey,
       originalFilename: null, contentType: "application/octet-stream", body: createReadStream(encrypted),
       // The file source lets a request-rate limit (503 SlowDown) or a dropped
       // connection resend the upload; a stream body can be sent only once.
-      byteSize: ref.byteSize, sha256: ref.sha256, storeSha256: storeCheck, sourceFile: encrypted, signal: input.signal });
-    const download = () => receive(input.storage, ref, undefined, input.signal);
-    if (storeCheck) await checkStoredHarnessBackup({ db: input.db, storage: input.storage, ref, stored, signal: input.signal, download });
-    else await download();
-    await input.db.transaction(async tx => {
+      byteSize: ref.byteSize, sha256: ref.sha256, storeSha256, sourceFile: encrypted, signal: input.signal });
+    const stored = await upload(storeCheck).catch(error => {
+      if (storeCheck && storeRefusesDigest(error)) return upload(false);
+      throw error;
+    });
+    const backup = { db: input.db, ref, download: () => receive(input.storage, ref, undefined, input.signal) };
+    const settledByStore = storeCheck && await checkStoredHarnessBackup({ ...backup, storage: input.storage, stored, signal: input.signal });
+    if (!storeCheck) await backup.download();
+    const publish = (onStoreCheck: boolean) => input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_harness_backups_advisory", operation: "backup_publication",
@@ -264,6 +269,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
           eq(nativeHarnessBackups.status, "current"), sql`${nativeHarnessBackups.runId} <> ${input.owner.runId}::uuid`,
           sql`${heartbeatRuns.createdAt} >= (select created_at from heartbeat_runs where id = ${input.owner.runId}::uuid)`)).limit(1);
       if (successor) fail("owner_superseded");
+      if (onStoreCheck) await assertStoreCheckHeld(tx, providerKind);
       await fence(tx, input.owner, inactiveSource, input.signal);
       if ("kind" in input.owner && input.owner.kind === "settled_controller_archive" && input.owner.filesystemIndependence) {
         const [existing] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(scope(ref),
@@ -292,6 +298,12 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
             backupId: ref.id, sourceCapabilityFingerprint: input.owner.filesystemIndependence.source.fingerprint } }, publications);
       }
     });
+    try { await publish(settledByStore); }
+    catch (error) {
+      if (!(error instanceof StoreCheckWithdrawn)) throw error;
+      await downloadStoredHarnessBackup(backup, "check_switched_off");
+      await publish(false);
+    }
     for (const publication of publications) publishActivity(publication);
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
 }
