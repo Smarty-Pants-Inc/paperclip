@@ -198,6 +198,7 @@ import {
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
+import { nativeRunOnlyWaitedForPredecessor, waitedRunActedForWriter } from "../native-local-process-stop.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -342,7 +343,10 @@ function resolvedHoldHintsQuery(db: Db, scope: HoldReadScope & { issueId?: strin
       scope.agentId ? eq(agentWakeupRequests.agentId, scope.agentId) : undefined,
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId),
       sql`${agentWakeupRequests.requestedByActorType} = 'user'`,
-      sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery'`,
+      // Fork: a hold that turned out to hold nothing also releases a message that waited for the stopped run's proof or its box.
+      // No other pass would: those look at messages behind a hold that still stands.
+      sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'execution_recovery' or (${issueRecoveryActions.outcome} = 'false_positive'
+        and ${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('previous_execution_unverified', 'execution_settling', 'remote_cleanup')))`,
       sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
       cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined))
     .orderBy(...wakeDispatchOrder).limit(50);
@@ -7245,7 +7249,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const startupStopper = opts.requestedByActorType === "user" && opts.requestedByActorId
               && explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
               ? { userId: opts.requestedByActorId, commentId: explicitContinuation.commentId } : null;
-            if (!taskRetryKeepsSession && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+            if (!taskRetryKeepsSession
+              // Fork: nor after a run that only waited until its last turn was saved. The next run tries that save again.
+              // Only for the person that run acted for: it can hold what was read with that person's access.
+              && !(await waitedRunActedForWriter(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId,
+                personId: opts.requestedByActorId, byPerson: opts.requestedByActorType === "user", commentId: explicitContinuation.commentId ?? null })
+                && await nativeRunOnlyWaitedForPredecessor(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId }))
+              && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
               && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
                 { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper })))
