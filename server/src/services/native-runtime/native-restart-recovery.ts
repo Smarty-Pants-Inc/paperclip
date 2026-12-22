@@ -34,6 +34,7 @@ import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, lt, lte, ne, not
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { wakeWorkspaceWaitersAfterCommit } from "../workspace-busy-wake-after-run-end.js";
+import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import {
   agents,
   environmentLeases,
@@ -184,13 +185,26 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
  * The warm owner's own record that it closed the run's warm session (its idle or hand-over close succeeded and
  * saved the session). Written by that controller on the run's coordinator row, beside the controller identity the
  * live-owner wait checks; `updatedAt` is left as it is, since the owner proof reads it.
+ * Fork: `closedBy` names the run that held the session when it closed, if that is not the run the record stands on, and the claim
+ * it held it under. A later claim of that run may open the session again, so nothing is written once there is one.
  */
-export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date }) {
-  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString() };
+export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string;
+  controllerGeneration?: number;
+  closedBy?: { runId: string; at: Date; controllerGeneration?: number } }) {
+  const { closedBy } = input;
+  const holder = closedBy && closedBy.runId !== input.runId ? closedBy : null;
+  const generation = holder ? undefined : closedBy?.controllerGeneration ?? input.controllerGeneration;
+  const closed = { controllerBootId: input.controllerBootId, at: (closedBy?.at ?? new Date()).toISOString(),
+    ...(holder ? { heldByRunId: holder.runId, heldByGeneration: holder.controllerGeneration } : {}) };
+  const held = alias(nativeRunFinalizations, "closed_session_owner");
   await db.update(nativeRunFinalizations)
     .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
-      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
+      generation === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, generation),
+      holder?.controllerGeneration === undefined ? undefined : exists(db.select({ runId: held.runId }).from(held).where(and(
+        eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
+        eq(held.controllerGeneration, holder.controllerGeneration))))));
 }
 
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */
@@ -227,6 +241,53 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   }, { ...currentProcessProbe(), readOnly: true });
   if (proof.verdict !== "alive") return null;
   return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
+}
+
+/**
+ * Fork: the live owner that a run waits for, and asks to hand the conversation over. That is the named run's controller. But
+ * its record of a close speaks for one session, the one a single run held, and not for the conversation: a later run may have
+ * opened the next session on another controller and ended without success, so nobody names it. Then that later run is the
+ * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
+ * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
+ * the run has ended, only an event its Runner sent proves one. What this process holds itself it knows without asking. The run
+ * that held the closed session is looked at again as well, once it was claimed anew after that close.
+ */
+export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
+  owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
+  finishedAt: Date | null; idleTimeoutMs: number | null; waitingRunId: string; now?: Date;
+}): Promise<{ retryAt: Date; runId: string; controllerBootId: string | null } | null> {
+  const { owner, now } = input;
+  const retryAt = await liveWarmSessionOwnerRetryAt(input);
+  if (retryAt) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
+  if (!warmSessionOwnerClosed(owner)) return null;
+  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
+  // No session outlives its run by more than its idle time and the margin for its close.
+  const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
+  const holder = alias(heartbeatRuns, "closed_session_run");
+  const later = await db.select({ owner: nativeRunFinalizations, finishedAt: heartbeatRuns.finishedAt,
+    profile: sql<unknown>`jsonb_build_object('nativeExecutionInput', jsonb_build_object('session', jsonb_build_object('lifecyclePolicy',
+      ${heartbeatRuns.runnerProfileJson}#>'{nativeExecutionInput,session,lifecyclePolicy}')))` })
+    .from(holder)
+    // The runs of a conversation follow each other, so the order of their starts is the order of their sessions.
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, holder.companyId), eq(heartbeatRuns.agentId, holder.agentId),
+      eq(heartbeatRuns.nativeIssueId, holder.nativeIssueId), eq(heartbeatRuns.nativeSessionId, holder.nativeSessionId),
+      ne(heartbeatRuns.id, input.waitingRunId),
+      sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= coalesce(${holder.startedAt}, ${holder.createdAt})`))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), isNotNull(nativeRunFinalizations.controllerBootId)))
+    .where(and(eq(holder.companyId, owner.companyId), eq(holder.id, typeof heldByRunId === "string" ? heldByRunId : owner.runId),
+      or(ne(heartbeatRuns.id, holder.id), typeof heldByGeneration === "number" ? ne(nativeRunFinalizations.controllerGeneration, heldByGeneration) : undefined),
+      sql`coalesce(${heartbeatRuns.finishedAt}, ${nativeRunFinalizations.updatedAt}) > ${openSince}::timestamptz`,
+      sql`${nativeRunFinalizations.failureDetail} #>> '{warmSessionClosed,controllerBootId}' is distinct from ${nativeRunFinalizations.controllerBootId}::text`,
+      exists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
+        eq(heartbeatRunEvents.runId, heartbeatRuns.id), or(isNotNull(heartbeatRunEvents.sourceEventId),
+          and(isNull(heartbeatRuns.finishedAt), inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES]))))))))
+    .orderBy(desc(sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})`));
+  for (const run of later) {
+    const policy = persistedWarmLifecyclePolicy(run.profile);
+    const at = policy && await liveWarmSessionOwnerRetryAt({ owner: run.owner, finishedAt: run.finishedAt, idleTimeoutMs: policy.idleTimeoutMs, now });
+    if (at) return { retryAt: at, runId: run.owner.runId, controllerBootId: run.owner.controllerBootId };
+  }
+  return null;
 }
 
 /**
@@ -304,12 +365,13 @@ export async function predecessorWarmOwner(
   }
   const priorWarm = persistedWarmLifecyclePolicy(prior.run.runnerProfileJson);
   if (!priorWarm) return null;
-  return named(await liveWarmSessionOwnerRetryAt({
-    owner: prior.owner,
+  return liveWarmConversationOwner(tx, {
+    owner: { ...prior.owner, runId: prior.run.id, companyId: run.companyId },
     finishedAt: prior.run.finishedAt,
     idleTimeoutMs: priorWarm.idleTimeoutMs,
+    waitingRunId: run.id,
     now,
-  }));
+  });
 }
 
 export function nextNativeProviderAttempt(
@@ -2773,6 +2835,20 @@ export async function claimNativeRestartRecoveries(input: {
       const generation = row.coordinator.controllerGeneration + 1;
       const leaseOwner = `${controller.bootId}:${generation}:${randomUUID()}`;
       const retiredRunner = claimKind === "reattach_remote_runner" ? runnerRetirement : null;
+      // Fork: an earlier server may have archived the inherited Pi conversation
+      // before its replacement Runner failed to sign in. Explain an already
+      // admitted bootstrap; this read grants no recovery or replacement right.
+      const [archived] = claimKind === "bootstrap_incomplete" && failedRemoteRetry && reboundSessionOnly
+        && row.run.driverKind === "pi_rpc" && checkpointRecord.driverKind === "pi_rpc"
+        && settledFailure?.originalFailureCode === "runner_ingress_startup_failed"
+        && settledFailure.providerEventsExist === false && remoteBootstrapProof === "bootstrap_incomplete"
+        ? await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.companyId, row.run.companyId), eq(heartbeatRunEvents.agentId, row.run.agentId),
+          eq(heartbeatRunEvents.runId, row.run.id), eq(heartbeatRunEvents.eventType, "run.performance.span"),
+          sql`${heartbeatRunEvents.payload} @> '{"schema":"paperclip.run-performance-span.v1","span":"provider.session.archive_before_replacement","outcome":"ok"}'::jsonb`,
+        )).limit(1) : [];
+      const conversationResetReason = archived
+        ? "The previous run attempt archived the saved conversation before the Runner could sign in." : undefined;
       const event = historyEntry({
         now,
         restartKind: input.restartKind,
@@ -2827,6 +2903,7 @@ export async function claimNativeRestartRecoveries(input: {
             : {}),
           recoveryHistory: appendBoundedRecoveryHistory({
             ...event, progressWatermarkSeq, progressAttempt, noProgressRestarts: restartCredit.noProgressRestarts,
+            ...(conversationResetReason ? { conversationResetReason } : {}),
             interruptionStartedAt,
             ...(retiredRunner ? { retiredRunnerCommandId: retiredRunner.commandId } : {}),
             ...(attemptKeptForProgress ? { attemptKeptForProgress } : {}),
@@ -2886,6 +2963,13 @@ export async function claimNativeRestartRecoveries(input: {
           errorCode: null,
           nativePhase: "observed",
           nativePhaseUpdatedAt: now,
+          // Fork: preserve an existing reason. Only session.started publishes the notice.
+          ...(conversationResetReason && !profile.sessionContinuity ? {
+            runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionContinuity}', ${JSON.stringify({
+              freshWithPriorConversation: true, reason: conversationResetReason, previousNativeSessionId: row.run.nativeSessionId,
+              previousProviderSessionId: checkpointRecord.providerSessionId,
+            })}::jsonb)`,
+          } : {}),
           ...(claimKind === "reattach_existing_runner" ||
           claimKind === "reattach_remote_runner"
             ? {}

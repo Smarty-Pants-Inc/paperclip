@@ -542,8 +542,11 @@ export async function claimNativeSessionResumptions(input: {
         recoveryHistory: appendBoundedRecoveryHistory(recheckStall
           ? { ...resumeClaim, blockerStallWakeId: run.wakeupRequestId } : resumeClaim),
         failureCode: null,
-        failureDetail: retainedRunnerIngressSignIn
-          ? { runnerIngressSignIn: retainedRunnerIngressSignIn } : null,
+        // Fork: the next try reads and extends the record that no try before it launched a Runner.
+        failureDetail: retainedRunnerIngressSignIn || record(row.coordinator.failureDetail).noRunnerLaunched
+          ? { ...(retainedRunnerIngressSignIn ? { runnerIngressSignIn: retainedRunnerIngressSignIn } : {}),
+            ...(record(row.coordinator.failureDetail).noRunnerLaunched
+              ? { noRunnerLaunched: record(row.coordinator.failureDetail).noRunnerLaunched } : {}) } : null,
         nextAttemptAt: null,
         updatedAt: now,
       }).where(and(

@@ -6,6 +6,7 @@ import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { hasNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
+import { ownAttachmentNeverSent, runLaunchedNoRunner } from "./no-runner-launched.fork.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
@@ -179,7 +180,11 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
     const binding = { companyId: run.companyId, issueId: issue.id, runId: run.id };
     const ownCheckpoint = await hasNativeRunnerCheckpoint(tx, binding);
     if ((ownCheckpoint || await hasNativeExecutionStartEvidence(tx, run))
-      && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding))) return "not_applicable";
+      && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding))
+      // Fork: or its transport failed before it launched one. Its own journal, if there is one, was never sent.
+      && !(run.runnerInstanceId && await runLaunchedNoRunner(tx, { companyId: run.companyId, runId: run.id })
+        && (!ownCheckpoint || await ownAttachmentNeverSent(tx, binding,
+          { normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId })))) return "not_applicable";
 
     const predecessor = await settledPredecessorWithRunnerIdentity(tx, run);
     if (!predecessor) return "not_applicable";
