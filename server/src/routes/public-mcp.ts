@@ -42,7 +42,11 @@ function authRateLimit(): RequestHandler {
   };
 }
 
-export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnType<typeof createPublicMcpExecutor>, events?: PublicMcpEvents, extension?: PublicMcpToolExtension) {
+// Fork: the operator operations are optional here, so a bare executor function is still accepted.
+type PublicMcpExecute = ((...args: Parameters<ReturnType<typeof createPublicMcpExecutor>>) => ReturnType<ReturnType<typeof createPublicMcpExecutor>>)
+  & Partial<Pick<ReturnType<typeof createPublicMcpExecutor>, "operatorCapabilities">>;
+
+export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: PublicMcpExecute, events?: PublicMcpEvents, extension?: PublicMcpToolExtension) {
   const router = Router();
   const endpoint = new URL(oauth.config.resource).pathname;
   const agentConnection = endpoint === DOT_RUNNER_MCP_PATH;
@@ -119,7 +123,8 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     }
     if (req.method !== "POST") { res.setHeader("Allow", "POST"); res.status(405).end(); return; }
     const listTools = async () => ({
-      tools: [...(agentConnection ? [] : publicMcpCapabilities).map((c) => ({
+      // Fork: plus the operator operations, while the instance is operator-managed.
+      tools: [...(agentConnection ? [] : [...publicMcpCapabilities, ...await execute.operatorCapabilities?.() ?? []]).map((c) => ({
         name: c.name, description: c.description, inputSchema: z.toJSONSchema(c.schema) as { type: "object"; properties: Record<string, unknown> },
         annotations: { readOnlyHint: !c.write && !c.configure, destructiveHint: !!c.destructive, idempotentHint: true, openWorldHint: !!c.write || !!c.configure },
       })), ...await extension?.listTools(principal!) ?? []],

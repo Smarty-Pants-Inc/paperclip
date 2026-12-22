@@ -38,4 +38,6 @@ export const stable = (v: unknown): string => JSON.stringify(v, (_k, value) => {
 export type Capability = {
   name: string; description: string; schema: z.ZodObject; write?: boolean; configure?: boolean; destructive?: boolean; ephemeral?: boolean;
   run: (p: McpPrincipal, args: Record<string, unknown>, api: ApiDispatch, origin: string, transfers?: PublicMcpTransfers) => Promise<Record<string, unknown>>;
+  // Fork: what a write's receipt stores and a retry returns, when that must be less than the first result (a one-time token).
+  receipt?: (result: Record<string, unknown>) => Record<string, unknown>;
 };
