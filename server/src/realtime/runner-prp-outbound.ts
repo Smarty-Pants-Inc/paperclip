@@ -29,9 +29,10 @@ const STARTUP_FIRST_DIAL_MS = 300, STARTUP_REDIAL_MS = 250, STARTUP_FAST_REDIALS
 const RATE_LIMITED_REDIAL_MS = [2_000, 4_000, 8_000] as const;
 const REFUSED_REDIAL_MS = [100, 150, 250, 500, 1_000, 2_000, 4_000, 8_000] as const;
 // The last dial of a wait starts no later than this before the deadline, so its 15 s handshake and the sign-in still fit.
-// A refusal of that dial ends the wait. When a Retry-After asks for longer than the wait has, that one dial comes early on
-// purpose: without it a live run's conversation would be lost for certain. (A shorter wait keeps a quarter of itself.)
-const FINAL_REDIAL_RESERVE_MS = 20_000;
+// A refusal of that dial ends the wait. (A shorter wait keeps a quarter of itself.) A Retry-After that ends later than
+// that is still obeyed while 5 s are left to sign in. Only one that outlasts the wait gets the last dial early, on
+// purpose: without it a live run's conversation would be lost for certain.
+const FINAL_REDIAL_RESERVE_MS = 20_000, RETRY_AFTER_RESERVE_MS = 5_000;
 // A runner can legitimately stay silent for many minutes while its provider
 // waits on a long foreground tool call. Protocol pings distinguish that quiet
 // but live runner from a half-open connection (for example a preview proxy that
@@ -449,7 +450,8 @@ export function connectRunnerPrpIngress(input: {
     failureCode?: RunnerIngressFailureCode,
   ) => void;
   /** Fork: the provider's edge turned a dial away and the next one waits. Carries no address and no provider text. */
-  onDialRefused?: (refusal: { httpStatus: number | null; refusals: number; redialInMs: number }) => void;
+  /** Fork: `redialInMs` is null for the refusal that ends the wait. */
+  onDialRefused?: (refusal: { httpStatus: number | null; refusals: number; redialInMs: number | null }) => void;
 }): RunnerPrpOutboundHandle {
   const abort = new AbortController();
   const ownedWires = new Set<WsJsonWireConnection>();
@@ -642,6 +644,7 @@ export function connectRunnerPrpIngress(input: {
         const refusal = edgeRefusal(endpoint, error, statusCode);
         const lastDialAt = recoveryDeadline - Math.min(FINAL_REDIAL_RESERVE_MS, waitMs / 4);
         if (Date.now() >= recoveryDeadline || (refusal !== null && dialledAt >= lastDialAt)) {
+          if (refusal !== null) input.onDialRefused?.({ httpStatus: statusCode, refusals: refusals + 1, redialInMs: null });
           // A lapsed lease is the root cause even when a later reconnect
           // fails authentication; keep that failure as the cause.
           const signInProgress = currentSignInProgress(
@@ -684,7 +687,9 @@ export function connectRunnerPrpIngress(input: {
             ? asked * (1 + random() * 0.25)
             : steps[Math.min(refusals, steps.length - 1)]! * (0.75 + random() * 0.5);
           refusals += 1;
-          const redialInMs = Math.max(1, Math.round(Math.min(wait, lastDialAt - Date.now())));
+          const now = Date.now(), latestAskedAt = recoveryDeadline - Math.min(RETRY_AFTER_RESERVE_MS, waitMs / 16);
+          const latestAt = asked !== null && asked > 0 && now + asked <= latestAskedAt ? Math.max(lastDialAt, latestAskedAt) : lastDialAt;
+          const redialInMs = Math.max(1, Math.round(Math.min(wait, latestAt - now)));
           input.onDialRefused?.({ httpStatus: statusCode, refusals, redialInMs });
           await delay(redialInMs, abort.signal);
           continue;

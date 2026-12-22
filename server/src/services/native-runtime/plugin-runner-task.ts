@@ -552,7 +552,7 @@ export function createPluginRunnerTaskOwner(input: {
             authority,
             endpoint: ingress,
             runnerJustLaunched: !input.adoptIdentity, // Fork
-            onDialRefused: input.onDialRefused,
+            onDialRefused: refusal => input.onDialRefused?.(refusal), // the current run's, after a warm rebind
             onStateChange: state => {
               if (state === "authenticated") {
                 authenticatedOnce = true;

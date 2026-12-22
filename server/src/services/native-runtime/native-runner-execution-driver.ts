@@ -432,7 +432,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                     onDialRefused: ({ httpStatus, refusals, redialInMs }) => {
                       void effectiveOnLog?.(
                         "stderr",
-                        `[paperclip-runner] transport mode=${ingressTransport.mode} dial_refused http_status=${httpStatus ?? "none"} refusals=${refusals} redial_in_ms=${redialInMs}\n`,
+                        `[paperclip-runner] transport mode=${ingressTransport.mode} dial_refused http_status=${httpStatus ?? "none"} refusals=${refusals} redial_in_ms=${redialInMs ?? "none"}\n`,
                       );
                     },
                   });
