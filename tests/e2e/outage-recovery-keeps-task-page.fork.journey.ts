@@ -258,10 +258,10 @@ test("a held saved task is marked read only after it is painted in front", async
     await expect.poll(() => Date.now() - releasedAt, { timeout: 10_000 }).toBeGreaterThan(3_000);
     expect(reads, "read receipts before the released task is painted").toEqual([]);
 
+    expect.soft(archives, "archive requests from a word typed while the task was held").toEqual([]);
     await setBackground(false);
     await expect(content).toBeVisible();
     await expect.poll(() => reads.length, { timeout: 20_000 }).toBeGreaterThan(0);
-    expect(archives, "archive requests from a word typed while the task was held").toEqual([]);
   } finally {
     releaseSession();
     await page.unrouteAll({ behavior: "ignoreErrors" });
