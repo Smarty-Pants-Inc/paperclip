@@ -565,6 +565,24 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${comment.id}`)), { timeout: 30_000 }).toEqual([{ status: "succeeded" }]);
   }, 120_000);
 
+  it.each(["empty pending", "missed hold", "missed turn"])("continues a quiet cap when the source mark is only a returned-input receipt: %s", async kind => {
+    const w = await world(), t = await w.task();
+    const { run, retries } = await w.cappedRun(t);
+    const requestedAt = new Date().toISOString(), mark = { requestedAt, userId, returned: [randomUUID()] };
+    const receipt = kind === "empty pending" ? { personStop: { ...mark, pending: [] } }
+      : kind === "missed hold" ? { personStop: mark, personStopHeld: { pressedAt: requestedAt, userId },
+        personStopPresses: [{ pressId: randomUUID(), userId, pressedAt: requestedAt, target: "no_op", attemptId: null }] }
+      : { personStop: { ...mark, interrupt: { attemptId: randomUUID(), turnId: `turn-${run.runId}`, state: "no_turn" } } };
+    await w.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(receipt)}::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, w.companyId), eq(heartbeatRuns.id, run.runId)));
+    const cap = retries[0]!;
+    expect(await w.promote(cap)).toMatchObject({ outcome: "promoted" });
+    expect(await createPostgresRunDispatchAdapter(w.db).cancelStaleQueuedRun({ companyId: w.companyId,
+      runId: cap.id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "not_stale" });
+    const next = await w.start(t, cap.id);
+    expect((await w.comment(next, w.targets[0]!.id)).status).toBe(201);
+  }, 120_000);
+
   it.each(["source", "older run", "system"])("after queueing the cap continuation, check the Stop on: %s", async scenario => {
     const w = await world(), t = await w.task();
     const { db, companyId } = w;
