@@ -4,6 +4,7 @@ import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { flushSync } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
@@ -18,8 +19,9 @@ import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { useTaskRowBudget } from "@/hooks/useTaskRowBudget";
 import { useAttentionCloseActions, useAttentionEveryoneAccess, useClaimAttentionItem, useCoordinatorAttentionCounts, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
-import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
+import { Link, useLocation, useNavigate, useNavigationType, useSearchParams } from "@/lib/router";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
@@ -52,6 +54,7 @@ import { CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 import { CoordinatorReviewPanel, needsYouArtifact, needsYouArtifactLabel, needsYouMentionedArtifact, type NeedsYouArtifact } from "./CoordinatorReviewPanel";
 import { BlockedTaskCardBody, RecoveryCardBody, ReviewTaskCardBody } from "./NeedsYouCardBodies";
 import { NEEDS_YOU_SECTIONS, NeedsYouAnchor, NeedsYouPanelRow, isPlainPrimaryClick, needsYouSection, type NeedsYouSection } from "./NeedsYouCardKit";
+import { attentionOccurrence, useEndedProblems } from "./useEndedProblems";
 import { NeedsYouAudience, NeedsYouReceiptCard, NeedsYouRequester, NeedsYouTaskLink, NeedsYouTypeLabel, needsYouTaskRef } from "./NeedsYouCardParts";
 import { CoordinatorNeedsYouSidePanel, needsYouReviewTab, needsYouReviewTabId, needsYouTabArtifact, type NeedsYouReviewPayload } from "./CoordinatorNeedsYouSidePanel";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -84,6 +87,8 @@ function documentKeyLabel(key: string) {
 
 const EMPTY_AGENTS: ReadonlyArray<{ id: string; name: string }> = [];
 const RECENT_HISTORY_LIMIT = 30;
+/** Cards in the first frame, and in each step as the end of the list comes near. Each card is a whole form. */
+const CARD_BATCH = 6;
 const RECENT_HISTORY_STALE_TIME_MS = 60_000;
 
 function buildOptimisticReceipt(
@@ -123,6 +128,8 @@ const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   archived: "Nothing archived. Cards you archive or snooze for yourself show here.",
   all: "No open cards for anyone.",
 };
+
+const SHOWN_WHEN_ENDED = { visibility: "visible" } as const;
 
 export function CoordinatorNeedsYou() {
   const { selectedCompanyId } = useCompany();
@@ -195,7 +202,7 @@ export function CoordinatorNeedsYou() {
   const [now, setNow] = useState(Date.now);
   const [settling, setSettling] = useState<AttentionItem[]>([]);
   const [optimisticReceipts, setOptimisticReceipts] = useState<Map<string, DecisionHistoryItem>>(() => new Map());
-  const [savedIds, setSavedIds] = useState<Map<string, { version: number; fingerprint: string; closed: boolean; pending: boolean }>>(() => new Map());
+  const [savedIds, setSavedIds] = useState<Map<string, { version: number; occurrence: string; closed: boolean; pending: boolean }>>(() => new Map());
   const [restoredItems, setRestoredItems] = useState<Map<string, { item: AttentionItem; version: number; pending: boolean }>>(() => new Map());
   // The Stale (N) group starts collapsed in each view; the Archived view's
   // Snoozed group starts open (PAP-749 plan §3).
@@ -270,30 +277,39 @@ export function CoordinatorNeedsYou() {
   const directory = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId));
   const userLabelMap = useMemo(() => buildCompanyUserLabelMap(directory.data?.users), [directory.data?.users]);
   const userProfileMap = useMemo(() => buildCompanyUserProfileMap(directory.data?.users), [directory.data?.users]);
+  // One card for each obligation (PAP-749 Rule 11): evidence folds into its
+  // lead before the page hides, splits or groups anything.
+  const obligations = useMemo(() => foldAttentionObligations(feed.data?.items ?? []), [feed.data]);
+  // Fork: a problem that ends by itself while the page is open keeps its card, greyed (useEndedProblems.ts).
+  const completeRead = useMemo(() => feed.data && !feed.isPlaceholderData && !feed.data.nextCursor && !archivedView && !waitingOpen
+    ? { folded: obligations, items: feed.data.items } : null, [feed.data, feed.isPlaceholderData, archivedView, waitingOpen, obligations]);
+  const { ended: endedProblems, markHandled } = useEndedProblems(viewScopeKey, completeRead);
   // A closed card leaves the list optimistically; if the server rejects it,
   // it rolls back into view. In the Archived view a new snooze time keeps the
   // card (it only changes group), and a restored card leaves it immediately;
   // elsewhere an Undo brings the card straight back even before refetch.
   const hideCard = useCallback((item: AttentionItem, closed = false, pending = false) => {
+    markHandled(item, true);
     const key = `${item.sourceKind}:${item.subject.id}`;
-    setSavedIds(current => new Map(current).set(key, { version: feed.dataUpdatedAt, fingerprint: item.changeFingerprint, closed, pending }));
+    setSavedIds(current => new Map(current).set(key, { version: feed.dataUpdatedAt, occurrence: attentionOccurrence(item), closed, pending }));
     setRestoredItems(current => {
       if (!current.has(key)) return current;
       const next = new Map(current);
       next.delete(key);
       return next;
     });
-  }, [feed.dataUpdatedAt]);
+  }, [feed.dataUpdatedAt, markHandled]);
   const settleHiddenCard = useCallback((item: AttentionItem, closed = false) => {
     const key = `${item.sourceKind}:${item.subject.id}`;
     setSavedIds(current => {
       if (!current.has(key)) return current;
-      return new Map(current).set(key, { version: feed.dataUpdatedAt, fingerprint: item.changeFingerprint, closed, pending: false });
+      return new Map(current).set(key, { version: feed.dataUpdatedAt, occurrence: attentionOccurrence(item), closed, pending: false });
     });
   }, [feed.dataUpdatedAt]);
   const showCard = useCallback((item: AttentionItem) => {
+    markHandled(item, false);
     setSavedIds(current => { const next = new Map(current); next.delete(`${item.sourceKind}:${item.subject.id}`); return next; });
-  }, []);
+  }, [markHandled]);
   const onCardCloseStart = useCallback((item: AttentionItem, mode: AttentionCloseMode) => {
     const key = `${item.sourceKind}:${item.subject.id}`;
     closeOriginGenRef.current.set(key, viewScopeGenRef.current);
@@ -415,9 +431,6 @@ export function CoordinatorNeedsYou() {
   const groupBy = toolbar.groupBy;
   const recentItems = useMemo(() => recentDecisionReceipts(recent.data?.items ?? [], now), [recent.data, now]);
   const settlingIds = useMemo(() => new Set(settling.map(item => `${item.sourceKind}:${item.subject.id}`)), [settling]);
-  // One card for each obligation (PAP-749 Rule 11): evidence folds into its
-  // lead before the page hides, splits or groups anything.
-  const obligations = useMemo(() => foldAttentionObligations(feed.data?.items ?? []), [feed.data]);
   const pendingItems = useMemo(() => {
     const receipts = new Set(recentItems.map((item) => item.id));
     const items = new Map(obligations.cards.map((item) => [`${item.sourceKind}:${item.subject.id}`, item]));
@@ -426,13 +439,14 @@ export function CoordinatorNeedsYou() {
         if (!items.has(key)) items.set(key, entry.item);
       }
     }
+    for (const [key, { item }] of endedProblems) if (!items.has(key)) items.set(key, item);
     for (const item of settling) if (!items.has(`${item.sourceKind}:${item.subject.id}`)) items.set(`${item.sourceKind}:${item.subject.id}`, item);
     return [...items].filter(([key, item]) => {
       const hidden = savedIds.get(key);
-      const locallyHidden = hidden && (hidden.pending || (hidden.closed ? hidden.fingerprint === item.changeFingerprint : hidden.version === feed.dataUpdatedAt));
+      const locallyHidden = hidden && (hidden.pending || (hidden.closed ? hidden.occurrence === attentionOccurrence(item) : hidden.version === feed.dataUpdatedAt));
       return settlingIds.has(key) || (!receipts.has(key) && !locallyHidden);
     }).map(([, item]) => item);
-  }, [obligations, archivedView, restoredItems, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
+  }, [obligations, archivedView, restoredItems, endedProblems, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
   const filtered = useMemo(() => pendingItems.filter((item) => {
     if (forUserId && coordinatorAudienceKey(item) !== `user:${forUserId}`) return false;
     return inboxCardMatchesFilters(obligations, item, { query, agentId: agentFilter, agentName: agentMap.get(agentFilter)?.name, projectId: projectFilter });
@@ -447,7 +461,7 @@ export function CoordinatorNeedsYou() {
     }
     return { ...splitStaleAttentionItems(filtered), snoozed: [] as AttentionItem[] };
   }, [archivedView, filtered]);
-  const groups = useMemo(() => {
+  const allGroups = useMemo(() => {
     const result = new Map<string, AttentionItem[]>();
     for (const item of currentItems.slice(0, renderLimit)) {
       const label = groupBy === "type" ? needsYouSection(item) : groupBy === "task" ? item.relatedIssue?.identifier ?? item.relatedIssue?.title ?? "Other decisions"
@@ -457,12 +471,32 @@ export function CoordinatorNeedsYou() {
     // By type, decisions come before problems (Paper "A · Compact cards").
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
   }, [currentItems, groupBy, renderLimit]);
+  // 40 cards keep a phone busy for seconds, so the page draws the first ones and adds more as the person scrolls.
+  // Going back draws as many of the first 40 as that visit had, so the page has its height when the reading position is restored.
+  // Cards added with "Show more decisions" are not restored: renderLimit starts at 40 again.
+  // The count is kept per history entry, as the position is: a later visit must not replace it.
+  const cardIds = useMemo(() => allGroups.flatMap(([, items]) => items.map(item => item.id)), [allGroups]);
+  const navigationType = useNavigationType();
+  const { limit: cardLimit, hasMore: moreCards, sentinel: cardsEnd, loadMore: drawMoreCards, loadAll: drawRestOfCards } = useTaskRowBudget(cardIds, `inbox:${viewScopeKey}:${groupBy}`,
+    // Without the observer nothing would add the later cards, so draw them all.
+    { initial: typeof IntersectionObserver === "undefined" ? Infinity : CARD_BATCH, batch: CARD_BATCH, ahead: "100%", rememberAs: `inbox:${location.key}`, restore: navigationType === "POP" });
+  // Cut in the order shown, so a later step never puts a card above one that is already on screen.
+  const groups = useMemo(() => {
+    let left = cardLimit;
+    return allGroups.flatMap(([label, items]): typeof allGroups => {
+      const shown = items.slice(0, left);
+      left -= shown.length;
+      return shown.length ? [[label, shown]] : [];
+    });
+  }, [allGroups, cardLimit]);
   const keyboardItems = useMemo(() => {
     const list = groups.flatMap(([, items]) => items);
     if (staleOpen) list.push(...staleItems);
     if (snoozedOpen) list.push(...snoozedItems);
-    return list.filter((item) => !settlingIds.has(`${item.sourceKind}:${item.subject.id}`));
-  }, [groups, staleOpen, staleItems, snoozedOpen, snoozedItems, settlingIds]);
+    return list.filter((item) => !settlingIds.has(`${item.sourceKind}:${item.subject.id}`) && !endedProblems.has(`${item.sourceKind}:${item.subject.id}`));
+  }, [groups, staleOpen, staleItems, snoozedOpen, snoozedItems, settlingIds, endedProblems]);
+  // Fork: an ended card takes no key, and the selection it had does not go on to the next card.
+  const endedCardIds = useMemo(() => new Set([...endedProblems.values()].map(({ item }) => item.id)), [endedProblems]);
   const archiveCard = useCallback((entry: AttentionItem) => {
     closeActions.close({ item: entry, mode: "archive" });
   }, [closeActions.close]);
@@ -612,6 +646,7 @@ export function CoordinatorNeedsYou() {
   } = useCoordinatorDecisionKeyboard({
     sectionRef,
     keyboardItems,
+    inertCardIds: endedCardIds,
     historyOpen,
     archivedView,
     closingItemId: closeActions.closingItemId,
@@ -621,11 +656,16 @@ export function CoordinatorNeedsYou() {
     activeReviewTabId: reviewTabs.activeTabId,
     reducedMotion: Boolean(reducedMotion),
     resetKey: viewScopeKey,
+    drawAllCards: () => { if (moreCards) flushSync(drawRestOfCards); },
     archiveCard,
     restoreCard: closeActions.restore,
     showReview,
     closeReviewTab,
     navigate,
+  });
+  // Draw more before the next-card key reaches the last drawn card, so it does not have to wait for all of them.
+  useEffect(() => {
+    if (moreCards && selectedCardId && cardIds.indexOf(selectedCardId) >= cardLimit - 2) drawMoreCards();
   });
   markCardArchivedRef.current = markCardArchived;
   markCardRestoredRef.current = markCardRestored;
@@ -644,13 +684,13 @@ export function CoordinatorNeedsYou() {
     const index = currentItems.findIndex(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId);
     if (index >= renderLimit) { setRenderLimit(Math.ceil((index + 1) / 40) * 40); return; }
     const card = document.getElementById(`coordinator-decision-${deepLinkDecisionId}`);
-    if (!card) return;
+    if (!card) { if (moreCards) drawMoreCards(); return; }
     const target = pendingItems.find(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId);
     if (target) setSelectedCardId(target.id);
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
-  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams, setSelectedCardId]);
+  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, cardLimit, reducedMotion, setSearchParams, setSelectedCardId]);
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
   const cardMotionTravel = motionNumber("--decision-card-motion-travel");
   const cardMotionEnterScale = motionNumber("--decision-card-motion-enter-scale");
@@ -710,10 +750,15 @@ export function CoordinatorNeedsYou() {
       showReview(item, mentioned);
     };
     const title = coordinatorCardTitle(item);
+    const ended = !receipt && endedProblems.get(id)?.moving === true;
     const detail = coordinatorCardDetail(item, attentionDetailLine(item));
     // The ask, with one plain line under it (UI1).
-    const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)}><h2>{title}</h2>{detail && !sameText(detail, title) ? <p className="text-sm text-muted-foreground">{detail}</p> : null}</div>;
-    const footerContext = <AttentionObligationEvidence item={item} evidence={attentionObligationEvidence(obligations, item)} />;
+    // An ended card keeps the room of its old line, so that no card below it moves.
+    const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)} style={ended ? SHOWN_WHEN_ENDED : undefined}><h2>{title}</h2>{ended
+      ? <div className="grid text-sm text-muted-foreground"><p role="status" className="col-start-1 row-start-1">No longer stuck. Nothing for you to do.</p>
+        <p aria-hidden="true" className="invisible col-start-1 row-start-1">{detail}</p></div>
+      : detail && !sameText(detail, title) ? <p className="text-sm text-muted-foreground">{detail}</p> : null}</div>;
+    const footerContext = <AttentionObligationEvidence item={item} evidence={endedProblems.get(id)?.evidence ?? attentionObligationEvidence(obligations, item)} />;
     const type = attentionCardType(item);
     const requestContext = (
       <div key="requester" className="flex min-w-0 items-center gap-2">
@@ -747,15 +792,20 @@ export function CoordinatorNeedsYou() {
       }}>
     {receipt ? <Receipt item={receipt} userLabelMap={userLabelMap} /> : null}
     <article
+      // Fork: a menu or a question that was open on the card closes when its problem ends.
+      key={ended ? "ended" : "live"}
       hidden={Boolean(receipt)}
       aria-hidden={receipt ? true : undefined}
       onClickCapture={openMentionedDocument}
-      onMouseDownCapture={() => setSelectedCardId(item.id)}
+      onMouseDownCapture={() => setSelectedCardId(endedProblems.has(id) ? null : item.id)}
       tabIndex={-1}
-      className={cn("coordinator-decision-card space-y-3 focus:outline-none", receipt && "hidden")}
+      // Only what is still true stays in sight: the ask, struck off by its line. The rest keeps its room, out of reach.
+      className={cn("coordinator-decision-card space-y-3 focus:outline-none", receipt && "hidden",
+        ended && "opacity-60 [&>*]:invisible [&_button]:invisible")}
+      data-attention-ended={ended || undefined}
       data-attention-card={receipt ? undefined : item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
       data-keyboard-selected={!receipt && selectedCardId === item.id ? "true" : undefined}>
-      <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")}>
+      <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")} style={ended ? SHOWN_WHEN_ENDED : undefined}>
         {isMobile ? [ownershipContext, requestContext] : [requestContext, ownershipContext]}
       </div>
       <AttentionForOtherGate item={item} currentUserId={userId} userLabelMap={userLabelMap}>
@@ -809,8 +859,10 @@ export function CoordinatorNeedsYou() {
     <InboxRunHistory companyId={selectedCompanyId} userId={userId} />
   </section>;
   const counts = { decisions: 0, problems: 0, updates: 0 };
-  for (const item of currentItems) counts[needsYouSection(item)]++;
+  for (const item of currentItems) if (!endedProblems.has(`${item.sourceKind}:${item.subject.id}`)) counts[needsYouSection(item)]++;
   const summarySections = (Object.keys(counts) as NeedsYouSection[]).filter(section => counts[section] > 0);
+  // Fork: when only ended cards are left, the line that counted them keeps its room, so that they stay where they are.
+  const keepsSummaryRoom = summarySections.length === 0 && currentItems.length > 0 && endedProblems.size > 0;
 
   const sectionHeading = (section: NeedsYouSection) => <h2 className="text-base font-medium" data-needs-you-section={section}>
     {NEEDS_YOU_SECTIONS[section].title}
@@ -867,6 +919,7 @@ export function CoordinatorNeedsYou() {
         return <span key={section}>{index ? " · " : ""}{counts[section]} {counts[section] === 1 ? label.slice(0, -1) : label}</span>;
       })}
     </p> : null}
+    {keepsSummaryRoom ? <p className="text-sm" aria-hidden="true">{"\u00a0"}</p> : null}
     {feedWaiting ? <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />Loading decisions…</p> : null}
     {feedView.kind === "error" ? <QueryErrorState error={feedView.error} onRetry={feedView.retry} /> : null}
     {!feedWaiting && feedView.kind !== "error" && currentItems.length === 0 && (
@@ -878,15 +931,16 @@ export function CoordinatorNeedsYou() {
       {groupBy === "type" ? index > 0 ? sectionHeading(label as NeedsYouSection) : null : label ? <h2 className="text-sm font-medium text-muted-foreground">{label}</h2> : null}
       <InboxLimitCards items={items} renderCard={renderCard} />
     </div>)}
-    {currentItems.length > renderLimit ? <Button variant="outline" onClick={() => setRenderLimit((value) => value + 40)}>Show more decisions</Button> : null}
-    <AttentionStaleGroup items={staleItems} open={staleOpen} onToggle={() => setStaleOpen(open => !open)} onWithdrawAll={closeActions.withdrawAll}
+    {moreCards ? <div ref={cardsEnd} aria-hidden /> : null}
+    {!moreCards && currentItems.length > renderLimit ? <Button variant="outline" onClick={() => setRenderLimit((value) => value + 40)}>Show more decisions</Button> : null}
+    {moreCards ? null : <><AttentionStaleGroup items={staleItems} open={staleOpen} onToggle={() => setStaleOpen(open => !open)} onWithdrawAll={closeActions.withdrawAll}
       busy={closeActions.bulkPending} currentUserId={userId} userLabelMap={userLabelMap} titleOf={coordinatorCardTitle}>
       <InboxLimitCards items={staleItems} renderCard={renderCard} />
     </AttentionStaleGroup>
     {/* Snoozed by you: each card says when it comes back (PAP-749 plan §3). */}
     <AttentionSnoozedGroup count={snoozedItems.length} open={snoozedOpen} onToggle={() => setSnoozedOpen(open => !open)}>
       <InboxLimitCards items={snoozedItems} renderCard={renderCard} />
-    </AttentionSnoozedGroup>
+    </AttentionSnoozedGroup></>}
     <Sheet open={isMobile && reviewPanelOpen} onOpenChange={(open) => { if (!open) setReviewPanelOpen(false); }}>
       <SheetContent
         side="bottom"

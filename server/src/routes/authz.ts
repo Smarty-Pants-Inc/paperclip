@@ -4,6 +4,7 @@ import { forbidden, HttpError, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ownerPrimaryAccess, responsibleUserAuthzShadowMode } from "../services/authorization.js";
 import { assertNotSupportSession, isSkillTestTaskHiddenFrom } from "../services/cloud-support-session.js";
+import { PRIVATE_THREAD_RESPONSE_HEADER } from "../services/native-runtime/runner-api-sensitive-response.js";
 import { dashboardConversationReadable, ownerRuleCoversTask, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { boardKeyIsLimited } from "../services/message-credential.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
@@ -362,6 +363,11 @@ export function personalCompanyReadScope(req: Request): readonly string[] | "loc
   });
 }
 
+/** Fork: the answer that follows holds a person's private link thread. An agent's client reads the mark and keeps no file of it. */
+export function markPrivateThreadAnswer(req: Request, res: Response, task: { originKind?: string | null } | null | undefined) {
+  if (req.actor.type === "agent" && !ownerRuleCoversTask(task) && !res.headersSent) res.setHeader(PRIVATE_THREAD_RESPONSE_HEADER, "true");
+}
+
 /**
  * Preferred way to fetch a company-scoped resource by id inside a route
  * handler. Wraps the two-step pattern described on `hasCompanyAccess` so
@@ -396,6 +402,7 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
     return null;
   }
   assertCompanyAccess(req, resolved.companyId);
+  markPrivateThreadAnswer(req, res, resolved);
   return resolved;
 }
 

@@ -43,7 +43,7 @@ it("checks a restricted run's exact task without reading unrelated wakes", async
     const denied = await read();
     expect([403, 404]).toContain(denied.status);
     const statements = await client`select statement from pg_prepared_statements
-      where statement like '%WITH RECURSIVE current_task%' and statement not like '%pg_prepared_statements%'`;
+      where statement like '%WITH RECURSIVE current_run%' and statement not like '%pg_prepared_statements%'`;
     expect(statements).toHaveLength(1);
     const query = String(statements[0]!.statement);
     // The run probe names the company once more than the statement before this change.

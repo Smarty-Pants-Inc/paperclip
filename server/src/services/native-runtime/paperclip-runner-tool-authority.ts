@@ -102,6 +102,7 @@ import {
   ROUTINE_TOOL_NAMES,
 } from "../routine-tools.js";
 import { callRecordTool, RECORD_TOOL_NAMES } from "../record-tools.js";
+import { planModeToolRefusal } from "./plan-mode-tools.js";
 import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type ConnectorAssignment } from "../connector-runtime.js";
 import { resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -127,6 +128,7 @@ import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
+import { bodyIdentity, pieceDigests, RunnerApiSavedAnswers, SAVED_FILE_TIMEOUT_MS, storedFileIsWhole, type SavedAnswerFile } from "./runner-api-saved-answers.fork.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
@@ -522,12 +524,15 @@ type ContextAccessSource = {
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
+  /** Fork: this run's saved API answers, gone with the run. */
+  #savedAnswers = new RunnerApiSavedAnswers();
   #scriptAbortController = new AbortController();
   close() {
     this.#fullContextSnapshot = null;
     this.#fullContextCoverage.clear();
     this.#taskAttachmentCache.close();
     this.#skillLibraryCache.close();
+    this.#savedAnswers.close(); // Fork
     if (!this.#scriptAbortController.signal.aborted) {
       this.#scriptAbortController.abort(new Error("Authority closed"));
     }
@@ -1165,6 +1170,9 @@ export class PaperclipRunnerToolAuthority {
       call.tool !== REUSE_CHAT_ATTACHMENT_TOOL_NAME &&
       call.tool !== READ_CHAT_ATTACHMENT_TOOL_NAME
     ) {
+      // Fork: a conversation that goes on after its apps changed can still know an action by its earlier name.
+      if (this.binding.assignedMcpTools) throw new Error("paperclip_runner_tool_not_advertised: no action has this name in this run. "
+        + "The connected apps can have changed since an earlier turn. Search again with paperclip_search_assigned_tools and use what it returns.");
       throw new Error("paperclip_runner_tool_not_advertised");
     }
     if (
@@ -1240,6 +1248,9 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_mode_denied");
     }
+    // Fork: Plan mode writes the plan and nothing else.
+    const planRefusal = planModeToolRefusal(context.issue.workMode, call.tool, input);
+    if (planRefusal) return planRefusal;
     switch (call.tool) {
       case "submit_complaint":
       case "submit_suggestion":
@@ -1815,6 +1826,11 @@ export class PaperclipRunnerToolAuthority {
       this.binding.runId, context.run.responsibleUserId, this.#apiScope(context), this.binding.externalAuthorizingUserId);
   }
 
+  /** Fork: a run can begin to act for another person while it goes on. An answer saved for one is not for the other. */
+  #answerCaller(context: { issue: { workMode: string }; run: { responsibleUserId: string | null; contextSnapshot: unknown } }): string {
+    return JSON.stringify([context.run.responsibleUserId, this.#apiScope(context)]);
+  }
+
   async #callApi(callId: string, value: unknown, preBound?: CallApiBoundContext): Promise<unknown> {
     // A dispatcher that has just bound this run passes its context; binding
     // again before any I/O would only repeat the same authority reads.
@@ -1837,17 +1853,22 @@ export class PaperclipRunnerToolAuthority {
       current ??= await this.#boundContext();
       assertAvailable();
       let unchangedSinceBind: CallApiBoundContext | undefined = input.files?.length ? undefined : current;
+      // Fork: what the latest authority check says about who may see an answer.
+      let caller = this.#answerCaller(current);
       const result = await executeRunnerApi(input, { ...context, workMode: current.issue.workMode }, {
         apiUrl, token, callKey,
         downloadArtifactOffered: current.issue.workMode === "standard" && this.#downloadArtifactOffered(this.binding.workMode ?? "standard"),
         beforeDispatch: async () => {
           const fresh = unchangedSinceBind ?? await this.#boundContext();
           unchangedSinceBind = undefined;
+          caller = this.#answerCaller(fresh); // Fork
           assertAvailable();
           validateRunnerApiCall(input, { ...context, workMode: fresh.issue.workMode });
           await this.#assertDotApiFileAccess(operation.path, input);
         },
         readFile: (file) => this.#readApiFile(file),
+        // Fork: a run that may not read saved files itself gets no page from one either.
+        ...(this.binding.firstPartyOnly ? {} : { savedAnswers: { answers: this.#savedAnswers, caller: () => caller } }),
         ...this.#responseCaptureIo("runner.call_api"),
       });
       await this.#assertDotApiFileAccess(operation.path, input);
@@ -1947,7 +1968,10 @@ export class PaperclipRunnerToolAuthority {
       return freshAsset;
     };
     const bytes = await this.#readArtifactObject(await authorize());
-    if (bytes.length !== input.byteSize || createHash("sha256").update(bytes).digest("hex") !== input.sha256) throw badRequest("Artifact content does not match its saved identity");
+    if (bytes.length !== input.byteSize || createHash("sha256").update(bytes).digest("hex") !== input.sha256) {
+      this.#savedAnswers.dropFile(input.artifactId); // Fork: the next read saves a sound file instead of naming this one again.
+      throw badRequest("Artifact content does not match its saved identity");
+    }
     const details = { artifactId: input.artifactId, destination: input.destination, byteSize: input.byteSize, sha256: input.sha256 };
     const audit = async (outcome: string) => { await logActivity(this.db, { companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId, runId: this.binding.runId,
       action: "runner.artifact_install", entityType: "issue", entityId: this.binding.issueId, details: { ...details, outcome } }); };
@@ -2480,8 +2504,17 @@ export class PaperclipRunnerToolAuthority {
       saveResponse: async (bytes, contentType, options) => {
         if (!reservationId) throw new Error("API response storage reservation is missing");
         const storage = this.binding.storage ?? getStorageService();
-        storageAttempted = true;
         const namespace = source === "runner.assigned_tool" || options?.retain === true ? RUNNER_API_KEEP_NAMESPACE : "runner-api";
+        // Fork: the same bytes in the same class are already saved by this run. Name that file and upload nothing. The
+        // company's reservation goes back. The run is still charged: the server made the whole answer again, and this
+        // budget is what ends a loop of such reads.
+        const identity = { namespace, contentType, ...bodyIdentity(bytes) };
+        const known = this.#savedAnswers.file(identity);
+        if (known) {
+          if (await this.#savedFileStands(storage, known)) return known.artifact;
+          this.#savedAnswers.dropFile(known.artifact.artifactId);
+        }
+        storageAttempted = true;
         const saved = await storage.putFile({ companyId: this.binding.companyId, namespace, originalFilename: contentType.includes("json") ? "response.json" : "response.bin", contentType, signal: AbortSignal.timeout(RUNNER_API_RESPONSE_DEADLINE_MS), ...(Buffer.isBuffer(bytes) ? { body: bytes } : { body: createReadStream(bytes.path), byteSize: bytes.byteSize, sha256: bytes.sha256 }) });
         const asset = await this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
@@ -2516,9 +2549,27 @@ export class PaperclipRunnerToolAuthority {
         }
         const activity = await persistActivity(this.db, { companyId: this.binding.companyId, actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId, issueId: this.binding.issueId, action: "asset.created", entityType: "asset", entityId: asset.id, details: { source, byteSize: saved.byteSize } });
         publishActivity(activity.publication);
-        return { artifactId: asset.id, url: `/api/assets/${asset.id}/content`, contentType, byteSize: saved.byteSize, sha256: saved.sha256 };
+        const artifact = { artifactId: asset.id, url: `/api/assets/${asset.id}/content`, contentType, byteSize: saved.byteSize, sha256: saved.sha256 };
+        // Fork: only text answers of ordinary reads have pages. A file whose pieces cannot be read is never paged from.
+        const pieces = namespace !== RUNNER_API_KEEP_NAMESPACE && /json|^text\//i.test(contentType) ? await pieceDigests(bytes).catch(() => undefined) : undefined;
+        this.#savedAnswers.addFile(identity, { artifact, objectKey: saved.objectKey, savedAt: asset.createdAt, pieces });
+        return artifact;
       },
     };
+  }
+
+  /**
+   * Fork: the record is still there, and every stored byte is the one that was saved. A fresh first page sends its caller
+   * to this file for the rest, so the size alone is not enough. A file that cannot be checked in time is saved again.
+   */
+  async #savedFileStands(storage: StorageService, file: SavedAnswerFile): Promise<boolean> {
+    try {
+      const { artifactId, byteSize, sha256 } = file.artifact;
+      const asset = await assetService(this.db).getById(artifactId);
+      if (asset?.companyId !== this.binding.companyId || asset.objectKey !== file.objectKey || asset.byteSize !== byteSize || asset.sha256 !== sha256) return false;
+      const signal = AbortSignal.timeout(SAVED_FILE_TIMEOUT_MS);
+      return await storedFileIsWhole(() => storage.getObject(this.binding.companyId, file.objectKey, { signal }), { byteSize, sha256 }, signal);
+    } catch { return false; }
   }
 
   async #lockApiCaptureCompany(tx: Db): Promise<void> {
@@ -3435,7 +3486,8 @@ export class PaperclipRunnerToolAuthority {
       // execute() checks the work mode before dispatch. A recovered write
       // applies later, so it checks the mode it locked; a saved receipt
       // still replays without this check because its effect already applied.
-      if (recovering && !nativeToolAllowedInMode("write_document", context.issue.workMode)) {
+      if (recovering && (!nativeToolAllowedInMode("write_document", context.issue.workMode)
+        || planModeToolRefusal(context.issue.workMode, "write_document", input))) {
         throw new Error("paperclip_runner_tool_mode_denied");
       }
       const sourceTrust = await resolveActorSourceTrustForIssue({ db: tx, issue: context.issue,

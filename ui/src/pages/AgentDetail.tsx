@@ -7,6 +7,7 @@ import { grokBotApi } from "@/api/grokBot";
 import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
 import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrimaryAgentControl";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
+import { PrimaryAgentLinks } from "@/components/primary-agent/PrimaryAgentLinks";
 import { SmartiesListingControl } from "@/components/primary-agent/SmartiesListingControl";
 import { OwnerAgentAnswersControl } from "@/components/primary-agent/OwnerAgentAnswersControl";
 import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
@@ -1362,6 +1363,7 @@ export function AgentDetail() {
           agentRouteId={canonicalAgentRef}
         />
       )}
+      {activeView === "overview" && <PrimaryAgentLinks agent={agent} />}
 
       {activeView === "instructions" && (
         <div><SmartiesListingControl agent={agent} /><OwnerAgentAnswersControl agent={agent} />

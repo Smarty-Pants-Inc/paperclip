@@ -18,6 +18,14 @@ import type { TaskChatAuthorKind, TaskChatItem, TaskChatMessageItem } from "./ta
 
 const LEGACY_RECOVERY_MARKER_WINDOW_MS = 15 * 60_000;
 
+const PRIMARY_AGENT_LINK_STATE_LABELS = {
+  not_confirmed: "not confirmed",
+  delivered: "delivered",
+  refused: "refused",
+  cancelled: "cancelled",
+  undelivered: "undelivered",
+} as const;
+
 export interface TaskChatAdapterContext {
   agentMap?: ReadonlyMap<string, AvatarAgent & { icon?: string | null }>;
   userLabelMap?: ReadonlyMap<string, string> | null;
@@ -166,6 +174,13 @@ export function commentsToTaskChatItems(
         issueAssigneeAgentId: ctx.issueAssigneeAgentId,
         resolveUserLabel: (userId) => ctx.userLabelMap?.get(userId),
       })?.userName;
+      // A message over the person's link: from their own primary agent in another company (an agent's word, never
+      // the person's), or this primary agent's own copy with where it stands.
+      const linkMessage = comment.metadata?.primaryAgentLink;
+      if (linkMessage?.direction === "inbound") authorName = "Your primary agent in another company";
+      else if (linkMessage?.direction === "outbound" && linkMessage.state) {
+        authorName = `${authorName} · ${PRIMARY_AGENT_LINK_STATE_LABELS[linkMessage.state]}`;
+      }
     } else if (kind === "human") {
       authorName = humanAuthor!.authorName;
     }

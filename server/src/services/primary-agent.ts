@@ -5,6 +5,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
 import { resourceMembershipService } from "./resource-memberships.js";
+import { endPrimaryAgentLinksFor } from "./primary-agent-links.js";
 
 const preferenceWhere = (companyId: string, userId: string) => and(
   eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
@@ -24,6 +25,8 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
     companyId, actorType: "user", actorId: userId, action: "primary_agent.initialized",
     entityType: "user_preference", entityId: userId,
   });
+  // A half still bound to another agent ends; one bound to this agent is untouched.
+  if (row) await endPrimaryAgentLinksFor(db, companyId, userId, "primary_agent_replaced");
 }
 
 /** The implicit account of a local-trusted deployment (server/src/index.ts, board-claim.ts): never a person. */
@@ -79,10 +82,14 @@ export async function clearPrimaryAgent(db: Db, companyId: string, agentId: stri
     eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
     userId ? eq(userCompanyPreferences.userId, userId) : undefined,
   )).returning();
-  for (const row of rows) await persistActivity(db, {
-    companyId, actorType: "system", actorId: "primary-agent-lifecycle", action: "primary_agent.cleared",
-    entityType: "user_preference", entityId: row.userId,
-  });
+  for (const row of rows) {
+    await persistActivity(db, {
+      companyId, actorType: "system", actorId: "primary-agent-lifecycle", action: "primary_agent.cleared",
+      entityType: "user_preference", entityId: row.userId,
+    });
+    // Every person who lost this agent as their primary: their links bound to it end.
+    await endPrimaryAgentLinksFor(db, companyId, row.userId, "primary_agent_replaced");
+  }
 }
 
 /**
@@ -101,6 +108,7 @@ async function retireOtherBindings(tx: Db, companyId: string, agentId: string, n
       entityType: "user_preference", entityId: row.userId, details: { newUserId },
     });
     publications.push(publication);
+    await endPrimaryAgentLinksFor(tx, companyId, row.userId, "primary_agent_replaced");
   }
   return publications;
 }
@@ -209,6 +217,8 @@ export function primaryAgentService(db: Db) {
           target: [userCompanyPreferences.companyId, userCompanyPreferences.userId],
           set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
         });
+        // The person's links bound to their previous agent end; the same agent again changes nothing.
+        await endPrimaryAgentLinksFor(txDb, companyId, userId, "primary_agent_replaced");
         const { publication } = await persistActivity(txDb, {
           companyId, actorType: "user", actorId: adminUserId, action: "primary_agent.set_by_admin",
           entityType: "user_preference", entityId: userId,
@@ -253,6 +263,7 @@ export function primaryAgentService(db: Db) {
           target: [userCompanyPreferences.companyId, userCompanyPreferences.userId],
           set: { primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() },
         });
+        await endPrimaryAgentLinksFor(txDb, companyId, userId, "primary_agent_replaced");
         const { publication } = await persistActivity(txDb, {
           companyId, actorType: "user", actorId: userId, action: "primary_agent.updated",
           // Activity and its live events are company-visible. Audit the change

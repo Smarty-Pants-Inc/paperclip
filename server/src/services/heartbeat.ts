@@ -51,7 +51,7 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
-import { readFreshWorkspaceReadiness, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -611,7 +611,7 @@ import {
 
 
 import { createRunOutputSecretStore, createRunSecretRedactionRegistry, runContextWithRedactionHistory } from "./run-secret-redaction.js";
-import { maskProviderInputAfterEnvironment } from "./provider-input-redaction.js";
+import { endMaskedTexts, keepMaskedTexts, maskProviderInputAfterEnvironment, type ProviderExcerpts } from "./provider-input-redaction.js";
 import { preparedContextSnapshot, withholdAfterEnvironment } from "./withheld-answers.js";
 import { registerStoredRunProtectedText } from "./run-protected-text.js";
 
@@ -621,6 +621,7 @@ import { isBorrowedReusableSandboxLease } from "./sandbox-creation-operations.js
 
 import {
   environmentRuntimeService,
+  replacedUnsavedWriter,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
 import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
@@ -2528,6 +2529,8 @@ export function heartbeatService(
       return !nativeOwnershipHeld;
     };
     let resumeHandedBack = false, awaitingPredecessorRetirement = false;
+    // Fork: this start's own table of masked texts. It ends when the runtime is selected, or with the attempt.
+    const startExcerpts: ProviderExcerpts = new WeakMap();
     const handBackFailedResumeClaim = async (failureError: unknown, claim: { leaseOwner: string; attempt: number }) => {
       const failure = describeReattachPreparationFailure(failureError,
         failedPreparation && failedPreparation.error === failureError ? failedPreparation.step : undefined);
@@ -2623,8 +2626,9 @@ export function heartbeatService(
       const selectedAdapter = claimedAdapterType(run);
       // A direct adapter never enters native selection. Reject a changed provider
       // before either path can prepare work or publish a different session.
-      if (dispatchIssueId && run.contextSnapshot?.requireSameSession === true && run.runtimeMode !== "native" &&
-        (agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc" ||
+      if (dispatchIssueId && (run.contextSnapshot?.requireSameSession === true || run.contextSnapshot?.preTurnRetrySession != null)
+        && run.runtimeMode !== "native" &&
+        (agent.adapterType !== "paperclip_runner" || (run.contextSnapshot.requireSameSession === true && agent.adapterConfig?.provider !== "pi_rpc") ||
           (selectedAdapter && selectedAdapter !== agent.adapterType) || run.runtimeModeResolvedAt)) {
         throw new StaleExecutionContinuationError("continuation_provider_changed");
       }
@@ -2775,7 +2779,7 @@ export function heartbeatService(
               const readiness = await readFreshWorkspaceReadiness(db, run);
               if (issueId && canApplyTaskWorkspaceSelectionAtAdmission({ admittedInput: parseObject(run.runnerProfileJson).nativeExecutionInput, restarting: Boolean(runOptions.nativeRestartRecovery), hasLeaseOwner: Boolean(runOptions.nativeLeaseOwner) })) {
                 const changed = await executionWorkspacesSvc.applyPendingTaskWorkspaceSelection({ companyId: agent.companyId,
-                  issueId, runId: run.id, actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key" } });
+                  issueId, runId: run.id, actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key", linkThreadId: issueId } });
                 const released = run.processLossRetryCount > 0 || (readiness && readiness.mode !== "fresh_isolated_workspace") ? false
                   : await executionWorkspacesSvc.releaseAncestorWorkspaceBindingAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
                 const reconciledProjectWorkspace = run.processLossRetryCount > 0 ? false
@@ -3313,6 +3317,11 @@ export function heartbeatService(
             agent.adapterType === "paperclip_runner" && pluginWorkerManager
               ? { selectCandidate: async () => { verifyManagedWorkspace = true; return true; } } : undefined));
         if (retained.mode === "reuse_issue_workspace") {
+          // Fork: the same stopped-start limit governs an owner's reply or Retry.
+          if (retained.spentSignIn && !context.requireSameSession && !run.nativeSessionId) {
+            delete context.preTurnRetrySession;
+            context.forceFreshSession = true;
+          }
           freshWorkspace = retained;
           if (verifyManagedWorkspace)
             retryWorkspaceCandidate = retained;
@@ -3589,6 +3598,7 @@ export function heartbeatService(
       // The launch fence evaluates adoption after the target has been realized.
       let fenceExecutionTarget: AdapterExecutionTarget | null | undefined;
       try {
+        keepMaskedTexts(startExcerpts);
         preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
           context,
           prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
@@ -3596,6 +3606,7 @@ export function heartbeatService(
             task: { issueRef, issueContext, context, taskSession },
             policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
             services: { issuesSvc, getPinnedSkillTestContext },
+            providerExcerpts: startExcerpts,
           })),
           persistLedgerScope,
           selectWorkspace: selectWorkspaceWithWarmPrefetch,
@@ -3700,7 +3711,7 @@ export function heartbeatService(
           wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
           context, providerExcerpts,
           responsibleUserId,
-          previousSessionParams: preparedSession.previousSessionParams,
+          previousSessionParams: preparedSession.folderSessionParams, // Fork: a changed workspace setting chooses the folder itself.
           retryWorkspaceCandidate,
           workspaceSelection: taskWorkspaceIntentRow?.intent ?? null,
           freshWorkspace,
@@ -3792,6 +3803,21 @@ export function heartbeatService(
         sourceWorkspaceConfig,
       } = workspaceSelection;
       let nativeChatExpectedCwd = selectedNativeChatExpectedCwd;
+      // Fork: re-prepare only after acquisition proved the bounded handoff
+      // or a stopped opening has neither its box nor its writer's copy.
+      const acquired = preparedWorkspace.activeEnvironmentLease?.lease;
+      if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
+        const pin = parseObject(context.preTurnRetrySession);
+        const reset = await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
+          : await retiredOpeningReset(db, run, acquired, pin, context.previousRunId,
+            preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null);
+        if (reset) {
+          delete context.preTurnRetrySession;
+          context.forceFreshSession = true;
+          if (reset === "missing") context.unsavedOwnerHandoffRunId = run.id;
+          preparedSession = await prepareSession();
+        }
+      }
       const { sessionConfigMetadata, configuredModel, resetTaskSession, sessionResetReason, taskSessionForRun, getFreshSessionHandoff, previousSessionParams } = preparedSession;
       const {
         resolvedWorkspace,
@@ -4468,8 +4494,8 @@ export function heartbeatService(
           workspaceId: persistedExecutionWorkspace?.id ?? null,
         });
         // Routing may also replace the configured provider during preparation.
-        if (context.requireSameSession === true && (nativeRuntimeResolution.kind !== "native" ||
-            nativeRuntimeResolution.profile.backend !== "pi_rpc")) {
+        if ((context.requireSameSession === true || context.preTurnRetrySession != null) && (nativeRuntimeResolution.kind !== "native" ||
+            nativeRuntimeResolution.profile.backend !== (context.requireSameSession === true ? "pi_rpc" : parseObject(context.preTurnRetrySession).driverKind))) {
           throw new StaleExecutionContinuationError("continuation_provider_changed");
         }
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
@@ -4497,6 +4523,8 @@ export function heartbeatService(
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,
+            settingsKept: preparedSession.settingsKept,
+            settingsNotice: preparedSession.settingsNotice,
             connectionNoticeReplayed: preparedSession.connectionNoticeReplayed,
             authorizeSavedContext: preparedSession.authorizeSavedContext,
             isFailedChatRunRetry,
@@ -4559,6 +4587,8 @@ export function heartbeatService(
             return { runtimeConfig, instructionCopy: preparedInstructions.instructionCopy };
           },
         });
+        // Every prompt and save of this start is made.
+        endMaskedTexts(startExcerpts, run.id);
         if (!runtimeSelection.selected) return;
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
@@ -4581,6 +4611,8 @@ export function heartbeatService(
             getNativeFreshSessionHandoff,
             pluginTaskDescription: runtimeSelection.pluginTaskDescription,
             toolRefreshOnResume: runtimeSelection.toolRefreshOnResume,
+            registeredTaskValues: runtimeSelection.registeredTaskValues,
+            settingsChanged: preparedSession.settingsChanged,
             ...resumeAuthorizationsFor(runtimeSelection),
             getFreshSessionHandoff,
             runOptions,
@@ -5164,6 +5196,7 @@ export function heartbeatService(
             logger.warn({ err: error, runId: run.id }, "Failed native recovery preparation could not be settled"));
       }
     } finally {
+      endMaskedTexts(startExcerpts, run.id);
       let legacyCleanupSettled = false;
       let cleanupCompleted = false;
       let retirementCleanupFailed = false;

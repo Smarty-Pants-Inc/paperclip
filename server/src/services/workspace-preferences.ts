@@ -1,6 +1,7 @@
 import { eq, inArray, sql } from "drizzle-orm";
 import { agents, userWorkspacePreferences, type Db } from "@paperclipai/db";
 import type { UpdateWorkspacePreference, WorkspacePreference } from "@paperclipai/shared";
+import { instanceSettingsService } from "./instance-settings.js"; // Fork: for reasoningDisplayDefault.
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 
@@ -9,7 +10,8 @@ export function workspacePreferenceService(db: Db, scope: readonly string[] | "l
     // The row belongs to the person, but each choice names an agent. Project only
     // the caller's current companies, including on the read back after a save.
     const { classicWorkspaceEnabled, timeZone, updatedAt, reasoningDisplay } = userWorkspacePreferences;
-    const [row] = await db.select({
+    // Fork: this server's default for "Show reasoning" is read beside the person's row.
+    const [{ reasoningDisplayDefault }, [row]] = await Promise.all([instanceSettingsService(db).getGeneral(), db.select({
       classicWorkspaceEnabled, timeZone, updatedAt,
       reasoningDisplay: scope === "local_implicit" ? reasoningDisplay : sql<WorkspacePreference["reasoningDisplay"] | null>`(
         select jsonb_object_agg(choice.key, choice.value)
@@ -17,13 +19,14 @@ export function workspacePreferenceService(db: Db, scope: readonly string[] | "l
         join ${agents} on ${agents.id} = choice.key::uuid
         where ${inArray(agents.companyId, [...scope])}
       )`,
-    }).from(userWorkspacePreferences).where(eq(userWorkspacePreferences.userId, userId));
+    }).from(userWorkspacePreferences).where(eq(userWorkspacePreferences.userId, userId))]);
     return {
       userId,
       coordinatorWorkspaceEnabled: !(row?.classicWorkspaceEnabled ?? false),
       timeZone: row?.timeZone ?? null,
       // Omit the field when there are no visible choices.
       ...(row?.reasoningDisplay && Object.keys(row.reasoningDisplay).length > 0 ? { reasoningDisplay: row.reasoningDisplay } : {}),
+      ...(reasoningDisplayDefault ? { reasoningDisplayDefault } : {}),
       updatedAt: row?.updatedAt.toISOString() ?? null,
     };
   }

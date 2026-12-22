@@ -233,6 +233,7 @@ import {
   isMarkdownArtifactWorkProduct,
   isMarkdownAttachmentContent,
   isUuidLike,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   type IssueCreationSource,
   type IssueParentAdjustment,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
@@ -419,6 +420,7 @@ import {
   getActorInfo,
   hasCompanyAccess,
   issueNotFoundBody,
+  markPrivateThreadAnswer,
 } from "./authz.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -3571,9 +3573,12 @@ function subscribeIssueListInvalidation() {
   if (issueListInvalidationSubscribed) return;
   issueListInvalidationSubscribed = true;
   subscribeAllCompanyLiveEvents((event) => {
-    if (event.type === "activity.logged" && event.payload.entityType === "issue") {
-      invalidateCompanyIssueListResponses(event.companyId);
-    }
+    if (event.type !== "activity.logged") return;
+    // Fork: a person's former main agent reads their link thread no more, so its old list goes at once, also one that is
+    // still being computed. The change is announced after its commit; leaving an agent also ends it as the main agent.
+    const action = String(event.payload.action ?? "");
+    const changesMainAgent = (event.payload.entityType === "user_preference" && action.startsWith("primary_agent.")) || action === "resource_membership.left";
+    if (event.payload.entityType === "issue" || changesMainAgent) invalidateCompanyIssueListResponses(event.companyId);
   });
 }
 
@@ -3630,6 +3635,8 @@ function issueListActorIdentity(req: Request, companyId: string) {
       req.actor.onBehalfOfUserId ?? "no-responsible-user",
       onBehalfMembership?.status ?? "no-responsible-user-status",
       onBehalfMembership?.membershipRole ?? "no-responsible-user-role",
+      // Fork: a run on a link thread sees that thread; the same agent's other runs do not, so they never share a read.
+      ...(req.actor.linkThreadId ? [`link-thread:${req.actor.linkThreadId}`] : []),
       ...origin,
     ].join(":");
     return { actorType: "agent", key, hash: shortHash(key) };
@@ -5975,7 +5982,10 @@ export function issueRoutes(
     options: { allowBreakGlass?: boolean; finalForAgents?: boolean } = {},
   ) {
     const decision = await decideIssueAccess(req, issue, "issue:read");
-    if (decision.allowed) return true;
+    if (decision.allowed) {
+      markPrivateThreadAnswer(req, res, issue);
+      return true;
+    }
     if (
       options.allowBreakGlass === true
       && req.query.breakGlass === "true"
@@ -9241,6 +9251,13 @@ export function issueRoutes(
       issueReadCondition: await issueReadSqlCondition(db, req.actor),
       projectReadCondition: await projectReadSqlCondition(db, req.actor),
     });
+    // Fork: a found link thread is quoted here, so an agent's client keeps no file of this answer.
+    const foundTasks = req.actor.type === "agent" ? result.results.filter((row) => row.type === "issue" && isUuidLike(row.id)).map((row) => row.id) : [];
+    if (foundTasks.length > 0) {
+      const [thread] = await db.select({ originKind: issueRows.originKind }).from(issueRows)
+        .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, foundTasks), eq(issueRows.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND))).limit(1);
+      markPrivateThreadAnswer(req, res, thread);
+    }
     res.json(result);
   });
 
@@ -9864,6 +9881,18 @@ export function issueRoutes(
     };
   }
 
+  /**
+   * Fork: a list reads its rows first and what it says about them after. When a person's main agent changed in between, the former
+   * one gets neither the row of their link thread nor a word of what the next agent did in it. Asked last, and only for such a row.
+   */
+  async function withoutLinkThreadsLostMeanwhile<T extends { id: string; originKind?: string | null }>(req: Request, companyId: string, rows: T[]): Promise<T[]> {
+    const threads = rows.filter((row) => row.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND).map((row) => row.id);
+    if (threads.length === 0) return rows;
+    const readable = new Set((await db.select({ id: issueRows.id }).from(issueRows)
+      .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, threads), await issueReadSqlCondition(db, req.actor)))).map((row) => row.id));
+    return rows.filter((row) => row.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND || readable.has(row.id));
+  }
+
   async function prepareIssueListForActor(
     req: Request,
     companyId: string,
@@ -10028,7 +10057,7 @@ export function issueRoutes(
       throw error;
     }
     if (view === "index") {
-      const body = result.map((issue) =>
+      const body = (await withoutLinkThreadsLostMeanwhile(req, companyId, result)).map((issue) =>
         toCompactIssue(issue, { listProjection: "index" }),
       );
       return {
@@ -10067,10 +10096,11 @@ export function issueRoutes(
         ),
       );
     }
+    const answered = await withoutLinkThreadsLostMeanwhile(req, companyId, result);
     if (compactView) {
       // A compact row omits the task's run settings (assigneeAdapterOverrides): label every row so a client
       // never mistakes it for the task detail (smarty-dev#22761).
-      const compactResult = result.map((issue) =>
+      const compactResult = answered.map((issue) =>
         toCompactIssue(issue, {
           activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
           interruption: interruptions.get(issue.id) ?? null,
@@ -10090,7 +10120,7 @@ export function issueRoutes(
     const resolvedChannelPaths = channelPaths ?? new Map<string, string>();
     return {
       kind: "full",
-      body: result.map((issue) => ({
+      body: answered.map((issue) => ({
         ...stripIssueClaimTokenHash(issue),
         channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
         successfulRunHandoff: handoffStates.get(issue.id) ?? null,
@@ -10280,7 +10310,8 @@ export function issueRoutes(
     };
     await handleInboxMineSnapshot(req, res, companyId, {
       userId: targetUserId,
-      actor: viewer,
+      // The grant opens the person's inbox, not their private link thread: that stays with its own readers.
+      actor: Object.assign(viewer, { inboxDelegate: req.actor }),
       // Whose inbox, read by which agent in which run: no item contents, only how many items.
       onRead: (body) => recordAgentInboxRead(db, req, companyId, targetUserId, body.issues.length, inboxReadReason),
     });

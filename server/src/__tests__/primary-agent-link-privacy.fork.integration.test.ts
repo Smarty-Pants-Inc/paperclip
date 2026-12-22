@@ -93,8 +93,11 @@ describe.skipIf(!recoveryPostgresSupport.supported)("who reads the thread of a p
       const answer = await asOwnersAgent(path), text = JSON.stringify(answer.body);
       expect.soft({ path, status: answer.status, has: text.includes(there), leaks: text.includes(absent) || text.includes(secret) }).toEqual({ path, status: 200, has: true, leaks: false });
     }
-    // An owner's agent still reads the thread of its own person.
+    // An owner's agent still reads the thread of its own person, in a run on that thread.
     await db.insert(issues).values({ ...task, id: link, responsibleUserId: owner, assigneeAgentId: ownersAgent, title: "The owner's own thread", privacyRootIssueId: link, originKind: "primary_agent_link", originId: randomUUID() });
-    expect((await asOwnersAgent(`/issues/${link}`)).status).toBe(200);
+    const onItsThread = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: onItsThread, companyId, agentId: ownersAgent, status: "running", responsibleUserId: owner,
+      invocationSource: "assignment", contextSnapshot: { taskId: link } });
+    expect([(await get(ownersAgent, onItsThread, owner, `/issues/${link}`)).status, (await asOwnersAgent(`/issues/${link}`)).status]).toEqual([200, 404]);
   }, 60_000);
 });

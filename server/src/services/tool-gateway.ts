@@ -294,6 +294,7 @@ import {
 } from "./remote-url-credentials.js";
 import {
   createToolAccessDecisionCache,
+  invocationArgumentsSummary,
   runContextSnapshotString,
   seedToolAccessDecisionCache,
   toolAccessPolicyService,
@@ -329,6 +330,7 @@ import {
 } from "./vercel-connect.js";
 import {
   canonicalToolArguments,
+  eventArgumentsSummary,
   hashToolValue,
   readSignedToolArgumentsPayload,
   resolveToolActionSigningSecret,
@@ -3726,9 +3728,11 @@ export function createToolGatewayService(
     session: ToolGatewaySession;
     tool: ToolGatewayDescriptor;
     parameters: unknown;
+    /** What the approval card shows for review. */
     argumentsSummary: ReturnType<typeof summarizeToolValue>;
     policyDecision: ToolAccessDecision;
   }): Promise<never> {
+    const eventSummary = eventArgumentsSummary(input.argumentsSummary, input.invocation.argumentsSummary);
     const canonicalArguments = canonicalToolArguments(input.parameters);
     const canonicalArgumentsHash = toolRequestIdentityHash(input.parameters, options.toolActionSigningSecret);
     const approvalSnapshot = await connectedRemoteApprovalSnapshot(
@@ -3762,7 +3766,7 @@ export function createToolGatewayService(
         toolName: input.tool.name,
         policyDecision: "deny",
         reasonCode: "approval_path_missing",
-        argumentsSummary: input.argumentsSummary,
+        argumentsSummary: eventSummary,
         tool: input.tool,
       });
       throw new ToolGatewayHttpError(
@@ -4049,7 +4053,7 @@ export function createToolGatewayService(
       toolName: input.tool.name,
       policyDecision: "require_approval",
       reasonCode: "requires_approval_policy",
-      argumentsSummary: input.argumentsSummary,
+      argumentsSummary: eventSummary,
       metadata: {
         actionRequestId: actionRequest.id,
         interactionId: interaction.id,
@@ -4075,7 +4079,7 @@ export function createToolGatewayService(
         matchedPolicyIds: input.policyDecision.matchedPolicyIds,
         tool: input.tool.name,
         ...toolAuditMetadata(input.tool),
-        argumentsSummary: input.argumentsSummary,
+        argumentsSummary: eventSummary,
       },
     });
 
@@ -11978,6 +11982,22 @@ export function createToolGatewayService(
     }
   }
 
+  /** Validates a call's arguments. `summary` is the text a person reviews on an approval card. `forEvents` gives what the
+   *  call's events and their activity-log copies show: the text of the call's invocation as it is stored, and no more.
+   *  `forOwnRecord` is that text for a call whose invocation the gateway stores itself, for the invocation too. */
+  async function validateToolArguments(session: { companyId: string; runId?: string | null }, value: unknown) {
+    const maskSummary = await runValuesSummaryMask(session);
+    const validation = await validateToolContent({
+      maskSummary, value, direction: "arguments", sensitiveMode: "redact", promptInjectionMode: "ignore",
+    });
+    return {
+      ...validation,
+      forOwnRecord: () => eventArgumentsSummary(validation.summary, invocationArgumentsSummary(value, validation.summary, maskSummary)),
+      forEvents: (invocation: Pick<typeof toolInvocations.$inferSelect, "argumentsSummary">) =>
+        eventArgumentsSummary(validation.summary, invocation.argumentsSummary),
+    };
+  }
+
   /** The mask for a stored RESULT summary: the run's registered values (one registry read; a failed read withholds the summary) and the
    *  values this very call handed over (noted by the native-provider branch), so a session with no run masks them too. */
   async function resultSummaryMask(session: { companyId: string; runId?: string | null }, handedOver: readonly string[]): Promise<((text: string) => string) | undefined> {
@@ -12349,8 +12369,7 @@ export function createToolGatewayService(
       if (!access.allowed && access.decision !== "require_approval") {
         throw new ToolGatewayHttpError(403, access.explanation, access.reasonCode);
       }
-      const argumentsSummary = (await validateToolContent({ maskSummary: await runValuesSummaryMask(session), value: signedPayload.arguments,
-        direction: "arguments", sensitiveMode: "redact", promptInjectionMode: "ignore" })).summary;
+      const argumentsSummary = (await validateToolArguments(session, signedPayload.arguments)).forEvents(invocation);
       execution = { session, managementContext, tool, parameters: signedPayload.arguments, invocationId: invocation.id,
         companyId: invocation.companyId, agentId, userId, argumentsSummary, reasonCode: "approval_granted",
         approvedClaim: claim, matchedPolicyIds: invocation.matchedPolicyIds ?? [] };
@@ -12950,12 +12969,7 @@ export function createToolGatewayService(
         });
       }
 
-      const argumentsSummary = (await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
-        value: parameters,
-        direction: "arguments",
-        sensitiveMode: "redact",
-        promptInjectionMode: "ignore",
-      })).summary;
+      const argumentsSummary = (await validateToolArguments(session, parameters)).forEvents(invocation);
       // Validate the signed and managed payload before consuming admission.
       // Historical payload drift belongs to the expiry owner above.
       await bindVerifiedApprovalArguments(invocation, claim, signedPayload.arguments);
@@ -14614,12 +14628,7 @@ export function createToolGatewayService(
         tool,
         input.parameters ?? {},
       );
-      const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
-        value: requestedParameters,
-        direction: "arguments",
-        sensitiveMode: "redact",
-        promptInjectionMode: "ignore",
-      });
+      const argumentValidation = await validateToolArguments(session, requestedParameters);
       const decisionInput = policyInputForTool({
         session,
         tool,
@@ -14650,6 +14659,7 @@ export function createToolGatewayService(
         accessDecision,
       );
       await policyService.writeAudit(decisionInput, accessDecision);
+      const eventSummary = argumentValidation.forEvents(recorded.invocation);
       const invocationId = recorded.invocation.id;
       if (input.includeResultMeta) {
         // MCP Apps view call: its approval must run through the test path
@@ -14768,7 +14778,7 @@ export function createToolGatewayService(
           toolName: tool.name,
           policyDecision: "require_approval",
           reasonCode: accessDecision.reasonCode,
-          argumentsSummary: argumentValidation.summary,
+          argumentsSummary: eventSummary,
           metadata: {
             source: "test",
             actionRequestId: recorded.actionRequest.id,
@@ -14793,7 +14803,7 @@ export function createToolGatewayService(
             matchedPolicyIds: accessDecision.matchedPolicyIds,
             tool: tool.name,
             ...toolAuditMetadata(tool),
-            argumentsSummary: argumentValidation.summary,
+            argumentsSummary: eventSummary,
           },
         });
         return {
@@ -14818,7 +14828,7 @@ export function createToolGatewayService(
           matchedPolicyIds: accessDecision.matchedPolicyIds,
           gatewayId: session.gatewayId ?? null,
           errorMessage: accessDecision.explanation,
-          argumentsSummary: argumentValidation.summary,
+          argumentsSummary: eventSummary,
           metadata: { source: "test" },
           tool,
         });
@@ -14839,7 +14849,7 @@ export function createToolGatewayService(
             matchedPolicyIds: accessDecision.matchedPolicyIds,
             tool: tool.name,
             ...toolAuditMetadata(tool),
-            argumentsSummary: argumentValidation.summary,
+            argumentsSummary: eventSummary,
             rateLimitState: accessDecision.rateLimitState ?? null,
           },
         });
@@ -14863,7 +14873,7 @@ export function createToolGatewayService(
         companyId: input.companyId,
         agentId: input.agentId,
         userId: input.userId,
-        argumentsSummary: argumentValidation.summary,
+        argumentsSummary: eventSummary,
         reasonCode: accessDecision.reasonCode,
         matchedPolicyIds: accessDecision.matchedPolicyIds,
         timeoutMs: input.timeoutMs,
@@ -15548,12 +15558,8 @@ export function createToolGatewayService(
         tool.name === "search_tools" &&
         tool.providerType === "paperclip_virtual"
       ) {
-        const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
-          value: requestedParameters,
-          direction: "arguments",
-          sensitiveMode: "redact",
-          promptInjectionMode: "ignore",
-        });
+        const argumentValidation = await validateToolArguments(session, requestedParameters);
+        const recordSummary = argumentValidation.forOwnRecord();
         const result = await executeVirtualSearchTools(
           session,
           requestedParameters,
@@ -15590,7 +15596,7 @@ export function createToolGatewayService(
             riskLevel: "read",
             toolName: "search_tools",
             argumentsHash: argumentValidation.summary.sha256 ?? null,
-            argumentsSummary: argumentValidation.summary,
+            argumentsSummary: recordSummary,
             policyDecision: "allow",
             matchedPolicyIds: [],
             approvalState: "not_required",
@@ -15612,7 +15618,7 @@ export function createToolGatewayService(
           toolName: "search_tools",
           policyDecision: "allow",
           reasonCode: "virtual_tool_completed",
-          argumentsSummary: argumentValidation.summary,
+          argumentsSummary: recordSummary,
           resultSummary: resultValidation.summary,
           detectorMetadata: resultValidation.detectorMetadata,
           metadata: { virtualToolName: "search_tools" },
@@ -15632,7 +15638,7 @@ export function createToolGatewayService(
             tool: "search_tools",
             virtualToolName: "search_tools",
             durationMs: Date.now() - startedAt,
-            argumentsSummary: argumentValidation.summary,
+            argumentsSummary: recordSummary,
             result: summarizeResult(resultValidation.auditValue),
             resultSummary: resultValidation.summary,
             promptInjection: resultValidation.detectorMetadata,
@@ -15682,17 +15688,12 @@ export function createToolGatewayService(
         governedRemote = governed.remote;
       }
 
-      const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
-        value: requestedParameters,
-        direction: "arguments",
-        sensitiveMode: "redact",
-        promptInjectionMode: "ignore",
-      });
+      const argumentValidation = await validateToolArguments(session, requestedParameters);
       let recoveredGitHubPublication: { content: string; data: unknown } | undefined;
       /** A keyed retry collecting its provider task (MCP Tasks); it may only attach to that task. */
       let retryingMcpTaskRecordId: string | null = null;
       let effectiveParameters: unknown = requestedParameters;
-      let effectiveArgumentsSummary = argumentValidation.summary;
+      let effectiveArgumentsSummary: ReturnType<typeof summarizeToolValue>;
 
       if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read") {
         const unresolved = await unresolvedRecoveryToolInvocation(db, {
@@ -16067,12 +16068,7 @@ export function createToolGatewayService(
           );
         }
         const storedParameters = signedPayload.arguments;
-        const storedArgumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(session),
-          value: storedParameters,
-          direction: "arguments",
-          sensitiveMode: "redact",
-          promptInjectionMode: "ignore",
-        });
+        const storedArgumentValidation = await validateToolArguments(session, storedParameters);
         const storedCanonical = canonicalToolArguments(storedParameters);
         if (
           ![
@@ -16140,7 +16136,7 @@ export function createToolGatewayService(
         });
         invocationId = storedInvocation.id as typeof invocationId;
         effectiveParameters = storedParameters;
-        effectiveArgumentsSummary = storedArgumentValidation.summary;
+        effectiveArgumentsSummary = storedArgumentValidation.forEvents(storedInvocation);
         await db
           .update(toolInvocations)
           .set({
@@ -16195,6 +16191,7 @@ export function createToolGatewayService(
         );
         await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
         invocationId = recorded.invocation.id;
+        effectiveArgumentsSummary = argumentValidation.forEvents(recorded.invocation);
         if (recorded.replayed && input.runTarget) {
           if (!accessDecision.allowed) {
             throw new ToolGatewayHttpError(policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode);
@@ -16798,12 +16795,7 @@ export function createToolGatewayService(
       }
 
       const requestedParameters = input.parameters ?? {};
-      const argumentValidation = await validateToolContent({ maskSummary: await runValuesSummaryMask(sessionLike),
-        value: requestedParameters,
-        direction: "arguments",
-        sensitiveMode: "redact",
-        promptInjectionMode: "ignore",
-      });
+      const argumentValidation = await validateToolArguments(sessionLike, requestedParameters);
 
       const decisionInput = policyInputForTool({
         session: sessionLike,
@@ -16821,6 +16813,7 @@ export function createToolGatewayService(
       );
       await policyService.writeAudit(decisionInput, accessDecision, undefined, decided.context);
       invocationId = recorded.invocation.id;
+      const eventSummary = argumentValidation.forEvents(recorded.invocation);
 
       if (recorded.replayed) {
         return recorded.invocation.resultSummary;
@@ -16853,7 +16846,7 @@ export function createToolGatewayService(
           matchedPolicyIds: accessDecision.matchedPolicyIds,
           gatewayId: sessionLike.gatewayId ?? null,
           errorMessage: accessDecision.explanation,
-          argumentsSummary: argumentValidation.summary,
+          argumentsSummary: eventSummary,
           tool,
         });
         await writeAudit({
@@ -16870,7 +16863,7 @@ export function createToolGatewayService(
             matchedPolicyIds: accessDecision.matchedPolicyIds,
             tool: input.tool,
             ...toolAuditMetadata(tool),
-            argumentsSummary: argumentValidation.summary,
+            argumentsSummary: eventSummary,
             rateLimitState: accessDecision.rateLimitState ?? null,
           },
         });
@@ -16910,7 +16903,7 @@ export function createToolGatewayService(
           reasonCode: "profile_allows_tool",
           tool: input.tool,
           ...toolAuditMetadata(tool),
-          argumentsSummary: argumentValidation.summary,
+          argumentsSummary: eventSummary,
         },
       });
 
@@ -16946,7 +16939,7 @@ export function createToolGatewayService(
           toolName: tool.name,
           policyDecision: "allow",
           reasonCode: "tool_completed",
-          argumentsSummary: argumentValidation.summary,
+          argumentsSummary: eventSummary,
           resultSummary: resultValidation.summary,
           detectorMetadata: resultValidation.detectorMetadata,
           tool,
@@ -17006,7 +16999,7 @@ export function createToolGatewayService(
           policyDecision: failedToolCallDecision(reasonCode, status === 504),
           reasonCode,
           ...failedCallEventError(err, reasonCode),
-          argumentsSummary: argumentValidation.summary,
+          argumentsSummary: eventSummary,
           metadata:
             err instanceof ToolContentValidationError
               ? { findings: err.findings, promptInjection: err.detectorMetadata }
@@ -17026,7 +17019,7 @@ export function createToolGatewayService(
             reasonCode,
             tool: input.tool,
             ...toolAuditMetadata(tool),
-            argumentsSummary: argumentValidation.summary,
+            argumentsSummary: eventSummary,
             durationMs: Date.now() - startedAt,
             error: message,
             ...(err instanceof ToolContentValidationError ? { promptInjection: err.detectorMetadata } : {}),
