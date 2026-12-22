@@ -24,7 +24,7 @@ use crate::durable::{
     CommandExecutor, CursorCloudLaunchProfile, DurableRunnerConfig, DurableRunnerError,
     EventPriority, OpenCodeLaunchProfile, PolledEvent, TerminalDeliveryReconciliation,
     PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_START_NO_ANSWER,
-    PROVIDER_STATE_INCOMPATIBLE,
+    PROVIDER_START_STOPPED, PROVIDER_STATE_INCOMPATIBLE,
 };
 use crate::provider_bridge::{
     authorized_tool_catalog_digest, semantic_value_digest, AuthorizedToolSet, DurableReplayFilter,
@@ -529,16 +529,25 @@ fn keep_start_class(wrapped: DurableRunnerError, start: &DurableRunnerError) -> 
     }
 }
 
+/// Fork: the controller's wait for this command. `providerStartRestoringWaitMs` is the longer one, sent besides the ordinary
+/// one while the machine's disk is still coming back. Only a Runner that ends a start on a stop may read it: an older one
+/// ignores it, so a controller waits that long only for a Runner that names `startStopVersion`.
+fn provider_start_wait_ms(payload: &Value) -> Option<u64> {
+    let wait = |field: &str, bounds: std::ops::RangeInclusive<u64>| {
+        payload
+            .get(field)
+            .and_then(Value::as_u64)
+            .filter(|wait| bounds.contains(wait))
+    };
+    wait("providerStartRestoringWaitMs", 60_000..=600_000)
+        .or_else(|| wait("providerStartWaitMs", 1..=600_000))
+}
+
 /// Fork: when a provider start inside this command must end. The controller says how long it waits for the command, and it
 /// waits from the Runner's sign-in, so from about now. Only commands that can start a provider carry the field; a command
 /// without it changes nothing. A short wait keeps at most half of itself back.
 fn provider_start_deadline(command: &Command) -> Option<std::time::Instant> {
-    let wait = command
-        .payload
-        .get("providerStartWaitMs")
-        .and_then(Value::as_u64)
-        .filter(|wait| (1..=600_000).contains(wait))?;
-    let wait = std::time::Duration::from_millis(wait);
+    let wait = std::time::Duration::from_millis(provider_start_wait_ms(&command.payload)?);
     std::time::Instant::now().checked_add(wait - PROVIDER_START_RESERVE.min(wait / 2))
 }
 
@@ -2405,6 +2414,8 @@ pub struct CodexCommandExecutor {
     startup_command: Option<ProviderStartupCommand>,
     /// Fork: when a provider start inside the running command must end (see `provider_start_deadline`).
     provider_start_deadline: Option<std::time::Instant>,
+    /// Fork: raised when the controller asks for a stop while the running command starts a provider.
+    stop_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     startup_terminal_result_ids: Option<(String, String)>,
     startup_evidence_error: Option<DurableRunnerError>,
     /// This runner process retired the fence of a provider launch that failed
@@ -2440,6 +2451,7 @@ impl CodexCommandExecutor {
             cursor_cloud_launch_profile: None,
             startup_command: None,
             provider_start_deadline: None,
+            stop_signal: None,
             startup_terminal_result_ids: None,
             startup_evidence_error: None,
             failed_startup_retired: false,
@@ -2777,14 +2789,19 @@ impl CodexCommandExecutor {
                 )
             }),
             start_deadline,
+            self.stop_signal.clone(),
             &mut |observation| {
                 self.observe_startup(observation).map_err(|error| {
                     crate::local_runner::LocalRunnerError::invalid(error.to_string())
                 })
             },
         );
+        let stop_asked = self
+            .stop_signal
+            .as_ref()
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed));
         // Fork: read before the fence below is retired with its facts.
-        let no_answer = start_deadline.is_some()
+        let no_answer = (start_deadline.is_some() || stop_asked)
             && launched.is_err()
             && self
                 .state
@@ -2829,7 +2846,10 @@ impl CodexCommandExecutor {
                 state.config.provider
             ))
             .with_provider_failure(error.provider_failure());
-            if no_answer {
+            // Fork: a start that a stop ended says so.
+            if no_answer && stop_asked {
+                failure.with_classification(PROVIDER_START_STOPPED)
+            } else if no_answer {
                 failure.with_classification(PROVIDER_START_NO_ANSWER)
             } else {
                 failure
@@ -7036,6 +7056,10 @@ impl CodexCommandExecutor {
 }
 
 impl CommandExecutor for CodexCommandExecutor {
+    fn watch_for_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.stop_signal = Some(stop);
+    }
+
     fn host_park_ready(&mut self) -> Result<bool, DurableRunnerError> {
         self.save_before_provider_writes(false)?;
         let Some(state) = self.state.as_ref() else {
@@ -7207,7 +7231,7 @@ impl CommandExecutor for CodexCommandExecutor {
                                 "code": "provider_start_timing",
                                 "provider": provider,
                                 "openedMs": u64::try_from(received.elapsed().as_millis()).unwrap_or(u64::MAX),
-                                "waitMs": command.payload.get("providerStartWaitMs"),
+                                "waitMs": provider_start_wait_ms(&command.payload),
                             }),
                         ));
                     }
@@ -7249,6 +7273,7 @@ impl CommandExecutor for CodexCommandExecutor {
         self.startup_command = None;
         self.startup_terminal_result_ids = None;
         self.provider_start_deadline = None;
+        self.stop_signal = None;
         if let Some(provider) = self.provider.as_mut() {
             provider.end_start();
         }

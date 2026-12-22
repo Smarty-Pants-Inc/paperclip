@@ -205,6 +205,9 @@ const PI_START_LIMIT_ENVIRONMENT: &str = "PAPERCLIP_PI_START_LIMIT_MS";
 /// Fork: the driver ends first, so that its own report of a silent Pi still reaches the Runner inside the Runner's limit.
 const PI_START_LIMIT_MARGIN: Duration = Duration::from_secs(2);
 
+/// Fork: how often a waiting start looks for a stop, and how long an answer on its way still has once there is one.
+const START_STOP_GRACE: Duration = Duration::from_millis(50);
+
 fn pi_start_limit_ms(deadline: std::time::Instant) -> String {
     let left = deadline
         .saturating_duration_since(std::time::Instant::now())
@@ -1033,6 +1036,8 @@ pub struct CodexProvider {
     completed_tail_not_quiet: bool,
     /// Fork: bounds every request of the command that started this provider; cleared when that command ends.
     start_deadline: Option<std::time::Instant>,
+    /// Fork: raised when the controller asks for a stop during that command; cleared with it.
+    start_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -1257,6 +1262,7 @@ impl CodexProvider {
             cursor_cloud_launch_profile,
             completion_contract,
             None,
+            None,
             observe,
         )
     }
@@ -1273,6 +1279,7 @@ impl CodexProvider {
         cursor_cloud_launch_profile: Option<&CursorCloudLaunchProfile>,
         completion_contract: Option<(&str, &[String])>,
         start_deadline: Option<std::time::Instant>,
+        start_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         observe: &mut dyn FnMut(ProviderStartupObservation) -> Result<(), LocalRunnerError>,
     ) -> Result<Self, LocalRunnerError> {
         config.validate()?;
@@ -1537,6 +1544,7 @@ impl CodexProvider {
             last_receive_timed_out: false,
             completed_tail_not_quiet: false,
             start_deadline,
+            start_stop,
         };
         let mut stage = ProviderStartupStage::Initialize;
         let initialized_result = (|| -> Result<(), LocalRunnerError> {
@@ -1682,6 +1690,14 @@ impl CodexProvider {
     /// Fork: the command that started this provider has ended.
     pub(crate) fn end_start(&mut self) {
         self.start_deadline = None;
+        self.start_stop = None;
+    }
+
+    /// Fork: the controller asked for a stop while this provider starts.
+    fn start_stopped(&self) -> bool {
+        self.start_stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     pub(crate) fn retire_failed_startup(&mut self) -> Option<ProcessExitFact> {
@@ -4403,19 +4419,46 @@ impl CodexProvider {
         self.last_request_got_no_reply = false;
         self.send_frame(&json!({"id": request_id, "method": method, "params": params}))
             .map_err(ProviderRequestError::Ambiguous)?;
+        let mut waiting_since = std::time::Instant::now();
+        let mut stop_until = None;
         loop {
-            let remaining = deadline.map_or(Duration::from_secs(30), |deadline| {
-                deadline.saturating_duration_since(std::time::Instant::now())
-            });
+            // Fork: while a start watches for a stop, the wait below runs in short parts, so its length counts from the last line.
+            let remaining = deadline.map_or(
+                Duration::from_secs(30)
+                    .saturating_sub(waiting_since.elapsed())
+                    .max(Duration::from_millis(1)),
+                |deadline| deadline.saturating_duration_since(std::time::Instant::now()),
+            );
+            // Fork: the controller asked for a stop. An answer that is already on its way is still read; then the start ends.
+            if self.start_stopped()
+                && *stop_until.get_or_insert_with(|| std::time::Instant::now() + START_STOP_GRACE)
+                    <= std::time::Instant::now()
+            {
+                self.last_request_got_no_reply = true;
+                return Err(ProviderRequestError::Ambiguous(LocalRunnerError::invalid(
+                    format!(
+                        "Provider {method} was given up because the controller asked for a stop"
+                    ),
+                )));
+            }
             if remaining.is_zero() {
                 self.last_request_got_no_reply = true;
                 return Err(ProviderRequestError::Ambiguous(LocalRunnerError::invalid(
                     format!("Provider {method} exceeded its bounded response deadline"),
                 )));
             }
+            let part = if self.start_stop.is_some() {
+                remaining.min(START_STOP_GRACE)
+            } else {
+                remaining
+            };
             let line = self
-                .receive_provider_stdout_line(remaining)
+                .receive_provider_stdout_line(part)
                 .map_err(ProviderRequestError::Ambiguous)?;
+            if line.is_none() && self.last_receive_timed_out && part < remaining {
+                continue; // Fork: only this part of the wait is over.
+            }
+            waiting_since = std::time::Instant::now();
             let Some(line) = line else {
                 let exit = self
                     .process
