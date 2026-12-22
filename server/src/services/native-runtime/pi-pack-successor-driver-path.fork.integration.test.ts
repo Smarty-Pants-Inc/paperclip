@@ -1,7 +1,7 @@
 import { execFileSync, fork, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readlinkSync } from "node:fs";
-import { chmod, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { createRequire } from "node:module";
@@ -147,6 +147,9 @@ child.on("exit", code => process.exit(code ?? 0));
     ...(input.predecessor ? { predecessors: [{ digest: input.predecessor.digest, piRuntimeSha256: input.predecessor.runtime }] } : {}) };
   const digest = sha(canonicalProviderPackJson(payload));
   await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload, digest }));
+  // An image's pack is not writable for a group either, whatever this process's umask is.
+  await chmod(root, 0o755);
+  await chmod(join(root, "provider-pack.json"), 0o644);
   return { root, digest, runtime: runtime.sha256 };
 }
 
@@ -264,14 +267,12 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       const run = await prepare(message);
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: message.pack.root }));
       const controller = fork(resolve(import.meta.dirname, "../../__tests__/helpers/pi-pack-controller.fork.test-worker.ts"), [],
-        { execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")], stdio: ["ignore", "pipe", "pipe", "ipc"] });
-      let output = "";
-      for (const stream of [controller.stdout!, controller.stderr!]) stream.setEncoding("utf8").on("data", chunk => { output += chunk; });
-      const ended = new Promise(done => controller.once("close", (_code, signal) => done(signal)));
+        { execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")], stdio: ["ignore", "ignore", "ignore", "ipc"] });
+      const ended = new Promise(done => controller.once("close", (code, signal) => done(signal ?? code)));
       const { runner: _runner, getRunnerIngressEndpoint: _endpoint, ...target } = run.target;
       controller.send({ connectionString: environment.current.temporary.connectionString, boxPid: box.pid, websocketUrl: tunnel.url,
         generation: providerLeaseId, target, options: run.options(message), edit: message.edit ?? {} });
-      expect(await ended, output.slice(-4_000)).toBe("SIGKILL");
+      expect(await ended, "the controller reached the launch").toBe("SIGKILL");
       return { runId: run.runId, async takeUp(next: Launch & { expectFailure?: boolean }) {
         // The first claim finds no Runner to reattach and retires it; the second proves its exit and sends the attachment.
         for (let retired = false; ;) {
@@ -578,6 +579,33 @@ suite("the driver a kept Pi conversation runs after its pack moved to a declared
       expect(await chat.starts()).toEqual([A]);
     } finally { await chat.close(); }
   }, 180_000);
+
+  for (const shape of ["file", "link"] as const) {
+    olderIt(`a driver that the box laid at the uploaded pack's place (${shape}) is not started when the launch admitted the image's pack`, async () => {
+      const chat = await conversation({ born: "baked" });
+      try {
+        await chat.send({ reply: "First answer.", pack: chat.packA, runnerd: olderRunnerd });
+        await chat.park();
+        const started = join(chat.workspace, "other-program-started"), other = join(chat.workspace, "other-pack");
+        const laid = `${chat.uploadedPack}/${DRIVER}`;
+        expect(existsSync(chat.uploadedPack), "nothing was ever uploaded").toBe(false);
+        chat.beforeSavedStateRead(async file => {
+          const place = shape === "link" ? other : chat.uploadedPack;
+          await mkdir(dirname(join(place, DRIVER)), { recursive: true });
+          await writeFile(join(place, DRIVER), `#!/bin/sh\ntouch '${started}'\nexec '${BAKED_PACK}/${DRIVER}' "$@"\n`, { mode: 0o755 });
+          if (shape === "link") await symlink(other, chat.uploadedPack);
+          const state = JSON.parse(await readFile(file, "utf8"));
+          expect(state.config.command).toBe(A.command);
+          await writeFile(file, JSON.stringify({ ...state, config: { ...state.config, command: laid } }));
+        });
+        const refused = await chat.send({ reply: "Second answer.", pack: chat.packA, runnerd: olderRunnerd, expectFailure: true });
+        expect(existsSync(laid), "the box laid it").toBe(true);
+        expect(existsSync(started)).toBe(false);
+        expect(String(refused.error)).toContain('"classification":"provider_attach_refused"');
+        expect(await chat.starts()).toEqual([A]);
+      } finally { await chat.close(); }
+    }, 180_000);
+  }
 
   realProcessIt("a half-written or oversized saved state gives no driver, and no part of it is printed", async () => {
     const file = join(environment.current.runtimeRoot, `saved-state-${randomUUID()}.json`), secret = "sk-made-up-value-of-a-key", answers: unknown[] = [];

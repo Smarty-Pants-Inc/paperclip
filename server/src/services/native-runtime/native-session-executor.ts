@@ -78,7 +78,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 // Fork (pi_rpc): a declared successor pack, and the driver it runs.
-import { PI_PACK_DRIVER_PATH, piPackDriver, readColdPiLaunch, readPiDriverCommandCapability, readRemotePiDriver } from "./pi-pack-successor.fork.js";
+import { PI_PACK_DRIVER_PATH, piPackDriver, readColdPiLaunch, readPiDriverCommandCapability, readRemotePiDriver, trustedPiPackRoots } from "./pi-pack-successor.fork.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
@@ -477,7 +477,7 @@ import { planReviewConfirmationInput } from "./native-plan-review-card.js";
 import { redactNativeResultText, redactSensitiveText } from "../../redaction.js";
 import { classifyRemoteConnectionError } from "../remote-connection-failure.js";
 import { resolvePaperclipRunnerBinary, resolvePaperclipRunnerBinaryAsync, resolveRemotePaperclipRunnerBinary, verifiedBundledRemoteRunnerBinary } from "./native-codex-runner.js";
-import { DEFAULT_REMOTE_PROVIDER_PACK, resolveRemoteOpenCodeArtifacts } from "./remote-opencode-runtime.js";
+import { resolveRemoteOpenCodeArtifacts } from "./remote-opencode-runtime.js";
 import {
   createNativeRunTrace,
   isNativeRunRootHistoricalSpan,
@@ -27310,13 +27310,12 @@ async function createRunnerdBackendWithinSessionClaim(
           piProxyPath: posix.join(activeRemoteProviderPackRoot, PI_PACK_DRIVER_PATH),
           // Fork (pi_rpc): a conversation that moved to a successor pack starts that pack's driver, when this runnerd can.
           runnerTakesPiDriverCommand: () => remoteNativeArtifacts?.takesPiDriverCommand() === true,
-          // When it can't, the attachment names the driver in the box's own saved Runner state, if it is a pack's: the
-          // admitted one, the box image's or the uploaded one.
-          readSavedPiDriver: async () => remoteCommandRunner && remoteStateDirectory
+          // When it can't, the attachment names the driver in the box's own saved Runner state, if it is the driver of a pack
+          // that this launch can vouch for.
+          readSavedPiDriver: async () => remoteCommandRunner && remoteStateDirectory && activeRemoteProviderPackRoot
             ? readRemotePiDriver(remoteCommandRunner, posix.join(remoteStateDirectory, runnerProviderStateFilename(input.execution)),
-              [activeRemoteProviderPackRoot, DEFAULT_REMOTE_PROVIDER_PACK, stagedRemoteProviderPackRoot,
-                ...(remoteNativeArtifacts?.providerPackInventory() ?? []).map(({ root }) => root)].filter(root => root !== null)) : null,
-          onUnsentPiDriverRenamed: renamed => {
+              trustedPiPackRoots(activeRemoteProviderPackRoot, remoteNativeArtifacts?.providerPackInventory() ?? [])) : null,
+          onUnsentPiDriverRenamed: (renamed: { commandId: string; payload: Record<string, unknown>; previousCommand: string }) => {
             // The retired-Runner receipt holds the queued attachment's digest. This one field is the only change it follows.
             const receipt = input.unsentAttachAfterRetiredRunnerExit;
             const proven = { ...renamed.payload, provider: { ...record(renamed.payload.provider), command: renamed.previousCommand } };

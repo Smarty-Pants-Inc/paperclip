@@ -37,6 +37,7 @@ process.once("message", async (input: { connectionString: string; boxPid: number
         generation: input.generation, refresh: async () => endpoint, close: async () => {} };
       return endpoint;
     } },
-  }).catch((error: unknown) => { console.error("The controller ended before the launch", error); });
-  process.exit(1);
+  }).catch((error: unknown) => { process.exitCode = error instanceof Error ? 3 : 4; });
+  // Its own errors can quote what it was given, so it says only that it ended before the launch, and how.
+  process.exit();
 });

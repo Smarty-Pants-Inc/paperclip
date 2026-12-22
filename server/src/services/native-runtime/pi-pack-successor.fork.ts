@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import { canonicalProviderPackJson, providerPackProxy, type AdmittedProviderPackReceipt, type ProviderPackIdentity } from "./provider-pack-compatibility.js";
+import { canonicalProviderPackJson, providerPackProxy, type AdmittedProviderPackReceipt, type ProviderPackIdentity,
+  type ProviderPackInstallation } from "./provider-pack-compatibility.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import type { ProviderPackBinding } from "./remote-provider-pack-authority.js";
@@ -28,6 +30,17 @@ const SAVED_PI_DRIVER_SCRIPT = `try{const f=require("node:fs"),d=f.openSync(proc
 if(!t.isFile()||t.size>16777216)throw 0;const s=JSON.parse(f.readFileSync(d,"utf8"));
 const c=s&&s.schema==="paperclip.runner.codex-provider-state.v1"&&s.config&&s.config.provider==="pi_rpc"?s.config:{};
 process.stdout.write(JSON.stringify({command:c.command??null,model:c.model??null}))}catch{process.stderr.write("saved_pi_driver_unreadable");process.exitCode=1}`;
+
+/** The pack roots whose driver this launch may start: the one it admitted, and a sealed pack in a place that the checked
+ * Runner reports as protected (the box image's: root's, no link, not writable), as admission asks of an installed pack. The
+ * box can write the uploaded root, so that one counts only when this launch admitted the pack in it. */
+export function trustedPiPackRoots(admittedRoot: string, inventory: readonly ProviderPackInstallation[]): string[] {
+  const sealed = ({ manifest }: ProviderPackInstallation) => {
+    const pack = manifest as Partial<ProviderPackIdentity> | null;
+    return !!pack?.payload?.pi_rpc && pack.digest === `sha256:${createHash("sha256").update(canonicalProviderPackJson(pack.payload)).digest("hex")}`;
+  };
+  return [admittedRoot, ...inventory.filter(pack => pack.immutable && sealed(pack)).map(({ root }) => root)];
+}
 
 /** The driver command and the model in a stopped Runner's own provider state on its box: what a Runner accepted last. Null
  * when the state can't be read, or names anything but the driver of a pack in one of `packRoots`: the box can write that
