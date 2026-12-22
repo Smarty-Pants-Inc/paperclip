@@ -382,8 +382,10 @@ describe("the operator's tasks.privacy key, on the running server", () => {
         { title: "Publish release", status: "backlog", visibility },
       ],
     });
+    // The plan's own wakes: the server also wakes this agent to recover its earlier failed runs, at any time.
     const wakes = () => db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
-      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, standing.agentId)));
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, standing.agentId),
+        sql`${agentWakeupRequests.payload}->>'mutation' = 'accepted_plan_decomposition'`));
     const before = await wakes();
     expectRefused(await submit("private"));
     const claims = await ada("GET", endpoint);
