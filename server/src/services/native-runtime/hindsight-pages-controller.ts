@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, type Db } from "@paperclipai/db";
+import { safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
 import { hindsightPagesPublisherInvocation, loadHindsightPagesProgram, type HindsightPagesMode, type HindsightPagesProgram } from "./hindsight-pages-publisher-program.js";
 
 /** The one first-input line of every run with Pages: constant (cache-friendly), no digests, no claim of success. */
@@ -39,11 +40,44 @@ export type PagesBoxRecord = {
   distrusted?: string | null;
   /** Why the guard deselected the accepted generation before a first input; the next publication reports it as replaced. */
   deselected?: string | null;
+  /** Whose pages (ownerKey) the box may hold beside this record's own: those there when its wipe failed, and those a restored disk
+   * may have brought back. No record of a proven wipe has it. */
+  mayHold?: string[];
+  /** Whose pages the box ever held before this record's epoch: a restored disk may bring them back. */
+  everHeld?: string[];
+  /** The restores of the box's disk (restoredFromSnapshotAt, as its lease rows have it) that this record's proven wipe came after. */
+  wipedRestores?: string[];
+};
+
+type PagesOwner = { agentId: string; scope: string };
+const ownerKey = (owner: PagesOwner): string => `${owner.agentId}:${owner.scope}`;
+/** Of a box that named an epoch no record of ours has, whose record does not say, or that was restored from nobody knows what: anyone's. */
+const HELD_FOR_ANYONE = "anyone";
+/** Whose pages the box may hold by this record alone. N is saved as risen before its generation is sent. An isolated record of an
+ * earlier build does not say whose pages its failed wipe left. */
+const holdersOf = (record: PagesBoxRecord): string[] =>
+  [...new Set([...(record.mayHold ?? (record.isolated ? [HELD_FOR_ANYONE] : [])), ...(record.nextN > 1 ? [ownerKey(record.owner)] : [])])];
+/** Whose pages it ever held before. A record of an earlier build does not say; before a first epoch there were none. */
+const heldBefore = (record: PagesBoxRecord): string[] => record.everHeld ?? (record.epoch > 1 ? [HELD_FOR_ANYONE] : []);
+/** Takes the box out of use, and keeps whose pages it may hold. */
+const isolateBox = async (store: PagesBoxStore, record: PagesBoxRecord, why: string) => {
+  record.mayHold = holdersOf(record);
+  record.isolated = why;
+  await store.save(record).catch(() => undefined);
 };
 
 export type PagesBoxStore = {
-  /** The newest record kept for this box, and the highest epoch any record for it ever took. */
-  load(): Promise<{ record: PagesBoxRecord | null; maxEpoch: number }>;
+  /** The newest record kept for this box, and the highest epoch any record for it ever took. `restores`: every restore of its disk
+   * that its lease rows name. While no proven wipe came after one of them, the record's mayHold also has everyone whose pages this
+   * box, or the one it was restored from, ever held; so each save made from it keeps them. */
+  load(): Promise<{ record: PagesBoxRecord | null; maxEpoch: number; restores: string[] }>;
+  /** Saves that record when a restore added to it. A later attempt of the same run writes over its lease row, and once the restart
+   * counts as handled no row names the restore any more. */
+  rememberRestored(): Promise<void>;
+  /** By the lease rows alone, without asking the box: may it hold pages of anyone but this owner (null: not known, so of anyone)?
+   * No for a box that never had any, and for one proven empty since. While a restore of its disk is open, whatever this box, or the
+   * box it was restored from, ever held counts again; with no record of this box and no source named, anyone's pages do. */
+  mayHoldPagesOfAnother(owner: PagesOwner | null): Promise<boolean>;
   save(record: PagesBoxRecord): Promise<void>;
   /** This run is still the one the lease serves and the box record still names this owner and epoch. */
   stillCurrent(record: PagesBoxRecord): Promise<boolean>;
@@ -77,6 +111,9 @@ type Readback = {
   reader_state_complete?: boolean; home_link?: string; home_link_ok?: boolean;
 };
 
+/** The publisher's own words, or no_reply with an error's kind. Anything else it says is free text, and stays out of records and logs. */
+const PUBLISHER_ERROR = /^(?:[a-z][a-z0-9_]{0,39}|no_reply:[A-Za-z0-9_.:-]{1,80})$/;
+
 class Guest {
   constructor(private readonly runner: PagesGuestRunner, private readonly program: HindsightPagesProgram) {}
   async call(mode: HindsightPagesMode, args: Array<string | number>, stdin?: string) {
@@ -88,10 +125,10 @@ class Guest {
       obj = JSON.parse(result.stdout.trim().split("\n").pop() ?? "") as Record<string, unknown>;
       if (!obj || typeof obj !== "object") throw new Error("no_output");
     } catch (error) { // a lost or unreadable reply is never success; the next readback settles it
-      obj = { ok: false, error: `no_reply:${error instanceof Error ? error.message.slice(0, 80) : "unknown"}` };
+      obj = { ok: false, error: `no_reply:${safeErrorCauseCode(error)}` }; // never its message: a provider's can hold anything
     }
     return { ok: obj.ok === true, obj, ms: Date.now() - started, readback: (obj.readback ?? null) as Readback | null,
-      error: typeof obj.error === "string" ? obj.error : obj.ok === true ? null : "failed" };
+      error: typeof obj.error === "string" ? PUBLISHER_ERROR.test(obj.error) ? obj.error : "publisher_error" : obj.ok === true ? null : "failed" };
   }
 }
 
@@ -100,7 +137,7 @@ function treeMismatch(rb: Readback | null, record: PagesBoxRecord, gen: Generati
   if (!rb?.base || rb.base.mode !== "0o711" || rb.base.uid !== 0 || rb.base.gid !== 0) return "base";
   if (rb.epoch !== record.epoch) return "epoch";
   // The box user's ~/hindsight-pages must be the root-owned link to the selector (the publisher keeps it).
-  if (rb.home_link_ok !== true) return `home_link:${rb.home_link ?? "unknown"}`;
+  if (rb.home_link_ok !== true) return rb.home_link === "missing" ? "home_link:missing" : "home_link"; // never where it points to
   const g = gen.gen;
   const live = state === "staged" ? record.accepted?.gen ?? null : null;
   if (state === "selected" && rb.selector !== g) return "selector";
@@ -160,14 +197,13 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
   if (!loaded) return finish(null, "record_unreadable");
   let record = loaded.record;
   const owner = { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope };
-  const sameOwner = record !== null && record.owner.agentId === owner.agentId && record.owner.scope === owner.scope
+  // An isolated box starts over: only a retire that proves it empty, with no reader or publisher left, lifts the mark.
+  const sameOwner = record !== null && !record.isolated && record.owner.agentId === owner.agentId && record.owner.scope === owner.scope
     && typeof record.lease8 === "string";
-  if (record?.isolated) return finish(null, `box_isolated:${record.isolated}`, record);
   const currentLease8 = input.leaseId.replace(/[^a-z0-9]/g, "").slice(0, 8);
   if (currentLease8.length !== 8) return finish(null, "lease_id_unusable", record ?? undefined);
 
-  const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await input.store.save(rec).catch(() => undefined); };
-  const boundary = (previousEpoch: number) => retireBox(guest, input.store, record, Math.max(loaded.maxEpoch, previousEpoch), owner, input.box, currentLease8);
+  const boundary = (previousEpoch: number) => retireBox(guest, input.store, record, Math.max(loaded.maxEpoch, previousEpoch), owner, input.box, currentLease8, loaded.restores);
 
   if (!sameOwner) { // the guard normally did this before the first input
     const next = await boundary(record?.epoch ?? 0);
@@ -218,7 +254,7 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
       status: { generation: gen.gen, human_only: true, digest: gen.genDigest } }));
     receipt.publish_ms = (receipt.publish_ms ?? 0) + (Date.now() - started);
     if (!staged.ok) {
-      if (staged.error === "generation_limit") await isolate(rec, "generation_limit");
+      if (staged.error === "generation_limit") await isolateBox(input.store, rec, "generation_limit");
       return `stage:${staged.error}`;
     }
     rec.pending = gen;
@@ -324,25 +360,70 @@ export async function startHindsightPagesRun(input: PagesRunStartInput): Promise
 
 /** A boundary (no record, another agent or entitlement) takes a new per-box epoch by CAS in the box: kill, wipe, verify. */
 async function retireBox(guest: Guest, store: PagesBoxStore, record: PagesBoxRecord | null, maxEpoch: number,
-  owner: PagesBoxRecord["owner"], box: string, lease8: string): Promise<PagesBoxRecord | string> {
-  const isolate = async (rec: PagesBoxRecord, why: string) => { rec.isolated = why; await store.save(rec).catch(() => undefined); };
-  if (record && record.unconfirmedRuns.length > 0) { await isolate(record, "records_unconfirmed"); return "box_isolated:records_unconfirmed"; }
+  owner: PagesBoxRecord["owner"], box: string, lease8: string, restores: string[]): Promise<PagesBoxRecord | string> {
+  if (record && record.unconfirmedRuns.length > 0) { await isolateBox(store, record, "records_unconfirmed"); return "box_isolated:records_unconfirmed"; }
   let previous = record?.epoch ?? 0, epoch = Math.max(maxEpoch, previous) + 1;
+  let mayHold = record ? holdersOf(record) : [];
+  const everHeld = () => [...new Set([...(record ? heldBefore(record) : []), ...mayHold])];
   let retired = await guest.call("retire", [previous, epoch]);
-  if (retired.error === "epoch_cas" && typeof retired.obj.epoch === "number" && retired.obj.epoch > previous) {
-    // The box holds an epoch no record here knows (a lost record): retire from it; the epoch still only rises.
+  if (retired.error === "epoch_cas" && typeof retired.obj.epoch === "number" && retired.obj.epoch !== previous) {
+    // The box holds another epoch than the record (a lost record, or a retire that never reached the box): retire from the
+    // box's; the epoch still only rises.
+    if (retired.obj.epoch > previous) { // someone published here without a record: remembered before the box is asked again
+      mayHold = [...mayHold, HELD_FOR_ANYONE];
+      await store.save({ schema: 1, box, epoch: previous, owner, lease8, rev: record?.rev ?? 0, accepted: null, previous: null, pending: null,
+        nextN: 1, isolated: "retire:epoch_unknown", unconfirmedRuns: [], mayHold, everHeld: everHeld() }).catch(() => undefined);
+    }
     previous = retired.obj.epoch; epoch = Math.max(epoch, previous + 1);
     retired = await guest.call("retire", [previous, epoch]);
   }
   const fresh: PagesBoxRecord = { schema: 1, box, epoch, owner, lease8, rev: record?.rev ?? 0,
-    accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [] };
+    accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [], everHeld: everHeld() };
   if (retired.error === "home_link_blocked") return "home_link_blocked"; // refused before any change
   if (!retired.ok) { // the old epoch, kill, readers or wipe could not be verified: never reuse this box for Pages
-    await isolate({ ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0) }, `retire:${retired.error ?? "unverified"}`);
+    await isolateBox(store, { ...fresh, epoch: Math.max(epoch, record?.epoch ?? 0), mayHold }, `retire:${retired.error ?? "unverified"}`);
     return `retire_unverified:${retired.error ?? "unverified"}`;
   }
+  if (restores.length > 0) fresh.wipedRestores = restores; // those known before the wipe was asked for
   await store.save(fresh);
   return fresh;
+}
+
+/** The server's own way to take the pages off a box when the publisher did not: a short shell command that needs nothing
+ * of the publisher but its folder. It deletes the pages instead of closing the folder, whose mode a late recover or retire of
+ * the publisher would open again; without the pages such a command finds nothing to select. The publisher's epoch and lock
+ * stay. The folder is root's, so another user goes through sudo. Exit 0 only when a second look finds nothing left. */
+const CLEAR_SCRIPT = `d=${HINDSIGHT_PAGES_BASE}; [ -e "$d" ] || exit 0; s="sudo -n"; [ -O "$d" ] && s=
+pages() { $s find "$d" -mindepth 1 -maxdepth 1 ! -name .epoch ! -name .lock "$@"; }
+pages -exec rm -rf -- {} + && left=$(pages) && [ -z "$left" ]`;
+const CLEAR_TIMEOUT_MS = 10_000, CLEAR_FIRST_PAUSE_MS = 1_000, CLEAR_LONGEST_PAUSE_MS = 5_000;
+/** How long one attempt to start waits for a box that must first lose pages. The server tries a start three times at most, so a
+ * silent box holds a run's place for about ten minutes in all. An object, so that a test can shorten it. */
+export const HINDSIGHT_PAGES_LONGEST_WAIT = { ms: 3 * 60_000 };
+
+/** The box may still hold pages this run must not read: its turn must not begin. */
+export class HindsightPagesNotClearedError extends Error {
+  readonly code = "hindsight_pages_not_cleared";
+  constructor() { super("The sandbox did not answer, so memory pages this agent may no longer read could not be removed from it."); this.name = "HindsightPagesNotClearedError"; }
+}
+
+/** After a guard that could not vouch for the box: tries until no page is left on it. The turn waits for that, in its own run
+ * and conversation. Past the longest wait it throws, and the start ends as one whose box answers no command.
+ * `begun`: the turn did not have to wait and has begun, so nothing more is asked. `assertWaiting` throws as soon as the run is
+ * stopped or lost. */
+async function clearHindsightPages(runner: PagesGuestRunner, begun: () => boolean, assertWaiting: () => Promise<void>, onWaiting: () => Promise<void>): Promise<void> {
+  const started = Date.now();
+  for (let pause = CLEAR_FIRST_PAUSE_MS; !begun(); pause = Math.min(pause * 2, CLEAR_LONGEST_PAUSE_MS)) {
+    try {
+      const done = await runner.execute({ command: "/bin/sh", args: ["-c", CLEAR_SCRIPT], timeoutMs: CLEAR_TIMEOUT_MS, bypassSession: true });
+      if (done.exitCode === 0 && !done.timedOut) return;
+    } catch { /* no answer is no proof: asked again */ }
+    if (pause === CLEAR_FIRST_PAUSE_MS) await onWaiting();
+    if (begun()) return;
+    await assertWaiting();
+    if (Date.now() - started >= HINDSIGHT_PAGES_LONGEST_WAIT.ms) throw new HindsightPagesNotClearedError();
+    await new Promise(resolve => setTimeout(resolve, pause));
+  }
 }
 
 /** Before a run's first input: a box that held another agent's or entitlement's pages is retired (wiped) first, so no turn
@@ -359,12 +440,13 @@ export async function guardHindsightPagesBox(input: { runner: PagesGuestRunner; 
   // A record-less box is retired here too, also when the provider reports it just created: every box starts from a saved
   // image, and an image saved from a box with Pages carries that box's generations and link.
   const boxStarted = Date.now();
-  try { return await guardBox(input, record, loaded.maxEpoch, lease8); } finally { timing.box_ms = Date.now() - boxStarted; }
+  try { return await guardBox(input, loaded, lease8); } finally { timing.box_ms = Date.now() - boxStarted; }
 }
 
 async function guardBox(input: { runner: PagesGuestRunner; program: HindsightPagesProgram; store: PagesBoxStore;
-  box: string; leaseId: string; agentId: string; scope: string }, record: PagesBoxRecord | null, maxEpoch: number, lease8: string): Promise<string | null> {
-  if (record && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") {
+  box: string; leaseId: string; agentId: string; scope: string }, { record, maxEpoch, restores }: Awaited<ReturnType<PagesBoxStore["load"]>>, lease8: string): Promise<string | null> {
+  const anothers = record !== null && holdersOf(record).some(holder => holder !== ownerKey(input)); // also on a disk older than the record
+  if (record && !anothers && record.owner.agentId === input.agentId && record.owner.scope === input.scope && typeof record.lease8 === "string") {
     const accepted = record.accepted;
     const rejected = !accepted ? null : record.distrusted === accepted.gen ? "distrusted" : Date.now() > accepted.validUntil ? "expired" : null;
     if (!accepted || !rejected) return null; // the common case: no box call
@@ -378,41 +460,82 @@ async function guardBox(input: { runner: PagesGuestRunner; program: HindsightPag
   }
   if (lease8.length !== 8) return "lease_id_unusable";
   const retired = await retireBox(new Guest(input.runner, input.program), input.store, record, maxEpoch,
-    { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope }, input.box, lease8);
+    { agentId: input.agentId, leaseId: input.leaseId, scope: input.scope }, input.box, lease8, restores);
   return typeof retired === "string" ? retired : null;
 }
 
-const reason = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 120);
+/** A failure this step names itself. Of any other error only the kind goes into a receipt: its message can hold anything. */
+class PagesReason extends Error {}
+const reason = (error: unknown): string => error instanceof PagesReason ? error.message.slice(0, 120) : safeErrorCauseCode(error);
+
+type PagesAcquisition = { providerLeaseId?: string | null; previousProviderLeaseId?: string; restoredFromSnapshotAt?: string };
+/** A restore of the box's disk, as a lease row names it. When the restart counts as handled it stays on the row, but an acquisition
+ * names it no more: a later attempt of the same run, which replaces what the row says, takes it off (hence rememberRestored). */
+const restoreOf = (metadata: unknown): { at: string; from?: string } | null => {
+  const row = metadata as (PagesAcquisition & { sandboxLeaseAcquisition?: PagesAcquisition | null }) | null, acquired = row?.sandboxLeaseAcquisition;
+  const at = row?.restoredFromSnapshotAt ?? acquired?.restoredFromSnapshotAt, from = acquired?.previousProviderLeaseId;
+  return typeof at === "string" && at ? { at, ...(typeof from === "string" && from ? { from } : {}) } : null;
+};
 
 /** The off-box record, on the lease row (`metadata.hindsightPages`). A box (one provider lease id in one environment) gets a
  * new lease row each run: the record is the newest (epoch, rev) on any row of the box; each save goes to the run's row. */
-export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; environmentId: string; leaseId: string; box: string }): PagesBoxStore {
-  const rows = (q: Pick<Db, "select"> = db) => q.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata })
+export function createLeasePagesBoxStore(db: Db, scope: { companyId: string; environmentId: string; leaseId: string; box: string;
+  acquisition?: PagesAcquisition | null }): PagesBoxStore {
+  const rows = (q: Pick<Db, "select"> = db, box = scope.box) => q.select({ id: environmentLeases.id, status: environmentLeases.status, metadata: environmentLeases.metadata })
     .from(environmentLeases).where(and(eq(environmentLeases.companyId, scope.companyId),
-      eq(environmentLeases.environmentId, scope.environmentId), eq(environmentLeases.providerLeaseId, scope.box)));
-  const recordOf = (metadata: unknown): PagesBoxRecord | null => {
+      eq(environmentLeases.environmentId, scope.environmentId), eq(environmentLeases.providerLeaseId, box)));
+  const recordOf = (metadata: unknown, box = scope.box): PagesBoxRecord | null => {
     const value = (metadata as Record<string, unknown> | null)?.hindsightPages as PagesBoxRecord | undefined;
-    return value && value.schema === 1 && value.box === scope.box && Number.isSafeInteger(value.epoch) ? value : null;
+    return value && value.schema === 1 && value.box === box && Number.isSafeInteger(value.epoch) ? value : null;
   };
   const newestFirst = (a: PagesBoxRecord, b: PagesBoxRecord) => b.epoch - a.epoch || (b.rev ?? 0) - (a.rev ?? 0);
+  const read = async (box = scope.box) => {
+    const all = await rows(db, box), records = all.map(row => recordOf(row.metadata, box)).filter((r): r is PagesBoxRecord => r !== null).sort(newestFirst);
+    const restored = [...all.map(row => restoreOf(row.metadata)), ...(box === scope.box ? [restoreOf(scope.acquisition && { sandboxLeaseAcquisition: scope.acquisition })] : [])]
+      .filter(one => one !== null);
+    const wiped = new Set(records.flatMap(r => r.isolated ? [] : r.wipedRestores ?? []));
+    return { records, restored, open: restored.some(one => !wiped.has(one.at)) };
+  };
+  /** The same, with whose pages an open restore may have brought back (null: none is open). */
+  const readRestored = async () => {
+    const { records, restored, open } = await read();
+    const before = !open ? [] : await Promise.all([...new Set(restored.flatMap(one => one.from && one.from !== scope.box ? [one.from] : []))].map(box => read(box)));
+    const unknown = records.length === 0 && restored.some(one => !one.from); // no record of this box, and none names the disk's source
+    const back = open ? [...new Set([...(unknown ? [HELD_FOR_ANYONE] : []), ...[...records, ...before.flatMap(one => one.records)].flatMap(r => [...holdersOf(r), ...heldBefore(r)])])] : null;
+    return { records, restored, back };
+  };
+  const load = async () => {
+    const { records, restored, back } = await readRestored(), newest = records[0] ?? null;
+    const known = newest ? holdersOf(newest) : [], added = (back ?? []).filter(holder => !known.includes(holder));
+    // A box of which nothing is recorded yet gets a record that is nobody's, so that any run wipes it first.
+    const record: PagesBoxRecord | null = added.length === 0 ? newest : { ...(newest ?? { schema: 1, box: scope.box, epoch: 0, owner: { agentId: "", leaseId: scope.leaseId, scope: "" },
+      lease8: "", rev: 0, accepted: null, previous: null, pending: null, nextN: 1, isolated: null, unconfirmedRuns: [], everHeld: [] }), mayHold: [...known, ...added] };
+    return { record, maxEpoch: newest?.epoch ?? 0, restores: [...new Set(restored.map(one => one.at))], added };
+  };
+  const save: PagesBoxStore["save"] = async record => {
+    await db.transaction(async tx => { // Compare-and-set per box: a save made from a record another writer has moved on is refused, never merged.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`hindsight-pages:${scope.environmentId}:${scope.box}`}))`);
+      const newest = (await rows(tx)).map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null).sort(newestFirst)[0];
+      if (newest && (newest.epoch > record.epoch || (newest.epoch === record.epoch && newest.rev !== record.rev)))
+        throw new PagesReason("hindsight_pages_record_changed");
+      const next = { ...record, rev: (record.rev ?? 0) + 1 };
+      await tx.update(environmentLeases).set({
+        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ hindsightPages: next })}::jsonb`,
+      }).where(and(eq(environmentLeases.id, scope.leaseId), eq(environmentLeases.companyId, scope.companyId)));
+      record.rev = next.rev;
+    });
+  };
   return {
-    async load() {
-      const records = (await rows()).map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null);
-      const newest = records.sort(newestFirst)[0] ?? null;
-      return { record: newest, maxEpoch: newest?.epoch ?? 0 };
+    load, save,
+    async rememberRestored() {
+      const { record, added } = await load();
+      if (record && added.length > 0) await save(record);
     },
-    async save(record) {
-      await db.transaction(async tx => { // Compare-and-set per box: a save made from a record another writer has moved on is refused, never merged.
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`hindsight-pages:${scope.environmentId}:${scope.box}`}))`);
-        const newest = (await rows(tx)).map(row => recordOf(row.metadata)).filter((r): r is PagesBoxRecord => r !== null).sort(newestFirst)[0];
-        if (newest && (newest.epoch > record.epoch || (newest.epoch === record.epoch && newest.rev !== record.rev)))
-          throw new Error("hindsight_pages_record_changed");
-        const next = { ...record, rev: (record.rev ?? 0) + 1 };
-        await tx.update(environmentLeases).set({
-          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ hindsightPages: next })}::jsonb`,
-        }).where(and(eq(environmentLeases.id, scope.leaseId), eq(environmentLeases.companyId, scope.companyId)));
-        record.rev = next.rev;
-      });
+    async mayHoldPagesOfAnother(owner) {
+      const { records, back } = await readRestored(), mine = owner && ownerKey(owner);
+      if (back) return back.some(holder => holder !== mine);
+      const emptyAt = Math.max(0, ...records.filter(r => !r.isolated).map(r => r.epoch)); // such a record began with a proven wipe at its epoch
+      return records.some(r => r.epoch >= emptyAt && holdersOf(r).some(holder => holder !== mine));
     },
     async stillCurrent(record) {
       const all = await rows();
@@ -439,7 +562,7 @@ export const HINDSIGHT_PAGES_GATEWAY_CALL_MS = 45_000;
 function withGatewayDeadline<T>(call: Promise<T>, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`gateway_timeout:${what.slice(0, 60)}`)), HINDSIGHT_PAGES_GATEWAY_CALL_MS);
+    timer = setTimeout(() => reject(Object.assign(new Error(`gateway_timeout:${what.slice(0, 60)}`), { code: "gateway_timeout" })), HINDSIGHT_PAGES_GATEWAY_CALL_MS);
     timer.unref?.();
   });
   return Promise.race([call, late]).finally(() => clearTimeout(timer));
@@ -448,12 +571,26 @@ function withGatewayDeadline<T>(call: Promise<T>, what: string): Promise<T> {
 const TREE_TOOLS = ["get_knowledge_base_tree", "get_page_tree"] as const;
 const PAGE_TOOLS = ["get_knowledge_page", "get_page"] as const;
 
+/** Of an agent's assigned catalog tools, the ones this step reads with: the tree and page tools of each connection that has both. */
+export function selectHindsightPagesTools<T extends { connectionId: string; toolName: string }>(tools: T[]): T[] {
+  const has = (connectionId: string, names: readonly string[]) => tools.some(tool => tool.connectionId === connectionId && names.includes(tool.toolName));
+  return tools.filter(tool => ([...TREE_TOOLS, ...PAGE_TOOLS] as string[]).includes(tool.toolName)
+    && has(tool.connectionId, TREE_TOOLS) && has(tool.connectionId, PAGE_TOOLS));
+}
+
+/** Opens a gateway of the run with those tools only, for this step; null when the agent has none. `close` ends its key.
+ * `tools` are the ones it was opened for: a company policy that allows more shows more in a gateway's list, and this step reads none of it. */
+export type OpenPagesGateway = () => Promise<{ url: string; token: string; tools: Array<{ connectionId: string; toolName: string }>;
+  close: () => Promise<void> } | null>;
+
 /** The page tools this agent's assigned gateway offers; their names are the entitlement scope. */
-export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string }) {
+export async function hindsightPagesTools(gateway: GatewayLike, binding: { gatewayPublicId: string; bearerToken: string },
+  only?: Array<{ connectionId: string; toolName: string }>) {
   // Match by connection + upstream name: a gateway name "<namespace>:<slug>" turns "_" into "-" and may carry a suffix.
   const byConnection = new Map<string, { tree?: string; page?: string }>(), pageLike: string[] = [];
   for (const tool of await withGatewayDeadline(gateway.listToolsForNamedGateway(binding), "tools_list")) {
     const upstream = tool.upstreamToolName ?? tool.name.slice(tool.name.lastIndexOf(":") + 1).replace(/-/g, "_"); // exact when known
+    if (only && !only.some(one => one.connectionId === tool.connectionId && one.toolName === upstream)) continue;
     if (/page|base_tree/i.test(upstream)) pageLike.push(tool.name);
     const kind = (TREE_TOOLS as readonly string[]).includes(upstream) ? "tree" : (PAGE_TOOLS as readonly string[]).includes(upstream) ? "page" : null;
     const key = tool.connectionId ?? tool.name.slice(0, Math.max(0, tool.name.lastIndexOf(":")));
@@ -488,11 +625,11 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
   const call = async (tool: string, parameters: Record<string, unknown>) => {
     const result = await withGatewayDeadline(gateway.executeTool({ gatewayPublicId: binding.gatewayPublicId, sessionToken: binding.bearerToken,
       tool, parameters }), tool);
-    if (result.status !== "completed" && result.status !== "replayed") throw new Error(`tool_incomplete:${tool}`);
-    const outcome = result.result as ToolResult; if (outcome?.isError || outcome?.data?.isError || outcome?.error) throw new Error(`tool_error:${tool}`);
+    if (result.status !== "completed" && result.status !== "replayed") throw new PagesReason(`tool_incomplete:${tool}`);
+    const outcome = result.result as ToolResult; if (outcome?.isError || outcome?.data?.isError || outcome?.error) throw new PagesReason(`tool_error:${tool}`);
     return toolPayload(result.result);
   };
-  if (toolSets.length === 0) throw new Error("no_knowledge_tools");
+  if (toolSets.length === 0) throw new PagesReason("no_knowledge_tools");
   const listPages = async () => {
     const found: Array<{ toolSet: { tree: string; page: string }; id: string; path: string; stamp: string; mm: string | null; stale: boolean; failed: boolean }> = [];
     for (const toolSet of toolSets) {
@@ -512,24 +649,25 @@ export async function deriveHindsightPagesSource(gateway: GatewayLike, binding: 
     return found.sort((a, b) => a.path.localeCompare(b.path)).slice(0, HINDSIGHT_PAGES_MAX_PAGES);
   };
   const listed = await listPages();
-  if (listed.length === 0) throw new Error("no_pages");
-  if (listed.some(page => page.failed)) throw new Error("source_refresh_failed");
+  if (listed.length === 0) throw new PagesReason("no_pages");
+  if (listed.some(page => page.failed)) throw new PagesReason("source_refresh_failed");
   const pages: Record<string, string> = {};
   for (const page of listed) {
     const body = await call(page.toolSet.page, { page_id: page.id });
     const text = typeof body === "string" ? body : (body as { markdown?: unknown; content?: unknown })?.markdown ?? (body as { content?: unknown })?.content;
-    if (typeof text !== "string" || !text.trim()) throw new Error("page_unreadable"); // an empty page is never published
+    if (typeof text !== "string" || !text.trim()) throw new PagesReason("page_unreadable"); // an empty page is never published
     pages[page.path] = text;
   }
   const again = await listPages();
   const same = again.length === listed.length && again.every((page, i) => page.path === listed[i]!.path && page.stamp === listed[i]!.stamp && !page.failed);
-  if (!same) throw new Error("source_changed_during_derivation");
+  if (!same) throw new PagesReason("source_changed_during_derivation");
   return { pages, stamps: Object.fromEntries(listed.map(page => [page.path, page.stamp])),
     mentalModelIds: [...new Set(listed.map(page => page.mm).filter((id): id is string => Boolean(id)))].sort(), derivedAt: now(),
     stale: listed.filter((page, i) => page.stale || again[i]!.stale).map(page => page.path) }; // stale on either read
 }
 
-const pagesStartsByBox = new Map<string, Promise<void>>(), pagesGuardsByBox = new Map<string, Promise<unknown>>();
+/** `owner`: whose pages the publication under way may bring onto the box; null while that is not known. */
+const pagesStartsByBox = new Map<string, { settled: Promise<void>; owner: string | null }>(), pagesGuardsByBox = new Map<string, Promise<unknown>>();
 
 /** A per-process cap on derivations, each held from the source read through its staging (page bodies and the stage input
  * live in that window). Past the slots, a short line waits; past that line, or a wait that runs out, the work is skipped
@@ -569,16 +707,51 @@ async function withDerivationSlot<T>(work: () => Promise<T>): Promise<T> {
   try { return await work(); } finally { release(); }
 }
 
+/** How long a run lets its first input wait for this whole step: the gateway, its list of tools, and everything asked of the box.
+ * Past it the turn begins without HINDSIGHT_PAGES_LINE, and the rest goes on behind it. One case alone waits longer, for the guard:
+ * a box that by our own records may hold pages this run must not read (mayHoldPagesOfAnother). */
+export const HINDSIGHT_PAGES_FIRST_INPUT_MS = 2_500;
+
+type PagesBinding = { gatewayPublicId: string; bearerToken: string };
+type PagesEntitlement = { tools: Awaited<ReturnType<typeof hindsightPagesTools>> | null; binding: PagesBinding | null; close: () => Promise<void> };
+
+/** The agent's page tools and the gateway they are read through: the run's assigned one, or for live apps one this step opens.
+ * `tools` is null when it could not be opened or listed, which is not the same as an agent without page tools. Never rejects.
+ * The step's own gateway is closed here when nothing will be published through it; `close` is for when the publication has
+ * settled. One that opens after its deadline is closed as it comes. The run's end revokes the key as well. */
+async function entitledPagesTools(input: Pick<Parameters<typeof prepareHindsightPagesTurnInput>[0], "openGateway" | "assignedMcp" | "providerKind" | "binding" | "log">,
+  gateway: GatewayLike | null): Promise<PagesEntitlement> {
+  const runId = input.binding.runId;
+  const end = async (opened: Awaited<ReturnType<OpenPagesGateway>>) => opened?.close().catch(error =>
+    input.log.warn({ hindsightPages: { runId, reason: safeErrorCauseCode(error) } }, "hindsight_pages.gateway_close_failed"));
+  const opening = input.openGateway?.();
+  let own: Awaited<ReturnType<OpenPagesGateway>> = null;
+  try { if (opening) own = await withGatewayDeadline(opening, "open"); } catch (error) {
+    input.log.warn({ hindsightPages: { runId, reason: safeErrorCauseCode(error) } }, "hindsight_pages.gateway_not_opened");
+    void opening?.then(end, () => undefined);
+    return { tools: null, binding: null, close: async () => {} };
+  }
+  const { url, token } = opening ? own ?? {} : input.assignedMcp;
+  const gatewayPublicId = url ? new URL(url).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1] : undefined;
+  const binding = gatewayPublicId && token ? { gatewayPublicId, bearerToken: token } : null;
+  const tools = binding && gateway ? await hindsightPagesTools(gateway, binding, own?.tools).catch(() => null) : { toolSets: [], pageLike: [], scope: "none" };
+  const reads = Boolean(tools?.toolSets.length) && input.providerKind === "pi_rpc";
+  if (!reads) void end(own);
+  return { tools, binding, close: async () => { if (reads) await end(own); } };
+}
+
 /** Native executor entry, started at run start. Resolves, before the first input, to HINDSIGHT_PAGES_LINE (or null when Pages do
- * not apply): only after the guard has wiped a box that held another owner's or entitlement's pages. Publication then runs in
+ * not apply, or are not ready in time): only after the guard has wiped a box that held another owner's or entitlement's pages. Publication then runs in
  * the background, one per box (until its staging settles); its receipt (a log line and a run event, no page bytes) goes out
  * once `afterFirstInput` settles, so it is never written while the first input is being admitted. */
 export async function prepareHindsightPagesTurnInput(input: {
   db: Db; gateway: () => GatewayLike; providerKind: string;
   target: { kind: string; transport?: string; providerKey?: string | null; environmentId?: string | null; leaseId?: string | null;
-    sandboxLeaseAcquisition?: { providerLeaseId?: string | null } | null; runner?: PagesGuestRunner } | null | undefined;
+    sandboxLeaseAcquisition?: PagesAcquisition | null; runner?: PagesGuestRunner } | null | undefined;
   binding: { companyId: string; agentId: string; runId: string };
   assignedMcp: { url?: string; token?: string };
+  /** Given for a run whose apps are connected live, which has no assigned gateway: used instead of assignedMcp. */
+  openGateway?: OpenPagesGateway;
   onEvent?: (event: { eventType: string; level?: "info" | "warn" | "error"; message?: string; payload?: Record<string, unknown> }) => Promise<void>;
   log: { info(obj: object, msg: string): void; warn(obj: object, msg: string): void };
   providers?: Set<string>;
@@ -587,6 +760,8 @@ export async function prepareHindsightPagesTurnInput(input: {
   /** True once this run builds a new first input; false when it does not (a reattach that adopts its turn). Publication,
    * which can switch generations, waits for it; the guard does not. */
   newTurn?: Promise<boolean>;
+  /** Throws once this run may not begin its turn any more: a first input that still waits for its box then waits no longer. */
+  assertWaiting: () => Promise<void>;
 }): Promise<string | null> {
   const skip = (skipped: string, detail: Record<string, unknown> = {}) => // Every return without Pages says why, in one controller line (no token, no page data).
     (input.log.info({ hindsightPages: { runId: input.binding.runId, skipped, ...detail } }, "hindsight_pages.skipped"), null);
@@ -597,44 +772,87 @@ export async function prepareHindsightPagesTurnInput(input: {
   const providers = input.providers ?? new Set((process.env.PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS ?? "").split(",").map(key => key.trim()));
   if (!target.providerKey || !providers.has(target.providerKey)) return skip("provider_not_enabled", { providerKey: target.providerKey ?? null });
   const box = target.sandboxLeaseAcquisition?.providerLeaseId, leaseId = target.leaseId, environmentId = target.environmentId;
-  const gatewayPublicId = input.assignedMcp.url ? new URL(input.assignedMcp.url).pathname.match(/^\/mcp\/gateways\/([a-zA-Z0-9_-]+)$/)?.[1] : undefined;
   if (!box || !leaseId || !environmentId) return skip("binding", { box: Boolean(box), leaseId: Boolean(leaseId), environmentId: Boolean(environmentId) });
   // No assigned gateway at all (the agent's last connection removed) is no page tools: the box is still guarded below.
-  const binding = gatewayPublicId && input.assignedMcp.token ? { gatewayPublicId, bearerToken: input.assignedMcp.token } : null;
-  const gateway = binding ? input.gateway() : null, runner = target.runner, agentId = input.binding.agentId;
-  const tools = binding && gateway ? await hindsightPagesTools(gateway, binding).catch(() => null) : { toolSets: [], pageLike: [], scope: "none" };
-  const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box });
+  const gateway = input.openGateway || input.assignedMcp.url ? input.gateway() : null, runner = target.runner, agentId = input.binding.agentId;
+  let limit: ReturnType<typeof setTimeout> | undefined;
+  const limitReached = new Promise<null>(resolve => { limit = setTimeout(() => resolve(null), HINDSIGHT_PAGES_FIRST_INPUT_MS); });
+  const store = createLeasePagesBoxStore(input.db, { companyId: input.binding.companyId, environmentId, leaseId, box, acquisition: target.sandboxLeaseAcquisition });
+  // Before anything else: only this attempt learns of the restore for certain, and it may end at any time.
+  const remembered = target.sandboxLeaseAcquisition?.restoredFromSnapshotAt ? store.rememberRestored().catch(() => undefined) : undefined;
+  const reading = entitledPagesTools(input, gateway);
+  const known = await Promise.race([reading, limitReached]);
+  const tools = known?.tools ?? null; // not known in time counts here as unreadable: the guard wipes what the box holds
   const program = (input.loadProgram ?? loadHindsightPagesProgram)();
   // The guard runs before the first input (one per box at a time, not behind publication): another owner's pages are wiped
   // first. With no page tools left (or an unreadable listing), a box that still holds pages is wiped, and nothing published.
   const boxKey = `${environmentId}:${box}`, guardStarted = Date.now(), scope = !tools ? "unknown" : tools.toolSets.length ? tools.scope : "none";
   const timing: { wait_ms?: number; read_ms?: number; box_ms?: number } = {};
-  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).then(async () => {
+  const owner = tools && { agentId, scope };
+  let begun = false; // the turn went ahead of the guard
+  const mayHoldPagesOfAnother = async () => {
+    const underWay = pagesStartsByBox.get(boxKey); // it may still bring pages no record names yet
+    if (underWay && (!owner || underWay.owner !== ownerKey(owner))) return true;
+    return store.mayHoldPagesOfAnother(owner).catch(() => true); // records that cannot be read say nothing
+  };
+  const guarded = (pagesGuardsByBox.get(boxKey) ?? Promise.resolve()).catch(() => undefined).then(() => remembered).then(async () => {
     timing.wait_ms = Date.now() - guardStarted;
     if (typeof program === "string") return program;
     if (tools && scope !== tools.scope) { // listed, with no page tools: a box with no record has nothing of ours to wipe
-      const readStarted = Date.now(), record = (await store.load()).record;
+      const readStarted = Date.now(), { record } = await store.load();
       timing.read_ms = Date.now() - readStarted;
       if (!record) return null;
     }
     return guardHindsightPagesBox({ runner, program, store, box, leaseId, agentId, scope, timing });
-  }).catch(error => `guard:${reason(error)}`);
+  }).catch(error => `guard:${safeErrorCauseCode(error)}`).then(async refused => {
+    // A refusal says the box may hold anything, whoever asked: no turn begins on it before the pages are gone.
+    if (refused) await clearHindsightPages(runner, () => begun, input.assertWaiting, async () => {
+      if (!await mayHoldPagesOfAnother() || begun) return;
+      const waiting = { runId: input.binding.runId, box, refused };
+      input.log.warn({ hindsightPages: waiting }, "hindsight_pages.waiting_for_box");
+      void Promise.resolve().then(() => input.onEvent?.({ eventType: "hindsight_pages.waiting_for_box", level: "warn", payload: waiting,
+        message: "Waiting for the computer to answer: memory pages this agent may no longer read must be removed from it before the agent starts" })).catch(() => undefined);
+    });
+    return refused;
+  });
+  guarded.catch(() => void reading.then(entitlement => entitlement.close())); // stopped or given up while it waited: nothing will be published
   pagesGuardsByBox.set(boxKey, guarded);
-  void guarded.then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
-  if (tools && tools.toolSets.length === 0) return (await guarded, skip(binding ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike }));
+  void guarded.catch(() => undefined).then(() => { if (pagesGuardsByBox.get(boxKey) === guarded) pagesGuardsByBox.delete(boxKey); });
+  // One limit over the whole step. Past it the turn begins, unless the box may hold pages this run must not read: that one waits for the guard.
+  const inTime = await Promise.race([guarded.then(() => true), limitReached]).finally(() => clearTimeout(limit));
+  if (!inTime && !await mayHoldPagesOfAnother()) begun = true;
+  const guardRefused = begun ? null : await guarded, guardMs = Date.now() - guardStarted;
+  if (begun || !known) {
+    const without = { runId: input.binding.runId, box, waited_for: known ? "box" : "tools" };
+    input.log.warn({ hindsightPages: without }, "hindsight_pages.start_without_pages");
+    void (input.afterFirstInput ?? Promise.resolve()).then(() => input.onEvent?.({ eventType: "hindsight_pages.start_without_pages", level: "warn",
+      payload: without, message: "The turn began without memory pages: they were not ready in time" })).catch(() => undefined);
+  }
+  if (tools && tools.toolSets.length === 0) return skip(known?.binding || input.openGateway ? "no_page_tool_pair" : "no_gateway", { pageTools: tools.pageLike });
   // Another harness on this box (an agent moved off Pi) is guarded the same way, but gets no line and publishes nothing.
-  if (input.providerKind !== "pi_rpc") return (await guarded, skip("provider_kind", { providerKind: input.providerKind }));
-  const refused = !tools ? (await guarded, "gateway_unavailable") : await guarded, guardMs = Date.now() - guardStarted;
+  if (input.providerKind !== "pi_rpc") return skip("provider_kind", { providerKind: input.providerKind });
+  const refused = known && !tools ? "gateway_unavailable" : guardRefused, line = known && !refused && !begun;
   // Publication: one per box at a time, held until its staging settles, so a recover never prunes a stage in flight.
-  const previous = pagesStartsByBox.get(boxKey) ?? Promise.resolve();
-  const published = previous.then(() => input.newTurn ?? true).then(newTurn => refused || !tools || typeof program === "string"
-    ? unavailableStart(box, refused ?? "unavailable") : !newTurn ? unavailableStart(box, "no_new_turn") : startHindsightPagesRun({ runner, program, store, box, leaseId, agentId, scope: tools.scope, runId: input.binding.runId,
-      deriveSource: () => deriveHindsightPagesSource(gateway!, binding!, tools.toolSets) })).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
+  const previous = pagesStartsByBox.get(boxKey)?.settled ?? Promise.resolve();
+  const published = previous.then(() => input.newTurn ?? true).then(async newTurn => {
+    const refused = known && !tools ? "gateway_unavailable" : await guarded; // still under way when the turn went ahead of it
+    // A box isolated by an earlier run is empty by now: the publication may take it into use again, behind the turn.
+    if ((refused && !refused.startsWith("box_isolated:")) || typeof program === "string") return unavailableStart(box, refused ?? "unavailable");
+    if (!newTurn) return unavailableStart(box, "no_new_turn");
+    const entitled = known ?? await reading, { binding } = entitled; // behind the turn when it began without them
+    if (!entitled.tools || !binding || entitled.tools.toolSets.length === 0) return unavailableStart(box, entitled.tools ? "no_page_tool_pair" : "gateway_unavailable");
+    const { scope, toolSets } = entitled.tools;
+    starting.owner = ownerKey({ agentId, scope });
+    return startHindsightPagesRun({ runner, program, store, box, leaseId, agentId, scope, runId: input.binding.runId,
+      deriveSource: () => deriveHindsightPagesSource(gateway!, binding, toolSets) });
+  }).catch(error => unavailableStart(box, `controller_error:${reason(error)}`));
   const settled = published.then(start => start.background).then(() => undefined, () => undefined);
-  pagesStartsByBox.set(boxKey, settled);
-  void settled.then(() => { if (pagesStartsByBox.get(boxKey) === settled) pagesStartsByBox.delete(boxKey); });
+  const starting = { settled, owner: owner && ownerKey(owner) };
+  pagesStartsByBox.set(boxKey, starting);
+  void settled.then(() => { if (pagesStartsByBox.get(boxKey) === starting) pagesStartsByBox.delete(boxKey); });
+  void Promise.all([reading, settled]).then(([entitlement]) => entitlement.close());
   const report = async (receipt: PagesReceipt) => {
-    const fields = { runId: input.binding.runId, agentId, leaseId, ...receipt };
+    const fields = { runId: input.binding.runId, agentId, leaseId, ...receipt, ...(line ? {} : { without_line: true }) };
     input.log.info({ hindsightPages: fields }, "hindsight_pages.receipt");
     const recorded = await Promise.resolve().then(() => input.onEvent?.({ eventType: "hindsight_pages.receipt", level: receipt.published ? "info" : "warn",
       message: receipt.published ? `Hindsight Pages published: ${receipt.published}` : `Hindsight Pages not published (${receipt.unavailable})`,
@@ -653,5 +871,6 @@ export async function prepareHindsightPagesTurnInput(input: {
     await (input.afterFirstInput ?? Promise.resolve()).catch(() => undefined);
     await report({ ...start.receipt, guard_ms: guardMs, guard_wait_ms: timing.wait_ms, guard_read_ms: timing.read_ms, guard_box_ms: timing.box_ms });
   }).catch(error => input.log.warn({ hindsightPages: { runId: input.binding.runId, box }, err: error }, "hindsight_pages.report_failed"));
-  return refused ? (input.log.warn({ hindsightPages: { runId: input.binding.runId, box, refused } }, "hindsight_pages.guard_refused"), null) : HINDSIGHT_PAGES_LINE;
+  if (refused) return (input.log.warn({ hindsightPages: { runId: input.binding.runId, box, refused } }, "hindsight_pages.guard_refused"), null);
+  return line ? HINDSIGHT_PAGES_LINE : null;
 }
