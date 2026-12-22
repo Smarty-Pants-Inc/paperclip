@@ -77,11 +77,9 @@ const STORED_OBJECT_READ_MS = 10 * 60_000;
  * Whether a save's own stored object is still exactly the one that was recorded, and its key opens. Every byte was
  * checked when the save was received, so the store's own tag and the size are enough. An object with another tag, for
  * example after a move to another bucket, is read in full once, and then its new tag is recorded. Throws when the store
- * can't answer in time, or within `waitMs` in all for a caller that can't wait that long.
+ * can't answer in time, or before one of the caller's own `limits` ends.
  */
-export async function storedWorkspaceSnapshotReadable(db: Db, storage: StorageService, row: SnapshotRow,
-  options: { signal?: AbortSignal; waitMs?: number } = {}): Promise<boolean> {
-  const limits = [...(options.signal ? [options.signal] : []), ...(options.waitMs === undefined ? [] : [AbortSignal.timeout(options.waitMs)])];
+export async function storedWorkspaceSnapshotReadable(db: Db, storage: StorageService, row: SnapshotRow, limits: AbortSignal[] = []): Promise<boolean> {
   const within = (ms: number) => AbortSignal.any([AbortSignal.timeout(ms), ...limits]);
   let ref: WorkspaceSnapshotRef;
   try {
@@ -140,10 +138,28 @@ export async function beginWorkspaceSnapshot(db: Db, input: {
   return row!;
 }
 
-/** The row of a committed save, or null. */
-export async function committedWorkspaceSnapshot(db: Pick<Db, "select">, input: { companyId: string; workspaceId: string; snapshotId: string }) {
+/** A committed save, with the base it can't be read without, if any. Null when either row can no longer serve it. */
+export async function committedSnapshotWithBase(db: Pick<Db, "select">, input: { companyId: string; workspaceId: string; snapshotId: string }) {
   const [save] = await db.select().from(executionWorkspaceSnapshots).where(scope(input));
-  return save?.status === "committed" ? save : null;
+  if (save?.status !== "committed") return null;
+  if (!save.baseSnapshotId) return [save];
+  const [base] = await db.select().from(executionWorkspaceSnapshots).where(scope({ ...input, snapshotId: save.baseSnapshotId }));
+  return base && ["committed", "superseded"].includes(base.status) && !base.baseSnapshotId ? [save, base] : null;
+}
+
+/**
+ * Names the whole save that a reserved save will need, before anything is captured. The caller holds the workspace's
+ * row, and this locks the save, then its base: one order everywhere. The database refuses a base that is not a whole,
+ * committed save of this workspace, or that cleanup has already claimed. The imported-child entry keeps the base for
+ * cleanup workers from before the base's own column.
+ */
+export async function reserveWorkspaceSnapshotBase(tx: Pick<Db, "update">, input: { companyId: string; workspaceId: string; snapshotId: string; baseSnapshotId: string }) {
+  const child = [{ kind: "snapshot_base", workspaceId: input.workspaceId, snapshotId: input.baseSnapshotId }];
+  const [reserved] = await tx.update(executionWorkspaceSnapshots).set({ baseSnapshotId: input.baseSnapshotId, updatedAt: new Date(),
+    metadata: sql`coalesce(${executionWorkspaceSnapshots.metadata}, '{}'::jsonb) || ${JSON.stringify({ importedWorkspaceChildren: child })}::jsonb` })
+    .where(and(scope(input), eq(executionWorkspaceSnapshots.status, "pending"))).returning();
+  if (!reserved) failure("not_writable");
+  return reserved!;
 }
 
 export async function getWorkspaceSnapshot(db: Db, input: { companyId: string; workspaceId: string; snapshotId: string }) {
@@ -217,7 +233,10 @@ export async function findUnchangedWorkspaceSnapshot(input: {
     const ref = reference(parent);
     const key = await snapshotKey(ref);
     if (key.plaintextSha256 !== input.archiveSha256 || key.plaintextBytes !== input.archiveBytes) return null;
-    return await storedWorkspaceSnapshotReadable(input.db, input.storage, parent) ? ref : null;
+    const rows = await committedSnapshotWithBase(input.db, { companyId: ref.companyId, workspaceId: ref.workspaceId, snapshotId: ref.id });
+    if (!rows) return null;
+    for (const row of rows) if (!await storedWorkspaceSnapshotReadable(input.db, input.storage, row)) return null;
+    return ref;
   });
 }
 

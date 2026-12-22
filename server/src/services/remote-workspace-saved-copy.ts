@@ -5,7 +5,7 @@ import { logger } from "../middleware/logger.js";
 import { storageErrorCode } from "../storage/failure-diagnostics.js";
 import { getStorageService } from "../storage/index.js";
 import type { StorageService } from "../storage/types.js";
-import { committedWorkspaceSnapshot, storedWorkspaceSnapshotReadable } from "./remote-workspace-snapshot-storage.js";
+import { committedSnapshotWithBase, storedWorkspaceSnapshotReadable } from "./remote-workspace-snapshot-storage.js";
 
 export { SAVED_COPY_UNAVAILABLE } from "./remote-workspace-saved-copy-hold.js";
 
@@ -15,13 +15,13 @@ type SnapshotRow = typeof executionWorkspaceSnapshots.$inferSelect;
 export interface SavedCopyRef { companyId: string; workspaceId: string; snapshotId: string }
 
 /**
- * Whether a workspace's save can still be read back.
+ * Whether a workspace's save can still be read back, with the base it needs, if any.
  * - `there`: the box may be given up.
  * - `gone`: it can't be read any more. Keep what is left, so that the next run saves everything again.
  * - `unknown`: the store can't answer now. Keep what is left and ask again later.
  */
 export type SavedCopyState = "there" | "gone" | "unknown";
-interface SavedCopyAnswer { state: SavedCopyState; row: SnapshotRow | null }
+interface SavedCopyAnswer { state: SavedCopyState; rows: SnapshotRow[] }
 
 /** One answer per save. A transaction that needs more than this many is not converging. */
 const SAVED_COPY_MAX_QUESTIONS = 4;
@@ -42,17 +42,23 @@ async function oneOfFew<T>(work: () => Promise<T>): Promise<T> {
 
 async function askStore(db: Db, storage: StorageService, ref: SavedCopyRef, options: { signal?: AbortSignal; waitMs?: number } = {}): Promise<SavedCopyAnswer> {
   if (insideTransaction(db)) throw new Error("remote_workspace_saved_copy_inside_transaction");
-  const row = await committedWorkspaceSnapshot(db, ref);
+  const rows = await committedSnapshotWithBase(db, ref) ?? [];
+  // One wait for the save and its base together.
+  const limits = [...(options.signal ? [options.signal] : []), ...(options.waitMs === undefined ? [] : [AbortSignal.timeout(options.waitMs)])];
   try {
-    const readable = async () => row !== null && await storedWorkspaceSnapshotReadable(db, storage, row, options);
-    if (await (options.waitMs === undefined ? oneOfFew(readable) : readable())) return { state: "there", row };
+    let unreadable = rows.length ? null : ref.snapshotId;
+    for (const row of rows) {
+      const readable = () => storedWorkspaceSnapshotReadable(db, storage, row, limits);
+      if (!unreadable && !await (options.waitMs === undefined ? oneOfFew(readable) : readable())) unreadable = row.id;
+    }
+    if (!unreadable) return { state: "there", rows };
     // Whoever keeps something for this reports it once, with the hold. This line repeats with each question.
-    logger.info(ref, "a workspace's save can't be read back; what is left of it is kept");
-    return { state: "gone", row };
+    logger.info({ ...ref, unreadableSnapshotId: unreadable }, "a workspace's save can't be read back; what is left of it is kept");
+    return { state: "gone", rows };
   } catch (error) {
     options.signal?.throwIfAborted();
     logger.warn({ errorCode: storageErrorCode(error), ...ref }, "a workspace's save could not be checked; what is left of it is kept for now");
-    return { state: "unknown", row };
+    return { state: "unknown", rows };
   }
 }
 
@@ -61,9 +67,9 @@ export async function savedWorkspaceCopy(db: Db, ref: SavedCopyRef, options: { s
   return (await askStore(db, options.storage ?? getStorageService(), ref, options)).state;
 }
 
-const sameObject = (left: SnapshotRow | null, right: SnapshotRow | null) => left !== null && right !== null && left.id === right.id
+const sameObject = (left: SnapshotRow, right: SnapshotRow | undefined) => right !== undefined && left.id === right.id
   && left.objectKey === right.objectKey && left.sha256 === right.sha256 && left.byteSize === right.byteSize
-  && left.manifestDigest === right.manifestDigest;
+  && left.manifestDigest === right.manifestDigest && left.baseSnapshotId === right.baseSnapshotId;
 
 class SavedCopyQuestion extends Error {
   constructor(readonly ref: SavedCopyRef) { super("remote_workspace_saved_copy_question"); }
@@ -83,7 +89,8 @@ export class SavedCopyAnswers {
     if (!answer) throw new SavedCopyQuestion(ref);
     if (answer.state === "unknown" && this.atStart) return "there";
     if (answer.state !== "there") return answer.state;
-    return sameObject(answer.row, await committedWorkspaceSnapshot(tx, ref)) ? "there" : "unknown";
+    const rows = await committedSnapshotWithBase(tx, ref);
+    return rows?.length === answer.rows.length && answer.rows.every((row, index) => sameObject(row, rows[index])) ? "there" : "unknown";
   }
   async ask(db: Db, storage: StorageService, ref: SavedCopyRef) {
     const key = SavedCopyAnswers.#key(ref);

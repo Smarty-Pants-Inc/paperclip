@@ -4152,6 +4152,13 @@
       "when": 1797911737899,
       "tag": "0601_human_assignment_wake_index",
       "breakpoints": true
+    },
+    {
+      "idx": 602,
+      "version": "7",
+      "when": 1797914275074,
+      "tag": "0602_workspace_snapshot_base",
+      "breakpoints": true
     }
   ]
 }

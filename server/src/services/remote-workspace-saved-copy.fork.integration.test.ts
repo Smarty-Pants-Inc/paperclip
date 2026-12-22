@@ -32,6 +32,7 @@ import { readSavedCopyHold } from "./remote-workspace-saved-copy-hold.js";
 import { savedWorkspaceCopy } from "./remote-workspace-saved-copy.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
+import { beginWorkspaceSnapshot, reserveWorkspaceSnapshotBase, uploadWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
 import { createSavedWorkspaceLoader, prepareRemoteWorkspace, reserveRemoteWorkspace,
   saveRemoteWorkspace } from "./remote-workspaces.js";
 
@@ -355,4 +356,144 @@ describe("a workspace's save, before its box is given up", () => {
     expect(ended!.resultJson ?? {}).not.toHaveProperty("workspaceRestoreFailure");
     expect(readRemoteWorkspaceAuthority((await kept.workspace()).metadata)).toMatchObject({ dirty: false, writerRunId: null, snapshotId });
   }, 120_000);
+
+  describe("a save that another save needs", () => {
+    /** A committed whole save, and the reservation of the next save of the same workspace. */
+    async function pair() {
+      const kept = await task(), run = await kept.start();
+      const base = (await run.save()).snapshotId;
+      const { id: workspaceId } = await kept.workspace();
+      const generation = (await save(base)).generation;
+      const reserve = async (offset = 1) => (await beginWorkspaceSnapshot(db, { companyId: kept.companyId, workspaceId,
+        operationId: randomUUID(), parentSnapshotId: base, generation: generation + 10 + offset, epoch: 1 })).id;
+      return { ...kept, base, workspaceId, reserve };
+    }
+    const name = (dependent: string, base: string | null) => db.update(snapshots).set({ baseSnapshotId: base }).where(eq(snapshots.id, dependent));
+    const refused = (constraint: string) => expect.objectContaining({ cause: expect.objectContaining({ message: constraint }) });
+
+    it("stays, in every state of the save that needs it, and keeps its first deadline", async () => {
+      const { base, reserve, companyId, workspaceId } = await pair();
+      const dependent = await reserve();
+      await db.transaction(tx => reserveWorkspaceSnapshotBase(tx as never, { companyId, workspaceId, snapshotId: dependent, baseSnapshotId: base }));
+      // Cleanup workers from before the base's own column keep it for this entry.
+      expect((await save(dependent)).metadata).toMatchObject({ importedWorkspaceChildren: [{ workspaceId, snapshotId: base }] });
+      const due = new Date(Date.now() + DAY);
+      // The next whole save replaces both; only the base's own deadline is due.
+      const next = await wholeSave(base, companyId, workspaceId);
+      await db.update(snapshots).set({ status: "superseded", deleteAfter: due }).where(eq(snapshots.id, base));
+      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,snapshotId}', ${JSON.stringify(next)}::jsonb)` })
+        .where(eq(executionWorkspaces.id, workspaceId));
+      for (const status of ["pending", "uploaded", "committed", "superseded", "delete_requested"] as const) {
+        await db.update(snapshots).set({ status, deleteAfter: new Date(due.getTime() + DAY) }).where(eq(snapshots.id, dependent));
+        await cleanUpAll(new Date(due.getTime() + 1));
+        expect(await save(base), status).toMatchObject({ status: "superseded", metadata: { retentionDueAt: due.toISOString(),
+          retentionPin: { kind: "child", snapshotId: dependent } } });
+        for (const claim of ["delete_requested", "deleted"] as const) {
+          await expect(db.update(snapshots).set({ status: claim }).where(eq(snapshots.id, base)))
+            .rejects.toEqual(refused("remote_workspace_snapshot_base_in_use"));
+        }
+      }
+      await db.update(snapshots).set({ status: "deleted" }).where(eq(snapshots.id, dependent));
+      await cleanUpAll(new Date(due.getTime() + 1));
+      expect((await save(base)).status).toBe("deleted");
+    }, 120_000);
+
+    /** Another committed save of the same workspace, with its own stored object. */
+    async function wholeSave(id: string, companyId: string, workspaceId: string, baseSnapshotId?: string) {
+      const row = await beginWorkspaceSnapshot(db, { companyId, workspaceId, operationId: randomUUID(), parentSnapshotId: id, generation: 90, epoch: 1 });
+      if (baseSnapshotId) await db.transaction(tx => reserveWorkspaceSnapshotBase(tx as never, { companyId, workspaceId, snapshotId: row.id, baseSnapshotId }));
+      const archivePath = path.join(directory, randomUUID());
+      await fs.writeFile(archivePath, randomBytes(64));
+      await uploadWorkspaceSnapshot({ db, storage, companyId, workspaceId, snapshotId: row.id, archivePath, manifestDigest: "a".repeat(64) });
+      await db.update(snapshots).set({ status: "committed", deleteAfter: null }).where(eq(snapshots.id, row.id));
+      return row.id;
+    }
+
+    it("stays with a replaced save that is still inside its own grace, and goes with it", async () => {
+      const { base, reserve, companyId, workspaceId } = await pair();
+      const hour = 3_600_000, now = Date.now(), grace = 48 * hour;
+      const delta = await reserve();
+      await db.transaction(tx => reserveWorkspaceSnapshotBase(tx as never, { companyId, workspaceId, snapshotId: delta, baseSnapshotId: base }));
+      const next = await wholeSave(base, companyId, workspaceId);
+      // The base was replaced three days ago, and its last delta one hour ago. A newer whole save is current.
+      await db.update(snapshots).set({ status: "superseded", deleteAfter: new Date(now - 72 * hour + grace) }).where(eq(snapshots.id, base));
+      await db.update(snapshots).set({ status: "superseded", deleteAfter: new Date(now - hour + grace) }).where(eq(snapshots.id, delta));
+      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,snapshotId}', ${JSON.stringify(next)}::jsonb)` })
+        .where(eq(executionWorkspaces.id, workspaceId));
+      const file = await objectPath(base);
+      await cleanUpAll(new Date(now));
+      expect([(await save(base)).status, (await save(delta)).status]).toEqual(["superseded", "superseded"]);
+      expect((await fs.stat(file)).isFile()).toBe(true);
+      // The base gets no second grace of its own once nothing needs it.
+      await cleanUpAll(new Date(now - hour + grace + 1));
+      expect([(await save(base)).status, (await save(delta)).status, (await save(next)).status]).toEqual(["deleted", "deleted", "committed"]);
+      await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    }, 120_000);
+
+    it("is checked with the save that needs it, before a box is given up", async () => {
+      const kept = await task(), run = await kept.start();
+      await fs.writeFile(path.join(run.root, "work"), "in the box");
+      const base = (await run.save()).snapshotId, { id: workspaceId } = await kept.workspace();
+      // A committed save that is there itself, but needs that base.
+      const current = await wholeSave(base, kept.companyId, workspaceId, base);
+      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,snapshotId}', ${JSON.stringify(current)}::jsonb)` })
+        .where(eq(executionWorkspaces.id, workspaceId));
+      const file = await objectPath(base);
+      await fs.rename(file, `${file}.away`);
+      await kept.finish();
+      await sweep();
+      expect(await lease(run.leaseId)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+      await fs.rename(`${file}.away`, file);
+      await kept.finish();
+      expect(await lease(run.leaseId)).toMatchObject({ status: "expired", cleanupStatus: "success" });
+    }, 120_000);
+
+    it("is a whole, committed save of the same workspace, chosen once", async () => {
+      const mine = await pair(), other = await pair();
+      const dependent = await mine.reserve();
+      await expect(name(dependent, other.base)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+      await expect(name(dependent, randomUUID())).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+      await name(dependent, mine.base);
+      const second = await mine.reserve(2);
+      await expect(name(second, dependent)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+      await db.update(snapshots).set({ status: "committed" }).where(eq(snapshots.id, dependent));
+      // A committed save can't drop its base, and a save that needs a base is never one itself.
+      await expect(name(dependent, null)).rejects.toEqual(refused("remote_workspace_snapshot_base_fixed"));
+      await expect(name(second, dependent)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+      // An unfinished one may start over as a whole save. Then it no longer holds the base.
+      await name(second, mine.base);
+      await name(second, null);
+      await db.update(snapshots).set({ status: "deleted" }).where(eq(snapshots.id, dependent));
+      await db.update(snapshots).set({ status: "delete_requested" }).where(eq(snapshots.id, mine.base));
+      await expect(name(second, mine.base)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+    }, 120_000);
+
+    it("is either named or deleted when both happen at once", async () => {
+      const waits = async (work: Promise<unknown>) => {
+        for (;;) {
+          const [row] = await db.execute<{ waiting: boolean }>(sql`select exists (select 1 from pg_stat_activity
+            where wait_event_type = 'Lock' and query like '%execution_workspace_snapshots%') as waiting`);
+          if (row?.waiting) return;
+          if (await Promise.race([work.then(() => true, () => true), new Promise(resolve => setImmediate(() => resolve(false)))])) return;
+        }
+      };
+      const pinFirst = await pair(), dependent = await pinFirst.reserve();
+      let deletion!: Promise<unknown>;
+      await db.transaction(async tx => {
+        await tx.update(snapshots).set({ baseSnapshotId: pinFirst.base }).where(eq(snapshots.id, dependent));
+        deletion = db.update(snapshots).set({ status: "delete_requested" }).where(eq(snapshots.id, pinFirst.base)).then(() => "deleted", error => error);
+        await waits(deletion);
+      });
+      expect(await deletion).toEqual(refused("remote_workspace_snapshot_base_in_use"));
+
+      const deleteFirst = await pair(), late = await deleteFirst.reserve();
+      let pin!: Promise<unknown>;
+      await db.transaction(async tx => {
+        await tx.update(snapshots).set({ status: "delete_requested" }).where(eq(snapshots.id, deleteFirst.base));
+        pin = name(late, deleteFirst.base).then(() => "named", error => error);
+        await waits(pin);
+      });
+      expect(await pin).toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+    }, 120_000);
+  });
 });
