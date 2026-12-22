@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -277,6 +278,48 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       for (const seq of [11, 12, 13, 14, 15]) expect(served).not.toContain(`${runs.quoting}#${seq}`);
       expect(served).not.toContain(OUTPUT_VALUE);
       expect(served).not.toContain(fake);
+    });
+
+    /** The server's own log lines while this runs, as they are written: finished JSON, not the calls that make it. */
+    const logged = async (run: () => Promise<unknown>) => {
+      const lines: string[] = [], written = channel("tracing:pino_asJson:end");
+      const take = (event: unknown) => { lines.push((event as { result: string }).result); };
+      written.subscribe(take);
+      try { await run(); } finally { written.unsubscribe(take); }
+      return lines.filter(line => line.includes("search_traces withheld"));
+    };
+
+    it("names the withheld entries in one line of the server's log, never what they hold", async () => {
+      const fake = `AKIA${"ABCDEFGHIJKLMNOP"}`, encoded = Buffer.from(OUTPUT_VALUE).toString("base64");
+      const owner = randomUUID();
+      await db.insert(schema.heartbeatRuns).values({ id: owner, companyId, agentId, status: "succeeded", scopeKind: "company" });
+      await createRunOutputSecretStore(db).registerAll(companyId, runs.caller, [`${owner.slice(-12)}#6`]);
+      vectors = [
+        passage(runs.quoting, "1", `harbor note ${OUTPUT_VALUE}`),
+        passage(runs.quoting, "2.1", `harbor note ${encoded}`),
+        passage(runs.quoting, "3", `harbor key ${fake}`),
+        { ...passage(runs.quoting, "4", "harbor note"), key: `not a key ${OUTPUT_VALUE}` },
+        passage(runs.quoting, "5", "clean harbor note"),
+        passage(owner, "6", "clean harbor note, but its own key holds a registered value"),
+      ];
+      const lines = await logged(async () => {
+        expect((await search()).results?.map(hit => hit.entry_id)).toEqual([`${runs.quoting}#5`]);
+      });
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject({ companyId, runId: runs.caller, withheld: 3, packageWithheld: 2 });
+      // Of five: not the one whose key is no key of the index, nor the one whose key holds a registered value.
+      expect((JSON.parse(lines[0]!) as { entries: string[] }).entries.sort()).toEqual(["1", "2.1", "3"].map(seq => `${runs.quoting}#${seq}`));
+      for (const held of [OUTPUT_VALUE, encoded, fake, "harbor", `${owner.slice(-12)}#6`]) expect(lines[0]).not.toContain(held);
+    });
+
+    it("writes nothing about a search that withheld nothing, and names at most 50 of many", async () => {
+      vectors = [passage(runs.quoting, "4", "clean harbor note")];
+      expect(await logged(() => search())).toEqual([]);
+      vectors = Array.from({ length: 120 }, (_, i) => passage(runs.quoting, String(i + 1), `harbor note ${OUTPUT_VALUE} ${i}`));
+      const lines = await logged(() => search());
+      expect(lines).toHaveLength(1);
+      const line = JSON.parse(lines[0]!) as { withheld: number; entries: unknown[] };
+      expect({ withheld: line.withheld, named: line.entries.length }).toEqual({ withheld: 120, named: 50 });
     });
 
     const behind = async (rank: number) => {
