@@ -59,7 +59,7 @@ import {
   recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds,
 } from "./fresh-continuation-fallback.js";
-import { continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
+import { blockForProviderCrash, continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
 import { agentRecoveryQueueIsFull } from "./recovery-queue-admission.js";
@@ -1259,7 +1259,9 @@ export async function settleUnrecoverableExecutions(
           const result = current ? await continueFreshInTransaction(tx as unknown as Db, {
             companyId: task.companyId, runId: run.id, trigger: "recovery_refused", now,
           }) : null;
-          if (!result || result.kind === "successor_exists" || result.kind === "not_applicable") {
+          if (result?.kind === "person_owned" && result.reason === "session_changed") {
+            await blockForProviderCrash(tx as unknown as Db, task, action, run.id, "session_changed", now);
+          } else if (!result || result.kind === "successor_exists" || result.kind === "not_applicable") {
             await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId: task.companyId, sourceIssueId: task.id,
               actionId: action.id, status: "cancelled", outcome: "cancelled", resolutionNote: "A newer decision owns the task." });
           } else await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, result, now);

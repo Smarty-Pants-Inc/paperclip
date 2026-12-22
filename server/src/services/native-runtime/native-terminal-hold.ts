@@ -1,11 +1,10 @@
 import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
-import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
-import { issueThreadInteractions } from "@paperclipai/db";
 
 /**
  * A native run that stops before it finishes on its assignee's open task leaves a terminal hold. The system owns
@@ -27,7 +26,8 @@ export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PRO
 /** Only the system wake needs the old task decision. A person's own message or Retry
  * may carry the same session requirement, but has its own admission authority. */
 export function automaticCrashResume(context: Record<string, unknown>) {
-  return context.requireSameSession === true &&
+  // Fork: a cut without a saved checkpoint still needs the same board-decision fence.
+  return (context.requireSameSession === true || typeof context.piCutDecisionId === "string") &&
     (context.source === "execution.reconciled" || context.crashStatusVersion !== undefined);
 }
 
@@ -199,6 +199,9 @@ export async function piCutDecisionPending(db: Db, companyId: string, issueId: s
 export async function appliedPiCutDecision(db: Db, binding: RunBinding, decisionId: unknown) {
   if (typeof decisionId !== "string") return false;
   const [decision] = await db.select({ id: statusDecisions.id }).from(statusDecisions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+      eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.driverKind, "pi_rpc"),
+      eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "cancelled")))
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, binding.companyId),
       eq(nativeRunFinalizations.issueId, binding.issueId), eq(nativeRunFinalizations.runId, binding.runId),
       eq(nativeRunFinalizations.phase, "committed"), eq(nativeRunFinalizations.decisionId, statusDecisions.id)))

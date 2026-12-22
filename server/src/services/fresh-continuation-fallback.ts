@@ -852,9 +852,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (run.status !== "cancelled" || run.driverKind !== "pi_rpc" || run.errorCode !== "cancelled" ||
         cancellation?.source !== "unknown" || cancellation.expected || cancellation.initiator.type !== "system" ||
         !crashDecisionCurrent(issue, cut.evidence) || hasRequestedStopMark(run) || await personStoppedRun(tx, run) ||
-        !await appliedPiCutDecision(tx, binding, cut.evidence.piCutDecisionId) ||
-        (cut.evidence.crashSession && !await crashSourceStillSaved(tx, binding))) {
+        !await appliedPiCutDecision(tx, binding, cut.evidence.piCutDecisionId)) {
       return { kind: "not_applicable", reason: "cut_superseded" };
+    }
+    if (cut.evidence.piCutNoCheckpoint !== true &&
+        (!cut.evidence.crashSession || !await crashSourceStillSaved(tx, binding))) {
+      return { kind: "person_owned", reason: "session_changed" };
     }
   }
   const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause || Boolean(cut) });
@@ -991,7 +994,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // ran nothing in the task's session: there is no interrupted turn to replay, so the continuation resumes that
   // same session instead of starting a fresh one.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
-  const sessionKept = providerCrash || Boolean(cut?.evidence.crashSession) || await nativeSessionUntouchedByRun(tx, run);
+  const sessionKept = cut ? cut.evidence.piCutNoCheckpoint !== true : providerCrash || await nativeSessionUntouchedByRun(tx, run);
   const monitor = cut && eligibleIssueMonitorWait(issue, run.agentId, now);
   const monitorDue = monitor && monitor === cut?.evidence.piCutMonitorAt
     ? new Date(Date.parse(monitor) + EXECUTION_RECONCILIATION_INTERVAL_MS).toISOString() : null;
@@ -1095,7 +1098,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: hold.resolvedAt ?? now,
         updatedAt: now, ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
         returnOwnerAgentId: primary ? run.agentId : hold.returnOwnerAgentId,
-        nextAction: delivery === "restore_only" ? GIT_STATE_RESTORED_TEXT : USER_TEXT,
+        nextAction: delivery === "restore_only" ? GIT_STATE_RESTORED_TEXT : cut?.evidence.piCutNoCheckpoint === true
+          ? "Paperclip starts a new conversation because the interrupted turn left no saved checkpoint." : USER_TEXT,
         resolutionNote: "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),

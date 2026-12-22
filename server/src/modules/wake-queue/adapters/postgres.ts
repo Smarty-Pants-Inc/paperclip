@@ -1437,7 +1437,9 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   // not a board block. A control's mark wins even if its terminal also says unknown.
   const binding = { companyId: issue.companyId, issueId: issue.id, agentId: run.agentId, runId: run.id };
   const cancellation = readRunCancellation(run.resultJson);
-  const cut = committed?.decisionId && run.driverKind === "pi_rpc" && run.nativeIssueId === issue.id &&
+  // Enable writing the new receipt only after every controller understands it.
+  const cut = process.env.PAPERCLIP_PI_CUT_CONTINUATION === "on" && committed?.decisionId &&
+    run.driverKind === "pi_rpc" && run.nativeIssueId === issue.id &&
     run.status === "cancelled" && run.errorCode === "cancelled" && cancellation?.source === "unknown" &&
     cancellation.expected === false && cancellation.initiator.type === "system" && !hasRequestedStopMark(run) &&
     !await personStoppedRun(tx, run) && await appliedPiCutDecision(tx, binding, committed.decisionId);
@@ -1458,8 +1460,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
         cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${run.id}`,
         evidence: { runId: run.id, originalFailureCode: run.errorCode, piCutDecisionId: committed.decisionId,
           crashStatusVersion: issue.statusVersion, crashStatusDecisionId: issue.lastStatusDecisionId,
-          ...(session && { crashSession: session }), ...(monitor && { piCutMonitorAt: monitor }) },
-        nextAction: "The turn was interrupted. Paperclip will continue the task.", maxAttempts: 1, wakePolicy: null });
+          ...(session ? { crashSession: session } : { piCutNoCheckpoint: true }), ...(monitor && { piCutMonitorAt: monitor }) },
+        nextAction: "The turn was interrupted. Paperclip will continue the task.", maxAttempts: 1, wakePolicy: null, createOnly: true });
       return true;
     }
   }

@@ -169,7 +169,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   if (!record) return null;
   // A person can still send a message or press Retry after parking a task. The old
   // system continuation no longer supplies the lineage or policy for that request.
-  if (requiresCrashResume(record.evidence)) {
+  if (requiresCrashResume(record.evidence) || record.evidence.piCutDecisionId) {
     const [task] = await tx.select({ status: issues.status, statusVersion: issues.statusVersion,
       lastStatusDecisionId: issues.lastStatusDecisionId }).from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId)));

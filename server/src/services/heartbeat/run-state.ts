@@ -1121,6 +1121,9 @@ export function shouldResetTaskSessionForWake(
 export function describeSessionResetReason(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
+  // Fork: name the release decision, not the generic reset flag it set.
+  if (contextSnapshot?.forceFreshSession === true && typeof contextSnapshot.piCutDecisionId === "string")
+    return "Paperclip starts a new conversation because the interrupted turn left no saved checkpoint.";
   if (contextSnapshot?.forceFreshSession === true)
     return "forceFreshSession was requested";
 

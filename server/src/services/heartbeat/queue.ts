@@ -5709,6 +5709,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
+          let automaticCut = false;
           let missedMonitor: string | null = null;
           delete enrichedContextSnapshot.requireSameSession;
           delete enrichedContextSnapshot.settledDependencyDecision;
@@ -5855,7 +5856,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
             }
             if (cut) {
-              if (await piCutDecisionPending(tx as unknown as Db, issue.companyId, issue.id)) return { kind: "deferred" as const };
+              if ((!keptCrash && action.evidence.piCutNoCheckpoint !== true) ||
+                  await piCutDecisionPending(tx as unknown as Db, issue.companyId, issue.id)) return { kind: "deferred" as const };
+              automaticCut = true;
               enrichedContextSnapshot.piCutDecisionId = action.evidence.piCutDecisionId;
             }
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
@@ -5883,6 +5886,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   primaryId: action.id, delivery: "invalidated" });
                 return { kind: "skipped" as const };
               }
+            }
+            if (keptCrash || cut) {
               // The task lock validated this watchdog's receipt. Carry it through checkout and final dispatch.
               enrichedContextSnapshot.crashStatusVersion = issue.statusVersion;
               enrichedContextSnapshot.crashStatusDecisionId = issue.lastStatusDecisionId;
@@ -7391,7 +7396,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(issue, tx),
             async recordContinuationDelivery(runId) {
               // Bind an automatic crash continuation to its run before dispatch can read the decision.
-              if (ownsReconstructionContinuation || (keptCrash && reconciledSourceRunId)) {
+              if (ownsReconstructionContinuation || ((keptCrash || automaticCut) && reconciledSourceRunId)) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
                   continuationDelivery: "delivered", continuationRunId: runId,
                 })}::jsonb` }).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
