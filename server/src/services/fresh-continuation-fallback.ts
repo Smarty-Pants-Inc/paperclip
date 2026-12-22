@@ -53,6 +53,7 @@ import {
   consecutiveFreshContinuationCount,
   sharedContinuationAttempts,
 } from "./recovery/continuation-ledger.js";
+import { QUEUED_ANSWER_RECHECK_MS, isQueuedAnswerRunOfBlockedTask } from "./answer-cancelled-while-blocked.js";
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql,
   failureOwnsBlock, freshContinuationCheckDue, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
@@ -149,7 +150,8 @@ export const PROVIDER_CRASH_BOARD_REASONS = ["provider_crash_person_input_waitin
 export type FreshContinuationResult =
   | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation }
   | { kind: "already_continued"; recoveryActionId: string }
-  | { kind: "successor_exists" }
+  // Fork: `recheckAt` when that successor has not started and the task's own block can still cancel it.
+  | { kind: "successor_exists"; recheckAt?: Date }
   | { kind: "dependency_wait" }
   | { kind: "person_owned"; reason: string }
   | { kind: "backoff"; retryAt: Date }
@@ -759,6 +761,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     && ((recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
       && recordedSuccessor.errorCode === "execution_reconciliation_required")
       || isPreDispatchResourceWait(recordedSuccessor)));
+  // Fork: an answer's queued run is no successor yet, and it can wait in the agent's queue for long.
+  if (newer && await isQueuedAnswerRunOfBlockedTask(tx, { companyId, runId: newer.id, taskStatus: issue.status }))
+    return { kind: "successor_exists", recheckAt: new Date(now.getTime() + QUEUED_ANSWER_RECHECK_MS) };
   if (newer || recordedSuccessorFollows
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };
@@ -1168,7 +1173,8 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
   if (result.kind === "continued" || result.kind === "already_continued") return;
   const nextCheckAt = result.kind === "backoff" || result.kind === "exact_recovery_pending" ? result.retryAt.getTime()
     : result.kind === "person_owned" && result.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON ? null
-    : result.kind === "person_owned" || result.kind === "dependency_wait" ? now.getTime() + PERSON_RECHECK_MS : null;
+    : result.kind === "person_owned" || result.kind === "dependency_wait" ? now.getTime() + PERSON_RECHECK_MS
+    : result.kind === "successor_exists" ? result.recheckAt?.getTime() ?? null : null;
   const [row] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
   const prior = object(row?.evidence[FRESH_CONTINUATION_CHECK_KEY]);

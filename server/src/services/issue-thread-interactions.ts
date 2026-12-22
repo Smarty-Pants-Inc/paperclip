@@ -7716,7 +7716,7 @@ export function issueThreadInteractionService(
         // the completed source run or enqueue new work for the closed task.
         if (!historicalAnswer) {
           expediteDecision = { companyId: issue.companyId, issueId: issue.id,
-            reason: "question_pending", sourceRunId: current.sourceRunId };
+            reason: "question_pending", sourceRunId: current.sourceRunId, answeredByPerson: Boolean(row.resolvedByUserId && !row.resolvedByAgentId) };
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
           await tx
             .insert(issueQuestionResponseDeliveries)

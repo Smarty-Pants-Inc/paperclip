@@ -2,10 +2,12 @@
 // `question_pending` or `approval_pending` must be checked again as soon as the
 // pending decision is closed, instead of waiting for the hourly recheck.
 // Scoped to the task and, when the decision came from a run (a question), to
-// that same source run, as the exact-recovery expedite is. A board question
+// that same source run, as the exact-recovery expedite is. A person's answer to
+// a question that an earlier run of the task asked also expedites the task's
+// active hold: that question is what the check waited for. A board question
 // with no source run does not expedite another run's check.
 import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
-import { approvals, issueApprovals, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { approvals, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 
@@ -17,15 +19,22 @@ export async function expediteFreshContinuationPendingDecisionCheck(tx: Db, inpu
   reason: FreshContinuationPendingDecisionReason;
   /** The run that raised the question; omitted for an approval, which has no source run. */
   sourceRunId?: string | null;
+  /** A person or the board answered, not an agent. */
+  answeredByPerson?: boolean;
 }, now = new Date()): Promise<boolean> {
-  // A question's answer only clears the wait of the run that asked it. Board
-  // questions carry no source run and must not expedite any run's check.
+  // A question's answer clears the wait of the run that asked it, and, when a
+  // person answered, the wait of the task's active hold. Board questions carry
+  // no source run and must not expedite any run's check.
   let source: SQL | undefined;
   if (input.reason === "question_pending") {
     const sourceRunId = input.sourceRunId;
     if (!sourceRunId) return false;
     source = or(sql`${issueRecoveryActions.evidence}->>'runId' = ${sourceRunId}`,
-      sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${sourceRunId}`);
+      sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${sourceRunId}`,
+      input.answeredByPerson ? and(inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        sql`exists (select 1 from ${heartbeatRuns} asked where asked.company_id = ${input.companyId} and asked.id = ${sourceRunId}
+          and (asked.issue_id = ${input.issueId} or asked.native_issue_id = ${input.issueId}
+            or asked.context_snapshot->>'issueId' = ${input.issueId}))`) : undefined);
   }
   // Another open decision of either kind still holds the task: closing one
   // sibling did not clear the wait the check last read.

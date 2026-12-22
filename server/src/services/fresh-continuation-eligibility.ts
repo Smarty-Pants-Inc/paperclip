@@ -7,6 +7,7 @@ import { PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES } from "./sys
 import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSystemOwnedSql, continuesAutomaticallySql,
   recoveryRunSql } from "./continuation-cause.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
+import { answerCancelledWhileBlockedSql } from "./answer-cancelled-while-blocked.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -47,9 +48,10 @@ export function liveDispositionHoldSql() {
 export const cancelledAtDispatch = (alias: HeartbeatRunSqlAlias) => sql.raw(`coalesce(${alias}.status = 'cancelled' and ${alias}.started_at is null
   and ${alias}.error_code = 'execution_reconciliation_required', false)`);
 
-/** Runs that were cancelled before starting provider work (dispatch refusal or pre-dispatch resource wait). */
+/** Runs that were cancelled before starting provider work (dispatch refusal or pre-dispatch resource wait).
+ * Fork: also an answer's own run that the gate cancelled because the task was blocked, while that answer is still owed. */
 export const endedBeforeStartingWorkSql = (alias: HeartbeatRunSqlAlias): SQL =>
-  sql`(${cancelledAtDispatch(alias)} or ${preDispatchResourceWaitSql(alias)})`;
+  sql`(${cancelledAtDispatch(alias)} or ${preDispatchResourceWaitSql(alias)} or ${answerCancelledWhileBlockedSql(alias)})`;
 // The issue id is a uuid (a column or a task's id), so each link is compared on
 // its own indexed column; a cast of the column would scan every run's context.
 export const runOfTask = (alias: "newer" | "held", issueId: SQL) => sql`(${sql.raw(alias)}.native_issue_id = ${issueId}::uuid
