@@ -113,7 +113,11 @@ const executionProjectionRunningAgentCountsStatement = preparedStatement((db: Db
     .prepare("execution_projection_running_agent_counts"),
 );
 
-// The newest retry of each run, read through heartbeat_runs_company_retry_of_idx.
+// A cancelled or interrupted retry is no successor: it may never have started, and it
+// offers no Retry itself, so naming it would leave the failed run without one.
+const retryTookOver = sql`${heartbeatRuns.status} not in ('cancelled', 'interrupted')`;
+
+// The newest such retry of each run, read through heartbeat_runs_company_retry_of_idx.
 const executionProjectionRetrySuccessorsStatement = preparedStatement((db: Db) =>
   db
     .selectDistinctOn([heartbeatRuns.retryOfRunId], { retryOfRunId: heartbeatRuns.retryOfRunId, id: heartbeatRuns.id })
@@ -122,6 +126,7 @@ const executionProjectionRetrySuccessorsStatement = preparedStatement((db: Db) =
       and(
         eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
         sql`${heartbeatRuns.retryOfRunId} = any(${sql.placeholder("runIds")}::uuid[])`,
+        retryTookOver,
       ),
     )
     .orderBy(heartbeatRuns.retryOfRunId, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -478,6 +483,7 @@ export async function executionProjectionsForRuns(
               .where(and(
                 eq(heartbeatRuns.companyId, companyId),
                 inUuidArray(heartbeatRuns.retryOfRunId, retryParentRunIds),
+                retryTookOver,
               ))
               .orderBy(heartbeatRuns.retryOfRunId, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))
       : Promise.resolve([]),
