@@ -8464,6 +8464,46 @@ done
         );
     }
 
+    // Fork: Anthropic names a compaction by the message that made it.
+    #[test]
+    fn pi_automatic_compaction_is_recorded_for_an_anthropic_message_id() {
+        let mut state = opencode_result_state();
+        state.config.provider = "pi_rpc".into();
+        let mut receive =
+            |p: &Value| normalize_provider_notification(&mut state, "thread/compacted", p).unwrap();
+        let params = json!({"threadId":"thread-1", "turnId":"turn-1", "compactionId":"msg_01AbC-d_e",
+            "preTokens":123, "trigger":"automatic"});
+        let events = receive(&params);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "context.compacted");
+        assert_eq!(
+            events[0].payload,
+            json!({"schema":"paperclip.context.compacted.v1", "reason":"context_window",
+                "compactionId":"msg_01AbC-d_e", "sameSession":true, "preTokens":123, "postTokens":null})
+        );
+        let longest = format!("msg_{}", "a".repeat(124));
+        for id in [
+            "msg_",
+            "msg-01",
+            "resp_01",
+            "xmsg_01",
+            "msg_a b",
+            "msg_a/b",
+            "msg_\u{e9}",
+            &format!("{longest}a"),
+        ] {
+            let mut refused = params.clone();
+            refused["compactionId"] = json!(id);
+            assert!(receive(&refused).is_empty(), "{id}");
+        }
+        let mut accepted = params.clone();
+        accepted["compactionId"] = json!(longest);
+        assert_eq!(receive(&accepted).len(), 1);
+        let mut other_turn = params.clone();
+        other_turn["turnId"] = json!("other");
+        assert!(receive(&other_turn).is_empty());
+    }
+
     #[test]
     fn pi_compaction_notice_must_not_publish_content() {
         let mut state = opencode_result_state();
