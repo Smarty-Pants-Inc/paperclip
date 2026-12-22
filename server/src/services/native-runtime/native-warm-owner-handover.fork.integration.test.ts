@@ -40,10 +40,11 @@ vi.mock("../../vendor/paperclip-runner/index.js", async original => {
       return actual.createNativeSessionBackend(input, { ...options, codexTransportFactory: () => state.transport as ProviderTransport });
     } };
 });
-import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork, reserveWarmNativeInstructionDirectory } from "./native-session-executor.js";
+import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, readNativeSessionIdleWork, reserveWarmNativeInstructionDirectory, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { deferNativeControllerRecovery, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { liveWarmSessionOwnerRetryAt } from "./native-restart-recovery.js";
+import { nativeSessionDiagnostics } from "./native-session-diagnostics.js";
 import { logger } from "../../middleware/logger.js";
 
 // The hand-over of an idle warm session between controllers. The session's next run is claimed by another controller,
@@ -54,7 +55,8 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
   beforeAll(async () => { root = await mkdtemp(join(tmpdir(), "warm-owner-handover-")); });
   afterAll(async () => { state.storage = null; await rm(root, { recursive: true, force: true }); });
 
-  async function idleOwnerWithWaitingSuccessor(label: string, idleTimeoutMs: number) {
+  async function idleOwnerWithWaitingSuccessor(label: string, idleTimeoutMs: number,
+    turnEnd: "stays_warm" | "agent_files_unsaved" | "turn_failed" | "turn_failed_after_success" | "close_unproven" | "second_attempt" | "stop_refused" = "stays_warm") {
     const fixture = await environment.seedRun(label);
     const { companyId, agentId } = environment.current;
     const [contract] = await fixture.db.select().from(completionContracts).where(eq(completionContracts.issueId, fixture.issueId));
@@ -81,22 +83,35 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
     };
     state.transport = transport;
     const closeFailures: string[] = [];
+    const stop = { unconfirmed: turnEnd === "close_unproven" };
     transport.close = async () => {
       try {
+        // A refused stop comes back without a word from the Runner, which stays for the next owner.
+        if (turnEnd === "stop_refused") return;
+        if (stop.unconfirmed) throw new Error("fixture: the Runner's stop stayed unconfirmed");
         await runnerdRecoveryInternals.releaseRunnerProcessOwnership({ runnerSettled: false,
           checkpoint: state.checkpoint, release: async () => {}, forceKill: async () => {} });
+        // What the Runner transport reports of a close that settled, and only of that (runnerd-codex-transport.ts, onCloseTimings).
+        if (opened.session) nativeSessionDiagnostics(opened.session)?.closeTimings({ totalMs: 1 });
       } catch (error) { closeFailures.push(String(error)); throw error; }
     };
+    const opened: { session?: object } = {};
+    const failFirst = { turn: turnEnd === "second_attempt" };
     state.execute.mockReset().mockImplementation(async options => {
       const session = await options.backend.openSession({ identity: { companyId, agentId, issueId: fixture.issueId,
         runId: fixture.runId, sessionId: execution.session.normalizedSessionId }, workingDirectory: root });
+      opened.session = session;
       await options.onSession(session);
+      if (failFirst.turn) { failFirst.turn = false; throw new Error("fixture: the first attempt's turn failed"); }
       await options.controlPlane.openRun({ identity: { companyId, agentId, issueId: fixture.issueId, runId: fixture.runId,
         sessionId: execution.session.normalizedSessionId }, backendKind: "mock", sourceInstanceId: fixture.native.runnerInstanceId });
       const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT,
         completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: execution.completionContract.contract.revision } };
-      await options.controlPlane.completeRun({ result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: fixture.native.turnId });
-      return { result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: fixture.native.turnId, normalizedSessionId: execution.session.normalizedSessionId,
+      const terminal = turnEnd.startsWith("turn_failed")
+        ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed" as const, runTerminalState: "failed" as const }
+        : CONTROL_PLANE_CONFORMANCE_TERMINAL;
+      await options.controlPlane.completeRun({ result, terminal, turnId: fixture.native.turnId });
+      return { result, terminal, turnId: fixture.native.turnId, normalizedSessionId: execution.session.normalizedSessionId,
         providerSessionId: "owner-session", driverKind: "codex_app_server", driverVersion: "fixture", nativeEventCount: 0, highestContiguousSourceSeq: 0, usage: null };
     });
     const environmentId = randomUUID();
@@ -104,7 +119,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
     await fixture.db.insert(environments).values({ id: environmentId, name: `Sandbox ${label}`, driver: "sandbox" });
     await fixture.db.update(heartbeatRuns).set({ runnerProfileJson: { ...fixture.preparedProfile, nativeExecutionInput: execution } })
       .where(eq(heartbeatRuns.id, fixture.runId));
-    const owner = await executePaperclipNativeSession({ db: fixture.db, execution, runnerInstanceId: fixture.native.runnerInstanceId,
+    const attempt = () => executePaperclipNativeSession({ db: fixture.db, execution, runnerInstanceId: fixture.native.runnerInstanceId,
       useRunnerd: true, runnerIngressAuthorized: true,
       runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteCodexPath: defaultCapabilityRunnerdBinary(),
       runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: root, environmentId,
@@ -115,15 +130,31 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
           : command.args?.[2] === "paperclip-runner-port-holders"
             ? { exitCode: 0, timedOut: false, stdout: `END\t0\t${createHash("sha256").digest("hex")}\n`, stderr: "" }
             : { exitCode: 1, timedOut: false, stdout: "", stderr: "" }, syncIn: async () => {} } } as never,
-      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => true, collectStopped: async () => {}, hasChanges: async () => false },
+      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => turnEnd !== "agent_files_unsaved" && turnEnd !== "stop_refused", collectStopped: async () => {}, hasChanges: async () => false },
     });
-    expect(owner.exitCode).toBe(0);
-    expect(readNativeSessionIdleWork()).toBe("present");
+    if (turnEnd === "second_attempt") {
+      const [unstarted] = await fixture.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await expect(attempt()).rejects.toThrow("the first attempt's turn failed");
+      expect(readNativeSessionIdleWork()).toBe("none");
+      // The same run is claimed again in this process, as a recovery claims it: running, unowned, on fresh local state.
+      await rm(scopedRunnerdStateRoot(execution), { recursive: true, force: true });
+      await fixture.db.update(heartbeatRuns).set({ status: "running", finishedAt: null, errorCode: null, error: null }).where(eq(heartbeatRuns.id, fixture.runId));
+      await fixture.db.update(issues).set({ executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+      await fixture.db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      if (unstarted) await fixture.db.insert(nativeRunFinalizations).values(unstarted);
+    }
+    const owner = await attempt();
+    if (turnEnd === "stays_warm" || turnEnd === "close_unproven" || turnEnd === "second_attempt") {
+      expect(owner.exitCode).toBe(0);
+      expect(readNativeSessionIdleWork()).toBe("present");
+    }
     await fixture.db.insert(heartbeatRunEvents).values({ companyId, runId: fixture.runId, agentId, seq: 1_000_000, eventType: "turn.completed",
       sourceInstanceId: fixture.native.runnerInstanceId, sourceEventId: `owner-terminal-${fixture.runId}`, sourceSeq: 1_000_000 });
     const ownerFinishedAt = new Date(Date.now() - 1_000);
     await fixture.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: ownerFinishedAt }).where(eq(heartbeatRuns.id, fixture.runId));
-    const [finalized] = await fixture.db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null })
+    const [finalized] = await fixture.db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null,
+      // As the finalizer's claim does (native-run-finalizer.ts): the settlement comes after a turn-end close and clears it.
+      failureDetail: null })
       .where(eq(nativeRunFinalizations.runId, fixture.runId)).returning();
     expect(finalized.resultId).not.toBeNull();
     const successorRunId = randomUUID(), successorRunner = randomUUID();
@@ -136,6 +167,18 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       nativeSessionId: ownerRun.nativeSessionId,
       runnerProfileJson: { nativeExecutionInput: { ...execution, binding: { ...execution.binding, runId: successorRunId } } } });
     await fixture.db.update(issues).set({ executionRunId: successorRunId }).where(eq(issues.id, fixture.issueId));
+    // The waiting run names the conversation's last run that succeeded (predecessorWarmOwner): here one before the failed one.
+    let ownerRunId = fixture.runId;
+    if (turnEnd === "turn_failed_after_success") {
+      ownerRunId = randomUUID();
+      await fixture.db.insert(heartbeatRuns).values({ id: ownerRunId, companyId, agentId, status: "succeeded", runtimeMode: "native",
+        nativeIssueId: fixture.issueId, invocationSource: "automation", triggerDetail: "system", contextSnapshot: { issueId: fixture.issueId },
+        runnerInstanceId: fixture.native.runnerInstanceId, nativeSessionId: ownerRun.nativeSessionId,
+        createdAt: new Date(Date.now() - 60_000), startedAt: new Date(Date.now() - 60_000), finishedAt: ownerFinishedAt });
+      await fixture.db.insert(nativeRunFinalizations).values({ runId: ownerRunId, companyId, issueId: fixture.issueId, phase: "committed",
+        controllerBootId: finalized.controllerBootId, controllerPid: finalized.controllerPid, controllerHostHash: finalized.controllerHostHash,
+        controllerProcessStartedAt: finalized.controllerProcessStartedAt });
+    }
     const otherControllerBootId = randomUUID();
     await fixture.db.insert(nativeRunFinalizations).values({ runId: successorRunId, companyId, issueId: fixture.issueId, phase: "observed",
       controllerBootId: otherControllerBootId });
@@ -143,6 +186,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       status: "active", leasePolicy: "reuse_by_environment", provider: "fixture",
       providerLeaseId });
     const release = async () => {
+      stop.unconfirmed = false;
       await fixture.db.update(issues).set({ executionRunId: null, status: "done" }).where(eq(issues.id, fixture.issueId));
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
     };
@@ -152,7 +196,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         // The holder's run row as the waiting controller reads it: from another process, so the holder's own
         // controller identity is not its own. Its live-owner wait decides from this row.
         waitFromOtherController: async () => {
-          const [row] = await fixture.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
+          const [row] = await fixture.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, ownerRunId));
           const other = randomUUID();
           const relabel = (value: unknown): unknown => value === row.controllerBootId ? other
             : Array.isArray(value) ? value.map(relabel)
@@ -165,14 +209,14 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         // NativeControllerRecoveryWaitingError): the run waits, naming this owner's run and controller.
         waitOnOwner: (controllerBootId: string) => deferNativeControllerRecovery(fixture.db, { companyId, agentId,
           issueId: fixture.issueId, runId: successorRunId, retryAt: new Date(Date.now() + 5_000),
-          waitingForOwner: { runId: fixture.runId, controllerBootId } }),
+          waitingForOwner: { runId: ownerRunId, controllerBootId } }),
         // What a same-run resume claim carries forward: this run has waited on that owner since `waitedMs` ago.
         waitedSince: (controllerBootId: string, waitedMs: number) => fixture.db.update(nativeRunFinalizations).set({
           recoveryHistory: [{ disposition: "same_run_resume", at: new Date().toISOString(), controllerBootId: otherControllerBootId,
             controllerGeneration: 0, evidence: { waitingForOwner: { runId: fixture.runId, controllerBootId,
               since: new Date(Date.now() - waitedMs).toISOString() } } }],
         }).where(eq(nativeRunFinalizations.runId, successorRunId)),
-        successorRunId, ownerRunId: fixture.runId, db: fixture.db,
+        successorRunId, ownerRunId, db: fixture.db,
       },
     };
   }
@@ -213,6 +257,69 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         runId: randomUUID(), canReuse: async () => false })).toBeNull();
       expect(owner.closeFailures).toEqual([]);
       expect(await waiting.waitFromOtherController()).toBeNull();
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  // Fork: a session also closes at the end of its own turn: its agent files could not be saved while it was warm, or the
+  // turn failed. The close comes before the run's settlement, which clears the field a close is recorded in, so the
+  // waiting run found a live owner and no close, and waited out the idle timeout or its own ten minutes.
+  it.each(["agent_files_unsaved", "turn_failed", "turn_failed_after_success"] as const)(
+    "tells another controller's waiting run that a session is closed when it closed at the end of its turn (%s)", async turnEnd => {
+    const owner = await idleOwnerWithWaitingSuccessor(`WARM-TURN-END-${turnEnd}`, 3_600_000, turnEnd);
+    const { waiting } = owner;
+    try {
+      expect(readNativeSessionIdleWork()).toBe("none");
+      expect(owner.closeFailures).toEqual([]);
+      expect(await waiting.waitFromOtherController()).toBeInstanceOf(Date);
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 5_000, interval: 100 });
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("does not call the session of a second attempt closed because the first attempt's was", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-SECOND-ATTEMPT", 3_600_000, "second_attempt");
+    const { waiting } = owner;
+    const recorded = async () => (await waiting.db.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, waiting.ownerRunId)))[0]?.detail ?? null;
+    try {
+      expect(readNativeSessionIdleWork()).toBe("present");
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      // Asked, this process first closes the session it holds (a second later) and only then records a close.
+      await expect(vi.waitFor(async () => expect(await recorded()).not.toBeNull(), { timeout: 700, interval: 25 })).rejects.toThrow();
+      expect(readNativeSessionIdleWork()).toBe("present");
+      await vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 10_000, interval: 100 });
+      expect(readNativeSessionIdleWork()).toBe("none");
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("does not call a session closed whose stop was refused: its Runner still lives for the next owner", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-STOP-REFUSED", 3_600_000, "stop_refused");
+    const { waiting } = owner;
+    try {
+      expect(readNativeSessionIdleWork()).toBe("none");
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await expect(vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 2_000, interval: 100 })).rejects.toThrow();
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("does not call a session closed whose close it could not prove, however often the waiting run asks", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-CLOSE-UNPROVEN", 3_600_000, "close_unproven");
+    const { waiting } = owner;
+    try {
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await vi.waitFor(() => expect(owner.closeFailures).toHaveLength(1), { timeout: 10_000, interval: 50 });
+      // The waiting run's next re-check asks again, after the failed close.
+      await waiting.db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, waiting.successorRunId));
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await expect(vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 2_000, interval: 100 })).rejects.toThrow();
     } finally {
       await owner.release();
     }
