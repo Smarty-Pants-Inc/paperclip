@@ -107,26 +107,39 @@ describeEmbeddedPostgres("dashboard-created task defaults", () => {
     return routeApp(ctx.db, seeded.secondActor, ...conversationRoutes);
   }
 
+  // Access and filing are checked apart: a wrong project must not hide who can read the conversation.
   async function expectPrivateUnfiledAndOwnerOnly(
     seeded: Awaited<ReturnType<typeof seedDashboard>>,
     issueId: string,
     originKind: string,
+    moment = "created",
   ) {
     const [task] = await ctx.db.select().from(issues).where(eq(issues.id, issueId));
-    expect(task).toMatchObject({ visibility: "private", projectId: null, originKind });
     const personalProjects = await ctx.db.select().from(projects).where(and(
       eq(projects.companyId, seeded.companyId),
       eq(projects.personalOwnerUserId, seeded.userId),
     ));
-    expect(personalProjects).toHaveLength(0);
-
     const ownerRead = await request(ownerApp(seeded)).get(`/api/issues/${issueId}`);
-    expect(ownerRead.status).toBe(200);
-    expect(ownerRead.body).toMatchObject({ id: issueId, visibility: "private", projectId: null });
-
     const secondRead = await request(secondMemberApp(seeded)).get(`/api/issues/${issueId}`);
-    expect(secondRead.status).toBe(404);
-    expect(secondRead.body).toEqual({ error: "Issue not found" });
+    console.log("personal conversation", JSON.stringify({
+      kind: originKind, moment, owner: ownerRead.status, secondMember: secondRead.status, secondBody: secondRead.body,
+      visibility: task?.visibility, filed: task?.projectId !== null, personalProjects: personalProjects.length,
+    }));
+
+    expect.soft(task).toMatchObject({ visibility: "private", originKind });
+    expect.soft(ownerRead.status, "the owner reads it").toBe(200);
+    expect.soft(ownerRead.body).toMatchObject({ id: issueId, visibility: "private" });
+    expect.soft(secondRead.status, "another member does not").toBe(404);
+    expect.soft(secondRead.body).toEqual({ error: "Issue not found" });
+    expect.soft(task?.projectId, "it is filed in no project").toBeNull();
+    expect.soft(personalProjects, "no per-person project is made").toHaveLength(0);
+  }
+
+  // Setting a conversation private again changes nothing: it is private already.
+  async function setPrivateAgain(seeded: Awaited<ReturnType<typeof seedDashboard>>, issueId: string, originKind: string) {
+    const response = await request(ownerApp(seeded)).patch(`/api/issues/${issueId}`).send({ visibility: "private" });
+    expect.soft(response.status, JSON.stringify(response.body)).toBe(200);
+    await expectPrivateUnfiledAndOwnerOnly(seeded, issueId, originKind, "set private again");
   }
 
   it("keeps a responsibility_dashboard conversation private and unfiled, readable only by its owner", async () => {
@@ -139,6 +152,7 @@ describeEmbeddedPostgres("dashboard-created task defaults", () => {
     expect(issueId).toBeTruthy();
 
     await expectPrivateUnfiledAndOwnerOnly(seeded, issueId!, "responsibility_dashboard");
+    await setPrivateAgain(seeded, issueId!, "responsibility_dashboard");
   });
 
   it("keeps a responsibility_bar conversation private and unfiled, readable only by its owner", async () => {
@@ -151,6 +165,7 @@ describeEmbeddedPostgres("dashboard-created task defaults", () => {
     expect(issueId).toBeTruthy();
 
     await expectPrivateUnfiledAndOwnerOnly(seeded, issueId!, "responsibility_bar");
+    await setPrivateAgain(seeded, issueId!, "responsibility_bar");
   });
 
   it("keeps a responsibility_status_update conversation private and unfiled, readable only by its owner", async () => {
@@ -167,6 +182,7 @@ describeEmbeddedPostgres("dashboard-created task defaults", () => {
     expect(task).toBeTruthy();
 
     await expectPrivateUnfiledAndOwnerOnly(seeded, task!.id, "responsibility_status_update");
+    await setPrivateAgain(seeded, task!.id, "responsibility_status_update");
   });
 
   it("keeps an automation_conversation private and unfiled, readable only by its owner", async () => {
@@ -194,6 +210,7 @@ describeEmbeddedPostgres("dashboard-created task defaults", () => {
     expect(issueId).toBeTruthy();
 
     await expectPrivateUnfiledAndOwnerOnly(seeded, issueId!, "automation_conversation");
+    await setPrivateAgain(seeded, issueId!, "automation_conversation");
   });
 
   it("keeps the onboarding_chat conversation private and unfiled, readable only by its owner", async () => {
@@ -205,6 +222,7 @@ describeEmbeddedPostgres("dashboard-created task defaults", () => {
     expect(issueId).toBeTruthy();
 
     await expectPrivateUnfiledAndOwnerOnly(seeded, issueId!, "onboarding_chat");
+    await setPrivateAgain(seeded, issueId!, "onboarding_chat");
   });
 
   it("still files an explicitly private task in the person's My private tasks project", async () => {
@@ -239,6 +257,24 @@ describeEmbeddedPostgres("dashboard-created task defaults", () => {
       visibility: "private",
       projectId: personalProjects[0]!.id,
     });
+  });
+
+  it("still files an ordinary task that is made private later in the person's My private tasks project", async () => {
+    const seeded = await seedDashboard(ctx.db, "Made private later control");
+    const app = ownerApp(seeded);
+    const created = await request(app)
+      .post(`/api/companies/${seeded.companyId}/issues`)
+      .send({ title: "A task I make private later", description: "Made up", status: "todo", priority: "medium",
+        workMode: "standard", allowDuplicate: true, idempotencyKey: randomUUID() });
+    expect(created.status).toBe(201);
+    const response = await request(app).patch(`/api/issues/${created.body.id}`).send({ visibility: "private" });
+    expect(response.status).toBe(200);
+    const personalProjects = await ctx.db.select().from(projects).where(and(
+      eq(projects.companyId, seeded.companyId),
+      eq(projects.personalOwnerUserId, seeded.userId),
+    ));
+    expect(personalProjects).toHaveLength(1);
+    expect(response.body).toMatchObject({ visibility: "private", projectId: personalProjects[0]!.id });
   });
 
   it("keeps an API caller's create unchanged when no project or visibility is picked", async () => {
