@@ -388,7 +388,9 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
 
     // (a) Candidate rows equal base A's statement on the seeded mix.
     const candidateSelects = await captureChatActionSelects(async () => {
-      await notices.reconcileInboundWakeNotices({ scope: { companyId }, limit: 200 }).catch(() => {});
+      // These notices are built as stopping, so the pass ends at its first candidate: this test reads the statement only.
+      await expect(notices.reconcileInboundWakeNotices({ scope: { companyId }, limit: 200 }))
+        .rejects.toThrow("Inbound wake notice reconciliation stopped");
     });
     const candidate = candidateSelects.find(
       (statement) => statement.sql.includes("notice_issue_id") && /order by/i.test(statement.sql),
