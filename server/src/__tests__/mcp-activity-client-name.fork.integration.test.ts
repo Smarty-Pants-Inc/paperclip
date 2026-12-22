@@ -10,7 +10,7 @@ import { join } from "node:path";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { activityLog, authUsers, companies, companyMemberships, issues, mcpOauthGrants } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
 import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
@@ -18,7 +18,6 @@ import { activityRoutes } from "../routes/activity.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createMcpApiDispatch, createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
 import { createPublicMcpOAuth } from "../services/public-mcp/oauth.js";
-import * as assignmentWakeups from "../services/issue-assignment-wakeup.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
@@ -101,7 +100,6 @@ describeEmbeddedPostgres("public MCP activity names the connecting client (fork)
     const tokens = await connect(oauth, client.client_id, f.companyId, f.actor);
     const principal = await oauth.authenticate(tokens.access_token);
     const { api, cleanup } = await apiRouter();
-    const wake = vi.spyOn(assignmentWakeups, "queueIssueAssignmentWakeup").mockResolvedValue(null);
     try {
       const execute = createPublicMcpExecutor(ctx.db, oauth, createMcpApiDispatch(api));
       const result = await execute(tokens.access_token, "paperclip_create_task", {
@@ -140,7 +138,6 @@ describeEmbeddedPostgres("public MCP activity names the connecting client (fork)
       expect(manualRow).toBeTruthy();
       expect(manualRow!.details ?? {}).not.toHaveProperty("clientName");
     } finally {
-      wake.mockRestore();
       await cleanup();
     }
   });
@@ -151,7 +148,6 @@ describeEmbeddedPostgres("public MCP activity names the connecting client (fork)
     const { oauth, client } = await grantFor(longName);
     const tokens = await connect(oauth, client.client_id, f.companyId, f.actor);
     const { api, cleanup } = await apiRouter();
-    const wake = vi.spyOn(assignmentWakeups, "queueIssueAssignmentWakeup").mockResolvedValue(null);
     try {
       const execute = createPublicMcpExecutor(ctx.db, oauth, createMcpApiDispatch(api));
       const result = await execute(tokens.access_token, "paperclip_create_task", {
@@ -174,7 +170,6 @@ describeEmbeddedPostgres("public MCP activity names the connecting client (fork)
       const task = (await ctx.db.select().from(issues).where(eq(issues.id, taskId)))[0];
       expect(task?.title).toBe("Long client name");
     } finally {
-      wake.mockRestore();
       await cleanup();
     }
   });
