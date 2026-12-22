@@ -177,7 +177,8 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     expect(await t.opens()).not.toContain(t.resume);
   }, 90_000);
 
-  realProcessIt.each(["live file", "previous save", "edited message", "unpublished replacement", "published replacement"])("a lost transport: %s", async shape => {
+  realProcessIt.each(["live file", "previous save", "edited message", "unpublished replacement", "published replacement",
+    "no receipt", "one of two receipts", "cleanup failed", "missing receipt with comment", "missing receipt with Retry"])("a lost transport: %s", async shape => {
     const t = await open(undefined, true);
     const restore = shape === "previous save" ? await saveConversation(t) : null;
     await restore?.();
@@ -290,6 +291,51 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     }
     const readPin = () => pinKeptRestart(db, source, source.runnerProfileJson?.sessionCheckpoint, false);
     expect(await readPin()).toBeUndefined();
+    if (shape.includes("receipt") || shape === "cleanup failed") {
+      if (shape === "one of two receipts") {
+        await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease!,
+          { providerLeaseId: lease!.providerLeaseId, state: "stopped" }) } }).where(eq(environmentLeases.id, lease!.id));
+        await db.insert(environmentLeases).values({ companyId, heartbeatRunId: lost.id, issueId, environmentId: environment!.id,
+          provider: "sandbox", providerLeaseId: randomUUID(), status: "active" });
+      } else if (shape === "cleanup failed") {
+        await db.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed" }).where(eq(environmentLeases.id, lease!.id));
+      }
+      const active = (await t.holds()).find(h => h.status === "active");
+      const hold = { companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active", cause: code,
+        ownerType: "board", returnOwnerAgentId: agentId, fingerprint: lost.id, nextAction: "Waiting for recovery",
+        evidence: { runId: lost.id, originalFailureCode: "notification_transport_failed" } };
+      if (active) await db.update(issueRecoveryActions).set(hold).where(eq(issueRecoveryActions.id, active.id));
+      else await db.insert(issueRecoveryActions).values(hold);
+      await writeFile(t.mode, "ok");
+      if (shape.endsWith("comment") || shape.endsWith("Retry")) await next(t, lost.id, shape.endsWith("Retry") ? "task Retry" : "comment");
+      const { settleUnrecoverableExecutions, deliverReconciledExecutions } = await import("../execution-recovery-resolution.js");
+      const sweep = async (now: Date) => {
+        const { reconcileSafeNativeReplacements } = await import("./native-safe-replacement.js");
+        const { verifyStoppedNativeSessionForAutomaticReplacement } = await import("./native-session-executor.js");
+        await reconcileSafeNativeReplacements(db, now, { verifyStoppedSession: run => verifyStoppedNativeSessionForAutomaticReplacement(db, run) });
+        await settleUnrecoverableExecutions(db, now);
+        await t.heartbeat.reconcileStrandedAssignedIssues();
+        await t.heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
+        await deliverReconciledExecutions(db, t.heartbeat.wakeup);
+        await t.heartbeat.resumeDeferredExecutionReceipts({ companyId });
+        return t.drain();
+      };
+      expect(await sweep(new Date(lost.finishedAt!.getTime() + 60_000))).toHaveLength(2);
+      expect(await readPin()).toBeUndefined();
+      // An outstanding lease has a separate ownership deadline read with PostgreSQL's clock.
+      const deadline = new Date(lost.finishedAt!.getTime() + 10 * 60_000);
+      if (shape === "one of two receipts") {
+        await db.update(heartbeatRuns).set({ finishedAt: sql`now() - interval '10 minutes'` }).where(eq(heartbeatRuns.id, lost.id));
+      }
+      const after = await sweep(shape === "one of two receipts" ? new Date() : deadline);
+      expect(after).toHaveLength(3);
+      expect(after[2]).toMatchObject({ status: "succeeded", contextSnapshot: { forceFreshSession: true } });
+      expect(after[2]!.nativeSessionId).not.toBe(t.first.nativeSessionId);
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume, "thread/start:-"]);
+      expect((await readFile(join(t.root, "cut-off-note"), "utf8")).trim().split("\n")).toEqual(["0", "0", "1"]);
+      expect(await readPin()).toBeUndefined();
+      return;
+    }
     await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease!,
       { providerLeaseId: lease!.providerLeaseId, state: "stopped" }) } }).where(eq(environmentLeases.id, lease!.id));
     if (!(await t.holds()).length) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,

@@ -1244,9 +1244,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const unverified = [...new Set([...await unverifiedActions(tx, run),
     ...(Array.isArray(unconfirmed) ? unconfirmed.filter((name): name is string => typeof name === "string") : [])])].slice(0, 20);
   if (preservedAfterCompanyPause && unverified.length) return { kind: "person_owned", reason: "execution_reconciliation_required" };
-  // Fork: an accepted opening is not saved input. The only automatic way
-  // forward after losing its transport is a verified, stopped writer, never
-  // replaying that opening while the previous process may still be acting.
+  // Fork: an accepted opening is not saved input. Only a verified, stopped
+  // writer can keep it. Once the bounded wait ends use ordinary isolation,
+  // not a fabricated stop or a replay of the interrupted turn.
   const lostTransport = run.errorCode === "native_provider_terminal_failed" && run.driverKind === "pi_rpc"
     && coordinator?.failureDetail?.originalFailureCode === "notification_transport_failed"
     && /\brunner_process_termination_unconfirmed\b/.test(run.error ?? "") && run.resultJson?.firstTurnDispatchCommitted === true;
@@ -1254,8 +1254,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     await retrySessionDecision(tx, { companyId, issueId: issue.id, agentId: run.agentId,
       adapterType: "paperclip_runner", sourceRunId: run.id }) === true
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, false) : undefined;
-  if (lostTransport && !acceptedPin) return pending("transport_release_pending", recheck)
-    ?? { kind: "person_owned", reason: "execution_reconciliation_required" };
+  if (lostTransport && !acceptedPin) {
+    const deadline = run.finishedAt.getTime() + FRESH_CONTINUATION_PENDING_BOUND_MS;
+    if (now.getTime() < deadline) return { kind: "exact_recovery_pending", reason: "transport_release_pending",
+      progressAt, savedWorkSignature, retryAt: new Date(Math.min(recheck.getTime(), deadline)) };
+    waitSkipped = true;
+  }
   const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
   const workspaceBindingInvalidated = workspaceProviderFailure?.retryable === false
     && workspaceProviderFailure.reason === "binding_mismatch";
