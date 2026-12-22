@@ -12,9 +12,12 @@ import { createProviderPackArchive, createProviderPackLayers } from "../../../sc
 
 // The pauses are the only thing not real here: real archives, a real shell, a real tar.
 const { waited, pause } = vi.hoisted(() => ({ waited: [] as number[], pause: { during: undefined as (() => void) | undefined } }));
-vi.mock("node:timers/promises", async original => ({ ...await original<typeof import("node:timers/promises")>(),
-  setTimeout: async (ms: number, _value: unknown, options?: { signal?: AbortSignal }) => {
-    options?.signal?.throwIfAborted(); waited.push(ms); pause.during?.(); options?.signal?.throwIfAborted(); } }));
+vi.mock("node:timers/promises", async original => {
+  const real = await original<typeof import("node:timers/promises")>();
+  // Node's own pause of 0 ms, so a cancelled one ends the way Node ends it.
+  return { ...real, setTimeout: async (ms: number, value: unknown, options?: { signal?: AbortSignal }) => {
+    waited.push(ms); pause.during?.(); return real.setTimeout(0, value, options); } };
+});
 
 const exec = promisify(execFile);
 const ready = spawnSync("zstd", ["--version"]).status === 0 && String(spawnSync("tar", ["--version"]).stdout).includes("GNU tar");
@@ -135,9 +138,10 @@ describe.skipIf(!ready)("a pack that tar could not unpack while the sandbox's di
   });
 
   it("stops when the run is cancelled during the pause", async () => {
-    const box = await sandbox("v1", 9), stop = new AbortController();
-    pause.during = () => stop.abort(new Error("cancelled"));
-    await expect(box.upload({ signal: stop.signal })).rejects.toThrow("cancelled");
+    const box = await sandbox("v1", 9), stop = new AbortController(), reason = new Error("cancelled");
+    pause.during = () => stop.abort(reason);
+    // The run is stored as cancelled only when the reason itself comes out.
+    await expect(box.upload({ signal: stop.signal })).rejects.toBe(reason);
     expect([await box.tars(), waited]).toEqual([1, [PROVIDER_PACK_EXTRACTION_PAUSES_MS[0]]]);
   });
 });

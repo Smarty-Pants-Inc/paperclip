@@ -55,7 +55,8 @@ export async function retryFailedProviderPackExtraction(input: {
         stderrBytes: Buffer.byteLength(stderr), diskExchanged: stderr.split(DISK_EXCHANGED).length - 1 },
       "Provider pack could not be replaced in the sandbox");
       if (retryInMs === null) throw error;
-      await sleep(retryInMs, undefined, { signal: input.signal });
+      // A cancelled pause ends with Node's own AbortError. The run is stored as cancelled by the signal's reason, so that goes out.
+      await sleep(retryInMs, undefined, { signal: input.signal }).catch((failure: unknown) => { input.signal?.throwIfAborted(); throw failure; });
       input.signal?.throwIfAborted();
     }
   }
