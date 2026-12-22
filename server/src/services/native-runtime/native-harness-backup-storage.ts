@@ -9,7 +9,7 @@ import { Readable, Transform } from "node:stream";
 import { NATIVE_HARNESS_OBJECT_SCHEMA, aad, assertNativeHarnessPlaintext, createNativeHarnessObjectDecipher, digest, fail, receiveObject,
   reference, unwrapNativeHarnessObjectKey, type NativeHarnessObjectBinding, type NativeHarnessObjectReference } from "./native-harness-object.js";
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import type { StorageService } from "../../storage/types.js";
 import { lockNativeRunnerCheckpointOwner, validateNativeRunnerCheckpointOwner, type NativeRunnerCheckpointFenceOwner } from "./native-runner-checkpoint.js";
@@ -31,6 +31,13 @@ import type { SettledControllerArchiveOwner } from "./native-controller-archive-
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { measureNativeCloseWait } from "./native-close-timing.js";
+import { canonicalNativeJson } from "./canonical.js";
+import { hasWorkSinceIdleSave } from "./native-idle-turn-launch.js";
+import { recordWarmSessionOwnerClosed } from "./native-restart-recovery.js";
+import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
+import type { NativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
+import { nativeBackupTipLease } from "./native-backup-tip-lease.js";
+import { turnEndKeepingEnded, type CloseJournal, type TurnEndBackup } from "./native-turn-end-backup.js";
 
 const SCHEMA = NATIVE_HARNESS_OBJECT_SCHEMA;
 type Binding = NativeHarnessObjectBinding;
@@ -63,6 +70,13 @@ export async function verifyRecoverableNativeHarnessBackup(input: {
 async function receive(storage: StorageService, ref: Reference, target?: string, signal?: AbortSignal) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
   await receiveObject(object, ref, target, signal);
+  return object;
+}
+
+/** A stored backup, with the object version whose bytes were read back and compared. */
+export interface StoredNativeHarnessBackup {
+  id: string; companyId: string; scopeDigest: string; manifestSha256: string; objectKey: string; byteSize: number;
+  versionId?: string; etag?: string;
 }
 
 export async function nativeHarnessBackupOwner(db: Db, input: { companyId: string; issueId: string; runId: string; bootId: string }) {
@@ -183,14 +197,14 @@ type PersistNativeHarnessBackupInput = {
 
 export function persistNativeHarnessBackup(input: PersistNativeHarnessBackupInput & {
   transferIdleTimeoutMs?: number; persistMaxMs?: number;
-}): Promise<void> {
+}): Promise<StoredNativeHarnessBackup> {
   return withTransferProgressDeadline({ storage: input.storage, signal: input.signal, idleTimeoutMs: input.transferIdleTimeoutMs,
     maxMs: input.persistMaxMs ?? NATIVE_HARNESS_PERSIST_MAX_MS, deadlineCode: NATIVE_HARNESS_PERSIST_DEADLINE_EXCEEDED },
   (storage, signal) => waitOutStorageOutages(() => storageOutageWaitFor("saving the provider session",
     () => persistNativeHarnessBackupOnce({ ...input, storage, signal }))));
 }
 
-async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupInput): Promise<void> {
+async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupInput): Promise<StoredNativeHarnessBackup> {
   if (!/^[a-f0-9]{64}$/.test(input.scopeDigest)) fail("scope_invalid");
   if ("kind" in input.owner && input.owner.kind === "settled_native_harness_backup"
     && (input.scopeDigest !== input.owner.scopeDigest || input.root !== input.owner.root)) fail("preservation_source_changed");
@@ -241,7 +255,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       // The file source lets a request-rate limit (503 SlowDown) or a dropped
       // connection resend the upload; a stream body can be sent only once.
       byteSize: ref.byteSize, sha256: ref.sha256, sourceFile: encrypted, signal: input.signal });
-    await receive(input.storage, ref, undefined, input.signal);
+    const { versionId, etag } = await receive(input.storage, ref, undefined, input.signal);
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
@@ -286,7 +300,118 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       }
     });
     for (const publication of publications) publishActivity(publication);
+    return { id: ref.id, companyId: ref.companyId, scopeDigest: ref.scopeDigest, manifestSha256, objectKey: ref.objectKey,
+      byteSize: ref.byteSize, versionId, etag };
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
+}
+
+interface TurnEndKeep {
+  db: Db; backup: TurnEndBackup; since: Date; controllerBootId: string; currentRunId: string;
+  /** The lease row of the run whose session closes. */
+  leaseId: string;
+  stampFor: (providerLeaseId: string) => NativeHarnessBackupStamp;
+}
+type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/**
+ * Everything the database can still change about keeping a turn's backup, read under the same owner check and scope lock
+ * as a new backup. A string names what does not hold. Otherwise the lease rows that do not carry the backup's stamp yet.
+ */
+async function turnEndBackupHolds(tx: Transaction, input: TurnEndKeep) {
+  const { owner, stored, runId } = input.backup;
+  await fence(tx, owner);
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${stored.companyId}:${stored.scopeDigest}`}, 0))`);
+  // The fence also admits an owner still at work. Only a committed run can never resume from its own journal, which
+  // in this backup ends before the close.
+  const [run] = await tx.select({ phase: nativeRunFinalizations.phase, resultId: nativeRunFinalizations.resultId,
+    leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, stored.companyId)));
+  if (owner.runId !== runId || run?.phase !== "committed" || !run.resultId || run.leaseOwner) return "run_not_committed";
+  const ended = await turnEndKeepingEnded(tx, stored.companyId, input.since);
+  if (ended) return ended;
+  const [row] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
+    eq(nativeHarnessBackups.id, stored.id), scope(stored), eq(nativeHarnessBackups.runId, runId),
+    eq(nativeHarnessBackups.manifestSha256, stored.manifestSha256), eq(nativeHarnessBackups.status, "current"))).for("update");
+  if (!row) return "row_changed";
+  // A backup that is older than the end of the turn, or whose turn has no recorded end, does not cover that turn.
+  const [turn] = await tx.select({
+    covered: sql<boolean | null>`max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} <> 'turn.submitted')
+      between max(${heartbeatRunEvents.createdAt}) filter (where ${heartbeatRunEvents.eventType} = 'turn.submitted')
+      and (select b.created_at from native_harness_backups b where b.id = ${stored.id}::uuid and b.company_id = ${stored.companyId}::uuid)`,
+  }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.companyId, stored.companyId),
+    inArray(heartbeatRunEvents.eventType, ["turn.submitted", "turn.completed", "turn.cancelled"])));
+  if (turn?.covered !== true) return "turn_end_not_covered";
+
+  // Skips a row that someone else is changing: this never waits for a lease while it holds the locks above.
+  const locked = async (id: string) => (await tx.select({ providerLeaseId: environmentLeases.providerLeaseId,
+    executionWorkspaceId: environmentLeases.executionWorkspaceId, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata,
+  }).from(environmentLeases).where(and(eq(environmentLeases.id, id), eq(environmentLeases.companyId, stored.companyId)))
+    .for("update", { skipLocked: true }))[0];
+  const lease = await locked(input.leaseId);
+  if (!lease?.providerLeaseId) return "lease_unavailable";
+  const stamp = input.stampFor(lease.providerLeaseId);
+  if (stamp.manifestSha256 !== stored.manifestSha256 || stamp.sessionScopeSha256 !== stored.scopeDigest) return "stamp_changed";
+  // A restore refuses a backup when provider work is newer than its stamp, and this stamp keeps the turn's time.
+  if (await hasWorkSinceIdleSave(tx, stored.companyId, stamp)) return "later_work";
+  const unstamped: Array<{ id: string; runId: string | null }> = [];
+  // This stamp may fill an empty place or replace an older one of this session. Any other stamp there is not ours to change.
+  const mayCarry = (id: string, row: typeof lease) => {
+    const present = (row.metadata as Record<string, unknown> | null)?.nativeHarnessBackup;
+    const other = readNativeHarnessBackupStamp(present, stamp.authorizedProviderLeaseId);
+    if (other && canonicalNativeJson(other) === canonicalNativeJson(stamp)) return true;
+    if (present != null && !(other?.sessionScopeSha256 === stamp.sessionScopeSha256
+      && Date.parse(other.completedAt) < Date.parse(stamp.completedAt))) return false;
+    unstamped.push({ id, runId: row.runId });
+    return true;
+  };
+  if (!mayCarry(input.leaseId, lease)) return "stamp_changed";
+  // The sandbox's newest lease row, when a later run has it. A restore reads that one.
+  const tip = await nativeBackupTipLease(tx as unknown as Db, { stampedLeaseId: input.leaseId, companyId: stored.companyId,
+    providerLeaseId: lease.providerLeaseId, executionWorkspaceId: lease.executionWorkspaceId, normalizedSessionId: stamp.normalizedSessionId,
+    completedAt: stamp.completedAt, currentRunId: input.currentRunId });
+  if (tip) {
+    const current = await locked(tip.id);
+    if (!current || Object.hasOwn(current.metadata ?? {}, "reusableLeaseSuccessor")) return "lease_unavailable";
+    if (!mayCarry(tip.id, current)) return "stamp_changed";
+  }
+  return { stamp, unstamped };
+}
+
+/** The turn's stamp when the database allows its backup to be kept at the close, otherwise what does not hold. It writes nothing. */
+export function readTurnEndNativeHarnessBackup(input: TurnEndKeep): Promise<NativeHarnessBackupStamp | string> {
+  return input.db.transaction(async tx => {
+    const holds = await turnEndBackupHolds(tx, input);
+    return typeof holds === "string" ? holds : holds.stamp;
+  });
+}
+
+/**
+ * Record on the turn's own backup that its session closed with nothing new, so that no second one is stored. The caller
+ * has compared the closed sandbox with it. The checks, the lease stamps, the note and the record of the close are one
+ * transaction. Null when recorded, otherwise what did not hold; nothing is written then.
+ */
+export function keepTurnEndNativeHarnessBackup(input: TurnEndKeep & { journal: CloseJournal }): Promise<string | null> {
+  const { stored, runId, folderSha256 } = input.backup;
+  return input.db.transaction(async tx => {
+    const holds = await turnEndBackupHolds(tx, input);
+    if (typeof holds === "string") return holds;
+    for (const lease of holds.unstamped) {
+      await writeEnvironmentCleanup(tx as unknown as Db, write => write.update(environmentLeases).set({ updatedAt: new Date(),
+        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ nativeHarnessBackup: holds.stamp })}::jsonb` })
+        .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, stored.companyId))),
+      { companyId: stored.companyId, runId: lease.runId ?? undefined, leaseId: lease.id });
+    }
+    const close = { at: new Date().toISOString(), folderSha256, versionId: stored.versionId, etag: stored.etag, journal: input.journal };
+    // Merged in SQL: `reference` also holds the object's wrapped key.
+    const noted = await tx.update(nativeHarnessBackups).set({
+      reference: sql`${nativeHarnessBackups.reference} || ${JSON.stringify({ close })}::jsonb`, updatedAt: new Date(),
+    }).where(and(eq(nativeHarnessBackups.id, stored.id), scope(stored), eq(nativeHarnessBackups.status, "current"))).returning({ id: nativeHarnessBackups.id });
+    if (noted.length !== 1) throw new Error("native_harness_storage_turn_end_backup_lost");
+    // A run waiting on another server goes on when the close is recorded or the backup is newer than the run's end.
+    // The kept one is older.
+    await recordWarmSessionOwnerClosed(tx as unknown as Db, { companyId: stored.companyId, runId, controllerBootId: input.controllerBootId });
+    return null;
+  });
 }
 
 /** How long a durable read may go without progress. */
