@@ -4445,6 +4445,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
     let taskRetryKeepsSession = false;
+    let serverRestartRetry = false;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
@@ -4462,6 +4463,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (retry.chatActionId ? !chatRetry :
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
+      serverRestartRetry = retry.initiatedBy === "restart_recovery";
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
       // Fork: a restart's automatic Retry may keep the verified checkpoint. Other Retry policies
       // (including a person's own explicit reset) and the controller-only exemption stay as before.
@@ -5949,7 +5951,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             && !durableRequest && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !opts.failedRunId
             && !executionReconciliationWake;
           const shouldRearmFreshContinuation = Boolean(
-            opts.requestedByActorType === "user" || taskRetryActorId || wakeCommentId,
+            // Fork: the server's own Retry after a restart carries the person's name, not a person's act.
+            (!serverRestartRetry && (opts.requestedByActorType === "user" || taskRetryActorId)) || wakeCommentId,
           );
           // A maintenance run cannot deliver task work. Check its recovery owner
           // before locking a pending continuation for delivery.

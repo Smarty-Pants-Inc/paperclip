@@ -53,7 +53,9 @@ import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnly
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import {
   FRESH_CONTINUATION_SCHEMA,
+  FRESH_CONTINUATION_MAX_CONSECUTIVE,
   consecutiveFreshContinuationCount,
+  nextConsecutiveContinuation,
   sharedContinuationAttempts,
 } from "./recovery/continuation-ledger.js";
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
@@ -110,8 +112,7 @@ export const FRESH_CONTINUATION_CAUSE = "fresh_continuation" as const;
 // Literal values (an import would be undefined under the heartbeat module's
 // import cycle); a test pins them to SERVER_RESTART_RETRY_MAX_ATTEMPTS/_WINDOW_MS.
 export const FRESH_CONTINUATIONS_PER_HOUR = 6;
-/** Hard cap on consecutive non-progressing fresh continuations across hours/cadences. */
-export const FRESH_CONTINUATION_MAX_CONSECUTIVE = 8;
+export { FRESH_CONTINUATION_MAX_CONSECUTIVE };
 export const FRESH_CONTINUATION_WINDOW_MS = 60 * 60_000;
 const PERSON_RECHECK_MS = 60 * 60_000;
 /** Consecutive pending checks (about 12 minutes) before the fallback stops waiting. */
@@ -1062,6 +1063,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
   if (hourlyBackoff && (!personInput || delivery !== "saved_input")) return hourlyBackoff;
+  // Fork: the last tries of a task that keeps failing are spread.
+  const { notBefore } = await nextConsecutiveContinuation(tx, companyId, issue.id);
+  if (notBefore && notBefore > now && delivery !== "saved_input") return { kind: "backoff", retryAt: notBefore };
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.
