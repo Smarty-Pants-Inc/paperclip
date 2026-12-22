@@ -39,7 +39,8 @@ export async function readableNativeTaskContextIssueIds(db: Db, access: NativeTa
     eq(issues.companyId, access.companyId), inArray(issues.id, ids), isNull(issues.hiddenAt),
     await issueReadSqlCondition(db, access.actor)));
   const decisions = access.requireReadDecision ? await authorizationService(db).decideReads(access.actor,
-    rows.map(row => ({ type: "issue", companyId: access.companyId, issueId: row.id }))) : null;
+    rows.map(row => ({ type: "issue", companyId: access.companyId, issueId: row.id })),
+    { requireExistingIssues: true }) : null;
   const { inaccessibleIds } = await resolveAccessibleTaskChannelPaths(db, access.companyId,
     access.channelActor, rows.map(row => row.channelId));
   return new Set(rows.filter((row, index) => (!decisions || decisions[index]?.allowed) &&

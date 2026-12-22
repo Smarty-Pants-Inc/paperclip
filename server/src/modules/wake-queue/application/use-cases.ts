@@ -1102,13 +1102,18 @@ export function createAdmitWakeBehindIssueExecution(deps: {
         issueId: input.issueId,
         [DEFERRED_WAKE_CONTEXT_KEY]: mergedDeferredContext,
       };
+      // A system native-status dispatch (including a child-completion obligation) must keep a
+      // receipt when its input merges into an older deferred wake; without it recovery cannot
+      // tell that the input was delivered and re-sends it.
+      const durableSystemDispatchReceipt = input.requestedByActorType === "system" &&
+        (readNonEmptyString(input.requestedByActorId)?.startsWith("native-status-wake-dispatch:") ?? false);
       await deps.writer.mergeIntoExistingDeferredWake({
         companyId: input.companyId,
         existingDeferredWakeId: existingDeferred.id,
         mergedPayload,
         nextCoalescedCount: (existingDeferred.coalescedCount ?? 0) + 1,
         ...(manualUserWakeActorId ? { manualUserWakeActorId } : {}),
-        ...(input.durableReceipt || (input.requestedByActorType === "user" &&
+        ...(input.durableReceipt || durableSystemDispatchReceipt || (input.requestedByActorType === "user" &&
             readNonEmptyString(input.requestedByActorId) && readNonEmptyString(input.wakeCommentId))
           ? {
               coalescedReceipt: {

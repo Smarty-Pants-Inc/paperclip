@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
 import { runTaskContextColumn } from "./run-task-binding.js";
 import { supportsPreparedStatements } from "./prepared-statements.js";
+import { ISSUE_CHILDREN_COMPLETED_COMMITTER } from "./child-completion-wake-obligation.js";
 import {
   controlDeliveryStatement,
   controlPublicationsStatement,
@@ -150,9 +151,15 @@ export async function readChatControlNativeParent(
     !intent ||
     intent.source !== "automation" ||
     intent.requestedByActorType !== "system" ||
-    intent.requestedByActorId !== "native-status-committer"
+    (intent.requestedByActorId !== "native-status-committer" &&
+      intent.requestedByActorId !== ISSUE_CHILDREN_COMPLETED_COMMITTER)
   )
     return { kind: "unresolved" };
+  // A child-completion obligation is an ordinary automation parent wake, not a
+  // native status-decision continuation, so it never carries a chat-control proof.
+  if (intent.requestedByActorId === ISSUE_CHILDREN_COMPLETED_COMMITTER) {
+    return { kind: "clear" };
+  }
   if (!["issue_status_changed", "monitor_due"].includes(intent.reason ?? ""))
     return { kind: "clear" };
   const payload = record(intent.payload);

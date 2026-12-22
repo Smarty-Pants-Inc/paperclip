@@ -1,6 +1,7 @@
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
 import { redactCurrentUserText } from "../../log-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { logger } from "../../middleware/logger.js";
 import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
@@ -10,6 +11,7 @@ import { redactSensitiveText } from "../../redaction.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { forbidden, HttpError } from "../../errors.js";
+import { LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustStateForIssue } from "../source-trust.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
 import { withoutLeftNativeReviewers } from "./native-review-round.js";
@@ -2884,22 +2886,45 @@ export async function commitNativeStatusDecision(input: {
           and(
             eq(nativeRunResults.companyId, input.companyId),
             eq(nativeRunResults.runId, input.runId),
+            eq(nativeRunResults.issueId, input.issueId),
           ),
         )
         .limit(1)
-        .then((rows) => {
-          // The parent's wake carries this summary to a person or model: masked as the run's events are.
+        .then(async (rows) => {
           const summary = record(record(rows[0]?.resultJson).result).summary;
-          return typeof summary === "string" && summary.trim().length > 0
-            ? redactNativeResultText(summary.trim())
-            : null;
+          if (!issue.parentId || typeof summary !== "string" || !summary.trim()) return null;
+          // A native result takes precedence over the latest comment. It must
+          // cross the same trust boundary before entering the parent's wake.
+          if (!originRun?.agentId) return LOW_TRUST_QUARANTINED_BODY;
+          const trust = await resolveActorSourceTrustStateForIssue({ db: tx as unknown as Db, issue,
+            actor: { actorType: "agent", actorId: originRun.agentId, agentId: originRun.agentId, runId: input.runId },
+          }).catch(error => {
+            if (error instanceof HttpError && error.status === 403) return null;
+            throw error;
+          });
+          return trust?.kind === "standard" ? redactNativeResultText(summary.trim()) : LOW_TRUST_QUARANTINED_BODY;
         });
-      const parent = issue.parentId
-        ? await issueSvc.getWakeableParentAfterChildCompletion(issue.parentId, {
+      // ID-only eligibility first: an unreadable child secret registry must not
+      // abort the status transaction or block the parent's turn. Free-text
+      // reports are optional and fail closed to the ID-only wake.
+      const parentIssueId = issue.parentId ?? null;
+      let parent = parentIssueId
+        ? await issueSvc.getWakeableParentForChildCompletion(parentIssueId)
+        : null;
+      if (parent && parentIssueId) {
+        try {
+          const withReports = await issueSvc.getWakeableParentAfterChildCompletion(parentIssueId, {
             issueId: input.issueId,
             summary: completedResultSummary,
-          })
-        : null;
+          });
+          if (withReports) parent = withReports;
+        } catch (err) {
+          logger.warn(
+            { err, issueId: input.issueId, parentIssueId: issue.parentId },
+            "failed to read child completion reports; sending an ID-only parent wake",
+          );
+        }
+      }
       const parentIsDependent = parent
         ? dependents.some((dependent) => dependent.id === parent.id)
         : false;

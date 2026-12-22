@@ -121,6 +121,7 @@ export function buildNativeContinuationPrompt(input: {
     ...(Object.keys(taskChanges).length ? { taskChanges } : {}),
     ...(wake.childIssueSummaries.length ? { childResults: wake.childIssueSummaries } : {}),
     ...(wake.childIssueSummaryTruncated ? { childResultsTruncated: true } : {}),
+    ...(wake.omittedChildIssueIds?.length ? { omittedChildIssueIds: wake.omittedChildIssueIds } : {}),
     ...(wake.unresolvedBlockerIssueIds.length ? { unresolvedBlockerIssueIds: wake.unresolvedBlockerIssueIds } : {}),
     // The same reply-only scope the full wake prompt gives a dependency-blocked wake.
     ...(wake.dependencyBlockedInteraction ? { executionScope: "dependency-blocked interaction: respond or triage the human comment; do not treat blocker-dependent deliverable work as unblocked" } : {}),
@@ -146,7 +147,7 @@ export function buildNativeContinuationPrompt(input: {
     Object.assign(events, { wake: { reason: wake.reason,
       ...(continuation?.trigger?.retriedReason ? { retriedReason: continuation.trigger.retriedReason } : {}) } });
   }
-  if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
+  if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !wake.omittedChildIssueIds?.length && !Object.keys(taskChanges).length) return null;
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
   const compact = JSON.stringify({ ...events, messages: events.messages.map((message) =>

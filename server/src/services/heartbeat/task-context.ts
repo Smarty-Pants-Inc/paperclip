@@ -12,6 +12,7 @@ import { chatCompletionInstruction } from "../chat-completion-delivery.js";
 import { getConversationConfirmationContext } from "../conversation-confirmation-context.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { leaveOutRefusedSelection, withholdUnsendableAnswers } from "../withheld-answers.js";
+import { setProviderChildReportScope } from "../provider-input-redaction.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -157,6 +158,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   delete context.nativeContinuationReadState;
   let parkedWithheld: string[] = [];
   const providerExcerpts: ProviderExcerpts = new WeakMap();
+  // Before the wake selects its delivered child reports, only parent-scoped values may be read.
+  setProviderChildReportScope(providerExcerpts, { deliveredRunIds: [] });
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
       summaryPromise,
@@ -176,7 +179,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         : continuationSummaryValue;
     // A checkbox confirmation's selection whose option ids hold a registered value is left out, as its card is, before any
     // copy of the context is built or masked.
-    if (issueRef) await leaveOutRefusedSelection(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context);
+    if (issueRef) await leaveOutRefusedSelection(db, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, providerExcerpts }, context);
     const continuationContext: Record<string, unknown> = { ...context };
     if (continuationSummaryValue) {
       continuationContext.paperclipContinuationSummary = {
@@ -215,7 +218,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             ...(agent.adapterType === "paperclip_runner" ? { onNativeReadState: state => { context.nativeContinuationReadState = state; } } : {}),
           // Ours: an answer whose question or choice id holds a registered value is left out, with an id-free marker, so
           // the task keeps running (withheld-answers.ts). The wake payload awaits this same promise.
-          }).then(built => withholdUnsendableAnswers(db, built, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }))
+          }).then(built => withholdUnsendableAnswers(db, built, { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, providerExcerpts }))
         : Promise.resolve(null);
     const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
       executionContinuationPromise,

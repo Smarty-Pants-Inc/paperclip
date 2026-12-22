@@ -24,7 +24,7 @@ export const WITHHELD_ANSWER_READ_NOTE = "An answer was withheld: one of its que
  * was sent earlier and whose id holds a value registered since is only left out: it was sent.
  */
 export async function withholdUnsendableAnswers(db: Db, continuation: ExecutionContinuationEnvelope | null,
-  scope: { companyId: string; issueId: string; runId: string }): Promise<ExecutionContinuationEnvelope | null> {
+  scope: { companyId: string; issueId: string; runId: string; providerExcerpts?: ProviderExcerpts }): Promise<ExecutionContinuationEnvelope | null> {
   if (!continuation || (!continuation.humanResponses?.length && !continuation.interactionOutcomes?.length)) return continuation;
   const mask = await providerInputRedactor(db, scope);
   if (mask.values.length === 0) return continuation;
@@ -50,7 +50,7 @@ export async function withholdUnsendableAnswers(db: Db, continuation: ExecutionC
  * after the environment resolves). It uses the same per-run masking as the rest of the provider input. Returns the wake
  * payload without the selection.
  */
-export async function leaveOutRefusedSelection<Payload>(db: Db, scope: { companyId: string; issueId: string; runId: string },
+export async function leaveOutRefusedSelection<Payload>(db: Db, scope: { companyId: string; issueId: string; runId: string; providerExcerpts?: ProviderExcerpts },
   context: Record<string, unknown>, wakePayload?: Payload): Promise<Payload | undefined> {
   const selection = context.checkboxSelection ?? (wakePayload as { checkboxSelection?: unknown } | undefined)?.checkboxSelection;
   if (!selection || typeof selection !== "object") return wakePayload;
@@ -95,7 +95,7 @@ export type MaskedItems<T> = { kept: T[]; left: string[]; revisions: Record<stri
  * whose question or choice ids hold a registered value is left out whole (its id is returned): masking would rewrite an
  * id. Each kept item carries the digest of its stored revision, kept apart from the masked text.
  */
-export async function maskedProjection(db: Db, scope: { companyId: string; issueId: string | null; runId: string | null }) {
+export async function maskedProjection(db: Db, scope: { companyId: string; issueId: string | null; runId: string | null; providerExcerpts?: ProviderExcerpts }) {
   const mask = await providerInputRedactor(db, scope);
   const active = mask.values.length > 0;
   return {
@@ -192,7 +192,7 @@ function projectContinuation(projection: Awaited<ReturnType<typeof maskedProject
     [STORED_REVISIONS_KEY]: { messages: projectedMessages?.revisions ?? {} } };
 }
 
-type RunScope = { companyId: string; issueId: string | null; runId: string };
+type RunScope = { companyId: string; issueId: string | null; runId: string; providerExcerpts?: ProviderExcerpts };
 
 export async function storedContinuationProjection(db: Db, continuation: unknown, scope: RunScope) {
   return continuation == null ? null : projectContinuation(await maskedProjection(db, scope), continuation);
@@ -356,7 +356,7 @@ export async function agentVisibleQueue<Q extends { entries: readonly object[] }
  * and the wake payload's copy (in the context and returned) all carry the kept continuation and its marker; the answers
  * this run was carrying for those cards fail, and the person is told once.
  */
-export async function withholdAfterEnvironment<Payload>(db: Db, scope: { companyId: string; issueId: string; runId: string },
+export async function withholdAfterEnvironment<Payload>(db: Db, scope: { companyId: string; issueId: string; runId: string; providerExcerpts?: ProviderExcerpts },
   input: { continuation: ExecutionContinuationEnvelope | null; context: Record<string, unknown>; wakePayload: Payload }) {
   // A checkbox selection whose option ids hold a value this environment resolved to is left out too.
   const wakePayload = await leaveOutRefusedSelection(db, scope, input.context, input.wakePayload) as Payload;

@@ -1,5 +1,11 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
+import { CHILD_COMPLETION_REPORT_PROJECTION_VERSION, cappedChildReports } from "./child-completion-summary-limits.js";
+import {
+  rebindChildCompletionWakeObligations,
+  recordChildCompletionWakeObligation,
+  type ChildCompletionWakeObligation,
+} from "./child-completion-wake-obligation.js";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -100,7 +106,8 @@ import {
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
-import { resolveActorSourceTrustForIssue } from "./source-trust.js";
+import { providerInputRedactor } from "./provider-input-redaction.js";
+import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import {
   assertValidCreatedFromIssueId,
   createdFromIssueCondition,
@@ -405,7 +412,6 @@ export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_WAKE_REQUESTS_PER_NODE = 5;
 export const ISSUE_SUBTREE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS_PER_NODE = 5;
 const ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE = 500;
 export const MAX_CHILD_ISSUES_CREATED_BY_HELPER = 25;
-const MAX_CHILD_COMPLETION_SUMMARIES = 20;
 const CHILD_COMPLETION_SUMMARY_BODY_MAX_CHARS = 500;
 export const ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_DAYS = 7;
 const ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_MS =
@@ -2358,6 +2364,8 @@ export type ChildIssueCompletionSummary = {
   assigneeUserId: string | null;
   updatedAt: Date;
   summary: string | null;
+  projectionVersion: number;
+  sourceRunIds: string[];
 };
 
 function sameRunLock(checkoutRunId: string | null, actorRunId: string | null) {
@@ -11471,6 +11479,41 @@ export function issueService(db: Db) {
         }));
     },
 
+    getWakeableParentForChildCompletion: async (parentIssueId: string) => {
+      const parent = await db
+        .select({
+          id: issues.id,
+          conversationAgentId: issues.conversationAgentId,
+          originKind: issues.originKind,
+          assigneeAgentId: issues.assigneeAgentId,
+          status: issues.status,
+          companyId: issues.companyId,
+        })
+        .from(issues)
+        .where(eq(issues.id, parentIssueId))
+        .then((rows) => rows[0] ?? null);
+      if (!parent || parent.conversationAgentId || !parent.assigneeAgentId || ["backlog", "cancelled"].includes(parent.status) ||
+          (parent.status === "done" && parent.originKind !== "onboarding_first_task")) {
+        return null;
+      }
+      const children = await db
+        .select({ id: issues.id, status: issues.status })
+        .from(issues)
+        .where(and(eq(issues.companyId, parent.companyId), eq(issues.parentId, parentIssueId)))
+        .orderBy(asc(issues.issueNumber), asc(issues.createdAt));
+      if (children.length === 0 || !children.every((child) => child.status === "done" || child.status === "cancelled")) {
+        return null;
+      }
+      return {
+        id: parent.id,
+        assigneeAgentId: parent.assigneeAgentId,
+        onboardingCompletion: parent.originKind === "onboarding_first_task",
+        childIssueIds: children.map((child) => child.id),
+        childIssueSummaries: [] as ChildIssueCompletionSummary[],
+        childIssueSummaryTruncated: true,
+      };
+    },
+
     getWakeableParentAfterChildCompletion: async (
       parentIssueId: string,
       completedChildResult?: { issueId: string; summary: string | null } | null,
@@ -11503,6 +11546,7 @@ export function issueService(db: Db) {
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
           updatedAt: issues.updatedAt,
+          sourceTrust: issues.sourceTrust,
         })
         .from(issues)
         .where(
@@ -11521,15 +11565,16 @@ export function issueService(db: Db) {
         return null;
       }
 
-      const childIdsForSummaries = children
-        .slice(0, MAX_CHILD_COMPLETION_SUMMARIES)
-        .map((child) => child.id);
+      const reportedChildren = cappedChildReports(children, completedChildResult?.issueId);
+      const childIdsForSummaries = reportedChildren.map((child) => child.id);
       const commentRows =
         childIdsForSummaries.length > 0
           ? await db
               .select({
                 issueId: issueComments.issueId,
                 body: issueComments.body,
+                sourceTrust: issueComments.sourceTrust,
+                createdByRunId: issueComments.createdByRunId,
                 createdAt: issueComments.createdAt,
               })
               .from(issueComments)
@@ -11542,23 +11587,47 @@ export function issueService(db: Db) {
               )
               .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           : [];
-      const latestCommentByIssueId = new Map<string, string>();
+      const latestCommentByIssueId = new Map<string, { body: string; createdByRunId: string | null }>();
       for (const comment of commentRows) {
         if (!latestCommentByIssueId.has(comment.issueId)) {
-          latestCommentByIssueId.set(comment.issueId, comment.body);
+          // The saved wake can reach a different reader. Redact before clipping or merging.
+          latestCommentByIssueId.set(comment.issueId, {
+            body: sanitizeQuarantinedCommentForHigherTrust(comment).body,
+            createdByRunId: comment.createdByRunId ?? null,
+          });
         }
       }
-      const childIssueSummaries: ChildIssueCompletionSummary[] = children
-        .slice(0, MAX_CHILD_COMPLETION_SUMMARIES)
-        .map((child) => ({
-          ...child,
-          summary: truncateInlineSummary(
-            child.id === completedChildResult?.issueId
-              ? (completedChildResult.summary ??
-                  latestCommentByIssueId.get(child.id))
-              : latestCommentByIssueId.get(child.id),
-          ),
-        }));
+      // Mask the full reports with the parent's and child runs' registries before
+      // clipping. A malformed registry throws, so no unmasked text enters the wake.
+      const relatedRunIds = [...new Set([...latestCommentByIssueId.values()]
+        .map(comment => comment.createdByRunId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0))];
+      const maskForProvider = reportedChildren.length > 0
+        ? await providerInputRedactor(db, {
+            companyId: parent.companyId,
+            issueId: parent.id,
+            relatedRunIds,
+            includeChildIssueRuns: false,
+          })
+        : <T>(value: T): T => value;
+      const childIssueSummaries: ChildIssueCompletionSummary[] = reportedChildren
+        .map(({ sourceTrust, ...child }) => {
+          const sourceRunId = latestCommentByIssueId.get(child.id)?.createdByRunId ?? null;
+          return {
+            ...child,
+            title: isLowTrustQuarantined(sourceTrust) ? LOW_TRUST_QUARANTINED_BODY : maskForProvider(child.title),
+            summary: truncateInlineSummary(
+              maskForProvider(
+                child.id === completedChildResult?.issueId
+                  ? (completedChildResult.summary ??
+                      latestCommentByIssueId.get(child.id)?.body)
+                  : latestCommentByIssueId.get(child.id)?.body,
+              ),
+            ),
+            projectionVersion: CHILD_COMPLETION_REPORT_PROJECTION_VERSION,
+            sourceRunIds: sourceRunId ? [sourceRunId] : [],
+          };
+        });
 
       return {
         onboardingCompletion: parent.originKind === "onboarding_first_task",
@@ -13415,7 +13484,11 @@ export function issueService(db: Db) {
       dbOrTx: any = db,
       postCommitActivityPublications?: ActivityPublication[],
       postCommitActions?: IssuePostCommitAction[],
-      options: { bindRuntimeSharedWorkspace?: boolean } = {},
+      options: {
+        bindRuntimeSharedWorkspace?: boolean;
+        recordChildCompletionWakeObligation?: boolean;
+        onChildCompletionWakeObligation?: (obligation: ChildCompletionWakeObligation) => void;
+      } = {},
     ) => {
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =
@@ -13744,7 +13817,10 @@ export function issueService(db: Db) {
         patch.executionLockedAt = null;
       }
 
+      let recordedChildCompletionWakeObligation: ChildCompletionWakeObligation | null = null;
       const runUpdate = async (tx: any) => {
+        recordedChildCompletionWakeObligation = null;
+        let childCompletionWakeObligation: ChildCompletionWakeObligation | null = null;
         const changesPrivacy = issueData.visibility !== undefined || issueData.parentId !== undefined || issueData.projectId !== undefined || issueData.channelId !== undefined;
         if (changesPrivacy) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existing.companyId}`}, 0))`);
         if (issueData.parentId) await assertParentInCompany(tx, existing.companyId, issueData.parentId);
@@ -14228,6 +14304,19 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (
+          options.recordChildCompletionWakeObligation &&
+          !["done", "cancelled"].includes(receiptExisting.status) &&
+          ["done", "cancelled"].includes(updated.status) &&
+          updated.parentId
+        ) {
+          childCompletionWakeObligation = await recordChildCompletionWakeObligation(tx as unknown as Db, {
+            companyId: updated.companyId,
+            parentIssueId: updated.parentId,
+            completedChildIssueId: updated.id,
+          });
+          recordedChildCompletionWakeObligation = childCompletionWakeObligation;
+        }
         // The old path may become private after detachment. The new task alone cannot prove who may still read it.
         if (receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||
             (receiptExisting.visibility !== "private" && updated.visibility === "private"))) {
@@ -14237,6 +14326,13 @@ export function issueService(db: Db) {
         // the write, so a caller that locked the task row first (an agent's PATCH with a comment) keeps one order.
         if (updated.assigneeAgentId && updated.assigneeAgentId !== receiptExisting.assigneeAgentId) {
           await assertAssigneesNotRetired(tx, updated.companyId, [updated.assigneeAgentId]);
+          // Pending child-completion wakes follow the parent to its new assignee in the
+          // same transaction as the reassignment.
+          await rebindChildCompletionWakeObligations(tx as unknown as Db, {
+            companyId: updated.companyId,
+            parentIssueId: updated.id,
+            assigneeAgentId: updated.assigneeAgentId,
+          });
         }
         if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
           await executionWorkspaceService(tx as unknown as Db).assertTaskWorkspaceUpdateAccess({
@@ -14662,6 +14758,9 @@ export function issueService(db: Db) {
       }
       if (dbOrTx === db && !postCommitActions) {
         await executeIssuePostCommitActions(db, ownedPostCommitActions);
+      }
+      if (result && recordedChildCompletionWakeObligation) {
+        options.onChildCompletionWakeObligation?.(recordedChildCompletionWakeObligation);
       }
       return result ? withParentAdjustment(result, parentAdjustment) : result;
     },

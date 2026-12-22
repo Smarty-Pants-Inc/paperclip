@@ -1,5 +1,5 @@
 import { and, eq, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
@@ -19,13 +19,21 @@ export async function providerInputRedactor(db: Db, input: {
   runId?: string | null;
   /** The run's issue, when known; otherwise read from the run. */
   issueId?: string | null;
+  /** Additional runs whose both registries this input may quote, such as the child runs behind a completion report. */
+  relatedRunIds?: readonly string[];
   /** Values a caller already read for the same scope (the task context's issue prefetch): masked in the same one pass. */
   extraValues?: readonly string[];
+  /** Include runs of attached child issues. A wake that carries IDs only has no child free text to mask. */
+  includeChildIssueRuns?: boolean;
   providerExcerpts?: ProviderExcerpts;
 }): Promise<(<T>(value: T) => T) & { values: string[] }> {
   // Every read uses this one connection: a caller inside a transaction passes it, so no second pool connection waits
   // on the locks it holds.
   const executor = db;
+  const childReportScope = input.providerExcerpts
+    ? providerChildReportScopes.get(input.providerExcerpts)
+    : undefined;
+  const includeChildIssueRuns = input.includeChildIssueRuns ?? (childReportScope ? false : true);
   let issueId = input.issueId ?? null;
   // A bound task reader already knows the issue. Do not fetch its full launch snapshot on each page.
   if (input.runId && !issueId) {
@@ -40,15 +48,30 @@ export async function providerInputRedactor(db: Db, input: {
   }
   if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
   // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
-  // issue only as their native issue or task), and the live run.
+  // issue only as their native issue or task), direct child-issue runs (whose reports the parent may quote), the live
+  // run, and any related runs supplied by the caller.
+  const childIssueIds = issueId && includeChildIssueRuns
+    ? sql`select ${issues.id}::text from ${issues} where ${issues.companyId} = ${input.companyId} and ${issues.parentId} = ${issueId}`
+    : null;
   const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
-      sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
+      sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`,
+      ...(childIssueIds ? [
+        sql`${heartbeatRuns.issueId}::text in (${childIssueIds})`,
+        sql`${heartbeatRuns.nativeIssueId}::text in (${childIssueIds})`,
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' in (${childIssueIds})`,
+        sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' in (${childIssueIds})`,
+        sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' in (${childIssueIds})`,
+      ] : [])),
   )) : [];
+  const relatedRunIds = [...new Set([
+    ...(input.relatedRunIds ?? []),
+    ...(childReportScope?.deliveredRunIds ?? []),
+  ])];
   const byRun = await registeredSecretValuesForRuns(db, input.companyId,
-    [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]).catch((error: unknown) => {
+    [...new Set([...(input.runId ? [input.runId] : []), ...relatedRunIds, ...issueRuns.map(row => row.id)])]).catch((error: unknown) => {
       // Setup records the thrown message and stack. Never carry the local key diagnostic or its cause there.
       if (isSecretProviderClientError(error)) throw new Error(PROVIDER_INPUT_UNMASKABLE);
       throw error;
@@ -147,6 +170,15 @@ type ProviderMask = <T>(value: T) => T;
 type FieldProjection = (mask: ProviderMask) => string | null | boolean;
 // Scoped to one preparation. Sources live only in this side table, never on a wake, context or record.
 export type ProviderExcerpts = WeakMap<object, Map<string, FieldProjection>>;
+/** The child completion runs whose reports this preparation will deliver, and no others. */
+export type ProviderChildReportScope = { deliveredRunIds: readonly string[] };
+const providerChildReportScopes = new WeakMap<object, ProviderChildReportScope>();
+export function setProviderChildReportScope(
+  sources: ProviderExcerpts | undefined,
+  scope: ProviderChildReportScope,
+) {
+  if (sources) providerChildReportScopes.set(sources, scope);
+}
 export type ProviderExcerptInput = {
   maskForProvider?: (text: string) => string;
   providerExcerpts?: ProviderExcerpts;

@@ -1,4 +1,9 @@
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import {
+  CHILD_COMPLETION_REPORT_PROJECTION_VERSION,
+  cappedChildReports,
+} from "../child-completion-summary-limits.js";
+import { nativeRunKeyScope } from "../native-runtime/native-skill-test-scope.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -7,6 +12,8 @@ import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-reco
 import type { StrandedWorkspaceRetry } from "../recovery/service.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
+import { readableNativeTaskContextIssueIds } from "../native-runtime/native-task-context-access.js";
+import { buildRunnerChannelActor } from "../native-runtime/native-task-channels.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "../chat-channels/github/review-instructions.js";
@@ -63,6 +70,7 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
+  museAgentBindings,
   toolMcpGateways,
   toolMcpGatewayTokens,
   toolCatalogEntries,
@@ -119,7 +127,7 @@ import {
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { bindProviderField, maskProviderCredentials, providerExcerpt, providerInputRedactor, providerTextPrefix, type ProviderExcerptInput } from "../provider-input-redaction.js";
+import { bindProviderField, maskProviderCredentials, providerExcerpt, providerInputRedactor, providerTextPrefix, setProviderChildReportScope, type ProviderExcerptInput } from "../provider-input-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -1993,6 +2001,42 @@ export function mergeCoalescedContextSnapshot(
     ...existing,
     ...incoming,
   };
+  // A completion describes the children still on the parent. A later
+  // snapshot can omit a moved child or repeat earlier ones. Keep the first
+  // report as supplied (including redactions), in wake order, once per id.
+  const parent = readNonEmptyString(existing.issueId);
+  if (parent && parent === incoming.issueId) {
+    for (const key of ["childIssueIds", "childIssueSummaries"] as const) {
+      const previous = existing[key];
+      const next = incoming[key];
+      if (!Array.isArray(previous) || !Array.isArray(next)) continue;
+      const seen = new Set<string>();
+      const mergedEntries = [...previous, ...next].filter((entry) => {
+        const id = readNonEmptyString(key === "childIssueIds" ? entry : parseObject(entry).id);
+        if (!id) return true;
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+      if (key === "childIssueSummaries") {
+        const capped = cappedChildReports(mergedEntries, merged.completedChildIssueId);
+        if (capped.length < mergedEntries.length) merged.childIssueSummaryTruncated = true;
+        merged[key] = capped;
+      } else {
+        merged[key] = mergedEntries;
+      }
+    }
+    if (existing.childIssueSummaryTruncated === true || incoming.childIssueSummaryTruncated === true) {
+      merged.childIssueSummaryTruncated = true;
+    }
+    if (
+      Array.isArray(merged.childIssueIds) &&
+      Array.isArray(merged.childIssueSummaries) &&
+      merged.childIssueIds.length > merged.childIssueSummaries.length
+    ) {
+      merged.childIssueSummaryTruncated = true;
+    }
+  }
   // Only executeRun can mint this proof. Coalescence may retain an unchanged
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
@@ -2509,6 +2553,92 @@ export async function readAddressedInteractionWake(input: ProviderExcerptInput &
   return addressed;
 }
 
+// The saved completion can outlive the parent link and the reader's access.
+// Check IDs, not current parentage. Never fetch a new body in place of a saved report.
+type VisibleChildCompletionSelection = {
+  reports: Record<string, unknown>[];
+  omittedChildIssueIds: string[];
+};
+
+function childReportSourceRunIds(reports: readonly unknown[]) {
+  return reports.flatMap((report) => {
+    const saved = parseObject(report);
+    const runs = Array.isArray(saved.sourceRunIds)
+      ? saved.sourceRunIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+    return typeof saved.sourceRunId === "string" && saved.sourceRunId.length > 0
+      ? [...runs, saved.sourceRunId]
+      : runs;
+  });
+}
+
+// The saved completion can outlive the parent link and the reader's access.
+// Check IDs, not current parentage. Never fetch a new body in place of a saved report.
+async function selectVisibleChildCompletions(input: {
+  db: Db; companyId: string; agentId?: string | null; runId?: string | null; contextSnapshot: Record<string, unknown>;
+}, issueId: string | null, workMode?: string): Promise<VisibleChildCompletionSelection | null> {
+  const { db, companyId, agentId, runId, contextSnapshot } = input;
+  const reports = Array.isArray(contextSnapshot.childIssueSummaries) ? contextSnapshot.childIssueSummaries : [];
+  // Check the current reader whenever any saved report exists, not only after a cap overflow.
+  if (reports.length === 0 && contextSnapshot.childIssueSummaryTruncated !== true) return null;
+  if (!issueId || !agentId || !runId || nativeRunKeyScope({ issueId, workMode, contextSnapshot }).kind !== "standard") return null;
+  const ids = [...new Set<string>([
+    ...(Array.isArray(contextSnapshot.childIssueIds) ? contextSnapshot.childIssueIds : []),
+    ...reports.map(report => parseObject(report).id),
+  ].filter(id => isUuidLike(id)))];
+  if (!ids.length) return null;
+  const [run] = await db.select({ responsible: heartbeatRuns.responsibleUserId, name: agents.name, role: agents.role,
+    provider: sql<string>`${agents.adapterConfig}->>'provider'`, operator: museAgentBindings.operatorId,
+  }).from(heartbeatRuns)
+    .innerJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, heartbeatRuns.agentId)))
+    .leftJoin(museAgentBindings, and(eq(museAgentBindings.companyId, companyId), eq(museAgentBindings.agentId, agentId),
+      sql`${museAgentBindings.id}::text = ${agents.adapterConfig}->>'museBindingId'`, isNull(museAgentBindings.revokedAt)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.id, runId), eq(boundRunIssueIdSql(), issueId)));
+  if (!run || (run.provider === "muse" && !run.operator)) return null;
+  const authorizingUserId = run.provider === "muse" ? run.operator! : undefined;
+  // Open tasks may still lie outside the retained run's trust boundary.
+  const visible = await readableNativeTaskContextIssueIds(db, {
+    companyId, requireReadDecision: true,
+    actor: { type: "agent", companyId, agentId, runId, source: "agent_jwt",
+      onBehalfOfUserId: run.responsible, authorizingUserId, keyScope: { kind: "standard" } },
+    channelActor: buildRunnerChannelActor({ companyId, agentId, agentName: run.name, agentRole: run.role,
+      responsibleUserId: run.responsible, museRuntime: run.provider === "muse", externalAuthorizingUserId: authorizingUserId }),
+  }, ids);
+  const visibleReports = reports
+    .map(report => parseObject(report))
+    .filter(report => typeof report.id === "string" && visible.has(report.id));
+  const shown = new Set(visibleReports.map(report => report.id));
+  return { reports: visibleReports, omittedChildIssueIds: ids.filter(id => visible.has(id) && !shown.has(id)) };
+}
+
+function projectVisibleChildCompletions(
+  selection: VisibleChildCompletionSelection | null,
+  maskForProvider: <T>(value: T) => T,
+) {
+  if (!selection) return { childIssueSummaries: [] };
+  const childIssueSummaries = selection.reports.map((saved) => {
+    const id = typeof saved.id === "string" ? saved.id : null;
+    const identifier = typeof saved.identifier === "string" ? maskForProvider(saved.identifier) : null;
+    const status = typeof saved.status === "string" ? maskForProvider(saved.status) : "unknown";
+    const priority = typeof saved.priority === "string" ? maskForProvider(saved.priority) : null;
+    const projectionVersion = typeof saved.projectionVersion === "number" ? saved.projectionVersion : 0;
+    if (projectionVersion < CHILD_COMPLETION_REPORT_PROJECTION_VERSION) {
+      // Saved before the sanitized projection existed: keep the id and labels, withhold free text.
+      return { id, identifier, title: null, status, priority, summary: null };
+    }
+    return {
+      id,
+      identifier,
+      title: typeof saved.title === "string" ? maskForProvider(saved.title) : null,
+      status,
+      priority,
+      summary: typeof saved.summary === "string" ? maskForProvider(saved.summary) : null,
+    };
+  });
+  return { childIssueSummaries, omittedChildIssueIds: selection.omittedChildIssueIds };
+}
+
 export async function buildPaperclipWakePayload(input: {
   db: Db;
   companyId: string;
@@ -2564,12 +2694,44 @@ export async function buildPaperclipWakePayload(input: {
     ? { type: "user", id: annotationReactionUserId }
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
+  const issueSummary =
+    input.issueSummary ??
+    (issueId
+      ? await input.db
+          .select({
+            id: issues.id,
+            identifier: issues.identifier,
+            title: issues.title,
+            description: issues.description,
+            status: issues.status,
+            priority: issues.priority,
+            workMode: issues.workMode,
+            originKind: issues.originKind,
+          })
+          .from(issues)
+          .where(
+            and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)),
+          )
+          .then((rows) => rows[0] ?? null)
+      : null);
   // Ours: the union of both registries of the issue's runs and this run (provider-input-redaction.ts), read strictly. Full
   // texts are masked BEFORE they are clipped, so a value cut by a preview's edge leaves none of its characters, and a
   // clipped preview stays a prefix of the masked full copy (runtime-execution.ts readClippedChatWakeComment).
   const providerExcerpts = input.providerExcerpts ?? new WeakMap();
+  const childCompletionSelection = await selectVisibleChildCompletions(input, issueId, issueSummary?.workMode);
+  const deliveredChildSourceRunIds = childReportSourceRunIds(childCompletionSelection?.reports ?? []);
+  // Mask only the child reports this turn will deliver. The same scope rides on the provider
+  // excerpts into the task context and runtime selection after this payload is built.
+  setProviderChildReportScope(providerExcerpts, { deliveredRunIds: deliveredChildSourceRunIds });
   const maskForProvider = issueId || input.runId
-    ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null, providerExcerpts })
+    ? await providerInputRedactor(input.db, {
+        companyId: input.companyId,
+        issueId,
+        runId: input.runId ?? null,
+        relatedRunIds: deliveredChildSourceRunIds,
+        includeChildIssueRuns: false,
+        providerExcerpts,
+      })
     : <T>(value: T): T => value;
   const excerpts = { maskForProvider, providerExcerpts };
   const conversationMode = input.contextSnapshot.conversationMode === true;
@@ -2614,26 +2776,6 @@ export async function buildPaperclipWakePayload(input: {
     return message;
   };
   const session = sessionMessage();
-  const issueSummary =
-    input.issueSummary ??
-    (issueId
-      ? await input.db
-          .select({
-            id: issues.id,
-            identifier: issues.identifier,
-            title: issues.title,
-            description: issues.description,
-            status: issues.status,
-            priority: issues.priority,
-            workMode: issues.workMode,
-            originKind: issues.originKind,
-          })
-          .from(issues)
-          .where(
-            and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)),
-          )
-          .then((rows) => rows[0] ?? null)
-      : null);
   if (
     commentIds.length === 0 &&
     Object.keys(executionStage).length === 0 &&
@@ -3143,11 +3285,7 @@ export async function buildPaperclipWakePayload(input: {
         }
       : null,
     agentMessage: session,
-    childIssueSummaries: Array.isArray(
-      input.contextSnapshot.childIssueSummaries,
-    )
-      ? input.contextSnapshot.childIssueSummaries
-      : [],
+    ...projectVisibleChildCompletions(childCompletionSelection, maskForProvider),
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
