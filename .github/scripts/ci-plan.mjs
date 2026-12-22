@@ -18,7 +18,7 @@ export const HOSTED_SHARD_COUNTS = {
   "ci:e2e": 5,
   "ci:runner-e2e-support": 2,
   "ci:runner-package": 3,
-  "ci:runner-vitest": 1,
+  "ci:runner-vitest": 2,
 };
 
 const packageLanePattern = /--package-lane=\d+\/\d+/;
