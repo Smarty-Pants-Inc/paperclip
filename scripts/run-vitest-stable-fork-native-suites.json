@@ -40,6 +40,7 @@
   "server/src/services/native-runtime/sandbox-runner-boot-proof.fork.integration.test.ts",
   "server/src/services/native-runtime/native-adopted-runner-exit-continuation.pi.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-declared-pack-successor.fork.integration.test.ts",
+  "server/src/services/native-runtime/pi-model-refusal.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-pack-successor-cold-resume.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-pack-successor-driver-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
