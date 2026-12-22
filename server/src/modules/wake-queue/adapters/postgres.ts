@@ -1,6 +1,7 @@
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
 import { lockCompanyForAdmission } from "../../../services/company-deletion-fence.js";
 import { canRetryStoppedRun } from "../../../services/cancelled-native-startup.js";
+import { isWaitingPrimaryAgentHandover } from "../../../lib/primary-agent-handover.js";
 import { authorizationService } from "../../../services/authorization.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
@@ -1782,6 +1783,7 @@ export function createIssueWakePreflightReader(db: Db) {
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
       conversationState: issues.conversationState,
+      kvLabels: issues.kvLabels,
       status: issues.status,
       originKind: issues.originKind,
     }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
@@ -1790,6 +1792,7 @@ export function createIssueWakePreflightReader(db: Db) {
 }
 
 const issueAdmissionFields = {
+  kvLabels: issues.kvLabels,
   id: issues.id,
   companyId: issues.companyId,
   identifier: issues.identifier,
@@ -1860,6 +1863,8 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           return lockedIssue;
         };
         const issue = await lockIssue();
+        // Fork: an assignment may have parked the issue after preflight.
+        if (isWaitingPrimaryAgentHandover(issue)) return { kind: "skipped" as const };
         if (status === "paused") {
           // A temporary pause can win after preflight. Preserve the message
           // in this transaction, without authorizing a run or promoting a wake.

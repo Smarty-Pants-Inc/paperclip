@@ -45,7 +45,8 @@ import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { notFound } from "../errors.js";
+import { forbidden, notFound } from "../errors.js";
+import { isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
 import { issueService } from "./issues.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
 import { HttpError } from "../errors.js";
@@ -999,10 +1000,29 @@ export function buildHostServices(
     actorUserId?: string | null,
   ) => {
     if (!agentId) return;
-    for (const actor of await pluginCallActors(companyId, actorUserId)) {
+    // Fork: only the authenticated tool origin identifies the assigning run.
+    const actors = await pluginCallActors(companyId, actorUserId);
+    for (const actor of actors) {
       const denial = await authorization.decidePrimaryAgentControl({ actor, action, companyId, agentId });
       if (denial) throw primaryAgentRefusal(denial);
     }
+    return actors.find(actor => actor.type === "agent");
+  };
+  /**
+   * Fork: a task this call gave to another person's main agent starts at once, so wake that agent once. A plug-in may not
+   * ask for the wake itself: waking another person's main agent without a task stays refused. A task that waits, or one
+   * an earlier call made (a deduplicated create returns it), is left alone.
+   */
+  const wakeStartedHandover = (issue: Issue, actor: AuthorizationActor, since: Date) => {
+    if (!issue.assigneeAgentId || !issue.handedOverAt || new Date(issue.handedOverAt) < since
+      || issue.handedOverByAgentId !== actor.agentId || isWaitingPrimaryAgentHandover(issue)
+      || !["todo", "in_progress"].includes(issue.status)) return;
+    void heartbeat.wakeup(issue.assigneeAgentId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: issue.id, mutation: "plugin_hand_over", pluginId, pluginKey },
+      requestedByActorType: "agent", requestedByActorId: actor.agentId!,
+      contextSnapshot: { issueId: issue.id, taskId: issue.id, wakeReason: "issue_assigned", source: "plugin.issue.hand_over" },
+    }).catch((err: unknown) => logger.warn({ err, issueId: issue.id, agentId: issue.assigneeAgentId }, "failed to wake the main agent on a plug-in hand-over"));
   };
   /**
    * A person's conversation with their primary agent is written only by that person and instance admins, also
@@ -2193,9 +2213,11 @@ export function buildHostServices(
           }
         }
         await assertPluginTaskModelPolicy(companyId, issueInput.assigneeAgentId, issueInput.assigneeAdapterOverrides, "task_create");
-        await assertPluginOriginMayControlAgent(companyId, issueInput.assigneeAgentId, "tasks:assign", actorUserId);
+        const assignmentActor = await assertPluginOriginMayControlAgent(companyId, issueInput.assigneeAgentId, "tasks:assign", actorUserId);
+        const callStartedAt = new Date();
         const issue = (await issues.create(companyId, {
           ...(issueInput as any),
+          assignmentActor,
           originKind: normalizedOriginKind,
           originId: params.originId ?? null,
           originRunId: params.originRunId ?? actorRunId ?? null,
@@ -2219,6 +2241,7 @@ export function buildHostServices(
             blockedByIssueIds: params.blockedByIssueIds ?? [],
           },
         });
+        if (assignmentActor) wakeStartedHandover(issue, assignmentActor, callStartedAt);
         return issue;
       },
       async update(params) {
@@ -2238,8 +2261,21 @@ export function buildHostServices(
         }
         await assertPluginMayWriteConversation(existing, actorUserId);
         const assigneeAgentId = patch.assigneeAgentId !== undefined ? patch.assigneeAgentId : existing.assigneeAgentId;
+        let handoverActor: Awaited<ReturnType<typeof assertPluginOriginMayControlAgent>>;
+        let handoverWaits: boolean | undefined;
+        if (isWaitingPrimaryAgentHandover(existing) && (assigneeAgentId !== existing.assigneeAgentId
+          || (patch.status !== undefined && patch.status !== existing.status) || patch.kvLabels || patch.kvLabelsPatch)) {
+          throw forbidden("Accept or withdraw the hand-over before changing this task.");
+        }
         if (assigneeAgentId !== existing.assigneeAgentId && typeof assigneeAgentId === "string") {
-          await assertPluginOriginMayControlAgent(companyId, assigneeAgentId, "tasks:assign", actorUserId);
+          const actor = await assertPluginOriginMayControlAgent(companyId, assigneeAgentId, "tasks:assign", actorUserId);
+          handoverActor = actor;
+          const hold = actor && await authorization.parkPrimaryAgentHandover({ actor, companyId, agentId: assigneeAgentId, task: existing });
+          if (hold?.status) {
+            patch.status = hold.status;
+            patch.kvLabelsPatch = { ...(patch.kvLabelsPatch as Record<string, string>), ...hold.kvLabels };
+          }
+          handoverWaits = hold ? hold.status === "backlog" : undefined;
         }
         if (patch.assigneeAdapterOverrides !== undefined || assigneeAgentId !== existing.assigneeAgentId) {
           // Omission carries the saved override to a new assignee; an explicit clear does not.
@@ -2247,10 +2283,12 @@ export function buildHostServices(
             ? patch.assigneeAdapterOverrides : existing.assigneeAdapterOverrides;
           await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign");
         }
+        const callStartedAt = new Date();
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),
           actorAgentId,
           actorUserId,
+          ...(handoverWaits === undefined ? {} : { primaryAgentHandover: { actor: handoverActor, waits: handoverWaits } }),
         })) as Issue;
         await logPluginActivity({
           companyId,
@@ -2268,6 +2306,7 @@ export function buildHostServices(
             },
           },
         });
+        if (handoverActor && handoverWaits === false) wakeStartedHandover(updated, handoverActor, callStartedAt);
         return updated;
       },
       async getRelations(params) {

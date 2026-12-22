@@ -1,12 +1,28 @@
 // test-budget:allow-standalone-db: exercise the authenticated agent and human routes that hand one-time work to another person's main agent.
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentWakeupRequests, agents, authUsers, companies, companyMemberships, heartbeatRuns, issues,
+  documents, documentRevisions, issueDocuments, issueThreadInteractions,
   principalPermissionGrants, routines, userCompanyPreferences,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import express from "express";
+import request from "supertest";
+import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { createHostClientHandlers } from "@paperclipai/plugin-sdk";
+import { actorMiddleware } from "../middleware/auth.js";
+import { pluginRoutes } from "../routes/plugins.js";
+import { pluginLoader } from "../services/plugin-loader.js";
+import { createPluginEventBus } from "../services/plugin-event-bus.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
+import { getTaskDrainStatus } from "../services/heartbeat.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
@@ -87,8 +103,8 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
         adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false } }, status: "idle" },
     ]);
     await db.insert(userCompanyPreferences).values([
-      { companyId, userId: personQ, primaryAgentId: mainAgentM, primaryAgentInitialized: true },
-      { companyId, userId: personR, primaryAgentId: secondMainAgentM2, primaryAgentInitialized: true },
+      { companyId, userId: personQ, primaryAgentId: mainAgentM, primaryAgentInitialized: true, primaryAgentHandover: "wait" },
+      { companyId, userId: personR, primaryAgentId: secondMainAgentM2, primaryAgentInitialized: true, primaryAgentHandover: "wait" },
     ]);
     await db.insert(companyMemberships).values([
       { companyId, principalType: "agent", principalId: ordinaryAgentH, status: "active", membershipRole: "member" },
@@ -203,14 +219,16 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
   }
 
   async function expectNoWakeFor(issueId: string, label: string, agentIds: string[] = [mainAgentM]) {
-    // The route queues wakeups without awaiting them; give a stray base wake time to land.
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    // Fork: wait for wake admission to settle, not a fixed elapsed time.
+    await expect.poll(() => getTaskDrainStatus().pendingWakes, { timeout: 10_000 }).toBe(0);
     for (const agentId of agentIds) {
       expect(await wakesFor(issueId, agentId), label).toEqual([]);
-      const runs = await server.db.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+      const runs = await server.db.select({ id: heartbeatRuns.id, issueId: heartbeatRuns.issueId,
+        nativeIssueId: heartbeatRuns.nativeIssueId, contextSnapshot: heartbeatRuns.contextSnapshot })
         .from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
-      expect(runs.filter((row) => (row.contextSnapshot as { issueId?: string } | null)?.issueId === issueId), label).toEqual([]);
+      expect(runs.filter((row) => row.issueId === issueId || row.nativeIssueId === issueId
+        || (row.contextSnapshot as { issueId?: string } | null)?.issueId === issueId), label).toEqual([]);
     }
   }
 
@@ -253,6 +271,172 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
     expect(assigned.status, JSON.stringify(await assigned.clone().json())).toBe(200);
     return { id: routine.id as string, firstRevisionId: routine.latestRevisionId as string };
   }
+
+  async function createTask(fields: object) {
+    const response = await callH("POST", `/companies/${companyId}/issues`, {
+      title: `Work ${randomUUID()}`, status: "todo", ...fields,
+    });
+    expect(response.status, await response.clone().text()).toBe(201);
+    return (await bodyOf(response)).id as string;
+  }
+
+  it("keeps a comment on a waiting hand-over without waking the assignee", async () => {
+    const id = await createTask({ assigneeAgentId: mainAgentM });
+    const comment = await humanCall(personP, "POST", `/issues/${id}/comments`, { body: "More context" });
+    expect(comment.status, await comment.clone().text()).toBe(201);
+    // A later ordinary assignment to the same recipient must make it through
+    // the queue. Observe that receipt before checking for the earlier comment.
+    const direct = await callK("POST", `/companies/${companyId}/issues`, {
+      title: `Direct work ${randomUUID()}`, status: "todo", assigneeAgentId: mainAgentM,
+    });
+    expect(direct.status).toBe(201);
+    await expectSingleWakeFor((await bodyOf(direct)).id as string, {
+      status: "queued", reason: "issue_assigned", source: "assignment", runId: expect.any(String),
+    }, "direct work is not held");
+    await expectNoWakeFor(id, "comment must wait");
+    await expectWaitingHandover(id, mainAgentM);
+  });
+
+  it("refuses board checkout of a waiting hand-over", async () => {
+    const id = await createTask({ assigneeAgentId: mainAgentM });
+    const checkout = await humanCall(personP, "POST", `/issues/${id}/checkout`, {
+      agentId: mainAgentM, expectedStatuses: ["backlog"],
+    });
+    expect(checkout.status).toBe(403);
+    await expectWaitingHandover(id, mainAgentM);
+    await expectNoWakeFor(id, "checkout must wait");
+  });
+
+  it("keeps ordinary backlog checkout available without a waiting label", async () => {
+    const id = await createTask({ assigneeAgentId: ordinaryAgentH, status: "backlog" });
+    const checkout = await humanCall(personP, "POST", `/issues/${id}/checkout`, {
+      agentId: ordinaryAgentH, expectedStatuses: ["backlog"],
+    });
+    expect(checkout.status, await checkout.clone().text()).toBe(200);
+    expect(await bodyOf(checkout)).toMatchObject({ status: "in_progress" });
+  });
+
+  async function checkAssignment(title: string) {
+    const rows = await server.db.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.title, title)));
+    expect(rows).toHaveLength(1);
+    await expectNoWakeFor(rows[0].id, title);
+    await expectWaitingHandover(rows[0].id, mainAgentM);
+  }
+
+  it("parks a hand-over created from an accepted plan", async () => {
+    const issueId = await createTask({});
+    const documentId = randomUUID(), revisionId = randomUUID();
+    await server.db.insert(documents).values({ id: documentId, companyId, title: "Plan", format: "markdown",
+      latestBody: "Deliver", latestRevisionId: revisionId, latestRevisionNumber: 1 });
+    await server.db.insert(documentRevisions).values({ id: revisionId, companyId, documentId,
+      revisionNumber: 1, title: "Plan", format: "markdown", body: "Deliver" });
+    await server.db.insert(issueDocuments).values({ companyId, issueId, documentId, key: "plan" });
+    await server.db.insert(issueThreadInteractions).values({
+      companyId, issueId, kind: "request_confirmation", status: "accepted", continuationPolicy: "wake_assignee",
+      payload: { version: 1, prompt: "Approve?", target: { type: "issue_document", issueId, documentId,
+        key: "plan", revisionId, revisionNumber: 1 } },
+      result: { version: 1, outcome: "accepted" }, resolvedAt: new Date(), createdByUserId: personP, resolvedByUserId: personP,
+    });
+    const title = `Plan task ${randomUUID()}`;
+    const response = await callH("POST", `/issues/${issueId}/accepted-plan-decompositions`, {
+      acceptedPlanRevisionId: revisionId, children: [{ title, assigneeAgentId: mainAgentM, status: "todo" }],
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    await checkAssignment(title);
+  });
+
+  it("parks a hand-over created by a headless batch", async () => {
+    const title = `Batch task ${randomUUID()}`;
+    const response = await callH("POST", `/companies/${companyId}/issues/batch`, {
+      channel: "general", tasks: [{ key: "deliver", title, assigneeAgentId: mainAgentM }],
+    });
+    expect(response.status, await response.clone().text()).toBe(201);
+    await checkAssignment(title);
+  });
+
+  it("parks a hand-over created through a plugin tool for the calling run", async () => {
+    // Fork: use the plugin HTTP entry point and a real SDK worker. Authentication
+    // and the worker invocation supply the origin, never a test-provided actor.
+    const pluginId = randomUUID();
+    const workerManager = createPluginWorkerManager();
+    const pluginDir = await mkdtemp(join(tmpdir(), "hand-work-plugin-"));
+    const tool = { name: "assign", displayName: "Assign", description: "Assign work",
+      parametersSchema: { type: "object", properties: { title: { type: "string" }, assigneeAgentId: { type: "string" } } } };
+    const manifest: PaperclipPluginManifestV1 = { author: "Test",
+      id: "test.handover", apiVersion: 1, version: "1.0.0", displayName: "Handover", description: "Assign work",
+      categories: ["automation"], capabilities: ["issues.create", "agent.tools.register"],
+      entrypoints: { worker: "./worker.mjs" }, tools: [tool],
+    };
+    await writeFile(join(pluginDir, "worker.mjs"), `
+      import { definePlugin, runWorker } from "${import.meta.resolve("@paperclipai/plugin-sdk")}";
+      runWorker(definePlugin({ async setup(ctx) {
+        ctx.tools.register("assign", ${JSON.stringify(tool)}, async (input, run) => {
+          const issue = await ctx.issues.create({ ...input, companyId: run.companyId, status: "todo" });
+          return { content: issue.id };
+        });
+      } }), import.meta.url);
+    `);
+    const { db } = server;
+    const services = buildHostServices(db, pluginId, manifest.id, createPluginEventBus(), undefined,
+      { pluginWorkerManager: workerManager, manifest });
+    const toolDispatcher = createPluginToolDispatcher({ workerManager, db });
+    try {
+      await workerManager.startWorker(pluginId, {
+        execArgv: ["--import", import.meta.resolve("tsx")],
+        entrypointPath: join(pluginDir, "worker.mjs"), manifest, apiVersion: 1, config: {},
+        instanceInfo: { instanceId: "test", hostVersion: "1.0.0" },
+        hostHandlers: createHostClientHandlers({ pluginId, capabilities: manifest.capabilities, services }),
+      });
+      toolDispatcher.registerPluginTools(manifest.id, manifest, pluginId);
+      const app = express();
+      app.use(express.json(), actorMiddleware(db, { deploymentMode: "authenticated" }));
+      app.use("/api", pluginRoutes(db, pluginLoader(db), undefined, { workerManager }, { toolDispatcher }));
+      const { token, runId } = agentToken(ordinaryAgentH, companyId, personP);
+      const title = `Plugin task ${randomUUID()}`;
+      const response = await request(app).post("/api/plugins/tools/execute")
+        .set("Authorization", `Bearer ${token}`).set("X-Paperclip-Run-Id", runId)
+        .send({ tool: "test.handover:assign", parameters: { title, assigneeAgentId: mainAgentM },
+          runContext: { companyId, agentId: ordinaryAgentH, runId } });
+      expect(response.status, response.text).toBe(200);
+      expect(response.body).not.toHaveProperty("error");
+      await checkAssignment(title);
+      // With the owner's choice at "start" the same tool call starts the work at once, for the person of the calling run.
+      const choice = (primaryAgentHandover: "start" | "wait") => db.update(userCompanyPreferences).set({ primaryAgentHandover })
+        .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, personQ)));
+      await choice("start");
+      try {
+        const started = `Plugin task ${randomUUID()}`;
+        const again = await request(app).post("/api/plugins/tools/execute")
+          .set("Authorization", `Bearer ${token}`).set("X-Paperclip-Run-Id", runId)
+          .send({ tool: "test.handover:assign", parameters: { title: started, assigneeAgentId: mainAgentM },
+            runContext: { companyId, agentId: ordinaryAgentH, runId } });
+        expect(again.status, again.text).toBe(200);
+        const [task] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, started)));
+        expect(task).toMatchObject({ status: "todo", assigneeAgentId: mainAgentM, responsibleUserId: personP,
+          handedOverByAgentId: ordinaryAgentH, handedOverByUserId: personP });
+        await expect.poll(async () => (await wakesFor(task!.id)).length, { timeout: 10_000 }).toBe(1);
+        const [wake] = await wakesFor(task!.id);
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.runId!)))[0]?.responsibleUserId).toBe(personP);
+      } finally {
+        await choice("wait");
+      }
+    } finally {
+      await workerManager.stopWorker(pluginId);
+      services.dispose();
+      await rm(pluginDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not start a configured reviewer while the review hand-over waits", async () => {
+    const id = await createTask({ assigneeAgentId: ordinaryAgentH, status: "backlog",
+      executionPolicy: { stages: [{ id: randomUUID(), type: "review",
+        participants: [{ type: "agent", agentId: mainAgentM }] }] } });
+    const review = await callH("PATCH", `/issues/${id}`, { status: "in_review" });
+    expect(review.status, await review.clone().text()).toBe(200);
+    await expectWaitingHandover(id, mainAgentM);
+    await expectNoWakeFor(id, "review must wait");
+  });
 
   it("stores a one-time hand-off to another member's main agent as waiting for acceptance without waking it", async () => {
     const created = await callH("POST", `/companies/${companyId}/issues`, {

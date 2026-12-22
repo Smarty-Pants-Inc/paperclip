@@ -285,6 +285,7 @@ import { routinePath } from "@/components/routine-page/routine-routes";
 import { liveBlueBadge } from "../lib/status-colors";
 import { ProjectTile } from "../components/ProjectTile";
 import { InlineEditor } from "../components/InlineEditor";
+import { HandedOverBy } from "../components/task-detail/HandedOverBy";
 import { TaskPinnedBody, type TaskBriefEditor } from "../components/task-detail/TaskPinnedBody";
 import { useDesignSandbox } from "../context/DesignSandboxContext";
 import type {
@@ -9663,6 +9664,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // The onboarding first task's description contains agent instructions, not a task brief.
   // Task metadata and actions stay mounted outside the brief disclosure.
   const showCompactBrief = taskChatShellEnabled && issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND;
+  const handedOverLine = issue.handedOverAt && issue.handedOverByAgentId ? (
+    <p data-testid="issue-handed-over" className="text-xs text-muted-foreground">
+      Handed over by <HandedOverBy issue={issue} agents={agentMap.values()}
+        userLabel={(userId) => formatAssigneeUserLabel(userId, currentUserId, userLabelMap)} />
+    </p>
+  ) : null;
   const issueHeaderBlock = issue.conversationAgentId ? null : showCompactBrief ? (
     <div key={issue.id} data-testid="issue-detail-header" className={cn("flex flex-col gap-1", shellSectionClass)}>
       {renderIssueHeaderDetails(true)}
@@ -9682,10 +9689,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           body: renderIssueBody(body),
         })}
       </TaskPinnedBody>
+      {handedOverLine}
     </div>
   ) : (
     <div data-testid="issue-detail-header" className={cn(headerLayoutClass, shellSectionClass)}>
       {renderIssueHeaderDetails(false)}
+      {handedOverLine}
       {monitorBanner}
       {taskChatShellEnabled ? null : renderIssueBody()}
     </div>

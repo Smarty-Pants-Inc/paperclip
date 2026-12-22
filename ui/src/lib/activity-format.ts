@@ -28,6 +28,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.read_marked": "read",
   "issue.read_unmarked": "marked unread",
   "issue.checked_out": "checked out",
+  "issue.handed_over": "handed over",
   "issue.released": "released",
   "issue.comment_added": "commented on",
   "issue.comment_cancelled": "cancelled a queued comment on",
@@ -475,6 +476,14 @@ function formatIssueUpdatedAction(details: ActivityDetails, options: ActivityFor
   return parts.length > 0 ? parts.join(", ") : null;
 }
 
+/** The row names the agent that gave the task; this says to which main agent, and for whom. */
+function formatHandover(details: ActivityDetails, options: ActivityFormatOptions): string {
+  const target = typeof details?.assigneeAgentId === "string" ? options.agentMap?.get(details.assigneeAgentId)?.name : null;
+  const person = typeof details?.handedOverByUserId === "string" ? formatUserLabel(details.handedOverByUserId, options) : null;
+  return `handed the task over to ${target ?? "a main agent"}${person ? ` for ${person === "You" ? "you" : person}` : ""}`
+    + (details?.waiting === true ? ", waiting for its owner's yes" : "");
+}
+
 function formatStructuredIssueChange(input: {
   action: string;
   details: ActivityDetails;
@@ -583,6 +592,8 @@ export function formatIssueActivityAction(
     const detail = formatAcceptedPlanDecompositionDetail(details);
     if (detail) return detail;
   }
+
+  if (action === "issue.handed_over") return formatHandover(details, options);
 
   if (action === "issue.stalled_review_decided") {
     const decision = typeof details?.action === "string" ? details.action : null;

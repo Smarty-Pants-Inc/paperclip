@@ -1,6 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { isLockedIssueStub } from "@/components/LockedIssueChip";
+import { HandedOverBy } from "@/components/task-detail/HandedOverBy";
 import { IssuePullRequestLinks } from "../IssuePullRequestLinks";
 import { useIssueWorkProducts } from "../../hooks/useIssueWorkProducts";
 import { getIssuePullRequests, pullRequestHref, pullRequestIdentity } from "../../lib/issue-pull-requests";
@@ -2978,6 +2979,13 @@ export function IssueProperties({
                 ) : null}
               </span>
             )}
+          </PropertyRow>
+        ) : null}
+        {issue.handedOverAt && issue.handedOverByAgentId ? (
+          <PropertyRow label="Handed over" wrap>
+            <span className="min-w-0 text-sm">
+              <HandedOverBy issue={issue} agents={agents} userLabel={actualUserLabel} />
+            </span>
           </PropertyRow>
         ) : null}
         {issue.startedAt && (

@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { multilineTextSchema } from "./validators/text.js";
 
+/** start: it starts at once, for the person who asked. wait: it waits for the owner's yes. no: it is refused. */
+export const PRIMARY_AGENT_HANDOVER_CHOICES = ["start", "wait", "no"] as const;
+export type PrimaryAgentHandoverChoice = (typeof PRIMARY_AGENT_HANDOVER_CHOICES)[number];
+
 export interface PrimaryAgentPreference {
   companyId: string;
   userId: string;
@@ -8,6 +12,8 @@ export interface PrimaryAgentPreference {
   initialized: boolean;
   /** The person's own choice: false keeps their primary agent off other people's SMARTIES list. Default true. */
   listed: boolean;
+  /** The person's own choice for work that somebody else's agent gives their primary agent. Default "start". */
+  handover: PrimaryAgentHandoverChoice;
 }
 
 export const updatePrimaryAgentSchema = z.object({

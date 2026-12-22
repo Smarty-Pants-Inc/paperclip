@@ -1,12 +1,13 @@
 import { Router } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
-import { updatePrimaryAgentListingSchema } from "@paperclipai/shared";
+import { updatePrimaryAgentHandoverSchema, updatePrimaryAgentListingSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
+import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { primaryAgentService } from "../services/primary-agent.js";
-import { hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
 /**
  * The person themself, signed in through the browser: a session, or a Cloud workspace session that is not Paperclip
@@ -35,6 +36,28 @@ export function primaryAgentListingRoutes(db: Db) {
     }
     if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
     res.json(await svc.setListed(companyId, req.actor.userId!, req.body.listed as boolean));
+  });
+  // The person's own choice for work somebody else's agent gives their main agent: start, wait or no. Same rule as
+  // the listing: only the person, signed in, for their own row.
+  router.put("/companies/:companyId/primary-agent/me/handover", validate(updatePrimaryAgentHandoverSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    if (!isSignedInPerson(req.actor)) throw forbidden("Only you, signed in, can choose what happens when others give your main agent work.");
+    if (!hasCompanyAccess(req, companyId)
+      || !req.actor.memberships?.some(membership => membership.companyId === companyId && membership.status === "active")) {
+      throw forbidden("User does not have active company access");
+    }
+    if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
+    res.json(await svc.setHandover(companyId, req.actor.userId!, req.body.handover));
+  });
+  // An instance admin may read another person's choice. No route sets it for them.
+  router.get("/companies/:companyId/primary-agents/:userId/handover", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    const userId = req.params.userId as string;
+    assertCompanyAccess(req, companyId);
+    const refusal = await authorizationService(db).decidePrimaryAgentAssignment({ actor: req.actor });
+    if (refusal) throw forbidden("Only an instance admin can read another person's choice.", authorizationDeniedDetails(refusal));
+    res.json({ userId, handover: (await svc.get(companyId, userId)).handover });
   });
   return router;
 }

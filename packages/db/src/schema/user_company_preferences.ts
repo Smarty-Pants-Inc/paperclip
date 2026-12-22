@@ -10,6 +10,8 @@ export const userCompanyPreferences = pgTable("user_company_preferences", {
   primaryAgentInitialized: boolean("primary_agent_initialized").notNull().default(false),
   /** The person's own choice: false takes their primary agent off other people's SMARTIES list. Only they set it. */
   primaryAgentListed: boolean("primary_agent_listed").notNull().default(true),
+  /** The person's own choice for work another person's agent gives their primary agent: start, wait or no. Only they set it. */
+  primaryAgentHandover: text("primary_agent_handover").$type<"start" | "wait" | "no">().notNull().default("start"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, table => ({

@@ -53,9 +53,15 @@ import {
   type AppendBoardEventInput,
   type DbOrTx,
   type HeadlessActorContext,
+  buildAuthActorFromHeadless,
 } from "./headless-common.js";
+import { assignmentLabels, type PrimaryAgentHandover } from "../lib/primary-agent-handover.js";
+import { authorizationService } from "./authorization.js";
+import { logPrimaryAgentHandover } from "./primary-agent-handover-activity.js";
 
 export interface CoalescedChannelPostInput {
+  /** Fork: set while the post is checked, never by a caller. */
+  handover?: PrimaryAgentHandover | null;
   actor: HeadlessActorContext;
   channelPath: string;
   requestedStatus: IssueStatus;
@@ -127,7 +133,14 @@ async function prevalidateChannelPostItem(
     for: item.forInput,
   });
   if (assigneeAgentId) await item.assertMayAssignAgent?.(assigneeAgentId);
+  // Fork: channel posts write directly. Carry the effective fields through
+  // insertion, activity and the returned view, not just the stored task.
+  const hold = await authorizationService(tx).parkPrimaryAgentHandover({
+    actor: buildAuthActorFromHeadless(item.actor), companyId, agentId: assigneeAgentId,
+  });
 
+  entry.item = { ...item, handover: hold, requestedStatus: hold?.status ?? item.requestedStatus,
+    mergedKvLabels: assignmentLabels(item.mergedKvLabels, hold) };
   return {
     entry,
     existingChannel,
@@ -413,6 +426,7 @@ async function runCoalescedChannelPostsBatch(
             createdByUserId: item.actor.agentId ? null : item.actor.userId,
             createdByProfile: item.actor.actorProfile,
             responsibleUserId: item.actor.responsibleUserId,
+            ...item.handover?.issueFields,
             kvLabels: item.mergedKvLabels,
             schemaBlocks: item.validatedBlocks,
             resultSchemaRef: item.resolvedResultSchemaRef,
@@ -474,6 +488,10 @@ async function runCoalescedChannelPostsBatch(
       await logActivitiesBatch(tx as unknown as Db, activityInputs, publications, {
         redactor: activityRedactor,
       });
+      for (const pi of preparedIssues) {
+        if (pi.entry.item.handover) await logPrimaryAgentHandover(tx as unknown as Db, { companyId, issueId: pi.newIssueId,
+          identifier: pi.identifier, assigneeAgentId: pi.assigneeAgentId!, handover: pi.entry.item.handover }, publications);
+      }
 
       const eventInputs: AppendBoardEventInput[] = [];
       const lastEventIndexByItem: number[] = [];

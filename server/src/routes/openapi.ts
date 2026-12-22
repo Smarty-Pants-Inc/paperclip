@@ -79,6 +79,7 @@ import {
   agentAppearanceSchema,
   setAgentAvatarSchema,
   updatePrimaryAgentListingSchema,
+  updatePrimaryAgentHandoverSchema,
   createAgentSchema,
   createAgentHireSchema,
   updateAgentSchema,
@@ -1737,6 +1738,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "PUT /api/admin/users/{userId}/company-access",
   "PUT /api/companies/{companyId}/primary-agents/{userId}",
   "PUT /api/companies/{companyId}/primary-agent/me/listing",
+  "PUT /api/companies/{companyId}/primary-agent/me/handover",
 ]);
 
 const CREATED_OPERATIONS = new Set([
@@ -1819,6 +1821,7 @@ function isVoiceSessionOperation(path: string) { return /^\/api\/companies\/\{co
 /** Board operations that only a person signed in through the browser may call: a board key is refused too. */
 const SESSION_BOUND_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/primary-agent/me/listing",
+  "PUT /api/companies/{companyId}/primary-agent/me/handover",
 ]);
 
 /** A sentence added to an operation's registered description, kept apart so a change to that registration merges cleanly. */
@@ -7878,6 +7881,7 @@ const primaryAgentPreferenceResponse = z.object({
   primaryAgentId: z.string().uuid().nullable(),
   initialized: z.boolean(),
   listed: z.boolean(),
+  handover: z.enum(["start", "wait", "no"]),
 });
 
 for (const method of ["get", "put"] as const) {
@@ -7981,6 +7985,39 @@ registry.registerPath({
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agent/me/handover",
+  tags: ["agents"],
+  summary: "Choose what happens when somebody else's agent gives my primary agent work",
+  description: "The person's own choice, for their own row in this company. start (the default): the task starts at once, for the person who asked. wait: the task waits in backlog until this person accepts it. no: the assignment is refused. Only the person, signed in, and an active member of the company, may set it, and only for themself: an instance admin included. It decides later hand-overs only and changes no existing task. A change is recorded as activity primary_agent.handover_updated.",
+  request: {
+    params: z.object({ companyId: z.string().uuid() }),
+    body: jsonBody(updatePrimaryAgentHandoverSchema),
+  },
+  responses: {
+    200: r.ok(primaryAgentPreferenceResponse),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/primary-agents/{userId}/handover",
+  tags: ["agents"],
+  summary: "Read a person's choice for work given to their primary agent",
+  description: "Instance admins only. It reads the choice; no route sets it for another person.",
+  request: { params: z.object({ companyId: z.string().uuid(), userId: z.string() }) },
+  responses: {
+    200: r.ok(z.object({ userId: z.string(), handover: z.enum(["start", "wait", "no"]) })),
+    401: r.unauthorized,
+    403: r.forbidden,
   },
 });
 

@@ -1,5 +1,8 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { assignmentLabels, isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
+import { authorizationService } from "./authorization.js";
+import { logPrimaryAgentHandover } from "./primary-agent-handover-activity.js";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import {
   activityLog,
@@ -34,6 +37,7 @@ import {
   loadHeadlessIssueView,
   publishCommittedBoardEvent,
   type DbOrTx,
+  buildAuthActorFromHeadless,
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { assertSchemaExists } from "./headless-schemas.js";
@@ -121,6 +125,25 @@ async function wakeAssignedAgent(
     });
 }
 
+/**
+ * Fork: batch tasks, channel posts and headless edits wake no assignee by themselves. A task they gave to another
+ * person's main agent starts at once, so wake it, once, after the commit. A waiting one is left to its owner.
+ */
+export async function wakeStartedHandovers(
+  db: Db,
+  heartbeat: ReturnType<typeof heartbeatService> | undefined,
+  actor: HeadlessActorContext,
+  issueIds: string[],
+): Promise<void> {
+  if (!issueIds.length || !actor.agentId) return;
+  const rows = await db.select().from(issues).where(and(eq(issues.companyId, actor.companyId), inArray(issues.id, issueIds),
+    eq(issues.handedOverByAgentId, actor.agentId), inArray(issues.status, ["todo", "in_progress"])));
+  for (const row of rows) {
+    if (!row.assigneeAgentId || isWaitingPrimaryAgentHandover(row)) continue;
+    await wakeAssignedAgent(heartbeat, { issueId: row.id, assigneeAgentId: row.assigneeAgentId, reason: "issue_assigned", actor });
+  }
+}
+
 export async function assignTask(
   db: Db,
   issueId: string,
@@ -190,15 +213,20 @@ export async function assignTask(
       await opts.authorizeTargetAssignee(tx, resolvedAgentId);
     }
 
+    // Fork: neither force nor the normal backlog promotion implies acceptance.
+    if (isWaitingPrimaryAgentHandover(issue)) throw forbidden("Accept or withdraw the hand-over first.");
+    const hold = await authorizationService(tx).parkPrimaryAgentHandover({
+      actor: buildAuthActorFromHeadless(actor), companyId: issue.companyId, agentId: resolvedAgentId, task: issue,
+    });
     const now = new Date();
     const clearingLease = hasActiveWork(issue);
     const shouldPromoteBacklog =
       resolvedAgentId !== null && issue.status === "backlog" && !input.keepStatus;
     const shouldReturnLeasedToTodo =
       clearingLease && issue.status === "in_progress";
-    const nextStatus: IssueStatus = shouldPromoteBacklog || shouldReturnLeasedToTodo
+    const nextStatus: IssueStatus = hold?.status ?? (shouldPromoteBacklog || shouldReturnLeasedToTodo
       ? "todo"
-      : (issue.status as IssueStatus);
+      : (issue.status as IssueStatus));
 
     if (clearingLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
@@ -211,6 +239,7 @@ export async function assignTask(
       .update(issues)
       .set({
         assigneeAgentId: resolvedAgentId,
+        ...(hold && { ...hold.issueFields, kvLabels: assignmentLabels(issue.kvLabels, hold) }),
         assigneeUserId: null,
         status: nextStatus,
         ...(clearingLease
@@ -254,6 +283,8 @@ export async function assignTask(
         forcedLeaseClear: clearingLease,
       },
     });
+    if (hold) await logPrimaryAgentHandover(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+      identifier: issue.identifier, assigneeAgentId: resolvedAgentId!, handover: hold });
 
     const events: BoardEventView[] = [];
     const assignEvent = await appendBoardEvent(tx, {
@@ -478,7 +509,11 @@ export async function handoffTask(
       }
     }
 
-    const nextStatus: IssueStatus = input.status ?? "todo";
+    if (isWaitingPrimaryAgentHandover(issue)) throw forbidden("Accept or withdraw the hand-over first.");
+    const hold = assigneeChanging ? await authorizationService(tx).parkPrimaryAgentHandover({
+      actor: buildAuthActorFromHeadless(actor), companyId: issue.companyId, agentId: nextAssigneeAgentId, task: issue,
+    }) : null;
+    const nextStatus: IssueStatus = hold?.status ?? input.status ?? "todo";
     const now = new Date();
     if (hadActiveLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
@@ -508,7 +543,8 @@ export async function handoffTask(
       .set({
         status: nextStatus,
         channelId: finalChannel ? finalChannel.id : issue.channelId,
-        ...(labelsChanged ? { kvLabels: nextKvLabels } : {}),
+        ...(labelsChanged || hold ? { kvLabels: assignmentLabels(nextKvLabels, hold) } : {}),
+        ...hold?.issueFields,
         assigneeAgentId: nextAssigneeAgentId,
         assigneeUserId: nextAssigneeUserId,
         ...(input.priority !== undefined ? { priority: input.priority } : {}),
@@ -563,6 +599,8 @@ export async function handoffTask(
         assigneeAgentId: nextAssigneeAgentId,
       },
     });
+    if (hold) await logPrimaryAgentHandover(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
+      identifier: issue.identifier, assigneeAgentId: nextAssigneeAgentId!, handover: hold });
 
     const events: BoardEventView[] = [];
     const handoffEvent = await appendBoardEvent(tx, {

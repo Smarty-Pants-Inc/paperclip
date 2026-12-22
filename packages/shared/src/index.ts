@@ -3222,7 +3222,11 @@ export * from "./decision-models.js";
 export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference, primaryAgentMessageSchema, type PrimaryAgentMessage } from "./primary-agent.js";
 
 export * from "./agent-avatar-upload.js";
-export { updatePrimaryAgentListingSchema, type UpdatePrimaryAgentListing } from "./primary-agent-listing.js";
+export { PRIMARY_AGENT_HANDOVER_CHOICES, type PrimaryAgentHandoverChoice } from "./primary-agent.js";
+export {
+  updatePrimaryAgentListingSchema, type UpdatePrimaryAgentListing,
+  updatePrimaryAgentHandoverSchema, type UpdatePrimaryAgentHandover,
+} from "./primary-agent-listing.js";
 
 export type { DotBinding, DotInvitation, DotConnection, DotPairing } from "./dot-invitations.js";
 export {

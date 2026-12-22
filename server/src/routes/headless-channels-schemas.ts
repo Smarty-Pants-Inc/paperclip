@@ -48,8 +48,11 @@ import {
   type ThreadDetailView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { assignmentLabels, isWaitingPrimaryAgentHandover } from "../lib/primary-agent-handover.js";
 import { authorizationService } from "../services/authorization.js";
+import { logPrimaryAgentHandover } from "../services/primary-agent-handover-activity.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { wakeStartedHandovers } from "../services/headless-task-workflows.js";
 import {
   addChannelMember,
   dispatchManagedChannelPoolBestEffort,
@@ -413,6 +416,7 @@ export function headlessChannelsSchemasRoutes(
         primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
           assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
         });
+      if (result.created) await wakeStartedHandovers(db, heartbeat, actor, [result.issue.id]);
       if (
         result.created &&
         result.issue.status === "todo" &&
@@ -552,6 +556,7 @@ export function headlessChannelsSchemasRoutes(
         },
       );
       if (!result.idempotentReplay) {
+        await wakeStartedHandovers(db, heartbeat, actor, result.tasks.map((t) => t.issue.id));
         const channelIds = Array.from(
           new Set(
             result.tasks
@@ -1113,6 +1118,7 @@ export function headlessChannelsSchemasRoutes(
       const publications: ActivityPublication[] = [];
       const committedEvents: BoardEventView[] = [];
 
+      let startedHandover = false;
       const updatedView = await db.transaction(async (tx) => {
         const [locked] = await tx
           .select()
@@ -1130,6 +1136,16 @@ export function headlessChannelsSchemasRoutes(
         const statusChanging = nextStatus !== undefined && nextStatus !== locked.status;
         const assigneeChanging =
           nextAssigneeAgentId !== undefined && nextAssigneeAgentId !== locked.assigneeAgentId;
+        // Fork: do not turn a headless edit into implicit acceptance.
+        const hold = assigneeChanging ? await authorizationService(tx).parkPrimaryAgentHandover({
+          actor: req.actor, companyId: locked.companyId, agentId: nextAssigneeAgentId, task: locked,
+        }) : null;
+        if (isWaitingPrimaryAgentHandover(locked) && (assigneeChanging || statusChanging || labelPatch !== undefined)) {
+          throw forbidden("Accept or withdraw the hand-over before changing this task.");
+        }
+        if (hold?.status) nextStatus = hold.status;
+        startedHandover = Boolean(hold && !hold.status);
+        Object.assign(updates, hold?.issueFields);
         if ((statusChanging || assigneeChanging) && locked.claimTokenHash !== null) {
           const claimToken = extractClaimToken(
             typeof b.claimToken === "string" ? b.claimToken : undefined,
@@ -1224,8 +1240,8 @@ export function headlessChannelsSchemasRoutes(
         }
 
         const previousKv = (locked.kvLabels ?? {}) as Record<string, string>;
-        if (labelPatch !== undefined) {
-          updates.kvLabels = { ...previousKv, ...labelPatch };
+        if (labelPatch !== undefined || hold) {
+          updates.kvLabels = assignmentLabels({ ...previousKv, ...labelPatch }, hold);
         }
 
         const [saved] = await tx
@@ -1264,6 +1280,9 @@ export function headlessChannelsSchemasRoutes(
           },
           publications,
         );
+        if (hold) await logPrimaryAgentHandover(tx as unknown as Db, { companyId: locked.companyId, issueId: locked.id,
+          identifier: saved!.identifier, assigneeAgentId: saved!.assigneeAgentId!, handover: hold,
+          runId: req.actor.runId }, publications);
 
         let lastCursor: string | undefined;
         const identifier = saved!.identifier ?? saved!.id;
@@ -1335,6 +1354,7 @@ export function headlessChannelsSchemasRoutes(
       for (const evt of committedEvents) {
         publishCommittedBoardEvent(evt);
       }
+      if (startedHandover) await wakeStartedHandovers(db, heartbeat, actor, [updatedView.id]);
       if (nextStatus === "done") {
         await dispatchManagedChannelPoolsForCompletedIssueBestEffort(
           db,

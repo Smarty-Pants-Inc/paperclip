@@ -988,6 +988,10 @@ export interface Issue {
   createdByUserId: string | null;
   createdByProfile?: string | null;
   responsibleUserId: string | null;
+  /** The last hand-over of this task to another person's main agent: which agent gave it, for whom, and when. */
+  handedOverByAgentId?: string | null;
+  handedOverByUserId?: string | null;
+  handedOverAt?: Date | string | null;
   kvLabels?: Record<string, string>;
   schemaBlocks?: SchemaBlock[];
   resultSchemaRef?: string | null;

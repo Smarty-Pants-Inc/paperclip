@@ -1,3 +1,4 @@
+import { handoverRecord, type PrimaryAgentHandover, PRIMARY_AGENT_HANDOVER_WAIT_LABEL, PRIMARY_AGENT_HANDOVER_WAIT_VALUE } from "../lib/primary-agent-handover.js";
 import { dashboardConversationCondition, dashboardConversationReadable } from "./responsibility-privacy.js";
 import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import {
@@ -6,6 +7,7 @@ import {
   readCachedPermissionGrant,
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { forbidden } from "../errors.js";
 import type { Db } from "@paperclipai/db";
 import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
@@ -1227,12 +1229,23 @@ export async function agentPeerAccess(db: Db | DbTransaction, actor: Authorizati
   operation: "contact" | "session_read" | "manage") {
   if (actor.type !== "agent" || !actor.agentId || actor.companyId !== companyId) return false;
   if (operation === "contact") return (await primaryAgentOwners(db, companyId, actor.agentId)).length > 0;
+  // Fork: an owner's agent working for somebody who is no owner has none of the owner's rights over peers.
+  const person = actor.onBehalfOfUserId?.trim();
   const [row] = await db.select({ ownerPrimary }).from(agents)
-    .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)));
+    .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId),
+      person ? personHasOwnerAccess(companyId, person) : undefined));
   return row?.ownerPrimary === true;
 }
 
 const readActorKey = (agentId: string) => `read-actor:${agentId}`;
+
+/** The person is an active owner of the company, or an active member who is an instance admin (as ownerPrimaryRows counts them). */
+function personHasOwnerAccess(companyId: string, userId: string) {
+  return sql<boolean>`exists (select 1 from ${companyMemberships} pm where pm.company_id = ${companyId}
+    and pm.principal_type = 'user' and pm.principal_id = ${userId} and pm.status = 'active'
+    and (pm.membership_role = 'owner' or exists (
+      select 1 from ${instanceUserRoles} pr where pr.user_id = pm.principal_id and pr.role = 'instance_admin')))`;
+}
 
 function ownerPrimaryCandidate(actor: AuthorizationActor, companyId: string) {
   return actor.type === "agent" && actor.agentId && actor.companyId === companyId && !actor.authorizingUserId
@@ -1242,15 +1255,19 @@ function ownerPrimaryCandidate(actor: AuthorizationActor, companyId: string) {
 async function readOwnerPrimaryGeneration(db: AuthorizationDb, actor: AuthorizationActor, companyId: string) {
   const agentId = ownerPrimaryCandidate(actor, companyId);
   if (!agentId) return null;
-  return readOncePerRequest(`owner-primary:${companyId}:${agentId}`, async () => {
+  // Fork: a run belongs to the person who asked for it. An owner's agent reads private work by itself only while that
+  // person is an active owner too, else a member could read through it. The person is part of the shared read's key.
+  const person = actor.onBehalfOfUserId?.trim() || null;
+  return readOncePerRequest(`owner-primary:${companyId}:${agentId}:${person ?? ""}`, async () => {
     const [row] = await db.select({ ownerPrimaryGeneration }).from(agents)
-      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId),
+        person ? personHasOwnerAccess(companyId, person) : undefined));
     return row?.ownerPrimaryGeneration ?? null;
   });
 }
 
-/** Company-scoped authority of an owner's actual primary agent. Never infer it from a run's
- * responsible person, and never extend it to a narrower tool scope or external authorizer. */
+/** Company-scoped authority of an owner's actual primary agent. A run's responsible person never grants it; one who is
+ * not an active owner takes it away for that run. Never extend it to a narrower tool scope or external authorizer. */
 export async function ownerPrimaryAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string) {
   return (await readOwnerPrimaryGeneration(db, actor, companyId)) !== null;
 }
@@ -1274,6 +1291,18 @@ export function primaryAgentRuleAlwaysAllows(actor: AuthorizationActor): boolean
 function primaryAgentOwnerPossessive(owners: Array<{ name: string | null }>) {
   const name = owners.length === 1 ? owners[0]!.name?.trim() : null;
   return name && !name.includes("@") ? `${name}'s` : "another person's";
+}
+
+/** What the refused actor can do instead. Whether a hand-over starts, waits or is refused stays the owner's choice. */
+function primaryAgentRefusalAdvice(input: { actor: AuthorizationActor; action: AuthorizationAction;
+  recurringAssignment?: true; existingRoutineTarget?: true }) {
+  if (input.action !== "tasks:assign") return "Ask its owner to do it.";
+  if (input.recurringAssignment || input.existingRoutineTarget) {
+    return "Recurring work is its owner's to set up: ask them, or have an agent that works for you give it a one-time task.";
+  }
+  return input.actor.type === "board"
+    ? "Instead, ask an agent that works for you to give it the task, or ask its owner."
+    : "Ask its owner to assign the task.";
 }
 
 const PRIMARY_AGENT_CONTROL_ACTIONS = new Set<AuthorizationAction>([
@@ -1875,8 +1904,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     existingRoutineTarget?: true;
   }): Promise<AuthorizationDecision | null> {
     if (input.actor.type === "none") return null;
-    if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
     const person = primaryAgentRulePerson(input.actor);
+    // Fork: a main agent works on its own tasks in any run, but in a run that belongs to somebody else it does not change
+    // itself or take on recurring work: that would be that person changing it.
+    const selfWork = input.action === "issue:mutate" || input.action === "issue:comment" || input.action === "agent:wake"
+      || (input.action === "tasks:assign" && !input.recurringAssignment && !input.existingRoutineTarget);
+    if (input.actor.type === "agent" && input.actor.agentId === input.agentId && (selfWork || !person)) return null;
     if (input.actor.type === "agent" && !person) return null;
     if (await exemptFromPrimaryAgentRule(input.actor)) return null;
     const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
@@ -1896,8 +1929,16 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return deny({
       action: input.action,
       reason: "deny_primary_agent_owner",
-      explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it.`,
+      explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it. ${primaryAgentRefusalAdvice(input)}`,
     });
+  }
+
+  /** The same rule as personHasOwnerAccess, from the memberships this decision has already read. */
+  async function personKeepsOwnerRight(actor: AuthorizationActor, companyId: string) {
+    const person = actor.onBehalfOfUserId?.trim();
+    if (!person) return true;
+    const membership = await getActiveMembership(companyId, "user", person);
+    return Boolean(membership && (membership.membershipRole === "owner" || await isInstanceAdmin(person)));
   }
 
   /** Fork: the single owner rule for a primary agent's hand-over acceptance and backlog exit. */
@@ -1912,21 +1953,62 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return { exempt, person, owners: await primaryAgentOwners(db, input.companyId, input.agentId) };
   }
 
-  /**
-   * Fork: a one-time task handed by an agent to another person's main agent waits in backlog for that person's
-   * acceptance instead of waking the agent. The owner and their own agents never wait.
-   */
-  async function primaryAgentAssignmentNeedsAcceptance(input: {
+  // Fork: all one-time writers use the same transition. Only a run acting for
+  // a person can hand work across owners. Own-grant agents require no owner read.
+  async function parkPrimaryAgentHandover(input: {
     actor: AuthorizationActor;
     companyId: string;
     agentId: string | null | undefined;
-  }): Promise<boolean> {
-    if (input.actor.type !== "agent" || !input.actor.agentId || !input.agentId) return false;
-    if (input.actor.companyId !== input.companyId || input.actor.agentId === input.agentId) return false;
-    const { exempt, person, owners } = await primaryAgentHandoverOwnerRule(input);
-    if (exempt) return false;
-    if (!person || !(await getActiveMembership(input.companyId, "user", person))) return false;
-    return owners.length > 0 && !owners.some((owner) => owner.userId === person);
+    /** The task as it is now, for an existing one. A new task answers to nobody yet. */
+    task?: { id: string; projectId: string | null; parentId: string | null; responsibleUserId: string | null;
+      assigneeAgentId: string | null; assigneeUserId: string | null; status: string } | null;
+    /** The task stays closed: nothing starts or waits now, but whoever reopens it must not start a run as the person before. */
+    staysClosed?: boolean;
+  }): Promise<PrimaryAgentHandover | null> {
+    const { actor, companyId, agentId, task } = input;
+    if (actor.type !== "agent" || !actor.agentId || !agentId || actor.companyId !== companyId
+      || actor.agentId === agentId || !actor.onBehalfOfUserId?.trim()) return null;
+    const { person, owners } = await primaryAgentHandoverOwnerRule(input);
+    if (!person || !owners.length || owners.some(owner => owner.userId === person)) return null;
+    if (!await getActiveMembership(companyId, "user", person)) return null;
+    // Read under a share lock when the caller holds a transaction: a change of the choice comes wholly before or after.
+    const choices = await db.select({ choice: userCompanyPreferences.primaryAgentHandover }).from(userCompanyPreferences)
+      .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
+        inArray(userCompanyPreferences.userId, owners.map(owner => owner.userId))))
+      .orderBy(userCompanyPreferences.userId).for("share");
+    // Several people can hold one agent: the most careful choice holds.
+    const choice = choices.some(row => row.choice === "no") ? "no" : choices.some(row => row.choice === "wait") ? "wait" : "start";
+    if (choice === "no") {
+      const denial = deny({ action: "tasks:assign", reason: "deny_primary_agent_owner",
+        explanation: `This is ${primaryAgentOwnerPossessive(owners)} main agent, and its owner does not take work for it from other people's agents. Ask its owner, or give the task to another agent.` });
+      throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
+    }
+    if (choice === "wait" && !input.staysClosed) return {
+      status: "backlog",
+      kvLabels: { [PRIMARY_AGENT_HANDOVER_WAIT_LABEL]: PRIMARY_AGENT_HANDOVER_WAIT_VALUE },
+      issueFields: handoverRecord(actor.agentId, person),
+    };
+    if (task?.responsibleUserId && task.responsibleUserId !== person) await assertPersonMayGiveAway(person, companyId, agentId, task);
+    // The task answers to the person who asked from this write on, so every run on it is theirs.
+    return { issueFields: { responsibleUserId: person, ...handoverRecord(actor.agentId, person),
+      ...(task ? { continuationIdentityContextId: null, originIdentityContextId: null } : {}) } };
+  }
+
+  /** The task answers to somebody else: the asking person must be able to reassign it themself, in person. */
+  async function assertPersonMayGiveAway(person: string, companyId: string, agentId: string, task: {
+    id: string; projectId: string | null; parentId: string | null; assigneeAgentId: string | null; assigneeUserId: string | null; status: string;
+  }) {
+    const actor: AuthorizationActor = { type: "board", userId: person, source: "session" };
+    const change = await decide({ actor, action: "issue:mutate", resource: { type: "issue", companyId, issueId: task.id,
+      projectId: task.projectId, parentIssueId: task.parentId, assigneeAgentId: task.assigneeAgentId,
+      assigneeUserId: task.assigneeUserId, status: task.status } });
+    // Their right to assign the task itself. Whose main agent it goes to was decided above, by that agent's owner.
+    const assign = change.allowed ? await decide({ actor, action: "tasks:assign", resource: { type: "issue", companyId,
+      issueId: task.id, projectId: task.projectId, parentIssueId: task.parentId, assigneeUserId: person } }) : change;
+    if (!assign.allowed) {
+      throw forbidden("This task answers to somebody else, and the person you act for could not reassign it themself.",
+        authorizationDeniedDetails(assign));
+    }
   }
 
   /**
@@ -4211,7 +4293,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
     }
     // The privacy layer is last: keep all earlier authorization and interaction decisions.
-    if (intersectedDecision.allowed && readActor?.ownerPrimary === true) return intersectedDecision;
+    // Fork: in a run that belongs to somebody else, the owner's right to private work counts only if they are an owner too.
+    if (intersectedDecision.allowed && readActor?.ownerPrimary === true
+      && await personKeepsOwnerRight(input.actor, input.resource.companyId)) return intersectedDecision;
     if (
       input.action === "project:read"
       && input.resource.type === "project"
@@ -4383,7 +4467,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,
     decidePrimaryAgentControl,
-    primaryAgentAssignmentNeedsAcceptance,
+    parkPrimaryAgentHandover,
     // Fork: backlog exit for a waiting hand-over reuses the same owner rule.
     primaryAgentHandoverNeedsOwner,
     decidePrimaryAgentChoice,

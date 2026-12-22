@@ -1463,7 +1463,7 @@ describe("openapi routes", () => {
       expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
       expect(operation.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
       expect(operation.responses["200"].content["application/json"].schema.required).toEqual([
-        "companyId", "userId", "primaryAgentId", "initialized", "listed",
+        "companyId", "userId", "primaryAgentId", "initialized", "listed", "handover",
       ]);
     }
     expect(path.put.requestBody.content["application/json"].schema).toMatchObject({

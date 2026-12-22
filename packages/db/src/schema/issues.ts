@@ -64,6 +64,10 @@ export const issues = pgTable(
     createdByUserId: text("created_by_user_id"),
     createdByProfile: text("created_by_profile"),
     responsibleUserId: text("responsible_user_id"),
+    /** Server-owned: the last hand-over of this task to another person's primary agent. Which agent gave it, for whom, when. */
+    handedOverByAgentId: uuid("handed_over_by_agent_id"),
+    handedOverByUserId: text("handed_over_by_user_id"),
+    handedOverAt: timestamp("handed_over_at", { withTimezone: true }),
     kvLabels: jsonb("kv_labels").$type<Record<string, string>>().notNull().default({}),
     schemaBlocks: jsonb("schema_blocks").$type<SchemaBlock[]>().notNull().default([]),
     resultSchemaRef: text("result_schema_ref"),
