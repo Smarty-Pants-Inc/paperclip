@@ -119,7 +119,8 @@ export async function continueNativeInterruption(tx: Db, input: {
       (fresh.kind === "person_owned" || fresh.kind === "dependency_wait" || fresh.kind === "not_applicable")) {
     const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
       ...(systemSignInWait(action) ? { nextAction: SIGN_IN_HANDOFF } : {}) })
-      .where(and(eq(issueRecoveryActions.id, action.id), systemHeldNativeTerminalHoldCondition())).returning();
+      .where(and(eq(issueRecoveryActions.companyId, action.companyId), eq(issueRecoveryActions.id, action.id),
+        systemHeldNativeTerminalHoldCondition())).returning();
     if (assigned) {
       await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });
       await logRecoveryAssignment(tx, assigned, action, "recovery_refused");

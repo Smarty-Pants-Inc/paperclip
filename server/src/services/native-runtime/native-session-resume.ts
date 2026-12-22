@@ -578,8 +578,11 @@ async function isUnstartedInheritedFollowUp(
   // A recorded continuation revokes the failed writer, not the predecessor's conversation.
   // Only skip it to the exact inherited checkpoint (source fields and cursor checked above).
   if (run.status === "failed" && identity.runId === run.id && identity.companyId === input.companyId
-    && identity.agentId === input.agentId && identity.issueId === input.issueId && checkpoint.cursor == null
-    && await preTurnFailure(db, { ...input, runId: run.id })) return true;
+    && identity.agentId === input.agentId && identity.issueId === input.issueId && checkpoint.cursor == null) {
+    // Fork: a pre-turn failure can still belong to a live or retrying coordinator.
+    const failed = await preTurnFailure(db, { ...input, runId: run.id });
+    if (failed) return failed.lease === null && (failed.phase === null || failed.phase === "terminal_failure");
+  }
   if (run.supersededByFreshContinuation) return false;
   // Upstream: a failed run that never opened its session left no provider work. Upstream takes this shortcut only for
   // a run with no process identity, its own session identity, no cursor and no controller recovery; any of those may

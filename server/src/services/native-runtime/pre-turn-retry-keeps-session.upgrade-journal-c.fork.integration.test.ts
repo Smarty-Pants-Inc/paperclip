@@ -50,7 +50,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     ["replaced", "HTTP owner"], ["replaced", "HTTP owner after Done"], ["replaced", "HTTP reassigned"],
     ["replaced", "HTTP owner in progress"], ["replaced", "HTTP reassigned in progress"],
     ["replaced", "HTTP discard latest"], ["replaced", "HTTP discard both"], ["replaced", "HTTP non-member"],
-    ["replaced", "HTTP suspended before resume"],
+    ["replaced", "HTTP suspended before resume"], ["replaced", "HTTP done before resume"],
   ] as ReadonlyArray<readonly [string, string]>)("upgrade with a saved comment from the previous writer: %s via %s", async (mode, carrier) => {
     const resolvedWait = carrier.endsWith("wait");
     const http = carrier.startsWith("HTTP");
@@ -147,7 +147,8 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
           return;
         }
         const suspended = carrier === "HTTP suspended before resume";
-        if (carrier.startsWith("HTTP discard") || suspended) {
+        const done = carrier === "HTTP done before resume";
+        if (carrier.startsWith("HTTP discard") || suspended || done) {
           const lifecycle = createAgentLifecycle(db);
           const manager = createPluginWorkerManager();
           const work = configureAgentLifecycle(db, createLifecycleDriver(db, manager));
@@ -167,7 +168,8 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
                 sql`${agentWakeupRequests.payload}->>'commentId' = ${commentId}`));
               expect(wake).toMatchObject({ status: "cancelled", runId: null });
             };
-            if (suspended) {
+            if (done) await moveStatus(t.owner, "done");
+            else if (suspended) {
               await db.update(companyMemberships).set({ status: "suspended" }).where(and(eq(companyMemberships.companyId, companyId),
                 eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, t.owner)));
             } else {
@@ -180,7 +182,10 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
             await heartbeat.resumeDeferredExecutionReceipts({ companyId });
             const runs = await t.drain();
             const [originalWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting.id));
-            if (carrier === "HTTP discard both" || suspended) {
+            if (done) {
+              expect(runs).toHaveLength(2);
+              expect(await t.opens()).toEqual(["thread/start:-"]);
+            } else if (carrier === "HTTP discard both" || suspended) {
               expect(runs).toHaveLength(2);
               expect(originalWake).toMatchObject({ status: "deferred_issue_execution", runId: null });
               expect(await t.opens()).toEqual(["thread/start:-"]);

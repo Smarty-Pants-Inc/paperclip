@@ -45,7 +45,8 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     ["reset", "newer send"], ["replaced", "newer send"], ["replaced", "callback lost"],
     ["replaced", "callback lost on wait"], ["replaced", "other actor"], ["replaced", "callback lost on legacy wait"],
     ["replaced", "callback lost then withdrawn"], ["replaced", "callback lost then discarded"], ["replaced", "reset command"],
-    ["replaced", "task Retry"],
+    ["replaced", "task Retry"], ["replaced", "callback lost then Stop"],
+    ["replaced", "callback lost then Stop before cleanup"],
   ] as ReadonlyArray<readonly [string, string]>)("upgrade with a saved comment from the previous writer: %s via %s", async (mode, carrier) => {
     const resolvedWait = carrier.endsWith("wait");
     const http = carrier.startsWith("HTTP");
@@ -246,6 +247,15 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
             eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${comment.id}`)));
           expect(signal).toMatchObject({ status: "deferred_issue_execution", runId: null });
           expect(await t.runs()).toHaveLength(2);
+          if (carrier.includes("then Stop")) {
+            const pressedAt = new Date().toISOString();
+            await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+              ${JSON.stringify({ personStop: { requestedAt: pressedAt, userId: t.owner } })}::jsonb` }).where(eq(heartbeatRuns.id, failed!.id));
+            if (carrier.endsWith("Stop")) {
+              const { returnQueuedStopInput } = await import("../person-stop-before-turn.js");
+              await db.transaction(tx => returnQueuedStopInput(tx, { id: failed!.id, companyId, agentId, issueId }, { userId: t.owner, pressedAt }));
+            }
+          }
           if (carrier === "callback lost then withdrawn") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
           if (carrier === "callback lost then discarded") await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
             .where(eq(agentWakeupRequests.id, signal!.id));

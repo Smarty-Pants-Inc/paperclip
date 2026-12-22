@@ -10406,6 +10406,11 @@ async function restoreUnconnectedPiAttach(input: {
     if (!run || run.status !== "running" || run.nativeSessionId !== identity.normalizedSessionId
       || run.resultJson?.firstTurnDispatchCommitted || hasPendingNativeRunStop(run)
       || NATIVE_RUN_STOP_RESULT_KEYS.some(key => run.resultJson?.[key] != null)) return false;
+    // Fork: the run lock can outlast the lease even while its owner row is locked.
+    const [live] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
+      gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`)));
+    if (!live) return false;
     const saved = await loadNativeRunnerCheckpoint(tx, execution.binding);
     if (!saved || saved.records.size !== local.records.size ||
       [...local.records].some(([key, bytes]) => saved.records.get(key) !== bytes)) return false;

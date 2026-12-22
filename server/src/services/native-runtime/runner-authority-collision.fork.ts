@@ -88,6 +88,8 @@ async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecov
       !lease?.providerLeaseId || !lease.provider) return null;
   const all = await db.select().from(environmentLeases).where(and(eq(environmentLeases.provider, lease.provider),
     eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
+  // Keep foreign leases visible: a box shared across companies proves no handoff.
+  if (all.some(l => l.companyId !== companyId)) return null;
   const previous = retiredReusableLeasePredecessors(lease, all.filter(l => l.id !== lease.id))?.[0];
   if (previous?.heartbeatRunId !== id || previous.issueId !== issueId) return null;
   const binding = { companyId, agentId, issueId, runId: id };

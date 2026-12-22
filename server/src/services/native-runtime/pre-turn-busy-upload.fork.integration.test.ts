@@ -58,7 +58,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   }
 
   /** The server's own periodic work, with every wait it recorded already over. */
-  async function pass() {
+  async function pass(due?: Map<string, number>) {
     const last = (await t.runs()).at(-1)!;
     // A pass can observe a save still running and set the next check relative
     // to its supplied clock. Advance to that deadline, not the previous pass.
@@ -74,6 +74,16 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       .where(sql`${nativeRunFinalizations.runId} = ${last.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.drainActiveRunExecutions();
+    if (due) {
+      // Read what another server would pick up before advancing to that deadline.
+      await settleUnrecoverableExecutions(t.db, new Date());
+      for (const { evidence } of await t.holds()) {
+        const check = evidence.freshContinuationCheck as { nextCheckAt?: number } | undefined;
+        if (check?.nextCheckAt && typeof evidence.runId === "string") {
+          due.set(evidence.runId, Math.min(due.get(evidence.runId) ?? Infinity, check.nextCheckAt));
+        }
+      }
+    }
     await settleUnrecoverableExecutions(t.db, later);
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     await t.heartbeat.promoteDueScheduledRetries(later);
@@ -130,10 +140,14 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(last).toMatchObject({ status: "failed", nativeSessionId: first.nativeSessionId, sessionIdAfter: null });
     expect(last.error).toContain("Boat signed upload failed: the transfer was refused");
     expect(await t.heard(WORDS), "no turn began").toBe(0);
-    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass();
+    const due = new Map<string, number>();
+    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass(hint === undefined ? due : undefined);
     expect.soft(refusals).toBeGreaterThanOrEqual(2);
     const [, failed, again] = await t.runs();
     for (const source of [failed!, again!]) {
+      // File recovery can still own this hold. Even its first check must not race the second refusal.
+      if (hint === undefined) expect.soft(due.get(source.id)! - source.finishedAt!.getTime(), "earliest stored check")
+        .toBeGreaterThanOrEqual(source.id === failed!.id ? 30_000 : 60_000);
       const [record] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.id));
       expect.soft(record?.failureDetail?.transferRetryAfterMs, source.errorCode ?? "upload").toBe(hint ?? 0);
     }

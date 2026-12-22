@@ -446,7 +446,7 @@ export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues
     if (path === "retry" || !isHandedBackSession(decision.evidence) || !owner ||
         (!task.conversationAgentId && !replies.length)) return "wait";
     const { currentConversationCommentCondition } = await import("./agent-conversations.js");
-    const [sent] = await tx.select({ id: issueComments.id }).from(agentWakeupRequests)
+    const [sent] = await tx.select({ at: issueComments.createdAt }).from(agentWakeupRequests)
       .innerJoin(issueComments, and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
         sql`${issueComments.id}::text = ${agentWakeupRequests.payload}->>'commentId'`))
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
@@ -464,8 +464,10 @@ export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues
         eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, owner), isNull(issueComments.authorAgentId),
         isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId), isNull(issueComments.conversationSessionGeneration),
         gt(issueComments.createdAt, decision.updatedAt), sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition()))
-      .limit(1).for("share");
-    if (!sent) return "wait";
+      .orderBy(desc(issueComments.createdAt)).limit(1).for("share");
+    // Fork: the owner's reply, not the handed-back receipt, sets the Stop boundary.
+    const { savedReplyStillWanted } = await import("./saved-receipt-authority.js");
+    if (!sent || !await savedReplyStillWanted(tx, task, agentId, decision.sourceRunId, sent.at)) return "wait";
     // Fork: assignment alone does not prove the person can still comment
     // when a pause lifts. Reuse the board's current authorization decision.
     if (!task.conversationAgentId) {

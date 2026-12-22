@@ -25,7 +25,7 @@ import { aiConnectionService } from "../ai-connections.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { createDecisionWakeOriginAgent } from "../decision-wakeup.js";
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS } from "../execution-recovery-attempt.js";
-import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { ensureFreshContinuation, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { heartbeatService } from "../heartbeat.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -384,6 +384,17 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       expect(wait.kind).toBe("backoff");
       if (wait.kind !== "backoff") throw new Error("the upload was retried immediately");
       expect(wait.retryAt.getTime() - ended.getTime()).toBeGreaterThanOrEqual(30_000 * 2 ** (n - 1));
+      if (losses === 4) {
+        // The local fixture settles the coordinator above. Project that end onto
+        // the run too, so the disposition worker writes its real retry date.
+        await db.update(heartbeatRuns).set({ nativePhase: "terminal_failure" })
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+        await settleUnrecoverableExecutions(db, ended);
+        const [held] = await db.select({ next: sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}'` })
+          .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+            sql`${issueRecoveryActions.evidence}->>'runId' = ${runId} and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'`));
+        expect.soft(Number(held?.next), `recorded upload retry ${n}`).toBe(wait.retryAt.getTime());
+      }
       expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "recovery_refused", now: wait.retryAt }))
         .toMatchObject({ kind: "continued", delivery: "recorded" });
       await deliverReconciledExecutions(db, heartbeat.wakeup);

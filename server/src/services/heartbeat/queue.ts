@@ -7469,6 +7469,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (opts.taskRetryRequestId) {
                   await tx.update(agentWakeupRequests).set({ status: "failed", error: "saved_session_unverified",
                     finishedAt: new Date(), updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, opts.taskRetryRequestId),
+                    eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
                     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
                 } else if (wakeCommentId && !executionWaitRequestId) {
                   await deferBlockedExecution(continuationHold());

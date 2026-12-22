@@ -1039,7 +1039,8 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
         return handOffProviderCrash(tx as unknown as Db, action, "recovery_time_bound", now);
       }
       await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
-        ...(systemSignInWait(action) ? { nextAction: SIGN_IN_HANDOFF } : {}) }).where(eq(issueRecoveryActions.id, id));
+        ...(systemSignInWait(action) ? { nextAction: SIGN_IN_HANDOFF } : {}) })
+        .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, id)));
       await notifyIssueGraphRecovery(tx, { companyId, issueId: sourceIssueId });
       await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_time_bound");
     });
