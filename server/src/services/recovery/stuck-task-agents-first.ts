@@ -27,6 +27,9 @@
  * replaced, so that none gets old enough, is the waiting task handed over; its
  * card then names the blocker of that moment.
  *
+ * While Paperclip has its own next repeat of a task planned, no person is asked
+ * before STUCK_TASK_LIMIT_MS: that card would come and go with each repeat.
+ *
  * State lives in the watchdog row: `waiting` (stuck, nobody asked yet),
  * `active` (an agent is asked), `person` (the card is due), `disabled`
  * (cleared). Each step is also an activity row on the task, so an agent sees
@@ -36,7 +39,7 @@
  * declared are a person's move already. They never enter here.
  */
 import { and, desc, eq, gte, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, approvals, companies, heartbeatRuns, issueApprovals, issueRecoveryActions, issueRecoveryFullPasses, issueRelations, issueThreadInteractions,
+import { activityLog, agents, agentWakeupRequests, approvals, companies, heartbeatRuns, issueApprovals, issueRecoveryActions, issueRecoveryDeferrals, issueRecoveryFullPasses, issueRelations, issueThreadInteractions,
   issueWatchdogs, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { redactNativeResultText } from "../../redaction.js";
@@ -386,7 +389,9 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(reader?: Db): Prom
       const [last] = await tx.select({ action: activityLog.action }).from(activityLog)
         .where(stuckRows(companyId, issueId, [STUCK_TASK_STARTED, STUCK_TASK_MOVING, STUCK_TASK_AGAIN]))
         .orderBy(desc(activityLog.createdAt)).limit(1);
-      if (last?.action === STUCK_TASK_MOVING) await record(STUCK_TASK_AGAIN, { state, ...(waitsOn ? { waitsOn } : {}) });
+      // It stopped again since the last pass. Paperclip may only now be planning its next repeat, so no person is asked yet.
+      const stoppedAgain = last?.action === STUCK_TASK_MOVING;
+      if (stoppedAgain) await record(STUCK_TASK_AGAIN, { state, ...(waitsOn ? { waitsOn } : {}) });
       const since = (await startedAt(tx, companyId, issueId) ?? row.createdAt).getTime();
       const age = at.getTime() - since;
       if (waitsOn) {
@@ -397,7 +402,7 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(reader?: Db): Prom
           await tx.update(issueWatchdogs).set({ status: "waiting", updatedAt: at }).where(eq(issueWatchdogs.id, row.id));
         }
         const limit = askAgents ? STUCK_TASK_LIMIT_MS : STUCK_TASK_PERSON_MS;
-        if (age < limit) return;
+        if (age < limit || age < STUCK_TASK_LIMIT_MS && (stoppedAgain || await repeatPlanned(tx, companyId, waitsOn, at))) return;
         const [end] = await tx.select({ createdAt: issueWatchdogs.createdAt }).from(issueWatchdogs).where(and(
           eq(issueWatchdogs.companyId, companyId), eq(issueWatchdogs.issueId, waitsOn), ownRow, ne(issueWatchdogs.status, "disabled")));
         // This blocker is old enough itself: its own step in this pass has handed it over, or a person has its review.
@@ -439,13 +444,22 @@ export function stuckTaskAgentsFirst(db: Db, deps: { settings(reader?: Db): Prom
           await record(STUCK_TASK_AGENT_ASKED, { step: asked.length + 1, of: chain.length, stuckMs: age }, next);
           return;
         }
-        if (age < STUCK_TASK_PERSON_MS) return;
+        if (age < STUCK_TASK_PERSON_MS || stoppedAgain || await repeatPlanned(tx, companyId, issueId, at)) return;
       }
       await tx.update(issueWatchdogs).set({ status: "person", updatedAt: at }).where(eq(issueWatchdogs.id, row.id));
       await record(STUCK_TASK_PERSON_ASKED, { reason: withPerson ? "review_with_person" : age >= STUCK_TASK_LIMIT_MS ? "time_limit" : asked.length ? "agents_could_not_move_it"
         : askAgents ? "no_agent" : "agents_not_asked",
         agentsAsked: asked.length, stuckMs: age });
     });
+  }
+
+  /** Whether Paperclip's own sweep has saved when it looks after this task again (assigned-work-sweep.ts). A repeat that
+   * is due right now may take a moment to start. */
+  async function repeatPlanned(tx: Db, companyId: string, issueId: string, at: Date) {
+    const [row] = await tx.select({ dueAt: issueRecoveryDeferrals.dueAt }).from(issueRecoveryDeferrals).where(and(
+      eq(issueRecoveryDeferrals.companyId, companyId), eq(issueRecoveryDeferrals.queue, DELIVERY_QUEUES.assignedWorkInvariant),
+      eq(issueRecoveryDeferrals.issueId, issueId), gte(issueRecoveryDeferrals.dueAt, new Date(at.getTime() - 2 * PASS_INTERVAL_MS)))).limit(1);
+    return Boolean(row);
   }
 
   async function startedAt(tx: Db, companyId: string, issueId: string) {

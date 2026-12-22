@@ -3,7 +3,7 @@ import { and, asc, eq, like, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { activityLog, agents, companyMemberships, completionContracts, heartbeatRuns, issueRecoveryActions, issueRelations, issueThreadInteractions,
+import { activityLog, agents, companyMemberships, completionContracts, heartbeatRuns, issueRecoveryActions, issueRecoveryDeferrals, issueRelations, issueThreadInteractions,
   issueWatchdogs, issues, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { STUCK_TASK_CARD_REASON } from "@paperclipai/shared";
@@ -57,13 +57,14 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
         await h.db.execute(sql`update issue_watchdogs set created_at = created_at - ${age}, updated_at = updated_at - ${age} where company_id = ${companyId}`);
         await h.db.execute(sql`update issues set updated_at = updated_at - ${age}, completed_at = completed_at - ${age} where company_id = ${companyId}`);
         await h.db.execute(sql`update heartbeat_runs set started_at = started_at - ${age}, finished_at = finished_at - ${age} where company_id = ${companyId}`);
+        await h.db.execute(sql`update issue_recovery_deferrals set due_at = due_at - ${age} where company_id = ${companyId}`);
         await h.db.execute(sql`update issue_recovery_full_passes set started_at = started_at - ${age} where company_id = ${companyId}`);
         at = Date.now();
         await rule.reconcile({ companyId });
         await watchdogs.reconcileTaskWatchdogs({ companyId });
       },
-      async cards() {
-        const { body } = await request(app).get(`/api/companies/${companyId}/attention?view=mine&all=true`).expect(200);
+      async cards(view = "mine") {
+        const { body } = await request(app).get(`/api/companies/${companyId}/attention?view=${view}&all=true`).expect(200);
         return (body.items as Array<{ sourceKind: string; subject: { id: string }; whyNow: string; activityAt: string; detail?: { blockingIssue?: { identifier: string } | null } }>);
       },
       async steps(issueId: string) {
@@ -539,6 +540,64 @@ describeAttentionEmbeddedPostgres("a stuck task goes to agents before a person",
       askAgents: false }) }).runDue();
     expect(await s.cards()).toEqual([]);
   }, 60_000);
+
+  // The times are those of a real task whose sandbox was refused again and again. Each refusal makes a new board hold.
+  // Paperclip repeats the task by itself and has saved when.
+  it.each([
+    { name: "gets its sandbox in the end", stops: [0, 3.6, 7.2, 11.2, 22.9, 34.3], repeats: [1.5, 5.1, 9.1, 17.1, 32.1, 47.1], end: 60, card: null },
+    { name: "is not repeated any more", stops: [0, 3.6, 7.2, 11.2], repeats: [1.5, 5.1, 9.1], end: 40, card: 30 },
+    { name: "is refused for hours", stops: [0, ...Array.from({ length: 9 }, (_, i) => 15 * i + 17)], repeats: Array.from({ length: 9 }, (_, i) => 15 * i + 15), end: 122, card: 120 },
+  ])("counts a refused sandbox from the first stop, and leaves it to Paperclip while it repeats: a task that $name", async ({ stops, repeats, end, card }) => {
+    const s = await setup(true, false);
+    const id = await stuckTask(s.companyId, s.workerId, { identifier: "BOX-1", status: "in_progress" });
+    let run = "", hold = "";
+    const start = async () => {
+      run = (await h.db.insert(heartbeatRuns).values({ companyId: s.companyId, agentId: s.workerId, issueId: id, scopeKind: "issue",
+        status: "running", contextSnapshot: { issueId: id }, startedAt: new Date() }).returning())[0]!.id;
+    };
+    const refuse = async (at: number) => {
+      await h.db.update(heartbeatRuns).set({ status: "failed", errorCode: "setup_failed", finishedAt: new Date(),
+        resultJson: { stopReason: "adapter_failed", failureCause: "lease_acquire_failed", executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } })
+        .where(eq(heartbeatRuns.id, run));
+      hold = (await h.db.insert(issueRecoveryActions).values({ companyId: s.companyId, sourceIssueId: id, kind: "stranded_assigned_issue", status: "active",
+        ownerType: "board", cause: "stranded_assigned_issue", fingerprint: `refused-${at}`, returnOwnerAgentId: s.workerId, evidence: { latestRunId: run },
+        nextAction: "Press Retry to start it again from the saved work." }).returning())[0]!.id;
+      await issueService(h.db).update(id, { status: "blocked" });
+      const next = repeats.find(time => time > at);
+      if (next) await h.db.insert(issueRecoveryDeferrals).values({ companyId: s.companyId, issueId: id, queue: "assigned-work-invariant",
+        dueAt: new Date(Date.now() + (next - at) * MINUTE) });
+    };
+    const repeat = async () => {
+      await h.db.delete(issueRecoveryDeferrals).where(eq(issueRecoveryDeferrals.issueId, id));
+      await h.db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date() }).where(eq(issueRecoveryActions.id, hold));
+      await issueService(h.db).update(id, { status: "in_progress" });
+      await start();
+    };
+    await start();
+    await s.pass(0);
+    // One pass a minute as on a server, coarser for the long case, and one soon after each stop.
+    const passes = [...Array.from({ length: end }, (_, i) => i + 0.5).filter(at => end < 100 || at > 112 || at % 5 === 0.5), ...stops.map(at => at + 0.01)];
+    const events = [...stops.map(at => ({ at, act: () => refuse(at) })), ...repeats.map(at => ({ at, act: repeat })),
+      ...passes.map(at => ({ at, act: undefined }))].sort((a, b) => a.at - b.at);
+    const seen: Array<[number, number]> = [];
+    let clock = 0;
+    for (const { at, act } of events) {
+      await s.later(at - clock);
+      clock = at;
+      await act?.();
+      seen.push([at, (await s.cards()).length]);
+    }
+    const first = seen.find(([, cards]) => cards)?.[0] ?? null;
+    if (card === null) expect(first).toBeNull();
+    else {
+      expect(first).toBeGreaterThanOrEqual(card);
+      // In the long case the task is just being repeated at 120 minutes, and stops again at 122.
+      expect(first).toBeLessThanOrEqual(card + 2);
+      expect((await s.cards()).map(item => item.sourceKind)).toEqual(["recovery_action"]);
+    }
+    if (card === 30) expect(seen.filter(([at, cards]) => at >= first! && cards !== 1)).toEqual([]);
+    expect((await s.steps(id)).filter(step => step.action === "issue.stuck_started")).toHaveLength(1);
+  }, 120_000);
 
   it("runs one pass for all servers, and leaves the database alone while it is off", async () => {
     const s = await setup();
