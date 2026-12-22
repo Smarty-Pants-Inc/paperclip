@@ -4,6 +4,10 @@ import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
+// Ours: an acknowledgement (the form's only question: required, one option, no customAnswer) has one answer, so it gets no implicit Other.
+const isAcknowledgement = (questionSet: PaperclipQuestionSetPayload | undefined, question: PaperclipQuestionSetPayload["questions"][number]) =>
+  questionSet?.questions.length === 1 && question.answerMode === "single_select" && question.required && question.options?.length === 1 && !question.customAnswer;
+
 export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
   if (payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:")) return payload;
   // Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key. The stamp never leaves the server.
@@ -23,7 +27,7 @@ export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, i
     questions: basePayload.questions.map(question => {
       const source = canonical.get(question.id);
       const allowOther = source
-        ? closedByStorageMarker(source) ? false : source.customAnswer?.enabled !== false
+        ? closedByStorageMarker(source) ? false : !isAcknowledgement(basePayload.questionSet, source) && source.customAnswer?.enabled !== false
         : question.allowOther !== false;
       return { ...question, allowOther };
     }),
@@ -32,9 +36,8 @@ export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, i
       ...basePayload.questionSet,
       questions: basePayload.questionSet.questions.map(question => {
         if (question.answerMode === "text" || question.customAnswer) return question;
-        return closedByStorageMarker(question)
-          ? { ...question, customAnswer: { enabled: false } }
-          : { ...question, customAnswer: { enabled: true as const } };
+        if (closedByStorageMarker(question)) return { ...question, customAnswer: { enabled: false } };
+        return isAcknowledgement(basePayload.questionSet, question) ? question : { ...question, customAnswer: { enabled: true as const } };
       }),
     } } : {}),
   };
