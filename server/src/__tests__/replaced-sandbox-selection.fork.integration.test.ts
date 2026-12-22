@@ -1,0 +1,171 @@
+// Fork: a late cleanup receipt must not make a replaced allocation the task's next sandbox.
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, expect } from "vitest";
+import { createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns,
+  issues, plugins } from "@paperclipai/db";
+import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { environmentService } from "../services/environments.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { prepareSandboxStopAndRetain } from "../services/sandbox-stop-and-retain.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { buildNativeHarnessBackupManifest } from "../services/native-runtime/native-session-executor.js";
+import { createNativeHarnessBackupStamp, nativeHarnessStateBase } from "../services/native-runtime/native-harness-backup-stamp.js";
+import { REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA } from "../services/native-runtime/predecessor-retirement.js";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
+
+describeEmbeddedPostgres("messages after sandbox replacement", () => {
+  const fixture = nativeRestartFixture();
+  const manager = createPluginWorkerManager();
+  const pluginId = randomUUID(), driverKey = "fake-plugin";
+  const manifest: PaperclipPluginManifestV1 = {
+    id: `test.${pluginId}`, apiVersion: 1, version: "1.0.0", displayName: "Local boxes",
+    description: "Local allocation receipt provider", author: "Paperclip", categories: ["automation"],
+    capabilities: ["environment.drivers.register"], entrypoints: { worker: "stopped-box-copyback-provider.fork.mjs" },
+    environmentDrivers: [{ driverKey, kind: "sandbox_provider", displayName: "Local boxes", supportsReusableLeases: true,
+      configSchema: { type: "object", properties: { reuseLease: { type: "boolean" } } } }],
+  };
+  beforeAll(async () => {
+    const { temporary, runtimeRoot } = fixture.current;
+    const db = createDb(temporary.connectionString);
+    await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "local-boxes",
+      version: manifest.version, apiVersion: 1, categories: manifest.categories, status: "ready", manifestJson: manifest });
+    await manager.startWorker(pluginId, {
+      entrypointPath: join(import.meta.dirname, "fixtures", manifest.entrypoints.worker!), manifest, config: {},
+      execArgv: ["--import", import.meta.resolve("tsx")], instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" },
+      apiVersion: 1, hostHandlers: {}, env: { STOPPED_BOX_PROVIDER_STATE_DIR: runtimeRoot },
+    });
+  });
+  afterAll(async () => { await manager.stopAll(); });
+
+  realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy"] as const)("next message: %s", async mode => {
+    const { companyId, agentId, runtimeRoot } = fixture.current;
+    const db = createDb(fixture.current.temporary.connectionString);
+    const svc = environmentService(db);
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
+    const heartbeat = heartbeatService(db, { environmentRuntime: runtime, pluginWorkerManager: manager });
+    const issueId = randomUUID(), workspaceId = randomUUID(), snapshotId = randomUUID(), normalizedSessionId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Check April", status: "in_progress", assigneeAgentId: agentId });
+    const [environment] = await db.insert(environments).values({ name: issueId, driver: "sandbox", status: "active",
+      config: { provider: driverKey, reuseLease: true } }).returning();
+    const environmentId = environment!.id;
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId, mode: "isolated_workspace",
+      strategyType: "isolated_workspace", name: "Task files", status: "active", providerType: "cloud_sandbox" });
+    await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    const scope = (id: string) => and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, id));
+    const row = async (id: string) => (await db.select().from(environmentLeases).where(scope(id)))[0]!;
+    const next = async () => {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId,
+        invocationSource: "automation", runtimeMode: "native", status: "running", startedAt: new Date(),
+        contextSnapshot: { issueId, wakeReason: "issue_commented" } });
+      const { lease } = await runtime.acquireRunLease({ companyId, agentId, issueId, heartbeatRunId: runId,
+        environment: environment as unknown as Environment, adapterType: "paperclip_runner",
+        warmRunnerIdleTimeoutMs: mode === "destroy" ? undefined : 60_000,
+        persistedExecutionWorkspace: { id: workspaceId, mode: "isolated_workspace" } });
+      return lease;
+    };
+    const finish = async (lease: EnvironmentLease) => {
+      const runId = lease.heartbeatRunId!;
+      await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "turn.started", message: "Work started." });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1",
+        epoch: 1, source: { kind: "empty" }, snapshotId, dirty: false, writerRunId: null,
+        location: { environmentId, providerLeaseId: lease.providerLeaseId, leaseId: lease.id, remoteCwd: "/workspace" } } } })
+        .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, workspaceId)));
+    };
+    const root = (lease: EnvironmentLease) => join(runtimeRoot, lease.providerLeaseId!);
+    const runnerId = randomUUID();
+    const open = (lease: EnvironmentLease, resume?: { id: string; sessionId: string }) => createRunnerdCodexTransport({
+      runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer,
+      codexArgs: ["--state-file", join(root(lease), "thread.json"), "--call-log", join(root(lease), "calls")],
+      stateDirectory: root(lease), lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+      prpIdentity: { runId: lease.heartbeatRunId!, environmentLeaseId: workspaceId, runnerInstanceId: runnerId,
+        normalizedSessionId, turnId: randomUUID(), itemId: randomUUID() },
+      ...(resume ? { resumeProviderSession: { driverSessionId: resume.id, providerSessionId: resume.sessionId } } : {}),
+    });
+    async function start(lease: EnvironmentLease) {
+      await mkdir(root(lease));
+      const initial = open(lease);
+      try {
+        const { id, sessionId } = (await initial.transport.request("thread/start", { cwd: root(lease), dynamicTools: [] })).thread as
+          { id: string; sessionId: string };
+        return { id, sessionId };
+      } finally { await initial.transport.close(); }
+    }
+    let thread: Awaited<ReturnType<typeof start>>;
+    const old = await next();
+    await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
+      sourceOperationId: randomUUID(), sourceRunId: old.heartbeatRunId, generation: 1, epoch: 1, status: "committed" });
+    let living = old;
+    if (mode !== "single") {
+      await finish(old);
+      // A verified older backup permits replacement. Its date predates the last turn,
+      // so the normal warm-session guard converts the destroy to stop-only cleanup.
+      const sessionScopeId = randomUUID(), runnerInstanceId = randomUUID();
+      const backupRoot = join(nativeHarnessStateBase(), createHash("sha256").update(sessionScopeId).digest("hex"), "failover-backups", "current");
+      await mkdir(join(backupRoot, "runner"), { recursive: true });
+      await mkdir(join(backupRoot, "codex-home"), { recursive: true });
+      await writeFile(join(backupRoot, "runner", "runner-state.json"), "{}");
+      const completedAt = new Date(Date.now() - 60_000).toISOString();
+      const backup = buildNativeHarnessBackupManifest({ backupRoot, runnerInstanceId, completedAt,
+        sourceProviderLeaseId: old.providerLeaseId!, providerSessionIdentity: { providerSessionId: "earlier", providerBackendSessionId: "prior" },
+        execution: { binding: { companyId, agentId, runId: old.heartbeatRunId, issueId, executionWorkspaceId: workspaceId },
+          provider: { kind: "codex", model: null, approvalPolicy: "never" }, workspace: { cwd: "/workspace" },
+          session: { normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } } as never });
+      const manifestPath = join(backupRoot, "manifest.json");
+      await writeFile(manifestPath, JSON.stringify(backup));
+      const stamp = createNativeHarnessBackupStamp({ manifestPath, sessionScopeId, authorizedProviderLeaseId: old.providerLeaseId!,
+        normalizedSessionId, runnerInstanceId, completedAt });
+      await svc.updateLeaseMetadata(old.id, { ...old.metadata, nativeHarnessBackup: stamp,
+        [REPLACE_BEFORE_REUSE_KEY]: { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: old.heartbeatRunId,
+          predecessorRunId: old.heartbeatRunId, recordedAt: new Date().toISOString() } });
+      await svc.releaseLease(old.id, "retained");
+      living = await next();
+      expect(living.providerLeaseId).not.toBe(old.providerLeaseId);
+      expect(living.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "replacement", reason: "resume_failed" });
+      const retired = await row(old.id);
+      expect(retired.status).toBe("pending_cleanup");
+      if (mode !== "unmarked legacy") expect.soft(retired.metadata?.reusableSandboxKeptAfterReplacement).toMatchObject({
+        runId: living.heartbeatRunId, replacementLeaseId: living.id, disposition: "retire" });
+      thread = await start(living);
+      await finish(living);
+      await svc.releaseLease(living.id, "retained");
+      await heartbeat.sweepPendingCleanupLeases();
+      if (mode === "destroy") {
+        expect(await row(old.id)).toMatchObject({ status: "expired", cleanupStatus: "success" });
+        return;
+      }
+      await heartbeat.sweepPendingCleanupLeases();
+      const stopped = await row(old.id);
+      expect(stopped).toMatchObject({ status: "released", cleanupStatus: "success" });
+      if (mode !== "unmarked legacy") expect.soft(stopped.lastUsedAt).toEqual(retired.lastUsedAt);
+      if (mode === "unmarked legacy") await db.update(environmentLeases).set({
+        metadata: sql`${environmentLeases.metadata} - 'reusableSandboxKeptAfterReplacement' - 'replaceBeforeReuse'`,
+        lastUsedAt: new Date(living.lastUsedAt.getTime() + 60_000),
+      }).where(scope(old.id));
+    } else {
+      thread = await start(old);
+      await finish(old);
+      expect(await prepareSandboxStopAndRetain(db, old)).toBeTruthy();
+      await heartbeat.sweepPendingCleanupLeases();
+      expect((await row(old.id)).status).toBe("released");
+    }
+    const resumed = await next();
+    expect(resumed.providerLeaseId).toBe(living.providerLeaseId);
+    const follow = open(resumed, thread);
+    try {
+      expect((await follow.transport.request("thread/read", {})).thread).toMatchObject(thread);
+      await follow.transport.request("turn/start", { input: [{ type: "text", text: "Check April." }] });
+      for await (const event of follow.transport.notifications()) if (event.method === "turn/completed") break;
+    } finally { await follow.transport.close(); }
+    expect((await readFile(join(root(living), "calls"), "utf8")).trim().split("\n").filter(method =>
+      ["thread/start", "thread/resume", "turn/start"].includes(method))).toEqual(["thread/start", "thread/resume", "turn/start"]);
+  }, 90_000);
+});
