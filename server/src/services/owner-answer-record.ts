@@ -133,19 +133,29 @@ type InteractionRow = typeof issueThreadInteractions.$inferSelect;
 
 /**
  * Record whose card `row` is, in the transaction that inserted it. The caller holds the task's row lock, so the task
- * cannot change between the insert and the record. A card that names no maker gets no record.
+ * cannot change between the insert and the record. A card that names no maker gets no record, and neither does one whose
+ * record cannot be written: the card is made all the same, and the person answers it.
  */
 export async function recordCardOwner(tx: Db, row: InteractionRow): Promise<InteractionRow> {
   if (!row.createdByAgentId && !row.createdByUserId) return row;
   if (!OWNER_PRIMARY_AGENT_INTERACTION_KINDS.includes(row.kind as IssueThreadInteractionKind)) return row;
-  const userId = row.addresseeUserId ?? await personOf(tx, row.companyId, "issue_thread_interaction", row.id);
-  const state = userId ? (await taskStates(tx, row.companyId, [row.issueId])).get(row.issueId) : undefined;
-  if (!userId || !state) return row;
-  const [recorded] = await tx.update(issueThreadInteractions)
-    .set({ recordedForUserId: userId, recordedTaskState: state })
-    .where(and(eq(issueThreadInteractions.companyId, row.companyId), eq(issueThreadInteractions.id, row.id)))
-    .returning();
-  return recorded ?? row;
+  try {
+    // A savepoint of its own: a record that cannot be written leaves the card as it was made.
+    return await tx.transaction(async (savepoint) => {
+      const record = savepoint as unknown as Db;
+      const userId = row.addresseeUserId ?? await personOf(record, row.companyId, "issue_thread_interaction", row.id);
+      const state = userId ? (await taskStates(record, row.companyId, [row.issueId])).get(row.issueId) : undefined;
+      if (!userId || !state) return row;
+      const [recorded] = await record.update(issueThreadInteractions)
+        .set({ recordedForUserId: userId, recordedTaskState: state })
+        .where(and(eq(issueThreadInteractions.companyId, row.companyId), eq(issueThreadInteractions.id, row.id)))
+        .returning();
+      return recorded ?? row;
+    });
+  } catch (err) {
+    recordFailed(row.companyId, "after", err);
+    return row;
+  }
 }
 
 /**
@@ -168,7 +178,7 @@ export async function recordApprovalOwner(tx: Db, companyId: string, approvalId:
 function recordFailed(companyId: string, step: "before" | "after", err: unknown) {
   // Only the error's kind: a failed query's text can carry its parameters.
   logger.warn({ companyId, step, errorName: err instanceof Error ? err.name : null },
-    "could not record whose approval it is; it stays the person's own");
+    "could not record whose card or approval it is; it stays the person's own");
 }
 
 /** The state of the tasks that a new approval is to be linked to, before it is made. Null when one cannot be read. */

@@ -1903,6 +1903,26 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(await approve(app(w.asP), made.id)).toEqual([200, null]);
   }, 60_000);
 
+  it("A29m: when a card's record cannot be written, the card is made all the same, and it is P's own to answer", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { card: raise } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const pTask = await task(w, madeBy(w.P));
+    // No route makes this write fail on demand, so a constraint in this test's own database refuses it.
+    await ctx.db.execute(sql`alter table issue_thread_interactions add constraint row25_no_record check (recorded_for_user_id is null) not valid`);
+    let made: { id: string; issueId: string };
+    try {
+      made = await raise(pTask);
+    } finally {
+      await ctx.db.execute(sql`alter table issue_thread_interactions drop constraint row25_no_record`);
+    }
+    expect([answerOf(await acceptCard(sp.http, made)), await status(made.id)]).toEqual([NOT_THEIRS, "pending"]);
+    expect((await acceptCard(app(w.asP), made)).status).toBe(200);
+    const ordinary = await acceptCard(sp.http, await raise(pTask));
+    expect(ordinary.status, ordinary.text).toBe(200);
+  }, 60_000);
+
   it("A30: a card P raised himself stays P's after the review rule is dropped or the task leaves review and returns; X's card there does not", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);
