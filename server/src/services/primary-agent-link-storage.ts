@@ -1,6 +1,7 @@
-import { and, eq, gt, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import {
   activityLog,
+  companies,
   primaryAgentAccountLinks as claims,
   primaryAgentLinkAuditEvents as audit,
   primaryAgentLinkSigningKeys as keys,
@@ -12,6 +13,7 @@ import { conflict, tooManyRequests, unprocessable } from "../errors.js";
 const HALVES_PER_PEER_COMPANY = 256;
 const HALVES_PER_COMPANY = 1024;
 const CHANGES_PER_HOUR = 60;
+const CHANGES_IN_ALL = 4096;
 const LINK_FIELD_BYTES = 1024;
 const KEYS_PER_COMPANY = 32;
 const RETIRED_KEY_HOLD_MS = 24 * 60 * 60 * 1000;
@@ -22,6 +24,16 @@ const CHANGES = [
   "link_made", "link_remade", "link_reissued", "link_restarted", "link_stopped",
   "company_setting_changed", "kill_switch_changed", "links_enabled_changed",
 ];
+
+/**
+ * What concerns the whole server (a switch, a start) still goes company by company: no read or write of links runs without
+ * naming its company. Always in this order, so two such passes never wait for each other.
+ */
+export async function linkCompanyIds(db: Pick<Db, "select">, from?: string): Promise<string[]> {
+  const rows = await db.select({ id: companies.id }).from(companies)
+    .where(from ? gte(companies.id, from) : undefined).orderBy(companies.id);
+  return rows.map((row) => row.id);
+}
 
 /** Called under the company lock, only for a new half. A move, stop or end never frees a slot. */
 export async function requireLinkSlot(tx: Db, companyId: string, peerCompanyId: string) {
@@ -85,6 +97,8 @@ export async function linkCutoffActors(db: Db, companyId: string, actorIds: stri
  * each stop, an end and an untrusted key can occur once more: clearing one needs an admitted change.
  * Each of the three switches has 60 changes of its own in a company, and can cut contact once more: a company's own switch
  * cannot use up the changes of the kill switch or the guard, which are the whole server's.
+ * Each of these allowances also ends for good at 4096 changes. Nothing is deleted to make room: what is stored for a half, and
+ * for a company's switches, has a fixed upper bound. Past it a change that allows contact is refused, and cutting it still works.
  */
 export async function admitLinkAudit(tx: Db, row: {
   companyId: string; linkId: string | null; event: string; reason?: string | null; stopKind?: string | null;
@@ -97,16 +111,21 @@ export async function admitLinkAudit(tx: Db, row: {
   if (row.linkId === null && row.reason === (row.event === "kill_switch_changed" ? "on" : "off")) return;
 
   const personal = and(inArray(audit.event, ["link_stopped", "link_restarted"]), eq(audit.stopKind, "person"));
-  const [full] = await tx.select({ id: audit.id }).from(audit).where(and(
+  const [used] = await tx.select({
+    hour: sql<number>`count(*) filter (where ${audit.createdAt} > statement_timestamp() - interval '1 hour')::int`,
+    all: sql<number>`count(*)::int`,
+  }).from(audit).where(and(
     eq(audit.companyId, row.companyId),
     row.linkId === null ? and(isNull(audit.linkId), eq(audit.event, row.event)) : eq(audit.linkId, row.linkId),
     // IS NOT TRUE keeps maintenance rows with a null stop kind in the admin count.
     row.linkId === null ? undefined
       : row.event === "link_restarted" && row.stopKind === "person" ? personal : sql`(${personal}) is not true`,
-    gt(audit.createdAt, sql`statement_timestamp() - interval '1 hour'`),
     inArray(audit.event, CHANGES),
-  )).offset(CHANGES_PER_HOUR - 1).limit(1);
-  if (full) throw tooManyRequests("Too many link changes; try again later.", { code: "link_change_limit" });
+  ));
+  if (used && used.all >= CHANGES_IN_ALL) {
+    throw conflict("This link or switch has reached its limit of recorded changes.", { code: "link_limit" });
+  }
+  if (used && used.hour >= CHANGES_PER_HOUR) throw tooManyRequests("Too many link changes; try again later.", { code: "link_change_limit" });
 }
 
 /**

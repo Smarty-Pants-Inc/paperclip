@@ -13,6 +13,7 @@ import {
 import { createApp } from "../app.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
+import { purgeExpiredLinkStatements } from "../services/primary-agent-link-trust.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -1241,6 +1242,41 @@ type Answer = { status: number; body: any };
     expect([limited.status, limited.body.code]).toEqual([429, "link_change_limit"]);
     const stopped = await halfOf(one, ids.admin1, company, user.one);
     expect([stopped.stops.admin, !!stopped.stops.person]).toEqual([null, true]);
+  }, 120_000);
+
+  it("storage: a half's recorded changes have a fixed total, and at it a person can still stop", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Member", company, "Birch");
+    const half = await halfOf(one, ids.admin1, company, user.one);
+    const self = (action: string) => call(one, "POST", `${links(company)}/me/${half.id}/${action}`, asSession(user.one), {});
+    // Long ago, so the hour's allowance is untouched.
+    await one.db.$client.unsafe(`
+      insert into primary_agent_link_audit_events (company_id, link_id, event, stop_kind, actor_type, actor_id, created_at)
+      select $1, $2, 'link_restarted', 'person', 'user', $3, now() - interval '2 days' from generate_series(1, 4094)`, [company, half.id, user.one]);
+    expect([(await self("stop")).status, (await self("restart")).status], "the last two of 4096").toEqual([200, 200]);
+    expect((await self("stop")).status).toBe(200);
+    const over = await self("restart");
+    expect([over.status, over.body.code]).toEqual([409, "link_limit"]);
+    expect(!!(await halfOf(one, ids.admin1, company, user.one)).stops.person).toBe(true);
+    const admin = await call(one, "POST", `${links(company)}/${half.id}/reissue`, asSession(ids.admin1), {});
+    const [rows] = await one.db.$client.unsafe("select count(*)::int as n from primary_agent_link_audit_events where link_id = $1 and stop_kind = 'person'", [half.id]) as unknown as Array<{ n: number }>;
+    expect([admin.status, rows!.n], "an admin's changes count apart, and nothing was deleted").toEqual([200, 4097]);
+  }, 120_000);
+
+  it("a start takes the expired replay keys of every company and leaves the others", async () => {
+    const halves: Array<{ company: string; id: string }> = [];
+    for (const name of ["Rowan", "Alder"]) {
+      const company = await storageCompany();
+      const user = await linkedPerson(name, company, "Birch");
+      halves.push({ company, id: (await halfOf(one, ids.admin1, company, user.one)).id });
+    }
+    for (const half of halves) {
+      await one.db.$client.unsafe(`insert into primary_agent_link_seen_statements (company_id, link_id, jti, expires_at)
+        values ($1, $2, 'made-up-old', now() - interval '1 minute'), ($1, $2, 'made-up-new', now() + interval '10 minutes')`, [half.company, half.id]);
+    }
+    await purgeExpiredLinkStatements(one.db);
+    const left = await one.db.$client.unsafe("select jti from primary_agent_link_seen_statements where jti like 'made-up-%'") as unknown as Array<{ jti: string }>;
+    expect(left.map((row) => row.jti)).toEqual(["made-up-new", "made-up-new"]);
   }, 120_000);
 
   it("storage: long ids cannot prevent an admin stop or company Off, and both keep full attribution", async () => {
