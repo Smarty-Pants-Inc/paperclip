@@ -20,7 +20,7 @@ import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NAT
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
-import { measureNativeCloseWait } from "./native-close-timing.js";
+import { measureNativeCheckpointRowLockWait } from "./native-close-timing.js";
 
 type Binding = { companyId: string; issueId: string; runId: string };
 export { nativeRunnerCheckpointError, type NativeRunnerCheckpointErrorCode };
@@ -278,9 +278,9 @@ export function nativeRunnerCheckpointOwnerLock(tx: CheckpointTransaction, owner
 /** Locks the coordinator before callers lock a run. A caller that subsequently
  * waits for another lock must recheck the fence before writing. */
 export async function lockNativeRunnerCheckpointOwner(
-  tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner,
+  tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner, closeInProgress = false,
 ) {
-  return measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+  return measureNativeCheckpointRowLockWait(closeInProgress, {
     lock: "native_run_finalizations", operation: "checkpoint_owner",
   }, async () => {
     // A locking CTE acquires ownership before the outer projection samples
@@ -300,6 +300,7 @@ export async function lockNativeRunnerCheckpointOwner(
 export async function validateNativeRunnerCheckpointOwner(
   tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner,
   owned: Omit<Awaited<ReturnType<typeof lockNativeRunnerCheckpointOwner>>, "phase">, newWork: boolean,
+  closeInProgress = false,
 ): Promise<void> {
   const current = owned;
   const activeOwner = owner.leaseOwner !== null && current.leaseOwner === owner.leaseOwner
@@ -340,7 +341,7 @@ export async function validateNativeRunnerCheckpointOwner(
           notExists(tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
             .where(eq(nativeRunFinalizations.runId, heartbeatRuns.id))))) : [];
     const [unstartedSuccessor] = !successor && !preparingSuccessor && !waitingSuccessor && task?.executionRunId && task.executionRunId !== owner.runId
-      ? await unstartedSuccessorOfOwner(tx, owner, task.executionRunId) : [];
+      ? await unstartedSuccessorOfOwner(tx, owner, task.executionRunId, closeInProgress) : [];
     // A follow-up that carried a settled predecessor's provider session (admission rebinds that checkpoint to it) and
     // then failed before the Runner did anything for it holds exactly the predecessor's saved state. Its warm owner's
     // close must still be able to save it: otherwise that owner can never be retired and every later run on the
@@ -367,7 +368,8 @@ async function runnerOriginatedWork(tx: CheckpointTransaction, owner: NativeRunn
 
 class SuccessorCoordinatorCreated extends Error {}
 
-async function lockSuccessorRows(tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner, successorRunId: string) {
+async function lockSuccessorRows(tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner, successorRunId: string,
+  closeInProgress: boolean) {
   const coordinatorRow = (db: CheckpointTransaction) => db.select({
     controllerBootId: nativeRunFinalizations.controllerBootId,
     controllerGeneration: nativeRunFinalizations.controllerGeneration,
@@ -377,14 +379,14 @@ async function lockSuccessorRows(tx: CheckpointTransaction, owner: NativeRunnerC
   for (let pass = 0; ; pass++) {
     try {
       return await tx.transaction(async locking => {
-        const [coordinator] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        const [coordinator] = await measureNativeCheckpointRowLockWait(closeInProgress, {
           lock: "native_run_finalizations", operation: "successor_coordinator", pass,
         }, () => coordinatorRow(locking).for("share"));
-        const [run] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        const [run] = await measureNativeCheckpointRowLockWait(closeInProgress, {
           lock: "heartbeat_runs", operation: "successor_run", pass,
         }, () => locking.select({ runId: heartbeatRuns.id }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, successorRunId), eq(heartbeatRuns.companyId, owner.companyId))).for("share"));
-        if (run && !coordinator && pass < 2 && (await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        if (run && !coordinator && pass < 2 && (await measureNativeCheckpointRowLockWait(closeInProgress, {
           lock: "native_run_finalizations", operation: "successor_coordinator_recheck", pass,
         }, () => coordinatorRow(locking))).length) throw new SuccessorCoordinatorCreated();
         return { coordinator, run };
@@ -395,8 +397,9 @@ async function lockSuccessorRows(tx: CheckpointTransaction, owner: NativeRunnerC
   }
 }
 
-async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner, successorRunId: string) {
-  const { coordinator, run } = await lockSuccessorRows(tx, owner, successorRunId);
+async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner, successorRunId: string,
+  closeInProgress: boolean) {
+  const { coordinator, run } = await lockSuccessorRows(tx, owner, successorRunId, closeInProgress);
   if (!run) return [];
   // Restart recovery can observe the live claimant without replacing it. Look through
   // only those observations, never through a later ownership decision.
@@ -459,9 +462,10 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
     ));
 }
 
-export async function assertNativeRunnerCheckpointOwner(tx: CheckpointTransaction, owner: NativeRunnerCheckpointOwner, newWork: boolean) {
-  const locked = await lockNativeRunnerCheckpointOwner(tx, owner);
-  await validateNativeRunnerCheckpointOwner(tx, owner, locked, newWork);
+export async function assertNativeRunnerCheckpointOwner(tx: CheckpointTransaction, owner: NativeRunnerCheckpointOwner, newWork: boolean,
+  closeInProgress = false) {
+  const locked = await lockNativeRunnerCheckpointOwner(tx, owner, closeInProgress);
+  await validateNativeRunnerCheckpointOwner(tx, owner, locked, newWork, closeInProgress);
 }
 
 // Fork: a routine save changes neither the boot nor the generation, so it locks the coordinator
@@ -484,7 +488,8 @@ const ROUTINE_CHECKPOINT_SAVE_SQL = `
   )
   select (select count(*)::int from owner) as owned, (select count(*)::int from written) as written`;
 
-export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpointOwner) {
+export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpointOwner,
+  isCloseInProgress: () => boolean = () => false) {
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
   let leaseExpiredOrSettled = false;
@@ -494,7 +499,7 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
     if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
       && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
-      const [saved] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+      const [saved] = await measureNativeCheckpointRowLockWait(isCloseInProgress(), {
         lock: "native_run_finalizations", operation: "routine_checkpoint_save",
       }, () => persistenceDb.$client.unsafe<{ owned: number; written: number }[]>(ROUTINE_CHECKPOINT_SAVE_SQL, [
         owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation), owner.leaseOwner, owner.runId,
@@ -507,12 +512,12 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
     }
     await persistenceDb.transaction(async tx => {
       if (owner.runId !== owner.authorityRunId) {
-        await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        await measureNativeCheckpointRowLockWait(isCloseInProgress(), {
           lock: "native_run_finalizations", operation: "source_recovery_coordinators",
         }, () => lockSourceRecoveryCoordinators(tx, owner.companyId, [owner.runId, owner.authorityRunId]));
         await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint);
       }
-      const locked = await lockNativeRunnerCheckpointOwner(tx, owner);
+      const locked = await lockNativeRunnerCheckpointOwner(tx, owner, isCloseInProgress());
       const activeOwner = owner.leaseOwner !== null && locked.leaseOwner === owner.leaseOwner
         && locked.leaseExpiresAt !== null && locked.leaseExpiresAt > new Date(locked.now);
       if (!activeOwner) leaseExpiredOrSettled = true;
@@ -613,9 +618,9 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
           throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
         }
       }
-      await validateNativeRunnerCheckpointOwner(tx, owner, locked, hasNewWork);
+      await validateNativeRunnerCheckpointOwner(tx, owner, locked, hasNewWork, isCloseInProgress());
       if (checkpoint.reset || checkpoint.changedRecords.has("header") || checkpoint.removedRecords.includes("header")) {
-        const [header] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        const [header] = await measureNativeCheckpointRowLockWait(isCloseInProgress(), {
           lock: "native_runner_checkpoints", operation: "checkpoint_header",
         }, () => tx.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
           eq(nativeRunnerCheckpoints.companyId, owner.companyId), eq(nativeRunnerCheckpoints.runId, owner.runId),
@@ -652,8 +657,9 @@ export function registeredNativeRunnerCheckpointOwner(authority: DurablePrpContr
 }
 
 export function nativeRunnerCheckpointPersistence(db: Db, bootId: string, authorityRunId: string | (() => string),
-  detach: (runIds: readonly string[], leaseOwner?: string) => Promise<unknown>) {
-  return { db, bootId, authorityRunId, onFailure: async (runId: string, leaseOwner: string) => {
+  detach: (runIds: readonly string[], leaseOwner?: string) => Promise<unknown>,
+  isCloseInProgress?: () => boolean) {
+  return { db, bootId, authorityRunId, ...(isCloseInProgress ? { isCloseInProgress } : {}), onFailure: async (runId: string, leaseOwner: string) => {
     try { await detach([runId], leaseOwner); }
     finally {
       // End only a live lease. Setting a lapsed one to the current time would
@@ -676,6 +682,7 @@ export function nativeRunnerCheckpointRegistration(input: Omit<Parameters<typeof
 export async function registerNativeRunnerCheckpoint(input: {
   db: Db; binding: Binding; bootId: string; authority: DurablePrpControlPlane;
   authorityRunId?: string | (() => string);
+  isCloseInProgress?: () => boolean;
   onFailure?: (runId: string, leaseOwner: string) => Promise<void>;
 }): Promise<void> {
   const authorityRunId = typeof input.authorityRunId === "function"
@@ -710,7 +717,7 @@ export async function registerNativeRunnerCheckpoint(input: {
     const writerOwner = {
       ...input.binding, authorityRunId, bootId: input.bootId, generation: owner.controllerGeneration, leaseOwner: owner.leaseOwner,
     };
-    const write = nativeRunnerCheckpointWriter(input.db, writerOwner);
+    const write = nativeRunnerCheckpointWriter(input.db, writerOwner, input.isCloseInProgress);
     writers.set(input.binding.runId, { fence, owner: writerOwner, write: async checkpoint => {
       try { await write(checkpoint); }
       catch (error) {

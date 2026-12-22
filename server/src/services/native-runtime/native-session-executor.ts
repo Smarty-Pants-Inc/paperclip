@@ -1904,6 +1904,28 @@ const settledWarmRunnerRelaunchBackends = new WeakSet<object>();
 // not inspect or quarantine that owner's state until the save has finished.
 const closingWarmNativeSessions = new Map<string, Promise<void>>();
 const warmNativeCheckpoints = new Map<string, Promise<void>>();
+const closingNativeSessions = new WeakSet<NativeSession>();
+const nativeSessionCloseCounts = new Map<string, number>();
+/** Whether a caller has started closing this session scope and has not finished. */
+function isNativeSessionClosing(scope: string): boolean {
+  return (nativeSessionCloseCounts.get(scope) ?? 0) > 0;
+}
+/** Let checkpoint timing distinguish row-lock waits of a close from routine saves. */
+function trackNativeSessionClose(session: NativeSession, scope: string): void {
+  if (closingNativeSessions.has(session)) return;
+  closingNativeSessions.add(session);
+  const close = session.close.bind(session);
+  session.close = async (input: { reason: string }) => {
+    nativeSessionCloseCounts.set(scope, (nativeSessionCloseCounts.get(scope) ?? 0) + 1);
+    try {
+      return await close(input);
+    } finally {
+      const remaining = (nativeSessionCloseCounts.get(scope) ?? 1) - 1;
+      if (remaining > 0) nativeSessionCloseCounts.set(scope, remaining);
+      else nativeSessionCloseCounts.delete(scope);
+    }
+  };
+}
 
 function warmHarnessCheckpointEnabled(execution: NativeExecutionInput, target?: AdapterExecutionTarget | null): boolean {
   return process.env.PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT === "true"
@@ -17635,6 +17657,7 @@ async function executePaperclipNativeSessionAttempt(
       const relaunchedWarmRunner = runnerdBackend ? settledWarmRunnerRelaunchBackends.has(runnerdBackend) : false;
       // A portable resume already starts a new Runner. Its run attachment
       // prepares the current tools and runtime on the verified target.
+      trackNativeSessionClose(recovered.session, nativeSessionScopeKey(input.execution));
       if (movedSession || remoteWarmRecovery.reuseProcess) {
         existingWarmSession = recovered.session;
         await emitStartupReuse(input.onEvent, "runner", movedSession || relaunchedWarmRunner
@@ -18153,6 +18176,7 @@ async function executePaperclipNativeSessionAttempt(
               }
               if (session) settleReattachRun(input.execution.binding.runId, "reached");
               if (session && relaunchReleased) relaunchReleased.published = true;
+              if (session) trackNativeSessionClose(session, sessionScopeId);
               input.bindAttachmentSession?.(session);
               if (session) {
                 const process = input.runnerExecutionTarget && preparationProcesses.get(input.runnerExecutionTarget);
@@ -23584,7 +23608,8 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
   const executionDriver = createNativeRunnerExecutionDriver({
     target, binding: input.execution.binding,
     controllerPersistence: input.controllerPersistence ? nativeRunnerCheckpointPersistence(
-      input.db, input.controllerPersistence.bootId, input.execution.binding.runId, detachNativeSessionsForRestart) : undefined,
+      input.db, input.controllerPersistence.bootId, input.execution.binding.runId, detachNativeSessionsForRestart,
+      () => isNativeSessionClosing(sessionScopeId)) : undefined,
     onRunnerStopRefused: input.controllerPersistence?.onOwnerLost,
     runnerIngressAuthorized: input.runnerIngressAuthorized,
     runnerPublicUrl: input.runnerPublicUrl,
@@ -24464,7 +24489,7 @@ async function createRunnerdBackendWithinSessionClaim(
                 const current = sessionToolAuthorityEpochs.get(sessionScopeId);
                 if (!current) throw new Error("native_session_tool_authority_unavailable");
                 return current.runId;
-              }, detachNativeSessionsForRestart),
+              }, detachNativeSessionsForRestart, () => isNativeSessionClosing(sessionScopeId)),
             binding: input.execution.binding,
           })(authority, identity);
           return owner.driver.controlPlaneRegistration!(authority, identity, signal);
@@ -27473,7 +27498,7 @@ async function createRunnerdBackendWithinSessionClaim(
           controllerPersistence: input.controllerPersistence ? nativeRunnerCheckpointPersistence(
             input.db, input.controllerPersistence.bootId, () => {
               return (sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch).runId;
-            }, detachNativeSessionsForRestart) : undefined,
+            }, detachNativeSessionsForRestart, () => isNativeSessionClosing(sessionScopeId)) : undefined,
           onRunnerStopRefused: input.controllerPersistence?.onOwnerLost,
           binding: input.remoteWarmRecovery
             ? { ...input.execution.binding, runId: input.remoteWarmRecovery.identity.runId }
