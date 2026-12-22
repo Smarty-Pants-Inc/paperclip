@@ -108,7 +108,7 @@ import {
   type WorkspaceStorageRetryCode,
 } from "../workspace-provider-failure.js";
 import { assertAttachedPortableTask, readyPortableTaskSource, unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
-import { environmentTaskOperationSchema, environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
+import { environmentTaskOperationSchema, environmentTaskResultSchema, readEnvironmentSyncErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
   createPluginRunnerTaskOwner,
@@ -21365,16 +21365,21 @@ export async function retryTransientRemoteCheckpointRead<T>(
   read: (attempt: number) => Promise<T>,
   onRetry: (attempt: number, attempts: number) => Promise<void> | void,
   retryDelayMs = REMOTE_CHECKPOINT_CAPTURE_RETRY_MS,
+  allowRetry?: (error: unknown) => boolean,
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await read(attempt);
     } catch (error) {
-      if (attempt >= REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS || !isTransientRemoteCheckpointReadFailure(error)) throw error;
+      if (attempt >= REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS || !isTransientRemoteCheckpointReadFailure(error) || allowRetry?.(error) === false) throw error;
       await onRetry(attempt, REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS);
       await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, retryDelayMs * attempt));
     }
   }
+}
+
+function isBoatSignedDownloadFailure(error: unknown): error is Error {
+  return error instanceof Error && /^Boat signed download failed(?:: (?:the transfer was refused|deadline reached))?$/.test(error.message);
 }
 
 /**
@@ -21397,6 +21402,7 @@ export async function retryTransientRemoteCheckpointRead<T>(
  */
 export async function syncRemoteRunnerDirectoryOut(input: {
   onArchiveFailure?: (error: Error) => void;
+  onSignedDownloadFailure?: (error: Error) => void;
   /** Defer a provider's file-mode mapping only for a private warm snapshot. */
   onDeferredMode?: (mode: number) => void;
   runner: CommandManagedRuntimeRunner;
@@ -21503,6 +21509,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         // Boat's outbound archive command receipt, not preflight, timeout, validation or extraction.
         if (error instanceof Error && /^Boat sync command failed \(exit [12], timedOut false\)$/.test(error.message)) {
           input.onArchiveFailure?.(error);
+        } else if (isBoatSignedDownloadFailure(error)) {
+          input.onSignedDownloadFailure?.(error);
         }
         throw error;
       });
@@ -26432,8 +26440,21 @@ async function createRunnerdBackendWithinSessionClaim(
     const boatPi = input.execution.provider.kind === "pi_rpc" && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
     const suspendedIdle = boatPi && !warm && settlement === "settled" && runCtx === ownCheckpointRunCtx
       ? exitedIdlePredecessor : null;
-    const inspectCheckpointState = () => inspectRemoteHarnessState("live",
-      warm ? "idle_ready" : suspendedIdle ? "idle_suspended" : "suspended", activeRemoteRunner);
+    const privateIdle = boatPi && warm?.custody === false;
+    // An inner socket reset cannot turn an unconfirmed command or a
+    // signed GET into three more attempts at the entire archive.
+    const allowTransportRetry = (error: unknown) => !privateIdle ||
+      (!boatCommandUnconfirmedEvidence(error) && !isBoatSignedDownloadFailure(error));
+    const inspectCheckpointState = () => {
+      const inspect = () => inspectRemoteHarnessState("live",
+        warm ? "idle_ready" : suspendedIdle ? "idle_suspended" : "suspended", activeRemoteRunner);
+      // Fork: this probe only tests paths and reads the two journals. An
+      // unconfirmed archive command is NOT a probe and must not be repeated.
+      return inspect().catch(error => {
+        if (!privateIdle || !boatCommandUnconfirmedEvidence(error)) throw error;
+        return inspect();
+      });
+    };
     const durableStorage = warm ? null : durableNativeHarnessStorage();
     const currentAuthority = sessionToolAuthorityEpochs.get(sessionScopeId) ?? authorityEpoch;
     const captureToken = warm?.custody ? warmNativeSessions.get(sessionScopeId)?.ownerToken : undefined;
@@ -26456,7 +26477,7 @@ async function createRunnerdBackendWithinSessionClaim(
       (attempt, attempts) => runCtx.onLog?.(
         "stderr",
         `[paperclip-runner] remote checkpoint inspection interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
-      ),
+      ), REMOTE_CHECKPOINT_CAPTURE_RETRY_MS, allowTransportRetry,
     );
     let failedTransfer: { error: Error; state: InspectedHarness } | undefined;
     let checkpointable = await inspectForCheckpoint();
@@ -26510,6 +26531,7 @@ async function createRunnerdBackendWithinSessionClaim(
               // provider session when the per-turn sandbox is released.
               let completedAt: string | undefined;
               let handedOver = false;
+              let lostDownload: Error | undefined;
               const captureSettledState = async (attempt = 1) => {
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
@@ -26525,6 +26547,9 @@ async function createRunnerdBackendWithinSessionClaim(
                   throw new Error("runner_harness_state_mismatch: checkpoint_identity_incomplete");
                 }
                 if (warm && verified.runnerState.runId !== warm.runId) throw new Error("runner_warm_checkpoint_owner_changed");
+                if (lostDownload && (checkpointable.runnerBytes !== verified.runnerBytes || checkpointable.providerBytes !== verified.providerBytes)) {
+                  throw new Error("runner_warm_checkpoint_state_changed");
+                }
                 if (suspendedIdle && (!idleArchiveCut || !input.remoteWarmRecovery ||
                     REMOTE_RUNNER_IDENTITY_FIELDS.some(key => verified.runnerState?.[key] !== input.remoteWarmRecovery?.identity[key]) ||
                     Number(verified.runnerState.ackedSourceSeq) < idleArchiveCut.acknowledged ||
@@ -26563,6 +26588,10 @@ async function createRunnerdBackendWithinSessionClaim(
                     // Boat maps every regular file to 0700. Preserve the original modes until we
                     // know whether this private transfer must match the suspended source.
                     onDeferredMode: mapsFileModes && directory.location === "runner" ? mode => { publishMode = mode; } : undefined,
+                    onSignedDownloadFailure: error => {
+                      if (privateIdle && verified.runnerBytes && verified.providerBytes && checkpointable.runnerBytes === verified.runnerBytes &&
+                          checkpointable.providerBytes === verified.providerBytes) lostDownload = error;
+                    },
                     onArchiveFailure: error => {
                       if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
                           checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
@@ -26613,8 +26642,20 @@ async function createRunnerdBackendWithinSessionClaim(
                   (attempt, attempts) => runCtx.onLog?.(
                     "stderr",
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
-                  ),
-                );
+                  ), REMOTE_CHECKPOINT_CAPTURE_RETRY_MS, allowTransportRetry,
+                ).catch(error => {
+                  // Fork: one lost signed GET on the private copy. Start with
+                  // empty staging, recheck the exact cut before transfer, and
+                  // retain the live and copied journal checks after it. Keep
+                  // this attempt outside the transport retry loop.
+                  if (!lostDownload || error !== lostDownload) throw error;
+                  const diagnostic = readEnvironmentSyncErrorDiagnostic(error);
+                  const retryAfterMs = record(diagnostic).retryAfterMs;
+                  logger.warn({ runId: runCtx.execution.binding.runId, httpStatus: diagnostic?.httpStatus,
+                    retryAfterMs: Number.isSafeInteger(retryAfterMs) ? retryAfterMs : undefined },
+                    "Repeating the exited idle Runner's private capture after a lost signed download");
+                  return captureSettledState(2);
+                });
                 // Only the real suspended save publishes a transferred directory.
                 if (handedOver) return;
                 const effectiveCheckpointLeaseId = runCtx.remoteLeaseId ?? remoteTarget?.leaseId;

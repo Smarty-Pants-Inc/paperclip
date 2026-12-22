@@ -82,13 +82,15 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
 
   realProcessIt.each(["hydration", "live runner journal", "live provider journal", "copied runner journal",
     "copied provider journal", "lost second archive", "changed turn", "changed thread", "regressed cursor",
-    "other sandbox", "still running"])(
+    "other sandbox", "still running", "lost GET", "two lost GETs", "GET changed runner", "GET changed provider",
+    "unconfirmed inspection", "unconfirmed syncOut", "unconfirmed syncOut with reset", "GET at suspend"])(
     "the next turn respects the suspended cut: %s", async fault => {
       const boat = fault !== "other sandbox";
       const box = await conversation({ born: "uploaded", provider: boat ? "boat" : "test-container", separateController: true });
       const state = box.runnerState, reply = "First turn: remember the orchard.";
       const copied: string[] = [];
-      let tars = 0, changed = false;
+      let tars = 0, changed = false, unconfirmed = 0;
+      const unknown = "Boat command result_unconfirmed, evidence=unknown (possibly ran).";
       let privateCopy: string | undefined;
       try {
         const first = await box.send({ reply, pack: box.packA });
@@ -98,6 +100,11 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const execute = box.runner.execute.bind(box.runner), sync = box.runner.syncOut!.bind(box.runner);
         box.runner.execute = async request => {
           const script = request.args?.[1] ?? "";
+          if (fault === "unconfirmed inspection" && !unconfirmed && script.includes("base64 <") &&
+              script.includes("runner-state.json") && script.includes("codex-provider-state.json")) {
+            unconfirmed++;
+            throw new Error(unknown);
+          }
           // Wait for the actual exit report: a Runner can still publish its
           // final acknowledgement after it first writes lifecycle=suspended.
           if (!changed && copied.length === 1 && script.includes("base64 <") && script.includes("runner-state.json")
@@ -131,6 +138,16 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           if (!archive) return sync(operations);
           const cut = JSON.parse(await readFile(join(state, "runner-state.json"), "utf8"));
           copied.push(cut.lifecycle);
+          const reset = { cause: Object.assign(new Error("socket closed"), { code: "ECONNRESET" }) };
+          if (fault.startsWith("unconfirmed syncOut")) throw new Error(unknown, fault.endsWith("reset") ? reset : undefined);
+          if ((cut.lifecycle === "ready" && (fault === "two lost GETs" || (copied.length === 1 &&
+              ["lost GET", "GET changed runner", "GET changed provider"].includes(fault)))) ||
+              (cut.lifecycle === "suspended" && fault === "GET at suspend")) {
+            if (fault.startsWith("GET changed")) await appendFile(join(state,
+              fault.endsWith("runner") ? "runner-state.json" : "codex-provider-state.json"), "\n");
+            if (fault === "two lost GETs") throw new Error("Boat signed download failed: deadline reached", reset);
+            throw new Error(fault === "GET changed runner" ? "Boat signed download failed: the transfer was refused" : "Boat signed download failed");
+          }
           if (cut.lifecycle === "suspended" && fault === "lost second archive") throw new Error("fixture lost the suspended archive");
           const result = await sync(operations);
           const transcript = relative(state, box.transcriptPath);
@@ -155,17 +172,23 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(paths).toHaveLength(0);
           expect(copied, proof).toEqual([]);
           expect(second.result?.exitCode, proof).toBe(0);
-        } else if (fault === "hydration") {
+        } else if (["hydration", "lost GET", "unconfirmed inspection"].includes(fault)) {
+          expect(unconfirmed).toBe(fault === "unconfirmed inspection" ? 1 : 0);
           expect(second.error, proof).toBeNull();
           expect(second.result?.exitCode).toBe(0);
           expect(second.profile.sessionCheckpoint.identity.sessionId).toBe(first.profile.sessionCheckpoint.identity.sessionId);
-          expect({ copied, tars }).toEqual({ copied: ["ready", "suspended"], tars: 0 });
+          expect(copied).toEqual(fault === "lost GET" ? ["ready", "ready", "suspended"] : ["ready", "suspended"]);
+          expect(tars).toBe(0);
           expect(paths).toEqual([expect.stringContaining("provider archive")]);
           expect(log.filter(row => row.event === "thread/resume").at(-1)).toMatchObject({ thread: original.thread, replies: [reply] });
           expect(log.filter(row => row.event === "turn/start").map(row => row.thread)).toEqual([original.thread, original.thread]);
           expect(await box.transcript()).toEqual([reply, "Second turn."]);
         } else {
-          if (fault === "other sandbox") {
+          if (fault === "two lost GETs" || fault.startsWith("GET changed") || fault.startsWith("unconfirmed syncOut")) {
+            expect(copied, proof).toEqual(fault === "two lost GETs" ? ["ready", "ready"] : ["ready"]);
+            expect(second.error, proof).toBeTruthy();
+            if (fault.startsWith("GET changed")) expect(proof).toContain("runner_warm_checkpoint_state_changed");
+          } else if (fault === "other sandbox") {
             expect(copied).toEqual([]);
             expect(tars).toBeGreaterThan(0);
             expect(paths).toEqual([expect.stringContaining("tar")]);
@@ -176,9 +199,9 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           } else {
             expect(copied, proof).toEqual(["ready", "suspended"]);
             expect(String(second.error), proof).toContain(fault.endsWith("journal")
-              ? "runner_warm_checkpoint_state_changed" : "fixture lost the suspended archive");
+              ? "runner_warm_checkpoint_state_changed" : fault === "GET at suspend" ? "Boat signed download failed" : "fixture lost the suspended archive");
           }
-          if (boat) expect(await readFile(privateCopy!, "utf8")).toContain(reply);
+          if (boat && (copied.includes("suspended") || changed)) expect(await readFile(privateCopy!, "utf8")).toContain(reply);
           expect(log.filter(row => row.event === "turn/start")).toHaveLength(1);
           expect(await box.transcript()).toEqual([reply]);
         }
