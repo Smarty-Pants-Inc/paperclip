@@ -2354,6 +2354,25 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         )));
   }
 
+  // Fork: whether a connection-intent grant still stands: its own profile is active, bound to the agent and permits the
+  // tool. Read by itself and not from the effective profiles: a run's own gateway serves only the run's assignment
+  // profile, so there the grant's profile is never among them.
+  async function intentGrantStands(
+    ctx: ToolAccessContext, connectionId: string, agentId: string,
+    cache?: ToolAccessDecisionCache, cacheState?: DecisionCacheState,
+  ): Promise<boolean> {
+    const origin = (await loadProfileBindingsWithProfiles(ctx, cache, cacheState)).find(({ binding, profile }) =>
+      binding.targetType === "agent" && binding.targetId === agentId && profile.status === "active"
+      && profile.profileKey === `connection-intent:${connectionId}:${agentId}` && isConnectionAccessProfile(profile, connectionId),
+    )?.profile;
+    if (!origin) return false;
+    const entries = await cachedRead(cache, cacheState, `intent-profile-entries:${ctx.companyId}:${origin.id}`, () =>
+      db.select().from(toolProfileEntries).where(and(
+        eq(toolProfileEntries.companyId, ctx.companyId), eq(toolProfileEntries.profileId, origin.id),
+      )));
+    return profilePermitsTool(origin, entries, ctx);
+  }
+
   function loadEnabledPoliciesForCompany(
     companyId: string,
     cache?: ToolAccessDecisionCache,
@@ -3152,6 +3171,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
+          // Fork: a named intent allow needs its own active, permitting profile and agent binding, and the profile
+          // this session serves must permit the tool too.
+          // Old orphan rows must fall through to later policies, not grant access or suppress approval.
+          if (policy.config?.source === "connection_intent") {
+            const { connectionId, agentId } = policy.config;
+            if (!ctx.connectionId || connectionId !== ctx.connectionId || !ctx.agentId || agentId !== ctx.agentId) continue;
+            if (!permittedByProfile || !await intentGrantStands(ctx, ctx.connectionId, ctx.agentId, cache, cacheState)) continue;
+          }
           if (lowTrustCompanyWide) {
             if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
             if (!policyNamesAgentById(policy, ctx.agentId!)) continue;
