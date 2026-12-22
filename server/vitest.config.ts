@@ -63,9 +63,15 @@ export default defineConfig({
     // upstream's deletion suites were written for. The fork's default is off;
     // connection-content-deletion-default-off.fork.integration.test.ts and
     // connection-content-deletion-off.fork.integration.test.ts cover it explicitly.
+    // File-backed S3 uploads run with 8 MiB parts, the size the storage suites
+    // build their source files from (the default is 128 MiB, so each case would
+    // need a file 16 times larger). The default is measured end to end by
+    // scripts/benchmark-s3-file-upload-heap.ts against an S3 peer that checks
+    // every part's Content-MD5.
     env: {
       PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT: process.env.PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT ?? "true",
       PAPERCLIP_CONNECTION_CONTENT_DELETION: process.env.PAPERCLIP_CONNECTION_CONTENT_DELETION ?? "on",
+      PAPERCLIP_STORAGE_S3_FILE_PART_MIB: process.env.PAPERCLIP_STORAGE_S3_FILE_PART_MIB ?? "8",
     },
   },
 });
