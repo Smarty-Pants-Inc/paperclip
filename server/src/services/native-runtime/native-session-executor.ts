@@ -22349,8 +22349,8 @@ export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'if test -f "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then umask 077; install -d -m 0700 "$2"; mv -- "$1" "$3"; ' +
   'elif test ! -e "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3"; then :; ' +
   'elif test -f "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3" && command -v cmp >/dev/null 2>&1 && cmp -s "$1" "$3"; then rm -f -- "$1"; ' +
-  // Fork: neither the live state nor its archive is here. Nothing was moved.
-  'elif test ! -e "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then exit 4; ' +
+  // Fork: neither the live state nor its archive is here. Nothing was moved; the word tells it from every other refusal.
+  'elif test ! -e "$1" && test ! -L "$1" && test ! -e "$3" && test ! -L "$3"; then printf runner_state_absent; exit 1; ' +
   'else exit 1; fi; base64 < "$3"';
 
 // Fork: keep ordinary rotations on the existing script. A collision may need
@@ -22399,7 +22399,7 @@ export async function archiveRemoteRunnerAuthorityState(input: {
   }
   if (result.exitCode !== 0 || result.timedOut) {
     throw Object.assign(new Error("runner_remote_authority_archive_failed"),
-      { runnerStateAbsent: result.exitCode === 4 && !result.timedOut });
+      { runnerStateAbsent: result.exitCode === 1 && !result.timedOut && result.stdout.trim() === "runner_state_absent" });
   }
   try {
     return record(
