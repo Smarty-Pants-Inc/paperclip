@@ -228,44 +228,53 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     expect(await t.runs()).toHaveLength(2);
   }, 120_000);
 
-  const monitored = (at: Date) => task("cut", undefined, async ({ db, companyId, issueId, agentId, runId }) => {
-      const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
-      await authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: {
-        idempotencyKey: "check-april", monitor: { nextCheckAt: at.toISOString(), notes: "Check April." },
-      } });
-  });
-  realProcessIt("a scheduled monitor supplies the next turn at its own deadline, not twice", async () => {
-    const at = new Date(Date.now() + 600_000);
-    const t = await monitored(at);
-    await decision(t);
-    t.edits.holdClaim = true;
-    await pass(t);
-    expect(await t.runs()).toHaveLength(2);
-    expect.soft(await board(t)).toEqual([]);
-    expect.soft(await t.status()).toBe("in_progress");
-    expect((await t.heartbeat.tickIssueMonitors(new Date(at.getTime() + 1))).triggered).toBe(1);
-    expect((await t.runs())[2]).toMatchObject({ status: "queued", contextSnapshot: { wakeReason: "issue_monitor_due" } });
-    await exact(t);
-  }, 120_000);
-
-  realProcessIt("an overdue check missed by the scheduler is consumed by the one fallback", async () => {
-    const at = new Date(Date.now() + 600_000);
-    const t = await monitored(at);
-    t.edits.holdClaim = true;
-    await settleUnrecoverableExecutions(t.db, new Date());
-    // Advance only the delivery worker clock past the saved due time.
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(at.getTime() + 60_000);
+  realProcessIt.each(["due during recovery", "already armed", "set by the cut run"] as const)(
+    "the monitor is independent of the immediate follow-up: %s", async mode => {
+      const at = new Date(Date.now() + 12 * 60 * 60_000);
+      const due = new Date(at.getTime() + 1);
+      const waiter = randomUUID();
+      const t = await task("cut", undefined, async ({ db, companyId, issueId, agentId, runId, owner }) => {
+        await db.insert(issues).values({ id: waiter, companyId, title: "Wait for March", status: "blocked", responsibleUserId: owner });
+        await db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: waiter, type: "blocks" });
+        if (mode === "set by the cut run") {
+          const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+          await authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: {
+            idempotencyKey: "check-april", monitor: { nextCheckAt: at.toISOString(), notes: "Check April." },
+          } });
+        }
+      }, undefined, undefined, mode === "set by the cut run" ? undefined : at);
+      const monitor = async () => (await t.db.select({ at: issues.monitorNextCheckAt, attempts: issues.monitorAttemptCount })
+        .from(issues).where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId))))[0];
+      const armed = await monitor();
+      expect(armed?.at).toEqual(at);
+      await t.settle();
+      const service = issueService(t.db);
+      const roots = await service.listBlockerAttentionRoots(t.companyId, { status: "blocked" });
+      expect((await service.listBlockerAttention(t.companyId, roots)).get(waiter)?.state).toBe("covered");
+      expect((await t.cards()).map(card => card.sourceKind)).not.toContain("blocker_attention");
+      t.edits.holdClaim = true;
+      t.edits.awaitReview = true; // Leave the task open so its check remains meaningful.
+      if (mode === "due during recovery") {
+        expect((await t.heartbeat.tickIssueMonitors(due)).triggered).toBe(0);
+        expect(await t.runs()).toHaveLength(2);
+        expect(await monitor()).toEqual(armed);
+      }
       await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
-      expect((await t.runs())[2]).toMatchObject({ status: "queued", retryOfRunId: t.crashed.id });
-      expect((await t.heartbeat.tickIssueMonitors()).triggered).toBe(0);
-      const [row] = await t.db.select({ at: issues.monitorNextCheckAt }).from(issues)
-        .where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
-      expect(row?.at).toBeNull();
-    } finally { vi.useRealTimers(); }
-    await exact(t);
-  }, 120_000);
+      expect((await t.runs())[2]).toMatchObject({ status: "queued", retryOfRunId: t.crashed.id,
+        contextSnapshot: { wakeReason: "issue_recovery_action_restored" } });
+      expect(await monitor()).toEqual(armed);
+      if (mode === "due during recovery") {
+        expect((await t.heartbeat.tickIssueMonitors(due)).triggered).toBe(0);
+        expect(await monitor()).toEqual(armed);
+      }
+      await exact(t);
+      expect(await monitor()).toEqual(armed);
+      t.edits.holdClaim = true;
+      expect((await t.heartbeat.tickIssueMonitors(new Date(due.getTime() + 60_000))).triggered).toBe(1);
+      expect((await t.runs())[3]).toMatchObject({ status: "queued", contextSnapshot: { wakeReason: "issue_monitor_due" } });
+      t.edits.holdClaim = false;
+      await t.drain();
+    }, 120_000);
 
   realProcessIt("one more cut on the automatic turn reaches the board once", async () => {
     const t = await task("cut");

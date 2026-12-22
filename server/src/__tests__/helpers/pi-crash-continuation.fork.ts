@@ -13,6 +13,7 @@ import { heartbeatService } from "../../services/heartbeat.js";
 import { deliverConversationComments } from "../../services/agent-conversations.js";
 import { issueService } from "../../services/issues.js";
 import { attentionService } from "../../services/attention.js";
+import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "../../services/issue-monitors.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { contextCompactionService, contextCompactionSupport } from "../../services/context-compaction.js";
 import { models } from "@paperclipai/adapter-codex-local";
@@ -29,7 +30,8 @@ export function piCrashFixture(externalRunner?: (input: { execution: NativeExecu
       heartbeat: ReturnType<typeof heartbeatService> }) => Promise<void>,
     messageStatus?: "blocked" | "in_review" | "todo",
     afterAccepted?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string;
-      runId: string; apiUrl: string; server: NonNullable<typeof fixture.current.server>; root: string }) => Promise<void>) {
+      runId: string; apiUrl: string; server: NonNullable<typeof fixture.current.server>; root: string }) => Promise<void>,
+    priorMonitor?: Date) {
     const chatStatus = duringCrash === "chat" ? messageStatus : undefined;
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
@@ -257,6 +259,14 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await db.update(issues).set({ status: "in_progress", completedAt: null,
       ...(duringCrash === "chat" ? { conversationState: "active" } : {}) }).where(eq(issues.id, issueId));
+    if (priorMonitor) await db.transaction(async tx => {
+      const scope = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+      const [current] = await tx.select().from(issues).where(scope).for("update");
+      const { monitor } = setTaskMonitorSchema.parse({ idempotencyKey: "board-check", monitor: {
+        nextCheckAt: priorMonitor.toISOString(), notes: "Check April.",
+      } });
+      await tx.update(issues).set(prepareIssueMonitorUpdate(current!, monitor, { type: "board", userId: owner })).where(scope);
+    });
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
