@@ -165,6 +165,14 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
     if (!source || source.issueId !== issueId || source.metadata?.remoteCwd !== currentReference.remoteCwd
       || (source.executionWorkspaceId && source.executionWorkspaceId !== currentReference.workspaceId)) return;
     if (exhaustedAcceptedCopyback) {
+      // Fork: the hold which the failed save left already rescues these files. A second one for the same files would outlive
+      // that rescue: nothing settles it once the run has succeeded, and a person's message would wait on it for good.
+      const [rescue] = supersededExport ? [] : await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+        eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted"), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
+        sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' is distinct from 'exhausted'`)).limit(1);
+      if (rescue) return;
       const remote = remoteWorkspaceRunReferenceSchema.safeParse(run.runnerProfileJson?.remoteWorkspace);
       if (run.status !== "failed" || !run.finishedAt || !run.completionContractId
         || run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt.getTime() > Date.now()
