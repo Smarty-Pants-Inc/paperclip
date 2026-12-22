@@ -238,8 +238,8 @@ async function explicitlyRetired(tx: Tx, row: Snapshot) {
 class RestoreFirst extends Error {
   constructor(readonly save: Snapshot) { super("workspace_save_restore_first"); }
 }
-/** The proof is about these stored bytes and this list. Every later check reads the bytes again. */
-const restoreKey = (save: Snapshot) => `${save.id}:${save.sha256}:${save.manifestDigest}`;
+/** The proof is about this company's save, these stored bytes and this list. Every later check reads the bytes again. */
+const restoreKey = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
 
 async function passes(storage: StorageService, save: Snapshot, role: "candidate" | "successor" | "restore", signal?: AbortSignal) {
   const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
