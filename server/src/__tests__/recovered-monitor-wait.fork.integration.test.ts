@@ -17,6 +17,7 @@ import { resolveEnvironmentExecutionTarget } from "../services/environment-execu
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
+import { settleConversationTurnForRun } from "../services/agent-conversations.js";
 import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "../services/issue-monitors.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
@@ -403,6 +404,72 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     expect.soft(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: newerBlock });
     expect(await db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       inArray(issueRecoveryActions.status, ["active", "escalated"])))).toEqual([]);
+  }, 60_000);
+
+  it.each(["before checkout", "at hand-off", "recovered", "status change", "close", "reassign", "reschedule", "new time first", "Stop"])(
+    "honours a board update during a claimed check: %s", async change => {
+    const f = await recover(change === "status change" ? "in_progress" : "in_review", "review",
+      change === "recovered" ? "recovered check" : "ordinary check");
+    const { db, companyId, issueId, agentId } = f;
+    const at = new Date(Date.parse(f.monitor.nextCheckAt) + 1);
+    const check = await checkDispatch(f, true, at);
+    const starts: string[] = [];
+    const replacement = new Date(at.getTime() + 60_000);
+    let patched = false;
+    const patch = async () => {
+      if (patched) return;
+      const executionPolicy = { monitor: { nextCheckAt: replacement.toISOString() } };
+      if (change === "new time first") await request(board(f)).patch(`/api/issues/${issueId}`).send({ executionPolicy }).expect(200);
+      const fields = change === "close" ? { status: "cancelled" }
+        : change === "reassign" ? { status: "in_review", assigneeAgentId: null, assigneeUserId: f.userId }
+        : change === "reschedule" ? { status: "in_review", executionPolicy }
+        : { status: "in_review" };
+      await request(board(f)).patch(`/api/issues/${issueId}`).send(fields).expect(200);
+      if (change === "Stop") await heartbeatService(db).cancelRun(check!, "Stop", {
+        suppressImmediateRecovery: true, resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId },
+      });
+      patched = true;
+    };
+    const worker = heartbeatService(db, {
+      pluginWorkerManager: f.manager,
+      beforeRunAttempt: async () => { if (change === "before checkout") await patch(); },
+      beforeNativeRuntimeSelection: async runId => { if (runId === check && change !== "before checkout") await patch(); },
+      nativeSessionBackendFactory: ({ binding }) => { starts.push(binding.runId); throw new Error("The test ends where the agent would start"); },
+    });
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    expect(patched).toBe(true);
+    await worker.tickIssueMonitors(at);
+    await worker.tickIssueMonitors(at);
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, check!));
+    const repeated = ["before checkout", "at hand-off", "recovered"].includes(change);
+    expect(starts, run.errorCode ?? "").toEqual(repeated ? [check] : []);
+    if (!repeated) expect(run.status).toBe("cancelled");
+    const task = await f.task();
+    expect(task.monitorNextCheckAt).toEqual(change === "reschedule" || change === "new time first" ? replacement : null);
+    if (repeated) expect(task.monitorAttemptCount).toBe(1);
+  }, 60_000);
+
+  it("still releases a non-monitor execution on a repeated review status", async () => {
+    const f = await recover("in_review", "review", "ordinary check");
+    const [run] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      status: "running", contextSnapshot: { issueId: f.issueId, wakeReason: "issue_assigned" } }).returning();
+    await f.db.update(issues).set({ executionRunId: run.id, checkoutRunId: run.id }).where(eq(issues.id, f.issueId));
+    await request(board(f)).patch(`/api/issues/${f.issueId}`).send({ status: "in_review" }).expect(200);
+    expect(await f.task()).toMatchObject({ executionRunId: null, checkoutRunId: null });
+  }, 60_000);
+
+  it("keeps a board block between the recovered chat reply and settlement", async () => {
+    const f = await recover("in_progress", "chat");
+    await recoverCommittedNativeChatResponse(f.db, { companyId: f.companyId, issueId: f.issueId, runId: f.run.id });
+    await request(board(f)).patch(`/api/issues/${f.issueId}`).send({ status: "blocked", unblockDescriptor: newerBlock }).expect(200);
+    const blocked = await f.task();
+    expect(blocked.status).toBe("blocked");
+    await settleConversationTurnForRun(f.db, f.companyId, f.run.id);
+    expect(await f.task()).toMatchObject({ status: "blocked", statusVersion: blocked.statusVersion, unblockDescriptor: newerBlock });
+    await checkDispatch(f, false);
   }, 60_000);
 
   it("keeps a person's message that joined a queued check, although the task was blocked in between", async () => {
