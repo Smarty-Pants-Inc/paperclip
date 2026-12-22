@@ -199,6 +199,11 @@ export type AttentionItemDetail =
       } | null;
       blockedTaskCount?: number;
       images: AttentionDetailImage[];
+      /** Fork: what a person must do or decide, in the words of who asks; null when nobody said. */
+      needs?: string | null;
+      /** Fork: set when agents were asked first and could not move the task. */
+      stuckSince?: string;
+      triedBy?: string[];
     }
   | {
       kind: "budget";

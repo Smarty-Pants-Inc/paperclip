@@ -140,6 +140,7 @@ import {
   type BlockedAttentionIssue,
   type InteractionLaneRow,
 } from "./attention-source-lanes.js";
+import type { StuckTaskFacts } from "./recovery/stuck-task-agents-first.js";
 import {
   ATTENTION_STALE_AFTER_DAYS,
   ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS,
@@ -769,6 +770,9 @@ export function stripMarkdown(value: string) {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+/** Fork: the one sentence that says what a person must do stays whole, unless it is no sentence. */
+const STUCK_NEEDS_LENGTH = 300;
 
 function excerpt(value: unknown, maxLength = DETAIL_EXCERPT_LENGTH) {
   if (typeof value !== "string") return null;
@@ -2060,6 +2064,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }>>();
 
         const ownerCardIssueIds = new Set<string>();
+        // Fork: a stuck task's card says since when, who tried and what it needs of a person (stuck-task-agents-first.ts).
+        const stuckFacts = countsOnly ? new Map<string, StuckTaskFacts>() : await stuckGate.facts();
         for (const issue of blockedIssues) {
           const descriptor = issue.unblockDescriptor;
           const humanOwnerMatches = descriptor?.owner === "board"
@@ -2096,6 +2102,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
                 kind: "blocker",
                 blockingIssue: null,
                 images: [],
+                ...stuckFacts.get(issue.id),
+                needs: excerpt(stuckFacts.get(issue.id)?.needs ?? descriptor.action, STUCK_NEEDS_LENGTH),
               },
             }), {
               issueId: issue.id,
@@ -2159,6 +2167,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           if (stuckGate.on && ownerCardIssueIds.has(terminalIssueId)) continue;
           const dedupKey = `blocker:${terminalIssueId}`;
           const stuckSince = stuckGate.stuckSince(candidate.issue.id, terminalIssueId);
+          const stuckCard = stuckFacts.get(candidate.issue.id) ?? stuckFacts.get(terminalIssueId);
           if (!summaryOnly) {
             contextIssueIdByDedupKey.set(dedupKey, terminalIssueId);
             imageIssueIdByDedupKey.set(dedupKey, terminalIssueId);
@@ -2191,6 +2200,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               blockingIssue: null,
               blockedTaskCount: 0,
               images: [],
+              ...stuckCard,
+              needs: excerpt(stuckCard?.needs, STUCK_NEEDS_LENGTH),
             },
           }), { issueId: terminalIssueId }, {
             content: { state: candidate.state },

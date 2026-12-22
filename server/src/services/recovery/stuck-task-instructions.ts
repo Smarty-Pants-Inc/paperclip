@@ -8,4 +8,5 @@ export const STUCK_TASK_INSTRUCTIONS = [
   "- a task that only Retry can continue: press Retry on it if you hold the Retry permission (POST /api/issues/{id}/retry); if you do not, create a follow-up task under it that carries the remaining work;",
   "- work that is finished or no longer needed: close it.",
   "If only a person can act, block the task and name that person and the exact step. If you cannot move it, finish this review and say why: the next agent up the reporting chain is asked. Do not ask a person to press Retry.",
+  "If you cannot move it, end your last comment on this review with one line that starts with \"Needs:\" and says in one plain sentence what a person must do or decide. If no agent can move it, that sentence is what the person reads.",
 ].join("\n");

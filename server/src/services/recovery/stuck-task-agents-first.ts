@@ -30,8 +30,8 @@
  * A question, an approval, a sign-in, a permission and a block that an agent
  * declared are a person's move already. They never enter here.
  */
-import { and, desc, eq, gte, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import { activityLog, agents, agentWakeupRequests, approvals, companies, heartbeatRuns, issueApprovals, issueRecoveryActions, issueRecoveryFullPasses, issueThreadInteractions,
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { activityLog, agents, agentWakeupRequests, approvals, companies, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueRecoveryFullPasses, issueThreadInteractions,
   issueWatchdogs, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
@@ -123,6 +123,42 @@ export async function readStuckTaskRecords(db: Db, companyId: string): Promise<S
   return alive ? records : null;
 }
 
+/** What the card of a task its agents could not move says: since when it is stuck, who tried, and what it needs of a person. */
+export type StuckTaskFacts = { stuckSince: string; triedBy: string[]; needs: string | null };
+
+/** The line an agent ends its review with when it could not move the task (stuck-task-instructions.ts). */
+export function stuckTaskNeeds(body: string) {
+  return /^[ \t]*(?:[-*>][ \t]+)?(?:\*\*|__)?needs:(?:\*\*|__)?[ \t]*(\S.*)$/im.exec(body)?.[1]?.trim() ?? null;
+}
+
+/** `handed`: the tasks handed to a person, each with the time since it is stuck. */
+async function stuckTaskFacts(db: Db, companyId: string, handed: ReadonlyMap<string, Date>) {
+  const facts = new Map<string, StuckTaskFacts>([...handed].map(([id, since]) => [id, { stuckSince: since.toISOString(), triedBy: [], needs: null }]));
+  if (!facts.size) return facts;
+  const [asked, comments] = await Promise.all([
+    db.select({ issueId: activityLog.entityId, createdAt: activityLog.createdAt, agentName: agents.name })
+      .from(activityLog).innerJoin(agents, and(eq(agents.companyId, activityLog.companyId), eq(agents.id, activityLog.agentId)))
+      .where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), inArray(activityLog.entityId, [...facts.keys()]),
+        eq(activityLog.action, STUCK_TASK_AGENT_ASKED))).orderBy(asc(activityLog.createdAt), asc(activityLog.id)),
+    db.select({ issueId: issueWatchdogs.issueId, body: issueComments.body, createdAt: issueComments.createdAt })
+      .from(issueWatchdogs).innerJoin(issueComments, and(eq(issueComments.companyId, issueWatchdogs.companyId), eq(issueComments.issueId, issueWatchdogs.watchdogIssueId)))
+      .where(and(eq(issueWatchdogs.companyId, companyId), inArray(issueWatchdogs.issueId, [...facts.keys()]), isNotNull(issueComments.authorAgentId),
+        isNull(issueComments.deletedAt), sql`${issueComments.body} ~* 'needs:'`)).orderBy(asc(issueComments.createdAt), asc(issueComments.id)),
+  ]);
+  // What belongs to an earlier time the task was stuck does not count.
+  const now = (row: { issueId: string; createdAt: Date }) => row.createdAt >= handed.get(row.issueId)! ? facts.get(row.issueId) : undefined;
+  for (const step of asked) {
+    const entry = now(step);
+    if (entry && !entry.triedBy.includes(step.agentName)) entry.triedBy.push(step.agentName);
+  }
+  for (const comment of comments) {
+    const entry = now(comment);
+    // The last agent's sentence wins.
+    if (entry) entry.needs = stuckTaskNeeds(comment.body) ?? entry.needs;
+  }
+  return facts;
+}
+
 /** The feed's side of the rule. With the quiet period off every card shows as before. */
 export async function loadStuckTaskGate(db: Db, companyId: string, records: StuckTaskRecords | null, blocked: readonly BlockedRow[],
   reviews: ReadonlyArray<Pick<BlockedRow, "id" | "assigneeAgentId" | "updatedAt">>, now = Date.now()) {
@@ -148,6 +184,8 @@ export async function loadStuckTaskGate(db: Db, companyId: string, records: Stuc
     /** A block an agent or a person declared shows at once; one Paperclip wrote waits. */
     ownerCardDue: (issueId: string) => !platform.has(issueId) || personDue(issueId),
     handedToPerson: (issueId: string) => handed.has(issueId),
+    /** For the cards themselves; a count never reads them. */
+    facts: () => stuckTaskFacts(db, companyId, handed),
   };
 }
 
