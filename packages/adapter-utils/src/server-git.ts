@@ -12,6 +12,9 @@ import { resolvePaperclipInstanceRootForAdapter } from "./instance-root.js";
 
 export const REPOSITORY_UNREADABLE_CODE = "workspace_repository_unreadable";
 export const SAVED_SETTINGS_DAYS = 30;
+// Fork: what the folder of saved settings copies may hold in total, set-aside lock files included.
+const SAVED_SETTINGS_FILES = 1_000;
+const SAVED_SETTINGS_BYTES = 64 * 1024 * 1024;
 
 const PROBLEMS = {
   settings: "Git cannot read its settings",
@@ -465,6 +468,33 @@ async function sortSettings(repository: ServerRepository, settings: readonly Rep
   return { overrides, removed };
 }
 
+/** Fork: removes the oldest entries until the folder keeps to its total limit. `added`, the newest one, goes last.
+ * Anything that is not a file, or is larger than a settings file can be, is not kept. */
+async function keepSavedToLimit(root: string, added: string): Promise<void> {
+  const remove = (file: string) => fs.rm(file, { recursive: true, force: true });
+  const kept: { file: string; size: number; mtimeMs: number }[] = [];
+  let bytes = 0;
+  for (const name of await fs.readdir(root)) {
+    const file = path.join(root, name);
+    const stats = await fs.lstat(file).catch(() => null);
+    if (!stats) continue;
+    if (!stats.isFile() || stats.size > MAX_SETTINGS_BYTES) {
+      await remove(file);
+      continue;
+    }
+    kept.push({ file, size: stats.size, mtimeMs: stats.mtimeMs });
+    bytes += stats.size;
+  }
+  kept.sort((left, right) => Number(left.file === added) - Number(right.file === added) || left.mtimeMs - right.mtimeMs);
+  let files = kept.length;
+  for (const { file, size } of kept) {
+    if (files <= SAVED_SETTINGS_FILES && bytes <= SAVED_SETTINGS_BYTES) return;
+    await remove(file);
+    files -= 1;
+    bytes -= size;
+  }
+}
+
 export async function saveFirstCopy(file: string): Promise<boolean> {
   const content = await readLimitedBytes(file, MAX_SETTINGS_BYTES);
   if (!content) return false;
@@ -474,9 +504,11 @@ export async function saveFirstCopy(file: string): Promise<boolean> {
     const stats = await fs.lstat(path.join(root, name)).catch(() => null);
     if (stats && Date.now() - stats.mtimeMs > SAVED_SETTINGS_DAYS * 24 * 60 * 60 * 1000) await fs.rm(path.join(root, name), { force: true });
   }
-  await fs.writeFile(path.join(root, createHash("sha256").update(file).digest("hex")), content, { flag: "wx", mode: 0o600 }).catch((error: NodeJS.ErrnoException) => {
+  const copy = path.join(root, createHash("sha256").update(file).digest("hex"));
+  await fs.writeFile(copy, content, { flag: "wx", mode: 0o600 }).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "EEXIST") throw error;
   });
+  await keepSavedToLimit(root, copy);
   return true;
 }
 
@@ -493,6 +525,7 @@ async function moveLeftLockFile(lock: string, stamp: string | null, leftAfterMs:
   const aside = path.join(root, `${path.basename(lock)}-${randomUUID()}`);
   await fs.rename(lock, aside).catch(() => {});
   if ((await fs.lstat(aside).catch(() => null))?.ino !== found.ino) await fs.link(aside, lock).catch(() => {});
+  await keepSavedToLimit(root, aside);
 }
 
 export async function replaceLockedFile(file: string, mode: number, readNext: () => Promise<string | null>, leftAfterMs: number): Promise<void> {
