@@ -10,7 +10,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, aroundEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agents, closeRegisteredClients, companies, createDb, environmentLeases, environments,
+import { agents, authUsers, closeRegisteredClients, companies, companyMemberships, createDb, environmentLeases, environments,
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -25,7 +25,7 @@ import { passiveRemoteWorkspace } from "./remote-workspace-idle-proof.js";
 import { restoreRemoteWorkspaceArchive, workspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
 import { beginWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive,
-  uploadWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
+  retireWorkspaceSnapshot, uploadWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
 import { createSavedWorkspaceLoader, prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
 import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
 import { postgresErrorCode } from "./transient-lock-contention.js";
@@ -432,6 +432,24 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await cleanUpInOwnFolder(() => cleanUpWhenDue(older.id));
     await expectKept(older.id);
     await expectFirstNote(workspaceId, older.id);
+  }, 120_000);
+
+  it("deletes a compressed save that its owner retires, without a replacement that restores", async () => {
+    const { workspaceId, saved: retired } = await saveNext(null, "first\n", true);
+    const { saved: latest } = await saveNext(workspaceId, "second\n", false);
+    expect(retired.format).toBe(COMPRESSED);
+    await storage.deleteObject(ids.company, latest.objectKey!);
+    await cleanUpWhenDue(retired.id);
+    await expectKept(retired.id);
+
+    const actorId = randomUUID();
+    await db.insert(authUsers).values({ id: actorId, name: "Owner", email: `${actorId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ principalType: "user", principalId: actorId, companyId: ids.company, membershipRole: "owner" });
+    await retireWorkspaceSnapshot(db, { companyId: ids.company, workspaceId, snapshotId: retired.id, actorId });
+    await cleanUp();
+    expect(await state(retired)).toEqual(["superseded", true]);
+    await cleanUpWhenDue(retired.id);
+    expect(await state(retired)).toEqual(["deleted", false]);
   }, 120_000);
 
   // Pause the restore's HTTP response until the next save has actually committed. Its own
