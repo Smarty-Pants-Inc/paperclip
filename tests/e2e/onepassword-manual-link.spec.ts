@@ -230,6 +230,19 @@ async function dropNetworkAndReturn(page: Page, companyId: string) {
   await reread;
 }
 
+test("the vault list offers import from an AWS vault and from a 1Password vault", async ({ page }) => {
+  const company = await companyWithOnePasswordVault(page, "1Password and AWS vaults that import");
+  await readyAwsVault(page, company.id);
+  await page.goto(`/${company.prefix}/company/settings/secrets`);
+  await page.getByRole("tab", { name: "Vaults" }).click();
+  for (const vault of ["Team AWS", VAULT_NAME]) {
+    await page.getByRole("button", { name: `Actions for ${vault}`, exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: "Import secrets from it" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("menu")).toHaveCount(0);
+  }
+});
+
 const NOT_READY_REASON = "status is warning, and a 1Password link needs one that is ready";
 const GONE_REASON = "The vault you chose is no longer available.";
 

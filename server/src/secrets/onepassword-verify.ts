@@ -6,6 +6,8 @@ type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 /**
  * Verifies a 1Password field with one read and returns its SHA-256, for an internal comparison with a local version's
  * `value_sha256`. Not routed; nothing is stored, and the value never leaves the provider's worker.
+ * A matching digest shows that the field holds the same value, and does not mean that the field may be linked; a link
+ * still makes its own checks.
  *
  * - Without `pointer`: verifies the secret's stored reference (the secret must be a 1Password pointer).
  * - With `pointer`: verifies that pointer instead (the secret may still be local). `providerConfigId` must be this

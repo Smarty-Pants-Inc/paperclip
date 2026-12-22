@@ -446,6 +446,41 @@ describe("onepassword secrets provider through the real routes", () => {
     expect(await server.db.select().from(companySecrets).where(eq(companySecrets.companyId, f.companyId))).toHaveLength(1);
   });
 
+  it("refuses a 1Password reference in an import commit under another provider even when its name is already taken", async () => {
+    const f = await company();
+    f.ready();
+    const awsVault = await f.createAwsVault();
+    expect(awsVault.status, JSON.stringify(awsVault.body)).toBe(201);
+    const linked = await f.board("POST", `/companies/${f.companyId}/secrets`, {
+      name: "Deploy key", provider: "aws_secrets_manager", providerConfigId: awsVault.body.id, managedMode: "external_reference",
+      externalRef: AWS_ARN,
+    });
+    expect(linked.status, JSON.stringify(linked.body)).toBe(201);
+    const rows = () => server.db.select().from(companySecrets).where(eq(companySecrets.companyId, f.companyId));
+    const before = await rows();
+    expect(before).toHaveLength(1);
+    const reply = await f.board("POST", `/companies/${f.companyId}/secrets/remote-import`, {
+      providerConfigId: awsVault.body.id, secrets: [{ externalRef: ref(ITEM), name: "Deploy key" }],
+    });
+    expect(reply.status, JSON.stringify(reply.body)).toBe(200);
+    expect(reply.body).toMatchObject({
+      importedCount: 0, skippedCount: 0, errorCount: 1,
+      results: [{ externalRef: ref(ITEM), name: "Deploy key", status: "error", reason: ELSEWHERE, secretId: null }],
+    });
+    expect(await rows()).toEqual(before);
+  });
+
+  it("says in the providers list which providers list their vault's entries for import: AWS and 1Password", async () => {
+    const f = await company();
+    f.ready();
+    const providers = await f.board("GET", `/companies/${f.companyId}/secret-providers`);
+    expect(providers.status).toBe(200);
+    const listing = (providers.body as Array<{ id: string; listsRemoteSecrets?: boolean }>)
+      .filter((provider) => provider.listsRemoteSecrets === true).map((provider) => provider.id);
+    expect(listing.sort()).toEqual(["aws_secrets_manager", "onepassword"]);
+    expect(providers.body).toHaveLength(5);
+  });
+
   it("refuses a link to the company's 1Password vault in warning, before any call", async () => {
     const f = await company();
     f.ready();

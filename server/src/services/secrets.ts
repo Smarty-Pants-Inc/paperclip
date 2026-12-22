@@ -6310,6 +6310,27 @@ function createSecretService(db: Db | DbTransaction) {
         const key = normalizeSecretKey(selection.key?.trim() || name);
         const description = selection.description?.trim() || null;
         let prepared: PreparedSecretVersion | undefined;
+        // A name or key collision must not hide the refusal of another provider's reference, so it is reported before
+        // the conflict result. `linkExternalReference` is still the one gate before any link.
+        try {
+          assertNoOnePasswordReferenceElsewhere(providerId, externalRef);
+        } catch (error) {
+          results.push({
+            externalRef,
+            name,
+            key,
+            status: "error",
+            reason: remoteImportRowFailureReason(error, "Provider rejected this external reference", {
+              companyId,
+              provider: providerId,
+              providerConfigId: providerConfig.id,
+              operation: "remote_import.prepare_external_reference",
+            }),
+            secretId: null,
+            conflicts: [],
+          });
+          continue;
+        }
         const conflicts = remoteImportConflictsFor({
           providerConfigId: providerConfig.id,
           externalRef,

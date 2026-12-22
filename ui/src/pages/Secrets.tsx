@@ -245,9 +245,9 @@ const PROVIDER_ORDER: SecretProvider[] = [
 
 const ONEPASSWORD_VAULT_ID_RE = /^[a-z0-9]{26}$/i;
 
-/** Whether a provider's vaults list their entries for import: the descriptor's flag, or AWS for older servers. */
+/** Whether a provider's vaults list their entries for import: the descriptor's flag. */
 function providerListsRemoteSecrets(providers: SecretProviderDescriptor[], provider: SecretProvider): boolean {
-  return providers.find((entry) => entry.id === provider)?.listsRemoteSecrets ?? provider === "aws_secrets_manager";
+  return providers.find((entry) => entry.id === provider)?.listsRemoteSecrets === true;
 }
 
 function defaultProviderVaultStatus(provider: SecretProvider): SecretProviderConfigStatus {
@@ -4086,8 +4086,8 @@ function ProviderVaultCard({
   onSetDefault: () => void;
   onHealthCheck: () => void;
   onImportSecrets: () => void;
-  /** Whether this vault's provider lists entries for import. Defaults to AWS only, as before. */
-  canImportSecrets?: boolean;
+  /** Whether this vault's provider lists entries for import. */
+  canImportSecrets: boolean;
 }) {
   const blockReason = getProviderConfigBlockReason(config);
   const details = config.healthDetails;
@@ -4173,7 +4173,7 @@ function ProviderVaultCard({
           <DropdownMenuItem onSelect={onHealthCheck}>
             <RefreshCw className="h-4 w-4" /> Check connection
           </DropdownMenuItem>
-          {(canImportSecrets ?? config.provider === "aws_secrets_manager") ? (
+          {canImportSecrets ? (
             <DropdownMenuItem
               onSelect={onImportSecrets}
               disabled={Boolean(blockReason)}
