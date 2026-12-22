@@ -37,6 +37,12 @@ export async function supersededReviewStopProven(db: Db, run: StoppedRun): Promi
   const [coordinator] = await db.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner })
     .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)));
   if (coordinator && (coordinator.leaseOwner || !["committed", "applied", "terminal_failure"].includes(coordinator.phase))) return false;
+  return stoppedExecutionProven(db, run);
+}
+
+/** The run's environments are released, and its process or its remote environment has a stop record. A process id that is
+ * missing here proves nothing when the run was started on another host. */
+export async function stoppedExecutionProven(db: Db, run: StoppedRun): Promise<boolean> {
   if (!await nativeStopExecutionHasStopped(db, run)) return false;
   return (!run.processPid && !run.processGroupId) || await remoteExecutionHasStopped(db, run.companyId, run.id)
     || await recordedLocalExecutionStopped(db, run);

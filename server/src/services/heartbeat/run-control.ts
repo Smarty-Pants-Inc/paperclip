@@ -14,6 +14,7 @@ import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { settleSupersededReviewHold } from "../superseded-review-stop.js";
+import { settleStoppedFilesHold } from "../fresh-continuation-fallback.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
   type LeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
@@ -1257,6 +1258,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         !(await recordedLocalExecutionStopped(db, run))) return;
     const issueId = run.nativeIssueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     if (!issueId) return;
+    // Fork: a files hold that was given up before this proof came is settled into the continuation that already moved on.
+    if (run.runtimeMode === "native" && run.status === "cancelled" && !activeRunExecutions.has(run.id))
+      await settleStoppedFilesHold(db, { companyId: run.companyId, issueId, runId: run.id });
     // Fork: the cleanup that proves a native stop resumes the task here. The proof ends the system's hold of a superseded
     // review, also when no saved request can be admitted now.
     const reviewEnded = run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === "github_review_superseded" &&
