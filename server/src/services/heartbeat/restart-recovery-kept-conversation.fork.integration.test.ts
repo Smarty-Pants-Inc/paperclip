@@ -9,7 +9,7 @@ import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import {
   agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, authAccounts, authUsers, companies, companyMemberships, principalPermissionGrants,
-  createDb, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
+  createDb, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, runIdentityContexts,
 } from "@paperclipai/db";
 import { createApp } from "../../app.js";
 import { createBetterAuthInstance, createBetterAuthHandler, resolveBetterAuthSession } from "../../auth/better-auth.js";
@@ -982,6 +982,94 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const account = carrier.contextSnapshot?.aiConnection as { sessionIdentity?: string } | undefined;
     expect(account?.sessionIdentity?.split(":").slice(0, 2)).toEqual([grantId, author]);
   }
+
+  realProcessIt.each(["B before settlement", "B responsible without input", "B before two losses", "A before settlement"])(
+    "a transient restart after process loss checks its person: %s", async order => {
+    const issueId = randomUUID(), lost = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Interrupted ledger", status: "in_progress",
+      assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+    await taskDirectory(issueId);
+    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", manualUserWake: true, reason: "manual",
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, taskId: issueId } });
+    await drain();
+    const [prior] = await runs(issueId);
+    expect(prior?.nativeSessionId).toBeTruthy();
+    await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "in_progress" });
+    const earlier = order === "B before two losses" ? randomUUID() : null;
+    if (earlier) {
+      await db.insert(heartbeatRuns).values({ id: earlier, companyId, agentId, issueId, runtimeMode: "legacy", status: "failed",
+        errorCode: "process_lost", responsibleUserId: owner, executionStage: "preparing", finishedAt: new Date(), contextSnapshot: { issueId } });
+      await issueService(db).addComment(issueId, "Check the cherry ledger.", { userId: commenter });
+    }
+    await db.insert(heartbeatRuns).values({ id: lost, companyId, agentId, issueId, runtimeMode: "legacy", status: "running",
+      ...(earlier ? { retryOfRunId: earlier, scheduledRetryReason: "server_restart" } : {}),
+      invocationSource: "assignment", triggerDetail: "system", responsibleUserId: owner, executionStage: "preparing",
+      controllerBootId: randomUUID(), controllerProcess: { ...currentControllerProcessStamp(), processStartedAt: new Date(Date.now() - 120_000).toISOString() },
+      controllerLeaseExpiresAt: sql`clock_timestamp() - interval '1 millisecond'`, startedAt: new Date(),
+      runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } }, contextSnapshot: { issueId, taskId: issueId } });
+    await db.update(issues).set({ executionRunId: lost }).where(taskWhere(issueId));
+    const keep = order === "A before settlement";
+    if (!earlier && order !== "B responsible without input") await issueService(db).addComment(issueId, "Check the cherry ledger.",
+      { userId: keep ? owner : commenter });
+    await heartbeat.reapOrphanedRuns();
+    const [source, scheduled] = (await runs(issueId)).slice(-2);
+    expect(source).toMatchObject({ status: "failed", errorCode: "process_lost", responsibleUserId: owner });
+    expect(scheduled).toMatchObject({ retryOfRunId: lost, contextSnapshot: { wakeReason: "transient_failure_retry" } });
+    if (order === "B responsible without input") {
+      // Isolate the effective identity from the comment check. Merely changing
+      // the seed user would inherit A again at dispatch. Keep retry_of_run_id.
+      const identity = randomUUID();
+      await db.insert(runIdentityContexts).values({ id: identity, companyId, runId: scheduled!.id, responsibleUserId: commenter,
+        revision: 1, cause: "dispatch", correlationId: "dispatch", status: "accepted", acceptedAt: new Date() });
+      await db.update(heartbeatRuns).set({ responsibleUserId: commenter, activeIdentityContextId: identity,
+        contextSnapshot: sql`(${heartbeatRuns.contextSnapshot} - 'retryOfRunId') || jsonb_build_object('responsibleUserId', ${commenter}::text)` })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scheduled!.id)));
+    }
+    await heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 300_000));
+    await drain();
+    const next = (await runs(issueId)).at(-1)!;
+    expect(next).toMatchObject({ id: scheduled!.id, status: "succeeded" });
+    if (order === "B responsible without input") expect(next.responsibleUserId).toBe(commenter);
+    else {
+      const delivered = await db.select({ id: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+        sql`position('Check the cherry ledger.' in ${heartbeatRunEvents.payload}::text) > 0`));
+      expect(delivered).toEqual([{ id: next.id }]);
+    }
+    expect(next.nativeSessionId === prior!.nativeSessionId).toBe(keep);
+    expect((await opens()).at(-1)).toBe(`${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`);
+  }, 60_000);
+
+  realProcessIt.each(["A then B", "B then A", "both on shared grant", "same person", "peer note"])(
+    "a queued automatic restart Retry checks the authors on its shared account: %s", async order => {
+    const interruptedPerson = order === "B then A" ? commenter : owner;
+    const keep = order === "same person" || order === "peer note";
+    const sender = keep || interruptedPerson === commenter ? owner : commenter;
+    const f = await interrupted({ actor: interruptedPerson, writer: interruptedPerson, owned: true });
+    const release = await occupySlot();
+    const receipt = await retry(f.runId, interruptedPerson);
+    const queued = (await runs(f.issueId)).at(-1)!;
+    expect(queued).toMatchObject({ status: "queued", contextSnapshot: { taskRetryRequestId: receipt } });
+    const peer = order === "peer note";
+    const text = peer ? "Inspect the peer ledger." : "Check the maple ledger once.";
+    if (order === "both on shared grant") await db.insert(issueComments).values({ companyId, issueId: f.issueId,
+      authorType: "user", authorUserId: owner, body: "Include the maple ledger." });
+    const id = peer ? await peerSend(f.issueId) : (await (await openBoard(sender, true))
+      .post(`/api/issues/${f.issueId}/comments`).send({ body: text }).expect(201)).body.id;
+    await waitForCondition("message joined the queued Retry", async () => (await taskWakes(f.issueId))
+      .some(w => w.payload?.commentId === id && w.runId === queued.id));
+    await release();
+    await drain();
+    const next = (await runs(f.issueId)).at(-1)!;
+    expect(next).toMatchObject({ id: queued.id, status: "succeeded", contextSnapshot: { aiConnection: { grantId } } });
+    const deliveries = await db.select({ id: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+      sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`));
+    expect(deliveries).toEqual([{ id: queued.id }]);
+    expect(next.nativeSessionId === f.prior.nativeSessionId).toBe(keep);
+    expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`,
+      `${keep ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
+  }, 60_000);
 
   realProcessIt("an automatic Retry stays with the interrupted commenter when that person sends after claim", async () => {
     const f = await interrupted({ actor: commenter });
