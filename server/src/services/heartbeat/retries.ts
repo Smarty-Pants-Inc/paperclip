@@ -866,10 +866,17 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const shouldQuarantineWorkspaceForRetry =
       workspaceValidationRetryPayload !== null &&
       Object.keys(workspaceValidationRetryPayload).length > 0;
+    // A system recovery marker asks only its own restoration run to reopen the conversation. Its bounded retry
+    // continues from the kept task pointer, so it must not carry that per-attempt fresh request forward.
+    const retrySourceContext = { ...contextSnapshot };
+    if (retrySourceContext.forceFreshSession === true
+      && readNonEmptyString(retrySourceContext.wakeReason) === "issue_recovery_action_restored") {
+      delete retrySourceContext.forceFreshSession;
+    }
     const retryContextSnapshot: Record<string, unknown> = withRecoveryContext(
       {
         ...(parkQuota ? parseObject(quotaWait.recoveredInput) : {}),
-        ...contextSnapshot,
+        ...retrySourceContext,
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
         // The normal transient backoff must not outlive a newly linked approval.
