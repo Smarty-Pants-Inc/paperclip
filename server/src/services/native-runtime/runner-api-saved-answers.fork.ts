@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import type { Readable } from "node:stream";
+import { readBoundedResponse } from "./runner-api-client.js";
 import type { RunnerApiResponseBody } from "./runner-api-response.js";
 
 // Fork-only. What one run has already saved, so that a later page of the same read is cut from that file, and a repeated
@@ -137,7 +138,7 @@ export class RunnerApiSavedAnswers {
       if (response.status === 206 && response.headers.get("etag") === `"${artifact.sha256}"`
         && response.headers.get("content-range") === `bytes ${start}-${end}/${artifact.byteSize}`
         && Number(response.headers.get("content-length") ?? end - start + 1) === end - start + 1) {
-        bytes = Buffer.from(await response.arrayBuffer());
+        bytes = await readBoundedResponse(response, end - start + 1); // Stops while it reads, whatever the headers said.
       } else await response.body?.cancel();
     } catch { /* A read that fails or stalls is answered by a fresh one. */ }
     if (bytes?.length === end - start + 1 && this.#intact(bytes, pieces!, firstPiece)) {

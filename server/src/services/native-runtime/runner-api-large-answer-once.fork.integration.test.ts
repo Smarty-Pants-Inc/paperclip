@@ -286,6 +286,32 @@ it.each(["every byte", "the last byte"])("never sends a fresh first page on to a
   expect(answers(commentsPath(fixture.issueId))).toBe(2);
 });
 
+it("stops reading a saved page at the bytes it asked for, and then reads fresh", async () => {
+  const fixture = await server.fixture();
+  await addComments(fixture, ["m".repeat(120_000)]);
+  const first = await readComments(fixture.authority, fixture.issueId, 0);
+  const file = first.artifact!;
+  const chunk = 64 * 1024;
+  let asked = 0, sent = 0;
+  // The headers promise the range that was asked for. The body goes on far beyond it.
+  network.mockImplementationOnce(async (_url, init) => {
+    const range = new Headers(init?.headers).get("range")!.slice("bytes=".length);
+    const [start, end] = range.split("-").map(Number);
+    asked = end! - start! + 1;
+    return new Response(new ReadableStream({ pull(controller) {
+      if (sent >= 16 * 1024 * 1024) return controller.close();
+      sent += chunk;
+      controller.enqueue(new Uint8Array(chunk));
+    } }), { status: 206, headers: { etag: `"${file.sha256}"`, "content-range": `bytes ${range}/${file.byteSize}` } });
+  });
+  const second = await readComments(fixture.authority, fixture.issueId, PAGE);
+  expect(second).toMatchObject({ ok: true, status: 200, responseText: { offsetBytes: PAGE } });
+  expect(second.savedAt).toBeUndefined();
+  expect(first.data + second.data).toBe((await storedBytes(file.artifactId)).subarray(0, 2 * PAGE).toString());
+  expect(asked).toBeGreaterThan(0);
+  expect(sent).toBeLessThanOrEqual(asked + 2 * chunk);
+});
+
 it.runIf(process.platform === "linux")("saves a new file after a download has found the saved one damaged", async () => {
   const fixture = await server.fixture();
   await addComments(fixture, ["f".repeat(60_000)]);
