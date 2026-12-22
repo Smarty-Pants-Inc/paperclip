@@ -293,12 +293,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a task given to another per
       expect(session.status, session.text).toBe(201);
       const headers = { "Content-Type": "application/json", "x-paperclip-tool-gateway-token": session.body.token };
       const listed = await (await fetch(`${server.apiUrl}/api/tool-gateway/tools`, { headers })).text();
-      const name = (JSON.parse(listed).tools as Array<{ name: string; upstreamToolName?: string }> | undefined)?.find(tool => JSON.stringify(tool).includes("notes_read"))?.name;
+      const name = (JSON.parse(listed) as Array<{ name: string }>).find(tool => JSON.stringify(tool).includes("notes_read"))?.name;
       const used = await fetch(`${server.apiUrl}/api/tool-gateway/tools/call`, { method: "POST", headers, body: JSON.stringify({ tool: name ?? "notes_read", parameters: {} }) });
-      return `${name ? "listed" : "not listed"} ${used.status} ${(await used.text()).slice(0, 300)} ${listed.slice(0, 700)}`;
+      return `${name ? "listed" : "not listed"} ${used.status} ${(await used.text()).slice(0, 300)}`;
     };
-    const seen = { asker: await use(asker), asker2: await use(asker2), boss: await use(boss) };
-    (await import("node:fs")).writeFileSync("/tmp/conn.json", JSON.stringify(seen, null, 1));
+    // Neither a member's nor another owner's run may use it, although it is installed on the agent and delegated to it.
+    expect.soft(await use(asker)).toContain("user_authorization_required");
+    expect.soft(await use(asker2)).toContain("user_authorization_required");
+    // Its owner's run gets past the grant. This made-up connection has no address, so the call ends there.
+    expect.soft(await use(boss)).toContain("mcp_remote_url_missing");
   });
 
   it("refuses with the owner's name and writes nothing when the owner chose no", async () => {
