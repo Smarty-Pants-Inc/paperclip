@@ -241,8 +241,9 @@ const LATER_WARM_HOLDERS_MAX = 16;
  * Fork: the live owner that a run waits for, and asks to hand the conversation over. That is the named run's controller. But
  * its record of a close speaks for one session, the one a single run held, and not for the conversation: a later run may have
  * opened the next session on another controller and ended without success, so nobody names it. Then that later run is the
- * owner, judged by its own controller, idle time and close record. A run that never started a Runner (it waited, was turned
- * away or was stopped before) holds nothing, and what this process holds itself it knows without asking.
+ * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
+ * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
+ * the run has ended, only an event its Runner sent proves one. What this process holds itself it knows without asking.
  */
 export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
@@ -267,7 +268,7 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
     .where(and(eq(holder.companyId, owner.companyId), eq(holder.id, typeof heldByRunId === "string" ? heldByRunId : owner.runId),
       exists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
         eq(heartbeatRunEvents.runId, heartbeatRuns.id), or(isNotNull(heartbeatRunEvents.sourceEventId),
-          inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES])))))))
+          and(isNull(heartbeatRuns.finishedAt), inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES]))))))))
     .orderBy(desc(sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})`)).limit(LATER_WARM_HOLDERS_MAX);
   for (const run of later) {
     const policy = persistedWarmLifecyclePolicy(run.profile);
