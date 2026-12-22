@@ -167,7 +167,7 @@ type RunnerStart = { holder: SandboxRunnerHolder; boot: string; ticks: bigint };
  * (`linux:<boot id>:<start ticks>` in its identity), and the sandbox's current boot. Null when the
  * record cannot be read whole, names no Runner, or names one whose start it does not carry.
  */
-async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<{ starts: RunnerStart[]; current: string } | null> {
+async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot: string, allowEmpty = false): Promise<{ starts: RunnerStart[]; current: string } | null> {
   const listed = await runner.execute({
     command: "sh",
     args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-boot-proof", runtimeRoot, ""],
@@ -182,7 +182,7 @@ async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot
   if (!end || Number(end[1]) !== count || createHash("sha256").update(rows).digest("hex") !== end[2]) return null;
   // A row that does not parse is a Runner whose start this cannot read: it proves nothing.
   const holders = parseSandboxRunnerHolders(rows);
-  if (holders.length === 0 || holders.length !== count) return null;
+  if ((!allowEmpty && holders.length === 0) || holders.length !== count) return null;
   const boot = await runner.execute({ command: "cat", args: ["/proc/sys/kernel/random/boot_id"], bypassSession: true, timeoutMs: 10_000 })
     .catch(() => null);
   const current = boot && !boot.timedOut && boot.exitCode === 0 ? boot.stdout.trim().toLowerCase() : "";
@@ -203,9 +203,42 @@ async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot
  * brings back. False when the record cannot be read whole, names no Runner, or names one without a boot
  * or on the current boot: then a Runner, or a tool it started, may still be writing the files.
  */
-export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<boolean> {
-  const read = await readRunnerStarts(runner, runtimeRoot);
-  return read !== null && read.starts.every(start => start.boot !== read.current);
+export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntimeRunner, runtimeRoot: string,
+  expected?: CheckedIdleRunner & { missing: boolean }): Promise<boolean> {
+  const read = await readRunnerStarts(runner, runtimeRoot, expected?.missing);
+  if (!read || !read.starts.every(start => start.boot !== read.current)) return false;
+  if (!expected) return true;
+  // Fork: the idle close belongs to one exact predecessor, never to a
+  // different Runner merely because its marker survived a reboot.
+  const match = read.starts.find(({ holder }) => holder.identityPath === expected.identityPath)?.holder;
+  if (!expected.missing) return Boolean(match && match.idle && match.runId === expected.runId && match.nonce === expected.nonce
+    && match.runnerInstanceId === expected.runnerInstanceId && match.pid === expected.pid
+    && match.processStartFingerprint === expected.processStartFingerprint);
+  // A marker missing on the *second* probe still has a checked start on
+  // the first probe of this acquisition. Require a different boot and prove
+  // the path stayed absent, not inaccessible, replaced or a dangling link.
+  const boot = /^linux:([^:]+):[0-9]+$/.exec(expected.processStartFingerprint)?.[1]?.toLowerCase();
+  if (match || !boot || !BOOT_ID_PATTERN.test(boot) || boot === read.current) return false;
+  const absent = await runner.execute({ command: "sh", args: ["-c",
+    'd=${1%/*}; test -d "$d" && test ! -L "$d" && test -r "$d" && test -x "$d" && test ! -L "$1" && test ! -e "$1"',
+    "paperclip-runner-marker-absent", expected.identityPath], bypassSession: true, timeoutMs: 10_000 }).catch(() => null);
+  return absent?.exitCode === 0 && !absent.timedOut;
+}
+
+export type CheckedIdleRunner = Omit<SandboxRunnerHolder, "idle" | "runId" | "processStartFingerprint"> & {
+  runId: string; processStartFingerprint: string;
+};
+
+// Fork: diagnostics only. Never signal these processes or read their argv.
+export async function unattributedProcessNames(runner: CommandManagedRuntimeRunner, remaining: unknown): Promise<string[]> {
+  if (!Array.isArray(remaining)) return [];
+  const pids = remaining.filter(id => Number.isSafeInteger(id) && id > 0).slice(0, 16).map(String);
+  if (!pids.length) return [];
+  const result = await runner.execute({ command: "sh", args: ["-c",
+    'for pid do cat "/proc/$pid/comm" 2>/dev/null || :; done', "paperclip-runner-orphan-names", ...pids],
+    bypassSession: true, timeoutMs: 2_000 }).catch(() => null);
+  if (!result || result.timedOut || result.exitCode !== 0) return [];
+  return [...new Set(result.stdout.split("\n").filter(name => /^[A-Za-z0-9_.+-]{1,15}$/.test(name)))].slice(0, 16);
 }
 
 const ENDED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
