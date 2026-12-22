@@ -169,10 +169,7 @@ export const SHOWN_RUN_FIELDS: ReadonlySet<string> = new Set([
 export const SHOWN_EXECUTION_FIELDS: ReadonlySet<string> = new Set(["canStop", "phase", "label", "cause", "lastConfirmedActivityAt",
   "retryAt", "attempt", "maxAttempts", "recoveryOwner", "permittedActions", "predecessorRunId", "successorRunId", "agentQueue"]);
 
-/**
- * The same for an activity or audit entry. `actedVia` (the key or assistant a person acted through, from the row's
- * server-only column) is set only from the person's verified request, so it can never quote what a run read.
- */
+/** The same for an activity or audit entry. The entry keeps its `actedVia` field, emptied by `withoutActivityContent`. */
 export const SHOWN_ACTIVITY_FIELDS: ReadonlySet<string> = new Set(["id", "companyId", "actorType", "actorId", "actorName", "action",
   "entityType", "entityId", "agentId", "runId", "responsibleUserId", "createdAt", "actedVia"]);
 
@@ -362,6 +359,8 @@ function withoutActivityContent<T extends object>(row: T): T {
   return {
     ...onlyFields(row, SHOWN_ACTIVITY_FIELDS),
     details: null,
+    // Which key or assistant a person used, and the name they gave it, is hidden with the rest of the entry.
+    ...("actedVia" in row ? { actedVia: null } : {}),
     ...(entity === undefined ? {} : { entity: entity && { issue: entity.issue ?? null, comment: null, document: entity.document ?? null } }),
   } as T;
 }

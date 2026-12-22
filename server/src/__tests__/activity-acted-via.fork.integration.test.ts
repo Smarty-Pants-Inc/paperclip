@@ -17,7 +17,7 @@ import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { WebSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issues, principalPermissionGrants, type Db } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issues, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -530,6 +530,54 @@ const support = await getEmbeddedPostgresTestSupport();
       row.action === "board_api_key.revoked" && row.actorId === userId && row.details?.boardApiKeyId === keyId);
     expect((await revokeRow(companyId))?.actedVia).toEqual({ kind: "user_key", keyId, keyName: KEY_NAME });
     expect((await revokeRow(otherId))?.actedVia).toBeNull();
+  });
+
+  it("hides the key from a support session on a row whose details it hides, in all three activity views", async () => {
+    const { userId, companyId } = await setup();
+    const { keyId, token } = await makeKey(userId, companyId);
+    const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(withKey(token)).send({ title: "Label the example boxes", status: "todo" });
+    expect(created.status, failure(created)).toBe(201);
+    const issueId = created.body.id as string;
+    // A support session sees a tool entry's details only when it knows the entry's source. This one names none.
+    const profile = await request(origin).post(`/api/companies/${companyId}/tools/profiles`).set(withKey(token))
+      .send({ profileKey: "example-profile", name: "Example profile" });
+    expect(profile.status, failure(profile)).toBe(201);
+    // The same kind of entry on the task, so that the task's own activity has one too.
+    await db.insert(activityLog).values({ companyId, actorType: "user", actorId: userId, action: "tool_example.noted", entityType: "issue", entityId: issueId,
+      details: { note: "Hidden from support." }, actedVia: { kind: "user_key", keyId, keyName: KEY_NAME } });
+
+    // Paperclip staff arrive with Cloud's trusted headers and the support marker; this one may read the company in full.
+    const staffId = `staff-${randomUUID().slice(0, 8)}`;
+    await db.insert(authUsers).values({ id: staffId, name: "Example Staff", email: `${staffId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: staffId, membershipRole: "owner", status: "active" });
+    await db.insert(principalPermissionGrants).values([userId, staffId].map((principalId) =>
+      ({ companyId, principalType: "user" as const, principalId, permissionKey: "audit:view_agent_actions" as const }))).onConflictDoNothing();
+    const tenantToken = randomBytes(24).toString("hex");
+    const previousToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+    process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = tenantToken;
+    try {
+      const support = { "x-paperclip-cloud-tenant-token": tenantToken, "x-paperclip-cloud-user-id": staffId, "x-paperclip-cloud-user-email": `${staffId}@example.test`,
+        "x-paperclip-cloud-stack-id": "stack-example", "x-paperclip-cloud-stack-role": "owner", "x-paperclip-cloud-support-session": "1", origin };
+      const views = {
+        company: { path: `/api/companies/${companyId}/activity?limit=200`, action: "tool_profile.created" },
+        audit: { path: `/api/companies/${companyId}/audit/agent-actions?actorScope=all&limit=200`, action: "tool_profile.created" },
+        task: { path: `/api/issues/${issueId}/activity`, action: "tool_example.noted" },
+      };
+      for (const [view, { path, action }] of Object.entries(views)) {
+        const read = async (headers: Record<string, string>) => {
+          const res = await request(origin).get(path).set(headers);
+          expect(res.status, `${view}: ${failure(res)}`).toBe(200);
+          const rows = (Array.isArray(res.body) ? res.body : res.body.items) as ActivityRow[];
+          const row = rows.find((entry) => entry.action === action);
+          return { view, actorId: row?.actorId, details: Boolean(row?.details), actedVia: actedVia(row) };
+        };
+        expect(await read(asPerson(userId))).toEqual({ view, actorId: userId, details: true, actedVia: { kind: "user_key", keyId, keyName: KEY_NAME } });
+        expect(await read(support)).toEqual({ view, actorId: userId, details: false, actedVia: null });
+      }
+    } finally {
+      if (previousToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+      else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = previousToken;
+    }
   });
 
   it("omits the origin from a private task's plugin event and plugin audit search", async () => {
