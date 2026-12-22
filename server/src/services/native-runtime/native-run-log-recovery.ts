@@ -364,6 +364,9 @@ export async function recoverSettledNativeRunLog(
             companyId, agentId: binding[2]!, runId, eventType: "run_log.repair_deferred", stream: "system", level: "warn",
             message: "Native run log repair is incomplete", payload: { reason: DEFERRED, retryAfterMs },
           });
+        }).catch(() => {
+          // Failure to save the pause must not replace the original coverage or storage error.
+          logger.warn({ runId }, "Could not record the native run log repair pause");
         });
       }
       throw error;
