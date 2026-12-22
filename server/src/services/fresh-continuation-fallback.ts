@@ -206,6 +206,8 @@ export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.
  */
 export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot" | "resultJson">): Promise<boolean> {
+  // Fork: a failed upload does not cancel the request to start a new conversation.
+  if (run.contextSnapshot?.forceFreshSession === true && failedAtRunnerStageUpload(run)) return false;
   if (run.runtimeMode !== "native" || !(failedOnlyOnControllerLease(run) || failedAtRunnerStageUpload(run))) return false;
   return await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) === "provider_not_started";
 }
@@ -234,7 +236,7 @@ async function restartCanKeepSession(tx: Pick<Db, "select">, run: typeof heartbe
   const context = object(run.contextSnapshot);
   const sealed = object(context.firstTurnQueuedInput).commentIds;
   const carried = object(run.resultJson?.continuedSessionInput).commentIds;
-  if (context.commentId || context.wakeCommentId || queuedCommentIdsFromRunContext(context).length
+  if (context.forceFreshSession === true || context.commentId || context.wakeCommentId || queuedCommentIdsFromRunContext(context).length
     || (Array.isArray(sealed) && sealed.length) || (Array.isArray(carried) && carried.length)
     || Object.keys(object(run.resultJson?.queuedSteeringAcknowledgements)).length) return false;
 

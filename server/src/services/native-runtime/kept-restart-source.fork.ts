@@ -42,7 +42,8 @@ export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, che
     phase: nativeRunFinalizations.phase, result: nativeRunFinalizations.resultId,
   }).from(agentTaskSessions).innerJoin(failed, and(eq(failed.companyId, companyId), eq(failed.agentId, agentId),
     eq(failed.id, source.id), eq(failed.nativeIssueId, issueId), eq(failed.nativeSessionId, sessionId),
-    eq(failed.runtimeMode, "native"), eq(failed.status, "failed")))
+    eq(failed.runtimeMode, "native"), eq(failed.status, "failed"),
+    sql`${failed.contextSnapshot}->>'forceFreshSession' is distinct from 'true'`))
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
       stage ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${failed.createdAt}, ${failed.id})` : eq(heartbeatRuns.id, source.id)))

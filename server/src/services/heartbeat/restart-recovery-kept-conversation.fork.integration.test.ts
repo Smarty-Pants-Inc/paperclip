@@ -484,6 +484,33 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(await opens()).toEqual([`thread/start:thread-${previous.nativeSessionId}`, `thread/resume:thread-${previous.nativeSessionId}`]);
   }, 60_000);
 
+  realProcessIt.each(["Retry", "recorded", "upload", "upload Retry", "earlier upload"])(
+    "respects the interrupted run's fresh request: %s", async mode => {
+    const automatic = mode.endsWith("Retry");
+    const f = mode === "earlier upload" ? await lostUpload(owner, 2)
+      : { ...await interrupted({ actor: owner, hold: !automatic, owned: automatic }), earlier: null };
+    // The request survives in context even if preparation stops before it
+    // assigns a native session. A different run still owns the old pointer.
+    await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"forceFreshSession":true}'::jsonb`,
+      ...(mode.startsWith("upload") ? { error: "Boat signed upload failed" } : {}),
+    }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, f.earlier ?? f.runId)));
+    if (automatic) {
+      const receipt = await requestTaskRetry({ db, companyId, issueId: f.issueId, actorId: owner,
+        actorSource: "session", initiatedBy: "restart_recovery", observedRunId: f.runId, idempotencyKey: `native-restart:${f.runId}` });
+      expect(receipt.accepted).toBe(true);
+      await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
+    } else {
+      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+        .toMatchObject({ kind: "continued", delivery: "recorded" });
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+    }
+    await drain();
+    const next = (await runs(f.issueId)).at(-1)!;
+    expect(next.status).toBe("succeeded");
+    expect.soft(next.nativeSessionId).not.toBe(f.prior.nativeSessionId);
+    expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`, `thread/start:thread-${next.nativeSessionId}`]);
+  }, 60_000);
+
   realProcessIt.each([["Retry", "owner"], ["recorded", "owner"], ["Retry", "commenter"], ["recorded", "commenter"]])(
     "a restart without waiting input keeps the original writer's thread: %s, %s", async (mode, writer) => {
     const actor = writer === "owner" ? owner : commenter;
