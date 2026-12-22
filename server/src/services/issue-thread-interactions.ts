@@ -262,7 +262,7 @@ type CreateInteractionOptions = {
   allowAgentHumanOnlyQuestion?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
-  /** Fork: the runner tool and the agent's API route. The person an agent names must belong to the task's company, or no page lets them answer. */
+  /** Fork: the runner tool sets it; the agent's API route needs no flag. The person an agent names must belong to the task's company, or no page lets them answer. */
   requireMemberAddressee?: boolean;
   /** Runs once, in the insert transaction, only when this call created the card (never on an idempotent replay). */
   afterInsertInTransaction?: (tx: Db, row: IssueThreadInteractionRow) => Promise<void>;
@@ -5888,7 +5888,9 @@ export function issueThreadInteractionService(
             throw conflict("Cannot create an interaction on a closed issue");
           }
           if (agentNamedUserId) {
-            await assertAgentNamedAddresseeAllowed(tx as unknown as Db, issue, issueRow, agentNamedUserId, options.requireMemberAddressee === true); // Fork: an agent's card shares nothing.
+            // Fork: an agent's card shares nothing. A request on the API route carries the agent's own sign-in; the runner tool asks by its option.
+            await assertAgentNamedAddresseeAllowed(tx as unknown as Db, issue, issueRow, agentNamedUserId,
+              options.requireMemberAddressee === true || actor.authorizationActor?.type === "agent");
           } else if (data.addresseeUserId) {
             await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);
           }
