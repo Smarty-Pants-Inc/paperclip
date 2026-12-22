@@ -139,7 +139,7 @@ keeps the one-second deadline. A record may wait only while all of these hold:
   plugin session also count. A chat run counts as watched for its first minute, and a run taken over from another process for 15 seconds.
 - **The process can hear.** If nothing has arrived on the topic for 30 seconds, not even a process's own beat, no log waits.
 
-A batch still goes out at 1 MiB, when somebody starts to watch, on Stop, on shutdown and at the end of the run. One background write
+A waiting batch still goes out at 256 KiB, when somebody starts to watch, on Stop, on shutdown and at the end of the run. One background write
 sends one `heartbeat.run.log` notice, for its last record. A page that opens later sees the gap before that record and reads the log.
 
 **Event rows are the only durable copy of a waiting record.** Code that removes event rows must first check, when it removes them,
@@ -152,6 +152,7 @@ Defaults and fixed safeguards:
 | Dirty batch deadline | 1 second, configurable from 1 ms to 30 seconds |
 | Dirty batch deadline of an unwatched run (fork) | As above, or `PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS`, 1 to 30 seconds |
 | Segment target | 1 MiB |
+| Segment target of a waiting batch (fork) | 256 KiB |
 | Pending bytes per writer | 8 MiB |
 | Pending run-log bytes per process | 64 MiB |
 | Additional waiting admission | 8 MiB / 32 calls per process |

@@ -248,6 +248,19 @@ describe("the log of a run that nobody watches", () => {
     await controller.finish();
   }, 120_000);
 
+  it("does not hold more than a small batch of a busy run", async () => {
+    const run = await startRun();
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    const long: Shape = { eventType: "item.delta", payload: { kind: "agentMessage", text: "y".repeat(30_000) } };
+    let last = 0;
+    for (let piece = 0; piece < 9; piece++) ({ at: last } = await controller.emit(long));
+    const published = await objects.published(run.runId, publication => publication.end > 0);
+    expect(published.at - last).toBeLessThan(LONG_MS / 3);
+    expect(published.end).toBeGreaterThan(256 * 1024);
+    await controller.finish();
+    expect((await readLog(run.runId)).events).toHaveLength(9);
+  }, 120_000);
+
   it("does not hold a chat's first words", async () => {
     const run = await startRun({ chat: true });
     const controller = await run.controller({ backgroundMs: LONG_MS });
