@@ -68,7 +68,7 @@ export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, che
     if (staged.activeTurnId != null || staged.terminal != null || staged.cursor != null || staged.semanticResult != null ||
       (Array.isArray(staged.pendingRuntimeRequests) && staged.pendingRuntimeRequests.length) ||
       ["backendKind", "driverKind", "sessionId", "providerSessionId"].some(key => staged[key] !== saved[key]) ||
-      await readProviderAttemptOutcome(db, { runId: source.id, sinceSeq: 0 }) !== "provider_not_started") return;
+      await readProviderAttemptOutcome(db, { companyId, runId: source.id, sinceSeq: 0 }) !== "provider_not_started") return;
     if (pointer.superseded) {
       // Another upload failed in the same burst. This run must itself be the
       // exact delivery of that earlier keep. Never skip a mixed failure.
