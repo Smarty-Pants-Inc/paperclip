@@ -1520,6 +1520,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   /** Only the Runner's settled close supplies these durations. A refused stop detaches instead. */
   onClosed?: (timings: Readonly<Record<string, number>>) => void;
 }) {
+  // Fork: an earlier close of this run says nothing about the session it holds now (a second attempt opens a new one).
+  provenWarmOwnerCloses.delete(provenWarmOwnerCloseKey(entry));
   if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
   const measure = <T>(phase: Parameters<ReturnType<typeof createRunPreparationTiming>>[0], work: () => Promise<T>) =>
     options?.timeController ? options.timeController(phase, work) : work();
@@ -1571,6 +1573,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
     const collect = () => collectWarmNativeInstructions(entry, options?.preserveInstructionsForRunId);
     await measure("warm_instruction_collection", () =>
       options?.time ? options.time("warm_predecessor_instruction_collection", collect) : collect());
+    rememberProvenWarmOwnerClose(entry);
     const timings = diagnostics?.takeCloseTimings();
     if (timings) {
       try { options?.onClosed?.(timings); } catch { /* a report never changes the retirement */ }
@@ -1684,6 +1687,33 @@ async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
     controllerBootId: currentControllerBootId() }).catch(error => {
     logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not record that the warm native session closed");
   });
+}
+
+// Fork: when this process closed each run's warm session with proof, newest last. A session that closes at the end of its
+// own turn (its agent files could not be saved while warm, or the turn failed) closes before its run settles, and the
+// settlement clears the coordinator field the close is recorded in. So such a close is remembered here and recorded when
+// a waiting run asks this process for the session.
+const PROVEN_WARM_OWNER_CLOSES_MAX = 1_000;
+const provenWarmOwnerCloses = new Map<string, Date>();
+const provenWarmOwnerCloseKey = (owner: { companyId: string; runId: string }) => `${owner.companyId}:${owner.runId}`;
+
+function rememberProvenWarmOwnerClose(entry: WarmNativeSession): void {
+  provenWarmOwnerCloses.set(provenWarmOwnerCloseKey(entry), new Date());
+  if (provenWarmOwnerCloses.size > PROVEN_WARM_OWNER_CLOSES_MAX) provenWarmOwnerCloses.delete(provenWarmOwnerCloses.keys().next().value!);
+}
+
+/** Fork: answers a waiting run that names a session this process has already closed: the wait ends at its next re-check,
+ * not at the idle timeout. A session still held, or one whose close was never proven, is not answered here. */
+function recordClosedWarmOwnersAsked(db: Db, owners: readonly { companyId: string; runId: string }[]): void {
+  const held = new Set(Array.from(warmNativeSessions.values(), provenWarmOwnerCloseKey));
+  for (const owner of owners) {
+    const at = provenWarmOwnerCloses.get(provenWarmOwnerCloseKey(owner));
+    if (!at || held.has(provenWarmOwnerCloseKey(owner))) continue;
+    void recordWarmSessionOwnerClosed(db, { companyId: owner.companyId, runId: owner.runId,
+      controllerBootId: currentControllerBootId(), at }).catch(error => {
+      logger.warn({ ...boundedErrorFields(error), runId: owner.runId }, "could not tell a waiting run that the warm native session closed");
+    });
+  }
 }
 
 async function retireWarmPredecessor(
@@ -2022,8 +2052,10 @@ function listenForWarmOwnerHandover(db: Db): void {
         const owner = readWarmOwnerHandoverHint(hint);
         if (owner?.controllerBootId === bootId) named.push(owner);
       }
-      if (named.length > 0) handOverIdleWarmNativeSessions(scope, named);
-      else if (hints === undefined) {
+      if (named.length > 0) {
+        handOverIdleWarmNativeSessions(scope, named);
+        recordClosedWarmOwnersAsked(db, named);
+      } else if (hints === undefined) {
         void warmOwnerRunsWaitedOn(db).then(owners => handOverIdleWarmNativeSessions(scope, owners)).catch(error => {
           logger.warn(boundedErrorFields(error), "could not read the runs waiting on this controller's warm sessions");
         });
