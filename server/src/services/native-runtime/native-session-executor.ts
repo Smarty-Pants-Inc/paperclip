@@ -77,6 +77,7 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
+import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
 // Fork (pi_rpc): a declared successor pack, and the driver it runs.
 import { piPackDriver, readColdPiLaunch, readPiDriverCommandCapability } from "./pi-pack-successor.fork.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
@@ -236,6 +237,7 @@ import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
+import { recordStartupRefusalBeforeProviderTurn } from "./startup-refusal-follower.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import {
   boundedExecutionCleanup,
@@ -10498,9 +10500,11 @@ export function piPackPredecessorMatches(
   release: Pick<NativeSessionContinuationMatchOptions, "piLegacyMcpDigest" | "allowPiSkillVersionChange" | "allowPiSettingsChange"> = {},
 ): boolean {
   // Fork: only a release crossing can use the selector's prompt-composition
-  // authority. Same-release pack matching keeps its existing rules.
+  // authority. Same-release pack matching keeps its existing rules. The change
+  // from assigned tools to live discovery is a crossing too, also under one
+  // prompt revision: the selector verified that saved assignment and named it.
   const crossing = "runtimeContext" in previous && "runtimeContext" in execution &&
-    previous.runtimeContext.prompt.revision !== execution.runtimeContext.prompt.revision;
+    (previous.runtimeContext.prompt.revision !== execution.runtimeContext.prompt.revision || release.piLegacyMcpDigest !== undefined);
   return previous.binding.runId === predecessorRunId && previous.binding.issueId === execution.binding.issueId &&
     previous.provider.kind === "pi_rpc" && previous.provider.model !== execution.provider.model &&
     previous.schema === execution.schema && nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) &&
@@ -10794,7 +10798,9 @@ async function restorePerTurnRunnerdController(input: {
     const recovered = await resolveNativeControllerRecovery(input.db, {
       ...input.execution.binding, currentRunId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
     });
-    if (recovered.kind === "recoverable") {
+    // Fork: a refused cold attach can rotate the physical Runner without
+    // changing the provider writer. Never overwrite a different authority.
+    if (recovered.kind === "suspended_model_follower" || recovered.kind === "recoverable") {
       await refreshFinishedPerTurnRunnerdProjection(input, root, reference, recovered.checkpoint.runId, !identity, referenceBytes);
     } else {
       if (recovered.kind === "waiting_for_owner") throw new NativeControllerRecoveryWaitingError(recovered.deadline);
@@ -10820,7 +10826,9 @@ async function refreshFinishedPerTurnRunnerdProjection(
     const recovered = await resolveNativeControllerRecovery(tx as unknown as Db, {
       ...input.execution.binding, currentRunId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
     });
-    if (recovered.kind !== "recoverable" || recovered.checkpoint.runId !== sourceRunId) return refuse("source_changed");
+    if ((recovered.kind !== "recoverable" && recovered.kind !== "suspended_model_follower") ||
+        recovered.checkpoint.runId !== sourceRunId ||
+        (recovered.kind === "suspended_model_follower" && reference.runId !== sourceRunId)) return refuse("source_changed");
     const scratch = mkdtempSync(join(tmpdir(), "paperclip-controller-projection-"));
     const sourceRoot = resolve(scratch, "source"), oldRoot = resolve(scratch, "prior");
     try {
@@ -10971,7 +10979,8 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     }
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
     // A stopped or refused follow-up is admitted only by the Runner's own settled suspension, never left to live adoption.
-    stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower";
+    stoppedFollowerOwner = retained.admittedBy === "stopped_follower" || retained.admittedBy === "refused_turn_follower"
+      || retained.admittedBy === "model_refusal";
     state = await readRemoteRunnerState({ runner: target.runner,
       stateDirectory: remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution)) });
   }
@@ -11152,6 +11161,14 @@ async function restoreNativeControllerProjections(
   })) recovered = await resolveNativeControllerRecovery(db, {
     ...execution.binding, currentRunId: execution.binding.runId, normalizedSessionId: nativeSessionKey(execution),
   });
+  // Fork: a second controller can reconstruct the physical journal even
+  // though this failed follow-up never published a supervisor snapshot.
+  if (recovered.kind === "suspended_model_follower") {
+    const prior = readRunnerdDurableIdentity(root) ?? readRunnerdDurableIdentity(root, true);
+    if (prior && prior.runId !== recovered.checkpoint.runId) throw new Error("native_runner_checkpoint_projection_held:source_changed");
+    recovered.checkpoint.restoreSessionDirectory(root);
+    return true;
+  }
   if (recovered.kind === "no_prior_execution") return false;
   if (recovered.kind === "waiting_for_owner") {
     throw new NativeControllerRecoveryWaitingError(recovered.deadline);
@@ -18476,6 +18493,13 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onContinuityBreak: async (continuity) => {
+              // Fork: the admission receipt describes the attempted resume, not the
+              // replacement actually opened. Keep a bounded reason on the run itself.
+              await input.db.update(heartbeatRuns).set({
+                resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+                  || '{"continuityBreak":{"reason":"provider_session_replaced_after_resume_failure"}}'::jsonb`,
+              }).where(and(eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+                eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.status, "running")));
               const atMs = Date.now();
               await trace.record({
                 name: "provider.session.continuity_break",
@@ -19772,10 +19796,18 @@ async function executePaperclipNativeSessionAttempt(
           })
           .where(and(preResultFailureOwner,
             sql`exists (select 1 from ${heartbeatRuns} where ${writtenFailureRun})`))
-          .returning({ runId: nativeRunFinalizations.runId, resultId: nativeRunFinalizations.resultId });
+          .returning({ runId: nativeRunFinalizations.runId, resultId: nativeRunFinalizations.resultId,
+            phase: nativeRunFinalizations.phase, failureCode: nativeRunFinalizations.failureCode,
+            failureDetail: nativeRunFinalizations.failureDetail });
         // A refused coordinator write rolls back the run write in this same
         // transaction. Only register work once both writes returned a row.
         if (!updated) throw unsettledFailure;
+        // Fork: prove a model refusal before publishing the failure, even without a
+        // workspace export. Session selection and input delivery need the same proof.
+        if (!ownershipUnverified && !updated.resultId && phase === "terminal_failure" &&
+            failureCode === "native_provider_model_rejected" && input.execution.provider.kind === "pi_rpc") {
+          updatedRun = await recordStartupRefusalBeforeProviderTurn(tx, updatedRun, updated);
+        }
         await notifyExecutionRunWork(tx, { companyId, runId });
         await notifyNativeFinalizationWork(tx, input.execution.binding);
         if (unusedTerminal) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
@@ -25107,7 +25139,7 @@ async function createRunnerdBackendWithinSessionClaim(
   let providerPackAuthorityFromFallback = false;
   // Only the already-bound predecessor can explain a changed model. Same-run
   // recovery and surviving-process reuse do not allow this model exception.
-  const piPackPredecessor = retainProviderPack && !input.restartRecovery &&
+  const physicalPiPredecessor = retainProviderPack && !input.restartRecovery &&
     input.execution.provider.kind === "pi_rpc" && durableBinding &&
     durableIdentityMatchesSession(durableIdentity, input.execution) &&
     durableIdentity.runId !== input.execution.binding.runId &&
@@ -25116,6 +25148,12 @@ async function createRunnerdBackendWithinSessionClaim(
     (!input.remoteWarmRecovery || (!input.remoteWarmRecovery.reuseProcess &&
       REMOTE_RUNNER_IDENTITY_FIELDS.every(field => durableIdentity[field] === input.remoteWarmRecovery!.identity[field])))
     ? durableIdentity : undefined;
+  // Fork: a cold run.attach refused for its model never advanced the pack
+  // receipt. Keep all binding and declared-successor checks on the actual writer.
+  const piPackPredecessor = physicalPiPredecessor && remoteTarget && !reattachProviderPack && !input.retainedWarmAttachment
+    ? (await piModelRefusalOwners(input.db, input.execution.binding, physicalPiPredecessor.runId, physicalPiPredecessor))?.writer
+      ?? physicalPiPredecessor
+    : physicalPiPredecessor;
   const predecessorProviderDigest = piPackPredecessor
     ? await recordedPiPredecessorProviderDigest({ db: input.db, execution: input.execution,
         identity: piPackPredecessor, warmPreviousExecution: input.remoteWarmRecovery?.previousExecution,
