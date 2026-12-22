@@ -26590,6 +26590,9 @@ async function createRunnerdBackendWithinSessionClaim(
                     // know whether this private transfer must match the suspended source.
                     onDeferredMode: mapsFileModes && directory.location === "runner" ? mode => { publishMode = mode; } : undefined,
                     onSignedDownloadFailure: error => {
+                      // The deadline exhausted this step. It still vetoes the
+                      // generic transport loop, but cannot authorize a new GET.
+                      if (error.message === "Boat signed download failed: deadline reached") return;
                       if (privateIdle && verified.runnerBytes && verified.providerBytes && checkpointable.runnerBytes === verified.runnerBytes &&
                           checkpointable.providerBytes === verified.providerBytes) lostDownload = error;
                     },

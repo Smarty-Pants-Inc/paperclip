@@ -82,7 +82,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
 
   realProcessIt.each(["hydration", "torn history", "rewritten history", "appended history", "live runner journal", "live provider journal", "copied runner journal",
     "copied provider journal", "lost second archive", "changed turn", "changed thread", "regressed cursor",
-    "other sandbox", "still running", "lost GET", "two lost GETs", "GET changed runner", "GET changed provider",
+    "other sandbox", "still running", "lost GET", "refused GET", "two lost GETs", "GET deadline", "GET changed runner", "GET changed provider",
     "unconfirmed inspection", "unconfirmed syncOut", "unconfirmed syncOut with reset", "GET at suspend"])(
     "the next turn respects the suspended cut: %s", async fault => {
       const boat = fault !== "other sandbox";
@@ -140,13 +140,14 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           copied.push(cut.lifecycle);
           const reset = { cause: Object.assign(new Error("socket closed"), { code: "ECONNRESET" }) };
           if (fault.startsWith("unconfirmed syncOut")) throw new Error(unknown, fault.endsWith("reset") ? reset : undefined);
+          if (fault === "GET deadline") throw new Error("Boat signed download failed: deadline reached", reset);
           if ((cut.lifecycle === "ready" && (fault === "two lost GETs" || (copied.length === 1 &&
-              ["lost GET", "GET changed runner", "GET changed provider"].includes(fault)))) ||
+              ["lost GET", "refused GET", "GET changed runner", "GET changed provider"].includes(fault)))) ||
               (cut.lifecycle === "suspended" && fault === "GET at suspend")) {
             if (fault.startsWith("GET changed")) await appendFile(join(state,
               fault.endsWith("runner") ? "runner-state.json" : "codex-provider-state.json"), "\n");
-            if (fault === "two lost GETs") throw new Error("Boat signed download failed: deadline reached", reset);
-            throw new Error(fault === "GET changed runner" ? "Boat signed download failed: the transfer was refused" : "Boat signed download failed");
+            if (fault === "two lost GETs" || fault === "refused GET") throw new Error("Boat signed download failed: the transfer was refused", reset);
+            throw new Error("Boat signed download failed");
           }
           if (cut.lifecycle === "suspended" && fault === "lost second archive") throw new Error("fixture lost the suspended archive");
           const transcript = relative(state, box.transcriptPath);
@@ -189,19 +190,20 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           expect(paths).toHaveLength(0);
           expect(copied, proof).toEqual([]);
           expect(second.result?.exitCode, proof).toBe(0);
-        } else if (["hydration", "appended history", "lost GET", "unconfirmed inspection"].includes(fault)) {
+        } else if (["hydration", "appended history", "lost GET", "refused GET", "unconfirmed inspection"].includes(fault)) {
           expect(unconfirmed).toBe(fault === "unconfirmed inspection" ? 1 : 0);
           expect(second.error, proof).toBeNull();
           expect(second.result?.exitCode).toBe(0);
           expect(second.profile.sessionCheckpoint.identity.sessionId).toBe(first.profile.sessionCheckpoint.identity.sessionId);
-          expect(copied).toEqual(fault === "lost GET" ? ["ready", "ready", "suspended"] : ["ready", "suspended"]);
+          expect(copied).toEqual(fault.endsWith(" GET") ? ["ready", "ready", "suspended"] : ["ready", "suspended"]);
           expect(tars).toBe(0);
           expect(paths).toEqual([expect.stringContaining("provider archive")]);
           expect(log.filter(row => row.event === "thread/resume").at(-1)).toMatchObject({ thread: original.thread, replies: [reply] });
           expect(log.filter(row => row.event === "turn/start").map(row => row.thread)).toEqual([original.thread, original.thread]);
           expect(await box.transcript()).toEqual([reply, "Second turn."]);
         } else {
-          if (fault === "two lost GETs" || fault.startsWith("GET changed") || fault.startsWith("unconfirmed syncOut")) {
+          if (fault === "two lost GETs" || fault === "GET deadline" || fault.startsWith("GET changed") || fault.startsWith("unconfirmed syncOut")) {
+            if (fault === "GET deadline") expect(proof).toContain("Boat signed download failed: deadline reached");
             expect(copied, proof).toEqual(fault === "two lost GETs" ? ["ready", "ready"] : ["ready"]);
             expect(second.error, proof).toBeTruthy();
             if (fault.startsWith("GET changed")) expect(proof).toContain("runner_warm_checkpoint_state_changed");
