@@ -1,7 +1,7 @@
 // Fork: a fresh continuation revokes the old run's write authority. Its
 // decision can still give ONE successor read access to the saved checkpoint.
 import { isDeepStrictEqual } from "node:util";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentTaskSessions, agentWakeupRequests, authUsers, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions,
   nativeRunFinalizations, type Db } from "@paperclipai/db";
@@ -106,7 +106,8 @@ export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, che
 
 async function isEarlierRunOfSession(db: Pick<Db, "select">, source: Source, runId: string) {
   const later = alias(heartbeatRuns, "stalled");
-  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(later, eq(later.id, source.id)).where(and(
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(later, and(
+    eq(later.companyId, source.companyId), eq(later.id, source.id))).where(and(
     eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.agentId, source.agentId), eq(heartbeatRuns.id, runId),
     eq(heartbeatRuns.nativeIssueId, source.nativeIssueId!), eq(heartbeatRuns.nativeSessionId, source.nativeSessionId!),
     sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${later.createdAt}, ${later.id})`)).limit(1);
@@ -124,11 +125,10 @@ export async function keepStalledConversation(tx: Pick<Db, "select" | "update">,
   runId: string; hold: Record<string, unknown>; author: string; commentId: string }) {
   const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
     eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.id, input.runId)));
-  if (!run || !stoppedAsStalled(run)) return null;
+  if (!run || !stalledStopProven(run) || record(run.contextSnapshot?.paperclipSecretIdentity).responsibleUserId !== input.author) return null;
   const point = await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, false);
   // A server that went between the proven stop and its pin leaves the point to this message.
-  const held = record(input.hold.stalledConversation ?? (record(record(run.resultJson?.stallTurnStop).settlement).settled === true
-    ? { person: record(run.contextSnapshot?.paperclipSecretIdentity).responsibleUserId, keptCheckpoint: point } : null));
+  const held = record(input.hold.stalledConversation ?? { person: input.author, keptCheckpoint: point });
   const pin = held.keptCheckpoint as Pin | undefined;
   if (!pin || held.person !== input.author || !isDeepStrictEqual(point, pin)) return null;
   const recordedAt = new Date().toISOString();
@@ -217,6 +217,7 @@ export async function readKeptRestart(db: Pick<Db, "select">, input: { companyId
   const fresh = record(evidence.freshContinuation), pin = fresh.keptCheckpoint as Pin | undefined;
   if (!pin || fresh.schema !== FRESH_CONTINUATION_SCHEMA || fresh.session !== "kept" || fresh.failureCode !== source.errorCode ||
     context?.forceFreshSession === true || pin.sessionId !== input.normalizedSessionId) return;
+  if (stoppedAsStalled(source) !== (fresh.delivery === STALL_HOLD_DELIVERY)) return;
   if (fresh.delivery === "recorded") {
     if (pin.wake || evidence.continuationDelivery !== "delivered" || evidence.continuationRunId !== currentRunId ||
       evidence.continuationSupersededByRun === true || delivery.payload?.recoveryActionId !== action ||
@@ -232,12 +233,20 @@ export async function readKeptRestart(db: Pick<Db, "select">, input: { companyId
     // The run that was admitted for this message, with no other person's input beside it.
     const admitted = record(evidence.explicitUserContinuation), explicit = record(context?.explicitUserContinuation);
     const inputs = queuedCommentIdsFromRunContext(context);
-    if (admitted.runId !== currentRunId || admitted.previousRunId !== source.id || admitted.actorId !== pin.wake.author ||
-      admitted.commentId !== pin.wake.id || explicit.previousRunId !== source.id || explicit.commentId !== pin.wake.id ||
-      delivery.kind !== "user" || delivery.actor !== pin.wake.author || !inputs.includes(pin.wake.id)) return;
-    const authors = await db.select({ user: issueComments.authorUserId }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
-      eq(issueComments.issueId, issueId), inArray(issueComments.id, inputs)));
-    if (authors.some(({ user }) => user !== null && user !== pin.wake!.author)) return;
+    // The stall pin identifies the authorizing comment, not the receipt id. A primary
+    // receipt may also carry earlier messages, but only this person's live input.
+    const { author, id } = pin.wake;
+    if (pin.stage || !author || !isDeepStrictEqual(pin.wake.ids, [id]) || !inputs.includes(id) ||
+      admitted.runId !== currentRunId || admitted.previousRunId !== source.id || admitted.actorId !== author ||
+      admitted.commentId !== id || explicit.previousRunId !== source.id || explicit.commentId !== id ||
+      delivery.kind !== "user" || delivery.actor !== author || delivery.user !== author ||
+      delivery.payload?.commentId !== inputs.at(-1) ||
+      !isDeepStrictEqual(queuedCommentIdsFromWakePayload(delivery.payload), inputs)) return;
+    const messages = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, inputs),
+      eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, author),
+      isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt)));
+    if (messages.length !== inputs.length) return;
   } else return;
   // Recheck settlement here; the selector also checks the standard negative
   // evidence (no result, controller checkpoint, provider work or opened turn).
@@ -248,6 +257,12 @@ export async function readKeptRestart(db: Pick<Db, "select">, input: { companyId
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
       sql`${heartbeatRuns.resultJson}->>${FRESH_CONTINUATION_SUPERSEDED_KEY} = ${fresh.recordedAt}`,
       sql`${nativeRunFinalizations.leaseOwner} is null`,
+      // A steer can change the stopped run's current responsible user, never its launch identity.
+      fresh.delivery === STALL_HOLD_DELIVERY ? and(
+        eq(heartbeatRuns.status, "cancelled"),
+        sql`${heartbeatRuns.resultJson} #> '{stallTurnStop,settlement,settled}' = 'true'::jsonb`,
+        sql`${heartbeatRuns.contextSnapshot} #>> '{paperclipSecretIdentity,responsibleUserId}' = ${delivery.user}`,
+      ) : undefined,
       pin.stage ? sql`${nativeRunFinalizations.phase} = 'terminal_failure'
         and ${nativeRunFinalizations.resultId} is null and ${heartbeatRuns.sessionIdAfter} is null
         and ${heartbeatRuns.resultJson}->>'firstTurnDispatchCommitted' is distinct from 'true'
