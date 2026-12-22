@@ -4,6 +4,7 @@ import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeat
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
+import { inboundChatSenderAuthority } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { currentPluginInteractionOrigin, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
@@ -281,13 +282,15 @@ export async function queuedCommentInteractionDenial(db: Executor, input: {
 
 export async function filterQueuedInteractionComments(db: Executor, input: {
   companyId: string; issueId: string; agentId: string; commentIds: string[];
-  wake?: Wake | null; lock?: boolean;
+  wake?: Wake | null; lock?: boolean; senderMayStart?: (commentId: string) => Promise<boolean>;
 }): Promise<{ allowedIds: string[]; denials: Record<string, unknown> }> {
   const previous = record(record(input.wake?.payload)[DENIALS_KEY]);
   const denials = { ...previous };
   const allowedIds: string[] = [];
   for (const commentId of input.commentIds) {
-    const denial = previous[commentId] ?? await queuedCommentInteractionDenial(db, { ...input, commentId });
+    const denial = previous[commentId] ?? (await input.senderMayStart?.(commentId) === false
+      ? { code: "chat_sender_access_ended", operation: "comment", targetAgentId: input.agentId, issueId: input.issueId }
+      : await queuedCommentInteractionDenial(db, { ...input, commentId }));
     if (denial) denials[commentId] = denial;
     else allowedIds.push(commentId);
   }
@@ -446,12 +449,15 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
       [...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])])];
     const denials: Record<string, unknown> = {};
     const allowed = new Set(allIds);
+    const authority = current.startedAt ? undefined : inboundChatSenderAuthority(db);
+    const senderMayStart = authority && issueId
+      ? (commentId: string) => authority(tx as unknown as Db, { companyId: run.companyId, issueId, commentId }) : undefined;
     if (issueId && allIds.length) {
       const checkedIds = new Set<string>();
       for (const wake of wakes) {
         const wakeIds = [...new Set([...commentIds(wake.payload), ...commentIds(record(wake.payload)._paperclipWakeContext)])];
         const checked = await filterQueuedInteractionComments(tx, {
-          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds, wake, lock: true,
+          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: wakeIds, wake, lock: true, senderMayStart,
         });
         Object.assign(denials, checked.denials);
         for (const id of wakeIds) {
@@ -462,7 +468,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
       const uncheckedAllowed = [...allowed].filter((id) => !checkedIds.has(id));
       if (uncheckedAllowed.length > 0) {
         const remaining = await filterQueuedInteractionComments(tx, {
-          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: uncheckedAllowed, lock: true,
+          companyId: run.companyId, issueId, agentId: run.agentId, commentIds: uncheckedAllowed, lock: true, senderMayStart,
         });
         Object.assign(denials, remaining.denials);
         for (const id of uncheckedAllowed) if (!remaining.allowedIds.includes(id)) allowed.delete(id);
