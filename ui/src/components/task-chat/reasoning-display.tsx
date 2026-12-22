@@ -34,7 +34,8 @@ function useReasoningChoice(adapterType?: string, agentId?: string | null) {
     filters: { mutationKey, status: "pending" },
     select: mutation => (mutation.state.variables as { input?: SaveRequest } | undefined)?.input,
   }, client).filter(request => request?.owner === userId && request.id === agent).at(-1)?.display;
-  const shown = pending ?? choice;
+  // The server's own default stands behind the person's choice; without one the app's default does.
+  const shown = pending ?? choice ?? saved?.reasoningDisplayDefault;
   const supported = Boolean(adapterType && findUIAdapter(adapterType)?.transcriptPresentation?.liveReasoningView === "inline");
   return { client, userId, agent, saved, choice, supported, display: supported ? shown ?? "inline" : "folded", finished: supported ? shown ?? finishedDefault : null };
 }

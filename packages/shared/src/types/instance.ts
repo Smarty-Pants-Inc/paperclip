@@ -1,3 +1,4 @@
+import type { ReasoningDisplay } from "../workspace-preferences.js"; // Fork: for reasoningDisplayDefault.
 import type { FeedbackDataSharingPreference } from "./feedback.js";
 
 export const DAILY_RETENTION_PRESETS = [3, 7, 14] as const;
@@ -42,6 +43,8 @@ export interface InstanceGeneralSettings {
    * this server in both directions while it is set; absent or `false` means off.
    */
   primaryAgentLinksStopped?: boolean;
+  /** Fork: "Show reasoning" in agent chats for a person who has not chosen. Absent = Inline. */
+  reasoningDisplayDefault?: ReasoningDisplay;
 }
 
 export interface InstanceExperimentalSettings {

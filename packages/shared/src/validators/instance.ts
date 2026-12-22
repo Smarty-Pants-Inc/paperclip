@@ -35,6 +35,8 @@ export const instanceGeneralSettingsSchema = z.object({
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.
   primaryAgentLinksStopped: z.boolean().optional(),
+  // Fork: "Show reasoning" for a person who has not chosen. Absent = Inline.
+  reasoningDisplayDefault: z.enum(["inline", "folded"]).optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z

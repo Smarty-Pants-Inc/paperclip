@@ -1,5 +1,10 @@
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import { createLocalEmbedder, type Embedder } from "./embedder.js";
@@ -11,6 +16,7 @@ import { MIRRORED_PRODUCT_SOURCES, PRODUCT_PATTERN_NAMES } from "./product-patte
 import { searchFilter } from "./search.js";
 import { SCANNER_PATTERN_NAMES } from "./scanner-patterns.js";
 import { loadProductSecretToolCatalog, secretToolCatalogFrom } from "./secret-tools.js";
+import { traceIndexName } from "./spec.js";
 import { executeSearchTraces, parseSearchTracesArgs, SEARCH_TRACES_DEFINITION } from "./tool.js";
 
 const COMPANY = "0b7e2c1a-4d3f-4a8e-9c21-5f6a7b8c9d0e";
@@ -380,6 +386,85 @@ describe("search tool", () => {
     expect(JSON.stringify(refused)).not.toContain("hunter22");
     expect(sent).toEqual(["QueryVectorsCommand"]);
   });
+});
+
+describe("the ingest command, read back from the store", () => {
+  it("stores each passage as a search embeds it, and nothing of an input in which one passage holds a registered value", async () => {
+    const company = COMPANY, indexName = traceIndexName(company);
+    const stored = new Map<string, { data: { float32: number[] }; metadata: Record<string, unknown> }>();
+    // Stands where Amazon S3 Vectors stands: it keeps what the command's own AWS client sends over HTTP.
+    const store = createServer((req, res) => {
+      let body = "";
+      req.on("data", chunk => { body += chunk; });
+      req.on("end", () => {
+        const input = JSON.parse(body || "{}") as { indexName?: string; vectors?: Array<{ key: string; data: { float32: number[] }; metadata: Record<string, unknown> }> };
+        const known = req.url === "/PutVectors" && input.indexName === indexName;
+        if (known) for (const { key, data, metadata } of input.vectors ?? []) stored.set(key, { data, metadata });
+        res.writeHead(known ? 200 : 400, { "content-type": "application/json" }).end("{}");
+      });
+    });
+    await new Promise<void>(done => store.listen(0, "127.0.0.1", done));
+    const dir = mkdtempSync(join(tmpdir(), "trace-search-readback-"));
+    const ingest = async (passages: Passage[], values: string[]) => {
+      const forms = [...new Set(values.flatMap(v => [v, JSON.stringify(v).slice(1, -1)]))];
+      const oneTimeKeyHex = randomBytes(32).toString("hex"), file = join(dir, "forms.json"), pipe = join(dir, "key");
+      rmSync(pipe, { force: true });
+      execFileSync("mkfifo", ["-m", "600", pipe]);
+      writeFileSync(file, buildRegisteredExport({ companyId: company, runIds: [RUN], forms, oneTimeKeyHex }), { mode: 0o600 });
+      const key = spawn("sh", ["-c", 'printf "%s\\n" "$ONE_TIME_KEY" > "$0"', pipe], { env: { ...process.env, ONE_TIME_KEY: oneTimeKeyHex } });
+      const command = spawn(process.execPath, ["--import", "tsx", fileURLToPath(new URL("./cli.ts", import.meta.url)), "ingest", "--execute",
+        "--company", company, "--registered-forms", file, "--registered-key-pipe", pipe], { cwd: fileURLToPath(new URL("..", import.meta.url)), env: { ...process.env,
+        AWS_ENDPOINT_URL_S3VECTORS: `http://127.0.0.1:${(store.address() as AddressInfo).port}`, AWS_ACCESS_KEY_ID: "made-up",
+        AWS_SECRET_ACCESS_KEY: "made-up", PAPERCLIP_TRACE_SEARCH_BUCKET: "example-trace-search", PAPERCLIP_TRACE_SEARCH_MIN_FREE_BYTES: "1" } });
+      let output = "";
+      for (const stream of [command.stdout, command.stderr]) stream.on("data", chunk => { output += chunk; });
+      command.stdin.end(passages.map(p => line(p) + "\n").join(""));
+      const code = await new Promise<number | null>(done => command.on("close", done));
+      key.kill();
+      return { code, output };
+    };
+    try {
+      const value = "zebra-lantern-quartz-harbor-seven", quoted = 'copper "willow" thirty orchard';
+      const said = "The reader opened the earlier session and noted what the operator had asked for. ";
+      const holding: Array<[string, string]> = [
+        ["registered_secret_value", `${said}It was ${value} in full. ${said}`],
+        ["registered_secret_value", `${said}{"note":${JSON.stringify(`it was ${quoted} in full`)}}`],
+        ["registered_secret_value_edge", said + value.slice(0, 20)],
+        ["registered_secret_value_edge", value.slice(-20) + ` ${said}`],
+        ["registered_secret_value_edge", `[seq 5]\n${value.slice(-20)} ${said}`],
+        ["registered_secret_value_inside", value.slice(4, 28)],
+      ];
+      const clean = [passage(100, "A short note."), passage(101, said.repeat(3)), passage(102, said.repeat(14)),
+        passage(103, `${said}Seven characters of it are no hit: ${value.slice(0, 7)}`)];
+      const refused = holding.map(([, text], i) => passage(200 + i, text));
+
+      const stopped = await ingest([...clean, ...refused], [value, quoted]);
+      expect(stopped.code, stopped.output).toBe(5);
+      for (const [i, [reason]] of holding.entries()) {
+        expect(stopped.output).toContain(`REFUSED id_sha256=${passageIdHash(refused[i]!)} ${reason} `);
+      }
+      expect(stopped.output.match(/^REFUSED /gm)).toHaveLength(refused.length);
+      for (const part of [value.slice(0, 20), value.slice(-20), "willow"]) expect(stopped.output).not.toContain(part);
+      expect([...stored.keys()]).toEqual([]);
+
+      const written = await ingest(clean, [value, quoted]);
+      expect(written.code, written.output).toBe(0);
+      expect([...stored.keys()].sort()).toEqual(clean.map(p => p.id).sort());
+      for (const p of clean) {
+        const [alone] = await embedder.embed([p.text]);
+        expect(stored.get(p.id)!.metadata.text).toBe(p.text);
+        expect(stored.get(p.id)!.data.float32, `the vector of ${p.id}`).toEqual(Array.from(alone!));
+      }
+
+      // The control: the same passages are stored when other values are registered, so it was the values that stopped them.
+      stored.clear();
+      expect((await ingest([...clean, ...refused], ["another-made-up-value-entirely"])).code).toBe(0);
+      expect([...stored.keys()].sort()).toEqual([...clean, ...refused].map(p => p.id).sort());
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 300_000);
 });
 
 /**
