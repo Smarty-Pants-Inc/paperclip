@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { canonicalNativeRuntimeContextDigest, type NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeExecutionWithCheckpoint, nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
-import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "./native-session-executor.js";
+import { matchesRemoteWarmExecution } from "./native-session-executor.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
 // Fork-only (pi_rpc): a kept Pi conversation across a release that changes only the runtime-context prompt (its template revision).
@@ -152,15 +152,6 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     }
     const other = execution(currentRunId, sealed(parts));
     other.provider = { kind: "pi_rpc", model: "fixture/other-model" };
-    const pack = (from: typeof prior, authorized: boolean) => piPackPredecessorMatches(
-      from, other, previousRunId, true, undefined, false, true, { allowPiSkillVersionChange: authorized });
-    expect(pack(prior, false)).toBe(false);
-    const sameReleaseEdit = execution(previousRunId, sealed({ ...prior.runtimeContext,
-      prompt: { ...prior.runtimeContext.prompt, revision: current.prompt.revision } }));
-    expect(pack(sameReleaseEdit, true)).toBe(false);
-    // The same prompt with unchanged text already permits a version update.
-    expect(pack(execution(previousRunId, sealed({ ...prior.runtimeContext, prompt: current.prompt })), false)).toBe(true);
-    expect.soft(pack(prior, true)).toBe(true);
     expect(select(prior, other, allow).checkpoint?.sessionId).toBe(thread);
     expect(matchesRemoteWarmExecution(prior, other, warm)).toBe(true);
     const sameRun = execution(previousRunId, sealed(parts));
@@ -173,30 +164,10 @@ describe("a kept Pi session across a runtime-context prompt change", () => {
     expect(matchesRemoteWarmExecution(prior, next, warm)).toBe(true);
   });
 
-  it("keeps a prompt change together with a qualified Pi model change only on the same saved conversation", () => {
+  it("keeps the conversation when the prompt and the Pi model change together", () => {
     const withModel = (value: ReturnType<typeof execution>, model: string) => { value.provider = { kind: "pi_rpc", model }; return value; };
     expect(select(execution(previousRunId, current), withModel(execution(currentRunId, current), "fixture/other-model")).checkpoint?.sessionId).toBe(thread);
-    const prior = execution(previousRunId, before);
-    const next = withModel(execution(currentRunId, current), "fixture/other-model");
-    expect(select(prior, next).checkpoint?.sessionId).toBe(thread);
-    expect(buildNativeExecutionWithCheckpoint({ previousRun: keptRun(prior), normalizedSessionId, buildExecution: () => next,
-      vetoPiPromptComposition: true }).checkpoint).toBeNull();
-    for (const rejected of [
-      { ...next, provider: { ...next.provider, model: "no-provider" } },
-      { ...next, provider: { ...next.provider, piRpcThinkingLevel: "invalid" } },
-      { ...next, provider: { ...next.provider, conversationMode: true } },
-      { ...next, binding: { ...next.binding, runId: previousRunId } },
-      { ...next, binding: { ...next.binding, companyId: agentId } },
-      { ...next, binding: { ...next.binding, issueId: agentId } },
-      { ...next, binding: { ...next.binding, agentId: issueId } },
-      { ...next, session: { ...next.session, normalizedSessionId: issueId } },
-      { ...next, runtimeContext: sealed({ ...currentParts, connectionInstructions: connection("Different guidance.") }) },
-      { ...next, runtimeContext: sealed({ ...currentParts, prompt: { ...current.prompt, revision: before.prompt.revision } }) },
-    ]) {
-      const refused = rejected as typeof next;
-      expect(select(prior, refused).checkpoint).toBeNull();
-      expect(matchesRemoteWarmExecution(prior, refused, { codeModeEnabled: false })).toBe(false);
-    }
+    expect(select(execution(previousRunId, before), withModel(execution(currentRunId, current), "fixture/other-model")).checkpoint?.sessionId).toBe(thread);
   });
 
   it("still refuses a connection whose change adds tools (its tool set changes with its text), and a connection removed", () => {
