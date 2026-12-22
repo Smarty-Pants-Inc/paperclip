@@ -173,8 +173,12 @@ type RunContext = {
   responsibleUserId: string;
 };
 
-/** The live, task-bound run this call comes from, checked as a chat send checks it (a conversation source is allowed). */
-async function liveRun(tx: Db, actor: PrimaryAgentLinkMessageActor, lock: boolean): Promise<RunContext> {
+/**
+ * The live, task-bound run this call comes from, checked as a chat send checks it (a conversation source is allowed). `lockTasks`
+ * names the tasks this call writes to: they are locked first, then the run, as everywhere else in the product. A run whose reply
+ * is being published, or that starts, holds its task and then takes its run: the other way round either of the two could fail.
+ */
+async function liveRun(tx: Db, actor: PrimaryAgentLinkMessageActor, lockTasks?: Array<string | null>): Promise<RunContext> {
   if (![actor.companyId, actor.agentId, actor.runId].every(isUuidLike)) {
     throw refuse(403, CODES.runNotTaskBound, "An authenticated task run is required.");
   }
@@ -182,16 +186,18 @@ async function liveRun(tx: Db, actor: PrimaryAgentLinkMessageActor, lock: boolea
   const query = tx.select({ run: heartbeatRuns, agent: agents }).from(heartbeatRuns)
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
     .where(runWhere);
-  // The run's row alone. A starting run takes its task first and then its agent; this takes tasks after this line, so holding the
-  // agent's row here as well could end in a deadlock, and the run that a message woke would fail without reading it.
-  const [context] = lock ? await query.for("no key update", { of: heartbeatRuns }) : await query;
+  const taskIds = lockTasks?.filter((id): id is string => id !== null);
+  if (taskIds) {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, actor.companyId), inArray(issues.id, taskIds))).orderBy(issues.id).for("update");
+  }
+  // Of the run and its agent only the run's row: a starting run holds its task and then takes its agent's.
+  const [context] = taskIds ? await query.for("no key update", { of: heartbeatRuns }) : await query;
   const sourceId = context && runTask(context.run);
   if (!context || typeof sourceId !== "string" || !isUuidLike(sourceId)) {
     throw refuse(403, CODES.runNotTaskBound, "Primary agent link messages require a task-bound run.");
   }
-  const sourceQuery = tx.select().from(issues).where(and(eq(issues.id, sourceId), eq(issues.companyId, actor.companyId)));
-  const [source] = lock ? await sourceQuery.for("update") : await sourceQuery;
-  if (!source || context.run.status !== "running" || agentRunWritesRevoked(context.run)
+  const [source] = await tx.select().from(issues).where(and(eq(issues.id, sourceId), eq(issues.companyId, actor.companyId)));
+  if (!source || (taskIds && !taskIds.includes(source.id)) || context.run.status !== "running" || agentRunWritesRevoked(context.run)
     || source.assigneeAgentId !== actor.agentId || source.executionRunId !== actor.runId
     || (source.checkoutRunId && source.checkoutRunId !== actor.runId)
     || ["paused", "terminated", "pending_approval", "error"].includes(context.agent.status)) {
@@ -637,7 +643,7 @@ async function sendMessage(
   const acceptOnce = () => db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${actor.companyId}`}, 0))`);
-    const initial = await liveRun(tx, actor, false);
+    const initial = await liveRun(tx, actor);
     await bindPerson(tx, actor, initial, scope, false);
     const [linkRow] = await tx.select().from(primaryAgentLinks).where(and(eq(primaryAgentLinks.id, linkId), eq(primaryAgentLinks.companyId, actor.companyId)));
     if (!linkRow) throw refuse(404, "not_found", "Link not found.");
@@ -650,7 +656,7 @@ async function sendMessage(
     if (!evaluation) throw refuse(404, "not_found", "Link not found.");
     const link = evaluation.link;
     // After the lock: the run, the person, the credential and the sender, again.
-    const context = await liveRun(tx, actor, true);
+    const context = await liveRun(tx, actor, [initial.source.id, link.threadIssueId]);
     const person = await bindPerson(tx, actor, context, scope, true);
     if (person !== link.userId || !await currentPrimaryAgentLinkSender(tx, authorizationActor(actor, scope), actor.companyId, link)) {
       throw refuse(403, CODES.notLinkPerson, "This agent is not the current primary agent of the link's person.");
@@ -723,7 +729,7 @@ async function sendMessage(
 /** The calling primary agent's own links, for the run's one responsible person. */
 export async function listPrimaryAgentLinksForAgent(db: Db, actor: PrimaryAgentLinkMessageActor): Promise<PrimaryAgentLinkForAgent[]> {
   const scope = standardScope(actor);
-  const context = await liveRun(db, actor, false);
+  const context = await liveRun(db, actor);
   const person = await bindPerson(db, actor, context, scope, false);
   const rows = await db.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(and(
     eq(primaryAgentLinks.companyId, actor.companyId), eq(primaryAgentLinks.userId, person),

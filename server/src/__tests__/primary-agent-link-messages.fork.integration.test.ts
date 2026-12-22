@@ -1490,6 +1490,25 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await sending).body.state).toBe("delivered");
   });
 
+  it("leaves its run's row free while a send waits for the run's task, as a reply that is being published needs it", async () => {
+    const p = await linkedPerson("nils");
+    const [run] = await s1.db.select({ task: heartbeatRuns.issueId, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, p.run.runId));
+    const task = run!.task ?? (run!.context as { issueId: string }).issueId;
+    const { sending } = await s1.db.$client.begin(async (tx) => {
+      // The product's order everywhere: a run whose reply is being published holds its task, and then writes to its own row.
+      await tx.unsafe("select id from issues where id = $1 for update", [task]);
+      const [{ pid }] = await tx.unsafe("select pg_backend_pid() as pid") as unknown as Array<{ pid: number }>;
+      const sending = send(s1, p.run, p.link1, { body: "On my way.", idempotencyKey: "while-published" }).then((res) => res);
+      await vi.waitFor(async () => {
+        const [waiting] = await s1.db.$client.unsafe("select count(*)::int as n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))", [pid]) as unknown as Array<{ n: number }>;
+        expect(waiting?.n).toBeGreaterThan(0);
+      }, { timeout: 5_000, interval: 50 });
+      expect(await tx.unsafe("select id from heartbeat_runs where id = $1 for no key update nowait", [p.run.runId])).toHaveLength(1);
+      return { sending };
+    });
+    expect((await sending).body.state).toBe("delivered");
+  });
+
   it("a failed statement leaves this layer without the message, whichever road called", async () => {
     const p = await linkedPerson("lou");
     await s1.db.execute(sql`create function refuse_zinnia() returns trigger language plpgsql as $$ begin
