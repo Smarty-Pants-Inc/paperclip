@@ -712,8 +712,14 @@ export async function admitExplicitNativeContinuation(input: {
     const remote = leases.some(lease => lease.provider !== "local");
     if (remote) {
       // Never interpret remote PIDs using the control-plane host's process table.
-      if (!leases.every(lease => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease))) return blocked("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
-      if (run.runtimeMode === "native" && !input.dryRun && !leases.every(lease => completeTerminatedRemoteNativeSessionCleanup({
+      const stopped = (lease: (typeof leases)[number]) => hasRemoteTerminationReceipt(lease) || hasRecoveredCleanupStopReceipt(lease);
+      // Fork: a run that only waited for the turn before it, and gave its box back, never ran anything there. The next run
+      // meets that turn's own Runner itself, and closes it before it starts one.
+      const onlyWaited = !leases.every(stopped) && leases.every(lease => stopped(lease) || lease.releasedAt
+        && ["released", "expired", "failed"].includes(lease.status) && lease.cleanupStatus !== "failed" && lease.metadata?.pendingCleanupInFlight !== true)
+        && await nativeRunNeverLaunched(db, run);
+      if (!onlyWaited && !leases.every(stopped)) return blocked("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
+      if (run.runtimeMode === "native" && !input.dryRun && !leases.filter(stopped).every(lease => completeTerminatedRemoteNativeSessionCleanup({
         companyId, runId: run.id, remoteCleanupScope: remoteLeaseCleanupScope(lease)!,
       }))) return refused("remote_cleanup", "Waiting for the previous environment to stop. Your message will start automatically.");
     } else {

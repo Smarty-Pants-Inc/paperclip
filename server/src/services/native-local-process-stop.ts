@@ -19,6 +19,9 @@ export { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED };
 /** Server-authored: the runner-state fence refused this run before it asked for
  * a runner, because a prior run's saved state could not be proven finished. */
 export const PRIOR_OWNER_FENCE_REFUSED = "native.prior_owner_fence_refused";
+/** Fork: the run ended, by a Stop or without success, while it waited until the turn before it was closed and saved. It had not
+ * asked for a runner. */
+export const PREDECESSOR_WAIT_ENDED = "native.predecessor_wait_ended";
 const LOCAL_PROCESS_STOPPED = "native.local_process_stopped";
 const SETTLED_RUN_STATUSES = ["failed", "cancelled", "timed_out", "interrupted"];
 const SETTLED_COORDINATOR_PHASES = ["committed", "terminal_failure"];
@@ -284,7 +287,7 @@ export async function nativeRunNeverLaunched(db: Db, run: Pick<typeof heartbeatR
   "nativeSessionId" | "runnerInstanceId" | "nativeIssueId">): Promise<boolean> {
   if (run.runtimeMode !== "native" || !SETTLED_RUN_STATUSES.includes(run.status) || run.processPid || run.processGroupId) return false;
   const refusedBeforeLaunch = run.status === "failed" && (run.errorCode === "native_session_cleanup_quarantined" ||
-    await hasRunEvent(db, run, PRIOR_OWNER_FENCE_REFUSED));
+    await hasRunEvent(db, run, PRIOR_OWNER_FENCE_REFUSED)) || await hasRunEvent(db, run, PREDECESSOR_WAIT_ENDED); // Fork: the last one
   if (!refusedBeforeLaunch) {
     // A coordinator row requires the run's native issue (foreign key), so the
     // native issue also rules out a coordinator.
@@ -296,6 +299,16 @@ export async function nativeRunNeverLaunched(db: Db, run: Pick<typeof heartbeatR
       inArray(heartbeatRunEvents.eventType, ["adapter.invoke", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED])),
   )).limit(1);
   return !launch;
+}
+
+/** Fork: the run ended while it waited for the turn before it, and launched nothing: the conversation is as that turn left it. */
+export async function nativeRunOnlyWaitedForPredecessor(db: Db, input: { companyId: string; runId: string }): Promise<boolean> {
+  if (!await hasRunEvent(db, { id: input.runId, companyId: input.companyId }, PREDECESSOR_WAIT_ENDED)) return false;
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
+    errorCode: heartbeatRuns.errorCode, processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId, nativeSessionId: heartbeatRuns.nativeSessionId,
+    runnerInstanceId: heartbeatRuns.runnerInstanceId, nativeIssueId: heartbeatRuns.nativeIssueId,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  return run !== undefined && await nativeRunNeverLaunched(db, run);
 }
 
 /** A native run the cleanup gate refused before it asked for a runner. Its
