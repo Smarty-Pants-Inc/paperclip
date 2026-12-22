@@ -121,6 +121,19 @@ describeToolGatewayEmbeddedPostgres("GitHub connections offered to a run (fork)"
     expect((await guidance())?.text).not.toContain("Checklist for acme-games/ltp.");
   });
 
+  it("offers an App whose first saved repository goes to another App, by a later repository of its own", async () => {
+    const { search, guidance, repositories, lookups } = await fixture(false, { saved: "acme/core, acme-games/ltp" });
+    expect((await search()).tools.map(tool => tool.description).sort()).toEqual([...repositories].sort());
+    expect((await guidance())?.text).toContain("Checklist for acme-games/ltp.");
+    expect(new Set(lookups).size).toBe(2);
+  });
+
+  it("stops after a bounded number of saved repositories", async () => {
+    const others = Array.from({ length: 25 }, (_, index) => `acme/shared-${index}`);
+    const { search } = await fixture(false, { saved: [...others, "acme-games/ltp"].join(",") });
+    expect((await search()).tools.map(tool => tool.description)).toEqual(["acme/core"]);
+  });
+
   it("shares an unavailable installation result within a listing, not across listings", async () => {
     const { search, guidance, lookups } = await fixture(false, { suspended: true });
     expect((await search()).tools.map(tool => tool.description)).toEqual(["acme/core"]);
