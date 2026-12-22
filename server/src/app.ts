@@ -200,7 +200,8 @@ import {
 } from "./routes/chat-channels.js";
 import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
-import { agentChatMessageRoutes } from "./routes/agent-chat-messages.js";
+import { agentChatMessageRoutes, agentPrimaryAgentLinkMessageRoutes } from "./routes/agent-chat-messages.js";
+import { startPrimaryAgentLinkMessageWork } from "./services/primary-agent-link-messages.js";
 import { activityRoutes } from "./routes/activity.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -893,6 +894,7 @@ export async function createApp(
   api.use(inboxAgentPolicyRoutes(db));
   api.use(agentCommentaryRoutes(db));
   api.use(agentChatMessageRoutes(db));
+  api.use(agentPrimaryAgentLinkMessageRoutes(db));
   api.use(builtInAgentRoutes(db));
   api.use(summarySlotRoutes(db, connectionIntentHeartbeat));
   api.use(statusCardRoutes(db, { heartbeat: connectionIntentHeartbeat }));
@@ -1503,6 +1505,11 @@ export async function createApp(
   const unregisterMcpOwners = registerIdleMcpOwners(db, { config: mcpConfig, personal: publicMcpEvents, dot: dotMcpEvents, clientMirrorInstanceId:clientMirror.instanceId });
   startMcpRevocationIndexSync(db, deliveryWork);
   startMcpIngressHandoffExpiry(db, deliveryWork);
+  // Messages between a person's primary agents in two companies: the outbox and the wakes delivered messages owe.
+  const primaryAgentLinkHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
+  startPrimaryAgentLinkMessageWork(db, deliveryWork, {
+    wakeup: (agentId, options) => primaryAgentLinkHeartbeat.wakeup(agentId, options as Parameters<typeof primaryAgentLinkHeartbeat.wakeup>[1]),
+  });
   // Upload sessions and cleanup deadlines live in the process that serves the upload.
   // API-only processes cannot hand this maintenance to a run controller. Like every
   // coordinator, it subscribes on the database work scope; it registers no

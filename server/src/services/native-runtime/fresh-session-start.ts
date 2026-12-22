@@ -4,6 +4,7 @@ import { heartbeatRuns, type issues, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import type { ActivityPublication } from "../activity-log.js";
 import { writeFreshSessionMarker } from "./fresh-session-notice.js";
+import { lastTurnWasNotSaved, UNSAVED_LAST_TURN_REASON } from "./unsaved-last-turn.fork.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -32,9 +33,14 @@ export function createFreshSessionStartNotice(db: Db, binding: {
     ): Promise<void> {
       // Unnamed starts keep Paperclip's byte-unchanged writer; named starts use
       // v6's shared writer. Both run under the caller's same issue lock/transaction.
-      if (!namedFresh) return legacy();
+      // Fork: the saved conversation was selected and lost only at the start of the program, so the selection named nothing.
+      // Where the last turn could not be saved, that is the reason, and the person reads it here too.
+      const unsaved = !namedFresh && prior !== undefined && await lastTurnWasNotSaved(tx as unknown as Db, {
+        companyId: run.companyId, agentId: run.agentId, issueId: issue.id, before: run.createdAt });
+      if (!namedFresh && !unsaved) return legacy();
         let publication: ActivityPublication | null = null;
-          publication = await writeFreshSessionMarker(tx, { issue, run, mayInsert: Boolean(prior || namedFresh) });
+          publication = await writeFreshSessionMarker(tx, { issue, run, mayInsert: Boolean(prior || namedFresh),
+            ...(unsaved ? { reason: UNSAVED_LAST_TURN_REASON } : {}) });
       onPublication(publication);
     },
     async warn(err: unknown) {

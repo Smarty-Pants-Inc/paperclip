@@ -132,6 +132,41 @@ export class NativeSessionDiagnostics {
     return seen;
   }
 
+  private closeSettledSeen = false;
+
+  /** Fork: the transport's own receipt that a close ended in good order and its settled checkpoint is saved (onCloseSettled). */
+  closeSettled(): void {
+    this.closeSettledSeen = true;
+    this.sessionOver();
+  }
+
+  private over: true | (() => void) | undefined;
+
+  /** Fork: this session has ended. Its transport gave the receipt above, or found the Runner's process gone (onRunnerGone). */
+  sessionOver(): void {
+    const tell = this.over;
+    this.over = true;
+    if (typeof tell === "function") tell();
+  }
+
+  /** Fork: a session is open here. What was told of a transport given up while it opened speaks for no session. */
+  sessionOpened(): void {
+    this.over = undefined;
+  }
+
+  /** Fork: calls `tell` once, now or later, when the session that is open here has ended. */
+  whenSessionOver(tell: () => void): void {
+    if (this.over === true) tell();
+    else this.over = tell;
+  }
+
+  /** Fork: whether such a receipt arrived since it was last taken, once. */
+  takeCloseSettled(): boolean {
+    const seen = this.closeSettledSeen;
+    this.closeSettledSeen = false;
+    return seen;
+  }
+
   /** The transport closed for a reason no owner gave (it lost its Runner), so its session is no longer live. */
   transportClosedItself(): boolean {
     return this.selfClosed;
