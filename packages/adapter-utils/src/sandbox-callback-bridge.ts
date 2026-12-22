@@ -36,6 +36,7 @@ const DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS = 30_000;
 // poll is fresh, and only for a request that changes nothing. The gateway deletes the file of a caller that gave up or was
 // told to try again, and another worker may have taken it: a request that writes is read again right before it is sent.
 const BRIDGE_LISTED_REQUEST_MAX_BYTES = 8 * 1024;
+const BRIDGE_LISTED_REQUEST_READ_BYTES = BRIDGE_LISTED_REQUEST_MAX_BYTES + 1;
 const BRIDGE_LISTED_REQUEST_MAX_COUNT = 4;
 // The encoded output, the bytes, the text and its copies: the factor that a single request's read reserves with.
 const BRIDGE_LISTED_REQUEST_COPIES = 6;
@@ -351,8 +352,9 @@ export interface SandboxCallbackBridgeQueueClient {
   /**
    * Fork: `listJsonFiles` that brings the text of small files along, so a request costs no command of its own for its
    * size and none for its text. A file without `text` is read as before. Optional: without it the worker reads each file.
+   * It calls `ended` once nothing of the command can arrive any more, which may be after this promise has failed.
    */
-  listJsonFilesWithText?(remotePath: string): Promise<Array<{ name: string; text?: string }>>;
+  listJsonFilesWithText?(remotePath: string, ended?: () => void): Promise<Array<{ name: string; text?: string }>>;
   fileSize?(remotePath: string): Promise<number>;
   readTextFile(remotePath: string, maxBytes?: number): Promise<string>;
   writeTextFile(remotePath: string, body: string): Promise<void>;
@@ -756,8 +758,12 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
         .sort((left, right) => left.localeCompare(right));
     },
     // Fork: one command for the names and the small files' text. A text line starts with a tab and follows its name.
-    listJsonFilesWithText: async (remotePath) => {
-      const result = await runShell(input.runner, input.remoteCwd, [
+    // The host may stop waiting for the command before it ends; `ended` is told when the runner itself has settled.
+    listJsonFilesWithText: async (remotePath, ended) => {
+      const runner: CommandManagedRuntimeRunner = {
+        execute: async (command) => { try { return await input.runner.execute(command); } finally { ended?.(); } },
+      };
+      const result = await runShell(runner, input.remoteCwd, [
         "set +x", // A box whose shell traces its commands would print the requests on stderr.
         `if [ -d ${shellQuote(remotePath)} ]; then`,
         "  taken=0",
@@ -768,8 +774,9 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
         "    size=$(wc -c < \"$file\" 2>/dev/null) || continue",
         `    [ "$((size))" -le ${BRIDGE_LISTED_REQUEST_MAX_BYTES} ] || continue`,
         "    taken=$((taken + 1))",
-        // The file may have grown since: never read more than the poll has room for. The length then tells, below.
-        `    printf '\\t%s %s\\n' "$((size))" "$(head -c ${BRIDGE_LISTED_REQUEST_MAX_BYTES} "$file" 2>/dev/null | base64 | tr -d '\\n')"`,
+        // The file may have grown since: never read more than the poll has room for, which is one byte more than it takes.
+        // So a file that grew has another length than was measured, below, also one that was exactly full.
+        `    printf '\\t%s %s\\n' "$((size))" "$(head -c ${BRIDGE_LISTED_REQUEST_READ_BYTES} "$file" 2>/dev/null | base64 | tr -d '\\n')"`,
         "  done",
         "fi",
       ].join("\n"), timeoutMs, shellCommand);
@@ -1106,12 +1113,16 @@ export async function startSandboxCallbackBridgeWorker(input: {
     listedReservation = createBridgeBodyReservation();
     return listedReservation.reserve(BRIDGE_LISTED_REQUEST_COPIES * bytes);
   };
-  // Fork: a poll that is given up on may still bring its copies: its share stays held until its command has really ended.
+  // Fork: a poll that is given up on, by this worker's time limit or by the command's own, may still bring its copies: its
+  // share stays held until the runner has settled. Until then the polls bring names alone, so a provider that never
+  // answers holds one share for each worker, not one for each poll.
+  let copyingPoll = false;
   const pollWithText = () => {
-    if (!input.client.listJsonFilesWithText || !holdListed(BRIDGE_LISTED_REQUEST_MAX_COUNT * BRIDGE_LISTED_REQUEST_MAX_BYTES)) return null;
+    if (!input.client.listJsonFilesWithText || copyingPoll || !holdListed(BRIDGE_LISTED_REQUEST_MAX_COUNT * BRIDGE_LISTED_REQUEST_READ_BYTES)) return null;
     const held = listedReservation;
     listedReservation = createBridgeBodyReservation();
-    return input.client.listJsonFilesWithText(directories.requestsDir).finally(() => held.release());
+    copyingPoll = true;
+    return input.client.listJsonFilesWithText(directories.requestsDir, () => { copyingPoll = false; held.release(); });
   };
 
   // Fork: `listed` is the request's text as the poll brought it, with the time that poll began.
