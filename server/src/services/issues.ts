@@ -15022,6 +15022,12 @@ export function issueService(db: Db) {
             eq(issues.executionRunId, checkoutRunId),
           )
         : isNull(issues.executionRunId);
+      // Fork: every write below that can take the task from `todo` compares recovery's release, so a person's later park wins.
+      const releasedTaskCondition = options.releasedTask ? or(
+        ne(issues.status, "todo"),
+        and(sql`${issues.lastStatusDecisionId} is not distinct from ${options.releasedTask.lastStatusDecisionId}`,
+          eq(issues.statusVersion, options.releasedTask.statusVersion)),
+      ) : undefined;
       const checkoutResult = await db.transaction(async tx => {
         await assertAgentInteraction(tx as unknown as Db, {
           companyId, actorAgentId: agentId, operation: "assign",
@@ -15120,11 +15126,7 @@ export function issueService(db: Db) {
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
                   eq(issues.statusVersion, options.blockedState.statusVersion)),
               ) : undefined,
-              options.releasedTask ? or(
-                ne(issues.status, "todo"),
-                and(sql`${issues.lastStatusDecisionId} is not distinct from ${options.releasedTask.lastStatusDecisionId}`,
-                  eq(issues.statusVersion, options.releasedTask.statusVersion)),
-              ) : undefined,
+              releasedTaskCondition,
               or(isNull(issues.assigneeAgentId), sameRunAssigneeCondition),
               executionLockCondition,
             ),
@@ -15292,6 +15294,7 @@ export function issueService(db: Db) {
                   eq(issues.id, id),
                   eq(issues.companyId, companyId),
                   inArray(issues.status, expectedStatuses),
+                  releasedTaskCondition,
                   eq(issues.executionRunId, staleExecutionRunId),
                   or(
                     isNull(issues.assigneeAgentId),

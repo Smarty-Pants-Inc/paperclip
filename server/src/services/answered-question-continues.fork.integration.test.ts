@@ -3,19 +3,25 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, authUsers, companies, createDb, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations,
+  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
+  issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { resetBacklogContinuationPacingForTests } from "./fresh-continuation-fallback.js";
-import { heartbeatService } from "./heartbeat.js";
+import { filterZombieCoalesceTarget, heartbeatService } from "./heartbeat.js";
+import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "./heartbeat/queue.js";
+import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "./heartbeat/run-preparation.js";
+import { createHeartbeatRunState } from "./heartbeat/run-state.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
+import { issueService } from "./issues.js";
 import { questionResponseDeliveryService } from "./question-response-delivery.js";
 import { errorHandler } from "../middleware/error-handler.js";
+import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { issueRoutes } from "../routes/issues.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -35,6 +41,7 @@ suite("an answered question continues the task a failed run holds", () => {
       emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "AQC",
       requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Coder", role: "engineer", status: "idle",
       adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } }, permissions: {} });
   }, 60_000);
@@ -42,6 +49,7 @@ suite("an answered question continues the task a failed run holds", () => {
   afterEach(async () => {
     resetBacklogContinuationPacingForTests(db);
     await heartbeatService(db).drainActiveRunExecutions();
+    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: {}, status: "idle" }).where(eq(agents.id, agentId));
     await db.execute(sql`truncate table issue_recovery_actions, native_run_finalizations, tool_invocations, issue_question_response_deliveries,
       issue_thread_interactions, activity_log, agent_wakeup_requests, environment_leases, execution_workspaces, heartbeat_runs, issues cascade`);
   });
@@ -56,14 +64,19 @@ suite("an answered question continues the task a failed run holds", () => {
     payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] },
   }).returning())[0]!.id;
 
+  const message = async (issueId: string, at = new Date()) => (await db.insert(issueComments).values({ companyId, issueId, authorType: "user",
+    authorUserId: userId, body: "Please go on.", createdAt: at, updatedAt: at }).returning())[0]!.id;
+
   /** An upload failed before the runner started. The question was open, so the hold went to the board and is checked hourly. */
-  async function heldWithOpenQuestion(askedBy: "held_run" | "earlier_run") {
+  async function heldWithOpenQuestion(askedBy: "held_run" | "earlier_run", askedOnMessage = false) {
     const issueId = randomUUID(), runId = randomUUID(), finishedAt = new Date(Date.now() - 60_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Choose the release name", status: "blocked",
       assigneeAgentId: agentId, statusVersion: 4, blockedTransitionAt: finishedAt });
     const askedAt = new Date(finishedAt.getTime() - 3_600_000);
+    const messageId = askedOnMessage ? await message(issueId, new Date(askedAt.getTime() - 1_000)) : null;
     const [earlier] = await db.insert(heartbeatRuns).values(run({ issueId, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded",
-      createdAt: askedAt, startedAt: askedAt, finishedAt: new Date(askedAt.getTime() + 60_000) })).returning();
+      createdAt: askedAt, startedAt: askedAt, finishedAt: new Date(askedAt.getTime() + 60_000),
+      ...(messageId ? { contextSnapshot: { wakeCommentId: messageId, wakeCommentIds: [messageId] } } : {}) })).returning();
     await db.insert(heartbeatRuns).values(run({ id: runId, issueId, nativeIssueId: issueId, runtimeMode: "native", nativePhase: "terminal_failure",
       status: "failed", errorCode: "native_session_interrupted", error: "Signed upload failed", finishedAt,
       createdAt: new Date(finishedAt.getTime() - 11_000), startedAt: new Date(finishedAt.getTime() - 10_000) }));
@@ -216,6 +229,199 @@ suite("an answered question continues the task a failed run holds", () => {
     expect(await later(f.issueId, f.runId)).toMatchObject([{ status: "cancelled", errorCode: "issue_not_in_progress" }]);
     expect(await task(f.issueId)).toMatchObject({ status: "todo" });
   }, 60_000);
+
+  /** The release that follows a run's end: it starts the next saved wake of the task, or settles it. */
+  function releaseAfter(runId: string) {
+    const prep = createHeartbeatRunPreparation(db), state = createHeartbeatRunState(db);
+    const unexpected = async (): Promise<never> => { throw new Error("Unexpected stranded task during release"); };
+    return createWakeQueue(db, {
+      resolveResponsibleUserId: input => prep.resolveResponsibleUserIdForRunSeed({ ...input, issueContext: input.issue,
+        routineEnvContext: input.routineEnvContext as Awaited<ReturnType<typeof prep.getRoutineEnvForExecutionIssue>>,
+        source: input.source as WakeupOptions["source"], triggerDetail: input.triggerDetail as WakeupOptions["triggerDetail"] }),
+      getRoutineEnv: input => prep.getRoutineEnvForExecutionIssue(input.companyId, input.issue),
+      resolveSessionBeforeForWakeup: async input => state.resolveSessionBeforeForWakeup(
+        (await db.select().from(agents).where(eq(agents.id, input.agentId)))[0]!, input.taskKey),
+      wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot,
+        shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
+      recovery: { escalateStrandedAssignedIssue: unexpected, escalateStrandedRecoveryIssueInPlace: unexpected },
+    }).releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+  }
+  /** The agent's runs really run and end: a process agent, whose work here is nothing. */
+  const agentRuns = (command: string, args: string[] = []) => db.update(agents)
+    .set({ adapterType: "process", adapterConfig: { command, args } }).where(eq(agents.id, agentId));
+  const answerAll = async (issueId: string, ids: string[]) => {
+    for (const id of ids) await issueThreadInteractionService(db).answerQuestions({ id: issueId, companyId, status: "blocked" }, id, ANSWER, { userId });
+  };
+  const deliverAnswers = async (ids: string[]) => {
+    for (const id of ids) await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(id);
+  };
+  /** The turns that continue the task. The product's repair of a process run that reports no outcome is not one. */
+  const turns = async (f: { issueId: string; runId: string }) => (await later(f.issueId, f.runId)).filter(row => row.startedAt !== null
+    && (row.contextSnapshot as { wakeReason?: string }).wakeReason !== "issue_disposition_repair");
+  const carriedBy = (row: typeof heartbeatRuns.$inferSelect) => ((row.contextSnapshot as { executionContinuation?: {
+    humanResponses?: Array<{ id: string }> } }).executionContinuation?.humanResponses ?? []).map(answer => answer.id).sort();
+  /** Recovery's run is running, and the answer stands in its input. */
+  const recoveryRunHas = (f: { issueId: string; runId: string }, questionId: string) => vi.waitFor(async () => {
+    const rows = await turns(f);
+    expect(rows).toMatchObject([{ status: "running" }]);
+    expect(carriedBy(rows[0]!)).toEqual([questionId]);
+  }, { timeout: 10_000 });
+  const answerWakes = async (ids: string[]) => (await db.select().from(agentWakeupRequests).where(inArray(agentWakeupRequests.idempotencyKey,
+    ids.map(id => `question-response:${id}`)))).map(wake => [wake.status, wake.error]);
+
+  it.each([
+    ["recovery's run is queued first", 1], ["recovery's run is queued first", 2],
+    ["the answer's wake takes the continuation", 1], ["the answer's wake takes the continuation", 2],
+    ["the answer's wake comes before recovery", 1], ["the answer's wake comes before recovery", 2],
+  ] as const)("starts one turn with every answer in it when %s (%i answered)", async (order, count) => {
+    await agentRuns("/bin/true");
+    const f = await heldWithOpenQuestion("earlier_run");
+    const questions = [f.questionId, ...(count === 2 ? [await ask(f.issueId, f.runId)] : [])];
+    const other = await occupyAgent();
+    await answerAll(f.issueId, questions);
+    if (order === "the answer's wake comes before recovery") {
+      await deliverAnswers(questions);
+      await freeAgent(other);
+      await db.execute(sql`update issue_recovery_actions set evidence = jsonb_set(evidence, '{freshContinuationCheck,nextCheckAt}', '0') where id = ${f.holdId}`);
+      await settleUnrecoverableExecutions(db);
+      await deliver();
+    } else {
+      await settleUnrecoverableExecutions(db);
+      if (order === "recovery's run is queued first") await deliver();
+      await deliverAnswers(questions);
+      await deliver();
+      await freeAgent(other);
+    }
+    await heartbeatService(db).drainActiveRunExecutions();
+    const [turn, ...more] = await turns(f);
+    expect(more).toEqual([]);
+    expect(turn).toMatchObject({ status: "succeeded" });
+    expect(carriedBy(turn!)).toEqual([...questions].sort());
+    expect((await answerWakes(questions)).filter(([status]) => status === "deferred_issue_execution")).toEqual([]);
+  }, 60_000);
+
+  it("starts no second turn when a person's message ran between recovery's run and the answer's wake", async () => {
+    await agentRuns("/bin/sleep", ["2"]);
+    const f = await heldWithOpenQuestion("earlier_run", true);
+    await answerAll(f.issueId, [f.questionId]);
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    await recoveryRunHas(f, f.questionId);
+    const later = await message(f.issueId);
+    await heartbeatService(db).wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      payload: { issueId: f.issueId, commentId: later }, requestedByActorType: "user", requestedByActorId: userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId: later, wakeCommentId: later, wakeReason: "issue_commented", source: "issue.comment" } });
+    await deliverAnswers([f.questionId]);
+    expect(await answerWakes([f.questionId])).toEqual([["deferred_issue_execution", null]]);
+    await heartbeatService(db).drainActiveRunExecutions();
+    expect((await turns(f)).map(row => (row.contextSnapshot as { wakeReason?: string; interactionId?: string }))
+      .map(context => [context.wakeReason, context.interactionId ?? null])).toEqual([["issue_recovery_action_restored", null], ["issue_commented", null]]);
+    expect(await answerWakes([f.questionId])).toEqual([["cancelled", "Recovery's run already took this answer"]]);
+  }, 60_000);
+
+  it("makes no wake for an answer that recovery's run took and ended before the answer was sent", async () => {
+    await agentRuns("/bin/true");
+    const f = await heldWithOpenQuestion("earlier_run");
+    await answerAll(f.issueId, [f.questionId]);
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    await heartbeatService(db).drainActiveRunExecutions();
+    const [turn] = await turns(f);
+    expect(turn).toMatchObject({ status: "succeeded" });
+    expect(await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(f.questionId))
+      .toMatchObject({ status: "delivered", mode: "coalesced", targetRunId: turn!.id });
+    await heartbeatService(db).drainActiveRunExecutions();
+    expect(await answerWakes([f.questionId])).toEqual([]);
+    expect(await turns(f)).toHaveLength(1);
+  }, 60_000);
+
+  it("gives an answer its own turn when recovery's run failed", async () => {
+    await agentRuns("/bin/false");
+    const f = await heldWithOpenQuestion("earlier_run");
+    const other = await occupyAgent();
+    await answerAll(f.issueId, [f.questionId]);
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    await deliverAnswers([f.questionId]);
+    await freeAgent(other);
+    const own = (await turns(f)).filter(row => (row.contextSnapshot as { interactionId?: string }).interactionId === f.questionId);
+    expect((await turns(f))[0]).toMatchObject({ status: "failed" });
+    expect(own).toHaveLength(1);
+  }, 60_000);
+
+  it("gives an answer its own turn when it was saved after recovery's run started", async () => {
+    await agentRuns("/bin/sleep", ["2"]);
+    const f = await heldWithOpenQuestion("earlier_run");
+    await answerAll(f.issueId, [f.questionId]);
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    await recoveryRunHas(f, f.questionId);
+    const late = await ask(f.issueId, (await turns(f))[0]!.id);
+    await answerAll(f.issueId, [late]);
+    await deliverAnswers([f.questionId, late]);
+    await heartbeatService(db).drainActiveRunExecutions();
+    expect((await turns(f)).map(row => (row.contextSnapshot as { interactionId?: string }).interactionId ?? null)).toEqual([null, late]);
+  }, 60_000);
+
+  // A native run keeps the whole history on its row. What it sent is the opening, so only that counts.
+  it.each([
+    ["the full history", "succeeded", ["bootstrap"], "bootstrap", "cancelled"],
+    ["a compact opening with the answer", "succeeded", ["bootstrap", "resume"], "compact", "cancelled"],
+    ["a compact opening without the answer", "succeeded", ["bootstrap"], "compact", "queued"],
+    // The task waits for the recovery of the failed run, and the answer's wake waits with it.
+    ["the full history and failed", "failed", ["bootstrap"], "bootstrap", "deferred_issue_execution"],
+  ] as const)("settles the answer's wake after a native recovery run that sent %s", async (_name, status, rendered, sent, wake) => {
+    const f = await heldWithOpenQuestion("earlier_run");
+    await occupyAgent();
+    await answerAll(f.issueId, [f.questionId]);
+    await settleUnrecoverableExecutions(db);
+    await deliver();
+    await deliverAnswers([f.questionId]);
+    expect(await answerWakes([f.questionId])).toEqual([["deferred_issue_execution", null]]);
+    const [recovery] = await later(f.issueId, f.runId);
+    const context = recovery!.contextSnapshot as Record<string, unknown>;
+    const executionContinuation = await buildExecutionContinuation({ db, companyId, issueId: f.issueId, agentId, runId: recovery!.id,
+      context, summary: null, exposeLowTrustRaw: false });
+    await db.update(heartbeatRuns).set({ status, startedAt: new Date(), finishedAt: new Date(), runtimeMode: "native", nativeIssueId: f.issueId,
+      ...(status === "failed" ? { errorCode: "adapter_failed", error: "The provider failed" } : {}),
+      contextSnapshot: { ...context, executionContinuation },
+      runnerProfileJson: { nativeOpeningHumanResponses: { bootstrap: {}, resume: {}, ...Object.fromEntries(rendered.map(branch => [branch, { [f.questionId]: "sha256" }])) } },
+    }).where(eq(heartbeatRuns.id, recovery!.id));
+    await db.insert(heartbeatRunEvents).values({ companyId, runId: recovery!.id, agentId, seq: 1, eventType: "turn.submitted",
+      payload: { prpEvent: { payload: { text: sent === "compact" ? '{"schema":"paperclip.native-continuation.v1"}'
+        : '{"schema":"paperclip.native-model-envelope.v3"} ## Current request and continuation context' } } } });
+    await releaseAfter(recovery!.id);
+    expect((await answerWakes([f.questionId]))[0]![0]).toBe(wake);
+    expect((await later(f.issueId, f.runId)).filter(row => (row.contextSnapshot as { interactionId?: string }).interactionId === f.questionId))
+      .toHaveLength(wake === "queued" ? 1 : 0);
+  }, 60_000);
+
+  // The run that held the task's execution lock ends between the checkout's clean-up and its write. The checkout then
+  // takes that lock over in a second write, which has to compare recovery's release too.
+  it.each([["takes a task that still stands as recovery released it", false], ["leaves a task that a person parked since", true]] as const)(
+    "a checkout that takes over an ended run's lock %s", async (_name, parked) => {
+      const f = await continuationWaitsInQueue();
+      const [waiting] = await later(f.issueId, f.runId);
+      const released = (await db.select({ statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId })
+        .from(issues).where(eq(issues.id, f.issueId)))[0]!;
+      if (parked) for (const status of ["in_progress", "todo"] as const) await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+      await db.update(issues).set({ executionRunId: f.other }).where(eq(issues.id, f.issueId));
+      const before = await task(f.issueId);
+      await db.execute(sql.raw(`create function end_owner() returns trigger language plpgsql as $$ begin
+        update heartbeat_runs set status = 'succeeded', finished_at = now() where id = '${f.other}' and status = 'running'; return null; end $$`));
+      await db.execute(sql.raw("create trigger end_owner after update on issues for each statement execute function end_owner()"));
+      try {
+        const checkout = issueService(db).checkout(f.issueId, agentId, ["todo"], waiting!.id, { companyId, releasedTask: released });
+        if (parked) await expect(checkout).rejects.toMatchObject({ status: 409 });
+        else await expect(checkout).resolves.toMatchObject({ status: "in_progress", checkoutRunId: waiting!.id, executionRunId: waiting!.id });
+      } finally {
+        await db.execute(sql.raw("drop trigger end_owner on issues"));
+        await db.execute(sql.raw("drop function end_owner()"));
+      }
+      // The lock really was taken over, or could have been: its owner had ended.
+      expect((await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.other)))[0]!.status).toBe("succeeded");
+      if (parked) expect(await task(f.issueId)).toEqual(before);
+    }, 60_000);
 
   it("keeps the task held while another question is open", async () => {
     const f = await heldWithOpenQuestion("earlier_run");

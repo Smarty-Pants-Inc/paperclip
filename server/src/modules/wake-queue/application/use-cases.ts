@@ -195,6 +195,16 @@ async function runReleaseDrain(
       continue;
     }
 
+    // Fork: recovery's run opened with this answer and ended well, maybe before other saved work ran. It started after the
+    // answer and checked the task out itself, so the status it left stands.
+    if (candidate.payload.mutation === "interaction" && candidate.agentId === issue.assigneeAgentId && !candidate.authorizedFailedChatRetry &&
+      candidate.payload.resumeIntent !== true && candidate.deferredContextSeed.resumeIntent !== true &&
+      await ports.transaction.continuationTookAnswer?.({ companyId: run.companyId, issueId: issue.id, wake: candidate })) {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        reason: "Recovery's run already took this answer", now: input.now });
+      continue;
+    }
+
     // Settle only the exact response this successful live run already read.
     // Completion of the task is independent of delivery of its answer. Keep
     // unrelated input coalesced into the receipt, and explicit resume intent.

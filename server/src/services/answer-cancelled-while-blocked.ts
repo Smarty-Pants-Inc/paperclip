@@ -2,11 +2,13 @@
 // the queue gate cancels that wake's run before it starts (`issue_not_in_progress`). That run did nothing, and its
 // answer is still owed to the agent, so it never followed the held run: the fresh continuation does, and it reads
 // the answer with the task's history.
-import { and, eq, isNotNull, sql, type SQL } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { and, eq, gte, isNotNull, sql, type SQL } from "drizzle-orm";
+import { heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { projectHumanInteractionResponse } from "./execution-continuation.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { noRetainedExecutionPredicate, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
+import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 
 /**
  * The run was made by an answered question of its own task, and no run has opened with that answer or read it since.
@@ -89,4 +91,42 @@ export async function releasedTaskOfAnswerRun(db: Pick<Db, "select">, input: { c
       sql`${issueRecoveryActions.evidence}#>'{freshContinuation,releasedTask}' = jsonb_build_object(
         'statusVersion', ${issues.statusVersion}, 'lastStatusDecisionId', ${issues.lastStatusDecisionId})`)).limit(1);
   return released ?? null;
+}
+
+/**
+ * Recovery's run opens with the task's history, so it also has each answer that a person saved before it started. When it
+ * ended well, that answer has had its turn, and the answer's own wake must not start a second one. The proof is the one
+ * for a person's message (queued-comment-delivery.ts): the history saved on the run, and for a native run the opening
+ * that it really sent. A run that failed, or whose opening left the answer out, took nothing. Messages that the answer's
+ * wake also carries (`commentIds`) must have been delivered too.
+ */
+export async function continuationThatTookAnswer(db: Pick<Db, "select">, input: { companyId: string; issueId: string; agentId: string;
+  interactionId: unknown; commentIds: unknown[] }): Promise<string | null> {
+  const { companyId, issueId, interactionId } = input;
+  if (typeof interactionId !== "string" || !isUuidLike(interactionId)) return null;
+  const [question] = await db.select().from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId),
+    eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.id, interactionId),
+    eq(issueThreadInteractions.kind, "ask_user_questions")));
+  const answer = question ? projectHumanInteractionResponse(question) : null;
+  if (!answer) return null;
+  const opening = sql`${heartbeatRuns.runnerProfileJson}->'nativeOpeningHumanResponses'`;
+  const [taken] = await db.select({ id: heartbeatRuns.id }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'continuationRunId'`))))
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.status, "resolved"),
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'delivered' and ${issueRecoveryActions.evidence}->'freshContinuation' is not null`,
+      eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.status, "succeeded"), gte(heartbeatRuns.startedAt, question!.resolvedAt!),
+      sql`jsonb_path_exists(${heartbeatRuns.contextSnapshot}, '$.executionContinuation.humanResponses[*] ? (@.id == $id && @.resolvedAt == $at)',
+        ${JSON.stringify({ id: answer.id, at: answer.resolvedAt })}::jsonb)`,
+      sql`(${heartbeatRuns.runtimeMode} <> 'native' or coalesce(${opening}->'resume' ? ${answer.id}::text, false)
+        or (coalesce(${opening}->'bootstrap' ? ${answer.id}::text, false) and exists (select 1 from ${heartbeatRunEvents} submitted
+          where submitted.company_id = ${companyId} and submitted.run_id = ${heartbeatRuns.id} and submitted.event_type = 'turn.submitted'
+            and position('"schema":"paperclip.native-continuation.v1"' in left(coalesce(submitted.payload #>> '{prpEvent,payload,text}', ''), 200)) = 0
+            and position('## Current request and continuation context' in coalesce(submitted.payload #>> '{prpEvent,payload,text}', '')) > 0)))`))
+    .limit(1);
+  if (!taken) return null;
+  const commentIds = [...new Set(input.commentIds.filter((id): id is string => typeof id === "string" && isUuidLike(id)))];
+  const delivered = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: input.agentId, commentIds });
+  return commentIds.every(id => delivered.has(id)) ? taken.id : null;
 }

@@ -75,6 +75,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
+import { continuationThatTookAnswer } from "../../../services/answer-cancelled-while-blocked.js";
 import { hasConsumedInteractionResponse, readQueuedInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../../../services/legacy-execution-recovery.js";
 import {
@@ -675,6 +676,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async hasConsumedInteractionResponse(input) {
       return hasConsumedInteractionResponse(tx, input);
+    },
+
+    async continuationTookAnswer({ companyId, issueId, wake }) {
+      const { interactionId, interactionIds, carriedQuestionCommentIds } = wake.payload;
+      // A wake that joined other cards carries more than this answer.
+      if (Array.isArray(interactionIds) && interactionIds.some(id => id !== interactionId)) return false;
+      const commentIds = [...wake.queuedCommentIds, ...wake.deferredCommentIds, ...(Array.isArray(carriedQuestionCommentIds) ? carriedQuestionCommentIds : [])];
+      return await continuationThatTookAnswer(tx, { companyId, issueId, agentId: wake.agentId, interactionId, commentIds }) !== null;
     },
 
     async owedInteractionAnswer({ companyId, issueId, wakeId, actorId, payload }) {
