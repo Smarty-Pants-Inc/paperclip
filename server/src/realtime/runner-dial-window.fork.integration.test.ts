@@ -163,7 +163,7 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     await stopped;
     const runnerPid = evidence().runnerPid;
     // After a stop, one whole longest redial step must pass without another dial.
-    if (stopAfterMs !== undefined) await new Promise(done => setTimeout(done, 10_500));
+    if (stopAfterMs !== undefined) await new Promise(done => setTimeout(done, 10_500)); // test-budget:allow-sleep: the rule is that NO dial comes in one whole longest step.
     const dialsAfterStop = address.dials.length - dialsAtStop, runnerAlive = runnerPid !== null && alive(runnerPid);
     await transport.close().catch(() => undefined);
     await address.close();
@@ -280,7 +280,10 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
         lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } } as never);
       const from = Date.now();
       registration.activate();
-      const seen = await Promise.race([handle.completion, new Promise<null>(done => setTimeout(() => done(null), 12_000))]);
+      let limit: ReturnType<typeof setTimeout> | undefined;
+      const seen = await Promise.race([handle.completion, new Promise<null>(done => {
+        limit = setTimeout(() => done(null), 12_000); // test-budget:allow-sleep: an upper limit, cleared once the exit is seen.
+      })]).finally(() => clearTimeout(limit));
       expect(seen).toMatchObject({ code: 137 });
       expect(Date.now() - from).toBeLessThan(12_000);
       expect(refused[0]).toBe(429);

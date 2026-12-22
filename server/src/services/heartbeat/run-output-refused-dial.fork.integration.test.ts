@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: fork-only caught RED for a refused dial reported after its run's object log was closed; it needs the real store and the real event rows.
 // Fork: a warm Runner's connection outlives the run that opened it. A dial the provider refuses while the Runner is idle
 // is reported to that run after its object log was closed: the line is kept on the run, and is no storage failure.
 import { randomUUID } from "node:crypto";

@@ -33,6 +33,8 @@ const REFUSED_REDIAL_MS = [100, 150, 250, 500, 1_000, 2_000, 4_000, 8_000] as co
 // that is still obeyed while 5 s are left to sign in. Only one that outlasts the wait gets the last dial early, on
 // purpose: without it a live run's conversation would be lost for certain.
 const FINAL_REDIAL_RESERVE_MS = 20_000, RETRY_AFTER_RESERVE_MS = 5_000;
+// Fork: a Node timer can wake a millisecond or two before the time it was set for, so the last dial counts as the last within this slack.
+const TIMER_EARLY_MS = 10;
 // A runner can legitimately stay silent for many minutes while its provider
 // waits on a long foreground tool call. Protocol pings distinguish that quiet
 // but live runner from a half-open connection (for example a preview proxy that
@@ -643,7 +645,7 @@ export function connectRunnerPrpIngress(input: {
         }
         const refusal = edgeRefusal(endpoint, error, statusCode);
         const lastDialAt = recoveryDeadline - Math.min(FINAL_REDIAL_RESERVE_MS, waitMs / 4);
-        if (Date.now() >= recoveryDeadline || (refusal !== null && dialledAt >= lastDialAt)) {
+        if (Date.now() >= recoveryDeadline || (refusal !== null && dialledAt >= lastDialAt - TIMER_EARLY_MS)) {
           if (refusal !== null) input.onDialRefused?.({ httpStatus: statusCode, refusals: refusals + 1, redialInMs: null });
           // A lapsed lease is the root cause even when a later reconnect
           // fails authentication; keep that failure as the cause.
