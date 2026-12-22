@@ -1,0 +1,165 @@
+// Fork: read the durable state of a previous controller that never signed in,
+// then refused the retry's journal because the box belonged to the prior writer.
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { WebSocketServer } from "ws";
+import { and, eq } from "drizzle-orm";
+import { afterEach, beforeEach, expect, vi } from "vitest";
+import { environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions,
+  nativeRunFinalizations } from "@paperclipai/db";
+import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { next, type Task } from "../../__tests__/helpers/pre-turn-retry-fixture.js";
+import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
+import { DurablePrpControlPlane, type DurablePrpCheckpoint, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { buildNativeHarnessBackupManifestStreamed, migrateRunnerdStateRootForExecution, nativeSessionFailureSourceCode,
+  providerSessionIdentityFromDurableProviderState, scopedRunnerdStateRoot, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
+import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { insertMigratedNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { NATIVE_RUNNER_RETIREMENT_SCHEMA } from "./native-runner-retirement.js";
+import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
+
+// Save the actual completed Runner and the external test peer's durable thread.
+// The only copy the next launch can use is the one published by the writer.
+async function saveConversation(t: Task) {
+  const { first, companyId, issueId, db } = t;
+  const execution = parseNativeExecutionInput(first.runnerProfileJson!.nativeExecutionInput);
+  const [finalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, first.id));
+  const owner = await nativeHarnessBackupOwner(db, { companyId, issueId, runId: first.id, bootId: finalization!.controllerBootId! });
+  const root = join(t.root, first.nativeSessionId!);
+  const backupRoot = join(t.root, "saved");
+  await rename(root, backupRoot);
+  await rename(join(t.root, "provider.json"), join(backupRoot, "provider.json"));
+  const providerState = JSON.parse(await readFile(join(backupRoot, "runner", "codex-provider-state.json"), "utf8"));
+  const providerSessionIdentity = providerSessionIdentityFromDurableProviderState({ execution, providerState });
+  const manifest = await buildNativeHarnessBackupManifestStreamed({ execution, runnerInstanceId: first.runnerInstanceId!,
+    sourceProviderLeaseId: randomUUID(), backupRoot, providerSessionIdentity });
+  await writeFile(join(backupRoot, "manifest.json"), JSON.stringify(manifest));
+  const storage = createStorageService(createLocalDiskStorageProvider(join(t.root, "objects")));
+  const scopeDigest = basename(scopedRunnerdStateRoot(execution));
+  await persistNativeHarnessBackup({ db, owner, storage, root: backupRoot, scopeDigest });
+  return async () => {
+    const destination = join(t.root, "restored");
+    expect(await restoreDurableNativeHarnessBackup({ db, storage, companyId, scopeDigest, backupRoot: destination })).toBe(true);
+    const current = join(destination, "current");
+    expect(await verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId: first.runnerInstanceId! }, [current])).not.toBeNull();
+    await rename(current, root);
+    await rename(join(root, "provider.json"), join(t.root, "provider.json"));
+  };
+}
+
+async function refuseFollower(t: Task, message: boolean, missingMarker: boolean) {
+  const { first, companyId, agentId, issueId, db } = t;
+  const runId = randomUUID(), runnerInstanceId = first.runnerInstanceId!, sessionId = first.nativeSessionId!;
+  const previous = parseNativeExecutionInput(first.runnerProfileJson!.nativeExecutionInput);
+  const execution = { ...previous, binding: { ...previous.binding, runId } };
+  const sessionCheckpoint = rebindNativeSessionCheckpoint({ previousRun: first, currentExecution: execution, toolRefreshOnResume: true });
+  expect(sessionCheckpoint?.providerSessionId).toBe(t.checkpoint.providerSessionId);
+  const [comment] = message ? await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: t.owner,
+    body: "Check the violet ledger" }).returning() : [];
+  const code = "native_continuation_requires_reconciliation";
+  const originalFailureCode = missingMarker ? "native_session_interrupted" : "runner_ingress_startup_failed";
+  await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
+    status: "failed", driverKind: first.driverKind, runnerInstanceId, nativeSessionId: sessionId, sessionIdBefore: first.sessionIdAfter,
+    contextSnapshot: { issueId, taskId: issueId, ...(comment ? { wakeCommentId: comment.id, wakeCommentIds: [comment.id],
+      source: "issue.comment", wakeReason: "issue_commented" } : {}) }, responsibleUserId: t.owner,
+    errorCode: code, invocationSource: "assignment", nativePhase: "terminal_failure", finishedAt: new Date(),
+    runnerProfileJson: { nativeToolContractFingerprint: first.runnerProfileJson!.nativeToolContractFingerprint,
+      nativeExecutionInput: execution, inheritedProcessIdentityRunId: first.id, sessionCheckpoint } });
+  const binding = { runId, companyId, issueId };
+  const event = { companyId, runId, agentId, stream: "system", level: "info" } as const;
+  await appendHeartbeatRunEvent(db, { ...event, eventType: PROCESS_START_REQUESTED });
+  await appendHeartbeatRunEvent(db, { ...event, eventType: PROCESS_IDENTITY_RECORDED });
+  if (missingMarker) await appendHeartbeatRunEvent(db, { ...event, eventType: "native.remote_runner_recovery_failed",
+    payload: { remoteRunnerRecovery: { stage: "process_verification", reason: "marker_missing" } } });
+  await appendHeartbeatRunEvent(db, { ...event, eventType: "native.recovery.transition",
+    payload: { runnerDisposition: "reattach_remote_runner", controllerGeneration: 2 } });
+  const root = scopedRunnerdStateRoot(execution);
+  const core = new DurablePrpControlPlane({ stateDirectory: join(t.root, "attempt"), expectedRunnerVersion: "0.3.0",
+    expectedRunnerDigest: `sha256:${createHash("sha256").update("fixture").digest("hex")}`,
+    identity: { runnerInstanceId, normalizedSessionId: sessionId, runId, environmentLeaseId: execution.binding.executionWorkspaceId!,
+      turnId: `turn-${runId}`, itemId: `item-${runId}` } });
+  const socket = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(socket, "listening");
+  const address = socket.address();
+  if (!address || typeof address === "string") throw new Error("missing address");
+  const endpoint = { kind: "ssh_loopback_websocket" as const, websocketUrl: `ws://127.0.0.1:${address.port}/`,
+    secretHeaders: [] as [], generation: "test", refresh: async () => endpoint, close: async () => {} };
+  let saved: DurablePrpCheckpoint | undefined;
+  try {
+    core.setCheckpointPersistence(async value => { saved = value; });
+    const template = { provider: execution.provider, authorizedTools: {} };
+    core.persistRunAttachTemplate(template);
+    core.queueCommand("run.attach", template);
+    const handle = connectRunnerPrpIngress({ authority: core, endpoint, startupDeadlineMs: 100 });
+    const refusal = await handle.ready.then(() => null, (e: Error) => e).finally(() => handle.close());
+    expect(nativeSessionFailureSourceCode(refusal)).toBe("runner_ingress_startup_failed");
+    core.queueCommand("runner.drain");
+    core.queueCommand("runner.suspend");
+    await core.flushCheckpoint();
+    expect(core.store.state.connectionCount).toBe(0);
+    expect(core.store.state.commands.map(c => c.status)).toEqual(["pending", "pending", "pending"]);
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, binding, saved!));
+  } finally {
+    for (const client of socket.clients) client.terminate();
+    socket.close();
+    await core.stop();
+  }
+  const controllerBootId = randomUUID(), leaseOwner = `${controllerBootId}:1:${randomUUID()}`, nonce = randomUUID();
+  const controller = { controllerBootId, controllerGeneration: 1, leaseOwner };
+  await db.insert(nativeRunFinalizations).values({ ...binding, phase: "terminal_failure", failureCode: code,
+    attempt: 2, controllerGeneration: 2, recoveryState: "blocked", failureDetail: { originalFailureCode,
+      ...(missingMarker ? { remoteRunnerRecovery: { stage: "process_verification", reason: "marker_missing" } } : {}),
+      recoveryMode: "exact_checkpoint_resume", recoverable: true, replacementDenied: "fresh_continuation",
+      providerEventsExist: false, providerSessionEstablished: true, checkpointExists: true },
+    runnerRetirement: { ...controller, schema: NATIVE_RUNNER_RETIREMENT_SCHEMA, disposition: "retire", commandId: randomUUID(),
+      runnerInstanceId, retiredAt: new Date().toISOString(), incarnation: { nonce, pid: 5150, processStartFingerprint: null,
+        markerPath: join(root, "runner-process.identity") }, stoppedAt: new Date().toISOString(), stoppedBy: controller,
+      stopEvidence: { kind: "process_exit", nonce, pid: 5150, observed: "not_running" } } });
+  const [environment] = await db.insert(environments).values({ name: `sandbox-${runId}`, driver: "sandbox" }).returning();
+  const lease = { id: randomUUID(), companyId, heartbeatRunId: runId, provider: "sandbox", providerLeaseId: randomUUID() };
+  await db.insert(environmentLeases).values({ ...lease, issueId, environmentId: environment!.id, status: "expired",
+    releasedAt: new Date(), cleanupStatus: "success", metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
+      { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
+  // Real controller projection, no Runner journal: the retired process is gone.
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  expect(await restoreNativeRunnerCheckpoint(db, binding, root, sessionId)).toBeTruthy();
+  const failure = await migrateRunnerdStateRootForExecution({ db, execution, allowLocalRecovery: false, allowVerifiedBackup: true,
+    restartRecovery: { kind: "resume_dead_runner", runId, leaseOwner, restartKind: "hard", providerAttempt: 2,
+      recoveryRequestId: null, controllerGeneration: 2 } }).then(() => null, (e: Error) => e);
+  expect(failure?.message).toBe("runner_state_identity_mismatch: authority_indeterminate");
+  expect((await readdir(join(dirname(root), "quarantine"))).some(name => name.startsWith(`${basename(root)}.identity_indeterminate.`))).toBe(true);
+  await db.update(heartbeatRuns).set({ error: failure!.message }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+  await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "active",
+    cause: code, ownerType: "system", returnOwnerAgentId: agentId, fingerprint: runId, nextAction: "Waiting for recovery",
+    evidence: { runId, originalFailureCode } });
+  return runId;
+}
+
+describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
+  const open = piConversationFixture();
+  beforeEach(() => { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex")); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+  realProcessIt.each([[false, false], [true, false], [true, true]] as const)("continues from the saved writer after quarantine, with a message: %s, marker missing: %s", async (message, missingMarker) => {
+    const task = await open(undefined, true);
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(task.root, "controller"));
+    const restore = await saveConversation(task);
+    const failed = await refuseFollower(task, message, missingMarker);
+    await restore();
+    const [, , continued] = await next(task, failed, "system");
+    expect.soft(await task.opens()).toEqual(["thread/start:-", task.resume]);
+    expect.soft(continued?.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect.soft(continued?.sessionIdBefore).toBe(task.first.sessionIdAfter);
+    expect.soft(continued?.sessionIdAfter).toBe(task.first.sessionIdAfter);
+    expect.soft(continued?.nativeSessionId).toBe(task.first.nativeSessionId);
+    expect.soft(continued?.status, continued?.error ?? "continued").toBe("succeeded");
+    expect((await readFile(join(task.root, "deliveries"), "utf8")).trim().split("\n")).toEqual(["0", message ? "1" : "0"]);
+  }, 90_000);
+});
