@@ -100,6 +100,8 @@ test("a task page restored in an outage stays mounted, and another saved task wa
     for (const route of [data.otherRoute, data.route]) {
       await page.goto(route);
       await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
+      // The composer opens once the page has read whether the task is paused; that read is then saved too.
+      await expect(page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]')).toBeVisible({ timeout: 30_000 });
     }
     const interruption = await outage(page);
     await page.route("**/api/auth/get-session", async route => {
