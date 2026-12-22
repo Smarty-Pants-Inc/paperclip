@@ -1,4 +1,5 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { describeError } from "../api/errors";
 import { useSelectedHeartbeatRun } from "../hooks/useSelectedHeartbeatRun";
@@ -496,10 +497,19 @@ export function AgentDetail() {
   const agentRefConfirmed = agentQuery.isSuccess && !agentQuery.isFetching
     && (agentQuery.isFetchedAfterMount || !agentQuery.isStale);
   const canonicalTab = activeView === "run-detail" ? "overview" : activeView;
-  const agentRouteCanonical = agentRefConfirmed
+  // A live refetch doesn't undo a confirmed route. Remember only the header's
+  // scope, never its permissions; redirects still require a settled lookup.
+  const headerScope = agentQuery.isSuccess && agent
     && !isRedirectingToDefaultTab
     && routeAgentRef === canonicalAgentRef
-    && (urlRunId ? true : urlTab === agentDetailSegment(canonicalTab));
+    && (urlRunId ? true : urlTab === agentDetailSegment(canonicalTab))
+    ? `${lookupCompanyId}:${agent.companyId}:${agent.id}:${location.pathname}`
+    : null;
+  const [confirmedHeaderScope, setConfirmedHeaderScope] = useState<string | null>(null);
+  const agentRouteCanonical = headerScope !== null && (agentRefConfirmed || headerScope === confirmedHeaderScope);
+  useEffect(() => {
+    setConfirmedHeaderScope(agentRouteCanonical ? headerScope : null);
+  }, [agentRouteCanonical, headerScope]);
   const handleLegacyTabChange = useCallback((next: string) => {
     if (!prepareAgentNavigation()) return;
     navigate(`/agents/${canonicalAgentRef || routeAgentRef}/${next}`);
@@ -3587,6 +3597,7 @@ export function RunAccountingMetrics({ run }: { run: HeartbeatRun }) {
 }
 
 export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterConfig, recoveredByRunId = null }: { run: HeartbeatRun; agentRouteId: string; adapterType: string; adapterConfig: Record<string, unknown>; recoveredByRunId?: string | null }) {
+  const modelAnswers = useModelAnswers();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { data: hydratedRun } = useQuery({
@@ -3933,16 +3944,18 @@ export function RunDetail({ run: initialRun, agentRouteId, adapterType, adapterC
               const displayModel = metrics.model
                 ?? asNonEmptyString(adapterConfig?.model);
               if (!adapterType && !displayProvider && !displayModel) return null;
+              // Fork: a run keeps the name of the model that answered that run.
+              const answer = modelAnswer(modelAnswers, displayModel, run.startedAt ?? run.createdAt);
               return (
                 <div className="text-(length:--text-micro) text-muted-foreground font-mono flex items-center gap-1.5 flex-wrap">
                   {adapterType && (
                     <span className="bg-muted rounded px-1.5 py-0.5 text-(length:--text-nano) font-medium uppercase tracking-wide">{adapterType.replace(/_/g, " ")}</span>
                   )}
                   {displayProvider && displayModel && (
-                    <span>{displayProvider}/{displayModel}</span>
+                    <span title={answer && savedNameNote(answer)}>{answer?.shown ?? `${displayProvider}/${displayModel}`}</span>
                   )}
                   {!displayProvider && displayModel && (
-                    <span>{displayModel}</span>
+                    <span title={answer && savedNameNote(answer)}>{answer?.shown ?? displayModel}</span>
                   )}
                 </div>
               );

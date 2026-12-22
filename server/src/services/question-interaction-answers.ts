@@ -1,11 +1,23 @@
 // Fork: the stored-only closed stamp for switched-off custom answers.
-import { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, type AskUserQuestionsAnswer, type AskUserQuestionsPayload, type IssueThreadInteraction, type PaperclipQuestionSetPayload } from "@paperclipai/shared";
+import { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, type AskUserQuestionsAnswer, type AskUserQuestionsInteraction, type AskUserQuestionsPayload, type IssueThreadInteraction, type PaperclipQuestionSetPayload } from "@paperclipai/shared";
 import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
+// Ours: an acknowledgement (the form's only question: required, one option, no customAnswer) has one answer, so it gets no implicit Other.
+const isAcknowledgement = (questionSet: PaperclipQuestionSetPayload | undefined, question: PaperclipQuestionSetPayload["questions"][number] | undefined) =>
+  questionSet?.questions.length === 1 && question?.answerMode === "single_select" && question.required && question.options?.length === 1 && !question.customAnswer;
+
+// A live provider or app question: its payload is the asker's, and the asker waits for the answer.
+const isLiveQuestion = (payload: AskUserQuestionsPayload, idempotencyKey?: string | null) =>
+  Boolean(payload.runtimeRequestId) || isAppQuestionCardKey(idempotencyKey) || Boolean(idempotencyKey?.startsWith("paperclip-runner-question:"));
+
+// Ours: an acknowledgement asked with `none` has no one waiting for its answer: the answer is recorded and starts no run.
+export const answerStartsNoRun = ({ payload, idempotencyKey, continuationPolicy }: Pick<AskUserQuestionsInteraction, "payload" | "idempotencyKey" | "continuationPolicy">) =>
+  continuationPolicy === "none" && !isLiveQuestion(payload, idempotencyKey) && isAcknowledgement(payload.questionSet, payload.questionSet?.questions[0]);
+
 export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
-  if (payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:")) return payload;
+  if (isLiveQuestion(payload, idempotencyKey)) return payload;
   // Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key. The stamp never leaves the server.
   const { disabledCustomAnswerStamp, ...basePayload } = payload;
   const closedQuestionIds = new Set(
@@ -23,7 +35,7 @@ export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, i
     questions: basePayload.questions.map(question => {
       const source = canonical.get(question.id);
       const allowOther = source
-        ? closedByStorageMarker(source) ? false : source.customAnswer?.enabled !== false
+        ? closedByStorageMarker(source) ? false : !isAcknowledgement(basePayload.questionSet, source) && source.customAnswer?.enabled !== false
         : question.allowOther !== false;
       return { ...question, allowOther };
     }),
@@ -32,9 +44,8 @@ export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, i
       ...basePayload.questionSet,
       questions: basePayload.questionSet.questions.map(question => {
         if (question.answerMode === "text" || question.customAnswer) return question;
-        return closedByStorageMarker(question)
-          ? { ...question, customAnswer: { enabled: false } }
-          : { ...question, customAnswer: { enabled: true as const } };
+        if (closedByStorageMarker(question)) return { ...question, customAnswer: { enabled: false } };
+        return isAcknowledgement(basePayload.questionSet, question) ? question : { ...question, customAnswer: { enabled: true as const } };
       }),
     } } : {}),
   };

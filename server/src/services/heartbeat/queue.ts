@@ -12,6 +12,7 @@ import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
+import { pendingHeldReview } from "../held-github-review.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
   isProcessRunAdmissionClosed,
@@ -20,7 +21,7 @@ import {
   reattachHoldScope as configuredReattachHoldScope,
   type ReattachHoldScope,
 } from "./run-admission.js";
-import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { continueFreshInTransaction, freshContinuationKeepsSession, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
@@ -59,7 +60,7 @@ import { notifyChatResponseAvailability } from "../chat-response-availability.js
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
-  retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+  restartHasSavedInput, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -2850,7 +2851,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
             )).for("update");
-            const [lockedRun] = await claimTx.select().from(heartbeatRuns).where(and(
+            // Only what the claim reads; the row's large columns stay in the database.
+            const [lockedRun] = await claimTx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
+              .from(heartbeatRuns).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
@@ -4438,6 +4441,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
+    let taskRetryKeepsSession = false;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
@@ -4456,9 +4460,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
-      // An automatic Retry of a run that ended on a controller interruption before any provider turn resumes the
-      // task's session: nothing ran in it. A person's own Retry, and every other source, starts a fresh session.
-      if (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, { companyId: receipt.companyId, runId: retry.sourceRunId }))
+      // Fork: a restart's automatic Retry may keep the verified checkpoint. Other Retry policies
+      // (including a person's own explicit reset) and the controller-only exemption stay as before.
+      const source = { companyId: receipt.companyId, runId: retry.sourceRunId };
+      if (retry.initiatedBy === "restart_recovery" && retry.restartWithoutSavedInput && !retry.wakeCommentIds?.length) {
+        taskRetryKeepsSession = await nativeSessionKeepForSourceRun(db, source);
+      }
+      if (!taskRetryKeepsSession && (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, source)))
         enrichedContextSnapshot.forceFreshSession = true;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
@@ -5290,6 +5298,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
             }
+            // Fork: by-id workers can race the task-wide drain. Only the
+            // reauthorized live review may take this reserved dispatch slot.
+            const selected = await pendingHeldReview(tx as unknown as Db, agent.companyId, issueId, agentId);
+            if (selected && (selected !== pending.id || durableRequest?.id !== selected || !durableRequest.resumeDeferred)) {
+              return { kind: "deferred" as const };
+            }
             incomingRequestedAt = pending.requestedAt;
             if (opts.taskRetryRequestId && durableRequest?.failedRunRetry) {
               if (pending.id !== durableRequest.id || pending.payload?.taskRetryRequestId !== opts.taskRetryRequestId)
@@ -5321,7 +5335,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
               }
               modelCorrection = retry.modelCorrection;
-              if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
+              if (retry.initiatedBy === "restart_recovery") {
+                restartCommentIds = retry.wakeCommentIds ?? [];
+                if (taskRetryKeepsSession && await restartHasSavedInput(tx, agent.companyId, issueId, pending.idempotencyKey)) {
+                  taskRetryKeepsSession = false;
+                  enrichedContextSnapshot.forceFreshSession = true;
+                }
+              }
               if (retry.boardMessageOrigin) {
                 const origin = await readTaskRetryBoardMessageOrigin(tx as unknown as Db, { companyId: agent.companyId,
                   issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
@@ -5965,6 +5985,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             keptCrash = continuationToDeliver.requireSameSession === true && !explicitReset;
           }
           if (keptCrash) enrichedContextSnapshot.requireSameSession = true;
+          // Fork: recheck while holding the task lock. A message or Retry
+          // parked since settlement cannot inherit a no-input keep. Leave
+          // receipt adoption and the separate exact crash policy unchanged.
+          const deliveryId = reconciledRecoveryActionId ?? continuationToDeliver?.recoveryActionId;
+          if (!keptCrash && deliveryId && enrichedContextSnapshot.forceFreshSession !== true) {
+            const [waiting] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+              .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, issue.companyId),
+                eq(issueRecoveryActions.sourceIssueId, issue.id), eq(issueRecoveryActions.id, deliveryId),
+                sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'recorded'`,
+                // An ordinary lease or handover keep never required an empty queue.
+                or(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,restartWithoutSavedInput}' = 'true'`,
+                  sql`${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint}' is not null`)))
+              .where(waitingPersonReceipt(issue.companyId, issue.id)).limit(1);
+            if (waiting) enrichedContextSnapshot.forceFreshSession = true;
+          }
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {
@@ -7206,7 +7241,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const startupStopper = opts.requestedByActorType === "user" && opts.requestedByActorId
               && explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
               ? { userId: opts.requestedByActorId, commentId: explicitContinuation.commentId } : null;
-            if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+            if (!taskRetryKeepsSession && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
               && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
                 { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper })))

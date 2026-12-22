@@ -148,6 +148,37 @@ describeAttentionEmbeddedPostgres("a board hold and a deferred request", () => {
     expect(await f.action()).toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: "new_source_execution_path" });
   });
 
+  it.each(["issueId", "taskId"] as const)("does not count the ended run's own claimed wake: %s", async key => {
+    const { db } = h;
+    const f = await held("native");
+    const { companyId, agentId, issueId, runId } = f;
+    // The run has ended; its wake is closed a moment later, by another transaction.
+    const [own] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "claimed",
+      runId, claimedAt: new Date(), payload: { [key]: issueId } }).returning();
+    const board = [["recovery_action", f.hold.id]];
+    await f.sweep();
+    expect.soft(await f.action()).toMatchObject({ status: "active", ownerType: "board", resolutionNote: null });
+    expect.soft(await f.cards("company")).toEqual(board);
+    expect.soft(await f.cards("mine")).toEqual([]);
+    await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, own!.id)));
+    await f.sweep();
+    expect.soft(await f.action()).toMatchObject({ status: "active", ownerType: "board", resolutionNote: null });
+    expect(await f.cards("mine")).toEqual([]);
+  });
+
+  it("still counts a claimed wake through its live run", async () => {
+    const { db } = h;
+    const f = await held("native");
+    const { companyId, agentId, issueId } = f;
+    const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "running",
+      contextSnapshot: { issueId } }).returning();
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", status: "claimed",
+      runId: next!.id, claimedAt: new Date(), payload: { issueId } });
+    await f.sweep();
+    expect(await f.action()).toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: "new_source_execution_path" });
+  });
+
   it("still counts a queued wake without a run", async () => {
     const f = await held("native");
     await h.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",

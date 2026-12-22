@@ -36,6 +36,7 @@ const workspacePreferenceSnapshotSchema = z.object({
   userId: z.string().min(1),
   coordinatorWorkspaceEnabled: z.boolean(),
   timeZone: z.string().nullable().default(null),
+  reasoningDisplay: z.record(z.string(), z.enum(["inline", "folded"])).optional(),
   updatedAt: z.string().nullable().default(null),
 });
 
