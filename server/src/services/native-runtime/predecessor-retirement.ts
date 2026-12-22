@@ -58,6 +58,8 @@ export type PredecessorRetirementFallback = {
   cause?: typeof NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   predecessorRunId: string | null;
   replacedProviderLeaseIds: string[];
+  /** Fork: delay only; absent on non-transfer failures and older receipts. */
+  transferRetryAfterMs?: number;
   /** Dispatch compatibility hint, not evidence of when the issue entered blocked. */
   issueStatusAtFailure?: string;
 };

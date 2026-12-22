@@ -1,6 +1,7 @@
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -325,7 +326,7 @@ async function claimCoordinator(input: {
         recoveryState: null,
         recoveryRequestId: null,
         failureCode: null,
-        failureDetail: null,
+        failureDetail: keptWarmCloseRecord, // Fork: upstream clears it whole.
         nextAttemptAt: null,
         updatedAt: now,
       })
