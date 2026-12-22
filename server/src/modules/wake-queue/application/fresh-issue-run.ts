@@ -107,6 +107,7 @@ type FreshIssueRunInput = {
   reconciledRestoreRetryCount: number | null;
   initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
+  authorizeAdoption?(adopted: readonly DeferredCommentCandidate[]): Promise<boolean>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
@@ -193,6 +194,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
       // own turn. System and agent wakes are unchanged.
       .filter(wake => !onlyAuthorId || wake.requestedByActorType !== "user" || wake.requestedByActorId === onlyAuthorId);
+    // Validate precisely the receipts that will be consumed, under the same
+    // issue lock and before saving the new run's primary receipt.
+    if (adopted.length && input.authorizeAdoption && !await input.authorizeAdoption(adopted)) return undefined;
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId

@@ -5,6 +5,7 @@ import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-a
 import { eligibleIssueMonitorWait } from "../issue-monitors.js";
 import { activeIssueInteractionCondition, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { publishedTaskDocuments, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
+import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { findAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -86,6 +87,25 @@ async function savedDocumentLinks(db: Db, run: typeof heartbeatRuns.$inferSelect
 }
 
 /** Read current constraints before accepting the report, not a premature status commit. */
+/**
+ * Fork: a harness without a plan of its own (Pi) saves its plan with a document tool and then has to end the turn with a
+ * report. Every report about a plan was refused: `done` for want of the file the task asks for, which isn't made yet,
+ * `needs_review` for want of a named reviewer. The saved plan is this run's result, so its review card opens here and
+ * the report is accepted. A blocker keeps its own path.
+ */
+async function planReviewFeedback(db: Db, input: { run: typeof heartbeatRuns.$inferSelect;
+  issue: typeof issues.$inferSelect; result: PrpStructuredRunResult }): Promise<string | null> {
+  const { run, issue, result } = input;
+  if (issue.workMode !== "planning" || isConversation(issue) || issue.executionRunId !== run.id
+    || result.reportedWorkDisposition === "blocked") return null;
+  const card = await ensureNativePlanReviewCard(db, { companyId: run.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId });
+  if (card.kind !== "created" && card.kind !== "pending") return null;
+  const [review] = await db.select({ title: issueThreadInteractions.title }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.id, card.interactionId), eq(issueThreadInteractions.kind, "request_confirmation")));
+  return review ? `Completion report accepted. The plan is saved and Paperclip asks the user to approve it (${card.interactionId}). `
+    + "End this turn with one short sentence that says so. Don't open another request and don't say the task is done." : null;
+}
+
 export async function nativeCompletionFeedback(
   db: Db,
   runId: string,
@@ -171,6 +191,8 @@ export async function nativeCompletionFeedback(
     }
 
   }
+  const planReview = await planReviewFeedback(db, { run, issue, result });
+  if (planReview) return planReview;
   if (result.reportedWorkDisposition === "yielded" && result.continuation?.kind === "monitor") {
     if (issue.workMode !== "standard" || issue.executionRunId !== run.id ||
         !eligibleIssueMonitorWait(issue, run.agentId)) {
