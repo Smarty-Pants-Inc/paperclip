@@ -3,6 +3,7 @@ import { expect, test, type APIRequestContext, type APIResponse, type Page, type
 test.describe.configure({ timeout: 90_000 });
 test.use({ actionTimeout: 10_000 });
 
+type TaskFrame = { path: string; shown: string[] };
 type SocketPair = { client: WebSocketRoute; server: WebSocketRoute };
 type RealtimeControl = { until: number; sockets: Set<SocketPair> };
 const realtime = new WeakMap<Page, RealtimeControl>();
@@ -137,35 +138,64 @@ test("a task page restored in an outage stays mounted, and another saved task wa
       history.pushState(null, "", next);
       dispatchEvent(new PopStateEvent("popstate"));
     }, route);
-    const framesShowing = (title: string) => page.evaluate(wanted => new Promise<number>(resolve => {
-      let frames = 0;
-      let painted = 0;
+    // Record every frame from here until the answer, through each move: which tasks the page header, the
+    // breadcrumbs and the browser title name.
+    const names = [data.issue.identifier, data.issue.title, data.twin.identifier, data.other.title];
+    await page.evaluate(wanted => {
+      const frames: TaskFrame[] = [];
       const sample = () => {
-        frames += 1;
-        const header = document.querySelector('[data-testid="issue-detail-header"]')?.textContent ?? "";
-        if (header.includes(wanted) || document.title.includes(wanted)) painted += 1;
-        if (frames < 90) requestAnimationFrame(sample);
-        else resolve(painted);
+        const text = [document.querySelector('[data-testid="issue-detail-header"]')?.textContent,
+          document.querySelector('nav[aria-label="breadcrumb"]')?.textContent, document.title].join("\n");
+        frames.push({ path: location.pathname, shown: wanted.filter(name => text.includes(name)) });
+        requestAnimationFrame(sample);
       };
+      Object.assign(window, { taskFrames: frames });
       requestAnimationFrame(sample);
-    }), title);
-    // A task with the same title as the one on screen: neither its page nor its browser title may show.
+    }, names);
+    const readFrames = () => page.evaluate(() => (window as unknown as { taskFrames: TaskFrame[] }).taskFrames.slice());
+    const ninetyMoreFrames = async () => {
+      const from = (await readFrames()).length;
+      await expect.poll(async () => (await readFrames()).length, { timeout: 20_000 }).toBeGreaterThan(from + 90);
+    };
+    await expect.poll(async () => (await readFrames()).length).toBeGreaterThan(5);
+    // A task with the same title as the one on screen.
     await open(data.twinRoute);
-    await expect.soft(header).toHaveCount(0);
-    expect.soft(await framesShowing(data.issue.title), "frames showing a same-titled task before identity answered").toBe(0);
+    await ninetyMoreFrames();
     // Back to the first task: its page was closed in between, so it is a new view and waits too.
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${data.route}$`));
-    expect.soft(await framesShowing(data.issue.title), "frames showing the first task again before identity answered").toBe(0);
+    await ninetyMoreFrames();
     await open(data.otherRoute);
-    expect.soft(await framesShowing(data.other.title), "frames showing another saved task before identity answered").toBe(0);
+    await ninetyMoreFrames();
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${data.route}$`));
+    await ninetyMoreFrames();
+    const frames = await readFrames();
+    expect(frames[0].shown, "the task open in the outage is on screen before the first move").toContain(data.issue.identifier);
+    const left = frames.findIndex(frame => frame.path !== data.route);
+    const hidden = frames.findIndex((frame, index) => index >= left && frame.shown.length === 0);
+    const during = frames.slice(left, hidden < 0 ? frames.length : hidden);
+    const after = hidden < 0 ? [] : frames.slice(hidden);
+    console.log("outage-recovery", JSON.stringify({
+      utc: new Date().toISOString(), frames: frames.length, beforeFirstMove: left, untilHidden: hidden < 0 ? null : hidden - left,
+      afterHidden: after.length, namedAfterHidden: after.filter(frame => frame.shown.length > 0).length,
+      sameTitle: frames.filter(frame => frame.shown.includes(data.twin.identifier)).length,
+      third: frames.filter(frame => frame.shown.includes(data.other.title)).length,
+    }));
+    expect.soft(hidden, "the first move hides the task that was open").toBeGreaterThan(-1);
+    // Until then the page can only still show the task it showed before.
+    expect.soft(during.flatMap(frame => frame.shown).filter(name => name === data.twin.identifier || name === data.other.title),
+      "another task named while the first one leaves").toEqual([]);
+    expect.soft(after.filter(frame => frame.shown.length > 0).length, "frames naming any task before identity answered").toBe(0);
     releaseSession();
     await expect(header).toBeVisible();
     await expect(editor).toContainText(draft);
     await page.goForward();
     await expect(heading(data.other.title)).toBeVisible();
+    // A chat that does not exist names itself, not the task left before it.
+    await open(`/${data.company.issuePrefix}/chats/${crypto.randomUUID()}`);
+    await expect(page.locator("main").getByText(/not found|could not|couldn.t/i).first()).toBeVisible({ timeout: 20_000 });
+    await expect.poll(() => page.title()).not.toContain(data.other.title);
   } finally {
     releaseSession();
     await request.patch(`/api/companies/${data.company.id}`, { data: { status: "archived" } });
@@ -186,7 +216,9 @@ test("a held saved task is marked read only after it is painted in front", async
     await expect(page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]')).toBeVisible({ timeout: 30_000 });
 
     const reads: string[] = [];
+    const archives: string[] = [];
     page.on("request", sent => {
+      if (new URL(sent.url()).pathname === `/api/issues/${data.issue.id}/inbox-archive`) archives.push(sent.method());
       if (sent.method() === "POST" && new URL(sent.url()).pathname === `/api/issues/${data.issue.id}/read`) reads.push(sent.url());
     });
     await page.addInitScript(() => {
@@ -215,6 +247,8 @@ test("a held saved task is marked read only after it is painted in front", async
     await expect.poll(() => Date.now() - heldAt, { timeout: 10_000 }).toBeGreaterThan(3_000);
     await expect(heading).toHaveCount(0);
     expect(reads, "read receipts while the task is held").toEqual([]);
+    // A word typed while the composer is not on screen does not act on the task: "y" archives an open one.
+    await page.keyboard.type("yes");
 
     await setBackground(true);
     releaseSession();
@@ -224,6 +258,7 @@ test("a held saved task is marked read only after it is painted in front", async
     await expect.poll(() => Date.now() - releasedAt, { timeout: 10_000 }).toBeGreaterThan(3_000);
     expect(reads, "read receipts before the released task is painted").toEqual([]);
 
+    expect.soft(archives, "archive requests from a word typed while the task was held").toEqual([]);
     await setBackground(false);
     await expect(content).toBeVisible();
     await expect.poll(() => reads.length, { timeout: 20_000 }).toBeGreaterThan(0);
