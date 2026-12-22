@@ -495,10 +495,19 @@ export function AgentDetail() {
   const agentRefConfirmed = agentQuery.isSuccess && !agentQuery.isFetching
     && (agentQuery.isFetchedAfterMount || !agentQuery.isStale);
   const canonicalTab = activeView === "run-detail" ? "overview" : activeView;
-  const agentRouteCanonical = agentRefConfirmed
+  // A live refetch doesn't undo a confirmed route. Remember only the header's
+  // scope, never its permissions; redirects still require a settled lookup.
+  const headerScope = agentQuery.isSuccess && agent
     && !isRedirectingToDefaultTab
     && routeAgentRef === canonicalAgentRef
-    && (urlRunId ? true : urlTab === agentDetailSegment(canonicalTab));
+    && (urlRunId ? true : urlTab === agentDetailSegment(canonicalTab))
+    ? `${lookupCompanyId}:${agent.companyId}:${agent.id}:${location.pathname}`
+    : null;
+  const [confirmedHeaderScope, setConfirmedHeaderScope] = useState<string | null>(null);
+  const agentRouteCanonical = headerScope !== null && (agentRefConfirmed || headerScope === confirmedHeaderScope);
+  useEffect(() => {
+    setConfirmedHeaderScope(agentRouteCanonical ? headerScope : null);
+  }, [agentRouteCanonical, headerScope]);
   const handleLegacyTabChange = useCallback((next: string) => {
     if (!prepareAgentNavigation()) return;
     navigate(`/agents/${canonicalAgentRef || routeAgentRef}/${next}`);
