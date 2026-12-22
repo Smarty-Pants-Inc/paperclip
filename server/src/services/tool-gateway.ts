@@ -5117,15 +5117,18 @@ export function createToolGatewayService(
     let ref = target.ref;
     const direct = target.preparedDirect && directBindings.get(target.preparedDirect);
     if (direct && direct.originalRef === ref && direct.companyId === target.companyId && direct.agentId === target.agentId &&
-        direct.runId === target.runId && direct.issueId === target.issueId && direct.projectId === session.projectId) {
-      const identityContextId = session.identityContextId ?? null, responsibleUserId = session.responsibleUserId ?? null;
-      if (identityContextId !== direct.identityContextId || responsibleUserId !== direct.responsibleUserId) {
+        direct.runId === target.runId && direct.issueId === target.issueId && direct.projectId === session.projectId &&
+        // The run changes hands when the provider accepts another person's message, before the model has read it. A call
+        // the model makes for the first person must not go out with the second person's access: it is refused as before.
+        direct.responsibleUserId === (session.responsibleUserId ?? null)) {
+      const identityContextId = session.identityContextId ?? null;
+      if (identityContextId !== direct.identityContextId) {
         const [current] = await resolveRunCandidates(session, target, [direct.catalogEntryId], "discovery", signal, verified);
         if (!current || current.connectionId !== direct.connectionId || current.name !== direct.name)
           throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
         if (operationDigest(current) !== direct.digest)
           throw new ToolGatewayHttpError(409, "Action changed. Search again before calling it.", "tool_definition_changed");
-        Object.assign(direct, { identityContextId, responsibleUserId, ref: runToolReference(codec, current) });
+        Object.assign(direct, { identityContextId, ref: runToolReference(codec, current) });
       }
       ref = direct.ref;
     }

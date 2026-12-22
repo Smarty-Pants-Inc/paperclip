@@ -96,7 +96,7 @@ describe("direct names after an accepted instruction", () => {
       const unchanged = await candidateReads("before");
       expect(unchanged).toBe(1); // Invocation only, no second lookup for discovery.
       expect(calls).toEqual(["before"]);
-      const author = scenario === "same person" ? a : b;
+      const author = scenario === "different person" ? b : a;
       const message = await issueService(db).addComment(issueId, "Check April.", { userId: author }, { authorType: "user" });
       const pending = await reserveSteeredIdentity(db, { ...binding, messageId: message.id });
       await db.transaction(tx => acceptSteeredIdentity(tx, pending!));
@@ -108,6 +108,14 @@ describe("direct names after an accepted instruction", () => {
         name: item.name, ref: item.ref, arguments: { query: "wrapped" },
       } });
       await expect(wrap(old)).rejects.toMatchObject({ reasonCode: "run_tool_reference_invalid" });
+      if (scenario === "different person") {
+        // Accepted, not yet read: this can still be the first person's call.
+        await expect(direct("after")).rejects.toMatchObject({ reasonCode: "run_tool_reference_invalid" });
+        expect(calls).toEqual(["before"]);
+        await wrap(await search("tool_0001"));
+        expect(calls).toEqual(["before", "wrapped"]);
+        return;
+      }
       if (scenario === "revoked") {
         await db.delete(toolConnectionInstalls).where(and(eq(toolConnectionInstalls.companyId, companyId),
           eq(toolConnectionInstalls.connectionId, connectionId)));
