@@ -22630,6 +22630,29 @@ async function monitorLeaseRead<T>(deadline: number, read: () => Promise<T>): Pr
   finally { clearTimeout(timer); }
 }
 
+/**
+ * A Runner's connection relaunches its Runner when the process is gone. While a stop or workspace recovery holds
+ * the Runner's sandbox (a lease of that exact allocation carries an unexpired cleanup claim), a Runner launched
+ * there would start after that holder's proof that every Runner on it ended, and would be left alive in the
+ * stopped sandbox. So such a relaunch is refused: the holder stopped that Runner on purpose.
+ */
+export function sandboxHeldForCleanup(db: Db, input: { companyId: string; target: Extract<AdapterExecutionTarget, { kind: "remote" }> }) {
+  const target = input.target;
+  const providerLeaseId = target.transport === "sandbox" ? target.sandboxLeaseAcquisition?.providerLeaseId : undefined;
+  if (!providerLeaseId || !target.environmentId) return undefined;
+  const environmentId = target.environmentId;
+  return async (): Promise<string | null> => {
+    const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.environmentId, environmentId),
+      eq(environmentLeases.providerLeaseId, providerLeaseId),
+      sql`${environmentLeases.metadata}->'pendingCleanupInFlight' = 'true'::jsonb`,
+      sql`case when jsonb_typeof(${environmentLeases.metadata}->'pendingCleanupLeaseExpiresAtMs') = 'number'
+        then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric > extract(epoch from clock_timestamp()) * 1000
+        else false end`)).limit(1);
+    return held ? "sandbox_held_for_cleanup" : null;
+  };
+}
+
 export function createRemoteRunnerProcessLauncher(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
@@ -22647,6 +22670,11 @@ export function createRemoteRunnerProcessLauncher(input: {
   /** For that fence: rechecked again in a short transaction after the identity wait, which runs outside the fence. */
   retiredAttachRevalidate?: () => (() => Promise<void>) | undefined;
   requireProcessStartFingerprint?: boolean;
+  /**
+   * Asked before each relaunch is dispatched; the first launch is never asked. A reason refuses that relaunch and
+   * every later one of this launcher. See sandboxHeldForCleanup.
+   */
+  relaunchFence?: () => Promise<string | null>;
   onSpawn?: (meta: {
     pid: number;
     processGroupId: number | null;
@@ -22659,6 +22687,7 @@ export function createRemoteRunnerProcessLauncher(input: {
   const runner = input.runner;
   const reserve = input.diskReservePath ? createRemoteRunnerDiskReserve(runner, input.diskReservePath) : null;
   let launches = 0;
+  let relaunchRefused: string | null = null;
   return (spec) => {
     // Every later launch replaces a runner that was lost, possibly to a full disk.
     const relaunch = launches++ > 0;
@@ -22801,6 +22830,19 @@ export function createRemoteRunnerProcessLauncher(input: {
       // Trace publication can yield after staging; recheck at dispatch. With a saved idle turn,
       // delay the spawn notification until we hold the dispatch fence.
       if (pendingSignal) return cancelledBeforeDispatch();
+      // Asked last before the launch RPC, so a stop that claimed the sandbox meanwhile is seen. Nothing was
+      // dispatched, so the refusal is a confirmed exit: the connection's recovery stops at its grace.
+      if (relaunch && input.relaunchFence) {
+        relaunchRefused ??= await input.relaunchFence();
+        if (relaunchRefused) {
+          // The connection's run has usually ended, so its log may no longer take a line: the server log keeps it too.
+          logger.warn({ runnerInstanceId: input.runnerInstanceId, environmentId: input.target.environmentId ?? null,
+            providerLeaseId: input.target.transport === "sandbox" ? input.target.sandboxLeaseAcquisition?.providerLeaseId ?? null : null,
+            reason: relaunchRefused }, "Runner relaunch refused: its sandbox is held for cleanup");
+          await input.onLog?.("stderr", `[paperclip-runner] The Runner was not relaunched: ${relaunchRefused}\n`).catch(() => undefined);
+          throw new Error(`runner_relaunch_refused: ${relaunchRefused}`);
+        }
+      }
       const fence = input.idleTurnFence?.();
       const attachFence = fence ? undefined : input.retiredAttachFence?.();
       if (!fence && !attachFence) input.onRunnerProcessSpawned?.();
@@ -23464,6 +23506,7 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     diagnosticsDirectory: posix.join(remoteRoot, "diagnostics"), runnerInstanceId: input.runnerInstanceId,
     diskReservePath: remoteRunnerDiskReservePath(target),
     requireProcessStartFingerprint: true,
+    relaunchFence: sandboxHeldForCleanup(input.db, { companyId: input.execution.binding.companyId, target }),
     onSpawn: async meta => { await input.onSpawn?.(meta); identityReady(); },
     onLog: input.onLog, trace: input.trace, onRunnerProcessSpawned: () => spawned() });
   const runnerProcessLauncher: typeof launch = spec => {
@@ -26684,6 +26727,7 @@ async function createRunnerdBackendWithinSessionClaim(
               throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
             }) : undefined,
           retiredAttachRevalidate: () => unsentAttachPending() ? retiredAttachLaunch?.revalidate : undefined,
+          relaunchFence: sandboxHeldForCleanup(input.db, { companyId: input.execution.binding.companyId, target: remoteTarget }),
           ensureArtifact: spec => {
             const sourceRun = spec.nativeRunner && spec.nativeRunner.identity.runId !== input.execution.binding.runId;
             const isolatedCodex = input.execution.provider.kind === "codex"
