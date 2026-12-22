@@ -7,6 +7,8 @@ import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, 
   issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, workspaceOperations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
+import { savedRunCurrent } from "./saved-receipt-authority.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import { heartbeatService } from "./heartbeat.js";
 import { createHeartbeatRunPreparation, type WakeupOptions } from "./heartbeat/run-preparation.js";
@@ -214,6 +216,19 @@ describe("continuing a chat after its saved result was overtaken", () => {
 
   it.each([false, true])("hands recovered files back on a cancelled turn (missing run projection: %s)", async noProjection => {
     const f = await seed({ newest: true, task: true, cancelledResult: true, noProjection });
+    // Compare PostgreSQL's own JSONB bytes, including every field of the
+    // accepted result and every projection key except the existing write fence.
+    const evidence = async () => (await db.select({
+      accepted: sql<string>`to_jsonb(${nativeRunResults})::text`, digest: nativeRunResults.canonicalSha256,
+      resultId: nativeRunFinalizations.resultId,
+      projection: sql<string>`(${heartbeatRuns.resultJson} - 'freshContinuationSupersededAt')::text`,
+      fence: sql<string | null>`${heartbeatRuns.resultJson}->>'freshContinuationSupersededAt'`,
+    }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, f.companyId),
+      eq(nativeRunFinalizations.runId, heartbeatRuns.id))).innerJoin(nativeRunResults, and(eq(nativeRunResults.companyId, f.companyId),
+      eq(nativeRunResults.runId, heartbeatRuns.id), eq(nativeRunResults.id, f.resultId)))
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.a))))[0]!;
+    const before = await evidence();
+    expect(before).toMatchObject({ resultId: f.resultId, fence: null });
     const seen: string[] = [];
     await Promise.all(await reconcileRetainedWorkspaces(db, environmentRuntimeService(db), async run => {
       seen.push(run.id);
@@ -222,6 +237,9 @@ describe("continuing a chat after its saved result was overtaken", () => {
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.source.actionId));
     expect(hold).toMatchObject({ status: "resolved", outcome: "restored", evidence: {
       freshContinuation: { trigger: "held_recovery", sourceRunId: f.a }, continuationDelivery: "pending" } });
+    const after = await evidence();
+    expect(after.fence).toEqual(expect.any(String));
+    expect(after).toEqual({ ...before, fence: (hold!.evidence.freshContinuation as { recordedAt: string }).recordedAt });
   });
 
   it.each(["message", "answer", "Retry", "message with seven pending questions", "message after a later snapshot"])(
@@ -557,6 +575,46 @@ describe("continuing a chat after its saved result was overtaken", () => {
     expect(await f.successors()).toHaveLength(0);
   });
 
+  it.each(["unchanged", "status version", "board decision", "Stop", "already parked todo"])(
+    "a promoted saved answer still belongs to the original decision: %s", async change => {
+      const f = await seed({ missing: true, task: true });
+      const card = await f.answer();
+      const [waiting] = await f.wakes();
+      expect(waiting?.status).toBe("deferred_issue_execution");
+      const task = and(eq(issues.companyId, f.companyId), eq(issues.id, f.issueId));
+      await db.update(issues).set({ status: change === "already parked todo" ? "todo" : "in_progress",
+        startedAt: new Date(), blockedTransitionAt: null }).where(task);
+      await db.update(workspaceOperations).set({ status: "succeeded" }).where(eq(workspaceOperations.id, f.source.operationId));
+      await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000) }).where(eq(agentWakeupRequests.id, waiting!.id));
+      await f.sweep();
+      if (change === "already parked todo") {
+        expect(await f.successors()).toHaveLength(0);
+        expect((await f.wakes())[0]).toMatchObject({ id: waiting!.id, status: "deferred_issue_execution", runId: null });
+        expect((await f.coordinator()).failureCode).toBe(exhausted);
+        return;
+      }
+      const next = await expectOne(f);
+      expect(next).toMatchObject({ wakeupRequestId: waiting!.id, contextSnapshot: { interactionId: card } });
+      if (change === "board decision") await db.update(issues).set({ lastStatusDecisionId: randomUUID() }).where(task);
+      if (change === "status version") await db.update(issues).set({ statusVersion: sql`${issues.statusVersion} + 1` }).where(task);
+      if (change === "Stop") {
+        const now = new Date();
+        await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+          contextSnapshot: { issueId: f.issueId }, status: "cancelled", finishedAt: now,
+          resultJson: { personStop: { requestedAt: now.toISOString() } } });
+      }
+      for (const stage of ["claim", "checkout", "dispatch"] as const) {
+        expect.soft(await db.transaction(tx => savedRunCurrent(tx as unknown as typeof db, next, stage)), stage).toBe(change === "unchanged");
+      }
+      const checked = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId,
+        runId: next.id, expectedStatus: "queued", now: new Date() });
+      if (change === "unchanged") expect(checked.outcome).toBe("not_stale");
+      else {
+        expect(checked.outcome).toBe("cancelled");
+        expect((await f.wakes())[0]).toMatchObject({ id: waiting!.id, status: "deferred_issue_execution", runId: null });
+      }
+    });
+
   it("does not deliver a waiting answer over a subsequent Stop", async () => {
     const f = await seed({ missing: true });
     await f.answer();
@@ -573,7 +631,7 @@ describe("continuing a chat after its saved result was overtaken", () => {
   });
 
   it.each(["private chat", "already posted", "shared", "withheld", "deleted", "different person", "withdrawn"])(
-    "presents only the missing answer in the original private chat: %s", async kind => {
+    "links to an earlier answer without storing another copy: %s", async kind => {
       const f = await seed({ shared: kind === "shared" });
       if (kind === "already posted" || kind === "deleted") await db.insert(issueComments).values({ companyId: f.companyId,
         issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: f.a,
@@ -598,10 +656,10 @@ describe("continuing a chat after its saved result was overtaken", () => {
       expect(notices).toHaveLength(hidden ? 0 : 1);
       if (!hidden) {
         expect(notices[0]?.body).toContain("earlier");
-        // Show the earlier reply as detail of the notice, not in the body replayed as task history.
+        // Never duplicate an answer in metadata, even in a private chat.
         const details = notices[0]?.metadata?.sections.flatMap(section => section.rows);
         expect(details).toContainEqual(expect.objectContaining({ type: "run_link", runId: f.a }));
-        expect(JSON.stringify(notices[0]).includes(f.terminal.result.summary)).toBe(kind === "private chat");
+        expect(JSON.stringify(notices[0])).not.toContain(f.terminal.result.summary);
         expect(notices[0]).toMatchObject({ noSync: true, chatDeliveryIntent: null });
       }
       const turn = await buildExecutionContinuation({ db, companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
