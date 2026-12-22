@@ -30,7 +30,23 @@ describeEmbeddedPostgres("a Plan-mode task on a native Pi agent", () => {
     /** The agent ends its turn without a call of the report tool. */
     unreported?: boolean;
     /** A person sets the task to Plan while the agent works. */
-    planChosenMeanwhile?: boolean };
+    planChosenMeanwhile?: boolean;
+    /** Whose the review card is by the time the report reads it. */
+    cardOf?: "another company" | "another task" };
+
+  /** The database as a report finds it when the review card it asked for turns out to be someone else's. */
+  async function withCardOf(db: ReturnType<typeof createDb>, whose: NonNullable<Task["cardOf"]>, companyId: string) {
+    const id = randomUUID();
+    if (whose === "another company") await db.insert(companies).values({ id, name: "Another", issuePrefix: `X${id.slice(0, 8).toUpperCase()}` });
+    else await db.insert(issues).values({ id, companyId, title: "Another task", status: "todo", priority: "medium" });
+    const transaction = async (...work: Parameters<typeof db.transaction>) => {
+      const outcome = await db.transaction(...work) as { kind?: string; interactionId?: string } | undefined;
+      if (outcome?.kind === "created") await db.update(issueThreadInteractions).set(whose === "another company" ? { companyId: id } : { issueId: id })
+        .where(eq(issueThreadInteractions.id, outcome.interactionId!));
+      return outcome;
+    };
+    return Object.create(db, { transaction: { value: transaction } }) as typeof db;
+  }
 
   /** One task, run until nothing more is queued. */
   async function runTask(input: Task) {
@@ -95,7 +111,9 @@ child.on('exit', code => process.exit(code ?? 0));
         if (input.savedInTurn === turn) {
           await documentService(db).upsertIssueDocument({ issueId, key: "plan", title: "Plan", format: "markdown", body: PLAN,
             baseRevisionId: undefined, createdByAgentId: agentId, createdByRunId: runId });
-          if (!input.unreported) answers.push(await nativeCompletionFeedback(db, runId, result as unknown as PrpStructuredRunResult));
+          if (!input.unreported) answers.push(await nativeCompletionFeedback(input.cardOf ? await withCardOf(db, input.cardOf, companyId) : db,
+            runId, result as unknown as PrpStructuredRunResult));
+          if (input.cardOf) await db.update(issueThreadInteractions).set({ companyId, issueId }).where(eq(issueThreadInteractions.sourceRunId, runId));
         }
         await writeFile(report, JSON.stringify(result));
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
@@ -166,6 +184,14 @@ child.on('exit', code => process.exit(code ?? 0));
   }
 
   const DONE = { reportedWorkDisposition: "done" };
+
+  for (const cardOf of ["another company", "another task"] as const) {
+    realProcessIt(`reads nothing of a review card that is ${cardOf}'s: the report gets the ordinary answer`, async () => {
+      const { answers } = await planRun({ title: "Think about April", savedInTurn: 1, cardOf, report: DONE });
+      expect(answers).toEqual([expect.stringMatching(/^Completion report accepted\. Task status will be committed/)]);
+    }, 120_000);
+  }
+
   const WAITS = { reportedWorkDisposition: "yielded", continuation: { kind: "response_wake", summary: "Waiting for the review", idempotencyKey: "review" } };
 
   // The report of the first row was always answered like this. The others were taken as the task's completion.

@@ -101,6 +101,7 @@ async function planReviewFeedback(db: Db, input: { run: typeof heartbeatRuns.$in
   const card = await ensureNativePlanReviewCard(db, { companyId: run.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId });
   if (card.kind !== "created" && card.kind !== "pending") return null;
   const [review] = await db.select({ title: issueThreadInteractions.title }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, issue.id),
     eq(issueThreadInteractions.id, card.interactionId), eq(issueThreadInteractions.kind, "request_confirmation")));
   return review ? `Completion report accepted. The plan is saved and Paperclip asks the user to approve it (${card.interactionId}). `
     + "End this turn with one short sentence that says so. Don't open another request and don't say the task is done." : null;
