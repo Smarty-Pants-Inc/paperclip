@@ -1,4 +1,6 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { evaluateAgentInvokability } from "./agent-invokability.js";
+import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -294,7 +296,9 @@ import {
   assertExpectedExecutionStageMatch,
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
 } from "./issue-execution-policy.js";
+import { scheduledIssueMonitorWait } from "./issue-monitors.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { sandboxProviderForAssignee } from "./agent-runner-selection.js";
@@ -4359,6 +4363,9 @@ type IssueBlockerAttentionNode = {
   executionRunId?: string | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
+  executionPolicy?: Record<string, unknown> | null;
+  executionState?: Record<string, unknown> | null;
+  monitorNextCheckAt?: Date | string | null;
 };
 type IssueBlockerAttentionInputNode = Pick<
   IssueBlockerAttentionNode,
@@ -4405,6 +4412,8 @@ type IssueBlockerAttentionActivePathRow = {
 type IssueBlockerAttentionAgentRow = {
   id: string;
   companyId: string;
+  name?: string;
+  reportsTo?: string | null;
   status: string;
 };
 
@@ -4449,6 +4458,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerAgentId: string | null;
     ownerUserId: string | null;
     systemHeld: boolean;
+    fileHold: boolean;
     makerHeld: boolean;
     providerRunId: string | null;
   }[];
@@ -4670,6 +4680,34 @@ function blockerSampleIdentifier(
   node: IssueBlockerAttentionNode | null | undefined,
 ) {
   return node?.identifier ?? node?.id ?? null;
+}
+
+/** A future scheduled monitor owned by the blocker's own assignee keeps an
+ * idle in-review blocker live. A pending stage or another agent's monitor is
+ * a different wait and does not count here. */
+function blockerHasLiveScheduledReviewMonitor(
+  node: IssueBlockerAttentionNode,
+  now: number,
+) {
+  if (node.status !== "in_review" || !node.assigneeAgentId) return false;
+  if (parseIssueExecutionState(node.executionState)?.status === "pending") return false;
+  const nextCheckAt = node.monitorNextCheckAt instanceof Date
+    ? node.monitorNextCheckAt
+    : node.monitorNextCheckAt
+      ? new Date(node.monitorNextCheckAt)
+      : null;
+  if (!nextCheckAt || Number.isNaN(nextCheckAt.getTime()) || nextCheckAt.getTime() <= now) return false;
+  try {
+    return scheduledIssueMonitorWait({
+      assigneeAgentId: node.assigneeAgentId,
+      assigneeUserId: node.assigneeUserId,
+      status: node.status,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: node.executionPolicy ?? null,
+    }, node.assigneeAgentId) !== null;
+  } catch {
+    return false;
+  }
 }
 
 function appendBlockerAttentionEdges(
@@ -5097,6 +5135,9 @@ async function readBlockerGraphSingleQuery(
           bi.execution_workspace_id as "executionWorkspaceId",
           bi.assignee_agent_id as "assigneeAgentId",
           bi.assignee_user_id as "assigneeUserId",
+          bi.monitor_next_check_at as "monitorNextCheckAt",
+          bi.execution_policy as "executionPolicy",
+          bi.execution_state as "executionState",
           (bi.status = 'done') as "pendingFinalize",
           0 as "edgeKind"
         from expandable_nodes en
@@ -5125,6 +5166,9 @@ async function readBlockerGraphSingleQuery(
           child.execution_workspace_id as "executionWorkspaceId",
           child.assignee_agent_id as "assigneeAgentId",
           child.assignee_user_id as "assigneeUserId",
+          child.monitor_next_check_at as "monitorNextCheckAt",
+          child.execution_policy as "executionPolicy",
+          child.execution_state as "executionState",
           false as "pendingFinalize",
           1 as "edgeKind"
         from expandable_nodes en
@@ -5153,6 +5197,9 @@ async function readBlockerGraphSingleQuery(
         "executionWorkspaceId",
         "assigneeAgentId",
         "assigneeUserId",
+        "monitorNextCheckAt",
+        "executionPolicy",
+        "executionState",
         "pendingFinalize",
         "edgeKind"
       from bounded_raw_edges
@@ -5173,6 +5220,9 @@ async function readBlockerGraphSingleQuery(
         e."executionWorkspaceId",
         e."assigneeAgentId",
         e."assigneeUserId",
+        e."monitorNextCheckAt",
+        e."executionPolicy",
+        e."executionState",
         e."pendingFinalize",
         false as "capped"
       from deduped_edges e
@@ -5193,6 +5243,9 @@ async function readBlockerGraphSingleQuery(
         null::uuid as "executionWorkspaceId",
         null::uuid as "assigneeAgentId",
         null::text as "assigneeUserId",
+        null::timestamptz as "monitorNextCheckAt",
+        null::jsonb as "executionPolicy",
+        null::jsonb as "executionState",
         false as "pendingFinalize",
         true as "capped"
       where (select capped from edge_status)
@@ -5333,6 +5386,9 @@ async function readIssueBlockerAttentionBatch(
           executionRunId: row.executionRunId,
           assigneeAgentId: row.assigneeAgentId,
           assigneeUserId: row.assigneeUserId,
+          monitorNextCheckAt: row.monitorNextCheckAt ?? null,
+          executionPolicy: row.executionPolicy ?? null,
+          executionState: row.executionState ?? null,
         });
       }
       const edges = edgesByIssueId.get(row.issueId) ?? [];
@@ -5405,6 +5461,9 @@ async function readIssueBlockerAttentionBatch(
         executionWorkspaceId: issues.executionWorkspaceId,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        monitorNextCheckAt: issues.monitorNextCheckAt,
+        executionPolicy: issues.executionPolicy,
+        executionState: issues.executionState,
       };
       const explicitBlockerRowsPromise: Promise<IssueBlockerAttentionQueryRow[]> = dbOrTx
         .select(explicitSelectFields)
@@ -5460,6 +5519,9 @@ async function readIssueBlockerAttentionBatch(
           executionRunId: issues.executionRunId,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
+          monitorNextCheckAt: issues.monitorNextCheckAt,
+          executionPolicy: issues.executionPolicy,
+          executionState: issues.executionState,
         })
         .from(issues)
         .where(
@@ -5537,6 +5599,9 @@ async function readIssueBlockerAttentionBatch(
             id: row.blockerIssueId, companyId: row.companyId, parentId: row.parentId, identifier: row.identifier,
             title: row.title, status: row.status, executionRunId: row.executionRunId,
             assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId,
+            monitorNextCheckAt: row.monitorNextCheckAt ?? null,
+            executionPolicy: row.executionPolicy ?? null,
+            executionState: row.executionState ?? null,
           });
         }
         const edges = edgesByIssueId.get(row.issueId) ?? [];
@@ -5806,7 +5871,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.systemHeld)) &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.fileHold)) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -5819,6 +5884,7 @@ async function readIssueBlockerAttentionBatch(
             ownerAgentId: string | null;
             ownerUserId: string | null;
             systemHeld: boolean;
+            fileHold: boolean;
             makerHeld: boolean;
             providerRunId: string | null;
           }> = [];
@@ -5851,22 +5917,22 @@ async function readIssueBlockerAttentionBatch(
         })(),
     preloaded?.agents !== undefined
       ? Promise.resolve(
-          preloaded.agents.filter(
-            (row) => row.companyId === companyId && agentIds.has(row.id),
-          ),
+          agentIds.size === 0
+            ? []
+            : preloaded.agents.filter((row) => row.companyId === companyId),
         )
-      : (async () => {
-          const out: IssueBlockerAttentionAgentRow[] = [];
-          for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-            out.push(
-              ...(await dbOrTx
-                .select({ id: agents.id, companyId: agents.companyId, status: agents.status })
-                .from(agents)
-                .where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk)))),
-            );
-          }
-          return out;
-        })(),
+      : agentIds.size === 0
+        ? Promise.resolve([] as IssueBlockerAttentionAgentRow[])
+        : (dbOrTx
+            .select({
+              id: agents.id,
+              companyId: agents.companyId,
+              name: agents.name,
+              reportsTo: agents.reportsTo,
+              status: agents.status,
+            })
+            .from(agents)
+            .where(eq(agents.companyId, companyId)) as Promise<IssueBlockerAttentionAgentRow[]>),
   ]);
 
   for (const row of activeRunRows) {
@@ -5981,7 +6047,8 @@ async function readIssueBlockerAttentionBatch(
     ));
     // A save covers the task itself, not its dependencies. Do not let it
     // short-circuit traversal or make an independently blocked path live.
-    const fileHolds = recoveryActionRows.filter(row => row.status === "resolved" && row.systemHeld).map(row => row.id);
+    // Fork: adopted exports, like resolved restore holds, need bounded, same-assignee coverage.
+    const fileHolds = recoveryActionRows.filter(row => row.fileHold).map(row => row.id);
     for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
       for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
     }
@@ -5996,7 +6063,37 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
-  const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
+  const companyAgents = agentRows.map((agent) => ({
+    id: agent.id,
+    companyId: agent.companyId,
+    name: agent.name ?? agent.id,
+    reportsTo: agent.reportsTo ?? null,
+    status: agent.status,
+  }));
+  const agentsById = new Map(companyAgents.map((agent) => [agent.id, agent]));
+  const invokableAgentIds = new Map<string, boolean>();
+  const isAgentInvokable = (agentId: string | null | undefined) => {
+    if (!agentId) return false;
+    const cached = invokableAgentIds.get(agentId);
+    if (cached !== undefined) return cached;
+    const assignee = agentsById.get(agentId);
+    const invokable = Boolean(
+      assignee &&
+      assignee.companyId === companyId &&
+      evaluateAgentInvokability(assignee, companyAgents).invokable,
+    );
+    invokableAgentIds.set(agentId, invokable);
+    return invokable;
+  };
+  const scheduledMonitorNow = Date.now();
+  for (const node of evidenceNodes.values()) {
+    if (
+      blockerHasLiveScheduledReviewMonitor(node, scheduledMonitorNow) &&
+      isAgentInvokable(node.assigneeAgentId)
+    ) {
+      explicitWaitingIssueIds.add(node.id);
+    }
+  }
 
   type PathClassification = {
     covered: boolean;
@@ -14131,6 +14228,12 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        // The old path may become private after detachment. The new task alone cannot prove who may still read it.
+        // Fork: a replaced title is withdrawn too.
+        if (replacedTitleIsWithdrawn(receiptExisting, updated.title) || receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||
+            (receiptExisting.visibility !== "private" && updated.visibility === "private"))) {
+          await recordTaskContentWithdrawn(tx, { companyId: updated.companyId, issueIds: [updated.id] });
+        }
         // A hiring manager's retirement of the new assignee cannot interleave (see the helper). It runs after
         // the write, so a caller that locked the task row first (an agent's PATCH with a comment) keeps one order.
         if (updated.assigneeAgentId && updated.assigneeAgentId !== receiptExisting.assigneeAgentId) {
@@ -14147,17 +14250,19 @@ export function issueService(db: Db) {
           // Creation and tree changes hold the same company lock. No child can
           // slip into the tree between discovering descendants and protecting them.
           const protectedRows = await tx.execute(sql`with recursive descendants as (
-            select i.id, i.parent_id, i.privacy_parent_issue_id from issues i
+            select i.id, i.channel_id is not null and i.visibility <> 'private' as withdraw_path from issues i
               where i.id = ${updated.id} and i.company_id = ${updated.companyId}
             union
-            select i.id, i.parent_id, i.privacy_parent_issue_id from issues i join descendants p
+            select i.id, i.channel_id is not null and i.visibility <> 'private' from issues i join descendants p
               on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
               where i.company_id = ${updated.companyId}
           ) update issues i set visibility = 'private',
               privacy_root_issue_id = ${updated.privacyRootIssueId ?? updated.id},
               privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id), updated_at = now()
-            from descendants d where i.id = d.id and i.id <> ${updated.id} returning i.id`);
+            from descendants d where i.id = d.id and i.id <> ${updated.id} returning i.id, d.withdraw_path`);
           if (protectedRows.length) {
+            await recordTaskContentWithdrawn(tx, { companyId: updated.companyId,
+              issueIds: protectedRows.map((row: { id: string; withdraw_path: boolean }) => row.withdraw_path ? row.id : null) });
             const descendants = await tx.select().from(issues).where(inArray(issues.id, protectedRows.map((row: { id: string }) => row.id)));
             for (const descendant of descendants) await ensureAssignmentIssueAccessGrant(tx, descendant, null, {
               agentId: actorAgentId ?? null, userId: actorUserId ?? null,

@@ -2,6 +2,15 @@ import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "./delivery-work-notifications.js";
 
+// Scope of the eligibility change, not proof that the waiter may run.
+export type BlockerStallGate = { agentId: string } | { workspaceId: string };
+export type StallTarget = { gate: BlockerStallGate; waiterId: string; blockerId: string };
+export type RecoveryActionScope = { companyId: string; stallTarget?: StallTarget };
+
+export function notifyStallGateRelease(transaction: object, companyId: string, stallGate: BlockerStallGate) {
+  return notifyDeliveryWork(transaction, DELIVERY_QUEUES.activeRecoveryActions, JSON.stringify({ companyId, stallGate }));
+}
+
 /** What a task recovery queue re-checks for one hint.
  * - `{ companyId }`: tasks whose own rows changed since the queue last looked
  *   at the company (see changed-tasks.ts). Most writes change a task, run,
@@ -16,7 +25,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "./deliv
  * - `reload`: a boot or a notification reconnect. Each company loads the rows
  *   changed since its saved full pass, or every task when none is recent. */
 export type IssueRecoveryScope = { companyId: string; issueId?: string; graphRunId?: string; graphIssueId?: string; backstop?: true;
-  everyTask?: true; agentId?: string; reload?: true; issueIds?: string[]; wholeCompany?: boolean };
+  everyTask?: true; agentId?: string; reload?: true; issueIds?: string[]; wholeCompany?: boolean; stallGate?: BlockerStallGate };
 
 export const ISSUE_RECOVERY_MAX_ISSUE_IDS = 100;
 export const ISSUE_RECOVERY_BACKSTOP_MS = 5 * 60_000;
@@ -42,17 +51,18 @@ export async function notifyIssueRecovery(transaction: object,
 
 /** An agent status change: the company queues, and on the task queues only
  * the tasks that agent is assigned, reviews or holds a run lock on. */
-export async function notifyAgentRecovery(transaction: object, scope: { companyId: string; agentId: string }) {
-  const companyHint = JSON.stringify({ companyId: scope.companyId });
+export async function notifyAgentRecovery(transaction: object, scope: { companyId: string; agentId: string; becameInvokable?: boolean }) {
   const agentHint = JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId });
-  for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
+  // Starting or finishing unrelated work does not lift a refusal.
+  await notifyCompanyRecovery(transaction, scope.companyId, scope.becameInvokable === false ? undefined : { agentId: scope.agentId });
   for (const queue of TASK_QUEUES) await notifyDeliveryWork(transaction, queue, agentHint);
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.managedChannelPools, agentHint);
 }
 
-export async function notifyCompanyRecovery(transaction: object, companyId: string) {
+export async function notifyCompanyRecovery(transaction: object, companyId: string, stallGate?: BlockerStallGate) {
   const companyHint = JSON.stringify({ companyId });
   for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
+  if (stallGate) await notifyStallGateRelease(transaction, companyId, stallGate);
 }
 
 export function issueRecoveryBackstopHint(companyId: string) {
