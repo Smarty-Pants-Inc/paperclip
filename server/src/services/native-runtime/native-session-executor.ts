@@ -10249,9 +10249,11 @@ export function piPackPredecessorMatches(
   release: Pick<NativeSessionContinuationMatchOptions, "piLegacyMcpDigest" | "allowPiSkillVersionChange"> = {},
 ): boolean {
   // Fork: only a release crossing can use the selector's prompt-composition
-  // authority. Same-release pack matching keeps its existing rules.
+  // authority. Same-release pack matching keeps its existing rules. The change
+  // from assigned tools to live discovery is a crossing too, also under one
+  // prompt revision: the selector verified that saved assignment and named it.
   const crossing = "runtimeContext" in previous && "runtimeContext" in execution &&
-    previous.runtimeContext.prompt.revision !== execution.runtimeContext.prompt.revision;
+    (previous.runtimeContext.prompt.revision !== execution.runtimeContext.prompt.revision || release.piLegacyMcpDigest !== undefined);
   return previous.binding.runId === predecessorRunId && previous.binding.issueId === execution.binding.issueId &&
     previous.provider.kind === "pi_rpc" && previous.provider.model !== execution.provider.model &&
     previous.schema === execution.schema && nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) &&
