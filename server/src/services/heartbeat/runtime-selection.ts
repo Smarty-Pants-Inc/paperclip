@@ -1492,7 +1492,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const freshSelection = createFreshSessionSelection(db, input, run, agent, context, issueRef, taskResumeSessionId);
     // Ours: the run's record keeps the continuation's masked projection, with its revision evidence (withheld-answers.ts).
     const storedContinuation = await storedContinuationProjection(db, context.executionContinuation,
-      { companyId: agent.companyId, issueId: issueRef.id, runId: run.id });
+      { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, providerExcerpts });
     let ownershipHeld = false;
     const selectNative = () => measureRunTransaction(db, "runtime_selection", async (tx) => {
       ownershipHeld = false;

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
@@ -57,7 +58,70 @@ export async function providerInputRedactor(db: Db, input: {
     .sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
-  return Object.assign(<T>(value: T): T => maskProviderText(value, values, input.providerExcerpts), { values });
+  return providerTextMasker(values, { scope: [input.companyId, issueId, input.runId ?? null], providerExcerpts: input.providerExcerpts });
+}
+
+/**
+ * Fork: what each text of one start became. A start masks the same long history at every step (the wake, the context,
+ * each save, each prompt it builds), and each time costs the length of the history times the number of values. The table
+ * keeps the work of the first time. It is memory of ONE start of ONE run: keepMaskedTexts opens it on that start's own
+ * ProviderExcerpts, dropMaskedTexts ends it, and nothing of it is saved or logged.
+ * - `set` is a digest over the run and the exact set of values. Any other set empties the table: no result outlives a
+ *   change of the values, which are read from the database for every masker as before.
+ * - The key is the whole original text. A text at an identifier's or a protocol key's place never comes here
+ *   (maskProviderText): it is checked, and refused, each time.
+ * - When the table is full, or fails, a text is masked anew. A text is never returned without its masking.
+ */
+type MaskedTexts = { set: string | null; texts: Map<string, string>; bytes: number; maxBytes: number };
+const maskedTexts = new WeakMap<ProviderExcerpts, MaskedTexts>();
+export const MASKED_TEXTS_MAX_BYTES = 64 * 1024 * 1024;
+
+export function keepMaskedTexts(start: ProviderExcerpts, maxBytes = MASKED_TEXTS_MAX_BYTES) {
+  dropMaskedTexts(start);
+  maskedTexts.set(start, { set: null, texts: new Map(), bytes: 0, maxBytes });
+}
+
+/** The start is over, however it ended. A masker it still holds goes on without the table. */
+export function dropMaskedTexts(start: ProviderExcerpts) {
+  const table = maskedTexts.get(start);
+  maskedTexts.delete(start);
+  try { table?.texts.clear(); } catch { /* It is out of reach already. */ }
+}
+
+/** The masker for one read of the values. `scope` names the run they were read for. */
+export function providerTextMasker(values: string[], input: { scope: readonly (string | null)[]; providerExcerpts?: ProviderExcerpts }) {
+  const start = input.providerExcerpts, opened = start && maskedTexts.get(start);
+  let set: string | null = null;
+  if (opened) {
+    try {
+      const digest = createHash("sha256").update(JSON.stringify([input.scope, [...values].sort()])).digest("hex");
+      if (opened.set !== digest) {
+        opened.set = null;
+        opened.texts.clear();
+        opened.bytes = 0;
+        opened.set = digest;
+      }
+      set = digest;
+    } catch { dropMaskedTexts(start); }
+  }
+  const maskText = (source: string) => {
+    // Looked up each time: the start may be over, or a later masker may have read other values.
+    const table = set === null ? undefined : maskedTexts.get(start!);
+    if (!table || table.set !== set) return maskRegisteredProviderText(source, values);
+    let kept: string | undefined;
+    try { kept = table.texts.get(source); } catch { dropMaskedTexts(start!); }
+    if (typeof kept === "string") return kept;
+    const masked = maskRegisteredProviderText(source, values);
+    const bytes = 2 * (source.length + (masked === source ? 0 : masked.length)) + 64;
+    if (table.bytes + bytes <= table.maxBytes) {
+      try {
+        table.texts.set(source, masked);
+        table.bytes += bytes;
+      } catch { dropMaskedTexts(start!); }
+    }
+    return masked;
+  };
+  return Object.assign(<T>(value: T): T => maskProviderText(value, values, maskText, start), { values });
 }
 
 type SourceRange = { start: number; end: number };
@@ -213,9 +277,9 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
  * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
  */
-function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcerpts, key?: string, inMetadata = false): T {
+function maskProviderText<T>(value: T, values: string[], maskText: (source: string) => string, sources?: ProviderExcerpts, key?: string, inMetadata = false): T {
   if (typeof value === "string") {
-    if (key === undefined || !PROTOCOL_KEY.test(key)) return maskRegisteredProviderText(value, values) as T;
+    if (key === undefined || !PROTOCOL_KEY.test(key)) return maskText(value) as T;
     // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
     if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
@@ -223,7 +287,7 @@ function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcer
   // Only schema fields can open a data map. Its keys (including a question named "metadata"
   // or "answers") are data, not field names. An array at the same path contains records.
   const dataMap = DATA_KEYED.has(key ?? "");
-  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, sources,
+  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, maskText, sources,
     dataMap ? undefined : key, inMetadata)) as T;
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   const fields = sources?.get(value);
@@ -233,8 +297,8 @@ function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcer
     // Never treat a cut edge as the end of the source. Refresh even when this object is already a projection.
     const project = fields?.get(entryKey);
     const field = dataMap ? undefined : entryKey;
-    return [entryKey, project ? project(raw => maskProviderText(raw, values))
-      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata")];
+    return [entryKey, project ? project(raw => maskProviderText(raw, values, maskText))
+      : maskProviderText(entry, values, maskText, sources, field, inMetadata || field === "metadata")];
   }));
   if (fields) sources!.set(copy, fields);
   return copy as T;

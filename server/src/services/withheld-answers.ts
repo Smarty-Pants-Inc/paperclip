@@ -95,7 +95,7 @@ export type MaskedItems<T> = { kept: T[]; left: string[]; revisions: Record<stri
  * whose question or choice ids hold a registered value is left out whole (its id is returned): masking would rewrite an
  * id. Each kept item carries the digest of its stored revision, kept apart from the masked text.
  */
-export async function maskedProjection(db: Db, scope: { companyId: string; issueId: string | null; runId: string | null }) {
+export async function maskedProjection(db: Db, scope: { companyId: string; issueId: string | null; runId: string | null; providerExcerpts?: ProviderExcerpts }) {
   const mask = await providerInputRedactor(db, scope);
   const active = mask.values.length > 0;
   return {
@@ -192,7 +192,7 @@ function projectContinuation(projection: Awaited<ReturnType<typeof maskedProject
     [STORED_REVISIONS_KEY]: { messages: projectedMessages?.revisions ?? {} } };
 }
 
-type RunScope = { companyId: string; issueId: string | null; runId: string };
+type RunScope = { companyId: string; issueId: string | null; runId: string; providerExcerpts?: ProviderExcerpts };
 
 export async function storedContinuationProjection(db: Db, continuation: unknown, scope: RunScope) {
   return continuation == null ? null : projectContinuation(await maskedProjection(db, scope), continuation);
@@ -203,7 +203,7 @@ function record(value: unknown) {
 }
 
 /** Project a fresh copy for each whole-context write. The live envelope still owns the original message revisions. */
-export async function preparedContextSnapshot(db: Db, context: Record<string, unknown>, scope: RunScope & { providerExcerpts?: ProviderExcerpts }) {
+export async function preparedContextSnapshot(db: Db, context: Record<string, unknown>, scope: RunScope) {
   let wake = record(context.paperclipWake);
   const action = record(record(wake?.blockerStall)?.recoveryAction);
   if (action?.ownerType === "agent" && isAssignmentRefusal(action.cause)) {
