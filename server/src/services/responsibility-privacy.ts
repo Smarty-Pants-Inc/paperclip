@@ -43,8 +43,10 @@ export const runLinkThreadId = sql<string | null>`(select t.id from ${issues} t 
  */
 export async function withRunLinkThread(db: Pick<Db, "select">, actor: AuthorizationActor, issue?: { originKind?: string | null }): Promise<AuthorizationActor> {
   if (actor.type !== "agent" || actor.linkThreadId !== undefined || (issue && ownerRuleCoversTask(issue))) return actor;
-  const [run] = actor.runId && isUuidLike(actor.runId) && actor.agentId && isUuidLike(actor.agentId)
-    ? await db.select({ linkThreadId: runLinkThreadId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.agentId, actor.agentId))) : [];
+  const { companyId, agentId, runId } = actor;
+  const [run] = companyId && agentId && runId && [companyId, agentId, runId].every(isUuidLike)
+    ? await db.select({ linkThreadId: runLinkThreadId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.agentId, agentId))) : [];
   return { ...actor, linkThreadId: run?.linkThreadId ?? null };
 }
 

@@ -837,12 +837,12 @@ const support = await getEmbeddedPostgresTestSupport();
     const chatIssue = (id: string, agentId: string, userId: string) => ({ companyId: w.a1, agentId, issue: { id, originKind: null, assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId } });
     const idas = await loadPrimaryAgentLinkGuidance(s1.db, chatIssue(chat1, idaA1, ida1));
     expect(idas).toContain("lists the links they have");
-    expect(idas).toContain("Never send a key, a password or any other secret over a link.");
+    expect(idas).toContain("Keys, passwords and other secrets never go over a link.");
     expect(await loadPrimaryAgentLinkGuidance(s1.db, chatIssue(await chatOf(s1, w.a1, w.cy1, w.cyA1), w.cyA1, w.cy1))).toBe(idas);
     expect(await loadPrimaryAgentLinkGuidance(s1.db, chatIssue(randomUUID(), w.workerA1, ida1))).toBeNull();
     const thread = { companyId: w.a1, agentId: idaA1, issue: { id: thread1, originKind: "primary_agent_link", assigneeAgentId: idaA1, conversationAgentId: null, conversationUserId: null } };
     expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toContain("Birch Works");
-    expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toContain("Never send a key, a password or any other secret over a link.");
+    expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toContain("Keys, passwords and other secrets never go over a link.");
     // The thread is private; what an agent saves to memory, others in the company find.
     expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toContain("or into memory, also when a memory tool asks you to save");
     await request(s1.origin).post(`/api/companies/${w.a1}/primary-agent-links/me/${link1}/stop`).set(asPerson(ida1)).send({}).expect(200);
@@ -1254,20 +1254,23 @@ const support = await getEmbeddedPostgresTestSupport();
     expect([own.status, own.body.code, await held(s1, p.link1)]).toEqual([409, "link_limit", 100_001]);
   }, 120_000);
 
-  it("refuses a text with a key the run was given: nothing is saved here, nothing leaves, and the answer does not repeat it", async () => {
-    const p = await linkedPerson("vera"), key = `made-up-key-${randomUUID()}`;
+  it("refuses a text with a key the run was given, or one by its shape: nothing is saved here, nothing leaves, and the answer names only the place", async () => {
+    const p = await linkedPerson("vera"), given = `postgres-made-up-${randomUUID()}`, shaped = ["gh", "p_", randomBytes(18).toString("hex")].join("");
     const runId = p.run.headers["x-paperclip-run-id"] as string;
-    await createRunOutputSecretStore(s1.db).registerAll(w.a1, runId, [key, "short"]);
+    await createRunOutputSecretStore(s1.db).registerAll(w.a1, runId, [given, "short"]);
     let calls = 0;
     s2.beforeAnswer(async () => { calls += 1; return false; });
     try {
-      const refused = await send(s1, p.run, p.link1, { body: `Use ${key} for it.`, idempotencyKey: "with-key" });
-      expect([refused.status, refused.body.code, JSON.stringify(refused.body).includes(key)]).toEqual([422, "message_holds_secret", false]);
+      for (const value of [given, shaped]) {
+        const refused = await send(s1, p.run, p.link1, { body: `Use ${value} for it.`, idempotencyKey: "with-key" });
+        expect([refused.status, refused.body.code, JSON.stringify(refused.body).includes(value)]).toEqual([422, "message_holds_secret", false]);
+        expect(refused.body.error).toContain("at character 5.");
+      }
     } finally { s2.beforeAnswer(null); }
     expect([calls, (await threadComments(s1, p.link1)).length, (await threadComments(s2, p.link2)).length]).toEqual([0, 0, 0]);
     expect(await s1.db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.linkId, p.link1))).toEqual([]);
-    // The same key without the value goes; so does a text with a registered value too short to be told from an ordinary word.
-    expect((await send(s1, p.run, p.link1, { body: "A short word, no key.", idempotencyKey: "with-key" })).body).toMatchObject({ state: "delivered" });
+    // Without the value it goes, also when it names passwords, ends with the word the value begins with, or holds one too short to be told from any word.
+    expect((await send(s1, p.run, p.link1, { body: "In short: his passwords are in the vault, the database is postgres", idempotencyKey: "with-key" })).body).toMatchObject({ state: "delivered" });
   });
 
   it("tries one message at most fifty times for repeated calls, with one audit row each, and then only says where it stands", async () => {

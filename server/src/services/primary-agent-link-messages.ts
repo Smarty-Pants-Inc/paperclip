@@ -44,6 +44,7 @@ import {
 import { HttpError } from "../errors.js";
 import { contentFreeError, logger } from "../middleware/logger.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
+import { redactSensitiveText } from "../redaction.js";
 import { MIN_SECRET_OUTPUT_VALUE_LENGTH } from "./agent-identity-redaction.js";
 import { canActorReadIssuePrivacy, currentPrimaryAgentLinkSender, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -73,7 +74,7 @@ import {
 import { linkCompanyIds } from "./primary-agent-link-storage.js";
 import { isPersonalDashboardConversation } from "./responsibility-privacy.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
-import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
+import { redactionForms, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
 import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 
 /**
@@ -676,10 +677,14 @@ async function sendMessage(
       actor: { actorType: "agent", actorId: actor.agentId, agentId: actor.agentId, runId: actor.runId } });
     if (sourceTrust) throw refuse(403, CODES.sourcePrivate, "Output of a low-trust run cannot be sent to another company.");
 
-    // A key the run was given goes to no other server and into no thread, whatever the agent was told.
-    const secrets = (await registeredSecretValuesForRuns(tx, actor.companyId, [actor.runId!])).get(actor.runId!) ?? [];
-    if (redactRegisteredSecretValues(input.body, secrets.filter((secret) => secret.length >= MIN_SECRET_OUTPUT_VALUE_LENGTH)) !== input.body) {
-      throw refuse(422, CODES.messageHoldsSecret, "This message holds a value that is kept as a secret here. Send it without that value.");
+    // Keys and passwords go to no other server and into no thread, whatever the agent was told: neither a whole value registered for
+    // this run, nor what the masker of stored texts takes for one. When the registry can't be read, nothing goes either.
+    const registered = (await registeredSecretValuesForRuns(tx, actor.companyId, [actor.runId!])).get(actor.runId!) ?? [];
+    const held = redactionForms(registered.filter((value) => value.length >= MIN_SECRET_OUTPUT_VALUE_LENGTH)).find((form) => input.body.includes(form));
+    const masked = redactSensitiveText(input.body);
+    if (held || masked !== input.body) {
+      const at = held ? input.body.indexOf(held) : [...masked].findIndex((char, index) => char !== [...input.body][index]);
+      throw refuse(422, CODES.messageHoldsSecret, `This message holds a key or a password, or something that reads like one, at character ${Math.max(0, at) + 1}. Write it without that.`);
     }
 
     const messageId = primaryAgentLinkMessageId(link.id, context.source.id, input.idempotencyKey);

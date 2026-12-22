@@ -41,7 +41,7 @@ export async function isLinkThreadAsset(db: Pick<Db, "select">, asset: Asset): P
     eq(issues.companyId, asset.companyId), eq(issues.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND),
     or(
       sourceIssueId && isUuidLike(sourceIssueId) ? eq(issues.id, sourceIssueId) : undefined,
-      sql`exists (select 1 from ${issueAttachments} where ${issueAttachments.assetId} = ${asset.id} and ${issueAttachments.issueId} = ${issues.id})`,
+      sql`exists (select 1 from ${issueAttachments} where ${issueAttachments.companyId} = ${asset.companyId} and ${issueAttachments.assetId} = ${asset.id} and ${issueAttachments.issueId} = ${issues.id})`,
     ),
   )).limit(1))[0];
 }

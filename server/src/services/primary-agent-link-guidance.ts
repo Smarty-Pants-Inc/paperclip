@@ -5,7 +5,7 @@ import { evaluatePrimaryAgentLink, mayHavePrimaryAgentLinks } from "./primary-ag
 
 const SEND = "POST /api/agents/me/primary-agent-links";
 
-const NO_SECRETS = "Never send a key, a password or any other secret over a link.";
+const NO_SECRETS = "Keys, passwords and other secrets never go over a link.";
 
 /** The name an admin or the person gave the other company, as data in a sentence. */
 const named = (label: string | null) => label ? `their other company ${JSON.stringify(label.slice(0, 120))}` : "their other company";

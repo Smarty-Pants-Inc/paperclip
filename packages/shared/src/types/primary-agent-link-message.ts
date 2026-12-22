@@ -39,7 +39,7 @@ export const PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES = {
   waitsForPerson: "waits_for_person",
   messageTooLong: "message_too_long",
   messageInvalid: "message_invalid",
-  /** The text holds a value that is registered as secret for the sending run. Nothing is saved or sent. */
+  /** The text holds a value registered as secret for the run that writes it, or a key or password by its shape. Nothing is saved, nothing leaves. */
   messageHoldsSecret: "message_holds_secret",
 } as const;
 export type PrimaryAgentLinkMessageRefusalCode =
