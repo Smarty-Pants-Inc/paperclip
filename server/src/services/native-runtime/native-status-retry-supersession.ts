@@ -1,6 +1,6 @@
 import { agentWakeupRequests, heartbeatRuns, personStopReceipts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { runnableChatWake } from "../conversation-owed-input.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
@@ -117,18 +117,11 @@ async function turnHandedBack(db: Db, companyId: string, runId: string) {
       notInArray(agentWakeupRequests.status, ["cancelled", "skipped", "failed"]))).limit(1)).length > 0;
 }
 
-/** A queued run that is such a retry: admitted before its turn's end handed the messages back. */
-export async function retryOfHandedBackTurn(db: Db, run: { companyId: string; contextSnapshot: Record<string, unknown> | null }) {
-  const retry = run.contextSnapshot?.nativeStatusRetry as { cause?: unknown; sourceRunId?: unknown } | undefined;
-  return retry?.cause === NATIVE_RUN_FAILED_RETRY_CAUSE && typeof retry.sourceRunId === "string" && isUuidLike(retry.sourceRunId)
-    && turnHandedBack(db, run.companyId, retry.sourceRunId);
-}
-
-export async function nativeStatusRetryStopped(db: Db, input: {
-  companyId: string; issueId: string; agentId: string; intentId: string; idempotencyKey: string | null; wakeId?: string;
-}) {
-  if (!input.idempotencyKey || !isUuidLike(input.intentId)) return false;
-  const excludedIds = input.wakeId ? [input.intentId, input.wakeId] : [input.intentId];
+/** The turn this certified retry request follows: an applied status decision, its delivered failed-turn retry effect and its key,
+ * with no other input taken on. */
+async function retriedTurn(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; intentId: string; idempotencyKey: string; excludedIds: string[];
+}, unstarted?: SQL) {
   const [source] = await db.select({ runId: statusDecisions.runId }).from(agentWakeupRequests)
     .innerJoin(statusDecisionEffects, and(eq(statusDecisionEffects.companyId, agentWakeupRequests.companyId),
       sql`${statusDecisionEffects.targetId} = ${agentWakeupRequests.id}::text`, eq(statusDecisionEffects.targetType, "agent_wakeup_request"),
@@ -137,15 +130,47 @@ export async function nativeStatusRetryStopped(db: Db, input: {
     .innerJoin(statusDecisions, and(eq(statusDecisions.companyId, statusDecisionEffects.companyId),
       eq(statusDecisions.issueId, statusDecisionEffects.issueId), eq(statusDecisions.id, statusDecisionEffects.decisionId)))
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), sql`${agentWakeupRequests.id}::text = ${input.intentId}`,
-      eq(agentWakeupRequests.agentId, input.agentId), isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.agentId, input.agentId), unstarted,
       eq(agentWakeupRequests.source, "automation"), eq(agentWakeupRequests.requestedByActorType, "system"),
       eq(agentWakeupRequests.requestedByActorId, "native-status-committer"), eq(agentWakeupRequests.idempotencyKey, input.idempotencyKey),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
       eq(statusDecisions.issueId, input.issueId), eq(statusDecisions.applicationState, "applied"),
       sql`${agentWakeupRequests.idempotencyKey} = 'native-status:' || ${statusDecisions.id}::text || ':retry'`,
-      inputFreeRetry(input.issueId, excludedIds))).limit(1);
+      inputFreeRetry(input.issueId, input.excludedIds))).limit(1);
+  return source?.runId ?? null;
+}
+
+/** A queued run whose own wake request is such a retry, admitted before its turn's end handed the messages back. The request
+ * is checked as in the drain: a later retry of another kind copies this run's whole context, its failed-turn mark too. */
+export async function retryOfHandedBackTurn(db: Db, run: {
+  companyId: string; agentId: string; wakeupRequestId: string | null; contextSnapshot: Record<string, unknown> | null;
+}) {
+  // Only a run with the mark can be one, so no other run costs a read.
+  if (!run.contextSnapshot?.nativeStatusRetry || !run.wakeupRequestId) return false;
+  const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, run.wakeupRequestId),
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.source, "automation"), eq(agentWakeupRequests.requestedByActorType, "system")));
+  const issueId = wake?.payload?.issueId, actor = wake?.requestedByActorId, prefix = "native-status-wake-dispatch:";
+  if (!wake?.idempotencyKey || typeof issueId !== "string") return false;
+  const intentId = actor === "native-status-committer" ? wake.id : actor?.startsWith(prefix) ? actor.slice(prefix.length) : null;
+  if (!intentId || !isUuidLike(intentId)) return false;
+  const excludedIds = [intentId, wake.id];
+  const [own] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, wake.id),
+    eq(agentWakeupRequests.companyId, run.companyId), inputFreeRetry(issueId, excludedIds))).limit(1);
+  if (!own) return false;
+  const sourceRunId = await retriedTurn(db, { companyId: run.companyId, issueId, agentId: run.agentId, intentId,
+    idempotencyKey: wake.idempotencyKey, excludedIds });
+  return sourceRunId ? turnHandedBack(db, run.companyId, sourceRunId) : false;
+}
+
+export async function nativeStatusRetryStopped(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; intentId: string; idempotencyKey: string | null; wakeId?: string;
+}) {
+  if (!input.idempotencyKey || !isUuidLike(input.intentId)) return false;
+  const excludedIds = input.wakeId ? [input.intentId, input.wakeId] : [input.intentId];
+  const runId = await retriedTurn(db, { ...input, idempotencyKey: input.idempotencyKey, excludedIds }, isNull(agentWakeupRequests.runId));
   // Also retired here, before it has a run: the retry of a turn whose messages were handed back.
-  return source ? await turnHandedBack(db, input.companyId, source.runId) || personStoppedRun(db, { companyId: input.companyId, id: source.runId }) : false;
+  return runId ? await turnHandedBack(db, input.companyId, runId) || personStoppedRun(db, { companyId: input.companyId, id: runId }) : false;
 }
 
 export async function retireStoppedNativeStatusRetry(db: Db, wake: typeof agentWakeupRequests.$inferSelect) {
