@@ -1,5 +1,5 @@
 import { subscribeDatabaseWork, databaseWorkPending, reconcileDatabaseWork, registerDatabaseWorkNotificationDefaults } from "@paperclipai/db/work-signals";
-import { withDatabaseOperation } from "@paperclipai/db";
+import { outsideDatabaseRequestFence, withDatabaseOperation } from "@paperclipai/db";
 import { createWorkScheduler } from "./work-scheduler.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "./delivery-work-notifications.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
@@ -75,7 +75,10 @@ export function createDeliveryWorkCoordinator(input: {
         if (workerStopped) return;
         const at = deadline ?? Date.now() + delay;
         if (scheduledAt !== null && scheduledAt <= at) return;
-        scheduler.schedule(queue, at, start);
+        // Fork: a sweep serves no single request, so its timer must not be made inside one. A settled commit wakes the
+        // queue inside the committing request's context, and a timer keeps the context it was made in: the shared timer,
+        // every retry it arms and every queue due on it would run under that call's fence, and stall once its lease is gone.
+        outsideDatabaseRequestFence(() => scheduler.schedule(queue, at, start));
         scheduledAt = at;
       }
       function dispatchBlocked() {
