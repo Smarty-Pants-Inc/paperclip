@@ -164,7 +164,9 @@ describeEmbeddedPostgres("a retired attachment with no provider turn", () => {
     const wakeCommentIds = [b!.id, a!.id];
     await t.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
       requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: a!.id, mutation: "comment", wakeCommentIds },
-      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: a!.id, wakeCommentIds, source: "issue.comment", wakeReason: "issue_commented" } });
+      // The fresh opening carries request labels; a resumed turn can use a short delta without them.
+      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: a!.id, wakeCommentIds, forceFreshSession: true,
+        source: "issue.comment", wakeReason: "issue_commented" } });
     expect((await t.drain()).at(-1)?.status).toBe("succeeded");
     const last = (await readFile(join(t.root, "request-order"), "utf8")).trim().split("\n").at(-1)!;
     expect(JSON.parse(last)).toEqual([`Earlier request from the user, message ${b!.id}:`,
