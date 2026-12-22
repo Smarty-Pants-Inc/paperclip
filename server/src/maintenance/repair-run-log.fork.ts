@@ -1,7 +1,7 @@
 // Fork-only operator entry: adds to the closed log of an ended run the committed events that it lacks. See doc/run-evidence-storage.md.
 //
-//   node dist/maintenance/repair-run-log.fork.js RUN_ID [RUN_ID ...]            says what is missing, changes nothing
-//   node dist/maintenance/repair-run-log.fork.js --apply RUN_ID [RUN_ID ...]    adds it at the end of the log
+//   node server/dist-runtime/repair-run-log.mjs RUN_ID [RUN_ID ...]            says what is missing, changes nothing
+//   node server/dist-runtime/repair-run-log.mjs --apply RUN_ID [RUN_ID ...]    adds it at the end of the log
 //
 // Run it with the server's own environment (database, storage and master key). It prints one JSON line for each run, with event numbers,
 // sizes and digests, never content. Exit 0: every log is whole now. 2: some are short, and --apply was not given. 1: some failed.
@@ -16,7 +16,7 @@ const args = process.argv.slice(2);
 const runIds = args.filter(arg => arg !== "--apply");
 if (!process.env.DATABASE_URL) throw new Error("Set DATABASE_URL to the intended instance");
 if (!runIds.length || runIds.some(id => !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)))
-  throw new Error("Usage: repair-run-log.fork.js [--apply] RUN_ID [RUN_ID ...]");
+  throw new Error("Usage: repair-run-log.mjs [--apply] RUN_ID [RUN_ID ...]");
 const db = createDb(process.env.DATABASE_URL);
 try {
   if (isCloudManagedInstance()) {

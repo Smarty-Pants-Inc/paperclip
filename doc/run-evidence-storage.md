@@ -189,7 +189,7 @@ A saved record is proved by comparing the complete record with its redacted sour
 row. It need not pass the event schema itself, because a redaction mark can be
 longer than the value it replaces.
 
-`node dist/maintenance/repair-run-log.fork.js RUN_ID...` is for ended runs whose log
+`node server/dist-runtime/repair-run-log.mjs RUN_ID...` is for ended runs whose log
 was closed short by an earlier release. It proves the saved events against their rows
 and prints how many are missing, without a change. With `--apply` it adds them at the
 end of the log and records the new size and digest. It never changes a stored byte
