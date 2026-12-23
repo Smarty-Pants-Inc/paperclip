@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { connect as connectTcp, createServer as createTcpServer } from "node:net";
 import { join } from "node:path";
@@ -78,7 +78,22 @@ async function startServer(dir, name, mode, databaseUrl) {
   return { ...proxy, stop: async () => { proxy.stop(); proc.kill(); await closed; } };
 }
 
-test("agent chat startup browser spec", { timeout: 1_200_000 }, async t => {
+const browserSpec = "agent chat startup browser spec";
+
+// Run the browser spec's checks in a process of their own, without `node` on its PATH, so the server's tsx stops at once.
+test("a server that stops before it is ready fails the run and leaves no listener", async t => {
+  const dir = temporaryFolder("chat-exit-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // A run that hangs is stopped after a minute, and says what kept it open.
+  const onStop = "data:text/javascript,process.once('SIGTERM',()=>console.log('Kept open by',...process.getActiveResourcesInfo()))";
+  const { output } = await run(process.execPath, ["--import", onStop, "--test-reporter=tap", `--test-name-pattern=^${browserSpec}$`,
+    fileURLToPath(import.meta.url)], { PATH: dir, HOME: dir, TMPDIR: dir }, { timeout: 60_000 });
+  assert.deepEqual({ failed: output.includes(`not ok 1 - ${browserSpec}`), namesCause: output.includes("server stopped before it was ready"),
+    keptOpenBy: /Kept open by (.*)/.exec(output)?.[1], files: readdirSync(dir) },
+  { failed: true, namesCause: true, keptOpenBy: undefined, files: [] });
+});
+
+test(browserSpec, { timeout: 1_200_000 }, async t => {
   assert.ok(["server/ui-dist", "ui/dist"].some(path => existsSync(join(root, path, "index.html"))), "Build the UI first");
   const dir = temporaryFolder("agent-chat-startup-test-"), cleanup = [];
   t.after(async () => {
