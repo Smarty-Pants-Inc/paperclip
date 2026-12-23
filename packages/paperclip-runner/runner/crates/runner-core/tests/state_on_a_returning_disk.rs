@@ -1,0 +1,280 @@
+// Fork: the program behind a machine's disk can end while the machine is still being restored, and stand there again a good
+// second later. Until then every path fails; just before it is back, the path shows the disk below for a moment, and what is
+// saved there is covered for good. Neither may end the Runner or lose its state. The real Runner executor with a provider
+// process, on a home that is a link: it is turned to nothing, or to another disk, and back.
+#![cfg(target_os = "linux")]
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use paperclip_runner_core::durable::{
+    Command, CommandExecution, CommandExecutor, DurableRunnerConfig, DurableRunnerError,
+    DurableStateStore, DEFAULT_CONTROLLER_SILENCE,
+};
+use paperclip_runner_core::native_provider_backend::NativeProviderCommandExecutor;
+use serde_json::{json, Value};
+
+/// How long such a disk is away.
+const AWAY: Duration = Duration::from_millis(1_300);
+
+struct Machine {
+    root: PathBuf,
+    /// The home as it is, and the other disk under it.
+    disks: [PathBuf; 2],
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        for directory in self.disks.iter().chain([&self.root]) {
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
+}
+
+impl Machine {
+    fn new() -> Self {
+        let id = uuid::Uuid::new_v4();
+        let device = |path: &Path| fs::metadata(path).map(|metadata| metadata.dev()).ok();
+        let first = std::env::temp_dir();
+        let second = ["/dev/shm", "/tmp", "/var/tmp", env!("CARGO_MANIFEST_DIR")]
+            .map(PathBuf::from)
+            .into_iter()
+            .find(|path| device(path).is_some() && device(path) != device(&first))
+            .expect("this test needs two disks");
+        let machine = Self {
+            root: first.join(format!("runner-disk-{id}")),
+            disks: [
+                first.join(format!("runner-disk-home-{id}")),
+                second.join(format!(".runner-disk-below-{id}")),
+            ],
+        };
+        // The disk below has the same folders, without the files.
+        for directory in machine.disks.iter().chain([&machine.root]) {
+            let state = directory.join("state");
+            fs::create_dir_all(&state).unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        machine.show(&machine.disks[0]);
+        machine
+    }
+
+    /// Turns the home to another place, in one step.
+    fn show(&self, place: &Path) {
+        let link = self.root.join("next");
+        symlink(place, &link).unwrap();
+        fs::rename(&link, self.root.join("home")).unwrap();
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.root.join("home/state")
+    }
+
+    /// The disk is away for a good second.
+    fn away_and_back(&self) {
+        self.show(&self.root.join("nothing"));
+        std::thread::sleep(AWAY);
+        self.show(&self.disks[0]);
+    }
+
+    /// The path shows the disk below until `file` was saved there, and then the home again.
+    fn shows_the_disk_below_until_a_save(&self, file: &str) {
+        self.show(&self.disks[1]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.disks[1].join("state").join(file).exists() {
+            assert!(Instant::now() < deadline, "nothing was saved");
+            std::thread::yield_now();
+        }
+        self.show(&self.disks[0]);
+    }
+
+    /// What the home itself holds, whatever the path shows.
+    fn at_home(&self, file: &str) -> Value {
+        serde_json::from_slice(&fs::read(self.disks[0].join("state").join(file)).unwrap()).unwrap()
+    }
+
+    fn config(&self) -> DurableRunnerConfig {
+        DurableRunnerConfig {
+            connect_url: "ws://127.0.0.1:3000/runner".to_owned(),
+            ca_bundle_path: None,
+            state_dir: self.state_dir(),
+            runner_instance_id: "runner-1".to_owned(),
+            environment_lease_id: "lease-1".to_owned(),
+            run_id: "run-1".to_owned(),
+            normalized_session_id: "session-1".to_owned(),
+            turn_id: "turn-1".to_owned(),
+            item_id: "item-1".to_owned(),
+            runner_version: "test-1".to_owned(),
+            runner_digest: format!("sha256:{}", "a".repeat(64)),
+            acpx_launch_profile: None,
+            opencode_launch_profile: None,
+            cursor_cloud_launch_profile: None,
+            max_outbox_bytes: 16 * 1024 * 1024,
+            p0_reserve_bytes: 1024 * 1024,
+            max_frame_bytes: 1024 * 1024,
+            reconnect_delay: Duration::from_millis(1),
+            reconnect_grace: None,
+            max_runtime: Duration::from_secs(120),
+            turn_scoped: false,
+            controller_silence: DEFAULT_CONTROLLER_SILENCE,
+        }
+    }
+
+    /// A Runner with an open conversation.
+    fn opened(&self) -> NativeProviderCommandExecutor {
+        let mut runner =
+            NativeProviderCommandExecutor::with_runner_config(&self.state_dir(), &self.config());
+        let provider = json!({"kind": "pi_rpc", "provider": "pi_rpc", "driver": "pi_rpc", "providerVersion": "pi-rpc-v1",
+            "conversationMode": "task", "command": env!("CARGO_BIN_EXE_fake-codex-app-server"),
+            "args": ["--state-file", self.root.join("provider.json"), "--durable-turn-ids"], "cwd": self.root,
+            "model": "example/model", "instructions": "Answer the person.", "approvalPolicy": "never"});
+        send(&mut runner, 1, "run.prepare", json!({"provider": provider})).unwrap();
+        send(&mut runner, 2, "session.open", json!({})).unwrap();
+        runner
+    }
+}
+
+fn send(
+    runner: &mut NativeProviderCommandExecutor,
+    sequence: u64,
+    command_type: &str,
+    payload: Value,
+) -> Result<CommandExecution, DurableRunnerError> {
+    runner.execute(&Command {
+        schema: "paperclip.prp.command.v1".to_owned(),
+        command_id: format!("command-{sequence}"),
+        controller_seq: sequence,
+        command_type: command_type.to_owned(),
+        issued_at: "2026-12-23T00:00:00.000Z".to_owned(),
+        deadline_at: None,
+        precondition: None,
+        payload,
+    })
+}
+
+/// Starts a turn while the disk does what `disk` says, and reads the turn to its end.
+fn turn_while(machine: &Machine, disk: impl Fn(&Machine) + Sync) {
+    let mut runner = machine.opened();
+    let (ready, go) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ready.send(()).unwrap();
+            disk(machine);
+        });
+        go.recv().unwrap();
+        while fs::read_link(machine.root.join("home")).unwrap() == machine.disks[0] {
+            std::thread::yield_now();
+        }
+        send(
+            &mut runner,
+            3,
+            "turn.start",
+            json!({"text": "Answer the person."}),
+        )
+        .expect("the turn starts once the disk is back");
+    });
+    // The command was answered, so its state is at home: a Runner that is lost now finds the turn.
+    let saved = machine.at_home("codex-provider-state.json");
+    assert_eq!(saved["activeProviderTurnId"], "provider-turn-1");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut ended = 0;
+    loop {
+        let events = runner.poll_events().unwrap();
+        runner.acknowledge_events(events.len()).unwrap();
+        ended += events
+            .iter()
+            .filter(|event| event.event_type == "turn.completed")
+            .count();
+        if ended > 0 && events.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the turn did not end");
+        std::thread::yield_now();
+    }
+    assert_eq!(ended, 1);
+    let saved = machine.at_home("codex-provider-state.json");
+    assert_eq!(saved["lifecycle"], "session_open");
+    assert_eq!(saved["completedProviderTurnId"], "provider-turn-1");
+    runner.shutdown().unwrap();
+}
+
+#[test]
+fn a_turn_goes_on_when_the_disk_is_away_for_a_second() {
+    turn_while(&Machine::new(), Machine::away_and_back);
+}
+
+#[test]
+fn a_save_that_went_to_the_disk_below_is_made_again() {
+    turn_while(&Machine::new(), |machine| {
+        machine.shows_the_disk_below_until_a_save("codex-provider-state.json");
+    });
+}
+
+/// The Runner's own journal, saved while the disk does what `disk` says.
+fn save_while(machine: &Machine, disk: impl Fn(&Machine) + Sync) {
+    let store = DurableStateStore::new(&machine.state_dir()).unwrap();
+    let (mut state, _) = store.load_or_create(&machine.config()).unwrap();
+    state.reconnect_count = 7;
+    std::thread::scope(|scope| {
+        scope.spawn(|| disk(machine));
+        while fs::read_link(machine.root.join("home")).unwrap() == machine.disks[0] {
+            std::thread::yield_now();
+        }
+        store.save(&state).unwrap();
+    });
+    assert_eq!(machine.at_home("runner-state.json")["reconnectCount"], 7);
+}
+
+#[test]
+fn the_journal_waits_for_a_disk_that_is_away_for_a_second() {
+    save_while(&Machine::new(), Machine::away_and_back);
+}
+
+#[test]
+fn a_journal_that_went_to_the_disk_below_is_saved_again() {
+    save_while(&Machine::new(), |machine| {
+        machine.shows_the_disk_below_until_a_save("runner-state.json");
+    });
+}
+
+#[test]
+fn a_home_that_moves_to_another_disk_for_good_is_saved_there_once() {
+    // At the end of a restore the whole disk takes the place of the program's.
+    let machine = Machine::new();
+    let store = DurableStateStore::new(&machine.state_dir()).unwrap();
+    let (mut state, _) = store.load_or_create(&machine.config()).unwrap();
+    machine.show(&machine.disks[1]);
+    state.reconnect_count = 1;
+    store.save(&state).unwrap();
+    // From then on a save costs no wait.
+    let started = Instant::now();
+    for count in 2..12 {
+        state.reconnect_count = count;
+        store.save(&state).unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    let saved: Value = serde_json::from_slice(
+        &fs::read(machine.disks[1].join("state/runner-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["reconnectCount"], 11);
+}
+
+#[test]
+fn a_disk_that_does_not_come_back_is_still_an_error() {
+    let machine = Machine::new();
+    let store = DurableStateStore::new(&machine.state_dir()).unwrap();
+    let (state, _) = store.load_or_create(&machine.config()).unwrap();
+    machine.show(&machine.root.join("nothing"));
+    let started = Instant::now();
+    store.save(&state).unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "{:?}",
+        started.elapsed()
+    );
+}
