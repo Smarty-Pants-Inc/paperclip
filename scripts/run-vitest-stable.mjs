@@ -658,7 +658,8 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
     return;
   }
   if (generalServerGroups.includes(groupName)) {
-    const excludedSuites = [...excludedServerSuites(groupName), ...additionalExcludedSuites];
+    // Without shards, Vitest finds the files itself, so it must get the suites left to the native lane as exclusions.
+    const excludedSuites = [...excludedServerSuites(groupName), ...suitesLeftToDeclaredNativeLane, ...additionalExcludedSuites];
     const files = generalServerTestFiles.filter((file) => !excludedSuites.includes(file));
     if (shardCount !== null && shardCount > 1) {
       const shardFiles = selectGeneralServerShard(
