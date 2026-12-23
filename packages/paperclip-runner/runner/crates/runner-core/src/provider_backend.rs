@@ -1635,6 +1635,9 @@ struct CodexProviderState {
     active_provider_result_disposition: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     awaiting_run_attach: bool,
+    /// Fork: this conversation is not opened again, see `settle_turn_left_open`. Unlike the lifecycle, a stop does not take it away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fresh_session_required: bool,
     #[serde(default)]
     active_terminal_tool_rejected: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1699,6 +1702,7 @@ impl CodexProviderState {
             (config.provider == "codex").then(|| CodexRunUsage::new(thread_id.is_some()));
         Self {
             awaiting_run_attach: false,
+            fresh_session_required: false,
             schema: PROVIDER_STATE_SCHEMA.to_owned(),
             lifecycle: "prepared".to_owned(),
             config,
@@ -2288,6 +2292,10 @@ impl CodexProviderState {
         };
     }
 
+    fn needs_fresh_session(&self) -> bool {
+        self.fresh_session_required || self.lifecycle == "reconciliation_required"
+    }
+
     fn settle_active_provider_turn_identity(&mut self) -> Result<(), DurableRunnerError> {
         let provider_turn_id = self.active_provider_turn_id.clone().ok_or_else(|| {
             DurableRunnerError::invalid("Codex terminal omitted its active provider turn identity")
@@ -2462,6 +2470,8 @@ pub struct CodexCommandExecutor {
     reasoning_owners: CodexReasoningOwners,
     /// The delta hold in ms (RUN_EVENT_COALESCE_ENV); 0 is off.
     delta_coalesce_hold_ms: u64,
+    /// Fork: the saved state this executor read or wrote last. Another one can write the file too.
+    owned_state: std::cell::Cell<Option<crate::atomic_replace::StateDigest>>,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
 }
@@ -2470,8 +2480,6 @@ impl CodexCommandExecutor {
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
-    /// Fork: the saved state this executor read or wrote last. Another one can write the file too.
-    owned_state: std::cell::Cell<Option<crate::atomic_replace::StateDigest>>,
             state: None,
             provider: None,
             event_identity: None,
@@ -2492,6 +2500,7 @@ impl CodexCommandExecutor {
             unsaved_trace_interpretations: Vec::new(),
             reasoning_owners: CodexReasoningOwners::default(),
             delta_coalesce_hold_ms: 0,
+            owned_state: std::cell::Cell::new(None),
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
         }
@@ -2500,7 +2509,6 @@ impl CodexCommandExecutor {
     pub fn with_runner_config(state_dir: impl Into<PathBuf>, config: &DurableRunnerConfig) -> Self {
         let mut executor = Self::new(state_dir);
         executor.delta_coalesce_hold_ms =
-            owned_state: std::cell::Cell::new(None),
             run_event_coalesce_ms(std::env::var(RUN_EVENT_COALESCE_ENV).ok().as_deref());
         executor.event_identity = Some(ProviderEventIdentity::from_config(config));
         executor.opencode_launch_profile = config.opencode_launch_profile.clone();
@@ -2523,6 +2531,8 @@ impl CodexCommandExecutor {
         {
             return Ok(());
         }
+        self.owned_state
+            .set(Some(crate::atomic_replace::state_digest(&input)));
         let Ok(mut state) = serde_json::from_slice::<Value>(&input) else {
             return Ok(());
         };
@@ -2531,8 +2541,6 @@ impl CodexCommandExecutor {
         };
         if fields.get("awaitingRunAttach") == Some(&Value::Bool(true)) {
             return Ok(());
-        self.owned_state
-            .set(Some(crate::atomic_replace::state_digest(&input)));
         }
         fields.insert("awaitingRunAttach".to_owned(), Value::Bool(true));
         let bytes = serde_json::to_vec(&state).map_err(|error| {
@@ -2955,9 +2963,12 @@ impl CodexCommandExecutor {
 
     /// Fork: an earlier program could end itself between a turn's completion and writing it down, when that turn's accounts
     /// did not get quiet. It left the turn open in `reconciliation_required`, where nothing restores a provider and nothing
-    /// is reported, so the controller waited without end. The process that loads this state settles that turn once: with an
-    /// accepted result as completed, without one as lost in the restart, which the controller continues in the same
-    /// conversation. The state is then the one `turn.stop` leaves: the thread is kept, and only the next start reopens it.
+    /// is reported, so the controller waited without end. The process that loads this state tells that turn's end once: with an
+    /// accepted result as completed, without one as lost. It does not open the conversation again: that program left the same
+    /// mark when only the accounts kept coming, and when the provider had started a turn of its own, asked for something, broken
+    /// its protocol or ended. The mark names no cause, so `fresh_session_required` keeps it, and the next run gets a new
+    /// conversation. This program writes no such mark for late accounts (`retain_completed_accounting_tail`). The rest is the
+    /// state `turn.stop` leaves: no process, no turn.
     /// A new run's Runner has no stream for the old run's end, and a remote provider's end is not ours to state.
     fn settle_turn_left_open(&mut self) -> Result<(), DurableRunnerError> {
         let Some(state) = self.state.as_ref() else {
@@ -2973,8 +2984,6 @@ impl CodexCommandExecutor {
         };
         let mut next = state.clone();
         let completed = next.active_provider_result_fingerprint.is_some();
-        let rejected =
-            next.active_terminal_tool_rejected && !next.active_terminal_tool_rejection_retryable;
         next.push_terminal_event(NormalizedProviderEvent {
             event_type: "harness.diagnostic".to_owned(),
             priority: EventPriority::P0,
@@ -2998,7 +3007,7 @@ impl CodexCommandExecutor {
         for result in settled {
             next.push_terminal_event(semantic_result_event(&self.event_identity()?, &result))?;
         }
-        let goal_status = next.goal.as_ref().map(|goal| goal.status.clone());
+        // The run ends here in either case, also with a goal that is still active: nothing goes on in this conversation.
         let events = if completed {
             with_terminal_outcome(
                 normalize_provider_notification(
@@ -3006,7 +3015,7 @@ impl CodexCommandExecutor {
                     "turn/completed",
                     &json!({"threadId": state.thread_id, "turn": {"id": turn_id, "status": "completed"}}),
                 )?,
-                terminal_events(&next, "turn.completed", goal_status.as_deref()),
+                terminal_events(&next, "turn.completed", None),
             )
         } else {
             let lost = NormalizedProviderEvent {
@@ -3019,18 +3028,12 @@ impl CodexCommandExecutor {
                     "providerTerminalObserved": true,
                     "error": {
                         "code": RESTART_LOST_TURN_CODE,
-                        "recoverable": true,
-                        "message": "The runner ended before it recorded the end of this turn, and the turn left no accepted result.",
+                        "recoverable": false,
+                        "message": "The runner ended before it recorded the end of this turn, and the turn left no accepted result. Its conversation is not opened again.",
                     },
                 }),
             };
-            // As after a restore: a completion report that was refused for good ends the run instead of continuing it.
-            let outcome = if rejected {
-                terminal_events(&next, "turn.failed", goal_status.as_deref())
-            } else {
-                Vec::new()
-            };
-            with_terminal_outcome(vec![lost], outcome)
+            with_terminal_outcome(vec![lost], terminal_events(&next, "turn.failed", None))
         };
         next.extend_terminal_events(events)?;
         next.active_provider_turn_id = None;
@@ -3050,6 +3053,7 @@ impl CodexCommandExecutor {
         next.clear_terminal_tool_rejection();
         next.last_agent_message = None;
         next.lifecycle = "prepared".to_owned();
+        next.fresh_session_required = true;
         // The end and the settled state are one write: a further restart finds no open turn and says nothing again.
         self.persist_state(&next)?;
         self.state = Some(next);
@@ -3243,12 +3247,12 @@ impl CodexCommandExecutor {
         file.read_to_end(&mut input).map_err(|error| {
             DurableRunnerError::invalid(format!("failed to read Codex provider state: {error}"))
         })?;
+        self.owned_state
+            .set(Some(crate::atomic_replace::state_digest(&input)));
         let mut state: CodexProviderState = serde_json::from_slice(&input).map_err(|error| {
             DurableRunnerError::invalid(format!("Codex provider state is malformed: {error}"))
         })?;
         state
-        self.owned_state
-            .set(Some(crate::atomic_replace::state_digest(&input)));
             .tool_bridge
             .attach_result_store(self.state_dir.join(RESULT_STORE_DIRECTORY));
         state.tool_bridge.attach_existing_run().map_err(|error| {
@@ -4106,7 +4110,7 @@ impl CodexCommandExecutor {
         if self
             .state
             .as_ref()
-            .is_some_and(|state| state.lifecycle == "reconciliation_required")
+            .is_some_and(CodexProviderState::needs_fresh_session)
         {
             return Err(DurableRunnerError::invalid(
                 "Codex provider session requires explicit reconciliation and a fresh session",
@@ -4372,7 +4376,7 @@ impl CodexCommandExecutor {
         if next_state.lifecycle == "closed" {
             blockers.push("session_closed");
         }
-        if next_state.lifecycle == "reconciliation_required" {
+        if next_state.needs_fresh_session() {
             blockers.push("reconciliation_required");
         }
         if next_state.active_provider_turn_id.is_some() {
@@ -5312,6 +5316,8 @@ impl CodexCommandExecutor {
             .as_mut()
             .expect("Codex state remains available after provider termination");
         if state.active_provider_turn_id.is_some() {
+            // Fork: a new run's Runner can be told to stop before it settles anything, see `settle_turn_left_open`.
+            state.fresh_session_required |= state.lifecycle == "reconciliation_required";
             state.settle_active_provider_turn_identity()?;
         }
         let settled = state
@@ -6287,7 +6293,7 @@ impl CodexCommandExecutor {
         if !state.queued_events.is_empty() {
             warm_attach_blockers.push("durable_queued_events");
         }
-        if state.lifecycle == "reconciliation_required" {
+        if state.needs_fresh_session() {
             warm_attach_blockers.push("reconciliation_required");
         }
         let warm_attach_ready = warm_attach_blockers.is_empty();
@@ -7233,7 +7239,7 @@ impl CommandExecutor for CodexCommandExecutor {
             if self
                 .state
                 .as_ref()
-                .is_some_and(|state| state.lifecycle == "reconciliation_required")
+                .is_some_and(CodexProviderState::needs_fresh_session)
                 && !matches!(
                     command.command_type.as_str(),
                     "session.snapshot"
@@ -7247,9 +7253,22 @@ impl CommandExecutor for CodexCommandExecutor {
                         | "turn.stop"
                 )
             {
-                return Err(DurableRunnerError::invalid(
+                let error = DurableRunnerError::invalid(
                     "Codex provider session requires explicit reconciliation and a fresh session",
-                ));
+                );
+                // Fork: the mark stays whatever is tried, so a new run says so by name and the controller gives it a new
+                // conversation. A tool call without a recorded result is a side effect: its class keeps that from happening.
+                return Err(if command.command_type != "run.attach" {
+                    error
+                } else if self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.tool_bridge.pending_calls().next().is_some())
+                {
+                    error.with_classification(PROVIDER_SIDE_EFFECT_PENDING)
+                } else {
+                    error.with_classification(PROVIDER_STATE_INCOMPATIBLE)
+                });
             }
             match command.command_type.as_str() {
                 "run.prepare" => self.prepare(&command.payload),
@@ -9956,6 +9975,7 @@ done
     fn rejects_inconsistent_provider_state() {
         let state = CodexProviderState {
             awaiting_run_attach: false,
+            fresh_session_required: false,
             startup_attempt: None,
             schema: PROVIDER_STATE_SCHEMA.to_owned(),
             lifecycle: "turn_active".to_owned(),
