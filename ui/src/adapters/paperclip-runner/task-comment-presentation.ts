@@ -35,9 +35,11 @@ export function usePaperclipRunnerTaskCommentPresentation(input: {
   // the text hides the saved copy while the controlled turn has no final.
   const lastFinal = useRef<{ runId: string; text: string; entries: TranscriptEntry[] } | null>(null);
   const previous = canRetainFinal && !input.terminalHydrated && lastFinal.current?.runId === runId ? lastFinal.current : null;
-  const replay = previous && entries && entries.length < previous.entries.length &&
+  // The first replay frame may have no map entry at all, before even row zero arrives.
+  const prefix = entries ?? [];
+  const replay = previous && prefix.length < previous.entries.length &&
     previous.text.length > (observedFinalText?.length ?? 0) &&
-    entries.every((entry, i) => entry === previous.entries[i] || JSON.stringify(entry) === JSON.stringify(previous.entries[i]))
+    prefix.every((entry, i) => entry === previous.entries[i] || JSON.stringify(entry) === JSON.stringify(previous.entries[i]))
     ? previous : null;
   const finalText = replay?.text ?? observedFinalText;
   const displayedEntries = replay?.entries ?? entries;

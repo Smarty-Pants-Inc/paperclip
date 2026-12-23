@@ -2517,8 +2517,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return [run.id, delivery];
   })), [runs, rawTranscriptByRun, nativeTranscriptByRun, activeRun, liveRuns, linkedRunMetaById, settlingRun]);
   const tailOwner = liveRun ?? settlingRun;
-  const tailHasTranscript = tailOwner != null && (rawTranscriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
-  const heldPaperclipRunnerRunId = tailOwner && (liveRun || tailHasTranscript) &&
+  // Ask about this run before testing for rows: a replay can temporarily clear the raw map.
+  const heldPaperclipRunnerRunId = tailOwner &&
     isNativePaperclipRunnerRun(liveRun ?? runs.find(run => run.id === tailOwner.id)) ? tailOwner.id : null;
   const tailOwnerStartedAtMs = tailOwner ? toMs(tailOwner.startedAt ?? tailOwner.createdAt) : null;
   const heldRunnerResult = heldPaperclipRunnerRunId ? linkedRunMetaById.get(heldPaperclipRunnerRunId)?.resultJson : null;
@@ -2527,7 +2527,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     interactions?.some((interaction) => interaction.sourceRunId === heldPaperclipRunnerRunId && interaction.status === "pending")
   ));
   const heldRunnerWaitSummary = acceptedSemanticResultSummary(heldRunnerResult);
-  const { finalText: heldPaperclipRunnerFinalText, requireMatchingFinalText, replayEntries } = usePaperclipRunnerTaskCommentPresentation({
+  const { finalText: heldPaperclipRunnerFinalText, requireMatchingFinalText: matchRunnerFinal, replayEntries } = usePaperclipRunnerTaskCommentPresentation({
     runId: heldPaperclipRunnerRunId,
     provider: tailOwner ? agentMap?.get(tailOwner.agentId)?.adapterConfig?.provider : undefined,
     entries: heldPaperclipRunnerRunId ? rawTranscriptByRun.get(heldPaperclipRunnerRunId) : undefined,
@@ -2539,6 +2539,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const transcriptByRun = useMemo(() => heldPaperclipRunnerRunId && replayEntries
     ? new Map(rawTranscriptByRun).set(heldPaperclipRunnerRunId, replayEntries)
     : rawTranscriptByRun, [rawTranscriptByRun, heldPaperclipRunnerRunId, replayEntries]);
+  const tailHasTranscript = tailOwner != null && (transcriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
+  const requireMatchingFinalText = matchRunnerFinal && Boolean(liveRun || tailHasTranscript);
   const compactReasoningByRun = useMemo(() => new Map(runs.flatMap(run => {
     const marks = linkedRunMetaById.get(run.id)?.workPreview;
     const read = !fullToolDisplay && (compactNativeRunIds.has(run.id) || deferredTranscriptRunIds.has(run.id));

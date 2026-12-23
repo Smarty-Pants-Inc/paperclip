@@ -2350,6 +2350,12 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(occurrences(body)).toBe(1);
     expect(occurrences(reply)).toBe(1);
 
+    // Fork: the settling run can lose its map entry before the saved final arrives.
+    nativeTranscriptState.transcriptByRun.delete(run.id);
+    renderThread({ ...props, comments: [comment] });
+    expect(occurrences(body)).toBe(1);
+    expect(occurrences(reply)).toBe(1);
+
     nativeTranscriptState.transcriptByRun.set(run.id, [progress]);
     renderThread({ ...props, comments: [comment] });
     expect(occurrences(body)).toBe(1);
