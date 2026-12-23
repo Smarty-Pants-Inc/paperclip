@@ -169,6 +169,12 @@ async function nextModel(db: Db, companyId: string, list: readonly ModelAfterRef
   }
 }
 
+/** What the log says of an error: its class and code. Its message can hold a provider's or a person's own words. */
+function errorLabels(error: unknown) {
+  const code = [(error as { details?: { code?: unknown } } | null)?.details?.code, (error as { code?: unknown } | null)?.code].find(value => typeof value === "string" && /^[\w.-]{1,80}$/.test(value));
+  return { errorClass: error instanceof Error ? error.constructor.name : typeof error, errorCode: code ?? null, ...(error instanceof HttpError ? { errorStatus: error.status } : {}) };
+}
+
 const STEP = "Change the text and start a fresh session, or give the work to another agent.";
 
 /** The model and level that these settings (an agent's, or a task's own) name. */
@@ -278,7 +284,8 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   }
   if (!family) return result;
   // Anthropic: this one needs another prompt, and another model does not help.
-  if (refusal.category === "reasoning_extraction") return held(`${refused} This refusal asks for other words, not another model.`);
+  // Nor does another turn on the same model: it is held also at a first flag.
+  if (refusal.category === "reasoning_extraction") return { ...result, stop: `${refused} This refusal asks for other words, not another model. ${STEP}` };
   if (firstFlag) return result;
 
   const writer = hasPiTaskModelChoice(issue.assigneeAdapterOverrides) ? await lastWriter(db, issue) : null;
@@ -299,7 +306,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   // An entry without effect must be seen by who keeps the list: in the log, and beside the reason the task stops for.
   const notUsed = (why: string, error?: unknown) => {
     logger.warn({ runId: run.id, issueId: issue.id, agentId: agent.id, from, to: entry.to, effort, why,
-      ...(error ? { refusal: error instanceof Error ? error.message : String(error) } : {}) }, "The listed model after a refusal is not used");
+      ...(error ? errorLabels(error) : {}) }, "The listed model after a refusal is not used");
     return held(`${refused} The company's list names ${modelName(next)} for this, but it was not used: ${why}.`);
   };
   // The connection in force: the one of an earlier choice in this conversation, else the agent's own.
