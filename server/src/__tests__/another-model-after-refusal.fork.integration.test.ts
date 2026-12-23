@@ -23,7 +23,7 @@ import { settingsChangeFixture, support, toldAbout, type Seeded } from "./helper
 const FLAGGED = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
 const DECLINED = "Provider declined this request.";
 const FIRST = "gateway/gpt-6.1-sol", SECOND = "gateway/claude-opus-5-5", THIRD = "gateway/gpt-6.3-astra";
-const LINE = "OpenAI refused this text twice. The work goes on with Claude Opus 5.5.";
+const LINE = "OpenAI refused this text twice. The work goes on with Claude Opus 5.5. The whole conversation goes along.";
 
 describe.skipIf(!support.supported)("after two refusals of the text the task goes on on another model (fork)", () => {
   const { seed, expectStarted, expectSameConversation, expectNewConversation } = settingsChangeFixture();

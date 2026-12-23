@@ -39,7 +39,7 @@ describeEmbeddedPostgres("another model after a refused turn, with the real Runn
     expect(inputs[2]).toContain("These calls had already finished: send_the_letter (completed), publish_the_branch (completed). Do not make them again.");
     expect(issue.assigneeAdapterOverrides).toEqual({ adapterConfig: { model: SONNET, piRpcThinkingLevel: "high" } });
     expect(issue.status).not.toBe("blocked");
-    expect(lines).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5."]);
+    expect(lines).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5. The whole conversation goes along."]);
   }, 180_000);
 
   realProcessIt("the Runner passes on the category of a refusal and the model that answered as the driver gave them, beside the failure", async () => {

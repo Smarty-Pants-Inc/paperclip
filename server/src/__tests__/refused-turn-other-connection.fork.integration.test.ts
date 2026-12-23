@@ -55,7 +55,7 @@ describe.skipIf(!support.supported)("a refused turn goes on over another connect
     expect(t.turns.at(-1)).toMatchObject({ how: "recovered", value: claude.key });
     expect(await conversation(t)).toHaveLength(1);
     expect((await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(row => row.body))
-      .toContain('OpenAI refused this text twice. The work goes on with Claude Opus 5.5 over the connection "The anthropic one".');
+      .toContain('OpenAI refused this text twice. The work goes on with Claude Opus 5.5 over the connection "The anthropic one". The whole conversation goes along.');
     // The run after it: no other account in its eyes.
     const next = await t.run();
     expect(next.row.status, String(next.row.error)).toBe("succeeded");

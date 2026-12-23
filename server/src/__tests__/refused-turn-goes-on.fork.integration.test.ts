@@ -83,7 +83,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const told = t.turns.at(-1)!.message;
       expect(told).toContain("send_the_letter (completed), publish_the_branch (completed)");
       expect(told.split("send_the_letter")).toHaveLength(2);
-      expect(await lines(t)).toEqual(["OpenAI refused this text twice. The work goes on with Claude Opus 5.5."]);
+      expect(await lines(t)).toEqual(["OpenAI refused this text twice. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
       expect((await task(t)).status).not.toBe("blocked");
     }, 120_000);
 
@@ -105,7 +105,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.run();
       expect(models(t)).toEqual([SOL, SOL, OPUS]);
       await expectOneConversation(t);
-      expect(await lines(t)).toEqual(["OpenAI refused this text. The work goes on with Claude Opus 5.5."]);
+      expect(await lines(t)).toEqual(["OpenAI refused this text. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
     }, 120_000);
 
     it.each([["nothing is listed for it", [{ from: OPUS, to: SONNET }]], ["the listed model may not be used", [{ from: SOL, to: "elsewhere/claude-opus-5-5" }]]] as const)(
@@ -124,9 +124,9 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
   });
 
   describe("Claude's refusal: at the first one on the next model", () => {
-    it.each([[OPUS, SONNET, "Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5.", false],
-      [OPUS, SONNET, "Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5.", true],
-      [FABLE, OPUS, /^.*[Ff]able.* refused this turn\. The work goes on with Claude Opus 5\.5\.$/, true]] as const)("%s goes to %s (%s; after work: %s)", async (from, to, line, worked) => {
+    it.each([[OPUS, SONNET, "Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5. The whole conversation goes along.", false],
+      [OPUS, SONNET, "Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5. The whole conversation goes along.", true],
+      [FABLE, OPUS, /^.*[Ff]able.* refused this turn\. The work goes on with Claude Opus 5\.5\. The whole conversation goes along\.$/, true]] as const)("%s goes to %s (%s; after work: %s)", async (from, to, line, worked) => {
       const t = await begin(from, [from]);
       if (worked) { t.gate.calls = CALLS; t.gate.speaksFirst = "Both are out."; }
       await t.run();
@@ -249,7 +249,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.run();
       expect(models(t)).toEqual([FABLE, FABLE, SONNET]);
       await expectOneConversation(t);
-      expect(await lines(t)).toEqual([`${NEWER} refused this turn. The work goes on with Claude Sonnet 5.5.`]);
+      expect(await lines(t)).toEqual([`${NEWER} refused this turn. The work goes on with Claude Sonnet 5.5. The whole conversation goes along.`]);
     }, 120_000);
 
     /** A name that no run of the company asked for before: the cases share one company. */
@@ -296,7 +296,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       const t = await answered(ONE, { first: OPUS, by: { [OPUS]: "claude-opus-5-5-20260901" } });
       await t.run();
       expect(models(t)).toEqual([OPUS, OPUS, SONNET]);
-      expect(await lines(t)).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5."]);
+      expect(await lines(t)).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5. The whole conversation goes along."]);
     }, 120_000);
 
     it("two names that two models answer: both have refused, one hold", async () => {
@@ -315,7 +315,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
     await expectOneConversation(t);
     expect(t.gate.made).toEqual(worked ? CALLS : []);
     if (worked) expect(t.turns.at(-1)!.message).toContain("send_the_letter (completed), publish_the_branch (completed)");
-    expect((await lines(t))[0]).toMatch(/^Claude Opus 5\.5 refused this turn\. The work goes on with GPT-6\.1.Sol\.$/i);
+    expect((await lines(t))[0]).toMatch(/^Claude Opus 5\.5 refused this turn\. The work goes on with GPT-6\.1.Sol\. The whole conversation goes along\.$/i);
   }, 120_000);
 
   it("a Claude model refuses, and the OpenAI model after it flags the text at once: one hold that names both", async () => {
@@ -651,7 +651,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await t.message("Please count the mangoes.");
       await drain(t);
       expect(models(t)).toEqual([SOL, SOL, SOL, OPUS]);
-      expect(await lines(t)).toEqual(["OpenAI refused this text twice. The work goes on with Claude Opus 5.5."]);
+      expect(await lines(t)).toEqual(["OpenAI refused this text twice. The work goes on with Claude Opus 5.5. The whole conversation goes along."]);
       await expectOneConversation(t);
     }, 120_000);
 
@@ -683,8 +683,8 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       return recovered;
     };
 
-    it.each([["the change of model was written before it", OPUS, undefined, [OPUS, OPUS], [SONNET], "Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5."],
-      ["it comes between OpenAI's first flag and the second", SOL, "I looked at the files.", [SOL, SOL], [SOL, OPUS], "OpenAI refused this text twice. The work goes on with Claude Opus 5.5."]] as const)(
+    it.each([["the change of model was written before it", OPUS, undefined, [OPUS, OPUS], [SONNET], "Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5. The whole conversation goes along."],
+      ["it comes between OpenAI's first flag and the second", SOL, "I looked at the files.", [SOL, SOL], [SOL, OPUS], "OpenAI refused this text twice. The work goes on with Claude Opus 5.5. The whole conversation goes along."]] as const)(
       "the continuation fails at its start and the server's own recovery makes the next run, %s: one change of model, and no refused model is asked again", async (_name, first, speaksFirst, before, after, line) => {
         const t = await begin(first, [first]);
         t.gate.speaksFirst = speaksFirst;

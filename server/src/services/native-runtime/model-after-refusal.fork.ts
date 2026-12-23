@@ -59,7 +59,7 @@ export type ModelAfterRefusal = {
   /** The agent's own model, level and connection at that moment: a later change of them ends the choice. */
   agentChoice: string;
   connection: ServerConnection | null;
-  /** One line for the person who reads the task. */
+  /** One line for the person who reads the task: the model changed, and the conversation went to the next one's provider with it. */
   notice: string;
 };
 
@@ -339,7 +339,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   if (full) return notUsed(full);
   const who = family === "openai" ? `OpenAI refused this text${times}.` : `${modelName(refusing)} refused this turn.`;
   return { ...result, next: { from, to: entry.to, effort, overridesDigest: stableHash(issue.assigneeAdapterOverrides ?? null), agentChoice: agentChoiceOf(agent),
-    connection, notice: `${who} The work goes on with ${modelName(next)}${over}.` } };
+    connection, notice: `${who} The work goes on with ${modelName(next)}${over}. The whole conversation goes along.` } };
 }
 
 const history = (issue: Pick<Issue, "id" | "companyId">, runId: string) => ({ companyId: issue.companyId, actorType: "system" as const, actorId: ACTOR,
