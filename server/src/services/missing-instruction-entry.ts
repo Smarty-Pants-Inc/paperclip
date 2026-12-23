@@ -3,10 +3,9 @@ import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { agentInstructionRevisionService } from "./agent-instruction-revisions.js";
 import { agentInstructionsBundleMode, agentInstructionsService, type AgentLike } from "./agent-instructions.js";
-import { ConfigurationIncompleteFailure, INSTRUCTION_ENTRY_MISSING_REASON } from "./configuration-incomplete.js";
+import { ConfigurationIncompleteFailure, INSTRUCTION_ENTRY_MISSING_NEXT_ACTION, INSTRUCTION_ENTRY_MISSING_REASON } from "./configuration-incomplete.js";
 
-export const INSTRUCTION_ENTRY_STILL_MISSING =
-  "The agent's instruction file is still missing. Restore it on the agent's Instructions page, then press Retry.";
+export const INSTRUCTION_ENTRY_STILL_MISSING = `The agent's instruction file is still missing. ${INSTRUCTION_ENTRY_MISSING_NEXT_ACTION}`;
 
 /** Another run finds the same gap until somebody repairs the agent's instructions, so this is never retried. */
 export function instructionEntryMissingFailure(agent: Pick<AgentLike, "id" | "companyId">) {

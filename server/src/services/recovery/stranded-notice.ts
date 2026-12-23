@@ -2,7 +2,7 @@ import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nat
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
-import { INSTRUCTION_ENTRY_MISSING_REASON } from "../configuration-incomplete.js";
+import { INSTRUCTION_ENTRY_MISSING_NEXT_ACTION, INSTRUCTION_ENTRY_MISSING_REASON } from "../configuration-incomplete.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import {
@@ -283,7 +283,7 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
     return {
       title: "Instruction file missing",
       body: "The agent did not start because its instruction file is missing.",
-      nextAction: "Open the agent's Instructions page and restore the file that it names, then press Retry.",
+      nextAction: INSTRUCTION_ENTRY_MISSING_NEXT_ACTION,
       tone: "danger",
     };
   }

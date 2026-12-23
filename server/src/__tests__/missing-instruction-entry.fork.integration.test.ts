@@ -16,6 +16,7 @@ const target = path.join(repoRoot, "packages/paperclip-runner/runner/target");
 const binary = (name: string) => ["release", "debug"].map(build => path.join(target, build, name)).find(file => existsSync(file));
 const runnerd = process.env.PAPERCLIP_RUNNER_BINARY ?? binary("paperclip-runnerd"), fakeCodex = binary("fake-codex-app-server");
 type Json = Record<string, any>;
+const whereToRestore = "The agent's Instructions page names the file. Restore it there or, if the agent's instructions are in a folder outside Paperclip, in that folder. Then press Retry.";
 
 /** The provider's command: the fixture with a state file for each working directory. */
 const provider = (dir: string) => `#!${process.execPath}
@@ -130,7 +131,7 @@ describe.skipIf(!runnerd || !fakeCodex)("an agent whose instruction file is miss
     expect(again.map(run => run.contextSnapshot?.wakeReason)).toEqual([]);
     expect(failed).toMatchObject({ status: "failed", errorCode: "configuration_incomplete", error: "Configured instruction entry is missing" });
     expect(await card()).toMatchObject({ cause: "configuration_incomplete", ownerType: "board",
-      nextAction: "Open the agent's Instructions page and restore the file that it names, then press Retry." });
+      nextAction: whereToRestore });
     expect(((await api("GET", `/issues/${task.id}/comments`)) as Json[]).map(comment => comment.body))
       .toEqual(["The agent did not start because its instruction file is missing."]);
     expect(await api("GET", `/agents/${agent.id}/instructions-bundle`)).toMatchObject({ entryFile: "GUIDE.md" });
@@ -146,7 +147,7 @@ describe.skipIf(!runnerd || !fakeCodex)("an agent whose instruction file is miss
       await change();
       for (const press of [pressRetry, restoreCard]) {
         expect(await press()).toMatchObject({ status: 409, body: { details: { code: "instruction_entry_missing" },
-          error: "The agent's instruction file is still missing. Restore it on the agent's Instructions page, then press Retry." } });
+          error: `The agent's instruction file is still missing. ${whereToRestore}` } });
       }
       expect(await runsOf(agent.id)).toHaveLength(1);
     }
