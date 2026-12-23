@@ -82,7 +82,7 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       }
       // Selection binds the comparison to the saved assignment, not the next run's grants.
       const authority = { toolRefreshOnResume: options.refresh ?? refresh,
-        piLegacyMcpDigest: (options.from ?? prior).prompt.revision === "paperclip-execution.v8" ? prior.mcp.digest : undefined };
+        piLegacyMcpDigest: (options.from ?? prior).mcp.assignmentSetId.startsWith("sha256:") ? prior.mcp.digest : undefined };
       const previousRun = { id: savedId, companyId, agentId, nativeSessionId: sessionId, runnerProfileJson: {
         nativeExecutionInput: old, nativeToolContractFingerprint: options.tool ?? remoteV20,
         sessionCheckpoint: { backendKind: "runner", driverKind: old.session.driverKind, sessionId: options.thread ?? "kept", providerSessionId: options.thread ?? "kept",
@@ -93,7 +93,7 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       return { checkpoint: rebindNativeSessionCheckpoint({ previousRun, currentExecution: next, executionTargetKind: "remote", ...authority }),
         warm: matchesRemoteWarmExecution(old, next, { ...authority, recordedPreviousToolContractFingerprint: options.tool ?? remoteV20, codeModeEnabled: false }) };
     }
-    return { compare, current, savedId, runId, sessionId };
+    return { compare, current, execution, savedId, runId, sessionId };
   }
 
   it("reads the new writer's live checkpoint without changing the original live digest", async () => {
@@ -114,6 +114,32 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     const result = compare();
     expect.soft(result.checkpoint?.sessionId).toBe("kept");
     expect(result.warm).toBe(true);
+  });
+
+  it("keeps the thread of a checkpoint that has the present prompt and still the assigned tools", async () => {
+    const { compare, current } = await prepare();
+    const parts = { ...prior, prompt: current.prompt };
+    const saved = { ...parts, aggregateDigest: canonicalNativeRuntimeContextDigest(parts) } as NativeRuntimeContextSnapshot;
+    expect(saved.prompt.revision).toBe("paperclip-execution.v9");
+    const result = compare({ from: saved });
+    expect.soft(result.checkpoint?.sessionId).toBe("kept");
+    expect(result.warm).toBe(true);
+    const later = { ...parts, prompt: { ...current.prompt, revision: "paperclip-execution.v10" } };
+    expect(compare({ from: { ...later, aggregateDigest: canonicalNativeRuntimeContextDigest(later) } as NativeRuntimeContextSnapshot }).checkpoint).toBeNull();
+  });
+
+  it.each([["model", "high"], ["model and level", "xhigh"]] as const)(
+    "keeps that thread and its provider pack when the agent's %s changed since its last run", async (_change, level) => {
+    const { compare, current, execution, savedId, runId } = await prepare();
+    const parts = { ...prior, prompt: current.prompt };
+    const saved = { ...parts, aggregateDigest: canonicalNativeRuntimeContextDigest(parts) } as NativeRuntimeContextSnapshot;
+    // compare() also asks the pack's predecessor match, with and without the saved assignment.
+    expect(compare({ from: saved, selection: { model: "paperclip/second-model", level } }).checkpoint?.sessionId).toBe("kept");
+    const old = execution(savedId, saved, true), next = execution(runId, current, true);
+    next.provider = { kind: "pi_rpc", model: "paperclip/second-model" };
+    const pack = (digest: string) => piPackPredecessorMatches(old, next, savedId, true, undefined, false, false, { piLegacyMcpDigest: digest });
+    expect(pack(prior.mcp.digest)).toBe(true);
+    expect(pack("a".repeat(64))).toBe(false);
   });
 
   realProcessIt.each(["declarations", "level", "model", "model and level"])(

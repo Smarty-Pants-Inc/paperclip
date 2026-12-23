@@ -94,8 +94,8 @@ import {
 
 import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
-import { carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
-import { carriedStartRuleWait, settleRefusedOwnerWaiter, START_RULE_WAKE_KEY } from "./native-owner-waiter-start.fork.js";
+import { carriedOwnerWait, carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
+import { answersCommentOnBlockedTask } from "./native-blocked-comment-wait.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -138,9 +138,7 @@ function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordi
 function refusedWaiterMayEnd(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect, now: Date) {
   return run.runtimeMode === "native" && run.status === "running" && !isNativeRunnerOwnershipHeld(run)
     && run.processPid === null && run.processGroupId === null && !coordinator.resultId
-    && coordinator.phase === "retryable_failure"
-    // Fork: a start-rule claim that came back before any provider work still waits on the clock of its first wait.
-    && (coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT || carriedStartRuleWait(run, coordinator))
+    && coordinator.phase === "retryable_failure" && coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT
     && !(coordinator.nextAttemptAt && coordinator.nextAttemptAt > now)
     && !(coordinator.leaseOwner && coordinator.leaseExpiresAt && coordinator.leaseExpiresAt > now);
 }
@@ -240,8 +238,11 @@ export async function claimNativeSessionResumptions(input: {
         }
         return false;
       }
-      // What a refused waiter's end owes, at the bound or at once.
-      const settleEndedWaiter = async (ended: typeof heartbeatRuns.$inferSelect) => {
+      // A waiter refused past the bound of the wait it names ends there, the session kept and the lock released.
+      const endRefusedWaiterAtBound = async () => {
+        if (!refusedWaiterMayEnd(run, coordinator, now)) return false;
+        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now });
+        if (!ended) return false;
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, run.companyId);
         await notifyLiveRunRecovery(tx, { companyId: run.companyId, runId: run.id, agentId: run.agentId });
         await notifyQueuedRunDispatch(tx, { companyId: run.companyId });
@@ -253,27 +254,15 @@ export async function claimNativeSessionResumptions(input: {
         await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId: coordinator.issueId });
         endedRunningRun = true;
         terminalRunToEmit = isNewTerminalRunFailure(run, ended) ? ended : null;
-      };
-      // A waiter refused past the bound of the wait it names ends there, the session kept and the lock released.
-      const endRefusedWaiterAtBound = async () => {
-        if (!refusedWaiterMayEnd(run, coordinator, now)) return false;
-        const ended = await endRefusedOwnerWaitAtBound(tx, { run, coordinator, now, refusedBy });
-        if (!ended) return false;
-        await settleEndedWaiter(ended);
         return true;
       };
-      // A blocked task's stall notification needs the original admission check again.
-      const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator));
-      // Fork: a run that only waited on a warm owner, or whose start-rule claim came back before any provider work, is
-      // judged by its own wake's start rule until the first named wait's bound; past the bound it ends as before
-      // (endRefusedOwnerWaitAtBound), its messages back in line.
-      const waitSince = Date.parse(String(record(record(coordinator.failureDetail).waitingForOwner).since ?? ""));
-      const onlyWaited = isRefusedWarmOwnerWaiter(run, coordinator) || carriedStartRuleWait(run, coordinator);
-      const ownerWaiter = onlyWaited && !(Number.isFinite(waitSince) && now.getTime() - waitSince >= WARM_OWNER_HANDOVER_TIMEOUT_MS);
-      if (!recheckStall && !ownerWaiter && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
+      // A blocked task's stall notification, and a comment on one, need the original admission check again.
+      const recheckStall = issue.status === "blocked" && (isRefusedWarmOwnerWaiter(run, coordinator) || carriedStallWait(run, coordinator)
+        || (answersCommentOnBlockedTask(run) && carriedOwnerWait(coordinator)));
+      if (!recheckStall && !(NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES as readonly string[]).includes(issue.status)) {
         refusedBy = "task_status";
         if (await endRefusedWaiterAtBound()) return false;
-        waiterRefused = onlyWaited;
+        waiterRefused = isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
       }
       const row = { run, coordinator };
@@ -301,7 +290,7 @@ export async function claimNativeSessionResumptions(input: {
       )
         return false;
 
-      const admission = await admitNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator }, recheckStall, ownerWaiter ? now : null);
+      const admission = await admitNativeSessionResumptionAgent(tx as unknown as Db, { issue, run, coordinator }, recheckStall);
       if (!("agent" in admission)) {
         if (admission.obsoleteSince !== undefined) {
           const bound = admission.obsoleteSince + WARM_OWNER_HANDOVER_TIMEOUT_MS;
@@ -313,18 +302,13 @@ export async function claimNativeSessionResumptions(input: {
           recheckAt = Math.min(recheckAt, bound);
         }
         refusedBy = admission.refused;
-        // Fork: the start rule says no: the waiter ends now, with that reason. A wake already handed back once is not
-        // passed round again: it keeps its place, as before, until the rule admits it or the wait's bound.
-        if (admission.start && !admission.start.again) {
-          await settleEndedWaiter(await settleRefusedOwnerWaiter(tx as unknown as Db, run, issue.id, admission.start, now));
-          return false;
-        }
         // A recorded Stop settles the run its own way. A blocked task's waiter re-checked as a stall notification is
         // refused for its task status only when it is not one (readStallWaiter found none); a real stall notification
         // keeps its own revalidation and its own end when obsolete.
-        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status")
+        // Fork: a comment's run on a blocked task has no end of its own there: a paused agent, or a hold, ends its wait as well.
+        if (admission.refused !== "stopped" && (!recheckStall || admission.refused === "task_status" || answersCommentOnBlockedTask(run))
           && await endRefusedWaiterAtBound()) return false;
-        waiterRefused = recheckStall || onlyWaited;
+        waiterRefused = recheckStall || isRefusedWarmOwnerWaiter(run, coordinator);
         return false;
       }
       const { agent } = admission;
@@ -558,10 +542,8 @@ export async function claimNativeSessionResumptions(input: {
         controllerProcessStartedAt: stamp.processStartedAt ? new Date(stamp.processStartedAt) : null,
         ...(controllerGeneration === undefined ? {} : { controllerGeneration }),
         // Only a successful revalidation can issue this notification-only receipt.
-        // Fork: a start-rule claim is an ordinary turn of its own wake, so it carries its own mark, not the notice's.
-        recoveryHistory: appendBoundedRecoveryHistory(admission.admittedBy === "stall"
-          ? { ...resumeClaim, blockerStallWakeId: run.wakeupRequestId }
-          : admission.admittedBy === "start_rule" ? { ...resumeClaim, [START_RULE_WAKE_KEY]: run.wakeupRequestId } : resumeClaim),
+        recoveryHistory: appendBoundedRecoveryHistory(recheckStall
+          ? { ...resumeClaim, blockerStallWakeId: run.wakeupRequestId } : resumeClaim),
         failureCode: null,
         failureDetail: retainedRunnerIngressSignIn
           ? { runnerIngressSignIn: retainedRunnerIngressSignIn } : null,

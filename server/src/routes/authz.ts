@@ -4,7 +4,8 @@ import { forbidden, HttpError, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ownerPrimaryAccess, responsibleUserAuthzShadowMode } from "../services/authorization.js";
 import { assertNotSupportSession, isSkillTestTaskHiddenFrom } from "../services/cloud-support-session.js";
-import { dashboardConversationReadable, type DashboardConversationFields } from "../services/responsibility-privacy.js";
+import { PRIVATE_THREAD_RESPONSE_HEADER } from "../services/native-runtime/runner-api-sensitive-response.js";
+import { dashboardConversationReadable, ownerRuleCoversTask, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
 function throwOrShadowResponsibleUserCompanyAccessDeny(
@@ -357,6 +358,11 @@ export function personalCompanyReadScope(req: Request): readonly string[] | "loc
   });
 }
 
+/** Fork: the answer that follows holds a person's private link thread. An agent's client reads the mark and keeps no file of it. */
+export function markPrivateThreadAnswer(req: Request, res: Response, task: { originKind?: string | null } | null | undefined) {
+  if (req.actor.type === "agent" && !ownerRuleCoversTask(task) && !res.headersSent) res.setHeader(PRIVATE_THREAD_RESPONSE_HEADER, "true");
+}
+
 /**
  * Preferred way to fetch a company-scoped resource by id inside a route
  * handler. Wraps the two-step pattern described on `hasCompanyAccess` so
@@ -386,11 +392,12 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
   // Say why, rather than that the task is missing. Lists leave it out by the same rule.
   if (resolved && hasCompanyAccess(req, resolved.companyId) && isSkillTestTaskHiddenFrom(req.actor, resolved)) assertNotSupportSession(req.actor);
   if (!resolved || !hasCompanyAccess(req, resolved.companyId) || (!dashboardConversationReadable(req.actor, resolved)
-      && !(req.app?.locals.paperclipDb && await ownerPrimaryAccess(req.app.locals.paperclipDb, req.actor, resolved.companyId)))) {
+      && !(ownerRuleCoversTask(resolved) && req.app?.locals.paperclipDb && await ownerPrimaryAccess(req.app.locals.paperclipDb, req.actor, resolved.companyId)))) {
     res.status(404).json(notFoundBody);
     return null;
   }
   assertCompanyAccess(req, resolved.companyId);
+  markPrivateThreadAnswer(req, res, resolved);
   return resolved;
 }
 

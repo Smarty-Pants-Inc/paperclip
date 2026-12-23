@@ -41,6 +41,8 @@ const CODES_THAT_KEEP_THEIR_MEANING: ReadonlySet<string> = new Set([
   "runner_ingress_access_rejected",
   "runner_remote_provider_artifact_incompatible",
   "planning_mode_unsupported",
+  // Fork: a refused mode or turn setting keeps its own final answer.
+  "native_turn_start_refused",
 ]);
 
 const NAMED_DISK_FULL_FAILURE = /(?:^|: )sandbox_disk_full: /;
