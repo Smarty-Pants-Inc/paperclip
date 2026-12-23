@@ -49,7 +49,6 @@ import {
   isAcknowledgedLegacyUserStop,
   readRunCancellation,
   requestedRunCancellation,
-  recordedUserStop,
   userStopBoundaryAt,
 } from "../run-cancellation.js";
 import { settleSlackConversation } from "../slack-conversation-lifecycle.js";
@@ -71,6 +70,7 @@ import {
   isUserCommentContinuationReason,
 } from "../explicit-native-continuation.js";
 import { undeliveredLegacyUserCommentIds } from "../queued-comment-delivery.js";
+import { messageMayFollowSettledHold } from "../saved-receipt-authority.js";
 import { isCancelledNativeStartup, isInterruptedNativePreparation } from "../cancelled-native-startup.js";
 import { settleInterruptedNativeBootstrap, recordInterruptedPreparationContinuation } from "../legacy-execution-recovery.js";
 import {
@@ -1385,8 +1385,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         });
         // Fork: the hold of a run that fell can be settled before this message is looked at. Nothing is left to recover from then,
         // and nothing would look at the message again: ordinary admission decides, on an open task this agent still has. A Stop still needs a
-        // message written after it.
-        const settledBefore = !admitted && !waitNamed && run.status !== "cancelled" && !recordedUserStop(run)
+        // message written after it, and a hold that ended in any other way than restored keeps the message.
+        const settledBefore = !admitted && !waitNamed && commentId && await messageMayFollowSettledHold(db, run, issueId, commentId)
           && !(await getExecutionBlocker(db, run.companyId, issueId))
           && (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
             eq(issues.assigneeAgentId, run.agentId), notInArray(issues.status, ["done", "cancelled"])))).length > 0;

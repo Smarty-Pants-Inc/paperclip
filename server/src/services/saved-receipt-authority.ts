@@ -1,6 +1,6 @@
-import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
@@ -131,6 +131,35 @@ export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
   }
   return true;
+}
+
+/** Fork: when a person pressed Stop on this run, however the run then ended. A Stop during the end of a run can leave only this mark, without a
+ * cancellation (see recordedUserStop). A mark without a readable time stops every message: null means no Stop, NaN means an unknown time. */
+export function personStopPressedAt(run: Pick<typeof heartbeatRuns.$inferSelect, "resultJson">): number | null {
+  return personStopOutcome(run.resultJson) ? Date.parse(String(parseObject(run.resultJson?.personStop).requestedAt ?? "")) : null;
+}
+
+/** Fork: no hold of this run was ended with "blocked", nor any hold of the task since the message. The server's own evidence of a blocked
+ * recovery can be absent then: a person decided it. Takes SQL for the company, the task, the run (as text) and the message's time. */
+export function noBlockedDecisionSql(input: { companyId: SQLWrapper | string; issueId: SQLWrapper | string; runId: SQLWrapper | string; messageAt: SQLWrapper }) {
+  return sql`not exists (select 1 from issue_recovery_actions decided where decided.company_id = ${input.companyId} and decided.source_issue_id = ${input.issueId}
+    and decided.status = 'resolved' and decided.outcome = 'blocked'
+    and (coalesce(decided.evidence->>'runId', decided.evidence->>'sourceRunId') = ${input.runId} or decided.resolved_at >= ${input.messageAt}))`;
+}
+
+/** Fork: this run's hold ended with its work restored, so a message that waited behind the run may start by itself: it came after a Stop, if
+ * a person pressed one, and nobody has decided "blocked". */
+export async function messageMayFollowSettledHold(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "resultJson">,
+  issueId: string, commentId: string): Promise<boolean> {
+  if (run.status === "cancelled" || recordedUserStop(run)) return false;
+  const [found] = await db.select({ at: issueComments.createdAt }).from(issueRecoveryActions).innerJoin(issueComments, and(
+    eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), sql`${issueComments.id}::text = ${commentId}`))
+    .where(and(eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') = ${run.id}`,
+      eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
+      noBlockedDecisionSql({ companyId: run.companyId, issueId, runId: run.id, messageAt: issueComments.createdAt }))).limit(1);
+  const pressedAt = personStopPressedAt(run);
+  return Boolean(found && (pressedAt === null || found.at.getTime() > pressedAt));
 }
 
 // Fork: an owner reply can supersede a hand-back, not a later Stop or completion.

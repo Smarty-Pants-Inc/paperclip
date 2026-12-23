@@ -28,38 +28,49 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
   beforeEach(() => { vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", shared); closeProcessRunAdmission(); });
   afterEach(() => { resetProcessRunAdmissionForTests(); vi.unstubAllEnvs(); });
 
-  type Shape = { hold: "restored" | "blocked" | "board"; wait?: "nameless" | "none"; stopped?: boolean; newer?: boolean; task?: "done" | "moved" };
-  async function saved({ hold, wait = "none", stopped, newer, task }: Shape) {
-    const issueId = randomUUID(), runId = randomUUID(), wakeId = randomUUID(), at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+  type Shape = { hold: "restored" | "blocked" | "board" | "person_blocked" | "restored_then_person_blocked"; wait?: "nameless" | "none"; stopped?: boolean;
+    /** Minutes ago that a person pressed Stop while the run was ending. The run then failed, and no cancellation is on record. */
+    pressed?: number; later?: boolean; newer?: boolean; task?: "done" | "moved" };
+  async function saved({ hold, wait = "none", stopped, pressed, later, newer, task }: Shape) {
+    const issueId = randomUUID(), runId = randomUUID(), at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: task === "done" ? "done" : "in_progress", assigneeAgentId: task === "moved" ? otherAgentId : agentId, responsibleUserId: person });
     const run = { companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", invocationSource: "automation", triggerDetail: "system",
       responsibleUserId: person, contextSnapshot: { issueId } };
     await db.insert(heartbeatRuns).values({ ...run, id: runId, status: stopped ? "cancelled" : "failed", createdAt: at(30), startedAt: at(30), finishedAt: at(20),
       errorCode: stopped ? "cancelled" : "native_continuation_requires_reconciliation", nativePhase: "terminal_failure", nativeSessionId: randomUUID(),
       runnerInstanceId: randomUUID(), ...(stopped ? { resultJson: { cancelledByActorType: "user", cancelledByUserId: person, cancellation: {
-        source: "operator", expected: true, initiator: { type: "user", id: person }, reason: "Stopped", recordedAt: at(21).toISOString() } } } : {}) });
+        source: "operator", expected: true, initiator: { type: "user", id: person }, reason: "Stopped", recordedAt: at(21).toISOString() } } } : {}),
+      ...(pressed ? { resultJson: { personStop: { requestedAt: at(pressed).toISOString(), userId: person } } } : {}) });
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure", attempt: 1, failureCode: "native_continuation_requires_reconciliation" });
     if (newer) await db.insert(heartbeatRuns).values({ ...run, status: "succeeded", createdAt: at(15), startedAt: at(15), finishedAt: at(12), nativePhase: "committed" });
-    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation",
-      fingerprint: `native-continuation:${runId}`, returnOwnerAgentId: agentId, nextAction: "Check the run.", createdAt: at(20),
-      ...(hold === "board" ? { ownerType: "board", status: "active" } : { ownerType: "system", status: "resolved", outcome: hold, resolvedAt: at(15) }),
+    const action = { companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation",
+      fingerprint: `native-continuation:${runId}`, returnOwnerAgentId: agentId, nextAction: "Check the run.", createdAt: at(20) };
+    // A person can end a hold with "blocked". Only the outcome says so: the server's own evidence of a blocked recovery is absent.
+    if (hold.endsWith("person_blocked")) await db.insert(issueRecoveryActions).values({ ...action, ownerType: "board", status: "resolved", outcome: "blocked", resolvedAt: at(13), evidence: { runId } } as never);
+    if (hold !== "person_blocked") await db.insert(issueRecoveryActions).values({ ...action,
+      ...(hold === "board" ? { ownerType: "board", status: "active" } : { ownerType: "system", status: "resolved", outcome: hold === "blocked" ? hold : "restored", resolvedAt: at(15) }),
       evidence: { runId, ...(hold === "blocked" ? { automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked",
         actionOutcome: "unknown", recordedAt: at(15).toISOString() } } : {}) } } as never);
-    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body: "Look at April too.", createdAt: at(25), updatedAt: at(25) }).returning();
-    await db.insert(agentWakeupRequests).values({ id: wakeId, companyId, agentId, source: "automation", triggerDetail: "system", status: "deferred_issue_execution",
-      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person, requestedAt: at(25), createdAt: at(25), updatedAt: at(10),
-      payload: { issueId, mutation: "comment", commentId: comment!.id, ...(wait === "nameless" ? { executionWait: { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." } } : {}),
-        _paperclipWakeContext: { issueId, taskId: issueId, wakeReason: "issue_commented", wakeCommentIds: [comment!.id], wakeCommentId: comment!.id } } } as never);
+    const write = async (body: string, minutes: number) => {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: person, body, createdAt: at(minutes), updatedAt: at(minutes) }).returning();
+      const id = randomUUID();
+      await db.insert(agentWakeupRequests).values({ id, companyId, agentId, source: "automation", triggerDetail: "system", status: "deferred_issue_execution",
+        reason: "issue_commented", requestedByActorType: "user", requestedByActorId: person, requestedAt: at(minutes), createdAt: at(minutes), updatedAt: at(10),
+        payload: { issueId, mutation: "comment", commentId: comment!.id, ...(wait === "nameless" ? { executionWait: { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." } } : {}),
+          _paperclipWakeContext: { issueId, taskId: issueId, wakeReason: "issue_commented", wakeCommentIds: [comment!.id], wakeCommentId: comment!.id } } } as never);
+      return { id, commentId: comment!.id };
+    };
+    const first = await write("Look at April too.", 25), second = later ? await write("And at May.", 21) : null;
     const heartbeat = heartbeatService(db);
     const starts = async () => (await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ? 'wakeReason'`)));
-    return { commentId: comment!.id, starts,
+    return { commentId: first.commentId, laterId: second?.commentId, starts,
       /** What the end of the run, its sandbox given back and the end of its recovery do. */
       look: async () => {
         const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         await heartbeat.resumeRemoteStopComments(ended!);
       },
-      pass: () => heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: wakeId }) };
+      pass: async () => { for (const wake of [first, second]) if (wake) await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: wake.id }); } };
   }
 
   it("starts once when it is looked at after the recovery has ended", async () => {
@@ -84,7 +95,10 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
   it.each([
     ["a recovery that ended with a question to a person", { hold: "blocked" }],
     ["a hold that a person has to answer", { hold: "board" }],
+    ["a hold that a person ended with \"blocked\"", { hold: "person_blocked" }],
+    ["a hold that a person ended with \"blocked\" after another one was settled", { hold: "restored_then_person_blocked" }],
     ["a person's Stop that came after it", { hold: "restored", stopped: true }],
+    ["a person's Stop during the end of the run, which then failed", { hold: "restored", pressed: 22 }],
     ["the end of its task", { hold: "restored", task: "done" }],
   ] as [string, Shape][])("stays as it is after %s", async (_what, shape) => {
     for (const wait of ["none", "nameless"] as const) {
@@ -92,6 +106,23 @@ describe.skipIf(!support.supported).each([["one server", ""], ["several servers"
       await t.look();
       await t.pass();
       expect(await t.starts()).toEqual([]);
+    }
+  }, 60_000);
+
+  it.each(["look", "pass"] as const)("starts when it was written after a Stop during the end of the run (%s)", async way => {
+    for (const wait of ["none", "nameless"] as const) {
+      const t = await saved({ hold: "restored", pressed: 27, wait });
+      await t[way]();
+      expect((await t.starts()).map(start => start.context?.wakeCommentId)).toEqual([t.commentId]);
+    }
+  }, 60_000);
+
+  // Who writes again after a Stop starts the task again: only then may the older message go along, as with every saved message.
+  it.each(["look", "pass"] as const)("starts once, for the message after the Stop, when another one came before it (%s)", async way => {
+    for (const wait of ["none", "nameless"] as const) {
+      const t = await saved({ hold: "restored", pressed: 22, later: true, wait });
+      await t[way]();
+      expect((await t.starts()).map(start => start.context?.wakeCommentId)).toEqual([t.laterId]);
     }
   }, 60_000);
 
