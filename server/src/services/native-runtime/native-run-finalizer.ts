@@ -45,6 +45,7 @@ import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAccepted
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
+import { PERSON_BLOCK_PRESERVED_REASON, personBlockedTaskDuringRun } from "./person-block.fork.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
@@ -689,6 +690,8 @@ async function recordRetryableFailure(input: {
       && input.failureScope !== "workspace" && Boolean(input.coordinator.resultId)
       && acceptedRunTerminalState === "succeeded" && input.run.status !== "cancelled"
       && !preservedResultHasStop(input.run.resultJson)
+      // Fork: nor after any Stop of a person, also one that came after the answer.
+      && record(input.run.resultJson?.personStop).requestedAt === undefined
       && TRANSIENT_FINALIZATION_FAILURE_CODES.has(input.failureCode)
       ? NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS[automaticBackoffsUsed] ?? null
       : null;
@@ -2371,7 +2374,13 @@ export async function finalizeNativeRun(input: {
     // A person's Stop (0236) or manual agent pause ends the turn, never the task.
     // A person's Stop also starts no turn by itself: its decision carries no continuation wake.
     const stoppedContinuation = record(savedStop?.personStop).requestedAt !== undefined
-      && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation");
+      && proposedDecision.effects.some(effect => effect.kind === "enqueue_continuation"
+        // Fork: so does a finished turn's own continuation, as after the tool-call limit.
+        || (terminalState === "succeeded" && effect.kind === "schedule_retry"));
+    // The wait that replaces such a retry keeps the retry's checks at the commit: the owner, and after the tool-call
+    // limit also a child's report or a chat request that arrived since this decision was made.
+    const stoppedRetry = stoppedContinuation && proposedDecision.effects.some(effect => effect.kind === "schedule_retry");
+    const stoppedCapRetry = stoppedRetry && capDecision(proposedDecision.reasonCode);
     const stoppedStatusOverride = nativeRunTurnStopRequested(savedStop)
       && (proposedDecision.toStatus !== authoritativeIssue.status
         || ["done", "in_review"].includes(proposedDecision.statusAction));
@@ -2385,9 +2394,13 @@ export async function finalizeNativeRun(input: {
     // A verified stall notice owns no task transition, even when its result
     // would request review, completion or a different blocker. Keep governance
     // and workspace repair, never schedule more work from the notification.
-    if (authoritativeIssue.status === "blocked" && run.wakeupRequestId &&
-        coordinator.recoveryHistory?.some(entry => record(entry).blockerStallWakeId === run.wakeupRequestId)) {
+    // Fork: nor does a run whose task a person blocked while it worked. Their block and its note stay.
+    const personBlock = proposedDecision.statusAction !== "preserve" && !isConversation(authoritativeIssue)
+      && await personBlockedTaskDuringRun(input.db, authoritativeIssue, run);
+    if (personBlock || (authoritativeIssue.status === "blocked" && run.wakeupRequestId &&
+        coordinator.recoveryHistory?.some(entry => record(entry).blockerStallWakeId === run.wakeupRequestId))) {
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: "blocked", unblockDescriptor: null,
+        ...(personBlock ? { reasonCode: PERSON_BLOCK_PRESERVED_REASON } : {}),
         effects: proposedDecision.effects.filter(effect => effect.kind === "create_interaction" || effect.kind === "release_checkout" ||
           effect.kind === "release_run_resources" || (effect.kind === "record_finalization_error" && effect.cause === "workspace_finalization_failed")) };
     }
@@ -2471,7 +2484,7 @@ export async function finalizeNativeRun(input: {
           decision.reasonCode === "native_plan_accepted_waiting_for_continuation"
             ? planWait?.source : undefined,
         requirePendingCapQuestionId: capReport && decision.reasonCode === OWN_QUESTION_UNANSWERED_REASON ? ownQuestion ?? undefined : undefined,
-        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode)) && !reviewContext
+        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode) || stoppedCapRetry) && !reviewContext
           ? childCompletionRecipient : undefined,
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
           ? { agentId: run.agentId, reviewContext }
@@ -2485,8 +2498,8 @@ export async function finalizeNativeRun(input: {
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_HANDOFF_CODE
-          || decision.reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE
-          ? { agentId: run.agentId, reviewContext } : undefined,
+          || decision.reasonCode === RETIRED_CASE_HANDOFF_CONTINUATION_CODE || stoppedRetry
+          ? { agentId: run.agentId, reviewContext, noQueuedChatRequest: stoppedCapRetry } : undefined,
         requireBoardResponseWaitSource:
           decision.reasonCode === "board_response_waiting" || repairBoardResponseWait
             ? boardResponseWait?.source
