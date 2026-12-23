@@ -52,6 +52,9 @@ import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { readFreshWorkspaceReadiness, retiredOpeningReset, verifyRetryWorkspace, type ContinuationReadiness } from "./fresh-workspace-continuation.js";
+import { handBackEarlyFailedReattach } from "./heartbeat/reattach-hand-back.fork.js";
+import { settleAcceptanceLeftOpen } from "./open-steering-acceptance.fork.js";
+import { errorForLog, prepareTakenOverRun } from "./takeover-preparation.fork.js";
 import { settleFailedNativeRecoveryPreparation } from "./native-runtime/native-recovery-preparation-failure.js";
 import { promptInjectionPreventionService } from "./prompt-injection-prevention.js";
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
@@ -2197,7 +2200,14 @@ export function heartbeatService(
   ) {
     const execution = withRunExecutionTiming(runId, () => runInOwnStorageScope(async () => {
       activeRunEntryScopes.set(runId, (activeRunEntryScopes.get(runId) ?? 0) + 1);
-      try { await runInRunAttemptScope(() => executeRunAttempt(runId, runOptions)); }
+      const attempt = () => runInRunAttemptScope(() => executeRunAttempt(runId, runOptions));
+      const takenOver = Boolean(runOptions.nativeRestartRecovery || runOptions.nativeResumeClaim || runOptions.nativeLeaseOwner);
+      try {
+        // Fork: whether a message its earlier owner steered in is part of this run is settled first.
+        const leftOpen = takenOver ? await settleAcceptanceLeftOpen(db, runId)
+          .catch(error => { logger.warn({ ...errorForLog(error), runId }, "could not settle a steered message left unconfirmed"); return null; }) : null;
+        await (takenOver ? prepareTakenOverRun(runId, leftOpen, attempt) : attempt());
+      }
       finally {
         const remaining = (activeRunEntryScopes.get(runId) ?? 1) - 1;
         if (remaining) activeRunEntryScopes.set(runId, remaining);
@@ -2487,6 +2497,13 @@ export function heartbeatService(
         payload: { disposition: "left_to_next_controller", errorCode, processPid: process.pid },
       }).catch(() => undefined);
       return true;
+    };
+    // Fork: the inner catch below hands back what fails after the run's log is open; this is for everything before it.
+    const leaveToReattach = async (error: unknown) => {
+      if (legacyAdapterEntered || nativeDispatchStarted || dispatchGateEntered) return false;
+      reattachPreparationHandBackAt = await handBackEarlyFailedReattach(db, run, runOptions.nativeRestartRecovery, error,
+        failedPreparation?.error === error ? failedPreparation?.step : undefined);
+      return nativeSessionResumeScheduled = reattachPreparationHandBackAt !== null;
     };
     let nativeWorkspaceFinalizeScheduled = false;
     let taskSessionPublication: NativeTaskSessionPublicationContext | undefined;
@@ -5198,7 +5215,7 @@ export function heartbeatService(
             );
           },
         );
-      } else if (!(await leaveToNextController(outerErr))) {
+      } else if (!(await leaveToNextController(outerErr)) && !(await leaveToReattach(outerErr))) {
         const cancelledBeforeDispatch =
           !legacyAdapterEntered &&
           !nativeDispatchStarted &&

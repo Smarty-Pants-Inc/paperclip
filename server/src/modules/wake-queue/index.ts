@@ -46,7 +46,7 @@ export { WakeQueueApplicationError } from "./application/types.js";
 export { hasRetainedExternalChatRetry, returnedWakeCardClose } from "./domain/context.js";
 export { QUEUED_MESSAGES_DELIVERED_REASON, isAutomaticSteeringComment, isAutomaticSteeringWake } from "./domain/policy.js";
 export { closeConversationResetHold, readBoardQueuedComments };
-export { createQueuedCommentSteeringAdapter, registerBoardQueuedCommentSteering } from "./adapters/queued-comment-board-postgres.js";
+export { createQueuedCommentSteeringAdapter, localSteeringOwnerId, registerBoardQueuedCommentSteering } from "./adapters/queued-comment-board-postgres.js";
 export { reconsiderQueuedCommentSteering, steerCommittedQueuedComment } from "./adapters/automatic-comment-steering.js";
 export { QUEUED_MESSAGE_DISCARD_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON } from "./domain/values.js";
 export { waitedOnSettledHoldSql } from "./adapters/postgres.js";
