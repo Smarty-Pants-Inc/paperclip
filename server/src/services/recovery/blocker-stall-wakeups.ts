@@ -95,7 +95,7 @@ function isoDate(value: string | Date | null | undefined): string | null {
 }
 
 // Fork: a person's hold, pending card, approval or human recovery hold keeps the cancellation wake out.
-async function waiterHasPersonHold(db: Db, companyId: string, issueId: string) {
+export async function waiterHasPersonHold(db: Db, companyId: string, issueId: string) {
   if (await issueTreeControlService(db).getActivePauseHoldGate(companyId, issueId)) return true;
   const [interaction] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
     .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
@@ -225,6 +225,8 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
 
 type StallRow = Awaited<ReturnType<typeof readStalls>>[number] & { /** Fork: set when the stall is a cancelled blocker. */ cancelledAt?: string };
 
+/** Fork: the context source of a turn that tells an agent of a cancelled blocker. */
+export const BLOCKER_CANCELLED_WAKE_SOURCE = "issue.blocker_cancelled";
 /** Fork: an older cancellation keeps its card, so an installation or an agent back after days does not start old tasks at once. */
 const CANCELLED_BLOCKER_WAKE_WINDOW = sql.raw("interval '24 hours'");
 const cancelledBlockerCursors = new Map<string, string>();
@@ -665,7 +667,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             requestedByActorType: "system", requestedByActorId: stall.cancelledAt ? "issue-blocker-cancelled" : "issue-blocker-stall",
             contextSnapshot: { issueId: waiter.id, taskId: waiter.id, wakeReason: ISSUE_BLOCKER_STALLED_WAKE_REASON,
               // A top-level recoveryActionId would ask the maker to take over the refused task.
-              source: stall.cancelledAt ? "issue.blocker_cancelled" : "issue.blocker_stalled", blockerStall: context },
+              source: stall.cancelledAt ? BLOCKER_CANCELLED_WAKE_SOURCE : "issue.blocker_stalled", blockerStall: context },
             // One stall per run: coalescing would keep only the last blockerStall
             // context while marking every merged stall as delivered.
             allowRunCoalescing: false,

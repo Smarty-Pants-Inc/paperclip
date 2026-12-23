@@ -71,6 +71,15 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
       return wake!.id;
     };
     const strandedPass = () => heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId, skipRelatedRecovery: true });
+    /** The one turn in which the agent hears that the dependency was cancelled. This agent leaves its list as it is. */
+    const toldOfCancellation = async () => {
+      expect(await strandedPass(), "the agent comes first").toMatchObject({ escalated: 0 });
+      await heartbeat.resumeQueuedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      const told = (await runs()).filter(run => run.contextSnapshot?.wakeReason === "issue_blocker_stalled");
+      expect(told).toMatchObject([{ status: "succeeded" }]);
+      return told[0]!.id;
+    };
     const state = async () => {
       const cards = [];
       for (const view of ["mine", "company"]) {
@@ -106,7 +115,7 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
       };
     };
     const endedAgo = (ms: number) => h.db.update(issues).set({ completedAt: new Date(Date.now() - ms) }).where(eq(issues.id, blockerId));
-    return { companyId, issueId, blockerId, heartbeat, patch, runs, resumes, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, state };
+    return { companyId, issueId, blockerId, heartbeat, patch, runs, resumes, cancelQueuedWake, toldOfCancellation, openWorkspace, endedAgo, strandedPass, state };
   }
   const waiting = { status: "in_progress", cards: [], holds: [] };
   const oneTurn = [{ status: "succeeded", stdoutExcerpt: expect.stringContaining("task-turn") }];
@@ -193,27 +202,33 @@ describeAttentionEmbeddedPostgres("a queued wake that the dependency gate cancel
 
   it.each(["was cancelled", "is done but its workspace save failed"])(
     "reaches the board while another dependency is still open when one %s", async end => {
-      const { companyId, blockerId, patch, resumes, cancelQueuedWake, openWorkspace, endedAgo, strandedPass, state } = await fixture({ status: "succeeded" });
+      const { companyId, blockerId, patch, resumes, cancelQueuedWake, toldOfCancellation, openWorkspace, endedAgo, strandedPass, state } = await fixture({ status: "succeeded" });
       const otherId = await h.insertIssue({ companyId, identifier: "DGC-3", title: "Other prerequisite", status: "todo" });
       const endSave = await openWorkspace();
       const cancelledId = await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, [otherId]);
-      if (end === "was cancelled") await patch(blockerId, { status: "cancelled" });
-      else {
+      let last = cancelledId;
+      if (end === "was cancelled") {
+        await patch(blockerId, { status: "cancelled" });
+        last = await toldOfCancellation();
+      } else {
         await patch(blockerId, { status: "done" });
         await endSave("failed");
         await endedAgo(SYSTEM_RECOVERY_WORKING_BOUND_MS);
       }
       expect(await strandedPass()).toMatchObject({ escalated: 1 });
-      expect(await state()).toEqual(boardHold(cancelledId));
+      expect(await state()).toEqual(boardHold(last));
       expect(await resumes(cancelledId)).toEqual([]);
     });
 
-  it("still reaches the board at once when the dependency is cancelled", async () => {
-    const { blockerId, patch, resumes, cancelQueuedWake, strandedPass, state } = await fixture({ status: "succeeded" });
+  it("still reaches the board when the dependency is cancelled and its agent leaves it on the list", async () => {
+    const { blockerId, patch, resumes, cancelQueuedWake, toldOfCancellation, strandedPass, state } = await fixture({ status: "succeeded" });
     const cancelledId = await cancelQueuedWake(ISSUE_BLOCKERS_RESOLVED_WAKE_REASON);
     await patch(blockerId, { status: "cancelled" });
+    const last = await toldOfCancellation();
     expect(await strandedPass()).toMatchObject({ escalated: 1 });
-    expect(await state()).toEqual(boardHold(cancelledId));
+    const now = await state();
+    // The end of that turn also opened and withdrew a request to the agent itself.
+    expect({ ...now, holds: now.holds.filter(hold => hold.status === "active") }).toEqual(boardHold(last));
     expect(await resumes(cancelledId)).toEqual([]);
   });
 

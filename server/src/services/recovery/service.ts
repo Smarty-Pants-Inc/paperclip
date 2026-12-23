@@ -1,6 +1,6 @@
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
-import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { BLOCKER_CANCELLED_WAKE_SOURCE, waiterHasPersonHold, wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import type { RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -5710,6 +5710,31 @@ export function recoveryService(
         continue;
       }
 
+      // Fork: the agent was told that a task it waits for was cancelled, and the task still waits for it. No finished work
+      // can go on from here, so the board gets the task now, as it does when the gate cancels a wake for this reason.
+      if (issue.status === "in_progress" && latestRun?.status === "succeeded" && latestRun.contextSnapshot?.source === BLOCKER_CANCELLED_WAKE_SOURCE &&
+        !issue.monitorNextCheckAt && !(await hasQueuedIssueWake(issue.companyId, issue.id, agentId)) &&
+        await waitsForCancelledDependency(issue) && !(await waiterHasPersonHold(db, issue.companyId, issue.id)) &&
+        personStopOutcome(latestRun.resultJson) !== "pending" &&
+        (await readChatControlRecoveryStop(db, { companyId: issue.companyId, issueId: issue.id, agentId, sourceRunId: latestRun.id })).kind === "clear") {
+        const updated = await escalateStrandedAssignedIssue({
+          issue,
+          previousStatus: "in_progress",
+          latestRun,
+          notice: {
+            title: "Waiting for a cancelled task",
+            body: "This task waits for a task that was cancelled. Remove that task from its blockers, then press Retry.",
+            tone: "danger",
+          },
+        });
+        if (updated) {
+          result.escalated += 1;
+          result.issueIds.push(issue.id);
+        } else {
+          result.skipped += 1;
+        }
+        continue;
+      }
       if (latestRun?.status === "succeeded" && issue.status !== "in_review") {
         const [source] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, latestRun.id)).limit(1);
         if (source?.runtimeMode !== "native") {
@@ -7179,6 +7204,14 @@ export function recoveryService(
     result.issueIds = [...new Set(result.issueIds)];
 
     return result;
+  }
+
+  async function waitsForCancelledDependency(issue: RecoveryIssue) {
+    const [cancelled] = await db.select({ id: issues.id }).from(issueRelations)
+      .innerJoin(issues, and(eq(issues.companyId, issueRelations.companyId), eq(issues.id, issueRelations.issueId)))
+      .where(and(eq(issueRelations.companyId, issue.companyId), eq(issueRelations.relatedIssueId, issue.id),
+        eq(issueRelations.type, "blocks"), eq(issues.status, "cancelled"))).limit(1);
+    return Boolean(cancelled);
   }
 
   /** Whether every dependency of a task can still end in a wake. An open one can. A done one can while its workspace is
