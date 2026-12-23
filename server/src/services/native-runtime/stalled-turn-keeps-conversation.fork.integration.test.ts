@@ -1384,6 +1384,32 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(await t.runs()).toHaveLength(2);
   });
 
+  for (const mixed of [false, true]) scenario(`settings changed during a stall hold: the last turn was ${mixed ? "steered by another person" : "for a new person alone"}`, async () => {
+    const t = await task();
+    // The task's last publication was for Avery. Its next turn runs with identical settings.
+    const person = mixed ? t.avery : t.blake;
+    const run = await t.openTurn(person, "Check April too.", ["--accept-interrupt-without-terminal"]);
+    await expectSameConversation(t, run);
+    if (mixed) {
+      await t.comment(t.blake, "And May.");
+      await waitForCondition("the turn took Blake's message", async () => (await t.read(run)).responsibleUserId === t.blake, 20_000);
+    }
+    await t.quiet(run, 31);
+    await t.workers();
+    await t.quiet(run, 2);
+    await t.workers();
+    await Promise.all(t.working);
+    expect(await activeHolds(t)).toMatchObject([{ cause: "stalled_conversation_kept",
+      nextAction: expect.stringContaining(`A message from ${mixed ? "Avery" : "Blake"} continues it.`) }]);
+    await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"env":{"REGION":{"type":"plain","value":"north"}}}'::jsonb` })
+      .where(and(eq(agents.companyId, t.companyId), eq(agents.id, t.agentId)));
+    const next = await t.openTurn(person, "Please go on.");
+    if (!mixed) return expectSameConversation(t, next);
+    expect((await t.read(next)).nativeSessionId).not.toBe(t.first.nativeSessionId);
+    expect((await t.opens()).filter(call => call.startsWith("thread/")).at(-1)).toBe("thread/start:-");
+    expect(await t.newSessionLine(next)).toBe(true);
+  });
+
   scenario("a message from someone else that was steered into the stalled turn does not make the conversation theirs", async () => {
     const t = await task();
     const run = await t.openTurn(t.avery, "Check April too.", ["--accept-interrupt-without-terminal"]);
