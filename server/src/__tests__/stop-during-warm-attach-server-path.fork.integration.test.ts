@@ -78,6 +78,7 @@ class Person {
       this.cookies.set(nameValue!.slice(0, index), nameValue!.slice(index + 1));
     }
     const text = await res.text();
+    if (res.status >= 500) (globalThis as { saw500?: string[] }).saw500 = [...((globalThis as { saw500?: string[] }).saw500 ?? []), `${new Date().toISOString()} ${method} ${url}`];
     if (!res.ok) throw new Error(`${this.name} ${method} ${url} -> ${res.status} ${text.slice(0, 300)}`);
     return (text ? JSON.parse(text) : null) as T;
   }
@@ -228,6 +229,14 @@ describe("a person's Stop during a warm Runner's pending attach does not leave t
         }
       } catch { /* ps unavailable */ }
       // Opt-in, for a person reading a run by hand: keep the server's and the provider's logs.
+      const saw500 = (globalThis as { saw500?: string[] }).saw500;
+      if (saw500) try {
+        const all = readFileSync(path.join(work, "server.log"), "utf8").split("\n");
+        process.stdout.write(`SRV500 ${saw500.join(" | ")} lines=${all.length}\n`);
+        const want = new Set<number>();
+        all.forEach((line, i) => { if (/ERROR|WARN|"level":(40|50)|PostgresError|deadlock|could not serialize| 500 /.test(line)) for (let n = Math.max(0, i - 2); n < Math.min(all.length, i + 45); n++) want.add(n); });
+        for (const n of [...want].sort((x, y) => x - y).slice(-900)) process.stdout.write(`SRVLOG ${n} ${all[n]!.slice(0, 500)}\n`);
+      } catch (error) { process.stdout.write(`SRV500 no log ${String(error)}\n`); }
       const keep = process.env.PAPERCLIP_TEST_KEEP_LOGS_DIR;
       if (keep) for (const name of ["server.log", "provider/provider.log"]) {
         if (existsSync(path.join(work, name))) copyFileSync(path.join(work, name), path.join(keep, `${path.basename(work)}-${path.basename(name)}`));
