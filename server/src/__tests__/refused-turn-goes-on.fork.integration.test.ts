@@ -97,7 +97,6 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await expectOneConversation(t);
     }, 120_000);
 
-    // The one case of FIRST_FLAG_BEFORE_WORK_CHANGES_MODEL: without that condition this is [SOL, SOL, SOL, OPUS] and "twice".
     it("the first flag before any work goes to the next model at once", async () => {
       const t = await begin(SOL, [SOL]);
       await t.run();
@@ -106,16 +105,19 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       expect(await lines(t)).toEqual(["OpenAI refused this text. The work goes on with Claude Opus 5.5."]);
     }, 120_000);
 
-    it.each([["nothing is listed for it", [{ from: OPUS, to: SONNET }]], ["the listed model may not be used", [{ from: SOL, to: "elsewhere/claude-opus-5-5" }]], ["the list is empty", []]] as const)(
-      "the first flag before any work, and %s: once more on the same model, which passes", async (_name, entries) => {
+    it.each([["nothing is listed for it", [{ from: OPUS, to: SONNET }]], ["the listed model may not be used", [{ from: SOL, to: "elsewhere/claude-opus-5-5" }]]] as const)(
+      "the first flag before any work, and %s: held at once, and not asked again", async (_name, entries) => {
         const t = await begin(SOL, [SOL], entries);
-        let refused = 0;
-        t.gate.refuses = () => refused++ === 0 ? FLAGGED : null;
         await t.run();
-        expect(models(t)).toEqual([SOL, SOL, SOL]);
-        expect((await t.runs()).at(-1)!.status).toBe("succeeded");
+        await expectHeld(t, [SOL, SOL], /^gpt-6\.1-sol refused the task's text \("This content was flagged .*The company's list names .*Change the text and start a fresh session/);
         expect(await lines(t)).toEqual([]);
       }, 120_000);
+
+    it.each([["an empty list", []], ["a list that names only who reviews", { models: [], reviewers: { taskLabel: { key: "work", value: "review" } } }]] as const)("the first flag before any work, and %s: held at once, as before", async (_name, entries) => {
+      const t = await begin(SOL, [SOL], entries as unknown as []);
+      await t.run();
+      await expectHeld(t, [SOL, SOL], /^The provider refused the task's text\. Change the text or the model/);
+    }, 120_000);
   });
 
   describe("Claude's refusal: at the first one on the next model", () => {
@@ -598,12 +600,11 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
       await expectOneConversation(t);
     }, 120_000);
 
-    it.each([["before any work, and a list without an entry for it", undefined, [{ from: OPUS, to: SONNET }]], ["after some work, and no list", "I looked at the files.", []]] as const)(
-      "a person's message takes the turn between two flags %s: the second is the second, and the task is held", async (_name, speaksFirst, entries) => {
+    it.each([["no list", []], ["a list without an entry for it", [{ from: OPUS, to: SONNET }]]] as const)(
+      "a person's message takes the turn between two flags after some work, and %s: the second is the second, and the task is held", async (_name, entries) => {
         const t = await begin(SOL, [SOL], entries);
-        t.gate.speaksFirst = speaksFirst;
+        t.gate.speaksFirst = "I looked at the files.";
         await cutOff(t, [SOL, SOL]);
-        t.gate.speaksFirst = undefined;
         await t.message("Please count the mangoes.");
         await drain(t);
         expect(models(t)).toEqual([SOL, SOL, SOL]);

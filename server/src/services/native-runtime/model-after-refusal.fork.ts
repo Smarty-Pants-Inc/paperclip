@@ -28,8 +28,9 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
  * company's list (general setting `modelAfterRefusal`) names the model that follows a refusing one; an empty list changes nothing.
  *
  * Which model ran decides when: a Claude model's first refusal, because it repeats; an OpenAI model's second flag in a row,
- * because the first is often a false alarm that the same model passes on the next try. A first flag before any work changes the
- * model too (FIRST_FLAG_BEFORE_WORK_CHANGES_MODEL). Any other model has no rule here.
+ * because the first is often a false alarm that the same model passes on the next try. That holds for a turn that had done some
+ * work. A text that is flagged before any work is not asked again on the same model: it goes to the next one at the first flag,
+ * and without a next one the task is held. Any other model has no rule here.
  *
  * The second model is written where a person sees and changes it: the task's own model choice. It holds for the rest of the
  * conversation: a new one, or another model in the agent's settings, ends it (endModelAfterRefusal). A choice that a person
@@ -64,7 +65,7 @@ export type ModelAfterRefusal = {
 
 /** What a refused turn asks of the task. */
 export type RefusedTurn = {
-  /** OpenAI's flag. */
+  /** OpenAI's flag after some work. */
   flagged: boolean;
   /** No turn before it in the row was refused: a first flag goes on once on the same model. */
   first: boolean;
@@ -80,10 +81,6 @@ const EFFORTS: readonly unknown[] = ["off", "minimal", "low", "medium", "high", 
 const ACTOR = "model-after-refusal", CHOSEN = "model_after_refusal", ENDED = "model_after_refusal_ended";
 type Run = typeof heartbeatRuns.$inferSelect;
 type Issue = typeof issues.$inferSelect;
-
-/** A first OpenAI flag before any work moves on at once: no work is lost by it. Without this condition, or where the list names no
- * model that may be used, that flag goes on once on the same model, as a first flag after some work does. */
-const FIRST_FLAG_BEFORE_WORK_CHANGES_MODEL: boolean = true;
 
 /** Tasks only in this version: a chat stays as it is. */
 export const refusalRuleCovers = (issue: Parameters<typeof isConversation>[0]) => !isConversation(issue);
@@ -257,9 +254,9 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   const refusing = from ? await refusingModel(db, run, refusal) : null;
   const family = refusing && issue.assigneeAgentId === run.agentId ? familyOf(refusing, failure) : null;
   const before = await readRefusedRunsBefore(db, run);
-  const result: RefusedTurn = { flagged: family === "openai" || isOpenAiFlagRefusal(failure), first: before.length === 0, next: null, stop: null, review: false };
-  const firstFlag = family === "openai" && before.length === 0;
-  // After a first flag nothing is held: it goes on once on the same model.
+  const result: RefusedTurn = { flagged: (family === "openai" || isOpenAiFlagRefusal(failure)) && !refusal.beforeWork, first: before.length === 0, next: null, stop: null, review: false };
+  const firstFlag = family === "openai" && before.length === 0 && !refusal.beforeWork;
+  // After a first flag in a turn that had done some work nothing is held: it goes on once on the same model.
   const held = (stop: string) => firstFlag ? result : { ...result, stop: `${stop} ${STEP}` };
   const companyList = (await instanceSettingsService(db).getGeneral()).modelAfterRefusal?.[issue.companyId], entries = modelsOf(companyList);
   if (issue.assigneeAgentId !== run.agentId) return result;
@@ -282,7 +279,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   if (!family) return result;
   // Anthropic: this one needs another prompt, and another model does not help.
   if (refusal.category === "reasoning_extraction") return held(`${refused} This refusal asks for other words, not another model.`);
-  if (firstFlag && !(FIRST_FLAG_BEFORE_WORK_CHANGES_MODEL && refusal.beforeWork)) return result;
+  if (firstFlag) return result;
 
   const writer = hasPiTaskModelChoice(issue.assigneeAdapterOverrides) ? await lastWriter(db, issue) : null;
   if (writer === "person") return held(`${refused} A person chose the task's model, so it was not changed.`);
@@ -333,7 +330,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   catch (error) { return notUsed("the agent's AI connection does not offer it", error); }
   const full = entry.contextWindow ? await noRoom(db, run, entry.contextWindow) : null;
   if (full) return notUsed(full);
-  const who = family === "openai" ? `OpenAI refused this text${firstFlag ? "" : " twice"}.` : `${modelName(refusing)} refused this turn.`;
+  const who = family === "openai" ? `OpenAI refused this text${times}.` : `${modelName(refusing)} refused this turn.`;
   return { ...result, next: { from, to: entry.to, effort, overridesDigest: stableHash(issue.assigneeAdapterOverrides ?? null), agentChoice: agentChoiceOf(agent),
     connection, notice: `${who} The work goes on with ${modelName(next)}${over}.` } };
 }

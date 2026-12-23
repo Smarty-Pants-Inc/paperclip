@@ -41,12 +41,12 @@ const failures = {
 describeEmbeddedPostgres("a provider refused the first task turn", () => {
   const fixture = nativeRestartFixture();
   const continues = ["after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage",
-    "ordinary", "overload", "other turn", "flag"] as const;
+    "ordinary", "overload", "other turn"] as const;
   // A first flag never starts work on a task that something else holds, or that another run has taken over.
   const heldFlags = { "flag, blocked": "blocked", "flag, backlog": "backlog", "flag, in review": "in_review",
     "flag, paused": "in_progress", "flag, taken over": "in_progress" } as const;
   const heldNames = Object.keys(heldFlags) as (keyof typeof heldFlags)[];
-  it.each(["policy", "zero output", "earlier turn", ...continues, "model", "new owner", "board block", "Stop", "flag again", ...heldNames] as const)("commits one decision: %s", async scenario => {
+  it.each(["policy", "flag", "zero output", "earlier turn", ...continues, "model", "new owner", "board block", "Stop", "flag again", ...heldNames] as const)("commits one decision: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const { db, issueId, runId, native, preparedProfile } = await fixture.seedRun(randomUUID());
     const userId = randomUUID();
