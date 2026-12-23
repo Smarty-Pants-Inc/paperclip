@@ -764,8 +764,6 @@ type RemoteHttpExecutionAudit = {
     contentType: string | null;
     bodySizeBytes: number;
     upstreamRequestId: string | null;
-    /** Fork: after a 404 to a call, a harmless request with the same session got a 404 too. */
-    sessionGone?: true;
   };
   failureKind?: "invocation_timeout" | "transport_failure" | "protocol_failure";
   error?: RemoteHttpErrorEvidence;
@@ -10632,11 +10630,6 @@ export function createToolGatewayService(
         await requireExplicitRetryAfterOAuthRefresh(response);
       }
       const sessionExpired = response.status === 404 && new Headers(requestHeaders).has("mcp-session-id");
-      // Fork: a server can carry a call out and then answer 404. Whether the session is really gone, a ping with it tells (certainlyNotDone).
-      const sessionGone = sessionExpired && tool.risk !== "read" && await dispatchRemote(endpoint, {
-        ...mcpHttpRequestInit(requestHeaders, { id: `${callRequestId}-session`, method: "ping" }), redirect: "manual",
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]),
-      }).then(async asked => { await asked.body?.cancel().catch(() => undefined); return asked.status === 404; }, () => false);
       if (sessionExpired) {
         // The next explicit call initializes again. Never replay a tools/call
         // automatically: the failed call may have changed app data.
@@ -10652,7 +10645,6 @@ export function createToolGatewayService(
           response.headers.get("x-request-id") ??
           response.headers.get("x-zapier-request-id") ??
           response.headers.get("traceparent"),
-        ...(sessionGone ? { sessionGone } : {}),
       };
       const body = response.ok
         ? JSON.stringify(await readMcpHttpResponse(response, callRequestId, {

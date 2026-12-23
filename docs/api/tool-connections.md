@@ -80,15 +80,16 @@ PATCH /api/tool-connections/{connectionId}
 
 A run that continues an earlier one is refused a write (`409`, `recovery_effect_outcome_unresolved`) while an earlier
 run's call of the same tool on that task may or may not have been carried out. An error answer proves nothing, whatever its
-status: a server can save something and then answer 400 or 401. A call that was certainly not carried out holds nothing back:
-Paperclip stopped it before sending, no connection was opened, the MCP handshake failed, or the server answered 404 to a call
-with an MCP session id and again to a `ping` with the same session, so that the session had ended. A person's comment on the task, or change to it, after that run ended lifts the refusal.
+status: a server can save something and then answer 400 or 401, or 404 for a session that it has lost. A call that was certainly
+not carried out holds nothing back: Paperclip stopped it before sending, no connection was opened, or the MCP handshake failed.
+A person's comment on the task, or change to it, after that run ended lifts the refusal.
 
 Where a double entry does no harm, such as a memory that merges what it already knows, set `repeatableWrites: true` in the
 connection's `config`. Its writes are then never held back; a destructive action is held back only when it has the same
 arguments. A tool's own `idempotentHint` or `destructiveHint` has no such effect: it is the other server's word.
 
-`config` replaces the stored one, so send the whole object with the mark added. Only a person at the board can set the mark, change
+The connection's page only shows the mark; it is set here. `config` replaces the stored one, so read the connection first and send the
+whole object with the mark added. Only a person at the board can set the mark, change
 it, or give a marked connection another address. Such a request from an agent changes nothing and returns `403`
 (`repeatable_writes_person_only`), also when the agent may configure connections.
 

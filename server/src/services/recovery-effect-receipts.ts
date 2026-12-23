@@ -65,17 +65,15 @@ const NEVER_CONNECTED = ["connection_refused", "dns_failure", "tls_failure"];
 
 /**
  * Whether the log line of a failed tool call (`call_failed`) proves that nothing was carried out: the gateway stopped
- * before it sent the call, no connection was opened, or the server did not know the session. A server can carry a call out
- * and then answer with any status, so the status alone proves nothing.
+ * before it sent the call, or no connection was opened. A server can carry a call out and then answer with any status, a lost
+ * session (404) included, so an answer proves nothing.
  */
 function certainlyNotDone(sent: unknown, value: unknown): boolean {
   if (sent === false) return true;
   const execution = record(value);
   if (record(execution.request).dispatched === false) return true;
-  // The answer to the call itself. Once there is one, a later error (a reply to the server's question) proves nothing.
-  // The gateway asked again with the same session, and got a second 404 (`sessionGone`): MCP keeps that answer for a session that has ended.
-  const { httpStatus, sessionGone } = record(execution.response);
-  if (typeof httpStatus === "number") return httpStatus === 404 && sessionGone === true;
+  // The answer to the call itself. Once there is one, a later error (a reply to the server's question) proves nothing either.
+  if (typeof record(execution.response).httpStatus === "number") return false;
   for (let error = record(execution.error), depth = 0; Object.keys(error).length && depth < 8; error = record(error.cause), depth += 1) {
     // The MCP handshake comes before the call.
     if (error.name === "McpHttpInitializationError" || error.code === CONNECT_TIMEOUT_CODE
