@@ -669,8 +669,9 @@ function RunnerTurnContent({
     // The native completion ends the answer in every view; saving it keeps that time.
     ? <TaskChatSealedAnswerFooter answer={{ ...response, id: finalId!, createdAtIso: readReceipt?.createdAtIso ?? response.createdAtIso }}
         runId={runId} startedAtMs={startedAtMs} runClock={answerRunClock} endingOwnedByRun={personStopped || savedMarkerResponse || failed} /> : null;
+  // The hidden marker can be saved after the run ends. Its replacement belongs below the name, not before the turn.
   const footer = showFooter ? <TaskChatAnswerFooter runId={runId} failed={failed && !personStopped} cancelled={cancelled} waiting={Boolean(pendingWait) || waitingForContinuation}
-    duration={duration}
+    placedWithAnswer={savedMarkerResponse && replacesSavedStopMarker && items.length === 0} duration={duration}
     state={pendingWait ?? (status === "succeeded" && !personStopped && !waitingForContinuation && finishedAtMs == null
       ? "" : answerEndState({ duration, failed, cancelled, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
