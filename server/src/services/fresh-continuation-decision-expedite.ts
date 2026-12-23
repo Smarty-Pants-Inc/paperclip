@@ -43,7 +43,8 @@ export async function expediteFreshContinuationPendingDecisionCheck(tx: Db, inpu
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     source,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'person_owned'`,
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${input.reason}`,
+    // The check names the wait it read first. No decision is open any more, so the other one closed as well.
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' in ('question_pending', 'approval_pending')`,
     sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint > ${now.getTime()}`))
     .returning({ id: issueRecoveryActions.id });
   if (!updated.length) return false;
