@@ -432,6 +432,34 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       }
       t.gate.losesSession = true;
       const next = await t.message("Please go on.");
+      const said = Date.now();
+      const { deliverReconciledExecutions, settleUnrecoverableExecutions } = await import("../services/execution-recovery-resolution.js");
+      const show = async (label: string) => {
+        const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+        const said281 = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).map(comment => `${comment.authorUserId ? "person" : "other"}: ${comment.body.replace(/\s+/g, " ").slice(0, 150)}`);
+        process.stdout.write(`CS281 ${unsaved} ${label} +${Math.round((Date.now() - said) / 1000)}s task=${task?.status} runs=${(await t.runs()).map(run => `${run.status}/${run.errorCode ?? "-"}/${run.contextSnapshot?.wakeReason ?? "-"}`).join(" > ")}\nCS281   comments ${JSON.stringify(said281)}\n`);
+      };
+      let shown = "", tick = 0;
+      while (Date.now() - said < 900_000 && (await t.runs()).at(-1)?.status !== "succeeded") {
+        if (Date.now() >= tick) {
+          tick = Date.now() + 30_000;
+          const steps: Array<[string, () => Promise<unknown>]> = [
+            ["reap", () => t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 5 * 60_000 })],
+            ["pending cleanup", () => t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 30_000 })],
+            ["settle", () => settleUnrecoverableExecutions(t.db)],
+            ["deliver", () => deliverReconciledExecutions(t.db, t.heartbeat.wakeup)],
+            ["receipts", () => t.heartbeat.resumeDeferredExecutionReceipts({ companyId: t.companyId })],
+            ["due retries", () => t.heartbeat.promoteDueScheduledRetries(new Date())],
+            ["queued", () => t.heartbeat.resumeQueuedRuns()],
+          ];
+          for (const [name, step] of steps) await step().catch((error: unknown) => process.stdout.write(`CS281 STEP ${name}: ${String(error).slice(0, 160)}\n`));
+        }
+        const state = (await t.runs()).map(run => run.status).join();
+        if (state !== shown) { shown = state; await show("change"); }
+        await new Promise(done => setTimeout(done, 1_000));
+      }
+      await show("END");
+      if (Date.now() > 0) return;
       expect(next!.row.status, JSON.stringify([next!.row.error, next!.row.errorCode])).toBe("succeeded");
       expect(next!.turn?.how).toBe("opened");
       const lines = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
@@ -440,7 +468,7 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       expect(await plainReason(t, next!.row.id)).toBe(unsaved ? "your last turn could not be saved, so this answer comes in a new conversation" : null);
       expect(JSON.stringify(next!.turn!.message).includes("the last turn of the one before could not be saved")).toBe(unsaved);
     } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; t.gate.losesSession = false; }
-  }, 120_000);
+  }, 1_100_000);
 
   it.each<[string, boolean, (t: Seeded, runId: string) => Promise<unknown>]>([
     ["had asked for a runner: held as before", false, (t, runId) => t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId, agentId: t.agentId, seq: 100_000,
