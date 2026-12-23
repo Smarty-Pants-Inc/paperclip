@@ -243,6 +243,11 @@ export async function deferNativeControllerRecovery(db: Db, input: {
 const RECORDED_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellation", "startupCancellation",
   "nativeCancellation", "executionCancellation", "stoppedWhileWaitingForOwner"] as const;
 
+/** Whether a Stop or cancellation is recorded on the locked run, in any of its stages. */
+export function waiterStopRecorded(run: typeof heartbeatRuns.$inferSelect): boolean {
+  return hasPendingNativeRunStop(run) || RECORDED_STOP_RESULT_KEYS.some(key => record(run.resultJson)[key] != null);
+}
+
 /**
  * A run that waits on a named warm owner, past the hand-over bound, whose task refuses its resume claim (the task is
  * not open, or held by another run). Only a claimed run reaches the bound in the executor, so a refused waiter ended
@@ -262,7 +267,7 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   // A Stop or cancellation recorded on the locked run, pending or settled, is left to settle its own way: run control
   // commits a person's Stop fence before it dispatches the cancellation, and an end here in that gap would take the
   // run from the Stop and release the task's saved wakes.
-  if (hasPendingNativeRunStop(run) || RECORDED_STOP_RESULT_KEYS.some(key => record(run.resultJson)[key] != null)) return null;
+  if (waiterStopRecorded(run)) return null;
   const waitedMs = now.getTime() - since;
   if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return null;
   // Only a waiter that holds no session of its own ends here: no provider work, no turn the provider accepted or
