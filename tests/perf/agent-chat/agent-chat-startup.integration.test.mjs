@@ -25,7 +25,7 @@ async function run(command, args, env, options = {}) {
   return { code, output };
 }
 
-async function startProxy(port) {
+async function startProxy(port, cleanup) {
   const state = { drop: null, dropResponse: null, script: null, requests: [] };
   const server = createServer((req, res) => {
     state.requests.push(`${req.method} ${req.url}`);
@@ -54,13 +54,14 @@ async function startProxy(port) {
     });
     upstream.on("error", () => socket.destroy()); socket.on("error", () => upstream.destroy());
   });
+  cleanup.defer(() => { server.closeAllConnections(); server.close(); });
   const origin = `http://${host}:${await listen(server)}`;
-  return { origin, state, stop: () => { server.closeAllConnections(); server.close(); } };
+  return { origin, state };
 }
 
-// Start the server the way the README does. Each line it logs is the signal to ask for its health again.
-async function startServer(dir, name, mode, databaseUrl) {
-  const port = await freePort(), proxy = await startProxy(port), home = join(dir, name);
+// Start the server the way the README does. Each line it logs is the signal to ask for its health again. Its proxy starts once it is ready.
+async function startServer(dir, name, mode, databaseUrl, cleanup) {
+  const port = await freePort(), home = join(dir, name);
   mkdirSync(home);
   const proc = spawn(tsx, ["src/index.ts"], { cwd: join(root, "server"), env: {
     PATH: process.env.PATH, HOME: home, PAPERCLIP_HOME: home, PAPERCLIP_INSTANCE_ID: "perf", NODE_ENV: "production",
@@ -69,13 +70,14 @@ async function startServer(dir, name, mode, databaseUrl) {
     PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_MIGRATION_AUTO_APPLY: "true", DATABASE_URL: databaseUrl,
     BETTER_AUTH_SECRET: secret(), PAPERCLIP_AGENT_JWT_SECRET: secret(), PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: secret(),
   } });
-  const closed = once(proc, "close");
+  const closed = once(proc, "close"); // Rejects if tsx is missing.
+  cleanup.defer(async () => { proc.kill(); await closed.catch(() => {}); });
   await new Promise((resolve, reject) => {
     const probe = () => fetch(`http://${host}:${port}/api/health`).then(reply => { if (reply.ok) resolve(); }, () => {});
     proc.stdout.on("data", probe); proc.stderr.on("data", probe);
-    void closed.then(() => reject(new Error(`The ${mode} server stopped before it was ready`)));
+    closed.then(() => reject(new Error(`The ${mode} server stopped before it was ready`)), reject);
   });
-  return { ...proxy, stop: async () => { proxy.stop(); proc.kill(); await closed; } };
+  return startProxy(port, cleanup);
 }
 
 const browserSpec = "agent chat startup browser spec";
@@ -95,17 +97,14 @@ test("a server that stops before it is ready fails the run and leaves no listene
 
 test(browserSpec, { timeout: 1_200_000 }, async t => {
   assert.ok(["server/ui-dist", "ui/dist"].some(path => existsSync(join(root, path, "index.html"))), "Build the UI first");
-  const dir = temporaryFolder("agent-chat-startup-test-"), cleanup = [];
-  t.after(async () => {
-    for (const close of cleanup.reverse()) await close();
-    rmSync(dir, { recursive: true, force: true });
-  });
+  const dir = temporaryFolder("agent-chat-startup-test-"), cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync()); // Runs every step, newest first, even after one fails.
+  cleanup.defer(() => rmSync(dir, { recursive: true, force: true }));
   const db = await startPostgres(dir);
-  cleanup.push(db.stop);
+  cleanup.defer(db.stop);
   const admin = db.connect("postgres");
   await admin.unsafe("create database open_test");
-  const open = await startServer(dir, "open", "local_trusted", db.url("open_test"));
-  cleanup.push(open.stop);
+  const open = await startServer(dir, "open", "local_trusted", db.url("open_test"), cleanup);
   const openDb = db.connect("open_test");
 
   // Postgres sends this warning to the client that writes the messages.
@@ -118,16 +117,17 @@ test(browserSpec, { timeout: 1_200_000 }, async t => {
     PAPERCLIP_CHAT_PERF_MESSAGES: "100" };
   if (!common.PLAYWRIGHT_BROWSERS_PATH) common.PLAYWRIGHT_BROWSERS_PATH = join(process.env.HOME, ".cache/ms-playwright");
   const seedFile = join(dir, "open.json");
+  // The signal stops a browser run that is still going at this test's time limit.
   const spec = (title, env = {}) => run(join(root, "node_modules/.bin/playwright"), ["test", "--config", "tests/perf/agent-chat/playwright.config.ts",
     "--project=desktop", `--output=${join(dir, "playwright")}`, "-g", title], { ...common, PAPERCLIP_ISSUE_PERF_BASE_URL: open.origin,
-    PAPERCLIP_CHAT_PERF_DATABASE_URL: db.url("open_test"), PAPERCLIP_CHAT_PERF_SEED_FILE: seedFile, ...env });
+    PAPERCLIP_CHAT_PERF_DATABASE_URL: db.url("open_test"), PAPERCLIP_CHAT_PERF_SEED_FILE: seedFile, ...env }, { signal: t.signal });
   const count = async (sql, table) => (await sql.unsafe(`select count(*)::int as n from ${table}`))[0].n;
 
   // Each address passes a check of its host name alone. Only the port of the decoy is the same as the database's.
   let decoyConnections = 0;
   const decoy = createTcpServer(socket => { decoyConnections++; socket.destroy(); });
   await listen(decoy, "127.0.0.2", db.port);
-  cleanup.push(() => decoy.close());
+  cleanup.defer(() => decoy.close());
 
   const redirected = `${db.url("open_test")}?host=127.0.0.2`;
   async function expectNoSpecWrite(value) {
