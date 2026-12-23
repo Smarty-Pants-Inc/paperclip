@@ -19,7 +19,13 @@ export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified"
  * any other driver's crash is the board's (native-session-executor.ts).
  */
 export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
-export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE];
+/** A terminal failure whose failure transaction also records the system's save of that run's files. */
+export const NATIVE_SAVED_WORK_HOLD_CAUSES = ["native_provider_terminal_failed", "native_session_retry_exhausted",
+  "native_restart_recovery_blocked"] as const;
+/** Evidence of a hold whose run left the task's saved files exactly as they were, so no save was recorded beside it. */
+export const WORKSPACE_UNCHANGED_KEY = "workspaceUnchanged";
+export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
+  ...NATIVE_SAVED_WORK_HOLD_CAUSES];
 
 export const SIGN_IN_HANDOFF = "The Runner could not resume the saved Pi conversation. Automatic retries stopped. Check the computer connection, then retry the task.";
 // Fork: keep old, unproved ingress failures out of automatic recovery.
@@ -161,17 +167,64 @@ export function isAmbiguousNativeInterruption(cause: string, recoveryMode: unkno
  * continuation gives up. A shorter bound would ask a person to act while the system may still rescue the work.
  */
 export const NATIVE_TERMINAL_HOLD_HANDOFF_MS = HELD_RECOVERY_BOUND_MS;
+/** Fork: how long after its due time the system's own check may still run before the hold goes to the board. */
+export const NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS = 2 * 60_000;
+
+/**
+ * The system's own save of the same run is still able to act (or has completed and the fresh continuation can act).
+ * An exhausted save has handed back to the board and no longer covers this terminal hold.
+ */
+export function savedWorkspaceForRunCondition() {
+  return sql<boolean>`exists (
+    select 1 from issue_recovery_actions saved
+    where saved.company_id = ${issueRecoveryActions.companyId}
+      and saved.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and saved.kind = 'active_run_watchdog'
+      and saved.fingerprint = 'native-workspace:' || (${issueRecoveryActions.evidence}->>'runId')
+      and saved.status = 'resolved'
+      and saved.evidence ? 'systemRecovery'
+      and saved.evidence #>> '{systemRecovery,schema}' = 'paperclip.system-recovery.v1'
+      and saved.evidence #>> '{systemRecovery,sourceRunId}' = ${issueRecoveryActions.evidence}->>'runId'
+  )`;
+}
+
+function savedWorkspaceStillSystems() {
+  return sql<boolean>`exists (
+    select 1 from issue_recovery_actions saved
+    where saved.company_id = ${issueRecoveryActions.companyId}
+      and saved.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and saved.kind = 'active_run_watchdog'
+      and saved.fingerprint = 'native-workspace:' || (${issueRecoveryActions.evidence}->>'runId')
+      and saved.status = 'resolved'
+      and saved.owner_type = 'system'
+      and saved.evidence ? 'systemRecovery'
+      and saved.evidence #>> '{systemRecovery,schema}' = 'paperclip.system-recovery.v1'
+      and saved.evidence #>> '{systemRecovery,sourceRunId}' = ${issueRecoveryActions.evidence}->>'runId'
+      and saved.evidence #>> '{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence', 'complete')
+  )`;
+}
 
 /**
  * An open native terminal hold the system still owns and the disposition pass acts on. A hold that workspace
- * recovery adopted (`systemRecovery` evidence) is left to that recovery and its own board handoff.
+ * recovery adopted (`systemRecovery` evidence) is left to that recovery and its own board handoff. A terminal
+ * hold written beside the system's save of the same run stays the system's only while that save or its fresh
+ * continuation can still act; an exhausted save or a refused continuation hands it to the board once.
  */
 export function systemHeldNativeTerminalHoldCondition() {
   return and(
     eq(issueRecoveryActions.ownerType, "system"),
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
     or(
-      and(eq(issueRecoveryActions.status, "active"), inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES)),
+      and(eq(issueRecoveryActions.status, "active"),
+        inArray(issueRecoveryActions.cause, [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE]),
+        // A newer same-run continuation written beside the system's save is
+        // covered only while that save still systems. An exhausted save hands
+        // the newest same-run hold to the board; it no longer covers this one.
+        or(sql`not (${savedWorkspaceForRunCondition()})`, savedWorkspaceStillSystems())),
+      and(eq(issueRecoveryActions.status, "active"),
+        inArray(issueRecoveryActions.cause, [...NATIVE_SAVED_WORK_HOLD_CAUSES]),
+        // A run proven not to have changed a file needs no save: its last saved version is what the continuation uses.
+        or(savedWorkspaceStillSystems(), sql`${issueRecoveryActions.evidence}->'${sql.raw(WORKSPACE_UNCHANGED_KEY)}' = 'true'::jsonb`)),
       systemSignInWaitCondition(),
       // A third attempt can escalate the same interruption after two retryable bootstrap failures.
       and(
@@ -201,9 +254,20 @@ export function runOnlyCancellationCondition(db: Db) {
   )));
 }
 
+/** Fork: when a timed hold goes to the board (epoch ms): at its bound, or, when the hourly back-off had already set the
+ * system's own next check by then, just after that check is due. A check made after the bound earns no further wait. */
+export function nativeTerminalHoldHandOffAtSql() {
+  const check = (key: "checkedAt" | "nextCheckAt") => sql`(${issueRecoveryActions.evidence}#>>${sql.raw(`'{freshContinuationCheck,${key}}'`)})::bigint`;
+  const bound = sql`((extract(epoch from date_trunc('milliseconds', ${issueRecoveryActions.createdAt})) * 1000)::bigint
+    + ${sql.raw(String(NATIVE_TERMINAL_HOLD_HANDOFF_MS))})`;
+  return sql<string>`(case when ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'
+    and ${check("checkedAt")} < ${bound}
+    then greatest(${bound}, ${check("nextCheckAt")} + ${sql.raw(String(NATIVE_TERMINAL_HOLD_CHECK_GRACE_MS))}) else ${bound} end)`;
+}
+
 /** When the oldest system-held native terminal hold is due for its board handoff (epoch ms), if any. */
 export async function nextNativeTerminalHoldHandOffAt(db: Db): Promise<number | null> {
-  const [row] = await db.select({ at: sql<string | null>`min(${issueRecoveryActions.createdAt})` })
+  const [row] = await db.select({ at: sql<string | null>`min(${nativeTerminalHoldHandOffAtSql()})` })
     .from(issueRecoveryActions).where(systemHeldNativeTerminalHoldCondition());
-  return row?.at ? new Date(row.at).getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS : null;
+  return row?.at ? Number(row.at) : null;
 }
