@@ -463,7 +463,7 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
       const answer = await answerPromise;
       expect(answer.status()).toBe(200);
       await expect(tab.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 25_000 });
-      const title = `${agent.name} • Chat • ${company.name} • Paperclip`;
+      const title = `${agent.name} • Chat • All chats • ${company.name} • Paperclip`;
       await expect(tab).toHaveTitle(title);
       await afterPaint(tab);
       const audit = await storageAudit(tab, { userId, text, chatId: chat.id, identifier: chat.identifier });
