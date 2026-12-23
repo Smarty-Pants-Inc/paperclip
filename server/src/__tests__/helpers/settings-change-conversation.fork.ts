@@ -46,6 +46,8 @@ export function settingsChangeFixture() {
     const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void>;
       /** The provider confirms each turn, as the real ones do: only then may the next turn carry the news alone. */
       accepts?: boolean;
+      /** A program that opens the saved session says so, as the real Runner does: only then does the server know which form of the turn it got. */
+      namesResume?: boolean;
       /** The saved session was selected, and the program cannot open it. */
       losesSession?: boolean } = { closes: 0 };
     let execution!: Execution;
@@ -60,7 +62,7 @@ export function settingsChangeFixture() {
         let how: Turn["how"] = opened;
         let turn = Promise.withResolvers<string>();
         let turnId = "";
-        let fresh = opened === "opened";
+        let fresh = opened === "opened", resumed = opened === "recovered";
         return {
           identity: () => identity,
           capabilities: async () => capabilities,
@@ -83,7 +85,8 @@ export function settingsChangeFixture() {
               sourceEventId: `${run!.runner}:${identity.runId}:${sourceSeq}`, sourceSeq, runId: identity.runId,
               normalizedSessionId: identity.sessionId, turnId: id, schemaVersion: 1, priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
             if (fresh) yield event(1, "session.started", { providerSessionId: "provider-thread" });
-            fresh = false;
+            else if (gate.namesResume && resumed) yield event(1, "session.resumed", { providerSessionId: "provider-thread" });
+            fresh = resumed = false;
             yield event(2, gate.accepts ? "turn.accepted" : "turn.started", {});
             await gate.duringTurn?.();
             yield event(3, "item.completed", { kind: "agentMessage", channel: "final", text: gate.says ?? "Done." });
