@@ -81,6 +81,7 @@ import {
   preserveDraftInTab,
   saveDraft,
   clearDraft,
+  isDraftSaved,
   loadDraftAttachments,
   saveDraftAttachments,
   loadDraftSubmission,
@@ -4752,6 +4753,8 @@ const IssueChatComposer = forwardRef<
     useState<ComposerDraftSubmission | null>(() =>
       draftKey ? loadDraftSubmission(draftKey) : null,
     );
+  const uncertainSubmissionRef = useRef(uncertainSubmission);
+  uncertainSubmissionRef.current = uncertainSubmission;
   // Attempts this composer resent and saw confirmed; they settle exactly like
   // a receipt that arrives through the thread.
   const [resentSubmissionIds, setResentSubmissionIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -5024,22 +5027,22 @@ const IssueChatComposer = forwardRef<
 
   useEffect(() => {
     if (!draftKey) return;
-    const flushDraft = () => {
-      if (retiredDraftKeyRef.current !== draftKey && !submittingRef.current) saveDraft(draftKey, bodyRef.current);
-    };
-    window.addEventListener("beforeunload", flushDraft);
-    const stopKeeping = keepDraftAcrossBack(flushDraft, () => {
-      if (retiredDraftKeyRef.current === draftKey || submittingRef.current) return;
-      if (draftTimer.current) clearTimeout(draftTimer.current);
-      draftTimer.current = null;
-      bodyRef.current = loadDraft(draftKey);
-      setBody(bodyRef.current);
-      if (composerAttachmentsRef.current.every((item) => item.status === "attached")) setComposerAttachments(savedAttachments(draftKey));
+    return keepDraftAcrossBack({
+      save: () => {
+        if (retiredDraftKeyRef.current === draftKey || submittingRef.current) return false;
+        if (draftTimer.current) clearTimeout(draftTimer.current);
+        draftTimer.current = null;
+        saveDraft(draftKey, bodyRef.current);
+        return isDraftSaved(draftKey, bodyRef.current);
+      },
+      isPlain: () => retiredDraftKeyRef.current !== draftKey && !submittingRef.current && !uncertainSubmissionRef.current &&
+        !loadDraftSubmission(draftKey) && composerAttachmentsRef.current.every((item) => item.status === "attached"),
+      readAgain: () => {
+        bodyRef.current = loadDraft(draftKey);
+        setBody(bodyRef.current);
+        setComposerAttachments(savedAttachments(draftKey));
+      },
     });
-    return () => {
-      window.removeEventListener("beforeunload", flushDraft);
-      stopKeeping();
-    };
   }, [draftKey]);
 
   useEffect(() => {

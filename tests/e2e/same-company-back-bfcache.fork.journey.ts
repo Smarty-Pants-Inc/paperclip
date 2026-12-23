@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
-import { json, setup } from "./agent-chat.shared";
+import { json, send, setup } from "./agent-chat.shared";
 
 // Playwright turns the browser's back/forward cache off; people have it on.
 test.use({ launchOptions: { ignoreDefaultArgs: ["--disable-back-forward-cache"] } });
@@ -110,32 +110,162 @@ test("a chat restored by Back shows by itself what was written while the person 
 
 // The sidebar opens a chat inside the page that is there, so one chat can stand in two pages of the browser's memory. The older of
 // the two still holds what its message field held when the person left it, and it writes that down when it is left again.
+const field = (page: Page) => page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first();
+
+/** The first chat, left with something in its field; then the second one; then the first again, inside the second one's page; and Back to the first page. */
+async function detour(page: Page, f: Awaited<ReturnType<typeof twoChats>>, steps: { older?: () => Promise<void>; later: () => Promise<void>; name?: string; first?: { text: string; url: string } }) {
+  const first = steps.first ?? f.first;
+  await observe(page);
+  await open(page, first, f.company.id);
+  await steps.older?.();
+  await open(page, f.second, f.company.id);
+  await page.getByRole("link", { name: steps.name ?? "First", exact: true }).first().click();
+  await expect(page.getByText(first.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+  await steps.later();
+  await page.goBack({ waitUntil: "commit" });
+  await expect(page.getByText(f.second.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+  await page.goBack({ waitUntil: "commit" });
+  await expect(page.getByText(first.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+}
+
+/** The person leaves the page as well, and opens the chat anew. */
+async function reopen(page: Page, f: Awaited<ReturnType<typeof twoChats>>, first = f.first) {
+  await page.goto(f.second.url);
+  await expect(page.getByText(f.second.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+  await page.goto(first.url);
+  await expect(page.getByText(first.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+}
+const restored = (page: Page) => page.evaluate(() => (window as unknown as Observed).__restores > 0);
+const note = (fields: Record<string, unknown>) => console.log("same-company-back", JSON.stringify({ utc: new Date().toISOString(), ...fields }));
+
 for (const [before, title] of [["", "an empty field"], ["Older words", "an older draft"]] as const) {
   test(`a draft written later survives Back to a page of the same chat with ${title}`, async ({ page, request }) => {
     const f = await twoChats(request);
     try {
-      const field = page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first();
-      await observe(page);
-      await open(page, f.first, f.company.id);
-      if (before) await field.fill(before);
-      await open(page, f.second, f.company.id);
       const later = `Written later ${randomUUID()}`;
-      await page.getByRole("link", { name: "First", exact: true }).first().click();
-      await expect(page.getByText(f.first.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
-      if (before) await expect(field).toHaveText(before);
-      await field.fill(later);
-      await page.goBack({ waitUntil: "commit" });
-      await expect(page.getByText(f.second.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
-      expect(await back(page, f.first)).toEqual({ restored: true, reasons: [] });
-      await expect.soft(field, "the field of the older page after Back").toHaveText(later, { timeout: 5_000 });
-      // The person leaves this page as well, and opens the chat anew.
-      await page.goto(f.second.url);
-      await expect(page.getByText(f.second.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
-      await page.goto(f.first.url);
-      await expect(page.getByText(f.first.text, { exact: true }).first()).toBeVisible({ timeout: 30_000 });
-      const kept = await field.textContent();
-      console.log("same-company-back", JSON.stringify({ utc: new Date().toISOString(), draftBefore: before, draftLater: later, kept }));
+      await detour(page, f, {
+        older: async () => { if (before) await field(page).fill(before); },
+        later: async () => {
+          if (before) await expect(field(page)).toHaveText(before);
+          await field(page).fill(later);
+        },
+      });
+      expect(await restored(page), "the page came from the browser's memory").toBe(true);
+      await expect.soft(field(page), "the field of the older page after Back").toHaveText(later, { timeout: 5_000 });
+      await reopen(page, f);
+      const kept = await field(page).textContent();
+      note({ draftBefore: before, draftLater: later, kept });
       expect(kept, "the draft when the chat is opened again").toBe(later);
     } finally { await f.restore(); }
   });
 }
+
+// Whatever is more than a draft is not put back into the older page: a send on its way, a waiting message open for a change, a file
+// that did not arrive. Then the page is loaded anew, as it always was.
+test("a message still on its way in a later page is still on its way after Back, and arrives once", async ({ page, request }) => {
+  const f = await twoChats(request);
+  try {
+    const text = `Sent later ${randomUUID()}`, comments = new RegExp(`/api/issues/${f.first.issueId}/comments$`);
+    await detour(page, f, { later: async () => {
+      await page.route(comments, route => route.request().method() === "POST" ? undefined : route.continue()); // no answer
+      await field(page).fill(text);
+      const asked = page.waitForRequest(sent => sent.method() === "POST" && comments.test(new URL(sent.url()).pathname));
+      await field(page).press("Enter");
+      await asked;
+    } });
+    const notice = page.getByTestId("pending-send-notice");
+    const said = await notice.first().innerText({ timeout: 10_000 }).catch(() => null);
+    note({ onItsWay: true, restored: await restored(page), said });
+    expect(said, "the page says that a message is on its way").not.toBeNull();
+    await page.unroute(comments);
+    await reopen(page, f);
+    await expect(notice).toHaveCount(0, { timeout: 60_000 });
+    const stored = (await json(await request.get(`/api/issues/${f.first.issueId}/comments`))) as { body: string }[];
+    expect(stored.filter(comment => comment.body === text)).toHaveLength(1);
+  } finally { await f.restore(); }
+});
+
+test("a draft written later survives Back to a page in which a waiting message was being changed", async ({ page, request }) => {
+  const f = await twoChats(request);
+  try {
+    const later = `Written later ${randomUUID()}`, waiting = "Book the small room.", running = "Provider is streaming and ready to stop.";
+    const chat = await json(await request.post(`/api/companies/${f.company.id}/chats/${f.agent.id}`, { data: {} }));
+    expect(chat.id).toBeTruthy();
+    await page.goto(f.route);
+    await send(page, { action: "hold" });
+    await expect(page.getByText(running).first()).toBeVisible({ timeout: 60_000 });
+    await send(page, waiting);
+    const first = { text: running, url: f.route };
+    await detour(page, f, {
+      first, name: f.agent.name,
+      older: async () => {
+        await page.getByTestId("task-chat-scroller").getByText(waiting).hover();
+        await page.getByRole("button", { name: "Edit message" }).first().click();
+        await expect(field(page)).toHaveText(waiting);
+      },
+      later: async () => { await field(page).fill(later); },
+    });
+    const came = await restored(page), cancel = page.getByRole("button", { name: /^cancel/i });
+    if (await cancel.first().isVisible().catch(() => false)) await cancel.first().click(); // the older page's edit is still open
+    await page.waitForTimeout(1_000);
+    const after = await field(page).textContent();
+    await reopen(page, f, first);
+    const kept = await field(page).textContent();
+    note({ waitingMessageOpen: true, restored: came, draftLater: later, after, kept });
+    expect(kept, "the draft when the chat is opened again").toBe(later);
+  } finally { await f.restore(); }
+});
+
+test("a file added later survives Back to a page in which a file did not arrive", async ({ page, request }) => {
+  const f = await twoChats(request);
+  try {
+    const attach = (name: string) => page.locator('input[type="file"]').last().setInputFiles({ name, mimeType: "text/plain", buffer: Buffer.from("made-up offer") });
+    const uploads = /\/attachments$/, later = `Written later ${randomUUID()}`;
+    await detour(page, f, {
+      older: async () => {
+        await page.route(uploads, route => route.fulfill({ status: 500, contentType: "application/json", body: '{"error":"made-up fault"}' }));
+        await attach("lost.txt");
+        await expect(page.getByText("lost.txt").last()).toBeVisible({ timeout: 20_000 });
+        await page.waitForTimeout(1_000);
+        await page.unroute(uploads);
+      },
+      later: async () => {
+        await field(page).fill(later);
+        const stored = page.waitForResponse(response => response.request().method() === "POST" && uploads.test(new URL(response.url()).pathname) && response.ok());
+        await attach("offer.txt");
+        await stored;
+        await expect(page.getByText("offer.txt").last()).toBeVisible({ timeout: 20_000 });
+        await page.waitForTimeout(1_000);
+      },
+    });
+    const came = await restored(page);
+    await page.waitForTimeout(1_000);
+    await attach("third.txt"); // Back on the page, the person adds one more.
+    await expect(page.getByText("third.txt").last()).toBeVisible({ timeout: 20_000 });
+    await page.waitForTimeout(2_000);
+    await reopen(page, f);
+    const kept = await field(page).textContent();
+    const files = await Promise.all(["offer.txt", "third.txt"].map(async name => await page.getByText(name).count() > 0));
+    note({ fileDidNotArrive: true, restored: came, draftLater: later, kept, files });
+    expect({ kept, files }, "the draft and its files when the chat is opened again").toEqual({ kept: later, files: [true, true] });
+  } finally { await f.restore(); }
+});
+
+test("words the browser could not store are still in the field after Back", async ({ page, request }) => {
+  const f = await twoChats(request);
+  try {
+    await observe(page);
+    await open(page, f.first, f.company.id);
+    await field(page).fill("Stored words");
+    await page.waitForTimeout(1_000);
+    await page.evaluate(() => { Storage.prototype.setItem = () => { throw new DOMException("full", "QuotaExceededError"); }; }); // in this page only
+    const only = `Only on this page ${randomUUID()}`;
+    await field(page).fill(only);
+    await open(page, f.second, f.company.id);
+    expect(await back(page, f.first)).toEqual({ restored: true, reasons: [] });
+    await page.waitForTimeout(1_000);
+    const kept = await field(page).textContent();
+    note({ couldNotStore: true, only, kept });
+    expect(kept).toBe(only);
+  } finally { await f.restore(); }
+});

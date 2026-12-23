@@ -32,6 +32,7 @@ import {
   clearDraft,
   draftOwnerChangedSinceRead,
   loadDraft,
+  isDraftSaved,
   loadDraftAttachments,
   saveDraft,
   saveRestoredDraft,
@@ -452,6 +453,8 @@ export function TaskChatComposer({
     useState<ComposerDraftSubmission | null>(() =>
       draftKey ? loadDraftSubmission(draftKey) : null,
     );
+  const uncertainSubmissionRef = useRef(uncertainSubmission);
+  uncertainSubmissionRef.current = uncertainSubmission;
   const mountedTaskKey = useRef(draftKey);
   const unsavedConfirmedDraft = useRef<{ draftKey: typeof draftKey; attemptId: string } | null>(null);
   useEffect(() => {
@@ -768,23 +771,23 @@ export function TaskChatComposer({
 
   useEffect(() => {
     if (!draftKey) return;
-    const flushDraft = () => {
-      if (!queuedEditRef.current && !submittingRef.current)
+    return keepDraftAcrossBack({
+      save: () => {
+        if (queuedEditRef.current || submittingRef.current) return false;
+        if (draftTimer.current) clearTimeout(draftTimer.current);
+        draftTimer.current = null;
         saveDraft(draftKey, bodyRef.current);
-    };
-    window.addEventListener("beforeunload", flushDraft);
-    const stopKeeping = keepDraftAcrossBack(flushDraft, () => {
-      if (queuedEditRef.current || submittingRef.current || heldSendRef.current || unsavedConfirmedDraft.current?.draftKey === draftKey) return;
-      if (draftTimer.current) clearTimeout(draftTimer.current);
-      draftTimer.current = null;
-      bodyRef.current = loadDraft(draftKey);
-      setBody(bodyRef.current);
-      if (attachmentsRef.current.every((item) => item.status === "attached")) setAttachments(savedAttachments(draftKey));
+        return isDraftSaved(draftKey, bodyRef.current);
+      },
+      isPlain: () => !queuedEditRef.current && !submittingRef.current && !heldSendRef.current && !unsavedConfirmedDraft.current &&
+        !uncertainSubmissionRef.current && !loadDraftSubmission(draftKey) &&
+        attachmentsRef.current.every((item) => item.status === "attached"),
+      readAgain: () => {
+        bodyRef.current = loadDraft(draftKey);
+        setBody(bodyRef.current);
+        setAttachments(savedAttachments(draftKey));
+      },
     });
-    return () => {
-      window.removeEventListener("beforeunload", flushDraft);
-      stopKeeping();
-    };
   }, [draftKey]);
 
   const canAcceptFiles =
