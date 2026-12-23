@@ -937,6 +937,13 @@ const PI_SESSION_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   ".cache/node-gyp",
   ".cache/pnpm",
   ".bun/install/cache",
+  // Fork: the other caches that the product already clears when a sandbox's disk is full (sandbox-cache-reclaim.ts).
+  ".cache/ms-playwright",
+  ".pnpm-store",
+  ".cache/npm",
+  ".cache/yarn",
+  ".cache/pip",
+  ".cache/uv",
 ] as const;
 const RUNNERD_STATE_SCHEMA = "paperclip.runner.durable.state.v1";
 const CODEX_PROVIDER_STATE_SCHEMA = "paperclip.runner.codex-provider-state.v1";

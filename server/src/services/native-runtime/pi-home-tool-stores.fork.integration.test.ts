@@ -74,12 +74,19 @@ describe("a Pi conversation whose home holds a tool's own store", () => {
 
   it.each([true, false])("leaves out exactly what a tool fetches again, nothing that only looks like it (plug-in moves the files: %s)", async plugin => {
     const kept = { ...conversation, ...Object.fromEntries(["go/src/main.go", "go/bin/tool", "scratch/go/pkg/notes.md", ".local/share/notes/a.md",
-      ".local/share/pnpm/global/package.json", ".local/state/pnpm/pnpm-state.json", ".cache/other/index", ".bun/bin/bun", ".bun/install/global/package.json",
+      ".local/share/pnpm/global/package.json", ".local/state/pnpm/pnpm-state.json", ".cache/other/index", ".cache/pip-tools/a", "notes/.cache/uv/a", ".bun/bin/bun", ".bun/install/global/package.json",
       ".config/tool.json", "config/go/env", "data/notes.md", ".npm/_logs/debug.log"].map(path => [`${home}/${path}`, path])) };
     const root = await box({ ...kept, ...Object.fromEntries(["go/pkg/mod/a@1.0.0/a.go", ".local/share/pnpm/store/v11/files/00/a", ".cache/node-gyp/24/node.h",
-      ".cache/pnpm/metadata/a.json", ".bun/install/cache/a.npm", ".npm/_cacache/index", "data/pnpm/store/a", "agent/models.json"].map(path => [`${home}/${path}`, path])) });
+      ".cache/pnpm/metadata/a.json", ".bun/install/cache/a.npm", ".cache/ms-playwright/chromium-1/chrome", ".pnpm-store/v3/files/00/a", ".cache/npm/a", ".cache/yarn/v6/a",
+      ".cache/pip/http/a", ".cache/uv/wheels/a", ".npm/_cacache/index", "data/pnpm/store/a", "agent/models.json"].map(path => [`${home}/${path}`, path])) });
     expect(await save(root, plugin)).toEqual(Object.keys(kept).sort());
   }, 30_000);
+
+  it("leaves out every cache in a home that the product already clears when a sandbox's disk is full", async () => {
+    const { HOME_CACHE_RELATIVE_PATHS } = await import("../sandbox-cache-reclaim.js");
+    const [directory] = resolveNativeHarnessPersistenceProfile(execution).directories;
+    expect(HOME_CACHE_RELATIVE_PATHS.filter(path => !directory!.excludeEntries.some(entry => `${home}/${path}` === entry || `${home}/${path}`.startsWith(`${entry}/`)))).toEqual([]);
+  });
 
   // The server before this one saved the stores too. What it wrote is read by its own sums, which cover every file it holds.
   it("goes on from a save that the server before this one wrote with those stores in it", async () => {
