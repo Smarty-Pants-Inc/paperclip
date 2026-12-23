@@ -15,7 +15,7 @@ import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-com
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
 import { isPreDispatchExecutionWaitVerified } from "./pre-dispatch-execution-wait.js";
-import { UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
+import { CONTINUED_FROM_LAST_SAVE_NOTICE, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { CONTINUE_FROM_SAVED_STATE_TEXT, gitStateSaveRest, gitStateSaveRestCauseText, readSystemRecovery,
   savedFilesUnrecoverable, unrecoverableSavedFilesFailure, unrecoverableSavedFilesNotice } from "./system-recovery-state.js";
@@ -943,7 +943,8 @@ export async function admitExplicitNativeContinuation(input: {
   for (const action of actions) {
     await tx.update(issueRecoveryActions).set({
       status: "resolved", outcome: "cancelled", resolvedAt: new Date(), updatedAt: new Date(),
-      nextAction: unrecoverable ? unrecoverableSavedFilesNotice(unrecoverable)
+      nextAction: unrecoverable && givenUp ? "Continued from the last save. Files changed since then may be missing." // Fork
+        : unrecoverable ? unrecoverableSavedFilesNotice(unrecoverable)
         : "The user started a fresh conversation turn. Prior action outcomes remain recorded.",
       resolutionNote: "The user continued after the prior execution stopped. No action outcomes were inferred.",
       wakePolicy: null, monitorPolicy: null,
@@ -960,7 +961,8 @@ export async function admitExplicitNativeContinuation(input: {
   }
   if (unrecoverable) {
     const { issueService } = await import("./issues.js");
-    await issueService(db).addComment(issueId, unrecoverableSavedFilesNotice(unrecoverable), {}, {
+    // Fork: in the task's own folder the turn begins from the last saved files.
+    await issueService(db).addComment(issueId, givenUp ? CONTINUED_FROM_LAST_SAVE_NOTICE : unrecoverableSavedFilesNotice(unrecoverable), {}, {
       authorType: "system",
       presentation: { ...systemNoticePresentation({ tone: "warning", title: "Some files were not recovered" }),
         detailsDefaultOpen: true },
@@ -968,7 +970,7 @@ export async function admitExplicitNativeContinuation(input: {
         sourceRunId: String(unrecoverableSource!.evidence.runId), successorRunId: input.successorRunId,
         sections: [{ title: "Recovery", rows: [
           { type: "run_link", label: "Stopped run", runId: String(unrecoverableSource!.evidence.runId), title: "Earlier work" },
-          { type: "run_link", label: "Continuing run", runId: input.successorRunId, title: "New workspace" },
+          { type: "run_link", label: "Continuing run", runId: input.successorRunId, title: givenUp ? "Last save" : "New workspace" },
           { type: "key_value", label: "Recovery reason", value: unrecoverable.code },
         ] }] },
     }, tx);

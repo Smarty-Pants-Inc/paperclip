@@ -7,9 +7,9 @@ import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, expect } from "vitest";
-import { issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
-import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { remoteWorkspaceRunReferenceSchema, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -19,6 +19,8 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { updateSystemRecovery } from "../system-recovery.js";
+import { failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { reconcileRetainedWorkspaces } from "../workspace-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
@@ -168,5 +170,30 @@ describeEmbeddedPostgres("Retry on a task that works in a sandbox", () => {
     await expectSameConversation(first, (await t.runs()).at(-1)!, [0, 1, 2]);
     expect(await t.heard(MORE)).toBe(1);
     expect(await t.runs()).toHaveLength(4);
+  }, 240_000);
+
+  // As after a save that ends for good: its files are lost, and nobody has to try again.
+  boxIt("says before and after Retry that it goes on from the last save, to the person and to the agent, once", async () => {
+    const first = await firstTurn(), box = folder(first).providerLeaseId;
+    await t.db.execute(sql`update execution_workspaces set metadata = metadata || jsonb_build_object('config', coalesce(metadata->'config', '{}'::jsonb)
+      || ${JSON.stringify({ runtimeProvisionCommand: "echo prepared >> setup.txt" })}::jsonb) where source_issue_id = ${t.issueId}`);
+    refuse((method, params) => (params.lease?.providerLeaseId ?? params.providerLeaseId) === box && (method === "environmentSyncOut"
+      || (method === "environmentSyncIn" && JSON.stringify(params).includes("runtime-context.json"))));
+    await t.say(WORDS);
+    await t.drain();
+    const saving = async () => (await t.holds()).find(hold => readSystemRecovery(hold.evidence)?.state === "scheduled");
+    for (let n = 0; n < 6 && !await saving(); n++) await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+    const hold = (await saving())!, state = readSystemRecovery(hold.evidence)!;
+    const source = { companyId: t.companyId, issueId: t.issueId, runId: state.sourceRunId, actionId: hold.id };
+    expect(await updateSystemRecovery(t.db, source, state, failSystemRecovery(state, new SystemRecoveryFailure("historical_source_missing", "use_alternative_strategy")))).toBe(true);
+    const card = (await t.holds()).find(row => row.id === hold.id)!;
+    expect(card.nextAction).toBe("Your agent's latest files couldn't be saved. Press Retry to continue from the last save, without the files changed since then.");
+    await press();
+    await expectSameConversation(first, await answered(WORDS), [0, 1]);
+    const notices = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(comment => comment.metadata?.kind === UNRECOVERED_FILES_NOTICE_KIND);
+    expect(notices.map(notice => notice.body)).toEqual(["Your agent is continuing from the last save. Files changed since then may be missing."]);
+    await t.say(MORE);
+    await expectSameConversation(first, await answered(MORE), [0, 1, 2]);
+    expect((await t.turns()).map(turn => turn.text!.includes("The files changed after the last save were not brought over; do again what you need."))).toEqual([false, true, false]);
   }, 240_000);
 });

@@ -1,5 +1,6 @@
 // Fork: a later attempt prevents applying an accepted result, not preserving its files.
 import { randomUUID } from "node:crypto";
+import { matchesUnrecoveredFilesNotice, UNRECOVERED_FILES_NOTICE_KIND } from "@paperclipai/shared";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb,
@@ -349,9 +350,15 @@ describe("continuing a chat after its saved result was overtaken", () => {
         await f.retry();
         const runs = await f.successors();
         expect(runs, JSON.stringify((await f.wakes()).map(w => w.payload?.executionWait))).toHaveLength(1);
-        // The task's own saved folder holds nothing unsaved, so the Retry goes on there.
+        // The task's own saved folder holds nothing unsaved, so the Retry goes on there, and the person reads from where.
         expect(runs[0]!.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: f.c });
         expect(runs[0]!.contextSnapshot?.explicitUserContinuation).not.toHaveProperty("readiness");
+        const notices = (await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId)))
+          .filter(comment => comment.metadata?.kind === UNRECOVERED_FILES_NOTICE_KIND);
+        expect(notices.map(notice => notice.body)).toEqual(["Your agent is continuing from the last save. Files changed since then may be missing."]);
+        expect(matchesUnrecoveredFilesNotice(notices[0]!.body, notices[0]!.presentation?.kind)).toBe(true);
+        const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.source.actionId));
+        expect(action?.nextAction).toBe("Continued from the last save. Files changed since then may be missing.");
       } else {
         await f.send("Keep the existing recovery option.");
         const [wake] = await f.wakes();

@@ -104,6 +104,7 @@ export function buildNativeContinuationPrompt(input: {
   const events = {
     ...(settingsChangeNotice ? { settingsChangeNotice } : {}),
     ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
+    ...(wake.filesNotBroughtOver ? { taskFiles: wake.filesNotBroughtOver } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
     ...(typeof held === "string" ? { tasksHeldByOtherRuns: { state: "active", advisory: held } }
