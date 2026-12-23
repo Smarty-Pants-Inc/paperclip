@@ -5600,7 +5600,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           "warm runner connection interrupted; waiting for re-authentication before authority rotation",
         );
       }
-      if (await this.#runnerHasExitedDuringWait(exitProbe)) {
+      if (await this.#runnerHasExitedDuringWait(exitProbe) && !this.#bringsRunnerBack()) {
         throw new Error(
           "native_runner_warm_attachment_runner_exited: runner exited before authority rotation",
         );
@@ -11120,6 +11120,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       commands: core.store.state.commands,
       carriedCommandCount: carried,
     });
+  }
+
+  /**
+   * Fork: whether an exited Runner is started again by this transport itself (#watchRunner). For a run that waits for its warm Runner
+   * that is one more reconnect: nothing of the run was sent yet, and the Runner comes back with the conversation. When the
+   * transport gives up, it fails, and that ends the wait.
+   */
+  #bringsRunnerBack(): boolean {
+    return this.#startupComplete && !this.#closed && this.#failure === null && this.options.runnerReconnectGraceMs !== undefined
+      && Boolean(this.#handle?.restart) && this.#handle?.isExitConfirmed?.() !== false && !(this.#releaseEpisode && !this.#releaseEpisode.claimed);
   }
 
   #recoverOrFailRunnerProcess(handle: RunnerProcessHandle, detail: string): void {

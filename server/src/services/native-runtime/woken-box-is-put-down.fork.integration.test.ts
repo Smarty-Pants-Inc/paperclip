@@ -187,6 +187,35 @@ describeEmbeddedPostgres("a sandbox that a wake started for nothing", () => {
       } finally { t.provider.stop = undefined; await t.close(); }
     }, 240_000);
 
+  // The server that still holds the session can learn of that stop only while the next message is being handed to its Runner.
+  boxIt("answers in the same conversation when the server finds its Runner gone only while the next message waits for it", async () => {
+    const { t, box, cleanUp } = await wokenForNothing({ newestSaved: false, cannotStop: false, newRefused: true });
+    const manager = t.pluginWorkerManager, call = manager.call.bind(manager);
+    try {
+      let stopped = false, held = 0, handedOver: () => void = () => undefined;
+      const handover = new Promise<void>(resolve => { handedOver = resolve; });
+      manager.call = (async (...args: Parameters<typeof call>) => {
+        const [, method, params] = args, words = JSON.stringify((params as { args?: unknown }).args ?? "");
+        if (method === "environmentStopLease") stopped = true;
+        // The run asks for the way to its Runner right before it waits for it.
+        if (method === "environmentRunnerIngressEndpoint") handedOver();
+        // The look at the Runner's process, by the server that holds the session.
+        if (stopped && !held && method === "environmentExecute" && words.includes("expected_nonce=$2")) {
+          held++;
+          await handover;
+        }
+        return call(...args);
+      }) as typeof manager.call;
+      await cleanUp();
+      t.provider.resume = undefined;
+      const last = await goesOn(t, true);
+      expect(held, "the look came after the hand-over began").toBe(1);
+      expect(last.nativeSessionId).toBe((await t.runs())[0]!.nativeSessionId);
+      expect((await t.turns()).filter(turn => turn.text!.includes("And May?")).map(turn => turn.before), "once, and it knows both turns before").toEqual([2]);
+      expect([...t.boxes.keys()], "in the same sandbox").toEqual([box]);
+    } finally { manager.call = call as typeof manager.call; await t.close(); }
+  }, 240_000);
+
   boxIt("is an ordinary sandbox again once a run has it, also when its provider hands back all it was given", async () => {
     const { t, box, cleanUp } = await wokenForNothing({ newestSaved: false, cannotStop: false, newRefused: true });
     try {
