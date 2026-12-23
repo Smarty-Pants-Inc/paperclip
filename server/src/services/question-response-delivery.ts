@@ -26,7 +26,6 @@ import {
 } from "@paperclipai/shared";
 import { unreadSteeredMessageIds, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isUniqueViolation } from "../db-errors.js";
-import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
@@ -1234,7 +1233,9 @@ export function questionResponseDeliveryService(
           .then(({ reconsiderQueuedCommentSteering }) => reconsiderQueuedCommentSteering(db, { companyId, issueId, agentId }))
           .catch(() => logger.warn({ issueId, interactionId }, "question response steering could not start; answer remains queued"));
       }
-      getTelemetryClient()?.trackDynamic("question_response.delivery", {
+      // Loaded here, not at import: this module is imported by much of the run and answer code, and none of it should reach the
+      // telemetry client (the posthog transport and its event shapes) by importing it.
+      (await import("../telemetry.js")).getTelemetryClient()?.trackDynamic("question_response.delivery", {
         adapter: input.adapter,
         outcome: input.mode ?? "failed",
       });
