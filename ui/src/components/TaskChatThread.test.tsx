@@ -7909,15 +7909,22 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
   it("aligns the runner status header with the fast-reply text when the agent identity is omitted", () => {
     const { run, prompt, receipt, props } = exchange();
     render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
-    const identityRow = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
-    const statusHeader = container.querySelector('[data-testid="task-chat-turn-status-header"]');
-    const receiptBody = container.querySelector('#comment-receipt [data-testid="task-chat-agent-bubble"]');
-    const activityTail = container.querySelector('[data-testid="task-chat-current-activity"]');
+    // Fork: only the dock says Working. An empty turn has no second identity or activity placeholder.
+    expect(container.querySelector('[data-testid="task-chat-status-line"] .task-chat-status-label')?.textContent).toBe("Working");
+    expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-current-activity"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-runner-turn"] [data-testid="task-chat-runner-identity-row"]')).toBeNull();
+    expect(container.querySelector('#comment-receipt [data-testid="task-chat-agent-bubble"]')?.className).toContain("px-1");
 
-    expect(statusHeader?.textContent).toContain("Working");
-    expect(receiptBody?.className).toContain("px-1");
-    expect(activityTail?.className).toContain("px-1");
-    expect(identityRow?.className).toContain("px-1");
+    const progress = assistantEntry(run.startedAt, "Inspecting storage.", "progress");
+    nativeTranscriptState.transcriptByRun.set(run.id, [progress]);
+    render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
+    const activity = Array.from(container.querySelectorAll('[data-conversation-text="progress"]'))
+      .find(element => element.textContent === progress.text);
+    expect(activity?.className).toContain("px-1");
+    expect(container.textContent!.split(receipt.body)).toHaveLength(2);
+    expect(container.textContent!.indexOf(receipt.body)).toBeLessThan(container.textContent!.indexOf(progress.text));
+    expect(container.querySelectorAll('[data-testid="task-chat-agent-identity"]')).toHaveLength(1);
 
     render(<TaskChatThread {...props} comments={[prompt]} activeRun={run} />);
     const identityRowWithAgent = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
