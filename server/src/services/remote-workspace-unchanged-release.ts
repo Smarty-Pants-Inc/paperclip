@@ -106,7 +106,7 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
-  if (!runId || !authority.dirty || !authority.snapshotId || !readUnchangedBaseline(workspace.metadata)) return null;
+  if (!runId || !authority.dirty || !readUnchangedBaseline(workspace.metadata)) return null;
   // Never wait on a writer run another transaction holds; that owner settles it.
   const [writer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, workspace.companyId), eq(heartbeatRuns.id, runId))).for("update", { skipLocked: true });

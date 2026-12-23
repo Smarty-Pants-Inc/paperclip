@@ -25,6 +25,13 @@ export const REMOTE_WORKSPACE_RESTORE_NEXT_ACTION =
   "The saved work could not be put back into the sandbox, so no agent work started. The saved version was kept. "
   + "Press Retry to start again from it.";
 
+/** Fork: the task's save is not there, and no other saved folder was found that proves the store to be the right one. A person decides. */
+export const REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION =
+  "The store doesn't have this task's saved files. Paperclip then looked for up to eight older saved folders of this company and "
+  + "found none there. So the storage settings may be wrong, and no agent work started. "
+  + "Check the storage settings, or bring the files back into the store, and then write to the task again. "
+  + "Press Retry to go on without the saved files, in a new folder.";
+
 export const RETRY_FROM_SAVED_WORK_NEXT_ACTION =
   "This attempt could not be finished. Press Retry to start it again from the saved work.";
 
@@ -595,10 +602,13 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     errorSummary?: string | null;
     failedStage?: string | null;
     previousSessionUnconfirmed?: boolean;
+    /** Fork: the store didn't have the run's saved folder, and a person's Retry goes on without it. */
+    savedFilesMissing?: boolean;
     resultJson?: Record<string, unknown> | null;
   } | null | undefined;
 }): StrandedRecoveryEscalationNotice {
-  const scanNotice = WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
+  const scanNotice = input.sourceRun?.savedFilesMissing
+    ? { title: "Saved files are missing", nextAction: REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION } : WORKSPACE_SCAN_NOTICES[input.sourceRun?.errorCode ?? ""];
   const retriesItself = TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && input.continuesAutomatically === true;
   const workspaceScan = scanNotice && TEMPORARY_SETUP_CODES.has(input.sourceRun?.errorCode ?? "") && !retriesItself
     ? { ...scanNotice, nextAction: scanNotice.nextAction.replace(AUTOMATIC_RETRY_SENTENCE, MANUAL_RETRY_SENTENCE) }

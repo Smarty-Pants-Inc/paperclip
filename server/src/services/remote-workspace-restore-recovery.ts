@@ -1,8 +1,9 @@
 import { and, eq } from "drizzle-orm";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { retryGoesOnWithout } from "./remote-workspace-missing-save-reason.fork.js";
 import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
-import { REMOTE_WORKSPACE_RESTORE_NEXT_ACTION } from "./recovery/stranded-notice.js";
+import { REMOTE_WORKSPACE_RESTORE_NEXT_ACTION, REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION } from "./recovery/stranded-notice.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 
@@ -45,7 +46,7 @@ export async function escalateRemoteWorkspaceRestoreFailure(db: Db, run: Run): P
         restoreFailure: run.error,
         executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
       },
-      nextAction: REMOTE_WORKSPACE_RESTORE_NEXT_ACTION,
+      nextAction: retryGoesOnWithout(run.error) ? REMOTE_WORKSPACE_STORE_EMPTY_NEXT_ACTION : REMOTE_WORKSPACE_RESTORE_NEXT_ACTION,
       maxAttempts: null,
       wakePolicy: null,
       createOnly: true,
