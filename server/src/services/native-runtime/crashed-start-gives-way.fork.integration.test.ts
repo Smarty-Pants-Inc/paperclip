@@ -7,9 +7,9 @@ import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agents, heartbeatRuns, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
@@ -17,7 +17,9 @@ import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { deploymentNotifications } from "../deployment-notifications.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { settleAnsweredFailureNotice } from "./answered-failure-notice.fork.js";
 import { loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { liveWarmConversationOwner } from "./native-restart-recovery.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -126,6 +128,31 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     expect(await t.opens()).toEqual([opened, ...Array.from({ length: resumes }, () => ({ event: "resume", thread: opened!.thread }))]);
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
     expect(await t.heard(WORDS)).toBe(1);
+    // Nothing is left to ask: the card of the failed start went with the answer.
+    expect(await issueRecoveryActionService(t.db).getActiveForIssue(t.companyId, t.issueId)).toBeNull();
+  }
+
+  /** The answer took the failed start's card with it. Put back once more, that card closes again; any other one stays. */
+  async function onlyItsOwnCard(firstId: string) {
+    const last = (await t.runs()).at(-1)!;
+    const failed = (await t.runs()).at(-2)!, scope = { companyId: t.companyId, issueId: t.issueId, runId: last.id };
+    const [card] = await t.db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, t.issueId),
+      eq(issueRecoveryActions.cause, "native_provider_process_crashed"), sql`${issueRecoveryActions.evidence}->>'runId' = ${failed.id}`));
+    const after = async (evidence: Record<string, unknown>, person: string = t.owner) => {
+      let status: string | undefined;
+      const undo = new Error("undo");
+      await expect(t.db.transaction(async tx => {
+        const db = tx as unknown as typeof t.db;
+        await tx.update(issueRecoveryActions).set({ status: "active", outcome: null, resolvedAt: null, evidence: { ...card!.evidence, ...evidence } }).where(eq(issueRecoveryActions.id, card!.id));
+        if (person !== t.owner) await tx.update(heartbeatRuns).set({ responsibleUserId: person }).where(eq(heartbeatRuns.id, last.id));
+        await settleAnsweredFailureNotice(db, scope);
+        [{ status }] = await tx.select({ status: issueRecoveryActions.status }).from(issueRecoveryActions).where(eq(issueRecoveryActions.id, card!.id)) as [{ status: string }];
+        throw undo;
+      })).rejects.toBe(undo);
+      return status;
+    };
+    expect([await after({}), await after({ runId: firstId }), await after({ systemRecovery: { ...card!.evidence.systemRecovery as object, state: "running" } }), await after({}, "somebody else")])
+      .toEqual(["resolved", "active", "active", "active"]);
   }
 
   boxIt.each([["Retry", false], ["Retry", true], ["the server's own repeat", true]] as const)(
@@ -144,6 +171,7 @@ describeEmbeddedPostgres("a start that fell before its turn", () => {
     await expectSameConversation(first, starts);
     expect(t.boxes.size).toBe(1);
     expect(await readFile(good)).toEqual(saved);
+    if (next === "Retry" && !cutOff) await onlyItsOwnCard(first.id);
   }, 400_000);
 
   boxIt.each([false, true])("another server goes on with the saved conversation in the same sandbox, the fallen Runner cut off: %s", async cutOff => {

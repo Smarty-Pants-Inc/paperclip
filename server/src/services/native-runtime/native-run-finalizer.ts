@@ -9,6 +9,7 @@ import { isWorkspaceGitOperationInProgress, workspaceGitSettingRefusal, workspac
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeRecoveryNotices } from "../native-recovery-notice-notifications.js";
 import { resolveCommittedNativeRecoveryNotices } from "./native-recovery-notices.js";
+import { settleAnsweredFailureNotice } from "./answered-failure-notice.fork.js";
 import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token-lease-settlement.js";
 import { notifyNativeRunProjection } from "../native-run-projection-notifications.js";
 import { projectCommittedRun, recoveredExecutionFailureMetadata, recoveredFailedLivenessFields, settleNativeTerminalWake } from "./native-run-projection.js";
@@ -1838,6 +1839,8 @@ export async function finalizeNativeRun(input: {
       })(),
       !input.skipNativeRecoveryNotices
         ? resolveCommittedNativeRecoveryNotices(input.db, { companyId: admittedRun.companyId, runId: admittedRun.id, issueId: coordinator.issueId })
+            // Fork: and the card of the failed start that this run went on from.
+            .then(() => settleAnsweredFailureNotice(input.db, { companyId: admittedRun.companyId, runId: admittedRun.id, issueId: coordinator.issueId }))
         : Promise.resolve(),
       input.projectRunStatus && !input.skipExternalAgentSettlement
         ? input.db.select({
@@ -2709,6 +2712,8 @@ export async function finalizeNativeRun(input: {
         })(),
         finalizationPhase === "committed" && !input.skipNativeRecoveryNotices
           ? resolveCommittedNativeRecoveryNotices(input.db, { companyId: run.companyId, runId: run.id, issueId: coordinator.issueId })
+            // Fork: and the card of the failed start that this run went on from.
+            .then(() => settleAnsweredFailureNotice(input.db, { companyId: run.companyId, runId: run.id, issueId: coordinator.issueId }))
           : Promise.resolve(),
         input.projectRunStatus && updatedRun && !input.skipExternalAgentSettlement
           ? reconcileMuseNativeTerminalRun(input.db, updatedRun)
