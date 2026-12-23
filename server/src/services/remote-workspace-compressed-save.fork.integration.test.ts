@@ -119,10 +119,12 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   let damaging: ((archive: Buffer) => Buffer) | null = null;
   const excludedCompanyIds: string[] = [];
   let beforeGet: ((key: string) => Promise<void>) | undefined;
+  /** What the store answers to a deletion instead of doing it: 403 without the permission, 503 in an outage. */
+  let refuseDelete: 403 | 503 | undefined;
   let s3: ReturnType<typeof createMaintenanceS3Boundary>;
   aroundEach(async run => {
-    beforeGet = undefined;
-    s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, beforeGet: async key => beforeGet?.(key) });
+    beforeGet = undefined; refuseDelete = undefined;
+    s3 = createMaintenanceS3Boundary({ workspaceSnapshots: true, beforeGet: async key => beforeGet?.(key), refuseDelete: () => refuseDelete });
     await withMaintenanceProvider(s3.server, async endpoint => {
       storage = createStorageService(createS3StorageProvider({ bucket: "maintenance-test", region: "us-east-1", endpoint, forcePathStyle: true }));
       await run();
@@ -285,7 +287,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   }
 
   /** One pass of the cleanup of replaced saves, which an operator has to switch on. */
-  const cleanUp = (at = new Date()) => remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on", excludedCompanyIds, now: () => at }).tick();
+  const cleanUp = (at = new Date(), store = storage) =>
+    remoteWorkspaceSnapshotRetentionService(db, { storage: store, mode: "on", excludedCompanyIds, now: () => at }).tick();
 
   const load = async (workspaceId: string, snapshotId: string) => {
     const archivePath = path.join(directory, `${randomUUID()}.pcws`);
@@ -577,6 +580,41 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await expectFirstNote(workspaceId, older.id);
   }, 120_000);
 
+  /** The requests about these saves that reach the store during `work`, such as "HEAD older". The test's own uploads don't count. */
+  const asked = async (saves: Record<string, { id: string }>, work: () => Promise<unknown>) => {
+    const from = s3.snapshot().requests.length;
+    await work();
+    return s3.snapshot().requests.slice(from).filter(request => request.method !== "PUT").flatMap(({ method, path }) =>
+      Object.keys(saves).filter(name => path.includes(saves[name]!.id)).map(name => `${path.includes("prefix=") ? "LIST" : method} ${name}`));
+  };
+  // The minutes at which the cleanup may try again after each refusal: 15 minutes, 1, 4, 16 and 64 hours apart.
+  const TRIES = [0, 15, 75, 315, 1275, 5115];
+  const eachTry = (...requests: string[]) => Object.fromEntries(TRIES.map(minutes => [minutes, requests]));
+  /** Scan at each of those minutes, a minute before each, and over months. Returns what each scan asked, if anything. */
+  const scan = async (from: number, saves: Record<string, { id: string }>, tick: (at: Date) => Promise<unknown> = cleanUp) => {
+    const requests: Record<number, string[]> = {};
+    for (const minutes of [...TRIES.flatMap(minute => minute ? [minute - 1, minute] : [0]), ...[7, 30, 90, 180].map(days => days * 1440)]) {
+      const seen = await asked(saves, () => tick(new Date(from + minutes * 60_000)));
+      if (seen.length) requests[minutes] = seen;
+    }
+    return requests;
+  };
+  const later = (from: number) => from + 181 * 86400_000;
+  const retire = async (workspaceId: string, snapshotId: string) => {
+    const actorId = randomUUID();
+    await db.insert(authUsers).values({ id: actorId, name: "Owner", email: `${actorId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ principalType: "user", principalId: actorId, companyId: ids.company, membershipRole: "owner" });
+    await retireWorkspaceSnapshot(db, { companyId: ids.company, workspaceId, snapshotId, actorId });
+  };
+  /** A save that is due and the one that replaced it, alone in their workspace. */
+  const replaced = async (compressed: { older: boolean; latest: boolean }) => {
+    const { workspaceId, saved: older } = await saveNext(null, "first\n", compressed.older);
+    await cleanUpWhenDue(older.parentSnapshotId!);
+    const { saved: latest } = await saveNext(workspaceId, "second\n", compressed.latest);
+    await cleanUp();
+    return { workspaceId, older, latest, due: (await snapshot(older.id)).deleteAfter!.getTime() };
+  };
+
   it("deletes a compressed save that its owner retires, without a replacement that restores", async () => {
     const { workspaceId, saved: retired } = await saveNext(null, "first\n", true);
     const { saved: latest } = await saveNext(workspaceId, "second\n", false);
@@ -585,10 +623,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await cleanUpWhenDue(retired.id);
     await expectKept(retired.id);
 
-    const actorId = randomUUID();
-    await db.insert(authUsers).values({ id: actorId, name: "Owner", email: `${actorId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(companyMemberships).values({ principalType: "user", principalId: actorId, companyId: ids.company, membershipRole: "owner" });
-    await retireWorkspaceSnapshot(db, { companyId: ids.company, workspaceId, snapshotId: retired.id, actorId });
+    await retire(workspaceId, retired.id);
     await cleanUp();
     expect(await state(retired)).toEqual(["superseded", true]);
     await cleanUpWhenDue(retired.id);
@@ -751,10 +786,10 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     return { workspaceId, older, bad, root, save, due };
   }
 
-  it("stops after six refused restores across workers, warns once and releases both saves under a good descendant", async () => {
+  it("stops after six refused restores across workers, then asks for neither save, warns once and releases both under a good descendant", async () => {
     const { workspaceId, older, bad, root, save, due } = await damagedCheckpoint();
     const before = await snapshot(bad.id);
-    const reads: number[] = [], warnings: unknown[] = [];
+    const warnings: unknown[] = [];
     // Observe Pino's serialized lines, without replacing the logger or its destination.
     const logs = channel("tracing:pino_asJson:end");
     const collect = (event: unknown) => {
@@ -762,24 +797,11 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       if (line.snapshotId === bad.id && line.code === "snapshot_restore_exhausted") warnings.push(line);
     };
     logs.subscribe(collect);
-    let elapsed = 0;
-    beforeGet = async key => { if (key === bad.objectKey) reads.push(elapsed); };
     try {
-      const scan = async (minutes: number) => {
-        elapsed = minutes;
-        await cleanUp(new Date(due + minutes * 60_000));
-        await expectKept(older.id);
-      };
-      for (const minute of [0, 15, 75, 315, 1275, 5115]) {
-        if (minute) await scan(minute - 1);
-        await scan(minute);
-      }
-      for (const days of [7, 30, 90, 180]) await scan(days * 1440);
-    } finally {
-      beforeGet = undefined;
-      logs.unsubscribe(collect);
-    }
-    expect(reads).toEqual([0, 15, 75, 315, 1275, 5115]);
+      // No scan in between, and none after the sixth refusal, asks for either save.
+      expect(await scan(due, { older, bad }, async at => { await cleanUp(at); expect(await snapshot(older.id)).toMatchObject({ status: "committed", deleteAfter: null }); }))
+        .toEqual(eachTry("HEAD older", "HEAD bad", "GET bad"));
+    } finally { logs.unsubscribe(collect); }
     expect(warnings).toEqual([expect.objectContaining({ level: 40, errorCode: "remote_workspace_archive_file_hash_mismatch" })]);
     const after = await snapshot(bad.id);
     expect(after).toEqual({ ...before, metadata: expect.objectContaining(before.metadata!) });
@@ -788,7 +810,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await fs.writeFile(path.join(root, "notes.txt"), "third\n".repeat(2000));
     const latest = await save();
     expect(latest).toMatchObject({ format: COMPRESSED, parentSnapshotId: bad.id });
-    await cleanUp(new Date(due + 181 * 86400_000));
+    await cleanUp(new Date(later(due)));
     await cleanUpWhenDue(older.id);
     expect([await state(older), await state(bad), await state(latest)]).toEqual([["deleted", false], ["deleted", false], ["committed", true]]);
     expect((await download("notes.txt")).toString()).toBe("third\n".repeat(2000));
@@ -814,10 +836,11 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await expectKept(older.id);
     await cleanUp(new Date(due + 75 * 60_000));
     expect(reads).toEqual([true, false]);
-    expect(await snapshot(replacement.id)).toEqual(before);
     await cleanUpWhenDue(older.id);
     expect(reads).toEqual([true, false, true, false, false]);
     expect(await state(older)).toEqual(["deleted", false]);
+    // The deletion ends the count of the earlier refusals.
+    expect(await snapshot(replacement.id)).toEqual(before);
   }, 120_000);
 
   it("does not charge a store outage or a stopped worker against the six refusals", async () => {
@@ -844,6 +867,87 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       await expectKept(older.id);
     }
     expect(reads).toEqual([15, 75, 315, 1275, 5115]);
+  }, 120_000);
+
+  it.each([["a compressed save behind an ordinary one", true], ["an ordinary save behind a compressed one", false]])("asks only six times for the missing file of %s", async (_, compressed) => {
+    const { workspaceId, older, latest, due } = await replaced({ older: compressed, latest: !compressed });
+    await storage.deleteObject(ids.company, older.objectKey!);
+    expect(await scan(due, { older, latest })).toEqual(eachTry("HEAD older"));
+    expect(await snapshot(older.id)).toMatchObject({ status: "committed", deleteAfter: null, lastError: null });
+    expect((await download("notes.txt")).toString()).toBe("second\n".repeat(2000));
+    if (!compressed) return;
+    // The owner's decision gives it six new tries, and no more.
+    await retire(workspaceId, older.id);
+    expect(await scan(later(due), { older, latest })).toEqual(eachTry("HEAD older"));
+    expect((await snapshot(older.id)).status).toBe("committed");
+  }, 120_000);
+
+  it("does not download a replacement again that was damaged between its restore and the check under lock", async () => {
+    const { workspaceId, older, latest, due } = await replaced({ older: false, latest: true });
+    beforeGet = async key => {
+      if (key !== latest.objectKey || await canReplace(latest.id)) return;
+      await storage.putFile({ companyId: ids.company, namespace: "workspace-snapshots", objectKey: key, originalFilename: null,
+        contentType: "application/octet-stream", body: randomBytes(latest.byteSize!) });
+    };
+    // One worker, which keeps the answer of a restore for 15 minutes.
+    let now = new Date(due);
+    const worker = remoteWorkspaceSnapshotRetentionService(db, { mode: "on", storage, excludedCompanyIds, now: () => now });
+    const refused = ["HEAD older", "HEAD latest", "GET latest"];
+    expect(await scan(due, { older, latest }, at => { now = at; return worker.tick(); })).toEqual({ ...eachTry(...refused), 0: [...refused, ...refused] });
+    await expectKept(older.id);
+    await expectFirstNote(workspaceId, older.id);
+  }, 120_000);
+
+  it("asks for nothing while a run that can be recovered still needs the replaced save", async () => {
+    const { older, latest, due } = await replaced({ older: false, latest: true });
+    // The run that wrote the newer save is a retry of the one that wrote the older save, and the task is open.
+    await db.update(heartbeatRuns).set({ retryOfRunId: older.sourceRunId }).where(eq(heartbeatRuns.id, latest.sourceRunId!));
+    expect(await scan(due, { older, latest })).toEqual({});
+    expect(await snapshot(older.id)).toMatchObject({ status: "superseded", deleteAfter: null,
+      metadata: { retentionPin: { kind: "run", runId: older.sourceRunId }, retentionDueAt: new Date(due).toISOString() } });
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, ids.issue));
+    await cleanUp(new Date(later(due)));
+    expect([await state(older), await state(latest)]).toEqual([["deleted", false], ["committed", true]]);
+  }, 120_000);
+
+  it("stops after six refused deletions, keeps the save, and deletes it once its owner retires it", async () => {
+    const { workspaceId, older, latest, due } = await replaced({ older: true, latest: false });
+    // An outage is no refusal: a deletion that fails in one is tried again every 15 minutes, and none of the six is used up.
+    refuseDelete = 503;
+    for (let minutes = 0; minutes < 7 * 15; minutes += 15) {
+      await cleanUp(new Date(due + minutes * 60_000));
+      expect(await snapshot(older.id)).toMatchObject({ status: "delete_requested", deleteAfter: new Date(due + (minutes + 15) * 60_000) });
+    }
+    refuseDelete = 403;
+    const checked = ["HEAD older", "HEAD latest", "GET latest"];
+    expect(await scan(due + 7 * 15 * 60_000, { older, latest }))
+      .toEqual(eachTry(...checked, ...checked, ...checked, "LIST older", "LIST older", "DELETE older"));
+    await expectKept(older.id);
+    await expectFirstNote(workspaceId, older.id);
+
+    refuseDelete = undefined;
+    await retire(workspaceId, older.id);
+    await cleanUp(new Date(later(due)));
+    await cleanUpWhenDue(older.id);
+    expect([await state(older), await state(latest)]).toEqual([["deleted", false], ["committed", true]]);
+  }, 120_000);
+
+  it("does not charge a store outage against the save that should go, or against its replacement under lock", async () => {
+    const { older, latest, due } = await replaced({ older: true, latest: true });
+    const unreachable = createStorageService(createS3StorageProvider({ bucket: "maintenance-test", region: "us-east-1", endpoint: "http://127.0.0.1:1", forcePathStyle: true }));
+    for (let scans = 0; scans < 7; scans++) await cleanUp(new Date(due), unreachable);
+    await expectKept(older.id);
+    for (let scans = 0; scans < 7; scans++) {
+      beforeGet = async key => { if (key === latest.objectKey && !await canReplace(latest.id)) s3.server.closeAllConnections(); };
+      await cleanUp(new Date(due));
+      await expectKept(older.id);
+    }
+    // With the store back, the next worker does not have to wait for anything.
+    beforeGet = undefined;
+    await cleanUp(new Date(due));
+    expect(await state(older)).toEqual(["superseded", true]);
+    await cleanUpWhenDue(older.id);
+    expect([await state(older), await state(latest)]).toEqual([["deleted", false], ["committed", true]]);
   }, 120_000);
 
   it("counts both first refusals in flight but does not give two workers the last restore", async () => {

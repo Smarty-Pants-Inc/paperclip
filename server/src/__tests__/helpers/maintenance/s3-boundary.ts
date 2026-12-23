@@ -3,7 +3,8 @@ import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
-export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void> }) {
+export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boolean; beforeGet?: (key: string) => Promise<void>;
+  /** Answers a deletion with this status instead of doing it. */ refuseDelete?: () => 403 | 503 | undefined }) {
   const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string }>();
   const requests: Array<{ method: string; path: string; status: number }> = [];
   const errors: string[] = [];
@@ -57,7 +58,11 @@ export function createMaintenanceS3Boundary(options?: { workspaceSnapshots?: boo
         const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream') };
         objects.set(key, object); res.setHeader('ETag', object.etag); reply(200); return;
       }
-      if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
+      if (req.method === 'DELETE') {
+        const refused = options?.refuseDelete?.();
+        if (refused) { res.setHeader('content-type', 'application/xml'); reply(refused, `<Error><Code>${refused === 403 ? 'AccessDenied' : 'ServiceUnavailable'}</Code></Error>`); return; }
+        objects.delete(key); reply(204); return;
+      }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');
       if (req.method === 'GET') await options?.beforeGet?.(key);
       const object = objects.get(key);

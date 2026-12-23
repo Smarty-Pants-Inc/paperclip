@@ -19,8 +19,10 @@ export const REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS = 15 * 60_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS = 1_000;
 const SNAPSHOT_ABORT_CONCURRENCY = 8;
 const MAX_RESTORES_PER_CHECK = 2;
-const RESTORE_RETRY_MS = [15, 60, 240, 960, 3840].map(minutes => minutes * 60_000);
-const MAX_RESTORE_REFUSALS = RESTORE_RETRY_MS.length + 1;
+const REFUSAL_RETRY_MS = [15, 60, 240, 960, 3840].map(minutes => minutes * 60_000);
+const MAX_REFUSALS = REFUSAL_RETRY_MS.length + 1;
+const RESTORE_LIMIT = "remote_workspace_snapshot_restore_limit";
+const RESTORE_EXHAUSTED = "workspace save failed six restores; cleanup will not try it again";
 // Give an active retry up to the longest supported workspace archive command, then time to settle
 // before a different worker can take over. A normal stop releases the reservation immediately.
 const RESTORE_RETRY_BUDGET_MS = 24 * 60 * 60_000;
@@ -244,45 +246,83 @@ async function explicitlyRetired(tx: Tx, row: Snapshot) {
 class RestoreFirst extends Error {
   constructor(readonly save: Snapshot) { super("workspace_save_restore_first"); }
 }
+/** Leaves it the same way, to count outside it: the replacement restored, but the check under the lock did not pass. */
+class RefusedUnderLock extends Error {
+  constructor(readonly save: Snapshot, readonly counts: boolean) { super("workspace_save_refused_under_lock"); }
+}
 /** The proof is about this company's save, these stored bytes and this list. Every later check reads the bytes again. */
 const restoreKey = (save: Snapshot) => `${save.companyId}:${save.id}:${save.sha256}:${save.manifestDigest}`;
 
-type RestoreRefusal = Pick<Snapshot, "sha256" | "manifestDigest"> & { count: number; retryAt: number | null };
+/** Whether a compressed save is on either side. Only then are refusals counted. */
+const compressed = (row: Snapshot, replacement: Snapshot = row) =>
+  row.format !== WORKSPACE_ARCHIVE_FORMAT || replacement.format !== WORKSPACE_ARCHIVE_FORMAT;
 
-function restoreRefusal(save: Snapshot) {
-  const refusal = save.metadata?.restoreRefusal as RestoreRefusal | undefined;
+// A save counts its refusals by its part: as the replacement that must restore, and as the older save that must go.
+type Part = "restoreRefusal" | "releaseRefusal";
+type Refusal = Pick<Snapshot, "sha256" | "manifestDigest"> & { count: number; retryAt: number | null; retirement?: unknown };
+// A new decision of the owner to retire a save gives its deletion new tries.
+const retirement = (save: Snapshot, part: Part) => part === "releaseRefusal" ? save.metadata?.retirementActivityId : undefined;
+
+function refusalOf(save: Snapshot, part: Part) {
+  const refusal = save.metadata?.[part] as Refusal | undefined;
   return refusal && refusal.sha256 === save.sha256 && refusal.manifestDigest === save.manifestDigest
+    && refusal.retirement === retirement(save, part)
     && Number.isSafeInteger(refusal.count) && refusal.count > 0 ? refusal : undefined;
+}
+
+/** No try is left, or the next one is not due yet. */
+function mustWait(save: Snapshot, part: Part, at: Date) {
+  const refusal = refusalOf(save, part);
+  return !!refusal && (refusal.count >= MAX_REFUSALS || refusal.retryAt === null || refusal.retryAt > at.getTime());
+}
+
+/** Counts on a locked row, and on the caller's copy of it, which the caller may still write back. */
+async function countRefusal(tx: Tx, row: Snapshot, part: Part, now: Date) {
+  const count = (refusalOf(row, part)?.count ?? 0) + 1;
+  if (count > MAX_REFUSALS) return null;
+  const delay = REFUSAL_RETRY_MS[count - 1];
+  const refusal: Refusal = { sha256: row.sha256, manifestDigest: row.manifestDigest, count,
+    retryAt: delay === undefined ? null : now.getTime() + delay, retirement: retirement(row, part) };
+  row.metadata = { ...row.metadata, [part]: refusal };
+  await tx.update(snapshot).set({ metadata: row.metadata }).where(and(eq(snapshot.companyId, row.companyId), eq(snapshot.id, row.id)));
+  if (count === MAX_REFUSALS && part === "releaseRefusal") {
+    logger.warn({ snapshotId: row.id, code: "snapshot_release_exhausted" }, "workspace save could not be released six times; cleanup will not try it again");
+  }
+  return refusal;
 }
 
 // Two first reads can already be in flight: add each refusal to the latest count, not the one
 // read before the download. Never carry a result onto different bytes.
 async function recordRefusal(db: Db, save: Snapshot, now: () => Date) {
   return db.transaction(async tx => {
-    const scope = and(eq(snapshot.companyId, save.companyId), eq(snapshot.executionWorkspaceId, save.executionWorkspaceId),
-      eq(snapshot.id, save.id));
-    const [current] = await tx.select().from(snapshot).where(scope).for("update");
+    const [current] = await tx.select().from(snapshot).where(and(eq(snapshot.companyId, save.companyId),
+      eq(snapshot.executionWorkspaceId, save.executionWorkspaceId), eq(snapshot.id, save.id))).for("update");
     if (!current || current.status === "deleted" || current.sha256 !== save.sha256 || current.manifestDigest !== save.manifestDigest) return false;
-    const count = (restoreRefusal(current)?.count ?? 0) + 1;
-    if (count > MAX_RESTORE_REFUSALS) return false;
-    const delay = RESTORE_RETRY_MS[count - 1];
-    const refusal: RestoreRefusal = { sha256: save.sha256, manifestDigest: save.manifestDigest, count,
-      retryAt: delay === undefined ? null : now().getTime() + delay };
-    await tx.update(snapshot).set({ metadata: { ...current.metadata, restoreRefusal: refusal } }).where(scope);
-    return refusal.retryAt === null;
+    return (await countRefusal(tx, current, "restoreRefusal", now()))?.retryAt === null;
   });
 }
 
+/** A deletion behind this replacement ends its count. A restore alone does not: the check under the lock can still refuse. */
+async function forgetRefusals(db: Db, save: Snapshot) {
+  const refusal = refusalOf(save, "restoreRefusal");
+  if (refusal) await db.update(snapshot).set({ metadata: sql`${snapshot.metadata} - 'restoreRefusal'` })
+    .where(and(eq(snapshot.companyId, save.companyId), eq(snapshot.id, save.id),
+      sql`${snapshot.metadata}->'restoreRefusal' = ${JSON.stringify(refusal)}::jsonb`));
+}
+
+/** An outage or a stalled download says nothing about the save, so it costs no try. */
+const unanswered = (error: unknown) =>
+  isStorageUnavailableError(error) || cleanupErrorCode(error) === "remote_workspace_snapshot_download_stalled";
+
 async function restoreReplacement(db: Db, storage: StorageService, save: Snapshot, now: () => Date, signal?: AbortSignal) {
   const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
-  const prior = restoreRefusal(save);
+  const prior = refusalOf(save, "restoreRefusal");
   // Reserve a retry with one conditional write, not a lock held across extraction. Even if the
   // worker disappears, the reservation expires without spending a try. First successes write nothing.
   const deadline = prior && AbortSignal.timeout(RESTORE_RETRY_BUDGET_MS);
   const claim = prior && { ...prior, retryAt: now().getTime() + RESTORE_RETRY_BUDGET_MS + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS };
-  const replace = (expected: RestoreRefusal, next: RestoreRefusal | null, status: SQL) => db.update(snapshot).set({
-    metadata: next ? sql`jsonb_set(${snapshot.metadata}, '{restoreRefusal}', ${JSON.stringify(next)}::jsonb)`
-      : sql`${snapshot.metadata} - 'restoreRefusal'`,
+  const replace = (expected: Refusal, next: Refusal, status: SQL) => db.update(snapshot).set({
+    metadata: sql`jsonb_set(${snapshot.metadata}, '{restoreRefusal}', ${JSON.stringify(next)}::jsonb)`,
   }).where(and(eq(snapshot.companyId, save.companyId), eq(snapshot.executionWorkspaceId, save.executionWorkspaceId),
     eq(snapshot.id, save.id), status,
     sql`${snapshot.sha256} is not distinct from ${save.sha256} and ${snapshot.manifestDigest} is not distinct from ${save.manifestDigest}`,
@@ -294,34 +334,38 @@ async function restoreReplacement(db: Db, storage: StorageService, save: Snapsho
     await verifyRetentionSnapshot(storage, save, "restore", stop);
   } catch (error) {
     const errorCode = cleanupErrorCode(error);
-    const unavailable = signal?.aborted || isStorageUnavailableError(error) || errorCode === "remote_workspace_snapshot_download_stalled";
+    // Its own time limit is no outage: a retry that never gets done in time must end too.
+    const unavailable = signal?.aborted || !deadline?.aborted && unanswered(error);
     if (unavailable && claim && prior) await replace(claim, prior, ne(snapshot.status, "deleted"));
     signal?.throwIfAborted();
     const fields = { snapshotId: save.id, role: "restore", errorCode };
     if (!unavailable && await recordRefusal(db, save, now)) {
-      logger.warn({ ...fields, code: "snapshot_restore_exhausted" }, "workspace save failed six restores; cleanup will not try it again");
+      logger.warn({ ...fields, code: "snapshot_restore_exhausted" }, RESTORE_EXHAUSTED);
     } else {
       logger.warn(fields, "workspace save verification failed");
     }
     return false;
   }
-  if (claim) await replace(claim, null, ne(snapshot.status, "deleted"));
+  if (claim && prior) await replace(claim, prior, ne(snapshot.status, "deleted"));
   return true;
 }
 
-async function passes(storage: StorageService, save: Snapshot, role: "candidate" | "successor", signal?: AbortSignal) {
+async function verify(storage: StorageService, save: Snapshot, role: "candidate" | "successor", signal?: AbortSignal) {
   const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
   try {
     await verifyRetentionSnapshot(storage, save, role, signal);
-    return true;
+    return "passed";
   } catch (error) {
     signal?.throwIfAborted();
     logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
-    return false;
+    return unanswered(error) ? "unanswered" : "refused";
   }
 }
 
-async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restored: Map<string, { passed: boolean }>, at: Date, signal?: AbortSignal) {
+type Check = { storage: StorageService; restored: Map<string, { passed: boolean }>; at: Date; now: () => Date; signal?: AbortSignal };
+
+/** The replacement that lets this save go, true when it needs none, or false. */
+async function canRelease(tx: Tx, row: Snapshot, pinned: boolean, { storage, restored, at, now, signal }: Check): Promise<Snapshot | boolean> {
   if (unpublished(row)) return true;
   const retired = await explicitlyRetired(tx, row);
   // Older generations can already be tombstones. Walk the ledger, not just
@@ -339,21 +383,35 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restor
       ) select id from lineage
     )`,
   )).for("share");
-  if (!retired && !successors.length) return false;
+  // Look before asking the store. With a compressed save on either side, leave out what cannot release this save now.
+  // Two saves in the first format are checked as before.
+  const waiting = mustWait(row, "releaseRefusal", at), usable: Snapshot[] = [];
+  for (const successor of successors) {
+    if (compressed(row, successor) && (waiting || mustWait(successor, "restoreRefusal", at)
+      || restored.get(restoreKey(successor))?.passed === false || await explicitlyRetired(tx, successor))) continue;
+    usable.push(successor);
+  }
+  const counted = compressed(row) || usable.some(successor => compressed(row, successor));
+  if (retired ? counted && waiting : !usable.length) return false;
+  // A pin can hold a save through any number of scans. Ask once it is gone: nothing is released before that.
+  if (pinned && counted) return true;
   // A missing HEAD can hide historical versions. Never interpret it as
   // evidence that an all-versions delete is harmless.
-  if (!await passes(storage, row, "candidate", signal)) return false;
+  const own = await verify(storage, row, "candidate", signal);
+  if (own !== "passed") {
+    if (own === "refused" && counted) await countRefusal(tx, row, "releaseRefusal", now());
+    return false;
+  }
   if (retired) return true;
-  for (const successor of successors) {
-    if (await explicitlyRetired(tx, successor)) continue;
-    if (row.format !== WORKSPACE_ARCHIVE_FORMAT || successor.format !== WORKSPACE_ARCHIVE_FORMAT) {
-      const refusal = restoreRefusal(successor);
-      if (refusal && (refusal.count >= MAX_RESTORE_REFUSALS || refusal.retryAt === null || refusal.retryAt > at.getTime())) continue;
-      const proof = restored.get(restoreKey(successor));
-      if (!proof) throw new RestoreFirst(successor);
-      if (!proof.passed) continue;
+  for (const successor of usable) {
+    if (!compressed(row, successor)) {
+      if (!await explicitlyRetired(tx, successor) && await verify(storage, successor, "successor", signal) === "passed") return successor;
+      continue;
     }
-    if (await passes(storage, successor, "successor", signal)) return true;
+    if (!restored.has(restoreKey(successor))) throw new RestoreFirst(successor);
+    const answer = await verify(storage, successor, "successor", signal);
+    if (answer === "passed") return successor;
+    throw new RefusedUnderLock(successor, answer === "refused");
   }
   return false;
 }
@@ -388,7 +446,8 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   let scanning = false;
   let rescanRequested = false;
   // A restore can take many seconds, and every save on the server can start a pass. So its answer, a refusal too,
-  // can serve other candidates. Expire answers at page entry; this cache does not schedule a retry.
+  // can serve other candidates. A refusal under the lock replaces a yes. Expire answers at page entry; this cache
+  // does not schedule a retry.
   const restored = new Map<string, { passed: boolean; until: number }>();
   async function tick(signal?: AbortSignal) {
     scanning = true;
@@ -462,25 +521,36 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       .orderBy(asc(candidates.id))
       .limit(batch + 1);
     result.truncated = rows.length > batch;
+    const keepAnswer = (save: Snapshot, passed: boolean) =>
+      restored.set(restoreKey(save), { passed, until: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
     // The restore runs between two transactions, so that the workspace's next save, which updates the row that
     // canRelease locks, does not wait for it. Allow one change of replacement. A further
     // miss defers this candidate, whether we're trying to claim it or rechecking a claim.
     const transact = async <T>(work: (tx: Tx) => Promise<T>): Promise<T> => {
-      for (let restores = 0; ; restores++) {
+      for (let restores = 0; ;) {
         try { return await db.transaction(work); }
         catch (error) {
+          if (error instanceof RefusedUnderLock) {
+            // Count it once the row is unlocked, then look for another replacement.
+            keepAnswer(error.save, false);
+            if (error.counts && await recordRefusal(db, error.save, now)) {
+              logger.warn({ snapshotId: error.save.id, role: "successor", code: "snapshot_restore_exhausted" }, RESTORE_EXHAUSTED);
+            }
+            continue;
+          }
           if (!(error instanceof RestoreFirst)) throw error;
-          if (restores >= MAX_RESTORES_PER_CHECK) throw new Error("remote_workspace_snapshot_restore_limit");
-          restored.set(restoreKey(error.save), { passed: await restoreReplacement(db, options.storage, error.save, now, signal),
-            until: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
+          if (restores++ >= MAX_RESTORES_PER_CHECK) throw new Error(RESTORE_LIMIT);
+          keepAnswer(error.save, await restoreReplacement(db, options.storage, error.save, now, signal));
         }
       }
     };
+    const check: Check = { storage: options.storage, restored, at, now, signal };
     for (const candidate of rows.slice(0, batch)) {
       signal?.throwIfAborted(); result.checked++; after = candidate.id;
       // A candidate is not authority to claim a row that has changed company.
       const byId = eq(snapshot.id, candidate.id);
       const scope = and(byId, eq(snapshot.companyId, candidate.companyId), allowed);
+      let release = false as Snapshot | boolean;
       try {
         const claimed = await transact(async tx => {
           const read = tx.select().from(snapshot).where(scope);
@@ -488,7 +558,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           if (!row || row.status === "deleted") return null;
           const pin = await pinned(tx, row);
           if (!dryRun && !(pin && row.status === "committed")
-            && !await canRelease(tx, options.storage, row, restored, at, signal)) {
+            && !(release = await canRelease(tx, row, !!pin, check))) {
             await restoreCommitted(tx, row);
             return null;
           }
@@ -540,7 +610,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             if (!key.startsWith(prefix) || key.includes("..") || key.includes("\\")) throw new Error("snapshot_upload_scope_invalid");
           }
           // Keep the claim and the verified successor locked through object I/O.
-          if (!await canRelease(tx, options.storage, current, restored, at, signal)) {
+          if (!(release = await canRelease(tx, current, false, check))) {
             await restoreCommitted(tx, current);
             return false;
           }
@@ -568,6 +638,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         if (claimed.parentSnapshotId || Array.isArray(claimed.metadata?.importedWorkspaceChildren)
           && claimed.metadata.importedWorkspaceChildren.length > 0) rescanRequested = true;
         result.deleted++;
+        if (typeof release === "object") await forgetRefusals(db, release);
       } catch (error) {
         if (signal?.aborted) throw error;
         result.failed++;
@@ -578,8 +649,17 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
         if (!dryRun) await db.transaction(async tx => {
           const [row] = await tx.select().from(snapshot).where(scope).for("update");
           if (!row || row.status === "deleted") return;
+          let retryAt = at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS;
+          // Each retry of a refused deletion checks both saves again. So with a compressed one it gets as many tries as
+          // any other check, and then the save stays. An unfinished upload is never read again and keeps its retry.
+          if (release && row.status === "delete_requested" && !unpublished(row)
+            && compressed(row, typeof release === "object" ? release : row) && errorCode !== RESTORE_LIMIT && !unanswered(error)) {
+            const refusal = await countRefusal(tx, row, "releaseRefusal", now());
+            if (!refusal?.retryAt) return restoreCommitted(tx, row);
+            retryAt = refusal.retryAt;
+          }
           await tx.update(snapshot).set({ lastError: "snapshot_cleanup_failed", ...(deletionDeadline(row, at) <= at
-            ? { deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) } : {}) }).where(scope);
+            ? { deleteAfter: new Date(retryAt) } : {}) }).where(scope);
         });
       }
     }

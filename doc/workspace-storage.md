@@ -602,29 +602,51 @@ moves on. As after any other cleanup error, the rest depends on the save:
 
 If no replacement passes verification, the older save returns to committed
 without a deadline. A worker reuses a restore result for 15 minutes from the
-start of the page. It still checks the stored bytes under lock on a success.
+start of the page. It still checks the stored bytes under lock on a success. If
+that check does not pass, the kept result becomes a refusal.
 
-**Cleanup stops after six refused restores of the same replacement.** When a
-restore is required, the first refusal makes cleanup wait at least 15 minutes
-before trying again. After the next four refusals it waits at least 1, 4, 16
-and 64 hours respectively. These are the earliest times a later scan may try,
-not scheduled wakes. A stopped worker or a recognized storage outage does not
-spend a try. A full disk and failures of unknown cause do. Freeing space or
-repairing the scratch folder can help before the last try.
+**With a compressed save on either side, cleanup stops after six refusals.**
+The first refusal makes it wait at least 15 minutes before trying again. After
+the next four it waits at least 1, 4, 16 and 64 hours respectively. There are
+two counts, each in the metadata of the save that it is about:
 
-The replacement's metadata records the count and the next allowed time for
-its stored digest and manifest digest. Workers share that count across scans
-and restarts. Two first attempts already in progress both count if refused.
-Only one worker reserves a retry. A normal stop gives it back immediately.
-If the worker crashes, the reservation expires after the retry's 24-hour
-limit plus 15 minutes, without spending a try. A successful retry clears the
-count. On the sixth refusal cleanup logs
-`snapshot_restore_exhausted` with the replacement ID and reason and never
-downloads that content for another restore proof. **The older save stays.**
-A newer committed descendant that passes verification can still release the
-older saves, and an owner can still explicitly retire a save. A committed save
-released this way gets a fresh seven-day grace. When both saves are v1 there
-is no restore to count: cleanup still checks the stored object as before.
+- **`restoreRefusal`, on the replacement:** it did not restore, or it restored
+  and then failed the check under lock. On the sixth, cleanup logs
+  `snapshot_restore_exhausted` with the replacement ID.
+- **`releaseRefusal`, on the older save:** its own stored file is missing or has
+  the wrong size, or the store refused to delete it, for example without the
+  permission or under an object lock. On the sixth, cleanup logs
+  `snapshot_release_exhausted` with its ID. After a refused deletion the save
+  returns to committed.
+
+Cleanup looks at both counts before it asks the store. If no try is due, or if
+the only replacements left are retired or were refused in the last 15 minutes,
+the scan sends no request for either save. **The older save stays.** A newer
+committed descendant that passes verification can still release it, unless its
+own six tries are used up. An owner can always explicitly retire a save, which
+gives it six new tries. A committed save released this way gets a fresh
+seven-day grace.
+
+A stopped worker or a recognized storage outage does not spend a try. A deletion
+that fails in an outage is tried again after 15 minutes. A full disk and failures
+of unknown cause do spend one. Freeing space or repairing the scratch folder can
+help before the last try. For a restore the waits are the earliest times at which
+a later scan may try, not scheduled wakes; a refused deletion does wake cleanup.
+
+A count belongs to one stored digest and manifest digest. Workers share it
+across scans and restarts. Two first restores already in progress both count if
+refused. Only one worker reserves a retry. A normal stop gives it back
+immediately. If the worker crashes, the reservation expires after the retry's
+24-hour limit plus 15 minutes, without spending a try. A retry that reaches that
+limit does spend one. Only a deletion behind a replacement clears its count.
+
+While something still needs a replaced save, such as a run that can be recovered,
+cleanup checks neither save with a compressed one on either side. It checks them
+when that need ends, before it deletes anything.
+
+When both saves are v1 nothing is counted: cleanup checks the stored objects at
+each scan as before, and tries a refused deletion again every 15 minutes. So it
+does with an unfinished upload of either format.
 
 Unproven legacy cleanup claims return to committed without a deadline.
 Retention uses committed producer notifications and actual deadlines;
