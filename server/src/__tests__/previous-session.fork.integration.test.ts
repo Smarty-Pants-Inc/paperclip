@@ -445,13 +445,13 @@ describe("previous session on a fresh native turn", () => {
     return { reached, async remove() { await rm(path); await (await reached).close(); } };
   }
 
-  async function company(provider: Provider | "legacy" = "pi_rpc", chat = false) {
+  async function company(provider: Provider | "legacy" = "pi_rpc", chat = false, warm = false) {
     const companyId = (await api("POST", "/companies", { name: "Bridge inspection" })).id;
     const invite = await api<{ inviteUrl: string }>("POST", "/companies/" + companyId + "/invites", { allowedJoinTypes: "human", humanRole: "operator" });
     await accept(invite.inviteUrl, secondUser);
     const environment = await api("POST", "/companies/" + companyId + "/environments", { name: "Inspection " + companyId, driver: "sandbox", config: { provider: "loopback" } });
     const native = (provider: Provider) => ({ adapterType: "paperclip_runner", defaultEnvironmentId: environment.id,
-      adapterConfig: { provider, lifecycleMode: "per_turn", ...(provider === "codex" ? { model: "test-model" } : { model: "example/model", piRpcThinkingLevel: "low" }) } });
+      adapterConfig: { provider, ...(warm ? { lifecycleMode: "warm", idleTimeoutMs: 600_000 } : { lifecycleMode: "per_turn" }), ...(provider === "codex" ? { model: "test-model" } : { model: "example/model", piRpcThinkingLevel: "low" }) } });
     // There is no live account to enroll. The direct command emits the CLI's session receipt, not a native record. Like a
     // real agent it says that the task is done, with its own key.
     const command = join(root, "legacy");
@@ -944,8 +944,87 @@ fetch(url.replace(/\\/api$/, "") + "/api/issues/" + task, { method: "PATCH", bod
     expect(after.opens.map(row => row.offered)).toEqual([true]);
     const message = "Your previous session exists but cannot be opened because " + why + ".";
     expect(after.inputs[0]!.raw!.includes(mode === "refuse" ? message + " Previous runs: " + first.id : "Read your previous session (runs: " + first.id + ")")).toBe(true);
+    // The person's own turn that could not be saved: the reason for the new conversation stands beside why the old one can't be opened.
+    expect(handoffOf(after.inputs[0]!.text!).includes(why)).toBe(mode === "refuse");
     expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code, message }]);
     expect(await c.audits(current.id)).toHaveLength(0);
+  }, CASE_MS);
+
+  // The store refuses the copy of the last turn. Why the next conversation is new may be said only where the earlier one may be named.
+  const why = "Why this conversation is new: the last turn of the one before could not be saved.";
+  const handoffOf = (text: string) => text.slice(0, text.indexOf("## Paperclip Wake Payload"));
+  async function unsavedTurn(c: Company) {
+    fault = "refuse";
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const run = await c.ended(c.issueId, 1);
+    fault = undefined;
+    expect(faultCount).toBeGreaterThan(0);
+    expect((await c.backups(run.id)).filter(row => row.status === "current")).toHaveLength(0);
+    return run;
+  }
+
+  it("a turn that could not be saved is no reason for another person's agent", async () => {
+    const c = await company(), first = await unsavedTurn(c);
+    await c.reset();
+    await c.comment("Check the second span.", secondUser);
+    const next = await c.ended(c.issueId, 2), text = (await records(next.id)).inputs[0]!.text!;
+    expect(next.responsibleUserId).toBe(secondUser.id);
+    console.info("unsaved, another person", { next: next.id, why: handoffOf(text).includes(why), sentence: handoffOf(text).includes(refusal) });
+    expect(handoffOf(text).includes(why)).toBe(false);
+    await verifyRefused(c, next, [first]);
+  }, CASE_MS);
+
+  /** The Runner stays for the next turn, so the next run of a new conversation waits until the last one is saved. The store
+   * refuses that, and the waiting run ends before it opens anything. Then the server starts it again by itself. */
+  async function waitedInVain(c: Company, ask: () => Promise<unknown>) {
+    fault = "refuse";
+    await ask();
+    let waited: Run | undefined;
+    await waitForCondition("a run that only waited", async () => {
+      for (const run of await c.runs(c.issueId))
+        if (run.status === "failed" && (await c.events(run.id, "native.predecessor_wait_ended")).some(event => event.payload?.outcome === "not_saved")) waited = run;
+      return !!waited;
+    }, STEP_MS);
+    fault = undefined;
+    expect((await records(waited!.id)).processes).toHaveLength(0);
+    const next = await c.ended(c.issueId, (await c.runs(c.issueId)).findIndex(run => run.id === waited!.id) + 2), text = (await records(next.id)).inputs[0]!.text!;
+    console.info("after a run that only waited", { waited: waited!.id, next: next.id, samePerson: waited!.responsibleUserId === next.responsibleUserId,
+      why: handoffOf(text).includes(why), sentence: handoffOf(text).includes(refusal) });
+    expect(next.responsibleUserId).toBe(waited!.responsibleUserId);
+    expect(handoffOf(text).startsWith("## Fresh session handoff")).toBe(true);
+    expect(handoffOf(text).includes(why)).toBe(false);
+    return next;
+  }
+  /** This Runner outlives its turn. The next case gets a new server and a free port. */
+  async function endWarm() { await kill(); spawnSync("pkill", ["-KILL", "-f", join(root, "boxes")]); }
+
+  it("a run that only waited for another person's unsaved turn is no reason either", async () => {
+    const c = await company("pi_rpc", false, true);
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    const next = await waitedInVain(c, async () => { await c.reset(); await c.comment("Check the second span.", secondUser); });
+    expect(next.responsibleUserId).toBe(secondUser.id);
+    await verifyRefused(c, next, [first]);
+    await endWarm();
+  }, CASE_MS);
+
+  it("a turn that could not be saved is no reason in a chat that was started over", async () => {
+    const c = await company("pi_rpc", true, true);
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    const next = await waitedInVain(c, async () => {
+      await c.comment("/new");
+      await c.ended(c.issueId, 2); // The reset command itself has no provider input.
+      // Something for the new conversation to be handed.
+      await api("PUT", "/issues/" + c.issueId + "/documents/spans", { title: "Spans", format: "markdown", body: "The bridge has three spans." });
+      await c.comment("Inspect a different span.");
+    });
+    const seen = await records(next.id), text = seen.inputs[0]!.text!;
+    expect(next.contextSnapshot?.conversationSessionGeneration).toBe(1);
+    expect(seen.opens.map(open => [open.method, open.offered])).toEqual([["thread/start", false]]);
+    expect(/previous session|read_previous_session/i.test(text) || text.includes(first.id)).toBe(false);
+    expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    await endWarm();
   }, CASE_MS);
 
   it("reports the unsupported format of a sealed Codex turn", async () => {
