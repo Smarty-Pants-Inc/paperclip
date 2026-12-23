@@ -42,10 +42,13 @@ export async function homeLeftOutMark(db: Pick<Db, "select">, box: Box, save: Sa
     until: new Date(Date.parse(savedAt) + ABANDONED_WORKSPACE_FILES_RETENTION_MS).toISOString() } };
 }
 
-/** After the stamp of a whole save from this sandbox: nothing of this session is only in it any more. Another session's folders are. */
+/** After the stamp of a whole save from this sandbox: nothing of this session is only in it any more. Another session's folders are.
+ * The save is complete without it: when it fails, the sandbox is only kept longer, until the next whole save or the end of the time. */
 export async function homeSavedWhole(db: Pick<Db, "update">, box: Box, save: Save): Promise<void> {
   if (save.homeLeftOut || save.sourceProviderLeaseId !== box.providerLeaseId) return;
-  await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - ${HOME_LEFT_OUT_KEY}::text` }).where(onBox(box, save.normalizedSessionId));
+  try {
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - ${HOME_LEFT_OUT_KEY}::text` }).where(onBox(box, save.normalizedSessionId));
+  } catch (error) { logger.warn({ ...boundedErrorFields(error), companyId: box.companyId }, "a sandbox stays kept for folders that a later save holds; the next whole save tries again"); }
 }
 
 /** An operator discards the sandbox, or its provider sees it destroyed: it is not kept for its folders. What was left out stays named. */
@@ -53,14 +56,29 @@ export async function letHomeLeftOutGo(db: Pick<Db, "update">, box: Box): Promis
   await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} #- ${`{${HOME_LEFT_OUT_KEY},until}`}::text[]` }).where(onBox(box));
 }
 
-/** Asked before every destroy. True: this sandbox is stopped instead, and destroyed as a retained orphan when its time is over. */
+/** Asked before every destroy. True: this sandbox is stopped instead, and destroyed as a retained orphan when its time is over. The stop
+ * and the word that brings the settlement back to it are one write: a stopped sandbox without that word would stay for good. */
 export async function keepSandboxForHomeLeftOut(db: Db, lease: { id: string }, claimAttemptId?: unknown): Promise<boolean> {
   if (!await homeLeftOutHeld(db, lease)) return false;
-  const [row] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
-  if (row) await prepareOwedWarmSandboxStop(db, row, { claimAttemptId });
-  await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [ORPHANED_SANDBOX_RECOVERY_KEY]: {
-    homeLeftOut: true, runId: row?.heartbeatRunId, recoveredAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, lease.id));
+  await db.transaction(async tx => {
+    const [row] = await tx.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+    if (row) await prepareOwedWarmSandboxStop(tx as unknown as Db, row, { claimAttemptId });
+    await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [ORPHANED_SANDBOX_RECOVERY_KEY]: {
+      homeLeftOut: true, runId: row?.heartbeatRunId, recoveredAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, lease.id));
+  });
   return true;
+}
+
+const HOME_NOTICE_KEY = "homeLeftOutNotice";
+/** The notice names files. It waits here for the session whose home it is: a turn can still be given another conversation. */
+export function keepHomeNoticeFor(context: Record<string, unknown>, session: string, notice: string | null): void {
+  if (notice) context[HOME_NOTICE_KEY] = { session, notice };
+}
+/** The wake of a turn, with the notice only when the turn goes on in that very session. */
+export function wakeWithHomeNotice(context: Record<string, unknown>, session: string): unknown {
+  const kept = context[HOME_NOTICE_KEY] as { session: string; notice: string } | undefined, wake = context.paperclipWake as Record<string, unknown> | undefined;
+  if (kept?.session !== session) return wake;
+  return { ...wake, agentFilesNotice: [wake?.agentFilesNotice, kept.notice].filter(Boolean).join("\n\n") };
 }
 
 export function homeLeftOutAgentNotice(paths: HomeLeftOut, here: boolean, until: string | null): string {

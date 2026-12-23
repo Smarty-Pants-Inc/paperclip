@@ -2785,7 +2785,7 @@ function createSandboxEnvironmentDriver(
               const removeNow = gone || (!pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentStopLease")
                 && !mayHoldOnlyCopy && !(input.adapterType === "paperclip_runner" && await replacedSandboxUnsaved(db, { ...reusableLease, metadata: {
                   ...reusableLease.metadata, [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: { disposition: "retire" } } })));
-              if (seenDestroyed) await letHomeLeftOutGo(db, reusableLease);
+              if (gone) await letHomeLeftOutGo(db, reusableLease);
               const removed = removeNow && await destroyReusableSandboxLease({
                 environment: input.environment,
                 lease: reusableLease,

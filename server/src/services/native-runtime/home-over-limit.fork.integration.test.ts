@@ -4,18 +4,20 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, truncate, writeFile } from "node:fs/promises";
+import { mkdir, rm, truncate, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
-import { agents, environmentLeases, environments, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { afterEach, beforeEach, expect, vi } from "vitest";
+import { agents, agentTaskSessions, environmentLeases, environments, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
+import { logger } from "../../middleware/logger.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { settleRetainedOrphanSandbox } from "../environment-retained-orphan-settlement.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { homeLeftOutTurnNotice, keepSandboxForHomeLeftOut } from "../home-left-out.fork.js";
+import { ORPHANED_SANDBOX_RECOVERY_KEY, SANDBOX_STOP_AND_RETAIN_KEY } from "../sandbox-stop-and-retain.js";
 import { nativeHomeLimit } from "./native-home-limit.fork.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
 
@@ -211,6 +213,69 @@ describeEmbeddedPostgres("a conversation and its agent's home", () => {
     expect(await ask(t.issueId, mine.nativeSessionId!)).toContain("- `~/reports/private forecast.pdf` (only copy)");
     expect(await told()).toHaveLength(1);
     expect(t.boxes.has(box)).toBe(true);
+  }, 280_000);
+
+  /** The database refuses a write to a lease that `when` describes, until the answer is called. */
+  async function refuseLeaseWrite(when: string) {
+    await t.db.execute(sql.raw("create function refuse_lease_write() returns trigger as $$ begin raise exception 'refused by the test'; end $$ language plpgsql"));
+    await t.db.execute(sql.raw(`create trigger refuse_lease_write before update on environment_leases for each row when (${when}) execute function refuse_lease_write()`));
+    return () => t.db.execute(sql.raw("drop trigger refuse_lease_write on environment_leases; drop function refuse_lease_write()"));
+  }
+
+  // The names of files are for the conversation whose home it was. The task can go on in another one, which never had those files.
+  boxIt.each([["the saved session may not be resumed", false], ["another provider's account answers", true]] as const)("tells a new conversation of the same task no names when %s", async (_why, otherAccount) => {
+    Object.assign(nativeHomeLimit, { maxBytes: 5_000_000 });
+    await turn("Check March.");
+    await put({ "reports/private forecast.pdf": 6_000_000 });
+    const before = await turn("Check April too.");
+    await idle();
+    await newBox("second");
+    if (otherAccount) {
+      const [agent] = await t.db.select({ config: agents.adapterConfig }).from(agents).where(eq(agents.id, t.agentId));
+      await t.db.update(agents).set({ adapterConfig: { ...agent!.config, model: "elsewhere/other" } }).where(eq(agents.id, t.agentId));
+    // The row still names the session, but no run that vouches for it.
+    } else await t.db.update(agentTaskSessions).set({ lastRunId: null }).where(eq(agentTaskSessions.agentId, t.agentId));
+    const next = await turn("Please go on.");
+    expect(next.nativeSessionId).not.toBe(before.nativeSessionId);
+    expect(await heard("Please go on.")).not.toContain("private forecast");
+    expect(await heard("Please go on.")).not.toContain(HOME);
+    expect(await told(), "nor does the task say that this conversation goes on").toEqual([]);
+  }, 280_000);
+
+  boxIt("is saved whole again although the word that its sandbox is kept can't be taken back", async () => {
+    Object.assign(nativeHomeLimit, { maxBytes: 5_000_000 });
+    await turn("Check March.");
+    const old = newest(), home = await put({ "reports/may.pdf": 6_000_000 });
+    await turn("Check April too.");
+    await rm(join(home, "reports/may.pdf"));
+    const allow = await refuseLeaseWrite("old.metadata ? 'nativeHomeLeftOut' and not new.metadata ? 'nativeHomeLeftOut'");
+    const warned = vi.spyOn(logger, "warn");
+    try {
+      await turn("Check May.");
+      await newBox("second");
+      await turn("Please go on.");
+      await sameConversation();
+      expect((await t.turns()).at(-1)!.before).toBe(3);
+      // The start closes the session in the old sandbox, with a last save.
+      expect(warned.mock.calls.map(call => String(call.at(-1))).filter(words => words.includes("close failed"))).toEqual([]);
+      await cleanUp();
+      expect(t.boxes.has(old), "it is only kept longer").toBe(true);
+    } finally { warned.mockRestore(); await allow(); }
+  }, 280_000);
+
+  boxIt("stops a sandbox for its home and says so in one write", async () => {
+    Object.assign(nativeHomeLimit, { maxBytes: 5_000_000 });
+    await turn("Check March.");
+    await put({ "reports/may.pdf": 6_000_000 });
+    const last = await turn("Check April too.");
+    await idle();
+    const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, last.id)))[0]!;
+    const before = await lease();
+    const allow = await refuseLeaseWrite(`new.metadata->'${ORPHANED_SANDBOX_RECOVERY_KEY}'->>'homeLeftOut' = 'true'`);
+    try { await expect(keepSandboxForHomeLeftOut(t.db, before)).rejects.toThrow(); } finally { await allow(); }
+    expect(await lease(), "nothing is written").toEqual(before);
+    expect(await keepSandboxForHomeLeftOut(t.db, before)).toBe(true);
+    expect((await lease()).metadata).toMatchObject({ [SANDBOX_STOP_AND_RETAIN_KEY]: { leaseId: before.id }, [ORPHANED_SANDBOX_RECOVERY_KEY]: { homeLeftOut: true } });
   }, 280_000);
 
   boxIt("keeps a sandbox that was made for one turn when it has the only copy", async () => {
