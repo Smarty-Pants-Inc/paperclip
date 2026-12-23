@@ -85,6 +85,8 @@ import { hasQueuedInteractionResponse } from "../services/queued-interaction-res
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
+import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, INSTRUCTION_ENTRY_MISSING_REASON } from "../services/configuration-incomplete.js";
+import { INSTRUCTION_ENTRY_STILL_MISSING, instructionEntryStillMissing } from "../services/missing-instruction-entry.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -10980,6 +10982,8 @@ export function issueRoutes(
       if (!req.actor.userId || req.actor.userId !== issue.conversationUserId)
         throw forbidden("Only the conversation owner can retry a chat run");
     }
+    if (await instructionEntryStillMissing(db, { companyId: issue.companyId, agentId: issue.assigneeAgentId, runId: req.body.observedRunId }))
+      throw conflict(INSTRUCTION_ENTRY_STILL_MISSING, { code: INSTRUCTION_ENTRY_MISSING_REASON });
     const { requestTaskRetry } = await import("../services/task-retry.js");
     const receipt = await requestTaskRetry({ db, companyId: issue.companyId, issueId: issue.id,
       ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source,
@@ -11218,6 +11222,12 @@ export function issueRoutes(
       const actionStatus = outcome === "cancelled" ? "cancelled" : "resolved";
       const postCommitActivityPublications: ActivityPublication[] = [];
       const postCommitIssueActions: IssuePostCommitAction[] = [];
+      // Read the agent's files before the transaction. A branch repair has its own check of the failure below.
+      const configurationAction = outcome === "restored" && sourceIssueStatus === "todo" && !workspaceBaseRef
+        ? await recoveryActionsSvc.getActiveForIssue(existing.companyId, existing.id) : null;
+      const entryStillMissing = configurationAction?.cause === CONFIGURATION_INCOMPLETE_FAILURE_CODE
+        && await instructionEntryStillMissing(db, { companyId: existing.companyId, agentId: existing.assigneeAgentId,
+          runId: configurationAction.evidence.latestRunId });
       const result = await db.transaction(async (tx) => {
         const lockedIssue = await tx
           .select()
@@ -11344,6 +11354,7 @@ export function issueRoutes(
           && activeRecoveryAction.evidence.reason === "controller_process_space_unverified"
           && (!executionReconciliation?.controllerStopped || !executionReconciliation.controllerAuthorityDigest))
           throw conflict("Confirm the original controller and provider stopped and review their action outcomes before resolving this hold.");
+        if (entryStillMissing) throw conflict(INSTRUCTION_ENTRY_STILL_MISSING, { code: INSTRUCTION_ENTRY_MISSING_REASON });
         const workspaceRetry = outcome === "restored" && sourceIssueStatus === "todo"
           ? await prepareRestrictedWorkspaceRetry(tx as unknown as Db, lockedIssue, activeRecoveryAction)
           : null;
