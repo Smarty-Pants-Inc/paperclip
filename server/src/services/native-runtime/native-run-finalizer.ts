@@ -2531,6 +2531,7 @@ export async function finalizeNativeRun(input: {
               }
             : undefined,
         externalChatResponseTurn: externalChatResponseWaitAuthorization !== "not_applicable",
+        refusedRunsBefore: refusedTurn?.before,
         failpoint: input.failpoint,
         ...(crossProcessWorkEnabled() ? { requireFinalizer: { leaseOwner: claim.leaseOwner!,
           stopRequested, turnStopRequested: nativeRunTurnStopRequested(savedStop) } } : {}),

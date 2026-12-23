@@ -606,11 +606,23 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
         t.gate.speaksFirst = "I looked at the files.";
         await cutOff(t, [SOL, SOL]);
         await t.message("Please count the mangoes.");
+        // The turn that the first flag was still owed is not taken after it either.
         await drain(t);
         expect(models(t)).toEqual([SOL, SOL, SOL]);
         expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
         expect((await t.runs()).at(-1)!.resultJson?.finalizationReasonCode).toBe("provider_policy_refusal");
       }, 120_000);
+
+    it("a person's message takes the turn between two flags after some work, and the next model is listed: it goes on there, in one turn", async () => {
+      const t = await begin(SOL, [SOL]);
+      t.gate.speaksFirst = "I looked at the files.";
+      await cutOff(t, [SOL, SOL]);
+      await t.message("Please count the mangoes.");
+      await drain(t);
+      expect(models(t)).toEqual([SOL, SOL, SOL, OPUS]);
+      expect(await lines(t)).toEqual(["OpenAI refused this text twice. The work goes on with Claude Opus 5.5."]);
+      await expectOneConversation(t);
+    }, 120_000);
 
     it("a person presses Retry after the server ended there: also in the new conversation that this Retry begins", async () => {
       const t = await refusedAfterCalls();

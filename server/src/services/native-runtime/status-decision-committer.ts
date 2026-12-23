@@ -15,7 +15,7 @@ import { forbidden, HttpError } from "../../errors.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
 import { withoutLeftNativeReviewers } from "./native-review-round.js";
-import { withoutStoppedRunRetry } from "./native-status-retry-supersession.js";
+import { retireNativeStatusRetriesContinuedBy, withoutStoppedRunRetry } from "./native-status-retry-supersession.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
 import { nativeBlockerUserId } from "./native-blocker-owner.js";
@@ -1918,6 +1918,8 @@ export async function commitNativeStatusDecision(input: {
     gateId: string;
   };
   externalChatResponseTurn?: boolean;
+  /** Fork: the refused runs right before this refused one. What this decision says replaces the turn that they were still owed. */
+  refusedRunsBefore?: string[];
 }) {
   if (input.decision.reasonCode === null) {
     throw new Error("native_status_reason_code_required");
@@ -2752,6 +2754,8 @@ export async function commitNativeStatusDecision(input: {
         effect,
       ]),
     );
+    if (input.refusedRunsBefore?.length && originRun?.agentId) await retireNativeStatusRetriesContinuedBy(tx as unknown as Db,
+      { companyId: input.companyId, issueId: input.issueId, agentId: originRun.agentId, sourceRunIds: input.refusedRunsBefore });
     for (const effect of input.decision.effects) {
       materialized.push(
         await materializeDecisionEffect({

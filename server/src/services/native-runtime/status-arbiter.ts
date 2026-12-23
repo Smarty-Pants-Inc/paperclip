@@ -441,7 +441,7 @@ export function arbitrateNativeStatus(input: {
       || input.priorIssueStatus === "in_review";
     // The first flag from OpenAI continues once, like any failed turn, unless something else holds the task. A person's message can
     // have taken the turn between two flags: the second is still the second.
-    if (refusedTurn?.flagged && refusedTurn.first && !refusedTurn.stop && !input.failedTurnContinuationUsed && !heldByOther) return continueFailedTurn(input);
+    if (refusedTurn?.flagged && !refusedTurn.before.length && !refusedTurn.stop && !input.failedTurnContinuationUsed && !heldByOther) return continueFailedTurn(input);
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: preserve ? "preserve" : "blocked",

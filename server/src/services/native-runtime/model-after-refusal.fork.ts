@@ -67,8 +67,8 @@ export type ModelAfterRefusal = {
 export type RefusedTurn = {
   /** OpenAI's flag after some work. */
   flagged: boolean;
-  /** No turn before it in the row was refused: a first flag goes on once on the same model. */
-  first: boolean;
+  /** The refused runs before it in the row. Without one a first flag goes on once on the same model. */
+  before: string[];
   next: ModelAfterRefusal | null;
   /** Why the task is held, for the person or agent who reads it. */
   stop: string | null;
@@ -254,7 +254,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   const refusing = from ? await refusingModel(db, run, refusal) : null;
   const family = refusing && issue.assigneeAgentId === run.agentId ? familyOf(refusing, failure) : null;
   const before = await readRefusedRunsBefore(db, run);
-  const result: RefusedTurn = { flagged: (family === "openai" || isOpenAiFlagRefusal(failure)) && !refusal.beforeWork, first: before.length === 0, next: null, stop: null, review: false };
+  const result: RefusedTurn = { flagged: (family === "openai" || isOpenAiFlagRefusal(failure)) && !refusal.beforeWork, before: before.map(row => row.run.id), next: null, stop: null, review: false };
   const firstFlag = family === "openai" && before.length === 0 && !refusal.beforeWork;
   // After a first flag in a turn that had done some work nothing is held: it goes on once on the same model.
   const held = (stop: string) => firstFlag ? result : { ...result, stop: `${stop} ${STEP}` };
