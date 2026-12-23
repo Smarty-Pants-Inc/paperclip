@@ -42,6 +42,10 @@ describeEmbeddedPostgres("PROBE3 a person's Stop, then the next message", () => 
       .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "item.delta")))).length === 20, 180_000);
     const [{ id: runId }] = await runs() as [typeof heartbeatRuns.$inferSelect];
     const froze = how === "the box hangs" ? freeze(/paperclip-runnerd|pi-app-server-proxy|codex-app-server|app-server/) : 0;
+    if (how === "the box hangs") {
+      console.log("PROBE3 processes", readdirSync("/proc").filter(id => /^\d+$/.test(id)).flatMap(id => { try { return readlinkSync(`/proc/${id}/ns/net`) === readlinkSync("/proc/self/ns/net") ? [] : [readFileSync(`/proc/${id}/cmdline`, "utf8").replaceAll("\0", " ").slice(0, 90)]; } catch { return []; } }).join(" | "));
+      expect(froze).toBeGreaterThan(0);
+    }
     const pressed = Date.now(), stop = await post(`/heartbeat-runs/${runId}/cancel`, {});
     console.log("PROBE3 stop", JSON.stringify({ how, froze, status: stop.status, run: stop.body?.status, seconds: Math.round((Date.now() - pressed) / 1000) }));
     const said = Date.now(), next = await post(`/issues/${issueId}/comments`, { body: "Check April too." });
