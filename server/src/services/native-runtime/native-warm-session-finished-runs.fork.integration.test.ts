@@ -112,6 +112,9 @@ describeEmbeddedPostgres("a warm session with many runs", () => {
       console.log(`OBS runs in memory after ${RUNS}: ${inMemory.join(", ")}`);
       // Run 1 opened the session, whose own handles live in its scope.
       expect(inMemory.filter(run => run > 1 && run <= RUNS - KEPT_ON_PURPOSE)).toEqual([]);
+      // The session ends in good order, so the records below are read after its close.
+      expect(await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "the talk is over" })).toMatchObject({ closed: 1, busy: 0, failed: 0 });
+      expect(readNativeSessionIdleWork()).toBe("none");
     } finally {
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" });
       await tunnel.close();
