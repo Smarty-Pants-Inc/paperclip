@@ -129,15 +129,18 @@ it.each(["codex", "pi_rpc"] as const)("a %s turn the earlier program left open w
   expect(seen).toMatchObject({ processes: 1, resumed: 0 });
 }, 60_000);
 
-it.each(["codex", "pi_rpc"] as const)("a %s turn the earlier program left open without a result goes on in its conversation", async provider => {
-  const { completed, events, provider: seen } = await run(provider, ["hold"], { leftOpen: true }, async ({ events, killRunner }) => {
+it.each(["codex", "pi_rpc"] as const)("a %s turn the earlier program left open without a result ends the run as lost", async provider => {
+  const { completed, events, replaced, provider: seen } = await run(provider, ["hold"], { leftOpen: true }, async ({ events, killRunner }) => {
     await vi.waitFor(() => expect(answers(events)).toHaveLength(1), { timeout: 20_000 });
     killRunner();
   });
+  expect(replaced).toBe(1);
   const lost = events.filter(event => event.eventType === "turn.failed");
   expect(lost).toHaveLength(1);
-  expect(lost[0]).toMatchObject({ payload: { error: { code: "provider_turn_lost_on_restore", recoverable: true } } });
-  expect(completed).toMatchObject({ turnId: "late-turn-2", result: { summary: "Result of late-turn-2." }, terminal: { runTerminalState: "succeeded" } });
-  expect(answers(events)).toEqual(["Answer of late-turn-1.", "Answer of late-turn-2."]);
-  expect(seen).toMatchObject({ processes: 2, resumed: 1, turns: { "late-turn-2": "completed" } });
+  expect(lost[0]).toMatchObject({ payload: { error: { code: "provider_turn_lost_on_restore", recoverable: false } } });
+  expect(completed).toMatchObject({ turnId: "late-turn-1", terminal: { runTerminalState: "failed" } });
+  expect([count(events, "turn.completed"), count(events, "run.terminal")]).toEqual([0, 1]);
+  expect(answers(events)).toEqual(["Answer of late-turn-1."]);
+  // The earlier program's mark does not say why it was left, so its conversation is not opened again.
+  expect(seen).toMatchObject({ processes: 1, resumed: 0 });
 }, 60_000);

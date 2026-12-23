@@ -1,6 +1,6 @@
 // Fork: a provider that still reports usage after its turn completed must not cost the turn its end. The end is written
-// whatever those reports do. A Runner that finds a turn an earlier program left open in that moment settles it, once:
-// with its result as completed, without one as lost and recoverable, in the same conversation.
+// whatever those reports do. A Runner that finds a turn an earlier program left open in that moment tells its end, once: with
+// its result as completed, without one as lost. That program's mark does not say why it was left, so the conversation stays closed.
 // The real Runner executor and a provider process (tests/fixtures/late-accounting.fork.mjs).
 #![cfg(unix)]
 use std::fs;
@@ -140,6 +140,13 @@ impl Conversation {
 
     fn provider(&self) -> Value {
         serde_json::from_slice(&fs::read(self.directory.join("provider.json")).unwrap()).unwrap()
+    }
+
+    /// No process and no turn, as after a stop, and never opened again.
+    fn is_marked_closed(&self) {
+        let saved = self.saved();
+        assert_eq!(saved["lifecycle"], "prepared", "{}", self.provider);
+        assert_eq!(saved["freshSessionRequired"], true, "{}", self.provider);
     }
 
     /// What the earlier program saved when the accounts of a completed turn never got quiet: the turn is still open, its
@@ -371,6 +378,27 @@ fn left_open(provider: &'static str, words: &[&'static str]) -> Conversation {
     conversation
 }
 
+/// Neither a turn nor an opening starts a provider on this conversation again, and a new run is told to take a new one.
+fn stays_closed(runner: &mut NativeProviderCommandExecutor, provider: &str) {
+    for (sequence, command, payload) in [
+        (7, "turn.start", json!({"text": "Go on."})),
+        (8, "session.open", json!({})),
+        (9, "run.attach", json!({})),
+    ] {
+        let refused = send(runner, sequence, command, payload)
+            .expect_err("a mark without a cause keeps the conversation closed");
+        assert!(
+            refused.to_string().contains("a fresh session"),
+            "{provider} {command}: {refused}"
+        );
+        assert_eq!(
+            refused.classification(),
+            (command == "run.attach").then_some("provider_state_incompatible"),
+            "{provider} {command}"
+        );
+    }
+}
+
 #[test]
 fn a_turn_left_open_with_its_result_is_settled_as_completed_once() {
     for provider in ["codex", "pi_rpc"] {
@@ -393,7 +421,7 @@ fn a_turn_left_open_with_its_result_is_settled_as_completed_once() {
             .find(|event| event.event_type == "run.terminal")
             .unwrap();
         assert_eq!(terminal.payload["runTerminalState"], "succeeded");
-        assert_eq!(conversation.saved()["lifecycle"], "prepared", "{provider}");
+        conversation.is_marked_closed();
         // The controller sees no open turn, and a stop that crosses this end finds nothing to stop.
         let snapshot = send(&mut runner, 5, "session.snapshot", json!({})).unwrap();
         assert_eq!(snapshot.result["activeProviderTurnId"], Value::Null);
@@ -405,13 +433,14 @@ fn a_turn_left_open_with_its_result_is_settled_as_completed_once() {
         // Another process has nothing left to say, and no provider ran the finished turn again.
         let mut next = conversation.runner();
         assert!(next.poll_events().unwrap().is_empty(), "{provider}");
+        stays_closed(&mut next, provider);
         assert_eq!(conversation.provider()["processes"], 1, "{provider}");
         next.shutdown().unwrap();
     }
 }
 
 #[test]
-fn a_turn_left_open_without_a_result_is_lost_and_its_conversation_goes_on() {
+fn a_turn_left_open_without_a_result_is_lost_and_its_conversation_stays_closed() {
     for provider in ["codex", "pi_rpc"] {
         let conversation = left_open(provider, &["hold"]);
         let mut runner = conversation.runner();
@@ -429,21 +458,36 @@ fn a_turn_left_open_without_a_result_is_lost_and_its_conversation_goes_on() {
             lost.payload["error"]["code"], "provider_turn_lost_on_restore",
             "{provider}"
         );
-        assert_eq!(lost.payload["error"]["recoverable"], true, "{provider}");
-        // The run stays open for the continuation.
-        assert_eq!(count(&events, "run.terminal"), 0, "{provider}");
+        assert_eq!(lost.payload["error"]["recoverable"], false, "{provider}");
+        // The run ends: nothing goes on in this conversation.
+        assert_eq!(count(&events, "run.terminal"), 1, "{provider}");
         assert_eq!(count(&events, "turn.completed"), 0, "{provider}");
-
-        start_turn(&mut runner, 5);
-        follow(&mut runner, &mut events, |events| {
-            count(events, "turn.completed") > 0
-        })
-        .unwrap();
+        stays_closed(&mut runner, provider);
         assert_eq!(count(&events, "turn.failed"), 1, "{provider}");
+        conversation.is_marked_closed();
         let state = conversation.provider();
-        assert_eq!(state["processes"], 2, "{provider}");
-        assert_eq!(state["resumed"], 1, "{provider}: the same conversation");
-        assert_eq!(state["turns"]["late-turn-2"], "completed", "{provider}");
+        assert_eq!(state["processes"], 1, "{provider}: no provider was started");
+        runner.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn a_new_run_stopped_before_it_was_attached_does_not_open_that_conversation_either() {
+    for provider in ["codex", "pi_rpc"] {
+        let conversation = left_open(provider, &["hold"]);
+        let mut runner = conversation.runner();
+        runner.observe_fresh_durable_state().unwrap();
+        send(&mut runner, 4, "turn.stop", json!({})).unwrap();
+        conversation.is_marked_closed();
+        // The old run's end is not this run's to tell.
+        assert!(runner.poll_events().unwrap().is_empty(), "{provider}");
+        let refused = send(&mut runner, 5, "run.attach", json!({})).unwrap_err();
+        assert_eq!(
+            refused.classification(),
+            Some("provider_state_incompatible"),
+            "{provider}: {refused}"
+        );
+        assert_eq!(conversation.provider()["processes"], 1, "{provider}");
         runner.shutdown().unwrap();
     }
 }
