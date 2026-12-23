@@ -2833,6 +2833,7 @@ export async function buildPaperclipWakePayload(input: {
   const planReviewContext = issueId && (!conversationMode || resolvedPlanInteraction)
     ? await buildPlanReviewContext({
         db: input.db,
+        maskForProvider,
         companyId: input.companyId,
         issueId,
         issueWorkMode: conversationMode ? null : issueSummary?.workMode ?? null,
@@ -2844,6 +2845,7 @@ export async function buildPaperclipWakePayload(input: {
   const documentReviewContext = issueId && !conversationMode
     ? await buildDocumentReviewContext({
         db: input.db,
+        maskForProvider,
         companyId: input.companyId,
         issueId,
         includeForIssueComment: commentIds.length > 0,
