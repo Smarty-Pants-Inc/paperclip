@@ -440,6 +440,8 @@ export const RESPONSIBILITY_DASHBOARD_ORIGIN_KIND = "responsibility_dashboard";
 export const ONBOARDING_CHAT_ORIGIN_KIND = "onboarding_chat";
 export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:";
 
+/** The private thread of one person's primary agent link half: its origin id is the half's id. */
+export const PRIMARY_AGENT_LINK_ORIGIN_KIND = "primary_agent_link" as const;
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
   "routine_execution",
@@ -457,6 +459,7 @@ export const ISSUE_ORIGIN_KINDS = [
   AUTOMATION_CONVERSATION_ORIGIN_KIND,
   RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND,
   RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
 ] as const;
 export type BuiltInIssueOriginKind = (typeof ISSUE_ORIGIN_KINDS)[number];
 export type PluginIssueOriginKind = `plugin:${string}`;
@@ -909,6 +912,7 @@ export const SECRET_PROVIDERS = [
   "aws_secrets_manager",
   "gcp_secret_manager",
   "vault",
+  "onepassword",
 ] as const;
 export type SecretProvider = (typeof SECRET_PROVIDERS)[number];
 
@@ -1169,6 +1173,8 @@ export const RUN_STARTUP_STAGES = [
   "getting_ready",
   "starting_environment",
   "preparing_workspace",
+  // Fork: not a step of its own. It covers the current one while the run waits until the turn before it is saved.
+  "saving_last_turn",
   "restoring_session",
   "connecting_tools",
   "starting_agent",
@@ -1647,6 +1653,7 @@ export const PLUGIN_CAPABILITIES = [
   "activity.log.write",
   "metrics.write",
   "telemetry.track",
+  "telemetry.events.subscribe",
   "database.namespace.migrate",
   "database.namespace.write",
   "external.objects.detect",
@@ -1666,6 +1673,7 @@ export const PLUGIN_CAPABILITIES = [
   "secrets.read-ref",
   "environment.drivers.register",
   "local.folders",
+  "plugin.availability.notify",
   // Agent Tools
   "agent.tools.register",
   // Connectors
@@ -1747,6 +1755,8 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "companyMembersHeaderAction",
   "sidebarFooterAction",
   "sidebarAccountMenuAction",
+  "sidebarAccountMenuHeaderMeta",
+  "chatSetupMethod",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",
@@ -1998,5 +2008,7 @@ export const PLUGIN_BRIDGE_ERROR_CODES = [
   "UNKNOWN",
   /** The person may not do this: Core refused a host call the action or data handler made for them. */
   "ACCESS_DENIED",
+  /** A hidden operator setting refused the action. */
+  "settings_operator_managed",
 ] as const;
 export type PluginBridgeErrorCode = (typeof PLUGIN_BRIDGE_ERROR_CODES)[number];

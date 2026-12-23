@@ -1,7 +1,8 @@
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
-import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
+import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, restartOwnsKeep, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
@@ -175,10 +176,13 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
       eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId)));
     if (!task || !crashDecisionCurrent(task, record.evidence)) return null;
   }
-  const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown } | undefined;
+  const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown; preTurnWriter?: unknown } | undefined;
   const sourceRunId = (record.evidence.executionReconciliation as { runId?: unknown } | undefined)?.runId;
   if (typeof sourceRunId !== "string" || typeof fresh?.recordedAt !== "string") return null;
-  if (requiresCrashResume(record.evidence) && !await crashSourceStillSaved(tx, { ...input, runId: sourceRunId })) return null;
+  if (requiresCrashResume(record.evidence)) {
+    if (!await crashSourceStillSaved(tx, { ...input, runId: sourceRunId })) return null;
+  } else if (!restartOwnsKeep(record.evidence) && freshContinuationKeepsSession(record.evidence) && !samePreTurnWriter(fresh.preTurnWriter,
+    await preTurnRetrySession(tx, { ...input, runId: sourceRunId }, true))) return null;
   const [intervening] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
     or(eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.issueId, input.issueId),

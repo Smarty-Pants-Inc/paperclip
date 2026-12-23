@@ -78,6 +78,7 @@ export interface BuildNativeExecutionInput {
     conversationAgentId?: string | null;
   };
   taskPrompt: string;
+  resumeAcceptedTurn?: boolean;
   initialCommunicationGuidance?: string | null;
   /** Bounded, redacted background restored only after a fresh provider bootstrap. */
   freshSessionHandoff?: string | null;
@@ -282,6 +283,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     : null;
   const renderTaskPrompt = ({ taskContextNote, wakePrompt }: ReturnType<typeof selectPaperclipPromptSections>) => [
     wakePrompt,
+    // Fork: the restored copy can predate the interrupted opening even on
+    // the same thread. Preserve its input, but warn against acting twice.
+    input.resumeAcceptedTurn ? "The last turn was cut short and may already have taken action. Check what happened before continuing." : "",
     // Clarify workspace ownership in the assignment, not in the saved system
     // prompt: changing that prompt invalidates existing session checkpoints.
     input.provider === "pi_rpc" && input.issue.workMode === "standard" && !input.conversationMode && !externalChatTurn
