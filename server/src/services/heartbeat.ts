@@ -1235,7 +1235,7 @@ export function heartbeatService(
       if (!run) return null;
       const agent = await getAgent(run.agentId);
       if (!agent || agent.companyId !== run.companyId) return null;
-      const result = await scheduleBoundedRetryForRun(run, agent, { workspaceWait });
+      const result = await scheduleBoundedRetryForRun(run, agent, { workspaceWait, whileLatestRun: !workspaceWait });
       // The scheduler's own lane verdict, so the sweep reports exhaustion even
       // when its lane (for example interrupted_preparation after cleanup)
       // differs from the synchronous budget check below.
