@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { agents, heartbeatRunEvents, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { agents, heartbeatRunEvents, issueComments, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { issueService } from "../services/issues.js";
 import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { settingsChangeFixture, support, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
@@ -21,12 +21,19 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
   const reasons = async (t: Seeded, ran: Ran) => (await t.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
     .where(and(eq(heartbeatRunEvents.runId, ran.row.id), eq(heartbeatRunEvents.eventType, "native.long_wake_message")))
     .orderBy(asc(heartbeatRunEvents.seq))).map(event => (event.payload as { reason?: string }).reason);
-  const said = (ran: Ran) => (short(ran)?.messages as Array<{ body: string }> | undefined)?.map(message => message.body);
+  /** The person's and other agents' messages of a short turn. The agent's own last answer can stand before them. */
+  const said = (ran: Ran) => (short(ran)?.messages as Array<{ body: string }> | undefined)?.map(message => message.body).filter(body => body !== "Done.");
+  async function expectShort(t: Seeded, ran: Ran) {
+    const events = short(ran);
+    expect(events, `the short turn, not the long one (${await reasons(t, ran)})`).not.toBeNull();
+    return events!;
+  }
 
   /** A task whose conversation has had its first turn, which is the long one: a new conversation holds nothing yet. */
   async function started(options: Parameters<typeof seed>[0] = {}, prepare?: (t: Seeded) => Promise<unknown>) {
     const t = await seed(options);
     t.gate.accepts = true;
+    t.gate.namesResume = true;
     await prepare?.(t);
     const first = await say(t, "Count the green boxes.");
     expect(first.turn!.how).toBe("opened");
@@ -75,14 +82,13 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     await t.editInstructions();
     const second = await say(t, "Now the red ones.");
     expectSameConversation(first, second);
-    const events = short(second);
-    expect(events, "the short turn").not.toBeNull();
-    expect(events!.agentInstructionsUpdate).toContain("Agent instructions changed");
+    const events = await expectShort(t, second);
+    expect(events.agentInstructionsUpdate).toContain("Agent instructions changed");
     // The whole entry as it is now: the conversation still holds the text that it began with.
-    expect(events!.agentInstructionsUpdate).toMatch(/# Instructions\nVersion [0-9a-f-]{36}\./);
+    expect(events.agentInstructionsUpdate).toMatch(/# Instructions\nVersion [0-9a-f-]{36}\./);
     expect(said(second)).toEqual(["Now the red ones."]);
     const third = await say(t, "And the blue ones.");
-    expect(short(third)).not.toBeNull();
+    await expectShort(t, third);
     expect(third.turn!.message).not.toContain("Agent instructions changed");
   }, 120_000);
 
@@ -95,7 +101,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     const note = await issueService(t.db).addComment(t.issueId, "The scale is back on Friday.", { agentId: other }, { authorType: "agent" });
     const second = await wake(t, "issue_commented", { commentId: note.id, wakeCommentId: note.id, source: "issue.comment" }, "agent", other);
     expectSameConversation(first, second);
-    expect(short(second), "the short turn").not.toBeNull();
+    await expectShort(t, second);
     expect(said(second)).toContain("The scale is back on Friday.");
     expect(short(second)!.statusChanges).toEqual({ task: { from: "in_progress", to: "blocked" } });
     // The rule that a blocked task's long turn gives stands beside it.
@@ -104,7 +110,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     await t.db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, blocker));
     await issueService(t.db).update(t.issueId, { status: "in_progress" });
     const third = await wake(t, "issue_blockers_resolved", { source: "issue.blockers_resolved" });
-    expect(short(third), "the short turn").not.toBeNull();
+    await expectShort(t, third);
     expect(short(third)).toMatchObject({ wake: { reason: "issue_blockers_resolved" }, statusChanges: { task: { from: "blocked", to: "in_progress" } } });
     const fourth = await say(t, "Weigh it again.");
     expect(said(fourth)).toEqual(["Weigh it again."]);
@@ -121,7 +127,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     await t.db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, parentId));
     const second = await say(t, "Now the red ones.");
     expectSameConversation(first, second);
-    expect(short(second), "the short turn").not.toBeNull();
+    await expectShort(t, second);
     expect(said(second)).toEqual(["Now the red ones."]);
     expect(short(second)!.statusChanges).toEqual({ parents: [{ task: "BOX-1", from: "in_progress", to: "done" }] });
 
@@ -140,7 +146,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expect(first.turn!.message).toContain("Report on Friday.");
     const second = await say(t, "Now the red ones.");
     expectSameConversation(first, second);
-    expect(short(second), "the short turn").not.toBeNull();
+    await expectShort(t, second);
     expect(said(second)).toEqual(["Now the red ones."]);
     expect(second.turn!.message).not.toContain("Count every box in the hall");
 
@@ -156,7 +162,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     await stillOpen(t);
     const second = await wake(t, "issue_recovery_action_restored", { source: "issue.recovery_action_resolution" });
     expectSameConversation(first, second);
-    expect(short(second), "the short turn").not.toBeNull();
+    await expectShort(t, second);
     expect(short(second)!.wake).toEqual({ reason: "issue_recovery_action_restored",
       instruction: "Do not narrate the recovery in your next comment — at most one short sentence; lead with the work." });
   }, 120_000);
@@ -175,7 +181,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expect(await wakeWaitersOfStalledIssues(t.db, (id, options) => t.heartbeat.wakeup(id, options), { companyId: t.companyId })).toMatchObject({ woken: 1 });
     const second = await next(t, before);
     expectSameConversation(first, second);
-    expect(short(second), "the short turn").not.toBeNull();
+    await expectShort(t, second);
     expect(short(second)!.wake).toEqual({ reason: "issue_blocker_stalled" });
     const told = String(short(second)!.stalledDependency);
     expect(told).toContain("Your blocker BOX-7 Repair the scale (blocked) cannot continue on its own");
@@ -190,10 +196,53 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     const second = await wake(t, "pi_tool_call_limit_reached", { source: "native_status_decision", livenessContinuationSourceRunId: first.row.id,
       livenessContinuationReason: "pi_tool_call_limit_reached", livenessContinuationInstruction: instruction });
     expectSameConversation(first, second);
-    expect(short(second), "the short turn").not.toBeNull();
+    await expectShort(t, second);
     expect(short(second)).toMatchObject({ wake: { reason: "pi_tool_call_limit_reached" },
       livenessContinuation: { sourceRunId: first.row.id, reason: "pi_tool_call_limit_reached", instruction } });
   }, 120_000);
+
+  it("a conversation that could not be resumed is a new one: it starts with the whole task, and no reason is recorded", async () => {
+    const { t, first } = await started();
+    await issueService(t.db).update(t.issueId, { priority: "high" });
+    t.gate.losesSession = true;
+    const second = await say(t, "Now the red ones.");
+    expect(second.turn!.how).toBe("opened");
+    expect(short(second)).toBeNull();
+    expect(second.turn!.message).toContain("Now the red ones.");
+    expect(second.row.id).not.toBe(first.row.id);
+    expect(await reasons(t, second)).toEqual([]);
+  }, 120_000);
+
+  // The opening of a long task leaves most of its history out, says so, and records it (opening-history-receipt.ts). Neither
+  // a change that the short turn carries nor a long turn between two short ones brings that history back.
+  it("a long task's old messages stay told across these changes, and after a long turn", async () => {
+    const old = 400;
+    const { t, first } = await started({ instructions: true }, async t => {
+      const start = Date.now() - (old + 24 * 60) * 60_000;
+      await t.db.insert(issueComments).values(Array.from({ length: old }, (_, index) => ({ companyId: t.companyId, issueId: t.issueId,
+        body: `Entry ${index}: ${"ledger line ".repeat(80)}`, createdAt: new Date(start + index * 60_000), updatedAt: new Date(start + index * 60_000),
+        ...(index % 2 ? { authorType: "agent" as const, authorAgentId: t.agentId } : { authorType: "user" as const, authorUserId: t.owner }) })));
+    });
+    expect(first.turn!.message).toContain("older messages");
+    const onlyNew = async (ran: Ran, body: string) => {
+      const events = await expectShort(t, ran);
+      expect(said(ran)).toEqual([body]);
+      expect(ran.turn!.message).not.toContain("ledger line");
+      return events;
+    };
+    // What the first opening left out of the person's messages follows whole, a few in each turn, until none is left.
+    let turns = 0;
+    for (let ran = await say(t, "Go on."); said(ran)?.some(body => body.startsWith("Entry ")); ran = await say(t, "Go on.")) expect(++turns).toBeLessThan(5);
+    await t.editInstructions();
+    expect((await onlyNew(await say(t, "Now the red ones."), "Now the red ones.")).agentInstructionsUpdate).toContain("Agent instructions changed");
+    await onlyNew(await say(t, "And the blue ones."), "And the blue ones.");
+    // A change that keeps the long turn: the whole task once, and the next turn is short again.
+    await t.db.update(issues).set({ title: "Deploy on Monday" }).where(eq(issues.id, t.issueId));
+    const long = await say(t, "And the black ones.");
+    expect(short(long)).toBeNull();
+    expect(await reasons(t, long)).toEqual(["assignment_changed"]);
+    await onlyNew(await say(t, "And the white ones."), "And the white ones.");
+  }, 240_000);
 
   it.each([
     ["another priority", "assignment_changed", async (t: Seeded) => { await t.db.update(issues).set({ priority: "high" }).where(eq(issues.id, t.issueId)); }],
@@ -207,7 +256,7 @@ describe.skipIf(!support.supported)("what makes a kept conversation's turn long 
     expect(second.turn!.message).toContain("Now the red ones.");
     expect(await reasons(t, second)).toEqual([reason]);
     const third = await say(t, "And the blue ones.");
-    expect(short(third)).not.toBeNull();
+    await expectShort(t, third);
     expect(await reasons(t, third)).toEqual([]);
   }, 120_000);
 });

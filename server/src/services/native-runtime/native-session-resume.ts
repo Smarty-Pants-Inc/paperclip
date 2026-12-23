@@ -761,6 +761,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         failedBeforeProviderTurn?: unknown;
         nativeProviderStateUnsaved?: unknown;
         nativeDeliveredAssignmentDigest?: unknown;
+        nativeDeliveredAssignmentStatuses?: unknown;
       }>`jsonb_build_object(
         'nativeToolContractFingerprint', ${heartbeatRuns.runnerProfileJson}->'nativeToolContractFingerprint',
         'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
@@ -770,7 +771,8 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ) || jsonb_strip_nulls(jsonb_build_object(
         'driverKind', ${heartbeatRuns.driverKind},
         'failedBeforeProviderTurn', ${heartbeatRuns.runnerProfileJson}->'failedBeforeProviderTurn',
-        'nativeDeliveredAssignmentDigest', ${heartbeatRuns.runnerProfileJson}->'nativeDeliveredAssignmentDigest'
+        'nativeDeliveredAssignmentDigest', ${heartbeatRuns.runnerProfileJson}->'nativeDeliveredAssignmentDigest',
+        'nativeDeliveredAssignmentStatuses', ${heartbeatRuns.runnerProfileJson}->'nativeDeliveredAssignmentStatuses'
       ))`,
       // The wake, the canonical brief, and a session control run's markers only when present (it submitted no brief).
       contextSnapshot: sql<{
