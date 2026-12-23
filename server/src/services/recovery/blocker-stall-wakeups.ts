@@ -37,6 +37,7 @@ import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAutho
   type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
 import { REFUSED_ASSIGNMENT_POLICY, isAssignmentRefusal } from "../project-access-denial.js";
+import { isPersonsCard } from "../attention-source-eligibility.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -305,7 +306,9 @@ function redactedStallContext(stall: StallRow, relation: IssueBlockerStallRelati
     stalledIssueId: stall.issueId, stalledIssueIdentifier: null, stalledIssueTitle: "A task you cannot read",
     stalledIssueStatus: stall.issueStatus, relation,
     recoveryAction: { id: stall.actionId, kind: "", cause: "", status: stall.status, ownerType: stall.ownerType,
-      nextAction: "Ask a user to act on it; its details are not available to you." },
+      // Fork: an open action that a person owns is already a card in their list.
+      nextAction: isPersonsCard(stall) ? "The user decides on it; its details are not available to you."
+        : "Ask a user to act on it; its details are not available to you." },
   };
 }
 

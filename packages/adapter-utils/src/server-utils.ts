@@ -3380,6 +3380,24 @@ function renderPaperclipWakePromptBody(
     const action = stall.recoveryAction;
     if (action.ownerType === "agent" && (action.cause === "low_trust_boundary_mismatch" || action.cause === "project_access_denied")) {
       lines.push("", "## Assignment refused", "", `You assigned ${label} from this task. ${action.nextAction}`);
+    } else if ((action.status === "active" || action.status === "escalated") && (action.ownerType === "board" || action.ownerType === "user")) {
+      // Fork: an open action that a person owns is a card in their list (the server's recoveryActionAttentionCondition).
+      // Asking them again in a comment tells them of one stop twice.
+      lines.push(
+        "",
+        "## Stalled dependency",
+        "",
+        `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits for a user's decision. The user already has a card for it, so do not ask them again.`,
+        `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
+        ...(action.nextAction ? [`- the user's card says: ${action.nextAction}`] : []),
+        "",
+        "Choose one, then stop:",
+        `- Reassign: if the work can be done another way, reassign its existing task and stop depending on ${label}.`,
+        `- Block this issue with ${label} as its blocker, if nothing else can move until the user acts. Do not name the user as its owner: that makes a second card.`,
+        `- Go on with work on this issue that does not need ${label}.`,
+        `Do not escalate this stop to the user in a comment or a question. Write to them only what the card does not say and what would change their decision, or to answer something they asked you here.`,
+        `Do not redo ${label}'s work yourself while it is assigned.`,
+      );
     } else lines.push(
       "",
       "## Stalled dependency",
