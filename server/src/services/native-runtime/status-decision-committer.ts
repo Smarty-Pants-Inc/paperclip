@@ -14,6 +14,7 @@ import { forbidden, HttpError } from "../../errors.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
 import { withoutLeftNativeReviewers } from "./native-review-round.js";
+import { planNativePersonReview } from "./native-review-person.js";
 import { withoutStoppedRunRetry } from "./native-status-retry-supersession.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { lockCurrentNativeWorkAssessmentEvidence } from "./work-assessments.js";
@@ -819,6 +820,7 @@ async function materializeDecisionEffect(input: {
         interactionKind: interaction.kind,
         ownerUserId: effect.ownerUserId,
         ownerAgentId: effect.ownerAgentId ?? null,
+        ...(effect.routedByPerson ? { routedByPerson: true } : {}),
         reviewerWakeId,
       },
     };
@@ -1910,7 +1912,7 @@ export async function commitNativeStatusDecision(input: {
   if (input.decision.reasonCode === null) {
     throw new Error("native_status_reason_code_required");
   }
-  const reasonCode = input.decision.reasonCode;
+  let reasonCode = input.decision.reasonCode;
   if (reasonCode === "native_provider_model_rejected" && !input.requireModelRejectionOwner) {
     throw new Error("native_model_rejection_owner_required");
   }
@@ -2487,12 +2489,23 @@ export async function commitNativeStatusDecision(input: {
         companyId: input.companyId, issueId: input.issueId, runId: input.runId,
         agentId: originRun?.agentId ?? null, assessmentId: input.assessmentId, issueStatus: issue.status,
         issueStatusVersion: Number(issue.statusVersion), issueLastStatusDecisionId: issue.lastStatusDecisionId,
-        assigneeAgentId: issue.assigneeAgentId, decision: input.decision,
+        assigneeAgentId: issue.assigneeAgentId, responsibleUserId: issue.responsibleUserId, decision: input.decision,
       });
     }
     if (renewedReview) input = { ...input, decision: renewedReview.decision };
     // A reviewer that left a review round of this task (a person's dismissal, or a withdrawal) is never asked again here.
     if (input.decision.statusAction === "in_review") input = { ...input, decision: await withoutLeftNativeReviewers(tx as unknown as Db, input) };
+    const review = originRun && input.decision.statusAction === "in_review" && (renewedReview || reasonCode === "actionable_attention_pending")
+      ? await planNativePersonReview(tx as unknown as Db, {
+          issue, agentId: originRun.agentId, runId: input.runId, assessmentId: input.assessmentId, decision: input.decision,
+          asksPerson: renewedReview?.asksPerson === true, carryingPerson: renewedReview?.carryingPerson === true,
+          retiringIds: renewedReview?.interactions.map(row => row.id) ?? [],
+        }) : null;
+    if (review) {
+      if (review.keepRound) renewedReview = null;
+      input = { ...input, decision: review.decision };
+      reasonCode = review.decision.reasonCode ?? reasonCode;
+    }
     input = { ...input, decision: await withoutStoppedRunRetry(tx as unknown as Db, input) };
     let externalChatReviewPresentation = null;
     if (
@@ -2649,6 +2662,11 @@ export async function commitNativeStatusDecision(input: {
     }
     if (!decisionRow) throw new Error("native_status_decision_not_persisted");
 
+    if (review?.comment && originRun) {
+      failAt("interaction_materialization", input.failpoint);
+      await issueService(tx as unknown as Db).addComment(input.issueId, review.comment,
+        { agentId: originRun.agentId, runId: input.runId }, undefined, tx);
+    }
     if (planWait) {
       // Posted to people: masked as the run's events are (the plan wait's own summary text today).
       await issueService(tx as unknown as Db).addComment(
@@ -3173,5 +3191,6 @@ export async function commitNativeStatusDecision(input: {
   }
   if (completedTask && !committed.replayed)
     void emitAgentTaskCompleted(input.db, completedTask);
-  return committed;
+  // The locked review round may have replaced the proposal with bounded repair.
+  return { ...committed, appliedDecision: input.decision };
 }
