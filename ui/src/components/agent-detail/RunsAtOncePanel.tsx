@@ -29,6 +29,13 @@ function NumberField({ label, value, onChange, valid, max, min, children }: {
   );
 }
 
+/** The saved number, until the person types another one. What they typed stays, also when a new saved number arrives late. */
+function useTyped(saved: string) {
+  const [typed, setTyped] = useState<string | null>(null);
+  if (typed === saved) setTyped(null);
+  return [typed ?? saved, setTyped] as const;
+}
+
 /**
  * Fork: how many runs of an agent go on at once: `runtimeConfig.heartbeat.maxConcurrentRuns`, and `reservedRuns` for an admin of
  * the whole server, whose places are taken from every company on it. The "slots max" link of a waiting run opens this view.
@@ -45,12 +52,9 @@ export function RunsAtOncePanel({ agent, mayGuarantee, busy, onDirtyChange, onSa
   const heartbeat = record(record(agent.runtimeConfig).heartbeat);
   const savedMaximum = String(heartbeat.maxConcurrentRuns ?? AGENT_DEFAULT_MAX_CONCURRENT_RUNS);
   const savedGuaranteed = String(heartbeat.reservedRuns ?? 0);
-  const [maximum, setMaximum] = useState(savedMaximum);
-  const [guaranteed, setGuaranteed] = useState(savedGuaranteed);
+  const [maximum, setMaximum] = useTyped(savedMaximum);
+  const [guaranteed, setGuaranteed] = useTyped(savedGuaranteed);
   const [done, setDone] = useState(false);
-  // One by one: a new saved value of one number leaves what was typed for the other.
-  useEffect(() => setMaximum(savedMaximum), [savedMaximum]);
-  useEffect(() => setGuaranteed(savedGuaranteed), [savedGuaranteed]);
 
   const most = maximum.trim() === "" ? NaN : Number(maximum);
   const maximumValid = Number.isInteger(most) && most >= 1 && most <= MOST_RUNS;

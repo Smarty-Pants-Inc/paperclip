@@ -59,9 +59,10 @@ function open(access: { source: string; isInstanceAdmin: boolean }, viewer = fal
     return Response.json([]);
   });
   const container = document.body.appendChild(document.createElement("div"));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   root = createRoot(container);
   flushSync(() => root!.render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><ToastProvider><TooltipProvider>
+    <QueryClientProvider client={client}><ToastProvider><TooltipProvider>
       <MemoryRouter initialEntries={[agentQueueConfigureHref({ agentId, agentName: "Mail" })]}>
         <Routes><Route path="agents/:agentId/:tab" element={<AgentDetail />} /></Routes>
       </MemoryRouter>
@@ -81,7 +82,7 @@ function open(access: { source: string; isInstanceAdmin: boolean }, viewer = fal
     flushSync(() => button!.click());
   };
   const editor = () => EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
-  return { agent, created, container, panel, field, press, yaml: () => container.querySelector(".cm-content")?.textContent ?? "",
+  return { agent, created, container, reread: () => client.invalidateQueries(), panel, field, press, yaml: () => container.querySelector(".cm-content")?.textContent ?? "",
     text: () => editor().state.doc.toString(),
     // Types into the text: puts `next` in the place of `old`.
     edit: (old: string, next: string) => flushSync(() => {
@@ -179,6 +180,38 @@ it("warns before the page is left with an unsaved number, and says that the bar 
   f.press("Save");
   await vi.waitFor(() => expect(f.container.querySelector("form [role=status]")?.textContent).toBe("Saved"), 10_000);
   await vi.waitFor(() => expect(f.leavingWarns()).toBe(false));
+}, 40_000);
+
+it("keeps a number that is typed the moment the panel is there", async () => {
+  const f = open({ source: "session", isInstanceAdmin: true });
+  // The page has drawn the field, and has done nothing after that yet.
+  await new Promise<void>(resolve => new MutationObserver((_changes, observer) => {
+    if (!f.field("Maximum")) return;
+    observer.disconnect();
+    f.type("Maximum", "8");
+    resolve();
+  }).observe(f.container, { childList: true, subtree: true }));
+  await f.ready();
+  await vi.waitFor(() => expect(f.leavingWarns()).toBe(true), 10_000);
+  expect(f.field("Maximum")!.value).toBe("8");
+  f.press("Save");
+  await vi.waitFor(() => expect(heartbeat(f.agent)).toEqual({ enabled: false, maxConcurrentRuns: 8, reservedRuns: 2 }), 10_000);
+}, 40_000);
+
+it("keeps a typed number when another person's save arrives, and follows it where nothing was typed", async () => {
+  const f = open({ source: "session", isInstanceAdmin: true });
+  await f.panel(); await f.ready();
+  f.type("Maximum", "8");
+  f.elsewhere({ runtimeConfig: { heartbeat: { enabled: false, maxConcurrentRuns: 6, reservedRuns: 1 } } });
+  await f.reread();
+  await vi.waitFor(() => expect(f.field("Guaranteed")!.value).toBe("1"), 10_000);
+  expect(f.field("Maximum")!.value).toBe("8");
+  // Typed back to the saved number, it is that number again, and follows the next one.
+  f.type("Maximum", "6");
+  await vi.waitFor(() => expect(f.leavingWarns()).toBe(false));
+  f.elsewhere({ runtimeConfig: { heartbeat: { enabled: false, maxConcurrentRuns: 7, reservedRuns: 1 } } });
+  await f.reread();
+  await vi.waitFor(() => expect(f.field("Maximum")!.value).toBe("7"), 10_000);
 }, 40_000);
 
 it("duplicates the agent with its other settings, but without its guaranteed runs", async () => {
