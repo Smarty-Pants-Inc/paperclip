@@ -4,7 +4,7 @@ import { nativeCancelledTerminalCondition } from "./native-runtime/native-accept
 import { completedWorkspaceRecoveryCondition, hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
+  activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, nativeRunResults, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -24,6 +24,7 @@ import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { blockedStatusDetailsSql } from "./interruption-block-release.js";
 import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
@@ -1206,7 +1207,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     const readiness = (await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id);
     // Fork: a message starts a run also on a task that waits for other tasks. That wait is older than the failure, and it
     // is nobody's decision against going on: it ends when those tasks are done.
-    if (!ownsBlock && (!readiness?.blockerIssueIds.length
+    // A block that somebody decided on after this run was asked for is the newer word, whatever the tasks do.
+    if (!ownsBlock && (!readiness?.blockerIssueIds.length || await blockedSinceRun(tx, issue, run)
       || (readiness.isDependencyReady && !await finishedSinceBlocked(tx, issue, readiness.blockerIssueIds))))
       return { kind: "person_owned", reason: "blocked_by_another_decision" };
     if (readiness?.isDependencyReady === false) return { kind: "dependency_wait" };
@@ -1698,6 +1700,22 @@ async function finishedSinceBlocked(tx: Db, issue: typeof issues.$inferSelect, b
   const [finished] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, issue.companyId),
     inArray(issues.id, blockerIssueIds), gt(issues.completedAt, issue.blockedTransitionAt))).limit(1);
   return finished !== undefined;
+}
+
+/** Fork: somebody set the task to Blocked after this run was asked for, and named no task to wait for. The status and the
+ * time of the block can both be unchanged by that. */
+async function blockedSinceRun(tx: Db, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const names = sql<boolean>`coalesce(jsonb_typeof(${activityLog.details}->'blockedByIssueIds') = 'array'
+    and ${activityLog.details}->'blockedByIssueIds' <> '[]'::jsonb, false)`;
+  const blocks = await tx.select({ actorType: activityLog.actorType, agentId: activityLog.agentId, names }).from(activityLog).where(and(
+    eq(activityLog.companyId, issue.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+    gt(activityLog.createdAt, run.createdAt), or(eq(activityLog.action, "kept_task_blocked"),
+      and(eq(activityLog.action, "issue.updated"), blockedStatusDetailsSql(activityLog.details))),
+    or(inArray(activityLog.actorType, ["user", "agent"]), names))).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(20);
+  // The agent's own Blocked is the wait it goes on from, as in every other wake for a finished task.
+  const decided = blocks.find(block => block.names || block.actorType === "user" || block.agentId !== issue.assigneeAgentId);
+  if (decided) return !decided.names;
+  return !blocks.length && issue.blockedTransitionAt !== null && issue.blockedTransitionAt > run.createdAt;
 }
 
 /** Fork: the last task that this one waited for is done. A failed run whose continuation waited for it goes on now, not at

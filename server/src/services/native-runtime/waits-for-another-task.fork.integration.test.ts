@@ -1,15 +1,13 @@
 // Fork: a message starts a run also on a task that is Blocked because it waits for other tasks. When that run fails before
 // its turn, the server goes on by itself once those tasks are done. It took the older wait for somebody's decision, and
-// nothing but a person could move the task. Real queue, worker, PostgreSQL, executor and Runner. The other server is a
-// process of its own; the sandbox provider and the model are stand-ins.
+// nothing but a person could move the task. A decision that somebody makes after that message still counts, whatever the
+// other tasks do. Real queue, worker, PostgreSQL, executor and Runner; the sandbox provider and the model are stand-ins.
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentWakeupRequests, issueComments, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agentWakeupRequests, issueComments, issueRelations, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
-import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
-import { deploymentNotifications } from "../deployment-notifications.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
 
@@ -19,58 +17,63 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
   const fixture = nativeRestartFixture();
   objectStorage(fixture);
   const boxIt = boxSupported ? realProcessIt : realProcessIt.skip;
-  let t: Awaited<ReturnType<typeof refusingSandboxTask>>, stopSignals: undefined | (() => Promise<void>);
+  let t: Awaited<ReturnType<typeof refusingSandboxTask>>;
   beforeEach(async () => {
     if (!boxSupported) return;
     t = await refusingSandboxTask(fixture);
     t.provider.reopenRecordedFolder = true;
-    // Servers that overlap hear each other, as in a deployment.
-    const coordinator = createDeliveryWorkCoordinator({ owner: t.db, canRun: () => true, onError: error => { throw error; } });
-    const signals = deploymentNotifications(t.db, coordinator, { directDatabaseUrl: fixture.current.temporary.connectionString });
-    stopSignals = async () => { await signals.stop(); await coordinator.stop(); };
-    await signals.ready();
   });
-  afterEach(async () => { await stopSignals?.(); stopSignals = undefined; await t?.close(); });
+  afterEach(async () => { await t?.close(); });
 
   async function pass(minutes = 0) {
+    await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000) })
+      .where(eq(nativeRunFinalizations.phase, "retryable_failure"));
     await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
     await t.heartbeat.drainActiveRunExecutions();
     await settleUnrecoverableExecutions(t.db, new Date(Date.now() + minutes * 60_000));
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     return t.drain();
   }
+  /** The server has looked at the failed run, and waits for the other task. */
+  async function waiting() {
+    for (const minutes of [0, 0, 1, 5]) await pass(minutes);
+    expect(await t.runs(), "nothing starts while the other task is open").toHaveLength(2);
+    expect(await checks()).toContainEqual(expect.objectContaining({ kind: "dependency_wait" }));
+  }
+  /** The run after the failed one has come to its end. The provider's minute after a refusal is over. No limit but the test's own. */
+  async function nextRun() {
+    for (;;) {
+      const run = (await pass(2))[2];
+      if (run?.finishedAt) return run;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
   const task = async () => (await t.db.select().from(issues).where(eq(issues.id, t.issueId)))[0]!;
-  const check = async () => (await t.holds()).map(hold => hold.evidence.freshContinuationCheck as { kind: string; reason: string | null } | undefined);
+  const checks = async () => (await t.holds()).map(hold => hold.evidence.freshContinuationCheck as { kind: string; reason: string | null } | undefined);
 
-  /** The task waits for another one. A person writes, and that run waits ten minutes for the server that holds the
-   * conversation, which doesn't answer. Only the start of that wait is moved back. */
+  /** The task waits for another one. A person writes, and the provider refuses a transfer of that run before its turn. */
   async function failedStart() {
-    const other = await t.otherServer(), otherTask = randomUUID();
-    await t.say("Check March.", {}, other.wakeup);
+    const otherTask = randomUUID();
+    await t.say("Check March.");
     const [first] = await t.drain();
     expect(first!.status, first!.error ?? "first turn").toBe("succeeded");
-    other.child.kill("SIGSTOP");
+    await expect.poll(async () => (await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.issueId, t.issueId))).map(row => row.status),
+      { timeout: 60_000 }).toContain("current");
     await t.db.insert(issues).values({ id: otherTask, companyId: t.companyId, title: "Close March", status: "in_progress", responsibleUserId: t.owner });
     await t.db.insert(issueRelations).values({ companyId: t.companyId, issueId: otherTask, relatedIssueId: t.issueId, type: "blocks" });
     await issueService(t.db).update(t.issueId, { status: "blocked" });
+    t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/");
     const [comment] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, authorType: "user", authorUserId: t.owner, body: WORDS }).returning();
     await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: t.owner,
       payload: { issueId: t.issueId, commentId: comment!.id, mutation: "comment" },
-      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
-    await t.drain();
-    const second = (await t.runs())[1]!;
-    await expect.poll(async () => {
-      await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1_000),
-        failureDetail: sql`jsonb_set(${nativeRunFinalizations.failureDetail}, '{waitingForOwner,since}', to_jsonb(${new Date(Date.now() - 605_000).toISOString()}::text))` })
-        .where(sql`${nativeRunFinalizations.runId} = ${second.id} and ${nativeRunFinalizations.phase} = 'retryable_failure' and ${nativeRunFinalizations.failureDetail} ? 'waitingForOwner'`);
-      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-      await t.heartbeat.drainActiveRunExecutions();
-      return (await t.runs())[1]!.errorCode;
-    }, { timeout: 60_000, interval: 250 }).toBe("native_warm_owner_handover_timeout");
+      contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented", refreshTools: true } });
+    const failed = (await t.drain())[1]!;
+    expect(failed).toMatchObject({ status: "failed", nativeSessionId: first!.nativeSessionId });
+    expect(failed.error).toContain("the transfer was refused");
+    expect(await t.heard(WORDS), "no turn began").toBe(0);
     expect(await task()).toMatchObject({ status: "blocked" });
-    // It answers again, and hands the conversation over when it is asked.
-    other.child.kill("SIGCONT");
-    return { first: first!, otherTask };
+    t.provider.refuse = () => false;
+    return { first: first!, failed, otherTask };
   }
   /** The other task is finished, and its end wakes this one as the server's routes do. */
   async function finish(otherTask: string) {
@@ -80,30 +83,57 @@ describeEmbeddedPostgres("a failed start on a task that waits for another task",
 
   boxIt("is taken up again by the server when the other task is done, in the same conversation", async () => {
     const { first, otherTask } = await failedStart();
-    for (const minutes of [0, 0, 1, 5]) await pass(minutes);
-    expect(await t.runs(), "nothing starts while the other task is open").toHaveLength(2);
-    expect(await check()).toMatchObject([{ kind: "dependency_wait" }]);
+    await waiting();
     await finish(otherTask);
-    // At once: the server's clock is not moved.
-    await expect.poll(async () => { await pass(); return t.heard(WORDS); }, { timeout: 60_000 }).toBe(1);
-    const runs = await t.runs();
-    expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "succeeded"]);
-    expect(runs.at(-1)!.nativeSessionId).toBe(first.nativeSessionId);
+    expect(await nextRun()).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await t.runs()).map(run => run.status)).toEqual(["succeeded", "failed", "succeeded"]);
+    expect(await t.heard(WORDS)).toBe(1);
     expect((await t.turns()).map(turn => turn.before)).toEqual([0, 1]);
     expect((await task()).status).not.toBe("blocked");
     await pass(65);
     expect(await t.runs(), "once").toHaveLength(3);
   }, 300_000);
 
-  boxIt("stays where it is when a person sets it to Blocked after the other task was done", async () => {
-    const { otherTask } = await failedStart();
-    await issueService(t.db).update(otherTask, { status: "done" });
-    await issueService(t.db).update(t.issueId, { status: "in_progress", actorUserId: t.owner } as never);
-    await issueService(t.db).update(t.issueId, { status: "blocked", actorUserId: t.owner } as never);
+  const say = (change: Record<string, unknown>) => issueService(t.db).update(t.issueId, { ...change, actorUserId: t.owner } as never);
+  const openAndBlock = async () => { await say({ status: "todo" }); await say({ status: "blocked" }); };
+  // While the status is Blocked already, saying so again changes neither the status nor the time of the block.
+  const blockAgain = () => say({ status: "blocked" });
+
+  boxIt.each([
+    ["sets it to Blocked after the other task was done", "after", openAndBlock],
+    ["sets it to Blocked before the other task is done", "before", openAndBlock],
+    ["says Blocked once more after the other task was done", "after", blockAgain],
+    ["says Blocked once more before the other task is done", "before", blockAgain],
+  ] as const)("stays where it is when a person %s", async (_, when, decide) => {
+    const { failed, otherTask } = await failedStart();
+    if (when === "before") {
+      await waiting();
+      await decide();
+      await finish(otherTask);
+    } else {
+      await issueService(t.db).update(otherTask, { status: "done" });
+      await decide();
+      await t.heartbeat.reconcileResolvedDependencyWakes({ companyId: t.companyId });
+    }
     for (const minutes of [0, 0, 1, 5, 65]) await pass(minutes);
     expect(await t.runs()).toHaveLength(2);
-    expect(await check()).toMatchObject([{ kind: "person_owned", reason: "blocked_by_another_decision" }]);
+    expect(await checks()).toContainEqual(expect.objectContaining({ kind: "person_owned", reason: "blocked_by_another_decision" }));
     expect(await task()).toMatchObject({ status: "blocked" });
-    expect(await t.db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${t.issueId} and ${agentWakeupRequests.status} in ('queued', 'claimed')`)).toEqual([]);
+    expect(await t.db.select().from(agentWakeupRequests).where(sql`${agentWakeupRequests.payload}->>'issueId' = ${t.issueId}
+      and ${agentWakeupRequests.status} in ('queued', 'claimed') and ${agentWakeupRequests.runId} is distinct from ${failed.id}`)).toEqual([]);
+  }, 300_000);
+
+  boxIt("goes on when a person says Blocked once more and names the task that it waits for", async () => {
+    const { otherTask } = await failedStart();
+    await waiting();
+    await say({ status: "blocked", blockedByIssueIds: [otherTask] });
+    await pass(65);
+    expect(await t.runs()).toHaveLength(2);
+    expect(await checks()).toContainEqual(expect.objectContaining({ kind: "dependency_wait" }));
+    await finish(otherTask);
+    expect(await nextRun()).toMatchObject({ status: "succeeded" });
+    expect(await t.heard(WORDS)).toBe(1);
+    await pass(65);
+    expect(await t.runs(), "once").toHaveLength(3);
   }, 300_000);
 });

@@ -143,10 +143,21 @@ export async function invalidateDependencyBlock(tx: Db, issue: BlockedTask, acto
   const actorId = actor.agentId ?? actor.userId;
   if (!actorId) return;
   const block = await latestBlock(tx, issue.companyId, issue.id);
-  if (!block || !await recordedDependencyBlock(tx, issue, block)) return;
+  const retired = block && await recordedDependencyBlock(tx, issue, block) ? { blockActivityId: block.id } : null;
+  if (!retired && !await runSinceKept(tx, issue)) return;
   await tx.insert(activityLog).values({ companyId: issue.companyId, entityType: "issue", entityId: issue.id,
     actorType: actor.agentId ? "agent" : "user", actorId, agentId: actor.agentId,
-    action: "kept_task_blocked", details: { blockActivityId: block.id } });
+    action: "kept_task_blocked", details: retired ?? {} });
+}
+
+/** A run that failed since the last such decision can still go on. The status, and the time of the block, don't say
+ * that somebody has decided again. */
+async function runSinceKept(tx: Db, issue: BlockedTask) {
+  const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, issue.companyId), or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id)),
+    sql`not exists (select 1 from ${activityLog} kept where kept.company_id = ${issue.companyId} and kept.entity_type = 'issue'
+      and kept.entity_id = ${issue.id} and kept.action = 'kept_task_blocked' and kept.created_at > ${heartbeatRuns.createdAt})`)).limit(1);
+  return run !== undefined;
 }
 
 /** The caller holds the dependent's row lock and has removed these edges.
