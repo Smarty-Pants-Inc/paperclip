@@ -32,7 +32,7 @@ describeEmbeddedPostgres("chat channels: github review check after a refused rev
   }
   const titles = (f: Fixture) => (f.writes as unknown as Write[]).map(write => [write.status, write.output.title]);
   const goingOn = (f: Fixture, status: "running" | "failed", source: string, resultJson: Record<string, unknown> = {}) => db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
-    status, runtimeMode: "native", resultJson, contextSnapshot: { issueId: f.session.issueId, taskId: f.session.issueId, nativeStatusRetry: { cause: "native_run_failed", sourceRunId: source } } }).returning();
+    status, runtimeMode: "native", nativeIssueId: f.session.issueId, resultJson, contextSnapshot: { issueId: f.session.issueId, taskId: f.session.issueId, nativeStatusRetry: { cause: "native_run_failed", sourceRunId: source } } }).returning();
 
   /** The continuation as the status committer saves it with its decision about that run. */
   const owed = async (f: Fixture, sourceRunId: string) => (await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.assignedAgentId, source: "automation", triggerDetail: "system",
@@ -41,7 +41,7 @@ describeEmbeddedPostgres("chat channels: github review check after a refused rev
 
   it("says that the model refused the review", async () => {
     const f = await reviewCheckWorkerFixture();
-    await db.update(heartbeatRuns).set({ resultJson: REFUSED }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.update(heartbeatRuns).set({ resultJson: REFUSED, nativeIssueId: f.session.issueId }).where(eq(heartbeatRuns.id, f.run.id));
     await follow(f, reaches => reaches("error"));
     expect(titles(f)).toEqual([["completed", "The model refused this review"]]);
     expect((f.writes as unknown as Write[])[0]!.output.summary).toMatch(/nothing was said about the pull request/);
@@ -55,7 +55,7 @@ describeEmbeddedPostgres("chat channels: github review check after a refused rev
 
   it("stays open while the review goes on in another run, also through a second one, and closes with the last word", async () => {
     const f = await reviewCheckWorkerFixture();
-    await db.update(heartbeatRuns).set({ resultJson: WENT_ON }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.update(heartbeatRuns).set({ resultJson: WENT_ON, nativeIssueId: f.session.issueId }).where(eq(heartbeatRuns.id, f.run.id));
     const [second] = await goingOn(f, "failed", f.run.id, WENT_ON);
     const [third] = await goingOn(f, "running", second!.id);
     await follow(f, async reaches => {
@@ -75,7 +75,7 @@ describeEmbeddedPostgres("chat channels: github review check after a refused rev
     await follow(failed, reaches => reaches("error"));
     expect(titles(failed)).toEqual([["completed", "Review execution did not complete"]]);
     const refused = await reviewCheckWorkerFixture();
-    await db.update(heartbeatRuns).set({ resultJson: WENT_ON }).where(eq(heartbeatRuns.id, refused.run.id));
+    await db.update(heartbeatRuns).set({ resultJson: WENT_ON, nativeIssueId: refused.session.issueId }).where(eq(heartbeatRuns.id, refused.run.id));
     await goingOn(refused, "failed", refused.run.id, REFUSED);
     await later(refused, {});
     await follow(refused, reaches => reaches("error"));
@@ -93,7 +93,7 @@ describeEmbeddedPostgres("chat channels: github review check after a refused rev
 
   it("stays open while the next run is owed and not yet made", async () => {
     const f = await reviewCheckWorkerFixture();
-    await db.update(heartbeatRuns).set({ resultJson: WENT_ON }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.update(heartbeatRuns).set({ resultJson: WENT_ON, nativeIssueId: f.session.issueId }).where(eq(heartbeatRuns.id, f.run.id));
     const [second] = await goingOn(f, "failed", f.run.id, WENT_ON);
     const wake = await owed(f, second!.id);
     await follow(f, async reaches => {

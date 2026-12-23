@@ -4560,7 +4560,7 @@ export function heartbeatService(
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
           ? adapter.supportsInstructionsBundle === true
           : nativeRuntimeHasInstructionFilesystem(nativeRuntimeResolution.profile.backend);
-        // Fork: another runtime has no conversation in common with a refused turn (native-provider-failure-evidence.ts refusedTurnGoesOn).
+        // Fork: another runtime has no conversation in common with a refused turn (refused-conversation.fork.ts refusedTurnGoesOn).
         if (nativeRuntimeResolution.kind !== "native" && parseObject(context.paperclipWake).finishedCalls) context.paperclipWake = { ...parseObject(context.paperclipWake), finishedCalls: null };
         const runtimeSelection = await prepareAndSelectHeartbeatRuntime(db, {
           run,

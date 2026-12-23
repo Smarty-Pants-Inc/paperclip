@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { models as claudeModels } from "@paperclipai/adapter-claude-local";
 import { models as codexModels } from "@paperclipai/adapter-codex-local";
 import { activityLog, agents, chatConversations, connectionGrants, type Db, heartbeatRuns, issueComments, issues, statusDecisions, toolConnections } from "@paperclipai/db";
@@ -42,6 +42,8 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
  * A review of a pull request has entries of its own, because it must not come from the model that wrote the work: it never takes
  * the entries of other work. Without one it stops, and what waited for that turn does not ask the refused text again.
  *
+ * An entry can say how many tasks it may move in a day. After them a task is held as without a list, and the task says why.
+ *
  * An entry can name the AI connection of the next model. Another connection is another account, which otherwise ends a
  * conversation (conversation-keep-rule.fork.ts, no. 3). This step alone keeps it, and only between two connections that the
  * company shares, never from or to a person's own login. The connection belongs to the choice: it ends with it.
@@ -61,6 +63,8 @@ export type ModelAfterRefusal = {
   connection: ServerConnection | null;
   /** Whose conversation this is. Another agent, or another conversation of the same one, does not take the choice over. */
   conversation: { agentId: string; sessionId: string | null };
+  /** The entry of the list that says so, and how many changes it may make in a day. */
+  entry: Pick<ModelAfterRefusalEntry, "from" | "to" | "review" | "perDay">;
   /** One line for the person who reads the task: the model changed, and the conversation went to the next one's provider with it. */
   notice: string;
 };
@@ -157,13 +161,24 @@ async function isReview(db: Db, issue: Issue, { agents: reviewerIds, taskLabel }
   return thread !== undefined;
 }
 
-/** Whether this run's refusal holds a review for a person. A message of a person that comes after it starts the task again. */
+/** Whether this run's refusal holds a review for a person. A task that was in review or in the backlog stays there. A message of a person that comes after it starts the task again. */
 export async function heldAfterRefusedReview(db: Db, input: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
-  const [issue] = await db.select({ issue: issues }).from(issues).innerJoin(statusDecisions, and(eq(statusDecisions.id, issues.lastStatusDecisionId), eq(statusDecisions.companyId, issues.companyId)))
-    .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId), eq(issues.status, "blocked"),
-      eq(statusDecisions.runId, input.runId), eq(statusDecisions.reasonCode, PROVIDER_POLICY_REFUSAL)));
+  const [issue] = await db.select({ issue: issues }).from(issues).innerJoin(statusDecisions, and(eq(statusDecisions.issueId, issues.id), eq(statusDecisions.companyId, issues.companyId)))
+    .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId), inArray(issues.status, ["blocked", "in_review", "backlog"]),
+      eq(statusDecisions.runId, input.runId), eq(statusDecisions.reasonCode, PROVIDER_POLICY_REFUSAL))).limit(1);
   if (!issue) return false;
   return isReview(db, issue.issue, reviewersOf((await instanceSettingsService(db).getGeneral()).modelAfterRefusal?.[input.companyId]));
+}
+
+/** How many tasks of the company this entry moved in the last 24 hours, by the tasks' own history. */
+export async function changesOfEntry(db: Pick<Db, "select">, companyId: string, entry: ModelAfterRefusal["entry"]): Promise<number> {
+  // The literals are those of activity_log_company_issue_created_idx.
+  const [row] = await db.select({ count: sql<number>`count(*)::int` }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
+    sql`${activityLog.entityType} = 'issue' and ${activityLog.action} = 'issue.updated'`, gt(activityLog.createdAt, new Date(Date.now() - 24 * 60 * 60_000)),
+    eq(activityLog.actorType, "system"), eq(activityLog.actorId, ACTOR), sql`${activityLog.details}->>'source' = ${CHOSEN}`,
+    sql`${activityLog.details}->'entry' @> ${JSON.stringify({ from: entry.from, to: entry.to })}::jsonb`,
+    sql`(${activityLog.details}->'entry' ? 'review') = ${entry.review === true}`));
+  return row!.count;
 }
 
 type NextModel = { entry: ModelAfterRefusalEntry; model: Asked };
@@ -321,6 +336,7 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
       ...(error ? errorLabels(error) : {}) }, "The listed model after a refusal is not used");
     return held(`${refused} The company's list names ${modelName(next)} for this, but it was not used: ${why}.`);
   };
+  if (entry.perDay && await changesOfEntry(db, run.companyId, entry) >= entry.perDay) return notUsed(`today's limit of ${entry.perDay} ${entry.perDay === 1 ? "change" : "changes"} is reached`);
   // The connection in force: the one of an earlier choice in this conversation, else the agent's own.
   const [last] = await settingsHistory(db, issue).limit(1);
   let connection = isServersChoice(last, issue.assigneeAdapterOverrides) ? connectionOf(last) : null, over = "";
@@ -351,14 +367,16 @@ export async function readRefusedTurn(db: Db, input: { run: Run; issue: Issue; f
   if (full) return notUsed(full);
   const who = family === "openai" ? `OpenAI refused this text${times}.` : `${modelName(refusing)} refused this turn.`;
   return { ...result, next: { from, to: entry.to, effort, overridesDigest: stableHash(issue.assigneeAdapterOverrides ?? null), agentChoice: agentChoiceOf(agent),
-    connection, conversation: { agentId: run.agentId, sessionId: run.nativeSessionId }, notice: `${who} The work goes on with ${modelName(next)}${over}. The whole conversation goes along.` } };
+    connection, conversation: { agentId: run.agentId, sessionId: run.nativeSessionId },
+    entry: { from: entry.from, to: entry.to, ...(entry.review ? { review: true } : {}), ...(entry.perDay ? { perDay: entry.perDay } : {}) }, notice: `${who} The work goes on with ${modelName(next)}${over}. The whole conversation goes along.` } };
 }
 
 const history = (issue: Pick<Issue, "id" | "companyId">, runId: string) => ({ companyId: issue.companyId, actorType: "system" as const, actorId: ACTOR,
   entityType: "issue", entityId: issue.id, runId });
 
 /** In the status decision's own transaction, with the task locked: the choice, its line and the continuation come together or
- * not at all. Null when somebody changed the task's settings, or the agent's, since the decision. */
+ * not at all. Null when somebody changed the task's settings, or the agent's, since the decision, or another task took the last
+ * change that the entry may make in a day. The decision is then made again. */
 export async function writeModelAfterRefusal(tx: Db, input: { issue: Issue; runId: string; change: ModelAfterRefusal }): Promise<{
   overrides: Record<string, unknown>; publications: ActivityPublication[];
 } | null> {
@@ -366,6 +384,12 @@ export async function writeModelAfterRefusal(tx: Db, input: { issue: Issue; runI
   if (stableHash(issue.assigneeAdapterOverrides ?? null) !== change.overridesDigest || !issue.assigneeAgentId) return null;
   const [agent] = await tx.select().from(agents).where(and(eq(agents.id, issue.assigneeAgentId), eq(agents.companyId, issue.companyId))).for("share");
   if (!agent || agentChoiceOf(agent) !== change.agentChoice) return null;
+  const { perDay, ...entry } = change.entry;
+  if (perDay) {
+    // One after the other: two refused tasks at the same moment must not both take the last change of the day.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`model-after-refusal:${issue.companyId}:${entry.from}:${entry.to}`}, 0))`);
+    if (await changesOfEntry(tx, issue.companyId, change.entry) >= perDay) return null;
+  }
   const overrides = applyPiChatModelCorrection(issue.assigneeAdapterOverrides, change.to, change.effort);
   const [comment] = await insertIssueComment(tx, { companyId: issue.companyId, issueId: issue.id, authorType: "system",
     body: change.notice, presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false } });
@@ -374,7 +398,7 @@ export async function writeModelAfterRefusal(tx: Db, input: { issue: Issue; runI
   const [last] = await settingsHistory(tx, issue).limit(1);
   const before = isServersChoice(last, issue.assigneeAdapterOverrides) ? last!.details!.before : issue.assigneeAdapterOverrides;
   return { overrides, publications: [
-    (await persistActivity(tx, { ...activity, action: "issue.updated", details: { assigneeAdapterOverrides: overrides, source: CHOSEN, agentChoice: change.agentChoice, before: before ?? null, connection: change.connection, conversation: change.conversation,
+    (await persistActivity(tx, { ...activity, action: "issue.updated", details: { assigneeAdapterOverrides: overrides, source: CHOSEN, agentChoice: change.agentChoice, before: before ?? null, connection: change.connection, conversation: change.conversation, entry,
       _previous: { assigneeAdapterOverrides: issue.assigneeAdapterOverrides ?? null } } })).publication,
     (await persistActivity(tx, { ...activity, action: "issue.comment_added", details: { commentId: comment!.id, source: CHOSEN } })).publication,
   ] };

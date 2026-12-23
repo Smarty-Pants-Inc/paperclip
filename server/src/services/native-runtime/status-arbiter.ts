@@ -436,7 +436,9 @@ export function arbitrateNativeStatus(input: {
     // Never repeat the refused prompt, replace an existing block, or take a task out of review.
     // Fork: a reason that names the models, where there is one.
     const action = (refusedTurn?.review ? "The model refused this review. " : "")
-      + (refusedTurn?.stop ?? "The provider refused the task's text. Change the text or the model, then start a fresh session.");
+      + (refusedTurn?.stop ?? "The provider refused the task's text. Change the text or the model, then start a fresh session.")
+      // What waited for the turn starts nothing (heldAfterRefusedReview in model-after-refusal.fork.ts), and the person reads it here.
+      + (refusedTurn?.review ? " Messages that were written meanwhile were not put to the model. They stay in the task until a person starts it again." : "");
     const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
       || input.priorIssueStatus === "in_review";
     // The first flag from OpenAI continues once, like any failed turn, unless something else holds the task. A person's message can

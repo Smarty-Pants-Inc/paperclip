@@ -127,7 +127,6 @@ const runByIdStatement = preparedStatement((db) =>
 
 // Fork: a run goes on with an earlier one as its retry, or as the server's own continuation after a failed or refused turn.
 const earlierRunId = sql<string | null>`coalesce(${heartbeatRuns.retryOfRunId}::text, ${heartbeatRuns.contextSnapshot} #>> '{nativeStatusRetry,sourceRunId}')`;
-const reviewTaskSql = sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${sql.placeholder("issueId")}`;
 
 /** Fork: that continuation is saved with the decision, before its run exists. It names the run that it goes on with. */
 const owedContinuationsStatement = preparedStatement((db) =>
@@ -137,15 +136,18 @@ const owedContinuationsStatement = preparedStatement((db) =>
     sql`${agentWakeupRequests.payload}->>'retryCause' = 'native_run_failed'`)).prepare("github_review_check_owed_continuations"),
 );
 
+// By the task's own column: only a native run has a typed refusal, and heartbeat_runs_company_native_issue_created_idx finds these
+// few rows, newest first. A read by the task in the context depends on a much larger index, and walks the whole table without it.
 const taskRunsStatement = preparedStatement((db) =>
   db.select({ id: heartbeatRuns.id, earlierRunId, reason: sql<string | null>`${heartbeatRuns.resultJson}->>'finalizationReasonCode'` }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, sql.placeholder("companyId")), reviewTaskSql)).orderBy(desc(heartbeatRuns.createdAt)).limit(TASK_RUNS_LIMIT)
+    .where(and(eq(heartbeatRuns.companyId, sql.placeholder("companyId")), eq(heartbeatRuns.nativeIssueId, sql.placeholder("issueId"))))
+    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(TASK_RUNS_LIMIT)
     .prepare("github_review_check_task_runs"),
 );
 
 /** Fork: the review's own run and what goes on from it, newest first. Other work on the same task, such as a person's message
  * there, is not the review. */
-async function runsOfReview(db: Db, companyId: string, issueId: string, runId: string) {
+export async function runsOfReview(db: Db, companyId: string, issueId: string, runId: string) {
   const runs = await taskRunsStatement(db).execute({ companyId, issueId }), own = new Set([runId]);
   for (const run of [...runs].reverse()) if (run.earlierRunId && own.has(run.earlierRunId)) own.add(run.id);
   return runs.filter(run => own.has(run.id));

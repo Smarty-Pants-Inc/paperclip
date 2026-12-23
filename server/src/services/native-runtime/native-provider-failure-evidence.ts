@@ -1,10 +1,9 @@
-import { and, asc, desc, eq, gte, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { type ProviderFailure, readProviderFailure } from "@paperclipai/shared";
 import { parseNativeExecutionInput, validatePrpEvent, type PrpEvent, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { nativeSha256 } from "./canonical.js";
-import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { createNativeProviderFailureObservation, isPiPolicyRefusal, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -198,24 +197,6 @@ export async function lastTurnRefused(db: Db, task: AgentsTask) {
 }
 
 /**
- * Fork: where the note below may stand: in the conversation of the refused turn, and in a new one that only goes on with that
- * turn for the same person (the server's own continuation, or a Retry of it). Another conversation can belong to somebody else.
- */
-export async function refusedTurnGoesOn(db: Db, task: AgentsTask, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId" | "retryOfRunId" | "responsibleUserId">) {
-  const last = await lastTurnRefused(db, task);
-  if (!last) return () => false;
-  const samePerson = last.responsibleUserId !== null && last.responsibleUserId === run.responsibleUserId;
-  // What the server wrote into this run as the run it goes on from. A run after the refused one did nothing itself (lastTurnRefused).
-  const from = [run.retryOfRunId, run.contextSnapshot?.previousRunId, record(run.contextSnapshot?.explicitUserContinuation).previousRunId]
-    .filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id));
-  const goesOnFrom = async () => from.length > 0 && (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.nativeIssueId, task.issueId), eq(heartbeatRuns.agentId, task.agentId), inArray(heartbeatRuns.id, from),
-    gte(heartbeatRuns.createdAt, last.createdAt))).limit(1)).length > 0;
-  const continues = samePerson && (await goesOnFrom() || await isFailedTurnContinuationRun(db, run, task.issueId));
-  return (sessionId: string | null) => continues || (sessionId !== null && sessionId === last.nativeSessionId);
-}
-
-/**
  * Fork: what the next turn of this task is told after refused ones. It is read from the runs, so every way to that turn has it:
  * the server's own continuation, a person's message, a Retry. Tasks only: a chat stays as it is.
  */
@@ -225,7 +206,10 @@ export async function finishedCallsOfRefusedTurns(db: Db, task: AgentsTask): Pro
   const [refused] = await db.select({ run: heartbeatRuns, issue: { conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId } })
     .from(heartbeatRuns).innerJoin(issues, eq(issues.id, heartbeatRuns.nativeIssueId)).where(eq(heartbeatRuns.id, last.id));
   if (!refused || isConversation(refused.issue)) return null;
-  return readFinishedCalls(db, [...(await readRefusedRunsBefore(db, refused.run)).map(row => row.run).reverse(), refused.run]);
+  // Only what was refused in the same conversation, for the same person: an earlier one can have been somebody else's.
+  const { nativeSessionId, responsibleUserId } = refused.run;
+  const before = (await readRefusedRunsBefore(db, refused.run)).map(row => row.run).filter(run => run.nativeSessionId === nativeSessionId && run.responsibleUserId === responsibleUserId);
+  return readFinishedCalls(db, [...before.reverse(), refused.run]);
 }
 
 const MAX_NAMED_CALLS = 30;

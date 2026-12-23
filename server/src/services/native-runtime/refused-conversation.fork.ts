@@ -1,7 +1,9 @@
-import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
-import { agentTaskSessions, type Db, issues } from "@paperclipai/db";
+import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { agentTaskSessions, type Db, heartbeatRuns, issues } from "@paperclipai/db";
 import { getServerAdapter } from "../../adapters/index.js";
+import { parseObject } from "../../adapters/utils.js";
 import { logActivityAfterCommit } from "../activity-log.js";
+import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { lastTurnRefused } from "./native-provider-failure-evidence.js";
 
 /**
@@ -16,6 +18,25 @@ export async function refusedTextStands(db: Db, task: { companyId: string; issue
   return savedConversationIs(db, task, (await lastTurnRefused(db, task))?.nativeSessionId ?? null);
 }
 
+/**
+ * Where the note on the finished calls may stand (finishedCallsOfRefusedTurns): in the conversation of the refused turn, and in
+ * a new one that only goes on with that turn for the same person (the server's own continuation, or a Retry of it). Another
+ * conversation can belong to somebody else.
+ */
+export async function refusedTurnGoesOn(db: Db, task: { companyId: string; issueId: string; agentId: string }, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId" | "retryOfRunId" | "responsibleUserId">) {
+  const last = await lastTurnRefused(db, task);
+  if (!last) return () => false;
+  const samePerson = last.responsibleUserId !== null && last.responsibleUserId === run.responsibleUserId;
+  // What the server wrote into this run as the run it goes on from. A run after the refused one did nothing itself (lastTurnRefused).
+  const from = [run.retryOfRunId, run.contextSnapshot?.previousRunId, parseObject(run.contextSnapshot?.explicitUserContinuation).previousRunId]
+    .filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id));
+  const goesOnFrom = async () => from.length > 0 && (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.nativeIssueId, task.issueId), eq(heartbeatRuns.agentId, task.agentId), inArray(heartbeatRuns.id, from),
+    gte(heartbeatRuns.createdAt, last.createdAt))).limit(1)).length > 0;
+  const continues = samePerson && (await goesOnFrom() || await isFailedTurnContinuationRun(db, run, task.issueId));
+  return (sessionId: string | null) => continues || (sessionId !== null && sessionId === last.nativeSessionId);
+}
+
 /** Whether the agent's saved conversation on the task is this one. */
 export async function savedConversationIs(db: Db, task: { companyId: string; issueId: string; agentId: string }, sessionId: string | null): Promise<boolean> {
   if (!sessionId) return false;
@@ -26,10 +47,10 @@ export async function savedConversationIs(db: Db, task: { companyId: string; iss
   return saved.some(row => getServerAdapter(row.adapterType).sessionCodec?.deserialize(row.params)?.sessionId === sessionId);
 }
 
-/** What the refused task waited for has ended, and its refused text still stands in the conversation: a person decides. In the
+/** What the refused task waited for has ended, or nobody is left who reviews it, and its refused text still stands in the conversation: a person decides. In the
  * transaction that holds the task's lock, instead of the wake. Returns since when the task is blocked. */
-export async function holdRefusedTaskAgain(tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "blockedTransitionAt">): Promise<Date | null> {
-  const unblockDescriptor = { owner: "board" as const, action: "What this task waited for is done, but a model refused its text, and that text still stands in the conversation. "
+export async function holdRefusedTaskAgain(tx: Db, issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "blockedTransitionAt">, why = "What this task waited for is done"): Promise<Date | null> {
+  const unblockDescriptor = { owner: "board" as const, action: `${why}, but a model refused its text, and that text still stands in the conversation. `
     + "Change the text and start a fresh session, or give the work to another agent." };
   // A hold that somebody has written since stays. The time makes the person's card a new one: an earlier one can be dismissed.
   const now = new Date();

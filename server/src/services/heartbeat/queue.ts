@@ -3,6 +3,7 @@ import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refused-conversation.fork.js";
+import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { refusedStartKeepsSession } from "../native-runtime/native-turn-start-refusal.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -5979,10 +5980,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
-          // Fork: nor does the end of a blocker. The task is held again, because nothing else would show it.
-          if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
-              ["blocked", "todo"].includes(issue.status) && await refusedTextStands(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId })) {
-            const blockedTransitionAt = await holdRefusedTaskAgain(tx as unknown as Db, issue);
+          // Fork: nor does the end of a blocker, or the server's own repair of a review that nobody has. The task is held again,
+          // because nothing else would show it.
+          const reviewPathLost = reason === ISSUE_REVIEW_PATH_LOST_WAKE_REASON;
+          if ((reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || reviewPathLost) && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
+              (reviewPathLost ? ["in_review"] : ["blocked", "todo"]).includes(issue.status) && await refusedTextStands(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId })) {
+            const blockedTransitionAt = await holdRefusedTaskAgain(tx as unknown as Db, issue, reviewPathLost ? "This task is in review and nobody has the review" : undefined);
             // With this row a saved intent of the status committer ends too. Without it that intent stays owed. It settles the end
             // of these blockers (issue-dependency-wakeups.ts), so it names them in the state that the task is in from now on.
             const blockerIssueIds = Array.isArray(payload?.blockerIssueIds) ? payload.blockerIssueIds.filter((id): id is string => typeof id === "string") : [];

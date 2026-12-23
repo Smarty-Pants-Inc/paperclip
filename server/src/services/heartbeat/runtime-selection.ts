@@ -107,7 +107,7 @@ import { normalizePaperclipWakePayload, selectPaperclipTaskMarkdown, trimMessage
 import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
-import { refusedTurnGoesOn } from "../native-runtime/native-provider-failure-evidence.js";
+import { refusedTurnGoesOn } from "../native-runtime/refused-conversation.fork.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
@@ -1256,7 +1256,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           configuredSecretNames: input.config.configuredSecretNames ?? [],
         } });
       const previousTurnSubmitted = previousNativeRun ? await nativeRunSubmittedTurn(db, previousNativeRun) : false;
-      // Fork: the names of the calls that refused turns had finished stay with that conversation (native-provider-failure-evidence.ts).
+      // Fork: the names of the calls that refused turns had finished stay with that conversation (refused-conversation.fork.ts).
       const finishedCallsIn = parseObject(context.paperclipWake).finishedCalls
         ? await refusedTurnGoesOn(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id }, run) : null;
       const buildExecution = ({ normalizedSessionId, resumedSession }: { normalizedSessionId: string; resumedSession: boolean }) => {

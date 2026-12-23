@@ -20,6 +20,7 @@ import { ensureFreshContinuation } from "../services/fresh-continuation-fallback
 import { policyRefusalBlocksAgentComment } from "../services/issue-comment-wakeup.js";
 import { issueService } from "../services/issues.js";
 import { recordPersonScopedRead } from "../services/managed-ai-session-personal-use.js";
+import { hasUnstartedChildReport } from "../services/native-runtime/native-child-completion-delivery.js";
 import { enqueueWake } from "../services/native-runtime/status-decision-committer.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { requestTaskRetry } from "../services/task-retry.js";
@@ -638,7 +639,7 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
         await drain(t);
         await t.heartbeat.reconcileStrandedAssignedIssues();
         await drain(t);
-        await expectHeld(t, [...turns], /names no model after it for a review/);
+        await expectHeld(t, [...turns], /names no model after it for a review\. .* Messages that were written meanwhile were not put to the model\. They stay in the task until a person starts it again\.$/);
         expect(await choice(t)).toBeNull();
         expect(await lines(t)).toEqual([]);
         // What the person writes now starts it, on the same model, with the message that waited.
@@ -647,6 +648,50 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
         expect(models(t)).toEqual([...turns, from]);
         expect(t.turns.at(-1)!.message).toContain("Please count the mangoes.");
       }, 120_000);
+
+    it.each(["alone", "with a message"])("the report of a child that is done goes on waiting with the held review (%s)", async how => {
+      const t = await begin(OPUS, [OPUS]), child = randomUUID(), report = "A violet pond has 789 frogs.";
+      await onlyOwnModel(t, t.agentId);
+      await t.db.insert(issues).values({ id: child, parentId: t.issueId, companyId: t.companyId, title: "Count the frogs", status: "done", assigneeAgentId: t.agentId, responsibleUserId: t.owner });
+      await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      const parent = (await issueService(t.db).getWakeableParentAfterChildCompletion(t.issueId, { issueId: child, summary: report }))!;
+      const payload = { completedChildIssueId: child, nativeChildCompletionDecisionId: randomUUID(), childIssueIds: parent.childIssueIds, childIssueSummaries: parent.childIssueSummaries, childIssueSummaryTruncated: false, onboardingCompletion: false };
+      // The decision of the child's last run saves it while the parent's turn runs.
+      t.gate.duringTurn = async () => {
+        t.gate.duringTurn = undefined;
+        await t.db.transaction(tx => enqueueWake({ tx: tx as unknown as typeof t.db, companyId: t.companyId, issueId: t.issueId, agentId: t.agentId, reason: "issue_children_completed",
+          idempotencyKey: `issue_children_completed:${t.issueId}:${child}`, payload, contextSnapshot: payload }));
+        await t.heartbeat.dispatchPendingNativeStatusWakeups();
+        if (how === "with a message") await writes(t, "Please count the mangoes.");
+      };
+      await t.run();
+      await drain(t);
+      await drain(t);
+      expect(models(t)).toEqual([OPUS, OPUS]);
+      expect((await task(t)).status).toBe("blocked");
+      expect(await hasUnstartedChildReport(t.db, { companyId: t.companyId, issueId: t.issueId, agentId: t.agentId })).toBe(true);
+      t.gate.refuses = undefined;
+      await t.message("Here is another text.");
+      await drain(t);
+      expect(models(t)).toEqual([OPUS, OPUS, OPUS]);
+      if (how === "with a message") expect(t.turns.at(-1)!.message, "the message").toContain("Please count the mangoes.");
+    }, 120_000);
+
+    it("the same while the task is in review and nobody has the review: neither the message that waited nor the server's own repair starts it, and it is held", async () => {
+      const t = await begin(OPUS, [OPUS]);
+      await onlyOwnModel(t, t.agentId);
+      await t.db.update(issues).set({ status: "in_review" }).where(eq(issues.id, t.issueId));
+      t.gate.duringTurn = async () => { t.gate.duringTurn = undefined; await writes(t, "Please count the mangoes."); };
+      await t.message("Look at it once more.");
+      await drain(t);
+      await drain(t);
+      expect(models(t)).toEqual([OPUS, OPUS]);
+      expect(await task(t)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: expect.stringMatching(/^This task is in review and nobody has the review, but a model refused its text/) } });
+      t.gate.refuses = undefined;
+      await t.message("Here is another text.");
+      expect(t.turns.at(-1)!.message).toContain("Please count the mangoes.");
+      expect(models(t)).toEqual([OPUS, OPUS, OPUS]);
+    }, 120_000);
 
     it.each([["a Claude model", OPUS, undefined, [OPUS, OPUS, SONNET]], ["an OpenAI model", SOL, "I begin.", [SOL, SOL, SOL, OPUS]]] as const)(
       "the same list, and another agent is the named one: the work goes on, with the message that waited (%s)", async (_name, from, speaksFirst, turns) => {
@@ -831,6 +876,22 @@ describe.skipIf(!support.supported)("a refused turn goes on on another model (fo
         expect(how).toBe(fresh ? "opened" : "recovered");
         for (const name of CALLS) expect(message.includes(name), name).toBe(told);
       }, 120_000);
+
+    it("refused again in a new conversation: the next turn there is told of that one's calls, not of the first conversation's", async () => {
+      const t = await begin(OPUS, [OPUS], []);
+      t.gate.calls = ["send_the_letter"];
+      t.gate.speaksFirst = "It is out.";
+      await t.run();
+      await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+      t.gate.calls = ["publish_the_branch"];
+      await t.message("Please go on.");
+      expect(t.gate.made).toEqual(["send_the_letter", "publish_the_branch"]);
+      t.gate.refuses = undefined;
+      t.gate.calls = undefined;
+      await t.message("And now?");
+      expect(t.turns.at(-1)).toMatchObject({ how: "recovered", message: expect.stringContaining("These calls had already finished: publish_the_branch (completed). Do not make them again.") });
+      expect(t.turns.at(-1)!.message).not.toContain("send_the_letter");
+    }, 120_000);
 
     it("more names than the line holds: it says where the others stand", async () => {
       const t = await begin(OPUS, [OPUS]);

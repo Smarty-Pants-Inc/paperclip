@@ -17,6 +17,7 @@ import { logActivity } from "../services/activity-log.js";
 import { announceInstanceSettingsChange } from "../services/instance-settings-cache.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { modelPolicyDigest } from "../services/model-policy.js";
+import { changesOfEntry } from "../services/native-runtime/model-after-refusal.fork.js";
 import { postgresErrorCode } from "../services/transient-lock-contention.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { settingsChangeFixture, support, toldAbout, type Seeded } from "./helpers/settings-change-conversation.fork.js";
@@ -35,7 +36,7 @@ describe.skipIf(!support.supported)("after two refusals of the text the task goe
     try { await body(); } finally { await t.db.execute(sql.raw(`drop function if exists ${name}() cascade`)); }
   };
 
-  const listed = (t: Seeded, entries: { from: string; to: string; effort: "high" | "xhigh"; review?: true }[] = [{ from: FIRST, to: SECOND, effort: "high" }], reviewers?: ModelAfterRefusalReviewers) =>
+  const listed = (t: Seeded, entries: { from: string; to: string; effort: "high" | "xhigh"; review?: true; perDay?: number }[] = [{ from: FIRST, to: SECOND, effort: "high" }], reviewers?: ModelAfterRefusalReviewers) =>
     instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: reviewers ? { models: entries, reviewers } : entries } });
   const model = (launch: { provider: unknown }) => (launch.provider as { model: string }).model;
   const models = (t: Seeded) => t.turns.map(turn => model(turn.program.launch));
@@ -312,6 +313,63 @@ describe.skipIf(!support.supported)("after two refusals of the text the task goe
     expect(owed).toEqual([]);
   }, 120_000);
 
+  describe("an entry says how many tasks it may move in a day", () => {
+    const HOUR = 60 * 60_000;
+    /** A task of this company that this entry moved so long ago, as its history has it. */
+    const moved = (t: Seeded, ago: number, entry: Record<string, unknown> = { from: FIRST, to: SECOND }, companyId = t.companyId) => t.db.insert(activityLog).values({ companyId, actorType: "system", actorId: "model-after-refusal",
+      entityType: "issue", entityId: randomUUID(), action: "issue.updated", createdAt: new Date(Date.now() - ago), details: { source: "model_after_refusal", entry, assigneeAdapterOverrides: {} } });
+    const LIMITED = [{ from: FIRST, to: SECOND, effort: "high" as const, perDay: 2 }];
+    /** The cases share a company, and other cases moved tasks in it. */
+    const fresh = async () => {
+      const { t } = await begin({}, LIMITED);
+      await t.db.delete(activityLog).where(eq(activityLog.actorId, "model-after-refusal"));
+      return { t };
+    };
+    const REACHED = /^gpt-6\.1-sol refused the task's text twice .*The company's list names Claude Opus 5\.5 for this, but it was not used: today's limit of 2 changes is reached\. Change the text/;
+
+    it("at the number the task is held, and says so", async () => {
+      const { t } = await fresh();
+      await moved(t, HOUR);
+      await moved(t, 23 * HOUR);
+      await t.run();
+      await expectStopped(t, [FIRST, FIRST, FIRST], REACHED);
+      expect(await choice(t)).toBeNull();
+    }, 120_000);
+
+    it("what is older than a day, of another entry, of a review's entry or of another company does not count", async () => {
+      const { t } = await fresh(), other = randomUUID();
+      await t.db.insert(companies).values({ id: other, name: "Other", issuePrefix: `O${other.slice(0, 6).toUpperCase()}` });
+      await moved(t, HOUR);
+      await moved(t, 25 * HOUR);
+      await moved(t, HOUR, { from: FIRST, to: THIRD });
+      await moved(t, HOUR, { from: FIRST, to: SECOND, review: true });
+      await moved(t, HOUR, undefined, other);
+      await t.run();
+      expect(models(t)).toEqual([FIRST, FIRST, FIRST, SECOND]);
+      // This one is the second of the day.
+      expect(await changesOfEntry(t.db, t.companyId, LIMITED[0]!)).toBe(2);
+    }, 120_000);
+
+    it("another task takes the last change while the decision is made: this one is held", async () => {
+      const { t } = await fresh();
+      await moved(t, HOUR);
+      const name = `takes_${randomUUID().replaceAll("-", "")}`;
+      t.gate.duringTurn = async () => {
+        if (t.turns.length !== 3) return;
+        const runId = t.turns.at(-1)!.runId;
+        // The other task's change is saved after this one's decision and before its transaction.
+        await t.db.execute(sql.raw(`create function ${name}() returns trigger language plpgsql as $$begin
+          insert into activity_log (company_id, actor_type, actor_id, entity_type, entity_id, action, details) values ('${t.companyId}', 'system', 'model-after-refusal', 'issue', '${randomUUID()}', 'issue.updated',
+            '${JSON.stringify({ source: "model_after_refusal", entry: { from: FIRST, to: SECOND } })}'); return NEW; end $$`));
+        await t.db.execute(sql.raw(`create trigger ${name} after update of phase on native_run_finalizations for each row
+          when (NEW.run_id = '${runId}' and NEW.phase = 'arbitrating' and OLD.phase is distinct from 'arbitrating') execute function ${name}()`));
+      };
+      await withoutTraces(t, name, () => t.run());
+      await expectStopped(t, [FIRST, FIRST, FIRST], REACHED);
+      expect(await choice(t)).toBeNull();
+    }, 120_000);
+  });
+
   it("the setting names the route, the model and the effort in one entry, for each company", async () => {
     const t = await seed({ bindAgent: false, model: FIRST });
     const settings = instanceSettingsService(t.db), other = randomUUID();
@@ -334,7 +392,8 @@ describe.skipIf(!support.supported)("after two refusals of the text the task goe
     expect(valid({ [other]: { models: [], reviewers: { taskLabel: { key: "work" } } } })).toBe(false);
     expect(valid({ [other]: { reviewers: { agents: [t.agentId] } } })).toBe(false);
     expect(valid({ [other]: [entry] })).toBe(true);
-    for (const wrong of [{ from: "gpt-6.1-sol", to: SECOND }, { from: FIRST }, { from: FIRST, to: SECOND, effort: "auto" }]) expect(valid({ [other]: [wrong] })).toBe(false);
+    expect(valid({ [other]: [{ ...entry, perDay: 10 }] })).toBe(true);
+    for (const wrong of [{ from: "gpt-6.1-sol", to: SECOND }, { from: FIRST }, { from: FIRST, to: SECOND, effort: "auto" }, { ...entry, perDay: 0 }, { ...entry, perDay: 1.5 }]) expect(valid({ [other]: [wrong] })).toBe(false);
     expect(valid([entry])).toBe(false);
   });
 

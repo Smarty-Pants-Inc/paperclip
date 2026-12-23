@@ -68,6 +68,8 @@ export interface ModelAfterRefusalEntry {
   review?: true;
   /** How many tokens the next model can hold. A conversation that does not fit it does not go there. Needed with a connection. */
   contextWindow?: number;
+  /** How many changes this entry may make in 24 hours, in the whole company. After them a refused task is held. Absent = no limit. */
+  perDay?: number;
 }
 
 export interface InstanceExperimentalSettings {
