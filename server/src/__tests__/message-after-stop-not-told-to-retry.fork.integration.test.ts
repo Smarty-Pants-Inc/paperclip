@@ -37,7 +37,7 @@ describe.skipIf(!support.supported)("a message written after a Stop, while the s
   async function stoppedTask() {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = `user-${randomUUID()}`;
     const runId = randomUUID(), leaseId = randomUUID(), wordsId = randomUUID(), actionId = randomUUID(), savedId = randomUUID();
-    const startedAt = new Date(Date.now() - 5 * 60_000), stoppedAt = new Date(startedAt.getTime() + 60_000), saidAt = new Date(stoppedAt.getTime() + 5_000);
+    const startedAt = new Date(Date.now() - 10 * 60_000), stoppedAt = new Date(startedAt.getTime() + 60_000), saidAt = new Date(stoppedAt.getTime() + 5_000);
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: startedAt, updatedAt: startedAt });
     await db.insert(companies).values({ id: companyId, name: "Stopped", issuePrefix: `S${companyId.replaceAll("-", "").slice(0, 7)}`,
       defaultResponsibleUserId: userId, requireBoardApprovalForNewAgents: false });
@@ -130,7 +130,8 @@ describe.skipIf(!support.supported)("a message written after a Stop, while the s
     expect(await task.next()).toEqual([]);
     expect(await task.told(), "while the files are being saved").toBe(0);
     const { systemRecovery, ...saving } = task.saving, longAgo = new Date(Date.now() - 31 * 60_000);
-    if (how === "its time is over") await task.write({ ...saving, systemRecovery: { ...systemRecovery, firstFailureAt: Date.now() - 600_000, deadlineAt: Date.now() - 1 } });
+    if (how === "its time is over") await task.write({ ...saving, systemRecoveryActiveAt: Date.now() - 6 * 60_000,
+      systemRecovery: { ...systemRecovery, firstFailureAt: Date.now() - 600_000, deadlineAt: Date.now() - 1 } }, new Date(Date.now() - 12 * 60_000));
     else await task.write({ ...saving, systemRecoveryActiveAt: longAgo.getTime(), ...(how === "nobody took it up" ? {} : { systemRecovery }) }, longAgo);
     for (let n = 0; n < 3; n++) await task.pass();
     for (let n = 0; n < 2; n++) await task.later();
@@ -138,13 +139,33 @@ describe.skipIf(!support.supported)("a message written after a Stop, while the s
     expect(await task.told()).toBe(1);
   }, 60_000);
 
-  it("is told so, once, when the files are saved and it is refused all the same", async () => {
+  it("is not told so while the stopped run's sandbox is still being put away, and is answered when that is done", async () => {
+    const task = await stoppedTask();
+    // The files are saved. Another server is stopping the sandbox: here nothing proves yet that its Runner ended.
+    await db.insert(heartbeatRunEvents).values({ companyId: task.companyId, runId: task.runId, agentId: task.agentId, seq: 10,
+      eventType: "native.process_start_requested", stream: "system", level: "info", message: "runner start requested" });
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, task.runId));
+    await db.update(environmentLeases).set({ metadata: {} }).where(eq(environmentLeases.id, lease!.id));
+    await task.save();
+    for (let n = 0; n < 2; n++) await task.pass();
+    for (let n = 0; n < 2; n++) await task.later();
+    expect(await task.next()).toEqual([]);
+    expect(await task.told()).toBe(0);
+    await db.update(environmentLeases).set({ metadata: lease!.metadata }).where(eq(environmentLeases.id, lease!.id));
+    await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, task.runId));
+    await task.later();
+    expect(await task.next()).toEqual(["queued"]);
+    expect(await task.told()).toBe(0);
+  }, 60_000);
+
+  it("is told so, once, when the files have been saved for a while and it is refused all the same", async () => {
     const task = await stoppedTask();
     // A Runner had been asked for, and nothing proves that it ended.
     await db.insert(heartbeatRunEvents).values({ companyId: task.companyId, runId: task.runId, agentId: task.agentId, seq: 10,
       eventType: "native.process_start_requested", stream: "system", level: "info", message: "runner start requested" });
     await db.update(environmentLeases).set({ metadata: {} }).where(eq(environmentLeases.heartbeatRunId, task.runId));
     await task.save();
+    await task.write({ ...task.saved, systemRecoveryActiveAt: Date.now() - 6 * 60_000 }, new Date(Date.now() - 7 * 60_000));
     await task.pass();
     for (let n = 0; n < 3; n++) await task.later();
     expect(await task.next()).toEqual([]);
