@@ -2210,9 +2210,10 @@ jobs:
           }
           NODE
 
-  # Which reds of this run belong to the change? Fork-only. It reads the finished jobs, takes out what
-  # scripts/ci/known-reds.json names, and says what is left in the run's summary. In the shadow for now: it writes
-  # the status `ci-count-shadow` beside the one set by hand, and nothing waits for it.
+  # Which reds of this run belong to the change? Fork-only. It reads the finished jobs, takes out what the line's last
+  # three finished runs of this workflow show too, and says what is left in the run's summary. It runs the change's own copy
+  # of the script, so it only ever writes the shadow, `ci-count-shadow`, and nothing waits for that. The status that counts
+  # comes from count-sign.yml on `master`, which runs the line's script when this run has ended.
   count_own_reds:
     name: Count of own reds
     if: ${{ always() && !cancelled() && needs.gate.result == 'success' }}
@@ -2228,16 +2229,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # What the line's runs show, as count-sign.yml last kept it.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: line-reds
+          key: line-reds-${{ hashFiles('scripts/ci/ci-count.mjs') }}-${{ github.run_id }}
+          restore-keys: line-reds-${{ hashFiles('scripts/ci/ci-count.mjs') }}-
       - name: Count
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
           HEAD_SHA: ${{ inputs.head }}
           RUN: ${{ github.run_id }}
-          CONTEXT: ${{ vars.CI_COUNT_CONTEXT || 'ci-count-shadow' }}
         run: |
-          # The line's commit in this merge, for "on tip" in the status.
-          tip="$(gh api "repos/$GITHUB_REPOSITORY/compare/fix-line...$GITHUB_SHA?per_page=1" --jq .merge_base_commit.sha)"
-          args=(--run "$RUN" --base "$tip")
-          if [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then args+=(--pr "$PR" --post "$CONTEXT"); fi
+          args=(--run "$RUN" --store line-reds)
+          if [[ "$PR" =~ ^[0-9]+$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then args+=(--pr "$PR" --post ci-count-shadow); fi
           node scripts/ci/ci-count.mjs "${args[@]}"
