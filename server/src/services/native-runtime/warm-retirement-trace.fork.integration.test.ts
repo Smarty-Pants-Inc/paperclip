@@ -93,10 +93,19 @@ describeEmbeddedPostgres("retiring a warm Runner on the next run's path", () => 
         const result = await executePaperclipNativeSession({ db, execution, backend, runnerInstanceId: ids.runnerInstanceId,
           preparationSpans, refreshTools: runId !== previousRunId, turnTimeoutMs: 15_000,
           instructionWorkingCopy: runId === previousRunId ? { runId, root, checkpointWarm: unchanged, hasChanges: async () => !await unchanged(),
-            // The run log names a step from 50 ms on, and a local Runner can stop faster. Collecting the files is part of the
-            // retirement, so on these two roads it takes long enough to be named on every machine.
+            // The run log omits retirements under 50 ms. For pre-admission stops, collect new entries
+            // across 16 notes, measuring after each copy because a fixed file count can finish too fast.
             collectStopped: async () => {
-              if (preAdmission) await new Promise(resolve => setTimeout(resolve, 100));
+              if (preAdmission) {
+                const startedAt = Date.now();
+                let entry = 0;
+                do {
+                  const note = join(root, `note-${entry % 16}.md`);
+                  await writeFile(note, `Entry ${entry}\n`, { flag: "a" });
+                  await copyFile(note, `${note}.collected`);
+                  entry++;
+                } while (Date.now() - startedAt < 50);
+              }
               await copyFile(working, join(root, "collected"));
             } } : undefined,
           onSpanEvent: async event => { await appendHeartbeatRunEvent(db, { ...event, companyId, agentId, runId }); },
