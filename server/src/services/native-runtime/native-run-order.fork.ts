@@ -4,16 +4,19 @@ import { and, eq, sql, type SQL } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 
 /**
- * The end of the run's last delivered turn, or the last sign of a turn that was lost before its end. Null when no turn
- * reached the provider. Events carry the database's clock, so servers whose clocks differ agree on the order.
+ * Date a turn by the Runner's delivery, not when an event arrived here. An interruption can be reported even
+ * after another run answered. No closing event is a new delivery. For old records without a usable Runner time,
+ * use the run's end or claim only if a delivery exists. A run with no delivery must still return null.
  */
 export function lastDeliveredTurnAt(run: SQL = sql`${heartbeatRuns}`): SQL<Date | null> {
-  return sql<Date | null>`(select turn.created_at from ${heartbeatRunEvents} turn
+  // Silent datetime conversion rejects malformed dates without failing the whole conversation read.
+  return sql<Date | null>`(select coalesce(max((jsonb_path_query_first(turn.payload,
+      'strict $.prpEvent.emittedAt ? (@ like_regex "^[0-9]{4}-[0-9]{2}-[0-9]{2}T.*(Z|[+-][0-9]{2}:[0-9]{2})$").datetime()',
+      '{}'::jsonb, true) #>> '{}')::timestamptz), ${run}.finished_at, ${lastClaimAt(run)})
+    from ${heartbeatRunEvents} turn
     where turn.company_id = ${run}.company_id and turn.run_id = ${run}.id
-      and turn.event_type in ('turn.accepted', 'turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', 'turn.interrupted')
-      and exists (select 1 from ${heartbeatRunEvents} delivered where delivered.company_id = ${run}.company_id
-        and delivered.run_id = ${run}.id and delivered.event_type in ('turn.accepted', 'turn.started'))
-    order by turn.seq desc limit 1)`;
+      and turn.event_type in ('turn.accepted', 'turn.started')
+    having count(*) > 0)`;
 }
 
 /** The run's last claim: its coordinator row, which goes away when a run is put back and is written again at the next admission. */
