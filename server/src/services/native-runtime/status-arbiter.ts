@@ -1,3 +1,4 @@
+import type { ModelAfterRefusal, RefusedTurn } from "./model-after-refusal.fork.js";
 import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
@@ -35,6 +36,7 @@ export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 
 /** The automatic continuation after a failed turn is used once per chain. */
 export const NATIVE_RUN_FAILED_RETRY_CAUSE = "native_run_failed";
+export const NATIVE_RUN_FAILED_CONTINUED_REASON = "run_failed_partial_evidence_preserved";
 export const NATIVE_RESPONSE_WAKE_WAITING_REASON = "response_wake_waiting_for_input";
 /** The continuation key of a server-settled "ended without an accepted finish" result; never a model's report. */
 export const NATIVE_FINISH_REFUSED_KEY_PREFIX = "native-finish-refused:";
@@ -89,7 +91,8 @@ export type NativeStatusEffect =
       owner: IssueUnblockDescriptor["owner"];
       action: string;
     }
-  | { kind: "schedule_retry"; cause: string; summary: string; agentId: string }
+  // Fork: `taskModel` is the model the task goes on with; the committer writes it as the task's own choice.
+  | { kind: "schedule_retry"; cause: string; summary: string; agentId: string; taskModel?: ModelAfterRefusal }
   | {
       kind: "record_finalization_error";
       cause: string;
@@ -240,6 +243,27 @@ export function supersedeHandedOffDecision(
   };
 }
 
+/** Keep the task's status and wake the same agent once, in the same conversation. */
+function continueFailedTurn(input: { agentId: string; priorIssueStatus: NativeAuthoritativeIssueStatus }, taskModel?: ModelAfterRefusal): NativeStatusDecision {
+  return {
+    policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+    statusAction: "preserve",
+    toStatus: input.priorIssueStatus,
+    reasonCode: NATIVE_RUN_FAILED_CONTINUED_REASON,
+    unblockDescriptor: null,
+    effects: [
+      {
+        kind: "schedule_retry",
+        cause: NATIVE_RUN_FAILED_RETRY_CAUSE,
+        summary:
+          "Resume the persisted native run without opening a second provider session.",
+        agentId: input.agentId,
+        ...(taskModel ? { taskModel } : {}),
+      },
+    ],
+  };
+}
+
 /** Pure authority boundary: model prose is evidence, never a status command. */
 export function arbitrateNativeStatus(input: {
   assessment: NativeEvidenceAssessment;
@@ -306,6 +330,8 @@ export function arbitrateNativeStatus(input: {
   /** Re-derived from the committed runner terminal and pinned execution identity. */
   providerModelRejected?: boolean;
   providerPolicyRefused?: boolean;
+  /** Fork: the turn of a task was refused, before or after some work, and what follows (model-after-refusal.fork.ts). */
+  refusedTurn?: RefusedTurn | null;
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
   toolReceiptLimitStopped?: boolean;
@@ -399,11 +425,22 @@ export function arbitrateNativeStatus(input: {
     reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
     effects: [{ kind: "release_checkout" }],
   };
-  if (input.providerPolicyRefused && input.terminalState === "failed") {
+  const heldByOther = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog" || input.priorIssueStatus === "in_review"
+    || Boolean(input.governanceGate) || input.hasUnresolvedIssueBlockers || input.hasActivePauseHold;
+  const { refusedTurn } = input;
+  // Fork: the task goes on once more, on the listed model.
+  if (refusedTurn?.next && input.terminalState === "failed" && !heldByOther) return continueFailedTurn(input, refusedTurn.next);
+  // Fork: a refusal after some work is held for the same reason, when a rule applies to it or the one continuation is used up.
+  const refusedAfterWork = refusedTurn && (refusedTurn.flagged || refusedTurn.next || refusedTurn.stop || input.failedTurnContinuationUsed);
+  if ((input.providerPolicyRefused || refusedAfterWork) && input.terminalState === "failed") {
     // Never repeat the refused prompt, replace an existing block, or take a task out of review.
-    const action = "The provider refused the task's text. Change the text or the model, then start a fresh session.";
+    // Fork: a reason that names the models, where there is one.
+    const action = (refusedTurn?.review ? "The model refused this review. " : "")
+      + (refusedTurn?.stop ?? "The provider refused the task's text. Change the text or the model, then start a fresh session.");
     const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
       || input.priorIssueStatus === "in_review";
+    // The first flag from OpenAI continues once, like any failed turn, unless something else holds the task.
+    if (refusedTurn?.flagged && !refusedTurn.stop && !input.failedTurnContinuationUsed && !heldByOther) return continueFailedTurn(input);
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: preserve ? "preserve" : "blocked",
@@ -572,22 +609,7 @@ export function arbitrateNativeStatus(input: {
         effects: [{ kind: "bind_blocker", owner: "board", action: NATIVE_RUN_FAILED_CONTINUATION_EXHAUSTED_ACTION }],
       };
     }
-    return {
-      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
-      statusAction: "preserve",
-      toStatus: input.priorIssueStatus,
-      reasonCode: "run_failed_partial_evidence_preserved",
-      unblockDescriptor: null,
-      effects: [
-        {
-          kind: "schedule_retry",
-          cause: NATIVE_RUN_FAILED_RETRY_CAUSE,
-          summary:
-            "Resume the persisted native run without opening a second provider session.",
-          agentId: input.agentId,
-        },
-      ],
-    };
+    return continueFailedTurn(input);
   }
   if (input.governanceGate) {
     if (

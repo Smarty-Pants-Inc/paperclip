@@ -45,6 +45,28 @@ export interface InstanceGeneralSettings {
    * this server in both directions while it is set; absent or `false` means off.
    */
   primaryAgentLinksStopped?: boolean;
+  /** Fork: per company (its id), which model a task goes on with after a refused turn. Absent = none. For an instance admin only. */
+  modelAfterRefusal?: Record<string, ModelAfterRefusalList>;
+}
+
+/** Fork: a company's list, alone or beside what counts as a review there. */
+export type ModelAfterRefusalList = ModelAfterRefusalEntry[] | { models: ModelAfterRefusalEntry[]; reviewers?: ModelAfterRefusalReviewers };
+/** A review of a pull request on GitHub always counts. So does all work of these agents, and a task with this label (`kvLabels`). */
+export interface ModelAfterRefusalReviewers { agents?: string[]; taskLabel?: { key: string; value: string } }
+
+/** Fork: the effort stands beside the model, because an effort of one provider may not exist at the other. */
+export interface ModelAfterRefusalEntry {
+  /** The refusing model as a run names it: route/model. */
+  from: string;
+  to: string;
+  /** Absent = the level of the refused run. */
+  effort?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  /** The AI connection the next model runs on, one that the company shares. Absent = the connection of the refused run. */
+  connectionId?: string;
+  /** This entry is for a review. A review takes only such entries, and other work never does. */
+  review?: true;
+  /** How many tokens the next model can hold. A conversation that does not fit it does not go there. Needed with a connection. */
+  contextWindow?: number;
 }
 
 export interface InstanceExperimentalSettings {

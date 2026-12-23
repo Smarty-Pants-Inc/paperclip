@@ -1,0 +1,54 @@
+// Fork integration test: the real queue, heartbeat, executor, finalizer and Runner. Only the Pi program is scripted.
+// After a refused turn the Runner opens the same thread on the listed model.
+import { and, asc, eq } from "drizzle-orm";
+import { expect } from "vitest";
+import { agents, heartbeatRunEvents, issueComments, issues } from "@paperclipai/db";
+import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { instanceSettingsService } from "../instance-settings.js";
+
+const OPUS = "example/claude-opus-5-5", SONNET = "example/claude-sonnet-5-5";
+
+describeEmbeddedPostgres("another model after a refused turn, with the real Runner", () => {
+  const open = piConversationFixture();
+  /** One answered turn, then an agent whose model refuses every text. */
+  const refusedTask = async (how: { category?: string; answeredBy?: string; calls?: string[] }) => {
+    const t = await open();
+    await instanceSettingsService(t.db).updateGeneral({ modelAfterRefusal: { [t.companyId]: [{ from: OPUS, to: SONNET, effort: "high" }] } });
+    await t.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: OPUS, lifecycleMode: "per_turn" } }).where(eq(agents.id, t.agentId));
+    t.edits.refusedModel = OPUS;
+    await t.refusing(how);
+    const runs = await t.wake();
+    const [issue] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    const lines = (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId))).filter(row => row.body.includes("The work goes on with")).map(row => row.body);
+    const events = (runId: string, type: string) => t.db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, type)))
+      .orderBy(asc(heartbeatRunEvents.seq)).then(rows => rows.flatMap(row => (row.payload as { prpEvent?: { payload: Record<string, unknown> } }).prpEvent ?? []).map(event => event.payload));
+    return { t, runs, issue: issue!, lines, events };
+  };
+
+  realProcessIt("the same thread is resumed on the listed model after two finished calls, and its turn is told of them", async () => {
+    const { t, runs, issue, lines, events } = await refusedTask({ calls: ["send_the_letter", "publish_the_branch"] });
+    expect(runs.map(run => run.status), JSON.stringify(runs.map(run => run.error))).toEqual(["succeeded", "failed", "succeeded"]);
+    expect(new Set(runs.map(run => run.nativeSessionId)).size).toBe(1);
+    expect((await t.opens()).slice(1)).toEqual([t.resume, t.resume]);
+    expect(await t.askedModels()).toEqual(["example/model", OPUS, SONNET]);
+    expect((await events(runs[1]!.id, "tool.execution.completed")).map(call => call.name)).toEqual(["send_the_letter", "publish_the_branch"]);
+    const inputs = await t.inputs();
+    expect(inputs).toHaveLength(3);
+    expect(inputs[1]).not.toContain("send_the_letter");
+    expect(inputs[2]).toContain("These calls had already finished: send_the_letter (completed), publish_the_branch (completed). Do not make them again.");
+    expect(issue.assigneeAdapterOverrides).toEqual({ adapterConfig: { model: SONNET, piRpcThinkingLevel: "high" } });
+    expect(issue.status).not.toBe("blocked");
+    expect(lines).toEqual(["Claude Opus 5.5 refused this turn. The work goes on with Claude Sonnet 5.5."]);
+  }, 180_000);
+
+  realProcessIt("the Runner passes on the category of a refusal and the model that answered as the driver gave them, beside the failure", async () => {
+    const { t, runs, issue, lines, events } = await refusedTask({ category: "reasoning_extraction", answeredBy: "claude-opus-5-6" });
+    expect((await events(runs[1]!.id, "turn.failed"))[0]).toMatchObject({ error: { code: "provider_policy_refusal", refusalCategory: "reasoning_extraction", responseModel: "claude-opus-5-6",
+      providerFailure: { providerCode: "provider_policy_refusal" } } });
+    // That one is never followed by another model.
+    expect(await t.askedModels()).toEqual(["example/model", OPUS]);
+    expect(issue).toMatchObject({ status: "blocked", assigneeAdapterOverrides: null, unblockDescriptor: { action: expect.stringMatching(/^claude-opus-5-6 refused/) } });
+    expect(lines).toEqual([]);
+  }, 180_000);
+});

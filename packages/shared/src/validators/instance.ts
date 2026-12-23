@@ -22,6 +22,25 @@ export const backupRetentionPolicySchema = z.object({
   monthlyMonths: presetSchema(MONTHLY_RETENTION_PRESETS, "monthlyMonths").default(DEFAULT_BACKUP_RETENTION.monthlyMonths),
 });
 
+const routeModelSchema = z.string().max(200).regex(/^[^/\s]+\/\S+$/, "Name the route and the model: route/model");
+const modelAfterRefusalEntrySchema = z.object({
+  from: routeModelSchema,
+  to: routeModelSchema,
+  effort: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
+  connectionId: z.string().uuid().optional(),
+  review: z.literal(true).optional(),
+  contextWindow: z.number().int().min(1_000).max(10_000_000).optional(),
+}).strict().refine(entry => entry.connectionId === undefined || entry.contextWindow !== undefined, "Name the contextWindow of the model on another connection");
+
+const modelAfterRefusalModelsSchema = z.array(modelAfterRefusalEntrySchema).max(50);
+const modelAfterRefusalListSchema = z.union([modelAfterRefusalModelsSchema, z.object({
+  models: modelAfterRefusalModelsSchema,
+  reviewers: z.object({
+    agents: z.array(z.string().uuid()).max(200).optional(),
+    taskLabel: z.object({ key: z.string().min(1).max(200), value: z.string().min(1).max(200) }).strict().optional(),
+  }).strict().optional(),
+}).strict()]);
+
 export const instanceGeneralSettingsSchema = z.object({
   censorUsernameInLogs: z.boolean().default(false),
   feedbackDataSharingPreference: feedbackDataSharingPreferenceSchema.default(
@@ -37,6 +56,8 @@ export const instanceGeneralSettingsSchema = z.object({
   // stops at once, in both directions, and nothing is written onto any link, so turning it off restores them.
   // Absent means off.
   primaryAgentLinksStopped: z.boolean().optional(),
+  // Fork: per company, the model and effort a task goes on with after a refused turn. Absent or empty = none.
+  modelAfterRefusal: z.record(z.string().uuid(), modelAfterRefusalListSchema).optional(),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z

@@ -2,6 +2,7 @@ import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
+import { holdRefusedTaskAgain, refusedTextStands } from "../native-runtime/refused-conversation.fork.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
 import { refusedStartKeepsSession } from "../native-runtime/native-turn-start-refusal.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
@@ -5971,6 +5972,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
               [reason, enrichedContextSnapshot.wakeReason].some(value => value === "issue_commented" || value === "issue_reopened_via_comment") &&
               await policyRefusalBlocksAgentComment(tx, issue)) {
+            return { kind: "skipped" as const };
+          }
+
+          // Fork: nor does the end of a blocker. The task is held again, because nothing else would show it.
+          if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && issue.assigneeAgentId === agentId && !issue.conversationAgentId &&
+              ["blocked", "todo"].includes(issue.status) && await refusedTextStands(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId })) {
+            await holdRefusedTaskAgain(tx as unknown as Db, issue);
             return { kind: "skipped" as const };
           }
 
