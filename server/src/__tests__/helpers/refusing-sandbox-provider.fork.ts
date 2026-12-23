@@ -15,7 +15,7 @@ import { afterAll, beforeAll, expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import { environmentSyncErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environments, heartbeatRuns,
-  issueComments, issueRecoveryActions, issues, plugins, principalPermissionGrants, type Db } from "@paperclipai/db";
+  issueComments, issueRecoveryActions, issues, nativeRunFinalizations, environmentLeases, plugins, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { canonicalProviderPackJson } from "../../services/native-runtime/remote-provider-pack-verification.js";
 import { closeWarmNativeSessionsForEnvironment, sha256DirectoryTree } from "../../services/native-runtime/native-session-executor.js";
 import { heartbeatService } from "../../services/heartbeat.js";
@@ -284,7 +284,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         const transfer = { providerLeaseId, direction, from: file.sourcePath, to: file.targetPath };
         const refused = await provider.refuse(transfer);
         transfers.push({ ...transfer, at: Date.now(), refused });
-        if (refused) throw refusal(direction, provider.retryAfterMs);
+        if (refused) {
+          const stack = new Error().stack ?? "";
+          console.info("PROBE264 refused", JSON.stringify({ direction, count: transfers.length, boxes: boxes.size,
+            category: ["runner-state", "provider-state", "instructions", "skills", "launch", "assets", "archive", "bootstrap", "context", "filesystem", "runner", "sessions"].filter(k => transfer.to.includes(k)),
+            phases: ["prepare", "staging", "warm", "resume", "restore", "bootstrap", "state", "transfer", "launch"].filter(k => stack.toLowerCase().includes(k)),
+            hint: provider.retryAfterMs ?? 0 }));
+          throw refusal(direction, provider.retryAfterMs);
+        }
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
@@ -454,7 +461,26 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const drain = async () => {
     await heartbeat.resumeQueuedRuns();
     await heartbeat.drainActiveRunExecutions();
-    return runs();
+    const rows = await runs();
+    if (transfers.some(row => row.refused)) {
+      const fs = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, companyId));
+      const holds = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      const leases = await db.select().from(environmentLeases).where(eq(environmentLeases.issueId, issueId));
+      const code = (value: unknown) => typeof value === "string" && /^[a-z_]{1,72}$/.test(value) ? value : null;
+      for (const [i,r] of rows.entries()) {
+        const f = fs.find(x => x.runId === r.id);
+        console.info("PROBE264 run", JSON.stringify({ count: rows.length, i, status: code(r.status), mode: code(r.runtimeMode),
+          phase: code(r.nativePhase), error: code(r.errorCode), stage: code(r.executionStage), coordinator: code(f?.phase),
+          cause: code(f?.failureCode), attempt: f?.attempt, before: f?.failureDetail?.beforeFirstTurn === true,
+          hint: typeof f?.failureDetail?.transferRetryAfterMs === "number" ? f.failureDetail.transferRetryAfterMs : null,
+          fallback: !!r.resultJson?.predecessorRetirementFallback, fresh: !!r.contextSnapshot?.forceFreshSession,
+          same: r.nativeSessionId === rows[0]?.nativeSessionId, retry: !!r.retryOfRunId, source: code(r.contextSnapshot?.wakeReason),
+          upload: !!r.error?.includes("transfer was refused"), boxes: boxes.size, refusals: transfers.filter(x => x.refused).length }));
+      }
+      console.info("PROBE264 owners", JSON.stringify({ holds: holds.map(h => [code(h.cause), code(h.status), code(h.ownerType)]),
+        leases: leases.map(l => [code(l.status), code(l.cleanupStatus), code(l.leasePolicy)]) }));
+    }
+    return rows;
   };
   const wake = async () => {
     await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },

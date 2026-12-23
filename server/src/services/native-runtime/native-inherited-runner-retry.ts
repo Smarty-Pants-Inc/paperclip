@@ -137,7 +137,8 @@ async function launchedRunnerNeverAuthenticated(
   )).limit(1);
   if (runnerEvidence) return false;
   return nativeRunnerNeverAuthenticated(tx, binding,
-    { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId });
+    { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId },
+    { allowContinuationRotation: true });
 }
 
 export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string): Promise<InheritedRunnerRetirement> {
@@ -165,6 +166,7 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
       || !["running", "failed"].includes(run.status) || run.sessionIdAfter
       || (run.processPid === null && run.processGroupId === null) || !run.nativeSessionId) return "not_applicable";
     const detail = record(coordinator.failureDetail);
+    console.info('PROBE264 inherited', JSON.stringify({ before: detail.beforeFirstTurn === true, hint: typeof detail.transferRetryAfterMs === 'number', upload: run.error?.includes('upload failed'), provider: detail.providerEventsExist, exited: run.errorCode === 'native_runner_process_exited' }));
     if (coordinator.phase !== "retryable_failure" || coordinator.resultId !== null || coordinator.leaseOwner !== null
       || detail.recoveryMode !== "exact_checkpoint_resume" || detail.providerEventsExist !== false
       || typeof detail.successorRunId === "string") return "not_applicable";
@@ -181,6 +183,7 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
     if ((ownCheckpoint || await hasNativeExecutionStartEvidence(tx, run))
       && !(ownCheckpoint && await launchedRunnerNeverAuthenticated(tx, run, binding))) return "not_applicable";
 
+    console.info('PROBE264 retirement', JSON.stringify({ ownCheckpoint }));
     const predecessor = await settledPredecessorWithRunnerIdentity(tx, run);
     if (!predecessor) return "not_applicable";
 
