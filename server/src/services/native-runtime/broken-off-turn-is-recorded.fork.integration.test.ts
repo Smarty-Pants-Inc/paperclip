@@ -22,6 +22,8 @@ import { registerNativeCancellationDelivery } from "./native-cancellation-delive
 import { brokenOffTurnPass, takeBrokenOffTurn } from "./broken-off-turn-work.fork.js";
 import { releasableRetainedOrphanCondition, RETAINED_ORPHAN_RELEASED_REASON, settleRetainedOrphanSandbox } from "../environment-retained-orphan-settlement.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "../reusable-sandbox-kept-marker.js";
+import { onlyCopyWait } from "../reusable-sandbox-resume-replacement.js";
 import { nativeHarnessBackupExpirationService } from "./native-harness-backup-expiration.js";
 import { durableNativeHarnessStorage } from "./native-harness-backup-storage.js";
 import { closeWarmNativeSessionsForEnvironment } from "./native-session-executor.js";
@@ -131,7 +133,8 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       return;
     }
     await (how === "a person stops it" ? personStops(runId) : reviewIsOvertaken(runId));
-    await expect.poll(async () => (await t.runs())[1]!.status, { timeout: 60_000 }).toBe("cancelled");
+    // Pi ends the turn in order when a person stops it, and the run with it. The server's own Stop breaks it off.
+    await expect.poll(async () => (await t.runs())[1]!.status, { timeout: 60_000 }).toBe(how === "a person stops it" ? "succeeded" : "cancelled");
   };
 
   const ofRun = async (runId: string) => (await saves()).filter(row => row.runId === runId && row.status !== "pending");
@@ -166,11 +169,17 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
 
   /** From here on this ended turn is one that broke off: it never said how it ended, and no save has it. The answer undoes that. */
   async function brokeOff(runId: string) {
-    const mine = eq(nativeRunFinalizations.runId, runId);
+    const mine = eq(nativeRunFinalizations.runId, runId), run = eq(heartbeatRuns.id, runId), [{ status }] = await t.db.select().from(heartbeatRuns).where(run) as [typeof heartbeatRuns.$inferSelect];
+    await t.db.update(heartbeatRuns).set({ status: "cancelled" }).where(run);
     const [{ resultId, assessmentId, decisionId, phase }] = await t.db.select().from(nativeRunFinalizations).where(mine) as [typeof nativeRunFinalizations.$inferSelect];
     await t.db.update(nativeRunFinalizations).set({ resultId: null, assessmentId: null, decisionId: null, phase: "terminal_failure" }).where(mine);
+    // Nor does its sandbox say that it was saved.
+    const lease = eq(environmentLeases.heartbeatRunId, runId), [{ metadata }] = await t.db.select().from(environmentLeases).where(lease) as [typeof environmentLeases.$inferSelect];
+    await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'nativeHarnessBackup'` }).where(lease);
     const gone = await t.db.delete(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, runId)).returning();
     return async () => {
+      await t.db.update(heartbeatRuns).set({ status }).where(run);
+      await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ nativeHarnessBackup: metadata?.nativeHarnessBackup })}::jsonb` }).where(lease);
       await t.db.update(nativeRunFinalizations).set({ resultId, assessmentId, decisionId, phase }).where(mine);
       await t.db.insert(nativeHarnessBackups).values(gone);
     };
@@ -181,13 +190,20 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
   /** The turn is nearly as old as the provider keeps its disk: from then on its sandbox is opened even if the task still uses it. */
   const inItsLastDays = () => { brokenOffTurnPass.ownSandboxMs = 0; };
 
-  /** A stopped and saved turn, in the sandbox that the task goes on using. Nothing else starts in the task meanwhile. */
+  /** A stopped and saved turn, in a stopped sandbox that the task would go on using. Nothing else starts in the task meanwhile. */
   async function stoppedTurn() {
     const turn = await inItsTurn();
     await t.db.update(issues).set({ status: "blocked" }).where(eq(issues.id, t.issueId));
     await end("a person stops it", turn.cut.id, turn.box);
     await t.drain();
     await expect.poll(async () => (await ofRun(turn.cut.id)).length, { timeout: 30_000 }).toBe(1);
+    expect((await t.runs()).length, await seen()).toBe(2);
+    // Such a sandbox is left running for the next message. The server stops it when that time is over: a day at the most.
+    await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "idle expiry" });
+    await stopWarmSandboxesPastWindow(t.db, new Date(Date.now() + 25 * 60 * 60_000));
+    const lease = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, turn.cut.id)))[0]!;
+    await serverWorks(async () => (await lease()).status === "released", 60_000);
+    expect((await lease()).metadata?.remoteExecutionTermination, await seen()).toMatchObject({ state: "stopped" });
     expect((await t.runs()).length, await seen()).toBe(2);
     return turn;
   }
@@ -348,6 +364,57 @@ describeEmbeddedPostgres("the conversation of a turn that broke off", () => {
       inItsLastDays();
       await serverWorks(async () => (await ofRun(cut.id)).length > 0, 90_000);
       await expectRecord(first, cut.id, live);
+    });
+  }, 420_000);
+
+  boxIt("is recorded from a sandbox that a later start gave up, and the task goes on in its new one", async () => {
+    await onTask(async () => {
+      const { first, cut, box } = await stoppedTurn(), live = (await t.histories())[0]!, usual = { ...onlyCopyWait };
+      Object.assign(onlyCopyWait, { ms: 3_000, everyMs: 1_000 });
+      try {
+        await brokeOff(cut.id);
+        // The sandbox is there, and it doesn't come up for the next start. That one goes on elsewhere, and the sandbox is stopped with its disk.
+        t.provider.resume = () => "expired";
+        t.provider.inspect = () => "active";
+        await t.say(NEXT);
+        expect((await t.drain()).at(-1)!.status, await seen()).toBe("succeeded");
+        expect(await t.heard(NEXT)).toBe(1);
+        expect([...t.boxes.keys()], await seen()).toHaveLength(2);
+        const given = async () => (await t.db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, cut.id)))[0]!;
+        const marked = async () => (await given()).metadata?.[REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY];
+        // The clean-up leaves a warm session five minutes for its last save, and then stops the sandbox. Here they are over at once.
+        await expect.poll(async () => {
+          await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb,
+            '{${sql.raw(REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY)},recordedAt}', to_jsonb(${new Date(Date.now() - 6 * 60_000).toISOString()}::text))` })
+            .where(and(eq(environmentLeases.heartbeatRunId, cut.id), eq(environmentLeases.status, "pending_cleanup")));
+          await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+          return (await given()).status;
+        }, { timeout: 60_000, interval: 1_000 }).toBe("released");
+        const before = await marked();
+        expect(before, await seen()).toMatchObject({ disposition: "retire" });
+        expect((await given()).metadata?.remoteExecutionTermination, await seen()).toMatchObject({ state: "stopped" });
+        expect(await ofRun(cut.id), "nobody could open it until now").toEqual([]);
+        expect(await owed(cut.id)).toBe(true);
+        const second = [...t.boxes.values()][1]!, working = second.runners(), calls = touched();
+        t.provider.resume = undefined;
+        t.provider.inspect = undefined;
+        // What could not be opened before is due again at some later time. Here it is now.
+        await t.db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} - ${BROKEN_OFF_KEY}::text` }).where(eq(heartbeatRuns.id, cut.id));
+        expect(await take(cut.id), await seen()).toBeNull();
+        await expectRecord(first, cut.id, live);
+        expect(calls, "opened once, stopped once, not removed").toEqual(["environmentResumeLease", "environmentStopLease"]);
+        expect(box.runners()).toBe(0);
+        expect(await marked(), "it stays given up").toEqual(before);
+        expect(second.runners(), "the task's own sandbox is left alone").toBe(working);
+        await t.say("And May?");
+        expect((await t.drain()).at(-1)!.status, await seen()).toBe("succeeded");
+        expect(await t.heard("And May?")).toBe(1);
+        expect([...t.boxes.keys()], "in the sandbox it has now").toHaveLength(2);
+      } finally {
+        Object.assign(onlyCopyWait, usual);
+        t.provider.resume = undefined;
+        t.provider.inspect = undefined;
+      }
     });
   }, 420_000);
 
