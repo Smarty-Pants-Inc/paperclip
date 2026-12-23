@@ -1,13 +1,13 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { remoteHarnessBackupExcludeEntries, resolveNativeHarnessPersistenceProfile, syncRemoteRunnerDirectoryOut } from "./native-session-executor.js";
+import { clearOldCheckpointCopies, oldCheckpointCopies, remoteHarnessBackupExcludeEntries, resolveNativeHarnessPersistenceProfile, syncRemoteRunnerDirectoryOut } from "./native-session-executor.js";
 
 // Fork: a save copies the conversation's folder inside the sandbox, sends the copy, and removes it. Go, for one, keeps its
 // packages in folders that nobody may write to. Real shell, real files; the sandbox is a folder of this machine.
@@ -74,5 +74,69 @@ describe("the copy that a save makes in the sandbox", () => {
     expect(await copies(session)).toEqual([]);
     expect([(await stat(outside)).mode & 0o777, (await stat(join(outside, "secret.md"))).mode & 0o777]).toEqual([0o555, 0o444]);
     expect(await readFile(join(outside, "secret.md"), "utf8")).toBe("stays as it is\n");
+  }, 60_000);
+});
+
+describe("the copies that earlier saves left", () => {
+  const [directory] = resolveNativeHarnessPersistenceProfile(execution).directories;
+  const { minutes } = oldCheckpointCopies;
+  afterEach(() => { oldCheckpointCopies.minutes = minutes; });
+  const clear = async (session: string, copyMinutes = minutes) => {
+    oldCheckpointCopies.minutes = copyMinutes;
+    await clearOldCheckpointCopies({ runner: sandbox, directory: session, excludeEntries: remoteHarnessBackupExcludeEntries(directory!) });
+  };
+  /** What the failed `rm -rf` of an earlier version left of a home with Go's packages in it. */
+  const rest = async (session: string) => {
+    const name = `.paperclip-checkpoint-${randomUUID()}`, module = join(session, name, home, "go/pkg/mod/example.org/module@v1.0.0");
+    await mkdir(module, { recursive: true });
+    await writeFile(join(module, "module.go"), "package module\n", { mode: 0o444 });
+    await run("chmod", ["a-w", module]);
+    return name;
+  };
+
+  it("go when nothing but a tool's own store is left in them, a few at a time, and only then", async () => {
+    const { session } = await conversation();
+    const rests = await Promise.all([1, 2, 3, 4].map(() => rest(session)));
+    // The only place with this line of the conversation.
+    const talk = await rest(session), line = join(session, talk, home, "agent/sessions/one.jsonl");
+    await mkdir(join(line, ".."), { recursive: true });
+    await writeFile(line, '{"type":"message"}\n');
+    // Not a store of a tool: a file that a person's tool keeps read-only.
+    const other = await rest(session), kept = join(session, other, home, "tools/kept");
+    await mkdir(kept, { recursive: true });
+    await writeFile(join(kept, "note.md"), "note\n", { mode: 0o444 });
+    await run("chmod", ["a-w", kept]);
+    // Names that are not a copy's, and a link that has one.
+    await mkdir(join(session, ".paperclip-checkpoint-notes"));
+    const link = `.paperclip-checkpoint-${randomUUID()}`;
+    await symlink(join(session, "runner"), join(session, link));
+    const stay = [talk, other, link, ".paperclip-checkpoint-notes"].sort();
+
+    await clear(session, 0);
+    expect((await copies(session)).filter(name => rests.includes(name))).toHaveLength(1);
+    await clear(session, 0);
+    expect((await copies(session)).sort()).toEqual(stay);
+    expect(await readFile(line, "utf8")).toBe('{"type":"message"}\n');
+    expect(await readFile(join(kept, "note.md"), "utf8")).toBe("note\n");
+    expect(await readdir(join(session, "runner"))).toContain("runner-state.json");
+  }, 60_000);
+
+  it("stay while they may still be in the making, whatever date their source had", async () => {
+    const { session } = await conversation(), fresh = await rest(session);
+    await run("touch", ["-d", "3 days ago", join(session, fresh)]);
+    await clear(session);
+    expect(await copies(session)).toEqual([fresh]);
+  }, 60_000);
+
+  it("are named by the next save, which clears none itself", async () => {
+    const { root, session } = await conversation(), left = await rest(session);
+    let named = 0;
+    const saveAndHear = () => syncRemoteRunnerDirectoryOut({ runner: sandbox, sourcePath: join(session, "runner"), targetPath: join(root, `saved-${randomUUID()}`),
+      mode: 0o700, excludeEntries: remoteHarnessBackupExcludeEntries(directory!), onOtherCopies: () => { named++; } });
+    await saveAndHear();
+    expect([named, await copies(session)]).toEqual([1, [left]]);
+    await clear(session, 0);
+    await saveAndHear();
+    expect([named, await copies(session)]).toEqual([1, []]);
   }, 60_000);
 });

@@ -21330,6 +21330,10 @@ function archiveExcludeArgs(entries: readonly string[]): string[] {
 const SANDBOX_DISK_FULL_PATTERN =
   /No space left on device|Disk quota exceeded|File\s?size limit exceeded|Wrote only \d+ of \d+ bytes/i;
 
+/** Fork: how long a copy has lain still before a later save may clear it, and how many one save clears: nobody shall wait. */
+export const oldCheckpointCopies = { minutes: 10, atOnce: 3 };
+const CHECKPOINT_COPY_NAME = `.paperclip-checkpoint-${["????????", "????", "????", "????", "????????????"].join("-")}`;
+
 /** Fork: `rm -rf` stops at a folder that nobody may write to, as Go keeps its packages. `drop` makes what is left writable;
  * neither command follows a link out of the copy. */
 const DROP_CHECKPOINT_COPY = `drop() { rm -rf -- "$1" 2>/dev/null || { chmod -R u+rwX -- "$1"; rm -rf -- "$1"; } 2>/dev/null; }; `;
@@ -21338,16 +21342,18 @@ const shellQuoted = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 /**
  * Remove the copy that a save has made beside the saved directory. Fork: a copy that stays is logged. Before, nobody read
  * the answer, and each save of a home with read-only folders left a copy behind (seen: 17 in one sandbox, 520,000 files).
+ * Says whether other copies lie there, for `clearOldCheckpointCopies` once the present save stands.
  */
 async function removeRemoteCheckpointSnapshot(
   runner: CommandManagedRuntimeRunner,
   snapshotPath: string,
-): Promise<void> {
+): Promise<{ otherCopies: boolean }> {
   const copy = shellQuoted(snapshotPath);
   const result = await runner
     .execute({
       command: "sh",
-      args: ["-c", `${DROP_CHECKPOINT_COPY}drop ${copy}; if [ -e ${copy} ]; then echo kept; fi`],
+      args: ["-c", `${DROP_CHECKPOINT_COPY}drop ${copy}; if [ -e ${copy} ]; then echo kept; fi; ` +
+        `find ${shellQuoted(posix.dirname(snapshotPath))} -maxdepth 1 -type d -name '${CHECKPOINT_COPY_NAME}' ! -path ${copy} -exec echo other \\; -quit 2>/dev/null; :`],
       bypassSession: true,
       timeoutMs: 30_000,
     })
@@ -21356,6 +21362,42 @@ async function removeRemoteCheckpointSnapshot(
     logger.warn({ copy: posix.basename(snapshotPath), exitCode: result?.exitCode ?? null, timedOut: result?.timedOut ?? null },
       "a copy made to save a conversation is still in its sandbox");
   }
+  return { otherCopies: /^other$/m.test(result?.stdout ?? "") };
+}
+
+/**
+ * Fork: clear what earlier saves left beside this conversation's directory. Only called once the present save is published.
+ * A copy goes when nothing is left in it but what a save leaves out anyway: stores that a tool fills again by itself. With
+ * any other file it stays and is logged, for it may hold a line of the conversation; so does the copy of a save under way.
+ */
+export async function clearOldCheckpointCopies(input: {
+  runner: CommandManagedRuntimeRunner;
+  directory: string;
+  excludeEntries: readonly string[];
+}): Promise<void> {
+  archiveExcludeArgs(input.excludeEntries); // Refuses an entry that is more than a plain relative path.
+  const leftOut = input.excludeEntries.map(entry => `-path './${entry}'`).join(" -o ");
+  if (!leftOut) return;
+  const result = await input.runner.execute({
+    command: "sh",
+    args: ["-c", `${DROP_CHECKPOINT_COPY}find ${shellQuoted(input.directory)} -maxdepth 1 -type d -name '${CHECKPOINT_COPY_NAME}' ` +
+      // By the last change to the folder itself: unpacking gives it the older date of its source.
+      `-cmin +${oldCheckpointCopies.minutes} 2>/dev/null | { n=0; while [ "$n" -lt ${oldCheckpointCopies.atOnce} ] && IFS= read -r old; do ` +
+      `kb=$(du -sk -- "$old" 2>/dev/null | cut -f1); ` +
+      // An error while looking counts as a file found.
+      `other=$(cd "$old" && find . \\( ${leftOut} \\) -prune -o ! -type d -print -quit 2>/dev/null || echo unread); ` +
+      `if [ -n "$other" ]; then echo "kept $kb"; continue; fi; ` +
+      `drop "$old"; if [ -e "$old" ]; then echo "left $kb"; else echo "cleared $kb"; fi; n=$((n+1)); done; }`],
+    bypassSession: true,
+    timeoutMs: 30_000,
+  }).catch(() => null);
+  const lines = [...(result?.stdout ?? "").matchAll(/^(kept|left|cleared) (\d*)$/gm)];
+  const sum = (word: string) => {
+    const found = lines.filter(line => line[1] === word);
+    return { copies: found.length, mib: Math.round(found.reduce((total, line) => total + Number(line[2]), 0) / 1024) };
+  };
+  logger.info({ cleared: sum("cleared"), kept: sum("kept"), left: sum("left"), finished: result?.exitCode === 0 && !result.timedOut },
+    "copies that earlier saves of a conversation left in its sandbox");
 }
 
 const compareImmutable = `const fs=require("node:fs"),p=require("node:path"),mask=process.argv[3]==="exact"?4095:511;function same(a,b){const x=fs.lstatSync(a),y=fs.lstatSync(b);if((x.mode&mask)!==(y.mode&mask))return false;if(x.isDirectory())return y.isDirectory()&&(process.argv[3]!=="exact"||fs.readdirSync(a).length===fs.readdirSync(b).length)&&fs.readdirSync(a).every(n=>same(p.join(a,n),p.join(b,n)));return x.isFile()&&y.isFile()&&fs.readFileSync(a).equals(fs.readFileSync(b));}try{process.exit(same(process.argv[1],process.argv[2])?0:1)}catch{process.exit(1)}`;
@@ -22077,6 +22119,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
   mode: number;
   excludeEntries?: readonly string[];
   providerSnapshot?: boolean;
+  /** Fork: copies of earlier saves lie beside the source. */
+  onOtherCopies?: () => void;
 }): Promise<void> {
   if (
     !(await remoteRunnerPathExists({
@@ -22183,7 +22227,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
       if (snapshotPath) input.onDeferredMode?.(input.mode);
     } finally {
       if (snapshotPath) {
-        await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
+        const { otherCopies } = await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
+        if (otherCopies) input.onOtherCopies?.();
       }
     }
     return;
@@ -27317,6 +27362,7 @@ async function createRunnerdBackendWithinSessionClaim(
               let handedOver = false;
               let lostDownload: Error | undefined;
               let livePrefix: SavedPiTurn["prefix"] | undefined;
+              const otherCopies = new Map<string, readonly string[]>(); // Fork: directory to what its saves leave out.
               const captureSettledState = async (attempt = 1) => {
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
@@ -27383,6 +27429,7 @@ async function createRunnerdBackendWithinSessionClaim(
                       if (warm && !warm.custody && checkpointable.runnerBytes === verified.runnerBytes &&
                           checkpointable.providerBytes === verified.providerBytes) failedTransfer = { error, state: verified };
                     },
+                    onOtherCopies: () => { otherCopies.set(posix.dirname(sourcePath), remoteHarnessBackupExcludeEntries(directory)); },
                     runner: activeRemoteRunner,
                     sourcePath,
                     targetPath,
@@ -27585,6 +27632,10 @@ async function createRunnerdBackendWithinSessionClaim(
                         bytes: saved.directories.reduce((total, directory) => total + directory.bytes, 0) }, true);
                     } : undefined,
                   });
+                }
+                // Fork: the save stands, in the store and here. Not before, and never when it failed.
+                for (const [directory, excludeEntries] of otherCopies) {
+                  await clearOldCheckpointCopies({ runner: activeRemoteRunner, directory, excludeEntries });
                 }
               } finally {
                 if (!handedOver) await removeNativeHarnessBackup(pendingRoot);
