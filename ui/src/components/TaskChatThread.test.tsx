@@ -2257,28 +2257,29 @@ describe("TaskChatThread runtime transcript selection", () => {
       const activeRun = { ...run, execution };
       renderThread({ ...props, activeRun });
       expect.soft(status()).toBe("Waiting for Grok Bot");
-      expect.soft(clock()?.textContent).toBe("29s");
+      // Fork: live clocks trail by 1 s on purpose (answer-clock.ts).
+      expect.soft(clock()?.textContent).toBe("28s");
       expect(container.querySelectorAll('.task-chat-status-clock')).toHaveLength(1);
       expect(container.querySelector('[data-testid="task-chat-turn-status-header"]')).toBeNull();
       expect.soft(container.textContent?.match(/Waiting for Grok Bot/g)).toHaveLength(1);
       expect(connectionLink()).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
       expect(status()).toBe("Waiting for Grok Bot");
-      expect(clock()?.textContent).toBe("30s");
+      expect(clock()?.textContent).toBe("29s");
       expect(connectionLink()?.textContent).toBe("View Grok Bot connection");
       expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
 
       render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
       expect(connectionLink()?.textContent).toBe("View Grok Bot connection");
       expect(status()).toBe("Waiting for Grok Bot");
-      expect(clock()?.textContent).toBe("30s");
+      expect(clock()?.textContent).toBe("29s");
       renderThread({ ...props, activeRun: { ...run, execution: { ...execution, lastConfirmedActivityAt: null } } });
       expect(status()).toBe("Waiting for Grok Bot");
       expect(clock()).toBeNull();
       expect(connectionLink()).toBeNull();
       renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
       expect(status()).toBe("Working");
-      expect(clock()?.textContent).toBe("41s");
+      expect(clock()?.textContent).toBe("40s");
       expect(connectionLink()).toBeNull();
 
       renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null, execution: {
@@ -2290,7 +2291,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       renderThread({ ...props, activeRun: { ...run, execution: { ...execution, label: "Waiting for Dot" } },
         agentMap: new Map([[grok.id, { ...grok, adapterConfig: { provider: "openai_dot" } }]]) });
       expect(status()).toBe("Waiting for Dot");
-      expect(clock()?.textContent).toBe("41s");
+      expect(clock()?.textContent).toBe("40s");
       expect(connectionLink()).toBeNull();
     } finally {
       vi.useRealTimers();
