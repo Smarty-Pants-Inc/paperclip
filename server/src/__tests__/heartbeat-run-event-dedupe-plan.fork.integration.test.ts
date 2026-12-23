@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, runEventsDb } from "@paperclipai/db";
 import { appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -37,6 +37,7 @@ const lockedAppend = (plan: Explained) => plan.text.startsWith("with existing as
 describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run with 50,000 events", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: ReturnType<typeof createDb>;
+  let measuredOwner: ReturnType<typeof createDb>;
   let measured: ReturnType<typeof createDb>;
   let otherWriter: ReturnType<typeof createDb>;
   let measuredPid = 0;
@@ -190,7 +191,8 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     otherWriter = createDb(temporary.connectionString, { prepare: true });
     // This connection carries session-scoped auto_explain settings into every case. A 60 s idle
     // reap during the heavy seed below would replace it with a connection without them.
-    measured = createDb(temporary.connectionString, { maxConnections: 1, prepare: true, idleTimeoutSeconds: 0 });
+    measuredOwner = createDb(temporary.connectionString, { maxConnections: 1, prepare: true, idleTimeoutSeconds: 0 });
+    measured = runEventsDb(measuredOwner);
     await measured.execute(sql`load 'auto_explain'`);
     for (const setting of ["auto_explain.log_min_duration = 0", "auto_explain.log_analyze = on", "auto_explain.log_buffers = on",
       "auto_explain.log_timing = off", "auto_explain.log_format = 'json'", "auto_explain.log_level = 'notice'",
@@ -239,7 +241,7 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
       mkdirSync(out, { recursive: true });
       writeFileSync(join(out, "dedupe-plan.json"), `${JSON.stringify(report, null, 2)}\n`);
     }
-    await measured?.$client.end({ timeout: 1 });
+    await measuredOwner?.$client.end({ timeout: 1 });
     await otherWriter?.$client.end({ timeout: 1 });
     await db?.$client.end({ timeout: 1 });
     await temporary?.cleanup();

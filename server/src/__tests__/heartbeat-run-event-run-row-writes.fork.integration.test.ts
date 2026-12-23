@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRuns, runEventsDb } from "@paperclipai/db";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../services/run-activity-clock.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -36,7 +36,8 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
   });
   /** The run table's counters as the writer's own connection last flushed them, and the WAL position. */
   const counters = async () => {
-    await writer.execute(sql`select pg_stat_force_next_flush()`);
+    // Force the backend that actually wrote the event batches to publish its counters.
+    await runEventsDb(writer).execute(sql`select pg_stat_force_next_flush()`);
     await writer.execute(sql`select pg_stat_clear_snapshot()`);
     const [row] = await writer.execute<{ upd: string; hot: string; lsn: string }>(sql`
       select n_tup_upd::text as upd, n_tup_hot_upd::text as hot, pg_current_wal_insert_lsn()::text as lsn
