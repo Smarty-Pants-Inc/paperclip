@@ -175,6 +175,7 @@
     "server/src/__tests__/approval-queue-seeding-work.test.ts": 56323,
     "server/src/__tests__/approval-retention-work.test.ts": 39021,
     "server/src/__tests__/approvals-service.test.ts": 8854,
+    "server/src/__tests__/archived-private-project.fork.integration.test.ts": 26900,
     "server/src/__tests__/artifact-review-documents-service.test.ts": 10544,
     "server/src/__tests__/asset-content-access-perf.test.ts": 2569,
     "server/src/__tests__/assets-content-cache.test.ts": 13720,
