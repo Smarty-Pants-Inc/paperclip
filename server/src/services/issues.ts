@@ -13622,6 +13622,9 @@ export function issueService(db: Db) {
         expectedExecutionStageId?: string;
         expectedExecutionStageAttemptId?: string | null;
         expectedStatusVersion?: number;
+        /** Fork: the task text the caller edited from. */
+        expectedTitle?: string;
+        expectedDescription?: string | null;
         /**
          * The execution lock the caller checked before allowing a status change
          * that releases it. A run holding the lock under the row lock that the
@@ -13741,6 +13744,8 @@ export function issueService(db: Db) {
         expectedExecutionStageId,
         expectedExecutionStageAttemptId,
         expectedStatusVersion,
+        expectedTitle,
+        expectedDescription,
         expectedExecutionLock,
         parentDepthPolicy: _parentDepthPolicy,
         expectedParentId: _expectedParentId,
@@ -14149,6 +14154,12 @@ export function issueService(db: Db) {
         )) {
           throw conflict("The task execution settings changed. Try cancelling the monitor again.", {
             code: "execution_policy_changed",
+          });
+        }
+        if ((expectedTitle !== undefined && receiptExisting.title !== expectedTitle) ||
+          (expectedDescription !== undefined && (receiptExisting.description ?? "") !== (expectedDescription ?? ""))) {
+          throw conflict("This task's text changed after you read it, so nothing was overwritten.", {
+            code: "issue_text_changed",
           });
         }
         if (expectedExecutionStageId !== undefined) {
