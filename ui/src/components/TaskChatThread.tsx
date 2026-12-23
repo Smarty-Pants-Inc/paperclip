@@ -3587,6 +3587,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         !sourceAcceptedResponseWake;
       const sourcePendingWait = pendingRunWaitLabel(source.status, meta?.execution,
         props.interruption?.observedRunId === source.id ? props.interruption : null);
+      // A scheduled retry owns this run's ending, but the run still stopped without an answer: its
+      // work stays openable, as a failed run's does.
+      const sourceRetryWaitWork = Boolean(sourcePendingWait) && isTerminalRunStatus(source.status) &&
+        source.status !== "succeeded" && !isUserStop(source.id);
       const sourceWaitLabel = sourcePendingWait ?? (source.status === "succeeded" && sourceYielded ? runWaitLabel(
         acceptedSemanticResult(meta?.resultJson), meta?.resultJson,
         (interactions ?? []).filter(item => !isSuppressedThreadInteraction(item)), source.id, currentUserId,
@@ -3939,8 +3943,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               items: [],
               // A failed run has no answer to carry its work: the turn offers it on its own.
               workOnly: coveredWork || endingOwnedElsewhereIds.has(source.id) || undefined,
-              workHistory: (failed || coveredWork) && workHistory ? {
+              workHistory: (failed || coveredWork || sourceRetryWaitWork) && workHistory ? {
                 ...workHistory,
+                ...(sourceRetryWaitWork ? { withoutAnswer: true } : {}),
                 label: compactWorkLabel(meta?.workPreview, -Infinity, Infinity),
                 compact: compactReasoningByRun.get(source.id) &&
                   { ...compactReasoningByRun.get(source.id)!, startMs: -Infinity, endMs: Infinity },
@@ -4369,10 +4374,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         const lastProjectedSegment = segmentIndex === projectedSegments.length - 1;
         const failedWorkSegment = failed && !personStopped && lastProjectedSegment;
         const yieldedWorkSegment = answerlessYield && !finalResponse && !savedReplySegment && lastProjectedSegment;
-        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment : savedReplySegment || finalResponse || failedWorkSegment) &&
+        const retryWaitWorkSegment = sourceRetryWaitWork && !finalResponse && !savedReplySegment && lastProjectedSegment;
+        const segmentWorkHistory = (sourceYielded ? yieldedWorkSegment
+          : savedReplySegment || finalResponse || failedWorkSegment || retryWaitWorkSegment) &&
           workHistory ? {
           ...workHistory,
-          ...(yieldedWorkSegment ? { withoutAnswer: true } : {}),
+          ...(yieldedWorkSegment || retryWaitWorkSegment ? { withoutAnswer: true } : {}),
           label: compactWorkLabel(meta?.workPreview, startMs, endMs),
           compact: preview && { ...preview, startMs, endMs },
           ...(segmentCompactions.length ? {
