@@ -13,6 +13,7 @@ import { authorizedToolSetForProvider, defaultCapabilityRunnerdBinary, readRunne
 import { codexSemanticToolSpecs } from "../codex/codex-driver-values.js";
 import { nativeSystemInstructions } from "../../backends/runtime-context.js";
 import { parsePaperclipQuestionSet } from "../../contracts/question-set.js";
+import { isSemanticToolOutcomeUnknownError } from "../../contracts/native-session-backend.js";
 import type { CodexNativeSessionBackendOptions } from "../../backends/codex-native-backend.js";
 
 export interface RunnerdExternalDriverOptions {
@@ -196,8 +197,16 @@ class RunnerdExternalSession implements HarnessSession {
         catch (error) { return { result: { error: error instanceof Error ? error.message : "Completion rejected" }, isError: true }; }
       }
       if (!o.dynamicToolHandler) throw new Error("dot_semantic_authority_unavailable");
-      const result = await o.dynamicToolHandler({ tool: call.operationId, callId: call.callId,
-        threadId: o.identity.normalizedSessionId, turnId: o.identity.turnId, arguments: call.input });
+      let result: unknown;
+      try {
+        result = await o.dynamicToolHandler({ tool: call.operationId, callId: call.callId,
+          threadId: o.identity.normalizedSessionId, turnId: o.identity.turnId, arguments: call.input });
+      } catch (error) {
+        // A refusal is an answer, as in the other drivers. Without one the external agent waits for good
+        // and its turn never ends. Only an operation whose effect is not known stays open for recovery.
+        if (isSemanticToolOutcomeUnknownError(error)) throw error;
+        return { result: { error: (error instanceof Error ? error.message : String(error)).slice(0, 4_096) }, isError: true };
+      }
       const outcome = result && typeof result === "object" ? (result as Record<string, unknown>).outcome : undefined;
       return { result, isError: typeof outcome === "string" && !["completed", "succeeded", "success"].includes(outcome) };
     };
