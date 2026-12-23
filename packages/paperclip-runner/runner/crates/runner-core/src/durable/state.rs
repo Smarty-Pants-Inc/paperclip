@@ -1384,12 +1384,13 @@ impl DurableStateStore {
         only_over: &StateDigest,
     ) -> Result<(), DurableRunnerError> {
         self.write(&Self::encode(state)?, |temporary| {
-            look_and_replace(temporary, &self.path, |found| match found() {
+            let may = |found: &dyn Fn() -> io::Result<Option<StateDigest>>| match found() {
                 Ok(Some(content)) if content == *only_over => Ok(()),
                 _ => Err(io::Error::other(
                     "durable state now belongs to another writer",
                 )),
-            })
+            };
+            look_and_replace(temporary, &self.path, may, |_| ())
         })
     }
 
