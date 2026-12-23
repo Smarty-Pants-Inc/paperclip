@@ -31855,17 +31855,20 @@ describe("runnerd provider runtime wiring", () => {
         createHash("sha256").update(current.session.normalizedSessionId!).digest("hex"));
       expect(JSON.parse(await readFile(join(remoteSession, "runner/runner-state.json"), "utf8"))).toEqual(runnerState);
       expect(await readFile(join(remoteSession, "filesystem/codex-home/sentinel.txt"), "utf8")).toBe("retained provider home");
-      expect(updates.filter(update => update.table === environmentLeases)).toEqual([
-        // The idle source is claimed first: its reuse scope moves into a superseded
-        // receipt, so it is never resumed with the older state again.
-        ...(idleWarm ? [expect.objectContaining({ values: expect.objectContaining({
-          metadata: expect.not.objectContaining({ reusableSandboxLease: expect.anything() }) }) })] : []),
-        expect.objectContaining({
-          values: expect.objectContaining({ metadata: { nativeHarnessBackup: expect.objectContaining({
-            normalizedSessionId: current.session.normalizedSessionId, sourceProviderLeaseId: "prior-sandbox",
-            authorizedProviderLeaseId: "sandbox-created" }) } }),
-        })]);
-      if (idleWarm) expect(updates.filter(update => update.table === environmentLeases)[0]!.values.metadata).toEqual(
+      const leaseWrites = updates.filter(update => update.table === environmentLeases);
+      expect(leaseWrites).toHaveLength(idleWarm ? 2 : 1);
+      // Fork: the last write merges just the backup stamp into current metadata,
+      // preserving any handoff that arrived while the backup was restored.
+      const stamp = new PgDialect().sqlToQuery(leaseWrites.at(-1)!.values.metadata as SQL);
+      expect(stamp.sql).toBe(`coalesce("environment_leases"."metadata", '{}'::jsonb) || $1::jsonb`);
+      expect(stamp.params).toHaveLength(1);
+      expect(JSON.parse(stamp.params[0] as string)).toEqual({ nativeHarnessBackup: expect.objectContaining({
+        normalizedSessionId: current.session.normalizedSessionId, sourceProviderLeaseId: "prior-sandbox",
+        authorizedProviderLeaseId: "sandbox-created" }) });
+      // The idle source is claimed first: its reuse scope moves into a superseded
+      // receipt, so it is never resumed with the older state again.
+      if (idleWarm) expect(leaseWrites[0]!.values.metadata).toEqual(expect.not.objectContaining({ reusableSandboxLease: expect.anything() }));
+      if (idleWarm) expect(leaseWrites[0]!.values.metadata).toEqual(
         expect.objectContaining({ reusableSandboxLeaseSuperseded: expect.objectContaining({
           supersededByRunId: current.binding.runId, supersededByProviderLeaseId: "sandbox-created",
           reusableSandboxLease: { version: 1, executionWorkspaceId: current.binding.executionWorkspaceId } }) }));

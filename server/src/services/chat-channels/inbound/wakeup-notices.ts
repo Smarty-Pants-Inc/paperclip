@@ -406,7 +406,10 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
             ),
             and(noticeSourceRemoved, noticeHasVisibleQueue),
           ),
+          // Match the coalesced seed and the sender's task check. A visible
+          // notice can still need cleanup regardless of the owner's current state.
           sql`(( ${owner.status} = 'deferred_issue_execution'
+          and (${coalescedOwnerId} is null or ${owner.payload}->>'issueId' = ${chatActions.payload}->>'issueId')
           and ${agentWakeupRequests.status} not in ('cancelled','failed','skipped') and not (${noticeSourceRemoved}))
           or ${noticeHasVisibleQueue})`,
           cursor
