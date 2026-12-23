@@ -25,8 +25,9 @@ current conversation generation. Before naming any run, the handoff checks
 that the history belongs to the same person, is in scope, has standard trust
 and has not been deleted. This includes earlier turns without a native session.
 If a check fails, the handoff says only that no previous session is available
-to this run. It names no runs and offers no reader. Access is checked again
-on every read. No argument selects a run, agent, company or task.
+to this run. It names no runs and offers no reader. The reason for a new
+conversation is given only when the earlier session may be named. Access is
+checked again on every read. No argument selects a run, agent, company or task.
 
 The tool checks the same encrypted object, manifest and Pi member as export.
 It verifies the ciphertext again block by block on a second read instead of
