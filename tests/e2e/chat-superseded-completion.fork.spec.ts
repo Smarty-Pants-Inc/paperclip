@@ -5,7 +5,8 @@ import { expect, test } from "@playwright/test";
 import { json, setup } from "./agent-chat.shared";
 
 const earlier = "The previous execution needs to be checked.";
-const paused = "This conversation paused after a problem on our side.";
+const failedReply = "The last reply failed. Send a message to continue, or press Retry to try that reply again.";
+const anyNotice = /paused after a problem on our side|The last reply failed|Send a message to continue/;
 
 const answer = "The work is complete.";
 for (const [code, started, previous] of [
@@ -56,13 +57,13 @@ for (const [code, started, previous] of [
       await expect(page.getByTestId("task-chat-history-content")).toBeVisible();
       const retry = page.getByTestId("task-execution-retry");
       if (failed || (namesPrior && !answered)) {
-        await expect(page.getByText(paused, { exact: false })).toBeVisible();
+        await expect(page.getByText(failedReply, { exact: false })).toBeVisible();
         await expect(retry).toBeEnabled();
       }
       if (failed) await expect(page.getByText(earlier)).toHaveCount(0);
       else await expect(page.getByText(answered ? answer : earlier)).toBeVisible();
       if (code === "chat_completion_superseded" && (answered || !namesPrior)) {
-        await expect(page.getByText(paused, { exact: false })).toHaveCount(0);
+        await expect(page.getByText(anyNotice)).toHaveCount(0);
         await expect(retry).toHaveCount(0);
       }
     } finally {
