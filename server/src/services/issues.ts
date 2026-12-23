@@ -315,6 +315,7 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
+import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
@@ -4399,6 +4400,11 @@ async function readIssueBlockerAttentionBatch(
                   BLOCKER_ATTENTION_PENDING_INTERACTION_STATUSES,
                 ),
                 inArray(issueThreadInteractions.issueId, chunk),
+                // A reply or dismissal can retire a question from the Inbox while its row stays pending.
+                or(
+                  ne(issueThreadInteractions.kind, "ask_user_questions"),
+                  activeIssueInteractionCondition(),
+                ),
               ),
             )),
         );
