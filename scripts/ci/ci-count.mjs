@@ -52,12 +52,14 @@ export function readFailures(log, dirs = {}) {
   let root = '';
   const errorAfter = (index, stop) => {
     let error = '';
+    let source = '';
     for (let next = index + 1; next < Math.min(index + 70, lines.length); next += 1) {
       const line = lines[next];
       if (stop.test(line)) { if (error) break; continue; }
       if (!error && next < index + 30 && ERROR_LINE.test(line)) error = line.trim().slice(0, 300);
-      // The code frame: the failing source line, with a caret below it.
-      if (error && /^\s+\|\s+\^/.test(line)) return { error, at: lines[next - 1].replace(/^\s*>?\s*\d+\s*\|\s*/, '').trim() };
+      // The code frame: the failing source line, with a caret below it. The hosted log mixes in lines of the other stream.
+      source = /^\s*>?\s*\d+\s*\|\s*(.*)$/.exec(line)?.[1].trim() ?? source;
+      if (error && /^\s+\|\s+\^/.test(line)) return { error, at: source };
     }
     return { error, at: '' };
   };

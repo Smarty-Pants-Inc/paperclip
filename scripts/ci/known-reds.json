@@ -1598,6 +1598,13 @@
    "error": "AssertionError: expected [ 'warm', 'suspended' ] to deeply equal [ 'warm' ]",
    "since": "2026-12-23",
    "seen": "#3777 (a test only), run 51252992727"
+  },
+  {
+   "file": "tests/e2e/back-after-signout.fork.journey.ts",
+   "title": "Back shows a kept page at once to the person who is signed in, and to nobody after a sign-",
+   "error": "Error: signed out on the page itself, then left: nothing of the kept page is shown",
+   "since": "2026-12-23",
+   "seen": "#3627, and two runs of other changes (51243862092)"
   }
  ],
  "byDesign": [],
