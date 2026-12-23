@@ -69,19 +69,18 @@ writers and another server process are not covered by these process-local signal
 
 A run can borrow the sandbox of the run before it. The earlier run's warm session
 is saved only when it closes. If that close is busy or fails, the release of the
-borrower keeps the sandbox running and marks its lease with `warmCloseOwed`, for
-five minutes from the mark. The task's next run waits for that lease. After the
-five minutes, the release stops and keeps the sandbox.
+borrower keeps the sandbox running and marks its lease with `warmCloseOwed`. The
+task's next run waits for that lease.
 
-Nothing polls such a lease. One of these has to bring the release back:
+The mark limits how long a close can hold back the stop: five minutes, never
+renewed. It is not a timer. The first release pass after the limit stops and keeps
+the sandbox, and when that pass runs depends on what the lease records:
 
-| Borrower | What brings the release back |
-| --- | --- |
-| Its runtime was chosen (`runtimeMode` is `native`) | The deferral that its release records (`releaseDeferral`) |
-| It was stopped, or it failed before its runtime was chosen | The server named in the mark (`borrowedCloseBootId`): the orphan-lease worker looks again every 30 seconds and at the end of the hold. Other servers leave the sandbox alone until then |
-
-A mark with neither is looked at only after another cleanup signal for the same
-company, lease or run, or once its server is gone.
+| On the lease | Written when | Next release pass |
+| --- | --- | --- |
+| `releaseDeferral` | The borrower's runtime was chosen (`runtimeMode` is `native`) | At its saved retry time. The delays grow: with one server, the retries are due 30, 90, 210 and 450 seconds after the first try. So the stop can come later than the limit |
+| `borrowedCloseBootId` in the mark, and no deferral | The borrower was stopped, or failed, before its runtime was chosen | Every 30 seconds, and at the limit. Until the limit, only the named server releases the sandbox |
+| Neither | Not expected | None of its own. Only another cleanup signal for the company, the lease or the run, a server start, or the end of the holding server leads to one |
 
 ## Creation ownership
 
