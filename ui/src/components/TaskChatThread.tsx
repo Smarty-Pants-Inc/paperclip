@@ -2516,8 +2516,29 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     delivery.opening ??= steeringDeliveryPoints(nativeTranscriptByRun.get(run.id) ?? []).opening;
     return [run.id, delivery];
   })), [runs, rawTranscriptByRun, nativeTranscriptByRun, activeRun, liveRuns, linkedRunMetaById, settlingRun]);
-  // A missing ACK/question never suppresses later output, finals or terminal.
-  const transcriptByRun = rawTranscriptByRun;
+  const tailOwner = liveRun ?? settlingRun;
+  const tailHasTranscript = tailOwner != null && (rawTranscriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
+  const heldPaperclipRunnerRunId = tailOwner && (liveRun || tailHasTranscript) &&
+    isNativePaperclipRunnerRun(liveRun ?? runs.find(run => run.id === tailOwner.id)) ? tailOwner.id : null;
+  const tailOwnerStartedAtMs = tailOwner ? toMs(tailOwner.startedAt ?? tailOwner.createdAt) : null;
+  const heldRunnerResult = heldPaperclipRunnerRunId ? linkedRunMetaById.get(heldPaperclipRunnerRunId)?.resultJson : null;
+  const heldRunnerAwaitingContinuation = Boolean(heldPaperclipRunnerRunId && (
+    acceptedSemanticResultDisposition(heldRunnerResult) === "yielded" ||
+    interactions?.some((interaction) => interaction.sourceRunId === heldPaperclipRunnerRunId && interaction.status === "pending")
+  ));
+  const heldRunnerWaitSummary = acceptedSemanticResultSummary(heldRunnerResult);
+  const { finalText: heldPaperclipRunnerFinalText, requireMatchingFinalText, replayEntries } = usePaperclipRunnerTaskCommentPresentation({
+    runId: heldPaperclipRunnerRunId,
+    provider: tailOwner ? agentMap?.get(tailOwner.agentId)?.adapterConfig?.provider : undefined,
+    entries: heldPaperclipRunnerRunId ? rawTranscriptByRun.get(heldPaperclipRunnerRunId) : undefined,
+    terminalHydrated: heldPaperclipRunnerRunId !== null && terminalHydratedRunIds.has(heldPaperclipRunnerRunId),
+    awaitingContinuation: heldRunnerAwaitingContinuation,
+    waitSummary: heldRunnerWaitSummary,
+  });
+  // Keep replayed presentation separate from the source of delivery receipts.
+  const transcriptByRun = useMemo(() => heldPaperclipRunnerRunId && replayEntries
+    ? new Map(rawTranscriptByRun).set(heldPaperclipRunnerRunId, replayEntries)
+    : rawTranscriptByRun, [rawTranscriptByRun, heldPaperclipRunnerRunId, replayEntries]);
   const compactReasoningByRun = useMemo(() => new Map(runs.flatMap(run => {
     const marks = linkedRunMetaById.get(run.id)?.workPreview;
     const read = !fullToolDisplay && (compactNativeRunIds.has(run.id) || deferredTranscriptRunIds.has(run.id));
@@ -2561,25 +2582,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     hydratedLogRunIds: recordableLogRunIds,
     truncatedRunIds: rawTruncatedRunIds,
     logErrorsByRun,
-  });
-
-  const tailOwner = liveRun ?? settlingRun;
-  const tailHasTranscript = tailOwner != null && (transcriptByRun.get(tailOwner.id)?.length ?? 0) > 0;
-  const heldPaperclipRunnerRunId = tailOwner && (liveRun || tailHasTranscript) &&
-    isNativePaperclipRunnerRun(liveRun ?? runs.find(run => run.id === tailOwner.id)) ? tailOwner.id : null;
-  const tailOwnerStartedAtMs = tailOwner ? toMs(tailOwner.startedAt ?? tailOwner.createdAt) : null;
-  const heldRunnerResult = heldPaperclipRunnerRunId ? linkedRunMetaById.get(heldPaperclipRunnerRunId)?.resultJson : null;
-  const heldRunnerAwaitingContinuation = Boolean(heldPaperclipRunnerRunId && (
-    acceptedSemanticResultDisposition(heldRunnerResult) === "yielded" ||
-    interactions?.some((interaction) => interaction.sourceRunId === heldPaperclipRunnerRunId && interaction.status === "pending")
-  ));
-  const heldRunnerWaitSummary = acceptedSemanticResultSummary(heldRunnerResult);
-  const { finalText: heldPaperclipRunnerFinalText, requireMatchingFinalText } = usePaperclipRunnerTaskCommentPresentation({
-    runId: heldPaperclipRunnerRunId,
-    provider: tailOwner ? agentMap?.get(tailOwner.agentId)?.adapterConfig?.provider : undefined,
-    entries: heldPaperclipRunnerRunId ? transcriptByRun.get(heldPaperclipRunnerRunId) : undefined,
-    awaitingContinuation: heldRunnerAwaitingContinuation,
-    waitSummary: heldRunnerWaitSummary,
   });
 
   // Runs observed non-terminal while mounted: their turns ANIMATE the fold when
@@ -5192,7 +5194,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     );
   // A turn drawn solely from retained data cannot replace that same source.
   const settledRunRendered =
-    settlingRun != null && !retainedSource &&
+    settlingRun != null && !retainedSource && !replayEntries &&
     (settlingIsPaperclipRunner
       ? settledRunIds.has(settlingRun.id) &&
         // A saved comment is not proof that the yielded turn can draw its reply.
@@ -5756,8 +5758,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const runStatusLine = statusLineRun && !statusLineFinished ? <TaskChatStatusLine
     agent={statusAgent}
     waitAction={showGrokConnection && statusAgent ? (
-      <Link to={agentDetailHref(agentRouteRef(statusAgent), "runtime")} className="truncate text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-        {grokAwaitingPickup ? "View Grok Bot connection" : "Check Grok Bot connection"}
+      <Link to={agentDetailHref(agentRouteRef(statusAgent), "runtime")} className="inline-flex h-8 min-w-0 items-center text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+        <span className="truncate">{grokAwaitingPickup
+          ? <>View <span className="max-sm:sr-only">Grok Bot </span>connection</>
+          : "Check Grok Bot connection"}</span>
       </Link>
     ) : null}
     clockKey={`${statusLineRun.id}:${statusLineClock?.startedAtMs ?? ""}`}

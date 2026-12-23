@@ -135,7 +135,7 @@ export function TaskChatStatusLine({ state, clockKey, clockScope = "run", starte
     data-state={state.working ? "working" : "waiting"}>
     {agent || agentName ? <StatusLineAvatar agent={agent} name={agentName} />
       : runId ? <StatusLineRunAvatar key={runId} runId={runId} /> : null}
-    <span role="status" aria-live="polite" aria-atomic="true" className="min-w-0 truncate" title={state.label}>
+    <span role="status" aria-live="polite" aria-atomic="true" className={waitAction ? "shrink-0 whitespace-nowrap" : "min-w-0 truncate"} title={state.label}>
       <span className={cn("task-chat-status-label", state.working && "task-chat-status-shimmer")}>{state.label}</span>
     </span>
     {waitAction}

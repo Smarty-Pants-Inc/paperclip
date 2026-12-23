@@ -1,14 +1,15 @@
 import { useLayoutEffect, useMemo, useRef } from "react";
-import type { TranscriptEntry } from "@paperclipai/adapter-utils";
+import type { TranscriptEntry } from "../types";
 import { paperclipRunnerFinalResponse, transcriptToTaskChatItems } from "@/components/task-chat/transcript-adapter";
 
 export function usePaperclipRunnerTaskCommentPresentation(input: {
   runId: string | null;
   provider: unknown;
-  entries: readonly TranscriptEntry[] | undefined;
+  entries: TranscriptEntry[] | undefined;
+  terminalHydrated: boolean;
   awaitingContinuation: boolean;
   waitSummary: string | null;
-}): { finalText: string | null; requireMatchingFinalText: boolean } {
+}) {
   const { runId, provider, entries, awaitingContinuation, waitSummary } = input;
   const requireMatchingFinalText = runId !== null && provider === "grok_bot";
   const { observedFinalText, canRetainFinal } = useMemo(() => {
@@ -29,14 +30,21 @@ export function usePaperclipRunnerTaskCommentPresentation(input: {
     };
   }, [awaitingContinuation, entries, requireMatchingFinalText, runId, waitSummary]);
 
-  const lastFinal = useRef<{ runId: string; text: string } | null>(null);
-  const previousFinal = canRetainFinal && lastFinal.current?.runId === runId ? lastFinal.current.text : null;
-  const displayedFinal = previousFinal && previousFinal.length > (observedFinalText?.length ?? 0)
-    ? previousFinal
-    : observedFinalText;
+  // A replay can briefly return just the beginning of a transcript. Keep the
+  // same source for segment placement and comment deduplication: holding only
+  // the text hides the saved copy while the controlled turn has no final.
+  const lastFinal = useRef<{ runId: string; text: string; entries: TranscriptEntry[] } | null>(null);
+  const previous = canRetainFinal && !input.terminalHydrated && lastFinal.current?.runId === runId ? lastFinal.current : null;
+  const replay = previous && entries && entries.length < previous.entries.length &&
+    previous.text.length > (observedFinalText?.length ?? 0) &&
+    entries.every((entry, i) => entry === previous.entries[i] || JSON.stringify(entry) === JSON.stringify(previous.entries[i]))
+    ? previous : null;
+  const finalText = replay?.text ?? observedFinalText;
+  const displayedEntries = replay?.entries ?? entries;
   useLayoutEffect(() => {
-    lastFinal.current = canRetainFinal && runId && displayedFinal ? { runId, text: displayedFinal } : null;
-  }, [canRetainFinal, displayedFinal, runId]);
+    lastFinal.current = canRetainFinal && runId && finalText && displayedEntries
+      ? { runId, text: finalText, entries: displayedEntries } : null;
+  }, [canRetainFinal, finalText, displayedEntries, runId]);
 
-  return { finalText: displayedFinal, requireMatchingFinalText };
+  return { finalText, requireMatchingFinalText, replayEntries: replay?.entries };
 }

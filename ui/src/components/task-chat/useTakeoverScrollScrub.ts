@@ -397,7 +397,7 @@ export function useTakeoverScrollScrub({
           const pinned = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 1;
           restingDockHeightRef.current = spacer;
           thread.style.setProperty("--task-takeover-resting-dock-height", `${spacer}px`);
-          if (pinned) scroller.scrollTop = scroller.scrollHeight;
+          if (pinned) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
         }
         thread.style.setProperty("--task-composer-dock-height", `${Math.round(liveHeight) + otherHeight}px`);
         if (!resting) return;
@@ -611,7 +611,7 @@ export function useTakeoverScrollScrub({
       if (restore) lastScrollTop = scroller.scrollTop;
       measureResting();
       if (!restore) return;
-      if (wasPinned) scroller.scrollTop = scroller.scrollHeight;
+      if (wasPinned) scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
       else syncFromScroll(0, true);
     };
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureDock);
