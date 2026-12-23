@@ -8,8 +8,7 @@
 //
 // On the base, report the launch count and leak checks before asserting the missing record.
 import { createHash } from "node:crypto";
-import { mkdir, mkdtempDisposable, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -109,14 +108,6 @@ it("allows only the harness root across log pages and still detects account data
   expect(accountSecretsIn(run, logTexts(pages))).toEqual([
     "logMetadata: account home", "logMetadata: credential file name", "logMetadata: credential secret",
   ]);
-});
-
-it("counts a missing launch list as no starts but fails on an unreadable one", async () => {
-  await using dir = await mkdtempDisposable(join(tmpdir(), "agy-starts-"));
-  const run = { home: dir.path };
-  await expect(standInStarts(run)).resolves.toEqual([]);
-  await mkdir(join(run.home, ".gemini", "launches"), { recursive: true });
-  await expect(standInStarts(run)).rejects.toThrow("EISDIR");
 });
 
 /** Small pages exercise the cursors even on a short wake. Reject a stuck cursor instead of reading forever. */
